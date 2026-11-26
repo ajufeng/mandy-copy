@@ -73,9 +73,10 @@ int run(vktest::Device& d) {
     d.instance_fn<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(d.physical, &memory);
     DeviceFaultExtensions enabled;
     enabled.markers = true;
-    // The runtime's devices always have synchronization2 (vulkan13_features.h), and so does this one: the marker
-    // writes take the vkCmdWriteBufferMarker2AMD path, as in a game run.
-    DeviceFaultDiagnostics diagnostics(d.device_proc, d.device, enabled, &memory, true);
+    // As in a game run (VulkanContext::configure_device_fault): vkCmdWriteBufferMarker2AMD only when the device enabled
+    // VK_KHR_synchronization2, a 1.2 device. On a core 1.3 device the AMD Windows driver has no such function, and
+    // under LEONIDA_VK_VALIDATION=1 the layer's stand-in for it wrote nothing (started=0 finished=0).
+    DeviceFaultDiagnostics diagnostics(d.device_proc, d.device, enabled, &memory, d.synchronization2_extension());
     EXPECT(diagnostics.markers_on());
     diagnostics.add_queue(d.queue);
     EXPECT(diagnostics.marker_slot(d.queue).started == 0 && diagnostics.marker_slot(d.queue).finished == 0);

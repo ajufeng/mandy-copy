@@ -576,7 +576,8 @@ struct SubmitRecord {
 class DeviceFaultDiagnostics {
 public:
     // `memory` and `synchronization2` are for the AMD markers (enabled.markers): where their buffer goes and whether
-    // vkCmdWriteBufferMarker2AMD may be used.
+    // vkCmdWriteBufferMarker2AMD may be used, which needs VK_KHR_synchronization2 enabled on the device
+    // (VulkanContext::configure_device_fault), not only the core 1.3 feature.
     DeviceFaultDiagnostics(PFN_vkGetDeviceProcAddr get, VkDevice device, DeviceFaultExtensions enabled,
                            const VkPhysicalDeviceMemoryProperties* memory = nullptr, bool synchronization2 = false)
         : device_(device) {

@@ -4586,11 +4586,13 @@ recorded more than that.
 **AMD breadcrumbs.** NVIDIA's checkpoints say where a queue stopped; RADV has none. With `LEONIDA_DEVICE_MARKERS=1`
 as well, on a device with `VK_AMD_buffer_marker`, every numbered dispatch writes its `seq` into its queue's slot of
 one persistent buffer twice (`src/vulkan_device_markers.h`): at top of pipe before the dispatch (started) and at
-bottom of pipe after it (finished), with `vkCmdWriteBufferMarker2AMD` (or `vkCmdWriteBufferMarkerAMD` without
-synchronization2). A bottom-of-pipe write waits for all earlier work on the queue, so the finished value is the last
-dispatch before which everything had completed, and the queue's dispatches after it up to the started value are the
-ones the GPU began and did not finish. The oldest of them is the likely hang. The buffer is host-visible and
-coherent, in system memory where the device has such a type, so it can still be read after a device loss. The loss
+bottom of pipe after it (finished), with `vkCmdWriteBufferMarkerAMD` (`vkCmdWriteBufferMarker2AMD` on a Vulkan 1.2
+device, which enables `VK_KHR_synchronization2`: the AMD Windows driver offers that function only with the extension,
+and on a core 1.3 device a layer that wraps every command, such as `VK_LAYER_KHRONOS_validation`, hands out a
+stand-in that writes nothing). A bottom-of-pipe write waits for all earlier work on the queue, so the finished value
+is the last dispatch before which everything had completed, and the queue's dispatches after it up to the started
+value are the ones the GPU began and did not finish. The oldest of them is the likely hang. The buffer is host-visible
+and coherent, in system memory where the device has such a type, so it can still be read after a device loss. The loss
 and stall reports then add lines like these (the shader names are made up):
 
 ```

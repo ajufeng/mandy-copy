@@ -194,6 +194,7 @@ public:
     unsigned validation_errors() const { return validation_error_count(); }
     unsigned known_validation_errors() const { return known_validation_error_count(); }
     bool pipeline_cache_control_enabled() const { return v13_.core && v13_.pipeline_creation_cache_control; }
+    bool synchronization2_extension() const { return !v13_.core; }  // VK_KHR_synchronization2 enabled (a 1.2 device)
 
     // presentation: also enable VK_KHR_surface + VK_KHR_win32_surface and VK_KHR_swapchain (Windows only).
     bool create(bool presentation = false) { return initialize(presentation) == DeviceStatus::ready; }

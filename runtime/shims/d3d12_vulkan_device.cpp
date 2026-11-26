@@ -14278,7 +14278,7 @@ public:
         if (info.device_fault_diagnostics) {
             state_.context->configure_device_fault(get_device,
                 {info.device_fault_info, info.device_checkpoints, info.device_diagnostics_config, info.device_markers},
-                &state_.memory);
+                &state_.memory, info.synchronization2_extension);
             state_.context->add_diagnostic_queue(info.queue);
             for (auto queue : info.command_queues) state_.context->add_diagnostic_queue(queue);
             for (auto queue : info.compute_queues) state_.context->add_diagnostic_queue(queue);
@@ -22132,6 +22132,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     info.features = enable;
     std::vector<const char*> device_extensions;
     v13.add_extensions(device_extensions);
+    info.synchronization2_extension = !v13.core;  // add_extensions enabled VK_KHR_synchronization2
     if (info.depth_range_unrestricted) device_extensions.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     info.pipeline_creation_feedback = v13.core || has_device_extension(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
     info.pipeline_cache_control = v13.core && v13.pipeline_creation_cache_control;

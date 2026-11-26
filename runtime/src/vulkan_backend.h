@@ -1326,10 +1326,14 @@ public:
     bool loaded() const { return loaded_; }
 
     // `memory`: the physical device's memory types, for the AMD marker buffer (enabled.markers).
+    // `synchronization2_extension`: the device enabled VK_KHR_synchronization2. Only then do the markers take
+    // vkCmdWriteBufferMarker2AMD: the AMD Windows driver offers it with that extension and not on a core 1.3 device,
+    // where a layer that wraps every command (VK_LAYER_KHRONOS_validation) hands out a stand-in that writes nothing.
     void configure_device_fault(PFN_vkGetDeviceProcAddr get, DeviceFaultExtensions enabled,
-                                const VkPhysicalDeviceMemoryProperties* memory = nullptr) {
+                                const VkPhysicalDeviceMemoryProperties* memory = nullptr,
+                                bool synchronization2_extension = false) {
         device_fault_ = std::make_unique<DeviceFaultDiagnostics>(get, device_, enabled, memory,
-                                                                 vk.vkCmdPipelineBarrier2 != nullptr);
+                                                                 synchronization2_extension);
         device_fault_->set_submit_lock(&submit_mutex_);
         if (fence_dispatcher_) fence_dispatcher_->set_device_fault(device_fault_.get());
         if (loaded_) progress_watch_ = std::jthread([this](std::stop_token stop) { watch_queue_progress(stop); });
