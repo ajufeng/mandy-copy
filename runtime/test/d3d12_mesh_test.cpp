@@ -770,8 +770,11 @@ int main(int argc, char** argv) {
                         vertex_only.PSInvocations);
             EXPECT(mixed.IAVertices == 6 && mixed.IAPrimitives == 2 && mixed.VSInvocations >= 1);
             EXPECT(vertex_only.IAVertices == 6 && vertex_only.IAPrimitives == 2);
-            EXPECT(mixed.GSInvocations == 0 && mixed.GSPrimitives == 0 && mixed.HSInvocations == 0 &&
-                   mixed.DSInvocations == 0 && mixed.CSInvocations == 0);
+            // D3D12 permits geometry invocations with no geometry shader bound on some adapters. The two queries
+            // have the same vertex draws, and mesh draws must add nothing to that counter.
+            EXPECT(mixed.GSInvocations == vertex_only.GSInvocations);
+            EXPECT(mixed.GSPrimitives == 0 && mixed.HSInvocations == 0 && mixed.DSInvocations == 0 &&
+                   mixed.CSInvocations == 0);
             // The clipping invocations of the mesh segments (D3D-MESH-CLIPPING-COUNTER). Without the feature they
             // read 0; with it they are the mesh-primitives count of those segments.
             const auto mesh_clipping = mixed.CInvocations - vertex_only.CInvocations;
