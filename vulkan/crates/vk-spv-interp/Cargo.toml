@@ -1,0 +1,18 @@
+[package]
+name = "vk-spv-interp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+thiserror.workspace = true
+vk-spv-ir.workspace = true
+
+[dev-dependencies]
+vk-spv-emit.workspace = true

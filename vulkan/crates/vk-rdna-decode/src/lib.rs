@@ -1,0 +1,1 @@
+//! Crate vk-rdna-decode.
