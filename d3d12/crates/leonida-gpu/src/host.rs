@@ -13025,6 +13025,9 @@ mod spare {
 }
 
 #[cfg(test)]
+mod refresh_sweep;
+
+#[cfg(test)]
 mod refresh_tests {
     use super::Batch;
     use crate::shadow::Shadow;
@@ -13579,6 +13582,8 @@ mod refresh_tests {
     /// big copy that 55 landed pieces and 9 title writes opened, while a
     /// thread lands what shaders wrote. Run with `--ignored --nocapture`,
     /// and with `LEONIDA_LIGHT_REFRESH=0` for the way it was.
+    /// `LEONIDA_BENCH_HEAP_SWEEP=legacy|indexed` adds the real heap sweep
+    /// before each large submission. Run each mode in its own process.
     #[test]
     #[ignore]
     fn frame_of_refreshes() {
@@ -13612,9 +13617,13 @@ mod refresh_tests {
         let lands = Shadow::unbacked(big as u64, memory(BIG), BIG as u64, true);
         let (mut best, mut asking) = ([f64::MAX; 2], [0f64; 2]);
         let (mut sum, mut landing) = (0.0, 0.0);
+        let mut sweep = super::refresh_sweep::SweepFixture::from_env(&small);
+        let (mut sweep_total, mut sweep_visits) = (0.0, 0usize);
         const FRAMES: usize = 12;
+        const WARMUP: usize = 2;
         for frame in 0..FRAMES {
             let mut took = [0f64; 2];
+            let (mut sweep_ms, mut visits) = (0.0, 0);
             for i in 0..30 {
                 // The title's writes, and the relay's beside the submission.
                 for _ in 0..9 {
@@ -13629,6 +13638,16 @@ mod refresh_tests {
                     // SAFETY: the test's own memory.
                     unsafe { (at as *mut u64).write_volatile(frame as u64) };
                 }
+                let swept = if i == 0 && let Some(sweep) = &mut sweep {
+                    let (mut ranges, elapsed, count) = sweep.frame(frame, &small);
+                    (sweep_ms, visits) = (elapsed, count);
+                    ranges.push(heap.clone());
+                    Some(ranges)
+                } else {
+                    None
+                };
+                // Keep the concurrent landing start next to the submission,
+                // even when a sweep runs first.
                 let first = random.below(BIG / PAGE - 60);
                 let lands = lands.clone();
                 let land = std::thread::spawn(move || {
@@ -13644,7 +13663,9 @@ mod refresh_tests {
                     }
                     started.elapsed().as_secs_f64() * 1e3
                 });
-                let ranges: Vec<(Arc<Shadow>, usize, usize)> = if i == 0 {
+                let ranges: Vec<(Arc<Shadow>, usize, usize)> = if let Some(ranges) = swept {
+                    ranges
+                } else if i == 0 {
                     small.iter().cloned().chain([heap.clone()]).collect()
                 } else {
                     (0..60).map(|_| small[random.below(4400)].clone()).chain([heap.clone()]).collect()
@@ -13653,30 +13674,49 @@ mod refresh_tests {
                 submission(&ranges, 3);
                 took[usize::from(i != 0)] += started.elapsed().as_secs_f64() * 1e3;
                 let put = land.join().unwrap();
-                if frame >= 2 {
+                if frame >= WARMUP {
                     landing += put;
                 }
                 heap.0.take_dirty();
             }
-            if frame >= 2 {
+            if frame >= WARMUP {
                 sum += took[0] + took[1];
+                sweep_total += sweep_ms;
+                sweep_visits += visits;
                 for k in 0..2 {
                     best[k] = best[k].min(took[k]);
                     asking[k] += took[k];
                 }
             }
         }
+        let measured = (FRAMES - WARMUP) as f64;
         println!(
             "LEONIDA_LIGHT_REFRESH {}: a frame's refreshes {:.2} ms in the mean; the submission of all copies {:.2} (best {:.2}), the 29 \
              others {:.2} (best {:.2}); the landing thread's puts {:.2}",
             crate::watch::light(),
-            sum / (FRAMES - 2) as f64,
-            asking[0] / (FRAMES - 2) as f64,
+            sum / measured,
+            asking[0] / measured,
             best[0],
-            asking[1] / (FRAMES - 2) as f64,
+            asking[1] / measured,
             best[1],
-            landing / (FRAMES - 2) as f64,
+            landing / measured,
         );
+        if let Some(sweep) = &sweep {
+            // Sum nonoverlapping work intervals rather than charging the
+            // alternate thread's concurrent landing as more frame time.
+            println!(
+                "heap sweep={} mean over {} measured frames: full sweep + 30 submissions {:.2} ms; sweep + large submission {:.2} ms; sweep {:.2} ms, large refresh {:.2} ms, 29 smaller refreshes {:.2} ms; {:.0} observations/pass",
+                sweep.mode(),
+                FRAMES - WARMUP,
+                (sweep_total + sum) / measured,
+                (sweep_total + asking[0]) / measured,
+                sweep_total / measured,
+                asking[0] / measured,
+                asking[1] / measured,
+                sweep_visits as f64 / measured,
+            );
+            println!("timed work excludes synthetic observations, validation and canonical ordering, simulated title writes, and landing thread spawn/join; landing still runs beside refresh");
+        }
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }

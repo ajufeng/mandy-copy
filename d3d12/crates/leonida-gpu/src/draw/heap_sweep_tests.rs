@@ -51,7 +51,7 @@ fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
 fn indexed_sweep_matches_all_slots_during_rotations_and_recovery() {
     let copies: Vec<_> = (0..32).map(Arc::new).collect();
     let mut sweeps = [SweepState::new(false), SweepState::new(true)];
-    let mut slots = BTreeMap::new();
+    let mut slots: BTreeMap<u32, Span<u32>> = BTreeMap::new();
     let mut state = 142u64;
     let mut random = |n: usize| {
         state = state

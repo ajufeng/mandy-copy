@@ -1621,12 +1621,10 @@ pub(crate) struct HeapSweepProbe(SweepState<crate::shadow::Shadow>);
 
 #[cfg(test)]
 impl HeapSweepProbe {
-    #[allow(dead_code)] // Used by combined worker/heap sweep experiments.
     pub(crate) fn new(indexed: bool) -> Self {
         Self(SweepState::new(indexed))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn pass(
         &mut self,
         revisited_part: Option<u32>,
