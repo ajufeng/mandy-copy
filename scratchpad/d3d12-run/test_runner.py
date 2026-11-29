@@ -100,6 +100,48 @@ class RunnerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Put saved menu output LEONIDA_RECORD in options.json", result.stderr)
 
+    def test_accepts_renderer_experiment_options_without_budgeting_paths(self):
+        for mode, seconds in (("0", 2), ("1", 600)):
+            with self.subTest(mode=mode, seconds=seconds):
+                options = {"LEONIDA_BATCH_KEPT": mode, "LEONIDA_AB": f"{seconds},LEONIDA_BATCH_KEPT"}
+                self.options(options)
+                result = self.call_preflight()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("effective-options.json"), options)
+                self.assertEqual(self.read("space.json")["estimates"], [])
+
+    def test_rejects_invalid_renderer_experiment_options(self):
+        invalid = {
+            "LEONIDA_BATCH_KEPT": ("true", "01", 1),
+            "LEONIDA_AB": (
+                "0,LEONIDA_BATCH_KEPT", "1,LEONIDA_BATCH_KEPT", "601,LEONIDA_BATCH_KEPT",
+                "2.0,LEONIDA_BATCH_KEPT", "inf,LEONIDA_BATCH_KEPT", "2,LEONIDA_MEMORY_DUMP",
+                "2,leonida_batch_kept", "2,LEONIDA_BATCH_KEPT,LEONIDA_MEMORY_DUMP", "2,LEONIDA_BATCH_KEPT\n",
+            ),
+        }
+        for option, values in invalid.items():
+            for value in values:
+                with self.subTest(option=option, value=value):
+                    self.options({option: value})
+                    result = self.call_preflight()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Unattended option {option}", result.stderr)
+                    self.assertFalse((self.attempt / "space.json").exists())
+
+    def test_validates_saved_renderer_experiment_options(self):
+        self.options({"LEONIDA_LOG": "info"})
+        menu = self.source / "d3d12/leonida-settings.txt"
+        for option, value in (("LEONIDA_BATCH_KEPT", "yes"), ("LEONIDA_AB", "30,LEONIDA_RECORD")):
+            with self.subTest(option=option):
+                menu.write_text(f"{option}={value}\n", encoding="utf-8", newline="\n")
+                result = self.call_preflight()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Saved menu setting {option}", result.stderr)
+                self.assertFalse((self.attempt / "space.json").exists())
+        menu.write_text("LEONIDA_BATCH_KEPT=0\nLEONIDA_AB=30,LEONIDA_BATCH_KEPT\n", encoding="utf-8", newline="\n")
+        result = self.call_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_worker_environment_cleanup_is_process_local(self):
         command = (
             ". './runner_options.ps1'; Clear-UnattendedRuntimeEnvironment; "

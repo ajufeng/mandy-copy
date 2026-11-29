@@ -1,5 +1,5 @@
 $unattendedPaths = 'LEONIDA_CAPTURE', 'LEONIDA_RECORD', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
-$unattendedOptions = @('LEONIDA_LOG') + $unattendedPaths
+$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_BATCH_KEPT', 'LEONIDA_AB') + $unattendedPaths
 # Scalar entries written by the D3D12 F1 menu. Review new entries for storage effects before adding them.
 $unattendedMenuScalars = @(
     'LEONIDA_UPSCALE', 'LEONIDA_RENDER_SCALE', 'LEONIDA_FRAME_GEN', 'LEONIDA_ASPECT', 'LEONIDA_PRESENT_SCALE',
@@ -22,6 +22,19 @@ function Get-RunnerDirectoryPath([string]$Path) {
     return $resolved
 }
 
+function Assert-UnattendedScalarValue([string]$Name, [string]$Value, [string]$Source) {
+    if ($Name -eq 'LEONIDA_BATCH_KEPT' -and $Value -notin '0', '1') {
+        throw "$Source $Name needs 0 or 1."
+    }
+    if ($Name -eq 'LEONIDA_AB') {
+        # The renderer needs more than one second per phase. Limit guarded runs to this one switch.
+        if ($Value -cnotmatch '\A([0-9]{1,3}),LEONIDA_BATCH_KEPT\z' -or
+            [int]$Matches[1] -lt 2 -or [int]$Matches[1] -gt 600) {
+            throw "$Source $Name needs <seconds>,LEONIDA_BATCH_KEPT with an integer from 2 to 600."
+        }
+    }
+}
+
 function Read-UnattendedOptions([string]$Path) {
     $source = Get-Content -LiteralPath $Path -Raw
     if ([string]::IsNullOrWhiteSpace($source) -or -not $source.TrimStart().StartsWith('{')) {
@@ -35,6 +48,7 @@ function Read-UnattendedOptions([string]$Path) {
             throw "Unattended option $name needs a nonempty string."
         }
         $value = $option.Value
+        Assert-UnattendedScalarValue $name $value 'Unattended option'
         if ($name -in $unattendedPaths) { $value = Get-RunnerDirectoryPath $value }
         $options[$name] = $value
     }
@@ -56,11 +70,14 @@ function Assert-UnattendedMenuOptions([string]$Worktree, [hashtable]$Options) {
     $menu = Join-Path $Worktree 'd3d12\leonida-settings.txt'
     if (-not (Test-Path -LiteralPath $menu -PathType Leaf)) { return }
     foreach ($line in Get-Content -LiteralPath $menu) {
-        if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$' -or -not $Matches[2].Trim()) { continue }
+        if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { continue }
         $name = $Matches[1]
+        $value = $Matches[2].Trim()
+        if (-not $value) { continue }
         if ($name -notin $unattendedOptions -and $name -notin $unattendedMenuScalars) {
             throw "Unsupported saved menu setting for an unattended run: $name"
         }
+        Assert-UnattendedScalarValue $name $value 'Saved menu setting'
         if ($name -in $unattendedPaths -and -not $Options.ContainsKey($name)) {
             throw "Put saved menu output $name in options.json so the unattended run can budget its destination."
         }
