@@ -53,7 +53,32 @@ class CapacityTests(unittest.TestCase):
         self.free["system"] = 23 * gib
         with patch.object(space_guard, "system_commit_limit_bytes", return_value=46 * gib):
             with self.assertRaisesRegex(space_guard.CapacityError, r"16.00 GiB pagefile growth reserve.*requires 24.00 GiB"):
-                space_guard.check_space(**self.options, system_commit_target_gib=62)
+                space_guard.check_space(**self.options, system_commit_target_gib=62, minimum_start_system_gib=20)
+
+    def test_game_startup_minimum_covers_transients_without_a_commit_gap(self):
+        gib = space_guard.GIB
+        self.free.update(system=19 * gib, output=8 * gib)
+        with patch.object(space_guard, "system_commit_limit_bytes", return_value=62 * gib):
+            with self.assertRaisesRegex(space_guard.CapacityError, r"system volume .*requires 20.00 GiB"):
+                space_guard.check_space(**self.options, system_commit_target_gib=62, minimum_start_system_gib=20)
+            self.free["system"] = 20 * gib
+            statuses = space_guard.check_space(
+                **self.options, system_commit_target_gib=62, minimum_start_system_gib=20,
+            )
+        self.assertIn("requires 20.00 GiB", statuses[0])
+        self.assertIn("requires 8.00 GiB", statuses[1])
+
+    def test_game_minimum_and_replay_add_once_on_the_system_volume(self):
+        gib = space_guard.GIB
+        self.volumes["output"] = self.volumes["system"]
+        self.free["temp"] = 8 * gib
+        self.free["system"] = 32 * gib
+        with patch.object(space_guard, "system_commit_limit_bytes", return_value=60 * gib):
+            statuses = space_guard.check_space(
+                **self.options, full_replay=True, system_commit_target_gib=62, minimum_start_system_gib=20,
+            )
+        self.assertIn("requires 32.00 GiB", statuses[0])
+        self.assertIn("requires 8.00 GiB", statuses[1])
 
     def test_provisioned_commit_is_not_charged_again(self):
         gib = space_guard.GIB
@@ -78,7 +103,9 @@ class CapacityTests(unittest.TestCase):
     def test_commit_measurement_is_required_only_for_opted_in_startup(self):
         with patch.object(space_guard, "system_commit_limit_bytes", side_effect=OSError("fixture")) as limit:
             space_guard.check_space(**self.options)
-            space_guard.check_space(**self.options, runtime=True, system_commit_target_gib=62)
+            space_guard.check_space(
+                **self.options, runtime=True, system_commit_target_gib=62, minimum_start_system_gib=20,
+            )
             limit.assert_not_called()
             with self.assertRaisesRegex(space_guard.CapacityError, "Cannot verify Windows system commit capacity"):
                 space_guard.check_space(**self.options, system_commit_target_gib=62)

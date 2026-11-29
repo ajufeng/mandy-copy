@@ -43,7 +43,8 @@ try {
         cargo_target = Join-Path $runtime 'target'
         extra_paths = @($runtime, (Join-Path $RunRoot 'state\cache-2'))
         estimates = @()
-        # This host grew its C: pagefile by 15.5 GiB in one step to a 61.41 GiB commit limit.
+        # One title run used 15.5 GiB on C: abruptly. Retain room for that and the 4 GiB stop floor.
+        minimum_start_system_gib = 20
         system_commit_target_gib = $SystemCommitTargetGiB
     }
     foreach ($path in @($TempDir, $budget.cargo_target, "$dir\capture", "$dir\local", "$dir\profile\data")) {

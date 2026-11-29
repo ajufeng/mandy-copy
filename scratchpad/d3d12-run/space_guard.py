@@ -131,12 +131,14 @@ def check_space(
     start_work_gib=8,
     stop_work_gib=4,
     system_commit_target_gib=0,
+    minimum_start_system_gib=0,
 ):
     """Return a capacity message per volume, or raise CapacityError.
 
     Estimate bytes are additional space reserved at preflight. The same volume
     uses the highest applicable floor plus the sum of its startup estimates.
     A system commit target reserves only the remaining gap on the system volume.
+    The startup minimum bounds the combined system floor and commit reserve.
     """
     estimates = tuple(estimates)
     for label, count in (
@@ -145,6 +147,7 @@ def check_space(
         ("work startup floor", start_work_gib),
         ("work runtime floor", stop_work_gib),
         ("system commit target", system_commit_target_gib),
+        ("minimum system startup space", minimum_start_system_gib),
         ("output estimate", estimate_bytes),
         *((f"estimate for {path}", count) for path, count in estimates),
     ):
@@ -164,6 +167,8 @@ def check_space(
         system_estimate = max(0, system_commit_target_gib * GIB - commit_limit)
         if system_estimate:
             system_role += f" with {system_estimate / GIB:.2f} GiB pagefile growth reserve"
+    if not runtime:
+        system_floor = max(system_floor, minimum_start_system_gib * GIB - system_estimate)
     locations = [
         (system_role, system if system is not None else system_directory(), system_floor, system_estimate),
         ("output", output, work_floor, estimate_bytes + replay_bytes),
@@ -228,6 +233,10 @@ def main(argv=None):
     parser.add_argument(
         "--system-commit-target-gib", type=int, default=0,
         help="reserve unprovisioned Windows commit capacity on the system volume at preflight",
+    )
+    parser.add_argument(
+        "--minimum-start-system-gib", type=int, default=0,
+        help="lower bound on the system volume's combined startup floor and commit reserve",
     )
     options = vars(parser.parse_args(argv))
     try:
