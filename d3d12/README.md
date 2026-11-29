@@ -19,12 +19,14 @@ It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIcto
 its own work on top; everything below this section is trustno1-coder/VIctory-NVIDIA's README as it came, with the
 project name changed where it named the program.
 
-## Where it stands (2026-11-28)
+## Where it stands (2026-11-29)
 
-On a Ryzen 5 7600X with a GeForce RTX 4060 Ti 16 GB, the Series X profile rendering 2560x1440 (the default of
-`scripts/play-d3d12.ps1`) runs **12 to 14 frames a second** standing at the test save's spot (median frame 72 to
-81 ms in four starts). The graphics card is the limit; `-Resolution 1080` is about 15% faster. A steady 30 rendered
-frames a second is not reached yet. On RTX 40 and 50 cards, DLSS frame generation is on by default when NVIDIA's
+On a Ryzen 5 7600X with a GeForce RTX 4060 Ti 16 GB, the Series X profile with a 2560x1440 output and the title's own
+dynamic resolution between 1080 and 1440 lines (`-Lowest 1080`, the default of `scripts/play-d3d12.ps1`;
+`LEONIDA_RENDER_SCALE_MIN`, the loader's `hooks.rs`) runs **16 to 18 frames a second** standing at the test save's
+spot (median frame 57.0 and 59.6 ms in two series, against 66.0 and 67.9 held at 1440 with `-Resolution 1440`); the
+title's choice sits at its 1080 floor there. The card is busy about 92% of the frame and the submit thread about
+56 ms: both limit it. A steady 30 rendered frames a second is not reached yet. On RTX 40 and 50 cards, DLSS frame generation is on by default when NVIDIA's
 files are there (`Get-NVIDIA-DLSS.cmd`): it shows twice the frames, held to 28 a second by Reflex
 (`LEONIDA_FG_LIMIT_FPS`) with presents paced evenly (`LEONIDA_PRESENT_SMOOTH`); `-NoFrameGen` turns it off. The
 measurements and what is still wrong in the picture are in the [top-level README](../README.md#project-status).

@@ -30,6 +30,11 @@
 #                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
+# -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
+#                  this one (1440, 1080, 720, 540 or 480) up to its output's (Series X at 1440 or fewer: 1440 of a
+#                  2560x1440 output), by how long its frames take (LEONIDA_RENDER_SCALE_MIN, the loader's hooks.rs).
+#                  Series X, same save, RTX 4060 Ti, frame generation off (2026-11-29): -Lowest 1080 57.0 and 59.6 ms
+#                  a frame (median, two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
 #                  (-Adapter '#1'). Default: Windows' default card.
 # -Build           target\diag (the default, the build all measurements are of) or target\release
@@ -55,6 +60,7 @@ param(
     [switch]$Quality,
     [switch]$RayTracing,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
+    [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
     [ValidateRange(2, 6)][int]$FrameGen,
     [switch]$NoFrameGen,
@@ -74,7 +80,8 @@ param(
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
-if ($Dlss -and $Resolution) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution out with it.'; return }
+if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
+if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
 $Exe = (Resolve-Path $Exe).Path
 
@@ -85,7 +92,7 @@ $sdkDlss = Join-Path $root 'nvidia-sdk\DLSS'
 $sdkDlssLib = Join-Path $sdkDlss 'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
 $sdkStreamline = Join-Path $root 'nvidia-sdk\Streamline\bin\x64'
 # DLSS by default on Series S; on Series X when -Dlss or -FrameGen asks for it.
-$wantDlss = -not $NoDlss -and -not $Resolution -and (-not $SeriesX -or $Dlss -or $FrameGen)
+$wantDlss = -not $NoDlss -and -not $Resolution -and -not $Lowest -and (-not $SeriesX -or $Dlss -or $FrameGen)
 if (-not $DlssDir -and (Test-Path (Join-Path $sdkDlss 'lib\Windows_x86_64\rel\nvngx_dlss.dll'))) { $DlssDir = Join-Path $sdkDlss 'lib\Windows_x86_64\rel' }
 if (-not $StreamlineDir -and (Test-Path (Join-Path $sdkStreamline 'sl.interposer.dll'))) { $StreamlineDir = $sdkStreamline }
 if ($wantDlss -and -not $DlssDir) {
@@ -271,19 +278,22 @@ $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 # The render scale of each DLSS mode (rendered lines over output lines; the layer picks DLSS's own mode by it).
 $dlssScale = @{ quality = '0.6667'; balanced = '0.6'; performance = '0.5'; ultra = '0.3333' }
 if ($DlssDir) { $settings.LEONIDA_DLSS_DIR = $DlssDir }
-if ($Resolution) {
-    # The older path: a render scale and the title's own upscaler (rendered height over output height).
+if ($Resolution -or $Lowest) {
+    # The older path: a render scale and the title's own upscaler (rendered height over output height). -Lowest sets
+    # the lowest scale of the title's own dynamic resolution instead, which picks the scale above it by itself.
+    $height = if ($Resolution) { $Resolution } else { $Lowest }
     $outHeight = if ($SeriesX) { 2160 } else { 1080 }
     # Series X at 1440 lines or fewer: the title's own output is 2560x1440 (LEONIDA_OUTPUT, the loader's hooks.rs),
     # not 3840x2160 shrunk into the window afterwards. The frame takes as long (it is not the pixels': 2026-11-27),
     # the picture was the same in the runs of that day, and the card and the PC hold about 1.5 GB less.
     # -More @{LEONIDA_OUTPUT='3840x2160'} is the 4K output as before.
-    if ($SeriesX -and [int]$Resolution -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
+    if ($SeriesX -and [int]$height -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
         $settings.LEONIDA_OUTPUT = '2560x1440'
         $outHeight = 1440
     }
-    if ([int]$Resolution -gt $outHeight) { Write-Host "That console outputs ${outHeight}p: ${Resolution}p is above it."; return }
-    $settings.LEONIDA_RENDER_SCALE = ([int]$Resolution / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    if ([int]$height -gt $outHeight) { Write-Host "That console outputs ${outHeight}p: ${height}p is above it."; return }
+    $scale = ([int]$height / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    if ($Resolution) { $settings.LEONIDA_RENDER_SCALE = $scale } else { $settings.LEONIDA_RENDER_SCALE_MIN = $scale }
     $settings.LEONIDA_OWN_UPSCALER = '1'
 } elseif ($dlssOn) {
     $settings.LEONIDA_UPSCALE = 'dlss'
@@ -300,7 +310,7 @@ if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
-if (-not $FrameGen -and -not $NoFrameGen -and $Resolution -and -not $RayTracing -and $StreamlineDir) {
+if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
     $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
@@ -452,7 +462,7 @@ $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
 foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'NoPrecompile', 'Log', 'Capture') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -462,6 +472,7 @@ $scaled = if ($settings.LEONIDA_RENDER_SCALE) { " from render scale $($settings.
 # With the title's own upscaler forced, DLSS and the stretch are never asked: the title upscales by itself.
 $own = $settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0'
 $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($settings.LEONIDA_RENDER_SCALE), the title's upscaler" }
+    elseif ($own -and $settings.LEONIDA_RENDER_SCALE_MIN) { "the title's dynamic resolution from render scale $($settings.LEONIDA_RENDER_SCALE_MIN) up, its upscaler" }
     elseif ($own) { "the title's upscaler" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'dlss') { "DLSS$scaled" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'stretch') { "stretched$scaled (no DLSS)" }

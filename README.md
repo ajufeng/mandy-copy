@@ -57,8 +57,8 @@ Discord: https://discord.gg/ETf4qj5acN · Telegram: https://t.me/mandyport
 | | |
 |---|---|
 | PC | Ryzen 5 7600X (6 cores), GeForce RTX 4060 Ti 16 GB (driver 616.64), 32 GB of RAM, Windows 11 |
-| Settings | the defaults: Series X profile, 2560x1440 rendered, the game's own upscaler |
-| Rendered frame rate | **12 to 14 frames a second** standing at the test save's spot (median frame 72 to 81 ms in four starts, 9,500 to 11,600 draws a frame). The graphics card is the limit, at about 60 ms of work a frame. Rendering 1920x1080 (`-Resolution 1080`) is about 15% faster |
+| Settings | the defaults: Series X profile, 2560x1440 output, the game's own dynamic resolution (1080 to 1440 lines rendered) and its own upscaler |
+| Rendered frame rate | **16 to 18 frames a second** standing at the test save's spot on 2026-11-29 (median frame 57 to 60 ms in two series, about 10,500 draws a frame): the game's own dynamic resolution sits at its 1080-line floor there. Held at 1440 lines (`-Resolution 1440`) the same series took 66 to 68 ms (about 15 frames a second). The graphics card is busy about 92% of the frame, and the thread that hands the game's work to it about 56 ms: both have to fall for 30 |
 | With frame generation | on by default on RTX 40 and 50 cards: twice the frames are shown, held to 28 a second by NVIDIA Reflex and paced evenly. It looks smoother; the game still reacts at the rendered rate |
 | Goal | a steady 30 rendered frames a second at Series X settings. **Not reached yet**: the frame rate is what most of the work goes into |
 | What works | loading a save into the open world; walking, driving, the phone, the HUD, the map, the weapon wheel and the pause menu; sound; Xbox and PlayStation pads (with matching button prompts) and keyboard and mouse; saving |
@@ -102,7 +102,8 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 
 | Switch | Does |
 |---|---|
-| `-Resolution 1080` | render 1920x1080 instead of 2560x1440: faster, softer |
+| `-Resolution 1440` | hold the rendered height at 1440 lines (or 1080) instead of letting the game pick between 1080 and 1440: sharper, slower |
+| `-Lowest 720` | the lowest height the game's own dynamic resolution may pick (1080 by default) |
 | `-NoFrameGen` | no frame generation: only the frames the game renders |
 | `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
@@ -196,8 +197,9 @@ own checkout ([notes](docs/progress_dashboard.md)).
 
 The biggest open pieces:
 
-- **The frame rate** of the `d3d12/` runtime: 12 to 14 rendered frames a second at Series X 1440p on an RTX 4060 Ti,
-  where the goal is a steady 30. The graphics card is the limit.
+- **The frame rate** of the `d3d12/` runtime: 16 to 18 rendered frames a second at Series X settings (dynamic
+  resolution at its 1080-line floor) on an RTX 4060 Ti, where the goal is a steady 30. The graphics card (mostly the
+  translated mesh and compute shaders) and the one thread that hands the game's work to it both take about 56 ms.
 - **The picture faults** listed under [Known problems](#known-problems).
 - **A first world frame on the recompiled runtime** ([where it stops](docs/linux_proton.md#where-it-stops)), and the
   wave64 cross-half code of vertex, pixel and geometry shaders on 32-wide subgroups.
