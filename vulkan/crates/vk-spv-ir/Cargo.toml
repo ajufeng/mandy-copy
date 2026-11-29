@@ -13,4 +13,3 @@ workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-vk-rdna-decode.workspace = true
