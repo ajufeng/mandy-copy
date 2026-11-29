@@ -358,6 +358,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-bench"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "serde",
+ "serde_json",
+ "vk-backend",
+ "vk-cmd-ir",
+ "vk-memory",
+ "vk-os-pal",
+ "vk-pipelines",
+ "vk-present",
+ "vk-rdna-decode",
+ "vk-scheduler",
+ "vk-shader-compiler",
+ "vk-spv-emit",
+ "vk-spv-interp",
+ "vk-spv-ir",
+ "vk-textures",
+]
+
+[[package]]
 name = "vk-cmd-ir"
 version = "0.1.0"
 dependencies = [

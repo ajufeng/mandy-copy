@@ -17,6 +17,7 @@ members = [
     "crates/vk-os-pal",
     "crates/vk-d3d12x",
     "apps/vk-spv-cli",
+    "apps/vk-bench",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ vk-scheduler = { path = "crates/vk-scheduler" }
 vk-pipelines = { path = "crates/vk-pipelines" }
 vk-textures = { path = "crates/vk-textures" }
 vk-present = { path = "crates/vk-present" }
+vk-os-pal = { path = "crates/vk-os-pal" }
 
 # Shared lockstep dependencies (matching d3d12/Cargo.toml versions)
 thiserror = "2.0.21"
