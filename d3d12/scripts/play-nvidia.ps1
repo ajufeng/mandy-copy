@@ -25,6 +25,11 @@
 #                  this port's frame rate its smears are twice as long as at 30 and break into blocks on camera turns
 # -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
 #                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
+# -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
+#                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
+#                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
+#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+# -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -69,6 +74,8 @@ param(
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
     [switch]$Fullscreen,
+    [switch]$FsrFrameGen,
+    [string]$FidelityFxDir,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -310,6 +317,7 @@ if ($Resolution -or $Lowest) {
 }
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
+if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
@@ -439,6 +447,30 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
+    if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
+    if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $FidelityFxDir $_ }
+    if ($fsrFiles | Where-Object { -not (Test-Path $_) }) {
+        Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
+        Write-Host "in $FidelityFxDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } elseif ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
+        Write-Host 'Ray tracing is on: FSR 3 frame generation is left off (as DLSS frame generation is).'
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } else {
+        $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
+        if ($settings.LEONIDA_FRAME_GEN) {
+            Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
+            $settings.Remove('LEONIDA_FRAME_GEN')
+        }
+        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
+        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
+        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
+    }
+}
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
 # loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
@@ -462,16 +494,17 @@ if ($console -eq 'series-x') {
 }
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'Fullscreen', 'NoPrecompile', 'Log', 'Capture') {
+foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'Fullscreen', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -490,6 +523,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
 $extras = ''
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {

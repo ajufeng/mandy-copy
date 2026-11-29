@@ -3647,7 +3647,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -12173,6 +12173,8 @@ impl Host {
         if (p.width, p.height, p.format) != (placed.width, placed.height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Leonida: FSR 3 frame generation's context goes with the buffers (made again at the next upscale).
+            crate::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -12430,6 +12432,18 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
+            // last on the list before `Present`. Series S's base plane is the colour without the interface.
+            let hudless = (composed && whole).then_some((texture, state_u32));
+            crate::fsr::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [placed.width, placed.height],
+                format,
+                hudless,
+                &|t: &ID3D12Resource| copy.keep(t),
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -12537,9 +12551,14 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Leonida: with `LEONIDA_FSR_FRAMEGEN=1` (and no Streamline swap chain), FidelityFX's frame interpolation
+            // swap chain (crate::fsr); as before if it cannot be made.
+            let swap_chain = match crate::fsr::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                Some(swap_chain) => swap_chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             // Leonida: Alt+Enter is the window's (borderless fullscreen, leonida-hle's lifecycle.rs), not DXGI's: its
             // exclusive fullscreen left the picture frozen, as nothing here makes the buffers again for it. Asked of
             // the factory that made the swap chain, as DXGI wants.

@@ -1032,7 +1032,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
             done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
             // Frame generation's inputs from a stretched upscale as well (a DLSS one notes them itself): the
             // title's depth, motion vectors and jitter are the same whoever makes the output.
-            if done && crate::fg::active() {
+            if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
                 let colour = unsafe { from.GetDesc() };
                 crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);

@@ -2450,7 +2450,7 @@ impl State {
         // (`crate::fg::gbuffer`). The pass is the one with four or more targets, one of them two 16-bit floats
         // (DXGI format 34), and a depth target of that size.
         const VELOCITY: u32 = 34;
-        if crate::fg::active() && views.len() >= 4 && self.depth != 0 {
+        if crate::fg::collecting() && views.len() >= 4 && self.depth != 0 {
             let velocity = (0..views.len().min(8)).find(|&i| formats[i] == VELOCITY && titles[i] != 0);
             if let (Some(i), Some((depth, _))) = (velocity, dsv.as_ref())
                 && let Some(motion) = views[i].0
