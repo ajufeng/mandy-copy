@@ -127,6 +127,7 @@ impl WaveState {
                 u32_ty,
                 VarDecorations {
                     builtin: Some(BuiltIn::SubgroupLocalInvocationId),
+                    flat: self.stage == ShaderStage::Fragment,
                     ..Default::default()
                 },
                 Some("gl_SubgroupInvocationID"),

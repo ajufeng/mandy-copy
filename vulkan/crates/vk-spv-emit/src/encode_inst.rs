@@ -728,6 +728,48 @@ impl<'a> Encoder<'a> {
                 self.append_image_operands(operands, &mut ops)?;
                 emit_inst(&mut self.sec_funcs, op::IMAGE_SAMPLE_EXPLICIT_LOD, &ops);
             }
+            Op::ImageSampleDrefImplicitLod {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            } => {
+                let (rt, rid) = self.res_ty_and_id(inst)?;
+                let mut ops = vec![
+                    rt,
+                    rid,
+                    self.spv_val(*sampled_image)?,
+                    self.spv_val(*coord)?,
+                    self.spv_val(*dref)?,
+                ];
+                self.append_image_operands(operands, &mut ops)?;
+                emit_inst(
+                    &mut self.sec_funcs,
+                    op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                    &ops,
+                );
+            }
+            Op::ImageSampleDrefExplicitLod {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            } => {
+                let (rt, rid) = self.res_ty_and_id(inst)?;
+                let mut ops = vec![
+                    rt,
+                    rid,
+                    self.spv_val(*sampled_image)?,
+                    self.spv_val(*coord)?,
+                    self.spv_val(*dref)?,
+                ];
+                self.append_image_operands(operands, &mut ops)?;
+                emit_inst(
+                    &mut self.sec_funcs,
+                    op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                    &ops,
+                );
+            }
             Op::ImageFetch {
                 image,
                 coord,
@@ -804,6 +846,23 @@ impl<'a> Encoder<'a> {
                 ];
                 self.append_image_operands(operands, &mut ops)?;
                 emit_inst(&mut self.sec_funcs, op::IMAGE_GATHER, &ops);
+            }
+            Op::ImageDrefGather {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            } => {
+                let (rt, rid) = self.res_ty_and_id(inst)?;
+                let mut ops = vec![
+                    rt,
+                    rid,
+                    self.spv_val(*sampled_image)?,
+                    self.spv_val(*coord)?,
+                    self.spv_val(*dref)?,
+                ];
+                self.append_image_operands(operands, &mut ops)?;
+                emit_inst(&mut self.sec_funcs, op::IMAGE_DREF_GATHER, &ops);
             }
 
             Op::SetMeshOutputsEXT {

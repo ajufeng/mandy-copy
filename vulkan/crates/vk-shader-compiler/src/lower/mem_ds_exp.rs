@@ -14,6 +14,26 @@ use crate::error::CompileError;
 use crate::wave::WaveOps;
 
 pub(crate) fn lower_ds(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
+    if ctx.key.stage == ShaderStage::Geometry
+        && matches!(
+            inst.opcode,
+            Opcode::DsReadB32
+                | Opcode::DsReadB64
+                | Opcode::DsReadB96
+                | Opcode::DsReadB128
+                | Opcode::DsRead2B32
+                | Opcode::DsRead2st64B32
+                | Opcode::DsWriteB32
+                | Opcode::DsWriteB64
+                | Opcode::DsWriteB96
+                | Opcode::DsWriteB128
+                | Opcode::DsWrite2B32
+                | Opcode::DsWrite2st64B32
+        )
+    {
+        return super::gs_io::lower_gs_ds(ctx, inst);
+    }
+
     let off16 = inst.src[3].imm_i32().unwrap_or(0) as u16;
     let c2 = ctx.b.const_u32(2);
 
@@ -362,15 +382,20 @@ pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<()
                     ctx.b.composite_construct(out_ty, &ch)
                 }
             };
-            let active = ctx.read_active();
-            let wr = ctx.b.create_block(Some("exp_mrt_wr"));
-            let end = ctx.b.create_block(Some("exp_mrt_end"));
-            ctx.b.selection_merge(end, SelectionControl::None);
-            ctx.b.branch_cond(active, wr, end);
-            ctx.b.switch_to_block(wr);
-            ctx.b.store(out_var, val, MemoryAccess::NONE);
-            ctx.b.branch(end);
-            ctx.b.switch_to_block(end);
+            if !super::ps_io::record_ps_mrt_export(ctx, mrt, val, flags.vm) {
+                let active = ctx.read_active();
+                let wr = ctx.b.create_block(Some("exp_mrt_wr"));
+                let end = ctx.b.create_block(Some("exp_mrt_end"));
+                ctx.b.selection_merge(end, SelectionControl::None);
+                ctx.b.branch_cond(active, wr, end);
+                ctx.b.switch_to_block(wr);
+                ctx.b.store(out_var, val, MemoryAccess::NONE);
+                ctx.b.branch(end);
+                ctx.b.switch_to_block(end);
+                if flags.vm && ctx.ps_analysis.has_vm_export {
+                    super::ps_io::record_ps_vm_export(ctx);
+                }
+            }
         }
         ExportTargetKind::Mrtz if ctx.key.stage == ShaderStage::Fragment => {
             let z_var = ctx.abi.ensure_frag_depth_output(&mut ctx.b);
@@ -385,19 +410,12 @@ pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<()
             ctx.b.store(z_var, z, MemoryAccess::NONE);
             ctx.b.branch(end);
             ctx.b.switch_to_block(end);
+            if flags.vm && ctx.ps_analysis.has_vm_export {
+                super::ps_io::record_ps_vm_export(ctx);
+            }
         }
         ExportTargetKind::Null if ctx.key.stage == ShaderStage::Fragment && flags.vm => {
-            let active = ctx.read_active();
-            let bool_ty = ctx.b.ty_bool();
-            let inactive = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(active));
-            let dem_blk = ctx.b.create_block(Some("exp_null_demote"));
-            let cont_blk = ctx.b.create_block(Some("exp_null_cont"));
-            ctx.b.selection_merge(cont_blk, SelectionControl::None);
-            ctx.b.branch_cond(inactive, dem_blk, cont_blk);
-            ctx.b.switch_to_block(dem_blk);
-            ctx.b.demote_to_helper();
-            ctx.b.branch(cont_blk);
-            ctx.b.switch_to_block(cont_blk);
+            super::ps_io::record_ps_vm_export(ctx);
         }
         ExportTargetKind::Pos(0) if ctx.key.stage == ShaderStage::Vertex => {
             let pos_var = ctx.abi.ensure_pos_output(&mut ctx.b);

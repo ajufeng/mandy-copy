@@ -251,6 +251,29 @@ pub(crate) fn remap_op_operands(op: &mut Op, subst: &FxHashMap<ValueId, ValueId>
             sub(coord);
             remap_image_operands(operands, subst);
         }
+        Op::ImageSampleDrefImplicitLod {
+            sampled_image,
+            coord,
+            dref,
+            operands,
+        }
+        | Op::ImageSampleDrefExplicitLod {
+            sampled_image,
+            coord,
+            dref,
+            operands,
+        }
+        | Op::ImageDrefGather {
+            sampled_image,
+            coord,
+            dref,
+            operands,
+        } => {
+            sub(sampled_image);
+            sub(coord);
+            sub(dref);
+            remap_image_operands(operands, subst);
+        }
         Op::ImageFetch {
             image,
             coord,

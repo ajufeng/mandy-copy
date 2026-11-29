@@ -154,6 +154,120 @@ impl ShaderAbi {
         (var, elem_ty)
     }
 
+    /// Lazily declares a sampled image alias for `binding` (`0`, `3`, `5`, `6`) with sampled type
+    /// class `cls` (`0` = `f32`, `1` = `u32`, `2` = `i32`). Float (`cls == 0`) reuses the base
+    /// binding array from [`Self::ensure_bindless_binding`].
+    pub fn ensure_bindless_sampled_typed(
+        &mut self,
+        b: &mut IrBuilder,
+        binding: u32,
+        cls: u8,
+    ) -> (ValueId, TypeId) {
+        if cls == 0 || matches!(binding, 20..=25) {
+            return self.ensure_bindless_binding(b, binding);
+        }
+        if let Some(&cached) = self.bindless_typed_sampled.get(&(binding, cls)) {
+            return cached;
+        }
+        let sampled_type = match cls {
+            1 => b.ty_u32(),
+            2 => b.ty_i32(),
+            _ => b.ty_f32(),
+        };
+        let (dim, arrayed) = match binding {
+            3 => (ImageDim::Dim2D, true),
+            5 => (ImageDim::Dim1D, false),
+            6 => (ImageDim::Dim3D, false),
+            _ => (ImageDim::Dim2D, false),
+        };
+        let elem_ty = b.ty_image(ImageType {
+            sampled_type,
+            dim,
+            depth: 0,
+            arrayed,
+            multisampled: false,
+            sampled: 1,
+            format: ImageFormat::Unknown,
+        });
+        let rarr_ty = b.ty_runtime_array(elem_ty, None);
+        let tag = if cls == 1 { "u" } else { "i" };
+        let name = format!("bindless_b{binding}_{tag}");
+        let (_, var) = b.add_global(
+            StorageClass::UniformConstant,
+            rarr_ty,
+            VarDecorations {
+                descriptor_set: Some(0),
+                binding: Some(binding),
+                ..Default::default()
+            },
+            Some(&name),
+        );
+        self.bindless_typed_sampled.insert((binding, cls), (var, elem_ty));
+        (var, elem_ty)
+    }
+
+    /// Computes a pointer into a Bindless Set 0 descriptor array at `idx`, decorating the index
+    /// and `OpAccessChain` with `NonUniform` whenever `non_uniform` is set.
+    pub fn access_bindless_ptr(
+        &mut self,
+        b: &mut IrBuilder,
+        binding: u32,
+        cls: u8,
+        idx: ValueId,
+        non_uniform: bool,
+    ) -> (ValueId, TypeId) {
+        let (arr_var, elem_ty) = if cls > 0 && matches!(binding, 0 | 3 | 5 | 6) {
+            self.ensure_bindless_sampled_typed(b, binding, cls)
+        } else {
+            self.ensure_bindless_binding(b, binding)
+        };
+        let flags = if non_uniform {
+            b.set_inst_flags(idx, InstFlags::NON_UNIFORM);
+            InstFlags::NON_UNIFORM
+        } else {
+            InstFlags::NONE
+        };
+        let ptr_ty = b.ty_ptr(StorageClass::UniformConstant, elem_ty);
+        let ptr = b.access_chain(ptr_ty, arr_var, &[idx], flags);
+        (ptr, elem_ty)
+    }
+
+    /// Loads an image descriptor from Bindless Set 0 (`binding`, optional sampled type `cls`),
+    /// propagating `NonUniform` through index, `OpAccessChain`, and `OpLoad`.
+    pub fn load_bindless_image(
+        &mut self,
+        b: &mut IrBuilder,
+        binding: u32,
+        cls: u8,
+        idx: ValueId,
+        non_uniform: bool,
+    ) -> (ValueId, TypeId) {
+        let (ptr, img_ty) = self.access_bindless_ptr(b, binding, cls, idx, non_uniform);
+        let flags = if non_uniform {
+            InstFlags::NON_UNIFORM
+        } else {
+            InstFlags::NONE
+        };
+        let img = b.load(img_ty, ptr, MemoryAccess::NONE, flags);
+        (img, img_ty)
+    }
+
+    /// Loads a sampler descriptor from Bindless Set 0 Binding 1, propagating `NonUniform`.
+    pub fn load_bindless_sampler(
+        &mut self,
+        b: &mut IrBuilder,
+        idx: ValueId,
+        non_uniform: bool,
+    ) -> ValueId {
+        let (ptr, smp_ty) = self.access_bindless_ptr(b, 1, 0, idx, non_uniform);
+        let flags = if non_uniform {
+            InstFlags::NON_UNIFORM
+        } else {
+            InstFlags::NONE
+        };
+        b.load(smp_ty, ptr, MemoryAccess::NONE, flags)
+    }
+
     /// Lazily declares the `Workgroup u32` alive flag used by `ScheduleMode::BarrierRounds` /
     /// `Wave64EmulateRounds` for uniform workgroup termination.
     pub fn ensure_wg_any_alive(&mut self, b: &mut IrBuilder) -> ValueId {

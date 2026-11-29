@@ -282,6 +282,38 @@ pub(crate) fn step_single_lane(
             Ok(())
         }
 
+        spv::op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        | spv::op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        | spv::op::IMAGE_DREF_GATHER => {
+            let res_ty = ops[0];
+            let res_id = ops[1];
+            let simg = resolve_operand(inv, ops[2], const_cache, module)?;
+            let coord = resolve_operand(inv, ops[3], const_cache, module)?;
+            let dref_v = resolve_operand(inv, ops[4], const_cache, module)?;
+            let is_gather = opcode == spv::op::IMAGE_DREF_GATHER;
+            let val = if simg.is_poison() || coord.is_poison() || dref_v.is_poison() {
+                module.poison_for_type(res_ty)
+            } else if let Value::SampledImage(iref, _) = simg {
+                let dref = dref_v.as_f32().unwrap_or(0.0);
+                let (dim, arrayed) = image_dim_and_arrayed(module, iref.image_ty);
+                let cmp = match mem.images.get(&(iref.set, iref.binding, iref.array_idx)) {
+                    Some(img) => img.sample_dref_nearest(extract_fcoord(&coord), dim, arrayed, dref),
+                    None => 0.0,
+                };
+                if is_gather {
+                    Value::Composite(vec![Value::F32(cmp); 4])
+                } else {
+                    Value::F32(cmp)
+                }
+            } else {
+                module.poison_for_type(res_ty)
+            };
+            let frame = inv.call_stack.last_mut().unwrap();
+            frame.values.insert(res_id, val);
+            frame.inst_idx += 1;
+            Ok(())
+        }
+
         spv::op::IMAGE_FETCH | spv::op::IMAGE_READ => {
             let res_ty = ops[0];
             let res_id = ops[1];

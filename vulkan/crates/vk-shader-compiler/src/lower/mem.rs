@@ -10,6 +10,7 @@ use vk_spv_ir::{InstFlags, MemoryAccess, Op, Scope, SelectionControl, ValueId};
 
 use super::LowerCtx;
 use super::mem_ds_exp::{emit_atomic_u32, lower_ds, lower_exp};
+use super::mem_format::{BufAddrCtx, is_formatted_buffer_op, lower_formatted_buffer};
 use crate::error::CompileError;
 
 /// Dispatches `SMEM`, `FLAT`/`GLOBAL`/`SCRATCH`, `MUBUF`/`MTBUF`, `DS`, and `EXP`.
@@ -32,7 +33,7 @@ pub fn lower_mem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compi
 // BDA 64-bit PhysicalStorageBuffer helpers (lowered by Pass 2 `lower_addr64`)
 // ---------------------------------------------------------------------------
 
-fn build_bda_u64(
+pub(crate) fn build_bda_u64(
     ctx: &mut LowerCtx<'_>,
     base_lo: ValueId,
     base_hi: ValueId,
@@ -110,7 +111,7 @@ fn address_guard_ok(ctx: &mut LowerCtx<'_>, addr_u64: ValueId) -> ValueId {
         .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(non_null, in_canon))
 }
 
-fn psb_load_u32(
+pub(crate) fn psb_load_u32(
     ctx: &mut LowerCtx<'_>,
     addr_u64: ValueId,
     guard: Option<ValueId>,
@@ -159,7 +160,7 @@ fn psb_load_u32(
     }
 }
 
-fn psb_store_u32(
+pub(crate) fn psb_store_u32(
     ctx: &mut LowerCtx<'_>,
     addr_u64: ValueId,
     val: ValueId,
@@ -205,7 +206,7 @@ fn psb_store_u32(
     }
 }
 
-fn combine_addr_guard(
+pub(crate) fn combine_addr_guard(
     ctx: &mut LowerCtx<'_>,
     addr_u64: ValueId,
     extra: Option<ValueId>,
@@ -224,7 +225,7 @@ fn combine_addr_guard(
     }
 }
 
-fn addr_plus_u64(ctx: &mut LowerCtx<'_>, base: ValueId, byte_delta: u64) -> ValueId {
+pub(crate) fn addr_plus_u64(ctx: &mut LowerCtx<'_>, base: ValueId, byte_delta: u64) -> ValueId {
     if byte_delta == 0 {
         base
     } else {
@@ -650,6 +651,18 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
     let total_bytes64 = ctx.b.select(stride_zero, w2_64, rec_x_stride64);
 
     let base_addr = build_bda_u64(ctx, w0, base_hi, off64);
+
+    if is_formatted_buffer_op(inst.opcode) {
+        let buf_ctx = BufAddrCtx {
+            w3,
+            off64,
+            total_bytes64,
+            base_addr,
+            act_buf,
+            glc_dlc,
+        };
+        return lower_formatted_buffer(ctx, inst, &buf_ctx);
+    }
 
     match inst.opcode {
         Opcode::BufferLoadDword

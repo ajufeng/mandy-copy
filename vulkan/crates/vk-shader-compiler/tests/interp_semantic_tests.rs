@@ -680,13 +680,18 @@ fn interp_dpp16_mesh_ext_and_explicit_rejections() {
     assert_eq!(mo.primitive_indices.get(&2), Some(&vec![0, 0, 0]));
     assert_eq!(mo.cull_primitive.get(&2), Some(&true));
 
-    // Part C: Explicit rejection of formatted buffer loads & unresolved s_setpc_b64.
+    // Part C: Formatted buffer now compiles cleanly (zero Int64), while s_trap & unresolved s_setpc_b64 reject explicitly.
     let (_, fmt_dec) = decode_asm(
         "buffer_load_format_x v1, v0, s[0:3], 0 offen\ns_endpgm\n",
         DecodeWave::Wave32,
     );
-    let fmt_err = compile_program(&fmt_dec, &dpp_key).expect_err("formatted buffer must reject");
-    assert!(matches!(fmt_err, CompileError::UnsupportedOpcode { .. }));
+    let fmt_out = compile_program(&fmt_dec, &dpp_key).expect("formatted buffer must compile in M2");
+    assert!(!fmt_out.manifest.uses_int64);
+    common::validate_spirv(&fmt_out.spirv, "formatted_buf_m2");
+
+    let (_, trap_dec) = decode_asm("s_trap 0\ns_endpgm\n", DecodeWave::Wave32);
+    let trap_err = compile_program(&trap_dec, &dpp_key).expect_err("s_trap must reject");
+    assert!(matches!(trap_err, CompileError::UnsupportedOpcode { .. }));
 
     let (_, setpc_dec) = decode_asm("s_setpc_b64 s[0:1]\n", DecodeWave::Wave32);
     let setpc_err = compile_program(&setpc_dec, &dpp_key).expect_err("unresolved s_setpc_b64 must reject");

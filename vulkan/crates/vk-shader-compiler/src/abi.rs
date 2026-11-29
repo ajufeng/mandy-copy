@@ -7,15 +7,17 @@
 use rustc_hash::FxHashMap;
 use vk_rdna_decode::{
     ComponentType, DB_DEPTH_BEFORE_SHADER, DB_DEPTH_STENCIL_EXPORT_MASK, ProgramHeader,
+    PsInputRecord,
 };
 use vk_spv_ir::{
-    BuiltIn, ExecutionMode, InstFlags, IrBuilder, MemoryAccess,
+    BuiltIn, ExecutionMode, FuncId, InstFlags, IrBuilder, MemoryAccess,
     PushConstantTier, SelectionControl, ShaderStage, SpecializationKey,
     StorageClass, StructMember, TypeId, ValueId, VarDecorations, WaveSize,
 };
 
 use crate::cfg::CfgAnalysis;
 use crate::error::CompileError;
+use crate::stage_link::StageLinkMap;
 
 /// Hardware/container metadata extracted from [`ProgramHeader`] or synthesized from [`SpecializationKey`].
 #[derive(Clone, Debug)]
@@ -30,6 +32,10 @@ pub struct ProgramMeta {
     pub max_primitives: u32,
     pub mesh_topology: u8,
     pub osg1_targets: Vec<(u32, ComponentType, u8)>,
+    pub ps_inputs: Vec<PsInputRecord>,
+    pub gs_inputs: Vec<(u8, u32)>,
+    pub gs_outputs: Vec<(u8, u32)>,
+    pub stage_link: Option<StageLinkMap>,
 }
 
 impl ProgramMeta {
@@ -53,6 +59,10 @@ impl ProgramMeta {
             max_primitives: 64,
             mesh_topology: 2, // Triangles
             osg1_targets: Vec::new(),
+            ps_inputs: Vec::new(),
+            gs_inputs: Vec::new(),
+            gs_outputs: Vec::new(),
+            stage_link: None,
         }
     }
 
@@ -73,6 +83,16 @@ impl ProgramMeta {
             }
         }
         osg1_targets.sort_by_key(|t| t.0);
+        let gs_inputs: Vec<(u8, u32)> = header
+            .isg1
+            .iter()
+            .map(|e| (e.register as u8, e.system_value))
+            .collect();
+        let gs_outputs: Vec<(u8, u32)> = header
+            .osg1
+            .iter()
+            .map(|e| (e.register as u8, e.system_value))
+            .collect();
         Self {
             stage: key.stage,
             wave_size: key.program_wave,
@@ -84,6 +104,10 @@ impl ProgramMeta {
             max_primitives: header.max_primitives.max(1),
             mesh_topology: header.mesh_topology,
             osg1_targets,
+            ps_inputs: header.ps_inputs.clone(),
+            gs_inputs,
+            gs_outputs,
+            stage_link: None,
         }
     }
 
@@ -143,6 +167,21 @@ pub struct ShaderAbi {
     pub wg_any_alive: Option<ValueId>,
     // Lazy Bindless Set 0 (`0..=29`) cache keyed by binding index
     pub bindless_vars: FxHashMap<u32, (ValueId, TypeId)>,
+    // Typed sampled image aliases keyed by `(binding, cls)` where `cls`: 0=float, 1=uint, 2=sint.
+    pub bindless_typed_sampled: FxHashMap<(u32, u8), (ValueId, TypeId)>,
+    // Outlined `%desc_lookup_fn` `(func_id, ret_ty)` for Set 0 Binding 2 open-addressed hash table.
+    pub desc_lookup_fn: Option<(FuncId, TypeId)>,
+    // Lazy Private 512-bit format classification mask tables `(uint_mask_var, sint_mask_var)`.
+    pub fmt_int_mask_vars: Option<(ValueId, ValueId)>,
+    // Lazy formatted buffer decode/encode helper functions & Private tables.
+    pub fmt_desc_tab_var: Option<ValueId>,
+    pub fmt_enc_tab_var: Option<ValueId>,
+    pub fmt_size_tab_var: Option<ValueId>,
+    pub fmt_norm_rep_lo_var: Option<ValueId>,
+    pub fmt_norm_rep_hi_var: Option<ValueId>,
+    pub fmt_norm_fn: Option<FuncId>,
+    pub fmt_dec_fn: Option<FuncId>,
+    pub fmt_enc_fn: Option<FuncId>,
 }
 
 impl ShaderAbi {
@@ -252,6 +291,17 @@ impl ShaderAbi {
             ms_vtx_pos_out: None,
             wg_any_alive: None,
             bindless_vars: FxHashMap::default(),
+            bindless_typed_sampled: FxHashMap::default(),
+            desc_lookup_fn: None,
+            fmt_int_mask_vars: None,
+            fmt_desc_tab_var: None,
+            fmt_enc_tab_var: None,
+            fmt_size_tab_var: None,
+            fmt_norm_rep_lo_var: None,
+            fmt_norm_rep_hi_var: None,
+            fmt_norm_fn: None,
+            fmt_dec_fn: None,
+            fmt_enc_fn: None,
         };
 
         abi.init_stage_globals(b, key)?;
@@ -706,12 +756,17 @@ impl ShaderAbi {
         var
     }
 
-    /// Lazily declares VS `Location param` `vec4<f32>` output.
+    /// Lazily declares VS `Location param` `vec4<f32>` output (mapped via `StageLinkMap` if present).
     pub fn ensure_param_output(&mut self, b: &mut IrBuilder, param: u8) -> ValueId {
         let idx = usize::from(param & 31);
         if let Some(v) = self.param_outputs[idx] {
             return v;
         }
+        let loc = self
+            .meta
+            .stage_link
+            .as_ref()
+            .map_or(idx as u32, |l| l.producer_location(param & 31));
         let f32_ty = b.ty_f32();
         let v4f32_ty = b.ty_vec(f32_ty, 4);
         let name = format!("out_param{idx}");
@@ -719,7 +774,7 @@ impl ShaderAbi {
             StorageClass::Output,
             v4f32_ty,
             VarDecorations {
-                location: Some(idx as u32),
+                location: Some(loc),
                 ..Default::default()
             },
             Some(&name),

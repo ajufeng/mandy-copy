@@ -219,6 +219,38 @@ impl ImageData {
         self.read_texel_typed([x, y, z, 0], result_ty_id, result_ty, module)
     }
 
+    pub fn sample_dref_nearest(
+        &self,
+        uv: [f32; 4],
+        dim: u32,
+        arrayed: bool,
+        dref: f32,
+    ) -> f32 {
+        let clamp_coord = |c: f32, max: u32| -> i32 {
+            let scaled = (c * max as f32).floor() as i32;
+            scaled.clamp(0, max.saturating_sub(1) as i32)
+        };
+        let x = clamp_coord(uv[0], self.width);
+        let y = if dim >= 1 {
+            clamp_coord(uv[1], self.height)
+        } else {
+            0
+        };
+        let z = if dim == 2 {
+            clamp_coord(uv[2], self.depth_or_layers)
+        } else if arrayed {
+            let layer_idx = if dim == 0 { uv[1] } else { uv[2] };
+            (layer_idx.round() as i32).clamp(0, self.depth_or_layers.saturating_sub(1) as i32)
+        } else {
+            0
+        };
+        let Some(idx) = self.texel_index([x, y, z, 0]) else {
+            return 0.0;
+        };
+        let depth = f32::from_bits(self.texels[idx][0] as u32);
+        if dref <= depth { 1.0 } else { 0.0 }
+    }
+
     pub fn atomic_rmw_u64(
         &mut self,
         coord: [i32; 4],

@@ -51,8 +51,11 @@ fn result_id_index(opcode: u16) -> Option<usize> {
         | op::SAMPLED_IMAGE
         | op::IMAGE_SAMPLE_IMPLICIT_LOD
         | op::IMAGE_SAMPLE_EXPLICIT_LOD
+        | op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        | op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD
         | op::IMAGE_FETCH
         | op::IMAGE_GATHER
+        | op::IMAGE_DREF_GATHER
         | op::IMAGE_READ
         | op::IMAGE_QUERY_SIZE_LOD
         | op::IMAGE_QUERY_SIZE

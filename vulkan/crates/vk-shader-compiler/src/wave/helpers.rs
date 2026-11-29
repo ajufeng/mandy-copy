@@ -350,10 +350,23 @@ pub(crate) fn compute_dpp16_src_lane(
 }
 
 /// First running physical lane in the subgroup via `OpGroupNonUniformBallot(true)`.
+///
+/// Guards `BallotFindLSB` with `OpGroupNonUniformAny(true)` so all-helper fragment subgroups
+/// cleanly fall back to lane `0` instead of passing an undefined lane index to `Shuffle`.
 pub(crate) fn emit_subgroup_first_running_lane(b: &mut IrBuilder) -> ValueId {
     let u32_ty = b.ty_u32();
+    let bool_ty = b.ty_bool();
     let v4u32_ty = b.ty_vec(u32_ty, 4);
     let c_true = b.const_bool(true);
+    let c0 = b.const_u32(0);
+    let any_run = b.emit_val(
+        bool_ty,
+        InstFlags::NONE,
+        Op::GroupNonUniformAny {
+            scope: Scope::Subgroup,
+            pred: c_true,
+        },
+    );
     let bal = b.emit_val(
         v4u32_ty,
         InstFlags::NONE,
@@ -362,14 +375,15 @@ pub(crate) fn emit_subgroup_first_running_lane(b: &mut IrBuilder) -> ValueId {
             pred: c_true,
         },
     );
-    b.emit_val(
+    let lsb = b.emit_val(
         u32_ty,
         InstFlags::NONE,
         Op::GroupNonUniformBallotFindLSB {
             scope: Scope::Subgroup,
             value: bal,
         },
-    )
+    );
+    b.select(any_run, lsb, c0)
 }
 
 /// RDNA2 32-lane-half forward scatter (`ds_permute_b32`) using subgroup shuffles.

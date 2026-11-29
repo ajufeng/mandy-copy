@@ -21,6 +21,9 @@ mod cfg_struct;
 pub mod error;
 pub mod lower;
 pub mod passes;
+pub mod specialize;
+mod specialize_depth;
+pub mod stage_link;
 pub mod wave;
 
 use vk_rdna_decode::{
@@ -35,6 +38,7 @@ use vk_spv_ir::{
 
 pub use abi::ProgramMeta;
 pub use error::CompileError;
+pub use stage_link::{F16_HALF_TOP, StageLinkEntry, StageLinkMap, compute_stage_link_map};
 
 /// Metadata summary describing the compiled SPIR-V shader artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +83,31 @@ pub fn compile_program_with_header(
 ) -> Result<CompiledShader, CompileError> {
     let cfg = cfg::CfgAnalysis::build(program, key)?;
     let meta = ProgramMeta::from_header(header, key, &cfg);
+    compile_internal(program, &cfg, meta, key)
+}
+
+/// Compiles a decoded RDNA2 program with a cross-stage [`StageLinkMap`].
+pub fn compile_program_with_link_map(
+    program: &DecodedProgram,
+    key: &SpecializationKey,
+    link_map: StageLinkMap,
+) -> Result<CompiledShader, CompileError> {
+    let cfg = cfg::CfgAnalysis::build(program, key)?;
+    let mut meta = ProgramMeta::from_key_and_cfg(key, &cfg);
+    meta.stage_link = Some(link_map);
+    compile_internal(program, &cfg, meta, key)
+}
+
+/// Compiles a decoded RDNA2 program with both a [`ProgramHeader`] and cross-stage [`StageLinkMap`].
+pub fn compile_program_with_header_and_link_map(
+    program: &DecodedProgram,
+    header: &ProgramHeader<'_>,
+    key: &SpecializationKey,
+    link_map: StageLinkMap,
+) -> Result<CompiledShader, CompileError> {
+    let cfg = cfg::CfgAnalysis::build(program, key)?;
+    let mut meta = ProgramMeta::from_header(header, key, &cfg);
+    meta.stage_link = Some(link_map);
     compile_internal(program, &cfg, meta, key)
 }
 
@@ -179,11 +208,18 @@ fn compile_internal(
     let mut ctx = lower::LowerCtx::new(program, cfg, key, meta)?;
     ctx.lower_program()?;
     let has_coherent_mem_op = ctx.has_coherent_mem_op;
-    let uses_tail_ubo = ctx.abi.tail_ubo.is_some();
     let mut module = ctx.b.finish();
+
+    // Stage 3.5: Native IR specializations (OMSetSampleMaskX, D24/D16 OpSpecConstant, --hdr-clamp, --nan-scrub).
+    specialize::run_specializations(&mut module, key)?;
 
     // Stage 4: Mandatory ordered IR passes (vmm_coherency -> lower_addr64 -> peephole_dce).
     let pass_summary = passes::run_all_passes(&mut module, key, has_coherent_mem_op);
+    let uses_tail_ubo = module.globals.iter().any(|g| {
+        g.storage_class == vk_spv_ir::StorageClass::Uniform
+            && g.decorations.descriptor_set == Some(1)
+            && g.decorations.binding == Some(0)
+    });
 
     // Stage 5: Mandatory IR structural, dominance, uniform-CF, and type verification.
     verify_module(&module)?;

@@ -580,7 +580,7 @@ fn collect_inst_caps(
                     .insert(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
             }
         }
-        Op::ImageGather { operands, .. } => {
+        Op::ImageGather { operands, .. } | Op::ImageDrefGather { operands, .. } => {
             if operands.offset.is_some() {
                 meta.capabilities.insert(cap::IMAGE_GATHER_EXTENDED);
             }

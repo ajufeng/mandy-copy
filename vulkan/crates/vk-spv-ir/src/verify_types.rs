@@ -839,7 +839,9 @@ pub(crate) fn verify_inst_types_and_contracts(
             }
         }
 
-        Op::ImageSampleImplicitLod { operands, .. } => {
+        Op::ImageSampleImplicitLod { operands, .. }
+        | Op::ImageSampleDrefImplicitLod { operands, .. } => {
+            let _ = require_res()?;
             if module.stage != ShaderStage::Fragment {
                 return Err(VerifyError::ContractViolation {
                     func: func.id,
@@ -905,8 +907,10 @@ pub(crate) fn verify_inst_types_and_contracts(
         }
 
         Op::ImageSampleExplicitLod { operands, .. }
+        | Op::ImageSampleDrefExplicitLod { operands, .. }
         | Op::ImageFetch { operands, .. }
-        | Op::ImageGather { operands, .. } => {
+        | Op::ImageGather { operands, .. }
+        | Op::ImageDrefGather { operands, .. } => {
             let _ = require_res()?;
             if operands.uses_vulkan_memory_model() && module.memory_model != MemoryModel::Vulkan {
                 return Err(VerifyError::ContractViolation {

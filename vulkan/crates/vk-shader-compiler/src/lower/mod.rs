@@ -1,8 +1,20 @@
 //! Stage 3 — Typed SSA lowering driver (`LowerCtx`), register file, operand helpers,
 //! `ValuMods`, structured CFG emission, and dispatch into `scalar`, `valu`, and `mem`.
 
+pub mod bvh;
+mod bvh_rtz;
+mod gs_io;
 pub mod mem;
 mod mem_ds_exp;
+mod mem_format;
+mod mem_format_fns;
+mod mem_format_tables;
+pub mod mimg;
+mod mimg_atomic;
+mod mimg_coords;
+mod mimg_desc;
+mod mimg_sample;
+pub mod ps_io;
 mod regfile;
 mod rounds;
 pub mod scalar;
@@ -11,6 +23,7 @@ pub mod valu;
 mod valu_cmp;
 mod valu_helpers;
 mod valu_int;
+pub mod vintrp;
 
 use rustc_hash::FxHashMap;
 use vk_rdna_decode::{
@@ -56,6 +69,12 @@ pub struct LowerCtx<'a> {
     pub dpp_write_en: Option<ValueId>,
     /// Tracks whether any `s_barrier` or workgroup barrier was emitted.
     pub has_barrier: bool,
+    /// Pre-lowering Fragment shader analysis (`PerVertexKHR`, `Flat`, `vm`/`col` latches).
+    pub ps_analysis: ps_io::PsAnalysis,
+    /// Runtime Fragment shader state (inputs, barycentrics, `vm`/`col` export latches).
+    pub ps_state: ps_io::PsRuntimeState,
+    /// Runtime Geometry shader state (`%gs_stage`, `%gs_emitted`, input/output vars).
+    pub gs_state: gs_io::GsRuntimeState,
     /// Backing `StorageClass::Function` locals allocated lazily for cross-block registers.
     sgpr_vars: Vec<Option<ValueId>>,
     vgpr_vars: Vec<Option<ValueId>>,
@@ -84,9 +103,13 @@ impl<'a> LowerCtx<'a> {
         abi_meta: crate::abi::ProgramMeta,
     ) -> Result<Self, CompileError> {
         let mut b = IrBuilder::new(key.stage, "main");
+        let ps_analysis = ps_io::PsAnalysis::analyze(program, &abi_meta, key);
         let abi = ShaderAbi::init(&mut b, abi_meta, key, cfg)?;
         let wave = WaveLowering::from_mode(key.wave_mode);
-        let wave_state = WaveState::init(&mut b, &abi, key)?;
+        let mut wave_state = WaveState::init(&mut b, &abi, key)?;
+        if ps_analysis.has_vm_export {
+            wave_state.uses_demote = true;
+        }
 
         let u32_ty = b.ty_u32();
         let bool_ty = b.ty_bool();
@@ -109,6 +132,9 @@ impl<'a> LowerCtx<'a> {
             has_mem_write: false,
             dpp_write_en: None,
             has_barrier: cfg.has_barrier,
+            ps_analysis,
+            ps_state: ps_io::PsRuntimeState::default(),
+            gs_state: gs_io::GsRuntimeState::default(),
             sgpr_vars: vec![None; NUM_SGPRS],
             vgpr_vars: vec![None; NUM_VGPRS],
             ttmp_vars: [None; 16],
@@ -156,6 +182,8 @@ impl<'a> LowerCtx<'a> {
         if self.b.module().func(self.b.current_func()).block(cur).terminator.is_none() {
             if self.key.stage == ShaderStage::Mesh {
                 self.abi.emit_mesh_epilogue(&mut self.b);
+            } else if self.key.stage == ShaderStage::Fragment {
+                ps_io::emit_ps_epilogue(self);
             }
             self.b.ret();
         }
@@ -243,19 +271,7 @@ impl<'a> LowerCtx<'a> {
                     let val = self.abi.load_pc_dword(&mut self.b, r as u32);
                     self.write_sgpr(r as u8, val);
                 }
-                if let Some(fc_var) = self.abi.frag_coord {
-                    let f32_ty = self.b.ty_f32();
-                    let u32_ty = self.b.ty_u32();
-                    let v4f32_ty = self.b.ty_vec(f32_ty, 4);
-                    let fc = self.b.load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE);
-                    for c in 0..4u8 {
-                        if u16::from(c) < self.cfg.max_vgpr {
-                            let comp = self.b.composite_extract(f32_ty, fc, &[u32::from(c)]);
-                            let bits = self.b.bitcast(u32_ty, comp);
-                            self.write_vgpr_raw(c, bits);
-                        }
-                    }
-                }
+                ps_io::emit_ps_prologue(self);
             }
             ShaderStage::Vertex => {
                 for r in 0..pc_init_count {
@@ -288,6 +304,7 @@ impl<'a> LowerCtx<'a> {
                     let val = self.abi.load_pc_dword(&mut self.b, r as u32);
                     self.write_sgpr(r as u8, val);
                 }
+                gs_io::emit_gs_prologue(self);
             }
         }
     }
@@ -312,6 +329,8 @@ impl<'a> LowerCtx<'a> {
                         CfgTerm::EndPgm => {
                             if self.key.stage == ShaderStage::Mesh {
                                 self.abi.emit_mesh_epilogue(&mut self.b);
+                            } else if self.key.stage == ShaderStage::Fragment {
+                                ps_io::emit_ps_epilogue(self);
                             }
                             self.b.ret();
                         }
@@ -550,12 +569,15 @@ impl<'a> LowerCtx<'a> {
         let range = self.cfg.blocks[bid].body_range.clone();
         for idx in range {
             let inst = self.program.insts[idx];
-            self.lower_inst(&inst)?;
+            self.lower_inst(&inst, idx)?;
         }
         Ok(())
     }
 
-    fn lower_inst(&mut self, inst: &MachineInst) -> Result<(), CompileError> {
+    fn lower_inst(&mut self, inst: &MachineInst, inst_idx: usize) -> Result<(), CompileError> {
+        if inst.encoding == Encoding::Vintrp || ps_io::is_interp_opcode(inst.opcode) {
+            return vintrp::lower_vintrp(self, inst, inst_idx);
+        }
         match inst.encoding {
             Encoding::Sop2 | Encoding::Sop1 | Encoding::Sopc | Encoding::Sopk | Encoding::Sopp => {
                 scalar::lower_scalar(self, inst)
@@ -574,6 +596,7 @@ impl<'a> LowerCtx<'a> {
             | Encoding::Mtbuf
             | Encoding::Ds
             | Encoding::Exp => mem::lower_mem(self, inst),
+            Encoding::Mimg => mimg::lower_mimg(self, inst),
             other => Err(CompileError::UnsupportedOpcode {
                 pc: inst.pc,
                 encoding: other,

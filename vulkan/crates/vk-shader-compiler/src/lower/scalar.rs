@@ -92,20 +92,10 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
 
                     ctx.b.switch_to_block(end_blk);
                 }
-            } else if ctx.key.stage == ShaderStage::Geometry && msg.msg_id == SendMsg::MSG_GS {
-                match msg.op {
-                    1 => {
-                        ctx.b.emit_void(InstFlags::NONE, Op::EndPrimitive);
-                    }
-                    2 => {
-                        ctx.b.emit_void(InstFlags::NONE, Op::EmitVertex);
-                    }
-                    3 => {
-                        ctx.b.emit_void(InstFlags::NONE, Op::EmitVertex);
-                        ctx.b.emit_void(InstFlags::NONE, Op::EndPrimitive);
-                    }
-                    _ => {}
-                }
+            } else if ctx.key.stage == ShaderStage::Geometry
+                && (msg.msg_id == SendMsg::MSG_GS || msg.msg_id == SendMsg::MSG_GS_DONE)
+            {
+                super::gs_io::lower_gs_sendmsg(ctx, msg);
             }
             Ok(())
         }

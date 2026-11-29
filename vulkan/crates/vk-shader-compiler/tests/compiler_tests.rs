@@ -684,10 +684,10 @@ fn test_error_paths_unsupported_opcode_and_lds_limit() {
     let bad_prog = DecodedProgram {
         insts: vec![MachineInst {
             pc: 0,
-            len_bytes: 8,
-            encoding: Encoding::Mimg,
-            opcode: Opcode::ImageSample,
-            dst: Operand::vgpr(0, 4),
+            len_bytes: 4,
+            encoding: Encoding::Sopp,
+            opcode: Opcode::STrap,
+            dst: Operand::NONE,
             dst2: Operand::NONE,
             src: [Operand::NONE; 4],
             aux: 0,
@@ -701,8 +701,8 @@ fn test_error_paths_unsupported_opcode_and_lds_limit() {
             err,
             CompileError::UnsupportedOpcode {
                 pc: 0,
-                encoding: Encoding::Mimg,
-                opcode: Opcode::ImageSample,
+                encoding: Encoding::Sopp,
+                opcode: Opcode::STrap,
             }
         ),
         "unexpected error variant: {err:?}"

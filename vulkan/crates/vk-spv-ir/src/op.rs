@@ -324,6 +324,18 @@ pub enum Op {
         coord: ValueId,
         operands: ImageOperands,
     },
+    ImageSampleDrefImplicitLod {
+        sampled_image: ValueId,
+        coord: ValueId,
+        dref: ValueId,
+        operands: ImageOperands,
+    },
+    ImageSampleDrefExplicitLod {
+        sampled_image: ValueId,
+        coord: ValueId,
+        dref: ValueId,
+        operands: ImageOperands,
+    },
     ImageFetch {
         image: ValueId,
         coord: ValueId,
@@ -363,6 +375,12 @@ pub enum Op {
         sampled_image: ValueId,
         coord: ValueId,
         component: ValueId,
+        operands: ImageOperands,
+    },
+    ImageDrefGather {
+        sampled_image: ValueId,
+        coord: ValueId,
+        dref: ValueId,
         operands: ImageOperands,
     },
 
@@ -451,7 +469,9 @@ impl Op {
     pub const fn is_implicit_lod_op(&self) -> bool {
         matches!(
             self,
-            Self::ImageSampleImplicitLod { .. } | Self::ImageQueryLod { .. }
+            Self::ImageSampleImplicitLod { .. }
+                | Self::ImageSampleDrefImplicitLod { .. }
+                | Self::ImageQueryLod { .. }
         )
     }
 
@@ -702,6 +722,29 @@ impl Op {
             } => {
                 f(*sampled_image);
                 f(*coord);
+                visit_img_ops(operands, &mut f);
+            }
+            Self::ImageSampleDrefImplicitLod {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            }
+            | Self::ImageSampleDrefExplicitLod {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            }
+            | Self::ImageDrefGather {
+                sampled_image,
+                coord,
+                dref,
+                operands,
+            } => {
+                f(*sampled_image);
+                f(*coord);
+                f(*dref);
                 visit_img_ops(operands, &mut f);
             }
             Self::ImageFetch {
