@@ -1,5 +1,49 @@
 //! Cross-platform OS Platform Abstraction Layer (PAL) for Windows and Native Linux x86-64
-//! (Wayland-only): 64 KiB aliased virtual memory (`memfd_create` / `VirtualAlloc2`),
-//! coherent write tracking (`UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` + `SIGSEGV` / `MEM_WRITE_WATCH` + VEH),
-//! wait-on-address & NT sync (`futex` + `/dev/ntsync` / `WakeByAddressAll`), guest x64 `GS:` TEB,
-//! and Wayland/PipeWire host I/O traits.
+//! (Wayland-only):
+//! - Unified 64 KiB aliased virtual memory ([`vmem`]: `memfd_create` + `mmap(MAP_SHARED | MAP_FIXED)`
+//!   on Linux; `VirtualAlloc2` / `CreateFileMappingW` / `MapViewOfFile3` on Windows).
+//! - Coherent page-write tracking ([`watch`]: `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` and
+//!   async-signal-safe `SIGSEGV(SA_SIGINFO | SA_ONSTACK)` on Linux; `MEM_WRITE_WATCH` and VEH on Windows).
+//! - Wait-on-address (`AtomicU64`) & NT synchronization ([`sync`]: raw `SYS_futex` + `/dev/ntsync`
+//!   with userspace fallback on Linux; `WaitOnAddress` / `WakeByAddressAll` on Windows).
+//! - Guest x64 `GS:` TEB / PEB layout and `ScopedGuestGs` ([`teb`]: `FSGSBASE` / `arch_prctl`).
+//! - Wayland-only window/input and PipeWire/WASAPI audio host traits ([`host_io`]).
+
+pub mod error;
+pub mod host_io;
+pub mod sync;
+pub mod teb;
+pub mod vmem;
+pub mod watch;
+
+pub use error::PalError;
+pub use host_io::{
+    AudioFormat, AudioSampleFormat, AudioSink, ChannelLayout, DisplaySurfaceKind, GamepadButtons,
+    GamepadState, HdrMetadata, HeadlessWindowHost, InputSource, MouseState, NullInputSource,
+    SilentAudioSink, WAYLAND_VK_INSTANCE_EXTENSIONS, WIN32_VK_INSTANCE_EXTENSIONS, WindowEvent,
+    WindowExtent, WindowHost,
+};
+pub use sync::{
+    MAX_WAIT_OBJECTS, NtSyncBackendKind, NtSyncDriver, NtSyncObject, NtWaitResult, WaitResult,
+    wait_on_address_u64, wake_by_address_all, wake_by_address_single,
+};
+pub use teb::{
+    GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, TEB_INLINE_TLS_SLOTS,
+};
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
+pub use teb::{ScopedGuestGs, active_gs_mechanism, read_gs_base};
+pub use vmem::{
+    HostVirtualMemory, MappedView, PAGE_GRANULARITY, PageProt, PlaceholderHandle, SectionBacking,
+    VirtualMemoryPal, map_section_shadow_view,
+};
+pub use watch::{
+    FaultCallback, HostPageProtectOps, WriteFaultAction, WriteWatchCapabilities, WriteWatchMode,
+    probe_write_watch_capabilities,
+};
+#[cfg(target_os = "linux")]
+pub use watch::{
+    PageRegion, PmScanArg, SigAltStackGuard, SigsegvGuard, UffdPagemapWatcher, UffdProbeReport,
+    decode_pagemap_regions_to_64k_pages, probe_uffd_pagemap_scan,
+};
+#[cfg(windows)]
+pub use watch::{WinVehGuard, WinWriteWatch};
