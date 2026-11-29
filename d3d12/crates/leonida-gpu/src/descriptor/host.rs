@@ -3546,8 +3546,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
-        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let reuse = *REUSE.get_or_init(|| crate::switch::on("LEONIDA_NULL_VIEW_SOURCE"));
+        let reuse = crate::toggled!("LEONIDA_NULL_VIEW_SOURCE", default = false);
         self.make_null_using(index, reuse);
     }
 
