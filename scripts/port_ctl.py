@@ -222,6 +222,7 @@ def summarize(line):
     keep = []
     for pattern in (r"\d+(?:\.\d+)? fps, \d+(?:\.\d+)? ms/frame", r"\(\S+ preparing", r"[\d.]+ on the GPU",
                     r"\d+ draws/frame", r"dropped \d+ without a host pipeline \(\d+ being made\)",
+                    r"dropped \d+ recorded draws or dispatches and \d+ indirect \(\d+ pipelines being made\)",
                     r"cpu [\d.]+% gpu \d+% busy ram \d+ MB"):
         mm = re.search(pattern, tail)
         if mm:
