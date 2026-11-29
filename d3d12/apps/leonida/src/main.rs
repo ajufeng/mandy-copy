@@ -186,6 +186,9 @@ fn main() -> Result<()> {
     agility::match_d3d12_core();
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     leonida::apply_settings_names();
+    // Before anything else can take the low address space shaders read by address.
+    #[cfg(windows)]
+    leonida_hle::reserve_upload_space();
     leonida_core::logging::init("info");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -28,6 +28,8 @@ pub use leonida_gpu::replay;
 
 #[cfg(windows)]
 pub use leonida_gpu::pipeline::known as known_pipelines;
+#[cfg(windows)]
+pub use leonida_gpu::reserve_upload_space;
 
 use leonida_loader::{ImportResolver, Provenance, Resolution};
 use leonida_pe::ImportSymbol;

@@ -40,24 +40,49 @@ fn wanted_now() -> u32 {
     std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.clamp(1, 6) - 1)
 }
 
+/// [`wanted_now`] for the environment's ray-tracing and override settings:
+/// frame generation starts alongside `LEONIDA_BVH_BUILDER=1` now that
+/// `memory.rs` and `upload.rs` keep arenas out of the low 37-bit window and
+/// never storm `VirtualAlloc2` when Streamline/NGX reserves low VA; setting
+/// `LEONIDA_FG_WITH_RT=0` still leaves frame generation off with ray tracing.
+fn wanted_for(asked: u32, rt: bool, fg_with_rt: Option<&str>) -> u32 {
+    if asked > 0 && rt && fg_with_rt.is_some_and(|v| v.trim() == "0") {
+        0
+    } else {
+        asked
+    }
+}
+
 /// [`wanted_now`] at the start: whether Streamline is started at all (its proxy swap chain is
 /// made once; with it, the amount and off/on change while running).
 pub(crate) fn wanted() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
         let n = wanted_now();
-        // Not together with the ray-tracing structure builder: each runs at about 15 frames a
-        // second alone and the two at 0.1 (11/26 r_rtE/F/G: from the moment Streamline has its
-        // first constants in the world, recording takes seconds a frame; Reflex off and no
-        // generated frames change nothing). `LEONIDA_FG_WITH_RT=1` starts it anyway.
         let rt = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
-        let forced = std::env::var_os("LEONIDA_FG_WITH_RT").is_some_and(|v| v == "1");
-        if n > 0 && rt && !forced {
-            tracing::warn!("frame generation: not started with ray tracing on (together they run at 0.1 frames a second); LEONIDA_FG_WITH_RT=1 starts it anyway");
-            return 0;
+        let fg_with_rt = std::env::var("LEONIDA_FG_WITH_RT").ok();
+        let chosen = wanted_for(n, rt, fg_with_rt.as_deref());
+        if n > 0 && chosen == 0 {
+            tracing::info!("frame generation: left off with ray tracing (LEONIDA_FG_WITH_RT=0)");
         }
-        n
+        chosen
     })
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::wanted_for;
+
+    #[test]
+    fn frame_generation_starts_with_ray_tracing_unless_explicitly_disabled() {
+        assert_eq!(wanted_for(0, true, None), 0);
+        assert_eq!(wanted_for(1, false, None), 1);
+        assert_eq!(wanted_for(1, true, None), 1);
+        assert_eq!(wanted_for(3, true, Some("1")), 3);
+        assert_eq!(wanted_for(1, true, Some("0")), 0);
+        assert_eq!(wanted_for(1, true, Some(" 0 ")), 0);
+        assert_eq!(wanted_for(2, false, Some("0")), 2);
+    }
 }
 
 /// `LEONIDA_FG_LIMIT_FPS=<n>`: Reflex holds the frames **shown** to n a second (its frame
