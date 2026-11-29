@@ -1,0 +1,283 @@
+//! Isolated `WaveLoweringMode::GraphicsPartition` wave lowering.
+//!
+//! Used for VS/PS/GS graphics shaders when the physical subgroup width is smaller than the
+//! program wave width (`S < W`, e.g. Wave64 graphics partitioned into 32-lane subgroups).
+//! Preserves exact `OpGroupNonUniformQuad*` fragment quad-local `ds_swizzle_b32` and safe
+//! fragment helper-lane handling (`OpIsHelperInvocationEXT` when demote is active).
+
+use vk_rdna_decode::DsSwizzleMode;
+use vk_spv_ir::{InstFlags, IrBuilder, Op, Scope, ShaderStage, ValueId, WaveSize};
+
+use super::{
+    ExecMaskOp, LaneMask, WaveOps, WaveState, combine_mask_word, compute_dpp16_src_lane,
+    compute_dpp8_src_lane, compute_swizzle_src_lane, emit_quad_local_swizzle,
+    emit_subgroup_bpermute32, emit_subgroup_first_running_lane, emit_subgroup_permute32,
+    extract_lane_bit,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsPartitionWave;
+
+impl WaveOps for GraphicsPartitionWave {
+    fn lane_id(&self, b: &mut IrBuilder, st: &mut WaveState) -> ValueId {
+        let sgl = st.load_subgroup_local_id(b);
+        let c31 = b.const_u32(31);
+        b.bitwise_and(sgl, c31)
+    }
+
+    fn active_exec_mask(&self, b: &mut IrBuilder, st: &mut WaveState, active: ValueId) -> LaneMask {
+        self.ballot(b, st, active)
+    }
+
+    fn ballot(&self, b: &mut IrBuilder, st: &mut WaveState, pred: ValueId) -> LaneMask {
+        let u32_ty = b.ty_u32();
+        let v4u32_ty = b.ty_vec(u32_ty, 4);
+        let bal = b.emit_val(
+            v4u32_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformBallot {
+                scope: Scope::Subgroup,
+                pred,
+            },
+        );
+        let lo = b.composite_extract(u32_ty, bal, &[0]);
+        let hi = match st.program_wave {
+            WaveSize::Wave32 => None,
+            WaveSize::Wave64 => Some(b.const_u32(0)),
+        };
+        LaneMask { lo, hi }
+    }
+
+    fn any(&self, b: &mut IrBuilder, _st: &mut WaveState, pred: ValueId) -> ValueId {
+        let bool_ty = b.ty_bool();
+        b.emit_val(
+            bool_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformAny {
+                scope: Scope::Subgroup,
+                pred,
+            },
+        )
+    }
+
+    fn readfirstlane(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        active: ValueId,
+    ) -> ValueId {
+        let bool_ty = b.ty_bool();
+        let u32_ty = b.ty_u32();
+        let v4u32_ty = b.ty_vec(u32_ty, 4);
+
+        let bal = b.emit_val(
+            v4u32_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformBallot {
+                scope: Scope::Subgroup,
+                pred: active,
+            },
+        );
+        let any_act = b.emit_val(
+            bool_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformAny {
+                scope: Scope::Subgroup,
+                pred: active,
+            },
+        );
+        let lsb = b.emit_val(
+            u32_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformBallotFindLSB {
+                scope: Scope::Subgroup,
+                value: bal,
+            },
+        );
+        let fallback = emit_subgroup_first_running_lane(b);
+        let first = b.select(any_act, lsb, fallback);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: first,
+            },
+        );
+
+        if st.stage == ShaderStage::Fragment {
+            let is_helper = st.load_is_helper(b);
+            let no_act = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(any_act));
+            let keep_own = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(is_helper, no_act));
+            b.select(keep_own, val, shuf)
+        } else {
+            shuf
+        }
+    }
+
+    fn readlane(
+        &self,
+        b: &mut IrBuilder,
+        _st: &mut WaveState,
+        val: ValueId,
+        lane: ValueId,
+    ) -> ValueId {
+        let c31 = b.const_u32(31);
+        let idx = b.bitwise_and(lane, c31);
+        let val_ty = b.module().value_ty(val);
+        b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: idx,
+            },
+        )
+    }
+
+    fn permute(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        dst_lane: ValueId,
+        active: ValueId,
+    ) -> ValueId {
+        let own = st.load_subgroup_local_id(b);
+        let c_not31 = b.const_u32(!31u32);
+        let half_base = b.bitwise_and(own, c_not31);
+        emit_subgroup_permute32(b, val, dst_lane, active, own, half_base)
+    }
+
+    fn bpermute(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        src_lane: ValueId,
+        active: ValueId,
+    ) -> ValueId {
+        let own = st.load_subgroup_local_id(b);
+        let c_not31 = b.const_u32(!31u32);
+        let half_base = b.bitwise_and(own, c_not31);
+        emit_subgroup_bpermute32(b, val, src_lane, active, own, half_base)
+    }
+
+    fn ds_swizzle(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        mode: DsSwizzleMode,
+        active: ValueId,
+    ) -> ValueId {
+        let lane = self.lane_id(b, st);
+        if st.stage == ShaderStage::Fragment
+            && let Some(quad_res) = emit_quad_local_swizzle(b, val, mode, lane)
+        {
+            let c0 = b.const_u32(0);
+            return b.select(active, quad_res, c0);
+        }
+        let src_lane = compute_swizzle_src_lane(b, lane, mode, false);
+        let shuf = self.readlane(b, st, val, src_lane);
+        let c0 = b.const_u32(0);
+        b.select(active, shuf, c0)
+    }
+
+    fn dpp16(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        ctrl: u16,
+        row_mask: u8,
+        bank_mask: u8,
+        bound_ctrl: bool,
+        active: ValueId,
+    ) -> (ValueId, ValueId) {
+        let bool_ty = b.ty_bool();
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let lane = self.lane_id(b, st);
+        let (src_lane, in_range, mask_ok) =
+            compute_dpp16_src_lane(b, lane, ctrl, row_mask, bank_mask);
+        let act_u32 = b.select(active, c1, c0);
+        let src_act_u = self.readlane(b, st, act_u32, src_lane);
+        let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
+        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act));
+        let shuf = self.readlane(b, st, val, src_lane);
+        let src0_val = b.select(src_valid, shuf, c0);
+        let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
+        let write_en = if bound_ctrl {
+            base_en
+        } else {
+            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_en, src_valid))
+        };
+        (src0_val, write_en)
+    }
+
+    fn dpp8(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        lanes: [u8; 8],
+        active: ValueId,
+    ) -> ValueId {
+        let lane = self.lane_id(b, st);
+        let src_lane = compute_dpp8_src_lane(b, lane, lanes);
+        let shuf = self.readlane(b, st, val, src_lane);
+        b.select(active, shuf, val)
+    }
+
+    fn cmp_to_mask(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        pred: ValueId,
+        active: ValueId,
+    ) -> LaneMask {
+        let bool_ty = b.ty_bool();
+        let masked = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, pred));
+        self.ballot(b, st, masked)
+    }
+
+    fn exec_save_and_mask(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        active: ValueId,
+        rhs: LaneMask,
+        op: ExecMaskOp,
+    ) -> (LaneMask, ValueId) {
+        let old = self.active_exec_mask(b, st, active);
+        let new_lo = combine_mask_word(b, old.lo, rhs.lo, op);
+        let new_hi = old.hi.map(|_| b.const_u32(0));
+        let new_mask = LaneMask {
+            lo: new_lo,
+            hi: new_hi,
+        };
+        let new_active = self.exec_restore(b, st, new_mask);
+        (old, new_active)
+    }
+
+    fn exec_restore(&self, b: &mut IrBuilder, st: &mut WaveState, mask: LaneMask) -> ValueId {
+        let lane = self.lane_id(b, st);
+        extract_lane_bit(b, lane, LaneMask { lo: mask.lo, hi: None })
+    }
+
+    fn desc_uniform(
+        &self,
+        b: &mut IrBuilder,
+        st: &mut WaveState,
+        val: ValueId,
+        active: ValueId,
+    ) -> (ValueId, bool) {
+        let uni = self.readfirstlane(b, st, val, active);
+        (uni, true)
+    }
+}

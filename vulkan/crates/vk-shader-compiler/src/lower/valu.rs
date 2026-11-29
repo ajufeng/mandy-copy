@@ -1,0 +1,457 @@
+//! Vector ALU lowering (`VOP2`, `VOP1`, `VOPC`, `VOP3`, `VOP3B`, `VOP3P` float & cross-lane ops).
+
+use vk_rdna_decode::{MachineInst, Opcode, Operand, OperandKind, SpecialReg, ValuMods};
+use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId, WaveSize};
+
+use super::LowerCtx;
+use super::valu_cmp::try_lower_vcmp;
+use super::valu_helpers::{
+    emit_fma_f32, emit_fmul_legacy_f32, read_f16_lane, read_valu_src_f32, read_valu_src_u32,
+    write_f16_lane, write_valu_dst_u32,
+};
+use super::valu_int::try_lower_valu_int;
+use crate::error::CompileError;
+use crate::wave::WaveOps;
+
+/// Lowers any `VOP2`, `VOP1`, `VOPC`, `VOP3`, `VOP3B`, or `VOP3P` instruction.
+pub fn lower_valu(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
+    ctx.dpp_write_en = None;
+    let res = lower_valu_inner(ctx, inst);
+    ctx.dpp_write_en = None;
+    res
+}
+
+fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
+    let mods = inst.valu_mods();
+    if try_lower_vcmp(ctx, inst, mods)?.is_some() {
+        return Ok(());
+    }
+    if try_lower_valu_int(ctx, inst)? {
+        return Ok(());
+    }
+
+    let u32_ty = ctx.b.ty_u32();
+    let i32_ty = ctx.b.ty_i32();
+    let f32_ty = ctx.b.ty_f32();
+    let f16_ty = ctx.b.ty_f16();
+    let v2f32_ty = ctx.b.ty_vec(f32_ty, 2);
+
+    let read_s0_u32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 0) };
+    let read_s1_u32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 1) };
+    let read_s0_f32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_f32(ctx, inst, 0, mods) };
+    let read_s1_f32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_f32(ctx, inst, 1, mods) };
+    let read_s2_f32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_f32(ctx, inst, 2, mods) };
+
+    match inst.opcode {
+        Opcode::VNop => Ok(()),
+
+        // --- Moves & Conditional Select ---
+        Opcode::VMovB32 => {
+            let v = read_s0_u32(ctx);
+            write_valu_dst_u32(ctx, inst, v);
+            Ok(())
+        }
+        Opcode::VCndmaskB32 => {
+            let s0 = read_s0_u32(ctx);
+            let s1 = read_s1_u32(ctx);
+            let mask_op = if !inst.src[2].is_none() {
+                inst.src[2]
+            } else {
+                match ctx.key.program_wave {
+                    WaveSize::Wave32 => Operand::special(SpecialReg::VccLo, 1),
+                    WaveSize::Wave64 => Operand::special(SpecialReg::Vcc, 2),
+                }
+            };
+            let mask = ctx.read_op_mask(mask_op);
+            let pred = ctx.wave.exec_restore(&mut ctx.b, &mut ctx.wave_state, mask);
+            let res = ctx.b.select(pred, s1, s0);
+            write_valu_dst_u32(ctx, inst, res);
+            Ok(())
+        }
+
+        // --- Cross-Lane VALU (`readfirstlane`, `readlane`, `writelane`) ---
+        Opcode::VReadfirstlaneB32 => {
+            let v = ctx.read_op_u32(inst.src[0]);
+            let active = ctx.read_active();
+            let res = ctx
+                .wave
+                .readfirstlane(&mut ctx.b, &mut ctx.wave_state, v, active);
+            ctx.write_op_u32(inst.dst, res);
+            Ok(())
+        }
+        Opcode::VReadlaneB32 => {
+            let v = ctx.read_op_u32(inst.src[0]);
+            let lane = ctx.read_op_u32(inst.src[1]);
+            let res = ctx.wave.readlane(&mut ctx.b, &mut ctx.wave_state, v, lane);
+            ctx.write_op_u32(inst.dst, res);
+            Ok(())
+        }
+        Opcode::VWritelaneB32 => {
+            let val = ctx.read_op_u32(inst.src[0]);
+            let raw_lane = ctx.read_op_u32(inst.src[1]);
+            let c_mask = ctx.b.const_u32(ctx.key.program_wave.lanes() - 1);
+            let target_lane = ctx.b.bitwise_and(raw_lane, c_mask);
+            let own_lane = ctx.wave.lane_id(&mut ctx.b, &mut ctx.wave_state);
+            let is_target = ctx.b.iequal(own_lane, target_lane);
+            let old = ctx.read_op_u32(inst.dst);
+            let res = ctx.b.select(is_target, val, old);
+            if let OperandKind::Vgpr { reg, .. } = inst.dst.kind() {
+                ctx.write_vgpr_raw(reg, res);
+            } else {
+                ctx.write_op_u32(inst.dst, res);
+            }
+            Ok(())
+        }
+
+        // --- Float32 Arithmetic (with NoContraction!) ---
+        Opcode::VAddF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let r = ctx.b.fadd_no_contraction(a, b);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VSubF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let r = ctx
+                .b
+                .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(a, b));
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VSubrevF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let r = ctx
+                .b
+                .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(b, a));
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMulF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let r = ctx.b.fmul_no_contraction(a, b);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMulLegacyF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let r = emit_fmul_legacy_f32(ctx, a, b);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VFmaF32 | Opcode::VMadF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = read_s2_f32(ctx);
+            let r = emit_fma_f32(ctx, a, b, c);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VFmacF32 | Opcode::VMacF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = ctx.read_f32_mod(inst.dst, ValuMods::default(), 2);
+            let r = emit_fma_f32(ctx, a, b, c);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMadLegacyF32 | Opcode::VFmaLegacyF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = read_s2_f32(ctx);
+            let prod = emit_fmul_legacy_f32(ctx, a, b);
+            let r = ctx.b.fadd_no_contraction(prod, c);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMacLegacyF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = ctx.read_f32_mod(inst.dst, ValuMods::default(), 2);
+            let prod = emit_fmul_legacy_f32(ctx, a, b);
+            let r = ctx.b.fadd_no_contraction(prod, c);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMadmkF32 | Opcode::VFmamkF32 | Opcode::VMadakF32 | Opcode::VFmaakF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = read_s2_f32(ctx);
+            let r = emit_fma_f32(ctx, a, b, c);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMinF32 | Opcode::VMaxF32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let gop = if inst.opcode == Opcode::VMinF32 {
+                GlslOp::NMin
+            } else {
+                GlslOp::NMax
+            };
+            let r = ctx.b.glsl(f32_ty, gop, &[a, b], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMin3F32 | Opcode::VMax3F32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = read_s2_f32(ctx);
+            let gop = if inst.opcode == Opcode::VMin3F32 {
+                GlslOp::NMin
+            } else {
+                GlslOp::NMax
+            };
+            let t = ctx.b.glsl(f32_ty, gop, &[a, b], InstFlags::NO_CONTRACTION);
+            let r = ctx.b.glsl(f32_ty, gop, &[t, c], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VMed3F32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let c = read_s2_f32(ctx);
+            let mn_ab = ctx
+                .b
+                .glsl(f32_ty, GlslOp::NMin, &[a, b], InstFlags::NO_CONTRACTION);
+            let mx_ab = ctx
+                .b
+                .glsl(f32_ty, GlslOp::NMax, &[a, b], InstFlags::NO_CONTRACTION);
+            let mn = ctx
+                .b
+                .glsl(f32_ty, GlslOp::NMin, &[mx_ab, c], InstFlags::NO_CONTRACTION);
+            let r = ctx
+                .b
+                .glsl(f32_ty, GlslOp::NMax, &[mn_ab, mn], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VRcpF32 | Opcode::VRcpIflagF32 => {
+            let a = read_s0_f32(ctx);
+            let c1 = ctx.b.const_f32(1.0);
+            let r = ctx
+                .b
+                .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FDiv(c1, a));
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VRsqF32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx
+                .b
+                .glsl(f32_ty, GlslOp::InverseSqrt, &[a], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VSqrtF32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx
+                .b
+                .glsl(f32_ty, GlslOp::Sqrt, &[a], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VExpF32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx
+                .b
+                .glsl(f32_ty, GlslOp::Exp2, &[a], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VLogF32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx
+                .b
+                .glsl(f32_ty, GlslOp::Log2, &[a], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VSinF32 | Opcode::VCosF32 => {
+            let a = read_s0_f32(ctx);
+            let tau = ctx.b.const_f32(std::f32::consts::TAU);
+            let rad = ctx.b.fmul_no_contraction(a, tau);
+            let gop = if inst.opcode == Opcode::VSinF32 {
+                GlslOp::Sin
+            } else {
+                GlslOp::Cos
+            };
+            let r = ctx.b.glsl(f32_ty, gop, &[rad], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VFloorF32
+        | Opcode::VCeilF32
+        | Opcode::VTruncF32
+        | Opcode::VFractF32
+        | Opcode::VRndneF32 => {
+            let a = read_s0_f32(ctx);
+            let gop = match inst.opcode {
+                Opcode::VFloorF32 => GlslOp::Floor,
+                Opcode::VCeilF32 => GlslOp::Ceil,
+                Opcode::VTruncF32 => GlslOp::Trunc,
+                Opcode::VFractF32 => GlslOp::Fract,
+                _ => GlslOp::RoundEven,
+            };
+            let r = ctx.b.glsl(f32_ty, gop, &[a], InstFlags::NO_CONTRACTION);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+
+        // --- Conversions (f32 / f16 / i32 / u32) ---
+        Opcode::VCvtF32I32 => {
+            let raw = read_s0_u32(ctx);
+            let a = ctx.b.bitcast(i32_ty, raw);
+            let r = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(a));
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VCvtF32U32 => {
+            let a = read_s0_u32(ctx);
+            let r = ctx.b.convert_u_to_f(f32_ty, a);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VCvtI32F32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(a));
+            ctx.write_op_i32(inst.dst, r);
+            Ok(())
+        }
+        Opcode::VCvtU32F32 => {
+            let a = read_s0_f32(ctx);
+            let r = ctx.b.convert_f_to_u(u32_ty, a);
+            ctx.write_op_u32(inst.dst, r);
+            Ok(())
+        }
+        Opcode::VCvtF16F32 => {
+            let a = read_s0_f32(ctx);
+            let mut h = ctx
+                .b
+                .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FConvert(a));
+            if mods.clamp {
+                let c0 = ctx.b.const_f16_bits(0x0000);
+                let c1 = ctx.b.const_f16_bits(0x3C00);
+                h = ctx
+                    .b
+                    .glsl(f16_ty, GlslOp::FClamp, &[h, c0, c1], InstFlags::NO_CONTRACTION);
+            }
+            let u16_ty = ctx.b.ty_u16();
+            let h_u16 = ctx.b.bitcast(u16_ty, h);
+            let h_u32 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::UConvert(h_u16));
+            let old = ctx.read_op_u32(inst.dst);
+            let res = if (mods.op_sel & 0x8) != 0 {
+                let c_ffff = ctx.b.const_u32(0xFFFF);
+                let c16 = ctx.b.const_u32(16);
+                let lo = ctx.b.bitwise_and(old, c_ffff);
+                let hi = ctx.b.shift_left(h_u32, c16);
+                ctx.b.bitwise_or(lo, hi)
+            } else {
+                let c_hi = ctx.b.const_u32(0xFFFF_0000);
+                let hi = ctx.b.bitwise_and(old, c_hi);
+                ctx.b.bitwise_or(hi, h_u32)
+            };
+            ctx.write_op_u32(inst.dst, res);
+            Ok(())
+        }
+        Opcode::VCvtF32F16 => {
+            let raw = ctx.read_op_u32_offset(inst.src[0], 0, true);
+            let c16 = ctx.b.const_u32(16);
+            let c_ffff = ctx.b.const_u32(0xFFFF);
+            let half = if (mods.op_sel & 1) != 0 {
+                ctx.b.shift_right_logical(raw, c16)
+            } else {
+                ctx.b.bitwise_and(raw, c_ffff)
+            };
+            let u16_ty = ctx.b.ty_u16();
+            let h_u16 = ctx.b.emit_val(u16_ty, InstFlags::NONE, Op::UConvert(half));
+            let mut h_f16 = ctx.b.bitcast(f16_ty, h_u16);
+            if (mods.abs & 1) != 0 {
+                h_f16 = ctx.b.glsl(f16_ty, GlslOp::FAbs, &[h_f16], InstFlags::NONE);
+            }
+            if (mods.neg & 1) != 0 {
+                h_f16 = ctx.b.emit_val(f16_ty, InstFlags::NONE, Op::FNegate(h_f16));
+            }
+            let r = ctx
+                .b
+                .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FConvert(h_f16));
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VCvtPkrtzF16F32 => {
+            let a = read_s0_f32(ctx);
+            let b = read_s1_f32(ctx);
+            let v2 = ctx.b.composite_construct(v2f32_ty, &[a, b]);
+            let packed =
+                ctx.b
+                    .glsl(u32_ty, GlslOp::PackHalf2x16, &[v2], InstFlags::NO_CONTRACTION);
+            ctx.write_op_u32(inst.dst, packed);
+            Ok(())
+        }
+        Opcode::VCvtF32Ubyte0
+        | Opcode::VCvtF32Ubyte1
+        | Opcode::VCvtF32Ubyte2
+        | Opcode::VCvtF32Ubyte3 => {
+            let shift = match inst.opcode {
+                Opcode::VCvtF32Ubyte0 => 0,
+                Opcode::VCvtF32Ubyte1 => 8,
+                Opcode::VCvtF32Ubyte2 => 16,
+                _ => 24,
+            };
+            let raw = read_s0_u32(ctx);
+            let c_sh = ctx.b.const_u32(shift);
+            let c_ff = ctx.b.const_u32(0xFF);
+            let shifted = ctx.b.shift_right_logical(raw, c_sh);
+            let byte = ctx.b.bitwise_and(shifted, c_ff);
+            let r = ctx.b.convert_u_to_f(f32_ty, byte);
+            ctx.write_f32_mod(inst.dst, r, mods);
+            Ok(())
+        }
+
+        // --- Float16 Scalar VALU ---
+        Opcode::VAddF16 | Opcode::VSubF16 | Opcode::VMulF16 | Opcode::VMinF16 | Opcode::VMaxF16 => {
+            let a = read_f16_lane(ctx, inst.src[0], mods, 0);
+            let b = read_f16_lane(ctx, inst.src[1], mods, 1);
+            let r = match inst.opcode {
+                Opcode::VAddF16 => ctx.b.fadd_no_contraction(a, b),
+                Opcode::VSubF16 => ctx
+                    .b
+                    .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FSub(a, b)),
+                Opcode::VMulF16 => ctx.b.fmul_no_contraction(a, b),
+                Opcode::VMinF16 => {
+                    ctx.b
+                        .glsl(f16_ty, GlslOp::NMin, &[a, b], InstFlags::NO_CONTRACTION)
+                }
+                _ => ctx
+                    .b
+                    .glsl(f16_ty, GlslOp::NMax, &[a, b], InstFlags::NO_CONTRACTION),
+            };
+            write_f16_lane(ctx, inst.dst, r, mods);
+            Ok(())
+        }
+        Opcode::VFmaF16 | Opcode::VFmacF16 => {
+            let a = read_f16_lane(ctx, inst.src[0], mods, 0);
+            let b = read_f16_lane(ctx, inst.src[1], mods, 1);
+            let c = if inst.opcode == Opcode::VFmacF16 {
+                read_f16_lane(ctx, inst.dst, ValuMods::default(), 2)
+            } else {
+                read_f16_lane(ctx, inst.src[2], mods, 2)
+            };
+            let r = ctx
+                .b
+                .glsl(f16_ty, GlslOp::Fma, &[a, b, c], InstFlags::NO_CONTRACTION);
+            write_f16_lane(ctx, inst.dst, r, mods);
+            Ok(())
+        }
+
+        _ => Err(CompileError::UnsupportedOpcode {
+            pc: inst.pc,
+            encoding: inst.encoding,
+            opcode: inst.opcode,
+        }),
+    }
+}

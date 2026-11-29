@@ -1,2 +1,260 @@
 //! Clean-room RDNA2 -> SPIR-V 1.5 shader recompiler for the Rust Vulkan runtime.
+//!
+//! Pipeline stages:
+//! 1. **Stage 1 (`cfg`)**: Basic-block CFG discovery, dominance/SCC analysis, structurization,
+//!    and pre-lowering [`ScheduleMode`] selection.
+//! 2. **Stage 2 (`abi`)**: Resource & stage ABI layout (`Full160` vs `TailUbo128`, Bindless Set 0
+//!    `0..=29`, Workgroup LDS with unconditional CS & MS OOB bounds, float controls, stage I/O).
+//! 3. **Stage 3 (`lower` + `wave`)**: Typed SSA lowering with 4 isolated capability-driven wave
+//!    modules (`native`, `split_halves`, `emulated_xbuf`, `graphics_partition`).
+//! 4. **Stage 4 (`passes`)**: Strictly ordered IR passes (`vmm_coherency` BEFORE `lower_addr64`,
+//!    then `peephole_dce`).
+//! 5. **Stage 5–6**: Mandatory `vk_spv_ir::verify_module` + `vk_spv_emit::emit_module` +
+//!    `vk_spv_emit::verify_spirv_words` on every compiled shader.
+
 #![forbid(unsafe_code)]
+
+pub mod abi;
+mod abi_bindless;
+pub mod cfg;
+mod cfg_struct;
+pub mod error;
+pub mod lower;
+pub mod passes;
+pub mod wave;
+
+use vk_rdna_decode::{
+    DecodeOptions, DecodedProgram, Mcpu, ProgramHeader, ShaderStage as DecodeStage,
+    WaveSize as DecodeWaveSize, decode_reachable, parse_programs, unpatch_int_mrt_exports,
+};
+use vk_spv_emit::{collect_module_meta, constants::cap, emit_module, verify_spirv_words};
+use vk_spv_ir::{
+    ScheduleMode, ShaderStage, SpecKeyDigest, SpecializationKey, TargetCaps, WaveLoweringMode,
+    WaveSize, blake3_hash, verify_module,
+};
+
+pub use abi::ProgramMeta;
+pub use error::CompileError;
+
+/// Metadata summary describing the compiled SPIR-V shader artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderManifest {
+    pub stage: ShaderStage,
+    pub program_wave: WaveSize,
+    pub wave_mode: WaveLoweringMode,
+    pub schedule_mode: ScheduleMode,
+    pub lds_bytes: u32,
+    pub upgraded_to_vmm: bool,
+    pub writes_buffer: bool,
+    pub reads_glc_buffer: bool,
+    pub addr64_lowered: bool,
+    pub uses_int64: bool,
+    pub uses_tail_ubo: bool,
+}
+
+/// Verified, deterministic binary SPIR-V 1.5 shader artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledShader {
+    pub spirv: Vec<u32>,
+    pub spec_digest: SpecKeyDigest,
+    pub spirv_blake3: [u8; 32],
+    pub manifest: ShaderManifest,
+}
+
+/// Compiles a decoded RDNA2 program under `key` using default metadata derived from `key` and CFG.
+pub fn compile_program(
+    program: &DecodedProgram,
+    key: &SpecializationKey,
+) -> Result<CompiledShader, CompileError> {
+    let cfg = cfg::CfgAnalysis::build(program, key)?;
+    let meta = ProgramMeta::from_key_and_cfg(key, &cfg);
+    compile_internal(program, &cfg, meta, key)
+}
+
+/// Compiles a decoded RDNA2 program with explicit container [`ProgramHeader`] metadata.
+pub fn compile_program_with_header(
+    program: &DecodedProgram,
+    header: &ProgramHeader<'_>,
+    key: &SpecializationKey,
+) -> Result<CompiledShader, CompileError> {
+    let cfg = cfg::CfgAnalysis::build(program, key)?;
+    let meta = ProgramMeta::from_header(header, key, &cfg);
+    compile_internal(program, &cfg, meta, key)
+}
+
+/// Decodes and compiles either a DXBC/FSSM/FSPX container blob or raw RDNA2 machine code bytes.
+///
+/// - When `bytes` begins with a recognized container magic (`DXBC`, `FSSM`, `FSPX`), parses the
+///   first shader program's header & code automatically (and runs `unpatch_int_mrt_exports` on PS).
+/// - Otherwise treats `bytes` as raw RDNA2 machine code using `header` and/or `key_override`
+///   (defaulting to Compute Wave32 if neither is supplied).
+pub fn compile_bytes(
+    bytes: &[u8],
+    caps: &TargetCaps,
+    header: Option<&ProgramHeader<'_>>,
+    key_override: Option<&SpecializationKey>,
+) -> Result<CompiledShader, CompileError> {
+    caps.validate()?;
+
+    let is_container = bytes.len() >= 4
+        && matches!(&bytes[0..4], b"DXBC" | b"FSSM" | b"FSPX");
+
+    if is_container && header.is_none() {
+        let progs = parse_programs(bytes)?;
+        let hdr = progs.first().ok_or(CompileError::EmptyProgram)?;
+        let stage = map_stage(hdr.stage).ok_or_else(|| {
+            CompileError::IncompatibleSpecialization(format!(
+                "unsupported hardware shader stage {:?}",
+                hdr.stage
+            ))
+        })?;
+        let wave = map_wave(hdr.wave_size);
+        let key = match key_override {
+            Some(k) => k.clone(),
+            None => caps.default_specialization_key(stage, wave),
+        };
+        key.validate(caps)?;
+
+        let mut decoded = decode_reachable(
+            hdr.code(),
+            DecodeOptions {
+                wave_size: hdr.wave_size,
+                mcpu: Mcpu::Gfx1013,
+                allow_partial_vopc_dpp: false,
+            },
+        )?;
+        if stage == ShaderStage::Fragment && !hdr.osg1.is_empty() {
+            unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)?;
+        }
+        return compile_program_with_header(&decoded, hdr, &key);
+    }
+
+    let (stage, wave, decode_wave) = if let Some(hdr) = header {
+        let st = map_stage(hdr.stage).ok_or_else(|| {
+            CompileError::IncompatibleSpecialization(format!(
+                "unsupported hardware shader stage {:?}",
+                hdr.stage
+            ))
+        })?;
+        (st, map_wave(hdr.wave_size), hdr.wave_size)
+    } else if let Some(k) = key_override {
+        (k.stage, k.program_wave, unmap_wave(k.program_wave))
+    } else {
+        (ShaderStage::Compute, WaveSize::Wave32, DecodeWaveSize::Wave32)
+    };
+
+    let key = match key_override {
+        Some(k) => k.clone(),
+        None => caps.default_specialization_key(stage, wave),
+    };
+    key.validate(caps)?;
+
+    let mut decoded = decode_reachable(
+        bytes,
+        DecodeOptions {
+            wave_size: decode_wave,
+            mcpu: Mcpu::Gfx1013,
+            allow_partial_vopc_dpp: false,
+        },
+    )?;
+    if let Some(hdr) = header {
+        if stage == ShaderStage::Fragment && !hdr.osg1.is_empty() {
+            unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)?;
+        }
+        compile_program_with_header(&decoded, hdr, &key)
+    } else {
+        compile_program(&decoded, &key)
+    }
+}
+
+fn compile_internal(
+    program: &DecodedProgram,
+    cfg: &cfg::CfgAnalysis,
+    meta: ProgramMeta,
+    key: &SpecializationKey,
+) -> Result<CompiledShader, CompileError> {
+    let lds_bytes = meta.lds_bytes;
+
+    // Stage 2 + Stage 3: ABI layout + Typed SSA lowering.
+    let mut ctx = lower::LowerCtx::new(program, cfg, key, meta)?;
+    ctx.lower_program()?;
+    let has_coherent_mem_op = ctx.has_coherent_mem_op;
+    let uses_tail_ubo = ctx.abi.tail_ubo.is_some();
+    let mut module = ctx.b.finish();
+
+    // Stage 4: Mandatory ordered IR passes (vmm_coherency -> lower_addr64 -> peephole_dce).
+    let pass_summary = passes::run_all_passes(&mut module, key, has_coherent_mem_op);
+
+    // Stage 5: Mandatory IR structural, dominance, uniform-CF, and type verification.
+    verify_module(&module)?;
+
+    // Collect emitted metadata (e.g. exact Int64 capability presence).
+    let emitted_meta = collect_module_meta(&module);
+    let uses_int64 = emitted_meta.capabilities.contains(&cap::INT64);
+
+    // Stage 6: Direct binary SPIR-V 1.5 emission + in-process binary §2.4 verification.
+    let spirv = emit_module(&module)?;
+    verify_spirv_words(&spirv)?;
+
+    // Deterministic BLAKE3 digest of the emitted SPIR-V binary words.
+    let mut raw_bytes = Vec::with_capacity(spirv.len() * 4);
+    for &w in &spirv {
+        raw_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let spirv_blake3 = blake3_hash(&raw_bytes);
+
+    tracing::trace!(
+        stage = ?key.stage,
+        wave_mode = ?key.wave_mode,
+        schedule_mode = ?cfg.schedule_mode,
+        spirv_words = spirv.len(),
+        upgraded_to_vmm = pass_summary.vmm.upgraded_to_vmm,
+        addr64_lowered = pass_summary.addr64_lowered,
+        uses_int64,
+        "compiled RDNA2 shader to SPIR-V 1.5"
+    );
+
+    Ok(CompiledShader {
+        spirv,
+        spec_digest: key.digest(),
+        spirv_blake3,
+        manifest: ShaderManifest {
+            stage: key.stage,
+            program_wave: key.program_wave,
+            wave_mode: key.wave_mode,
+            schedule_mode: cfg.schedule_mode,
+            lds_bytes,
+            upgraded_to_vmm: pass_summary.vmm.upgraded_to_vmm,
+            writes_buffer: pass_summary.vmm.writes_buffer,
+            reads_glc_buffer: pass_summary.vmm.reads_glc_buffer,
+            addr64_lowered: pass_summary.addr64_lowered,
+            uses_int64,
+            uses_tail_ubo,
+        },
+    })
+}
+
+fn map_stage(s: DecodeStage) -> Option<ShaderStage> {
+    match s {
+        DecodeStage::Vs => Some(ShaderStage::Vertex),
+        DecodeStage::Ps => Some(ShaderStage::Fragment),
+        DecodeStage::Cs => Some(ShaderStage::Compute),
+        DecodeStage::Gs => Some(ShaderStage::Geometry),
+        DecodeStage::Ms => Some(ShaderStage::Mesh),
+        _ => None,
+    }
+}
+
+fn map_wave(w: DecodeWaveSize) -> WaveSize {
+    match w {
+        DecodeWaveSize::Wave32 => WaveSize::Wave32,
+        DecodeWaveSize::Wave64 => WaveSize::Wave64,
+    }
+}
+
+fn unmap_wave(w: WaveSize) -> DecodeWaveSize {
+    match w {
+        WaveSize::Wave32 => DecodeWaveSize::Wave32,
+        WaveSize::Wave64 => DecodeWaveSize::Wave64,
+    }
+}
