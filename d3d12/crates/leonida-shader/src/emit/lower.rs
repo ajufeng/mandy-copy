@@ -6,6 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -81,6 +82,13 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether a lane at the iteration limit leaves the program from inside a loop
+    /// (`Lower::abort_block`).
+    #[cfg(test)]
+    pub aborts: bool,
+    /// How many mesh loops stop at the limit through an exit of their own (`Lower::exit_caps`).
+    #[cfg(test)]
+    pub exit_caps: usize,
 }
 
 pub(crate) struct Parts<'a> {
@@ -404,6 +412,13 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// The values a scalar or vector instruction or a phi reads, gathered on the first call
+    /// of [`Self::read_as_number`] (which scanned the whole program on every call before).
+    numbers: OnceCell<HashSet<Value>>,
+    /// The instructions reading each value, in program order and each once, gathered on the
+    /// first call of [`Self::computed_with`] (which scanned the whole program on every call,
+    /// and again for each move it followed, before).
+    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -512,6 +527,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Mesh loops whose latches jump back unconditionally and that stop at the limit through
+    /// an exit of their own instead of [`Self::abort`] ([`Self::find_exit_caps`]): by exiting
+    /// block, the header and the target outside the loop.
+    exit_caps: HashMap<usize, (usize, usize)>,
     /// Console groups run `k` to a host group ([`group_pack`]).
     pack: Option<Pack>,
     /// The paired form ([`with_paired_lanes`]): what the lowering holds for the other console
@@ -550,6 +569,25 @@ struct LaneState {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Whether a mesh loop closed by a plain jump stops at [`LOOP_LIMIT`] through an exit of its own
+/// ([`Lower::find_exit_caps`]): `LEONIDA_MESH_LOOP_EXITS`, on unless `0` (then a lane at the limit
+/// leaves the program from inside the loop, [`Lower::abort_block`], as before). Part of the
+/// translation: the shader cache keys on it, as on every `LEONIDA_*` switch the translator reads.
+fn mesh_loop_exits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_LOOP_EXITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MESH_LOOP_EXITS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_loop_exits`], for its thread only.
+    pub(super) static TEST_MESH_LOOP_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1864,6 +1902,44 @@ fn lds_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_LDS_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a float maximum or minimum with a constant whose magnitude bits are
+/// not all zero leaves out the test for two zeros (`Lower::max_min`;
+/// `LEONIDA_MINMAX_NONZERO=0`: as before). The program stores the same bits
+/// either way, with fewer instructions (`max(x, 1.0)`: 19 to 13). After
+/// trustno1-coder/VIctory-NVIDIA d08360e3 (mizzied; GPL-3.0), which checked
+/// every store bit for bit on the card and on WARP over denormals, signed
+/// zeros, NaNs and infinities, and counted 10,440 programs it changes on a host
+/// of 32-lane waves.
+fn minmax_nonzero() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = TEST_FLOAT_REWRITES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MINMAX_NONZERO").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the two exact float rewrites ([`minmax_nonzero`],
+    /// [`med3_clamp_on`]) for this thread's translations, whatever the switches.
+    pub(super) static TEST_FLOAT_REWRITES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the median of a value and two constants that are normal numbers
+/// or infinities is a clamp (`Lower::med3_clamp`; `LEONIDA_MED3_CLAMP=0`: the
+/// general form, as before): the same bits, with fewer instructions (bounds -1
+/// and 2: 20 to 14). After trustno1-coder/VIctory-NVIDIA d08360e3, as
+/// [`minmax_nonzero`].
+fn med3_clamp_on() -> bool {
+    #[cfg(test)]
+    if let Some((_, on)) = TEST_FLOAT_REWRITES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MED3_CLAMP").is_none_or(|v| v != "0"))
+}
+
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`, issue #1243). `LEONIDA_THREAD_TICKET=0`: the flat id
 /// of the wave's first lane rounded down, as before.
@@ -2129,9 +2205,15 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
+        // Stores and atomics through 64-bit addresses (`global_store_*`, `global_atomic_*`) write
+        // memory too: a group barrier then waits for them as well (UAV_FENCE_GLOBAL), else another
+        // wave of the group could read what they wrote before it was there. After
+        // trustno1-coder/VIctory-NVIDIA 788fe236 (Starchaser1024; GPL-3.0, as this), checked there
+        // with GPU tests of global_store_dword / global_atomic_add + s_barrier across waves.
+        let writes_uavs = insts().any(|i| match i.fields {
+            Fields::Image { .. } | Fields::Buffer { .. } => i.name().contains("store") || i.name().contains("atomic"),
+            Fields::Flat { .. } => i.name().starts_with("global_") && !i.name().starts_with("global_load_"),
+            _ => false,
         });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
@@ -2508,6 +2590,8 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            numbers: OnceCell::new(),
+            readers: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2589,6 +2673,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            exit_caps: HashMap::new(),
             pack,
             twin: paired.then(Box::default),
             upper: false,
@@ -3314,6 +3399,9 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if self.s.mesh.is_some() && mesh_loop_exits() {
+            self.find_exit_caps(&order);
+        }
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();
@@ -3415,6 +3503,10 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            aborts: self.abort.is_some(),
+            #[cfg(test)]
+            exit_caps: self.exit_caps.len(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3959,6 +4051,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The register a 16-bit write leaves one half of. A register the host has no value for
+    /// keeps zeros, as [`Self::write_half`] and [`Self::low_half`] keep them: the 2026 compiler
+    /// writes a vertex program's f16 results into v2 (the primitive id, which a host vertex
+    /// shader lacks) and masks the kept half off (`v_fma_mixlo_f16`, then `v_and_b32 0xffff`;
+    /// "16-bit varyings and front face" in `diff_tests`); the export of that register used to
+    /// stop the program at "the primitive id". From trustno1-coder/VIctory-NVIDIA 6bbb6bca
+    /// (author `local`, GPL-3.0-or-later).
+    fn kept_half(&mut self, v: Value) -> Result<V, Why> {
+        if let Some(Val::Missing(_)) = self.vals.get(&v) {
+            return Ok(self.s.m.i32(0));
+        }
+        self.i32_of(v)
+    }
+
     /// A user-data dword: a root parameter's value.
     fn user(&mut self, param: usize, dword: u32) -> Val {
         let rp = self.x.native.layout[param];
@@ -4057,15 +4163,22 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether some instruction reads `v` as a number (or may, through a
-    /// join), rather than in a descriptor operand.
+    /// join), rather than in a descriptor operand. From an index made on the
+    /// first call ([`Self::numbers`]; see [`Self::computed_with`]).
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        let numbers = self.numbers.get_or_init(|| {
+            let mut read = HashSet::new();
+            for b in &self.x.p.blocks {
+                read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
+                for i in &b.insts {
+                    if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                        read.extend(i.reads.iter().map(|r| r.1));
+                    }
+                }
+            }
+            read
+        });
+        numbers.contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -4073,11 +4186,31 @@ impl<'a> Lower<'a> {
     /// moving it (at most `depth` moves are followed) or comparing it: a
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
+    ///
+    /// The instructions reading a value come from an index made on the first call
+    /// ([`Self::readers`]), as [`Self::read_as_number`]'s values do ([`Self::numbers`]).
+    /// [`Self::descriptor_data`] asks these questions of the dwords of each descriptor load the
+    /// code reads as data, and each was a scan of the whole program (this one's again for each
+    /// move it followed); the answers are the same (test
+    /// `the_indexes_of_readers_answer_as_the_scans_did`). From trustno1-coder/VIctory-NVIDIA
+    /// 7cc0d153 (101Leafy, GPL-3.0-or-later), measured there on one program: the scans "took
+    /// 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s", and with the indexes
+    /// "39f0 translate 25 s to 2.6 s". Not timed in this tree yet.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
+        let readers = self.readers.get_or_init(|| {
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
+                for r in &i.reads {
+                    // (an instruction that reads the value twice is listed once)
+                    let at = readers.entry(r.1).or_default();
+                    if !at.last().is_some_and(|&l| std::ptr::eq(l, i)) {
+                        at.push(i);
+                    }
+                }
             }
+            readers
+        });
+        readers.get(&v).into_iter().flatten().any(|i| {
             let name = i.name();
             let moves = matches!(
                 name,
@@ -5169,10 +5302,20 @@ impl<'a> Lower<'a> {
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
+    ///
+    /// With one operand a constant whose magnitude bits are not all zero the
+    /// two are never both zeros, so the test for two zeros (on the bits) is
+    /// false whatever the other is and the select after it chooses FMax's own
+    /// result: left out (`LEONIDA_MINMAX_NONZERO`, [`minmax_nonzero`]). A
+    /// denormal or NaN constant counts: its bits are not zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if host_rdna() & super::rdna::MAX_MIN != 0 {
+            return r;
+        }
+        let nonzero = |v: V, m: &super::bitcode::Module| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if minmax_nonzero() && (nonzero(a, &self.s.m) || nonzero(b, &self.s.m)) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5327,6 +5470,11 @@ impl<'a> Lower<'a> {
                 return self.binary(36, t, high);
             }
         }
+        if med3_clamp_on()
+            && let Some(r) = self.med3_clamp(a, b, third)
+        {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5338,6 +5486,37 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// The median of a value and two constants that are normal numbers or
+    /// infinities, as the clamp `min(max(x, lo), hi)` with `lo` the lesser
+    /// constant ([`med3_clamp_on`]); `None` for any other operands. For an `x`
+    /// that is no NaN the median of three values in one order is the middle
+    /// one, and the host's maximum and minimum each pick one of their
+    /// operands; a NaN `x` gives `lo`, as the general form's least of the
+    /// three does (the host's maximum skips the NaN, and `lo` is not above
+    /// `hi`). A zero bound is left to the general form (a host's maximum of
+    /// -0 and +0 is its own: WARP's depends on the operands' order), and so
+    /// is a denormal one (what a host makes of it is its own too).
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        // (A NaN, a zero or a denormal: exponent bits all ones with a payload, or all zeros.)
+        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+        if odd(c1) || odd(c2) {
+            return None;
+        }
+        // Floats that are no NaN, in order as integers.
+        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -6716,8 +6895,11 @@ impl<'a> Lower<'a> {
         // neighbour's slice. After D33T0X/Native-Runtime 733b7cc and 745db9a (its `xlate`,
         // GPL-3.0-or-later): a console wave64 program there clearing 4,096 bytes of its 3,300
         // wrote into the translator's exchange, and its shadow tile counts came out as other data.
-        // `LEONIDA_LDS_BOUNDS=0`: every address taken as in bounds, as before ([`lds_bounds`]).
-        let bound = lds_bounds().then(|| self.s.program_lds_dwords.unwrap_or(self.s.lds_dwords));
+        // `LEONIDA_LDS_BOUNDS=0`: every address taken as in bounds, as before ([`lds_bounds`]);
+        // and so for the programs named as using memory past their header's size (the face
+        // programs, `FormsFor::lds_unbounded`).
+        let bound = (lds_bounds() && !super::lds_unbounded())
+            .then(|| self.s.program_lds_dwords.unwrap_or(self.s.lds_dwords));
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
@@ -6813,7 +6995,7 @@ impl<'a> Lower<'a> {
                     x
                 } else {
                     let old = match inst.read(Reg::V(reg)) {
-                        Some(v) => self.i32_of(v)?,
+                        Some(v) => self.kept_half(v)?,
                         None => self.s.m.i32(0),
                     };
                     let half = self.s.m.i32(0xFFFF);
@@ -6944,6 +7126,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A subtract on group-shared memory, `ds_sub_u32` or an add of `0 - x`, is a compare-exchange loop
+        // ([`Lower::lds_int_sub`]).
+        if let Some(x) = rmw.and_then(|op| self.lds_subtrahend(op, v0)) {
+            let at = self.begin_guarded(guard);
+            let r = self.lds_int_sub(p, x);
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -6958,6 +7151,40 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// What an LDS atomic `op` with the value `v` takes away from the dword, if it is a subtract: `v` itself for
+    /// `ds_sub_u32`, `x` for an add of `0 - x`. NVIDIA's compiler refuses an atomic subtract on group-shared memory
+    /// in any spelling (driver 621.40: an assertion in nvgpucomp64.dll, then "not enough memory resources" for the
+    /// pipeline of the rain's particles, `weatherParticle:CS_BeginUpdate` 7f61193d2c0e5f22), while the same add to a
+    /// buffer, or of `5 - x`, is made. From voidopcode/vilocity 5c8149f (GPL-3.0-or-later).
+    pub(super) fn lds_subtrahend(&self, op: super::bitcode::Rmw, v: V) -> Option<V> {
+        use super::bitcode::Rmw;
+        match op {
+            Rmw::Sub => Some(v),
+            Rmw::Add => self.s.m.negated(v),
+            _ => None,
+        }
+    }
+
+    /// `ds_sub_u32` on the LDS dword at `p` with `data`, as a compare-exchange loop
+    /// ([`Lower::lds_subtrahend`]): the dword less `data`, wrapping, and the old value back, as the atomic
+    /// gives them.
+    pub(super) fn lds_int_sub(&mut self, p: V, data: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, data);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
@@ -10541,7 +10768,7 @@ impl<'a> Lower<'a> {
                     return Err("a mixed-precision result");
                 };
                 let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
+                    Some(o) => self.kept_half(o)?,
                     None => self.s.m.i32(0),
                 };
                 let h = self
@@ -11265,13 +11492,18 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
+        // SDWA: the word written, the other one kept (preserve), zero (pad),
+        // or with the low word the result's sign (sext: bits 16-31 copies of
+        // bit 15; above the high word a sign extension adds nothing). The low
+        // word's sext was written as a pad before; trustno1-coder/VIctory-NVIDIA,
+        // fxceless 58de9bf and edsuuu a7de865 sign-extend it, as GFX10 does.
         let mut keep = true;
+        let mut sext = false;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                (4 | 6, 1) => (keep, sext) = (false, true),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -11288,6 +11520,9 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
+        } else if sext {
+            let s = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, s, k16)
         } else {
             let keep = self.s.m.i32(0xFFFF_0000);
             let o = self.s.m.bin(c, Bin::And, old, keep);
@@ -14672,9 +14907,15 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.exit_caps.values().any(|&(h, _)| h == t) {
+                    // The loop's own exit stops it at the limit (`find_exit_caps`).
+                    self.count_on(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -14725,6 +14966,16 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&(h, out)) = self.exit_caps.get(&b) {
+                    // A mesh loop's exit (`find_exit_caps`): also taken once the count
+                    // reaches the limit.
+                    if out == taken {
+                        let stop = self.limit_test(h, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    } else {
+                        let ok = self.limit_test(h, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
                 } else {
                     cond
                 };
@@ -14760,6 +15011,103 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Mesh loops that leave through an exit of their own at the limit ([`Self::exit_caps`]).
+    /// A latch jumping back unconditionally would otherwise leave the program from
+    /// [`Self::abort_block`]; a `ret` in a mesh loop, even one never taken, lost the group's
+    /// shared memory and triangles on NVIDIA (RTX 5080, "grid through shared memory" in
+    /// `diff_tests`; WARP drew them). The exit is a branch out of the loop on every path to every
+    /// such latch, so every iteration meets it; a loop without one keeps the abort block. Not a
+    /// branch back to a loop's header: that loop's count decides it ([`Self::exit`]), so a
+    /// `continue` of an outer loop as the inner loop's exit would leave the inner loop no limit.
+    /// From trustno1-coder/VIctory-NVIDIA 6bbb6bca (author `local`, GPL-3.0-or-later), found
+    /// there with the shader oracle against the GDK's Scarlett compiler; the test for another
+    /// loop's back edge is Leonida's.
+    fn find_exit_caps(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
+        let reach = |l: &Self, q: usize| l.block[q].is_some();
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let back: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| reach(self, q) && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jumps: Vec<usize> = back
+                .iter()
+                .copied()
+                .filter(|&q| matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == h))
+                .collect();
+            let Some(&first) = jumps.first() else {
+                continue;
+            };
+            // The loop: what reaches a latch without passing the header.
+            let mut body = HashSet::from([h]);
+            let mut todo = back;
+            while let Some(q) = todo.pop() {
+                if body.insert(q) {
+                    todo.extend(p.blocks[q].preds.iter().copied().filter(|&r| reach(self, r)));
+                }
+            }
+            let dominates = |d: usize, mut q: usize| loop {
+                if q == d {
+                    break true;
+                }
+                if idom[q] == q || idom[q] == usize::MAX {
+                    break false;
+                }
+                q = idom[q];
+            };
+            // From the latch up to the header, the first block that every
+            // latch passes and that branches out of the loop.
+            let mut d = first;
+            let found = loop {
+                if let LaneExit::Branch {
+                    taken, not_taken, ..
+                } = self.x.st.exits[d]
+                {
+                    // (a branch back to this loop's header or another's)
+                    let back_edge =
+                        |t: usize| self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[d];
+                    let out = [taken, not_taken].map(|t| !body.contains(&t));
+                    let ok = !back_edge(taken)
+                        && !back_edge(not_taken)
+                        && out[0] != out[1]
+                        && !self.x.st.wide.contains(&d)
+                        && !self.exit_caps.contains_key(&d)
+                        && jumps.iter().all(|&j| dominates(d, j));
+                    if ok {
+                        break Some((d, if out[0] { taken } else { not_taken }));
+                    }
+                }
+                if d == h || idom[d] == d || idom[d] == usize::MAX {
+                    break None;
+                }
+                d = idom[d];
+            };
+            if let Some((d, out)) = found {
+                self.exit_caps.insert(d, (h, out));
+            }
+        }
+    }
+
+    /// Whether loop `h`'s count, with this iteration, compares with the limit by `p` (see
+    /// [`Self::count_iteration`]): the test at a mesh loop's exit ([`Self::find_exit_caps`]).
+    fn limit_test(&mut self, h: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&h];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap();
+        let limit = self.s.m.i32(limit);
+        let t = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(t, Tag::Counter);
+        t
+    }
+
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
     /// its count at 0.
     fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
@@ -14774,11 +15122,32 @@ impl<'a> Lower<'a> {
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
+        let next = self.count_on(to);
+        let limit = self.loop_cap();
+        let limit = self.s.m.i32(limit);
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// A back edge to header `to`: the count goes up by one.
+    fn count_on(&mut self, to: usize) -> V {
+        let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        next
+    }
+
+    /// This stage's iteration limit.
+    fn loop_cap(&self) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -14790,21 +15159,12 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -15551,6 +15911,172 @@ mod tests {
         }
     }
 
+    /// [`super::Lower::read_as_number`] and [`super::Lower::computed_with`] answer from the
+    /// indexes they make on their first call (`numbers`, `readers`) as the scans of the whole
+    /// program they replace did (kept here as they were), for every value of a hand-made program
+    /// and of four of `resource::tests`' waterfall loops, at every depth up to the one
+    /// `descriptor_data` asks for (6). In the hand-made program a value moved twice and then
+    /// added is computed with from two moves on, a value only a join reads is a number, and one
+    /// nothing reads is neither; in a waterfall loop a descriptor's dword moved into a VGPR,
+    /// picked per lane, read back from the first lane and compared is a number nothing computes
+    /// with. (After trustno1-coder/VIctory-NVIDIA 7cc0d153, GPL-3.0-or-later, which has no test
+    /// of it.)
+    #[test]
+    fn the_indexes_of_readers_answer_as_the_scans_did() {
+        use crate::gfx10::Fields;
+        use crate::ir::{Program, Reg, Value};
+        use crate::resource::tests::{
+            WATERFALL_FETCHED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32, WATERFALL_JOINED_WAVE32,
+            WATERFALL_PICKED_WAVE32,
+        };
+        use std::collections::{BTreeSet, HashMap};
+
+        // `read_as_number` and `computed_with` before the indexes.
+        fn number_by_scan(p: &Program, v: Value) -> bool {
+            p.blocks.iter().any(|b| {
+                b.phis.iter().any(|phi| phi.args.contains(&v))
+                    || b.insts.iter().any(|i| {
+                        matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
+                            && i.reads.iter().any(|r| r.1 == v)
+                    })
+            })
+        }
+        fn computed_by_scan(p: &Program, v: Value, depth: u32) -> bool {
+            p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                if !i.reads.iter().any(|r| r.1 == v) {
+                    return false;
+                }
+                let name = i.name();
+                let moves = matches!(
+                    name,
+                    "s_mov_b32"
+                        | "s_mov_b64"
+                        | "v_mov_b32"
+                        | "v_readfirstlane_b32"
+                        | "v_readlane_b32"
+                        | "v_writelane_b32"
+                        | "v_cndmask_b32"
+                );
+                match &i.fields {
+                    Fields::Sop { .. } | Fields::Valu(_) if moves => {
+                        depth > 0 && i.writes.iter().any(|w| computed_by_scan(p, w.1, depth - 1))
+                    }
+                    Fields::Sop { .. } | Fields::Valu(_) => {
+                        !(name.starts_with("v_cmp") || name.starts_with("s_cmp"))
+                    }
+                    _ => false,
+                }
+            })
+        }
+        // The value the first `name` that writes `s<reg>` gives it.
+        fn written(p: &Program, name: &str, reg: u8) -> Value {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.name() == name)
+                .find_map(|i| i.write(Reg::S(reg)))
+                .unwrap()
+        }
+        // `words` as `lower_wave` lowers a wave32 program, held by a lowering that has not
+        // begun: every value's answers from the indexes and from the scans, which agree and
+        // are not all alike; then `check`.
+        fn agree(
+            words: &[u32],
+            layout: Vec<RootParam>,
+            used: Vec<UsedResource>,
+            check: impl FnOnce(&Program, &super::Lower<'_>),
+        ) {
+            let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout,
+                used,
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let raised = io::raise(&p, &native).unwrap();
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &raised,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            };
+            let bad = HashMap::new();
+            let l = super::Lower::new(&parts, &bad, false);
+            let mut values = BTreeSet::new();
+            values.extend(p.inputs.iter().map(|r| r.1));
+            for b in &p.blocks {
+                for phi in &b.phis {
+                    values.insert(phi.value);
+                    values.extend(phi.args.iter().copied());
+                }
+                for i in &b.insts {
+                    values.extend(i.reads.iter().chain(&i.writes).map(|r| r.1));
+                }
+            }
+            let mut answers = BTreeSet::new();
+            for &v in &values {
+                let number = l.read_as_number(v);
+                assert_eq!(number, number_by_scan(&p, v), "{v:?} read as a number");
+                answers.insert(("number", number));
+                for depth in 0..=6 {
+                    let computed = l.computed_with(v, depth);
+                    assert_eq!(computed, computed_by_scan(&p, v, depth), "{v:?}, {depth} moves");
+                    answers.insert(("computed", computed));
+                }
+            }
+            assert_eq!(answers.len(), 4, "{answers:?}");
+            check(&p, &l);
+        }
+
+        let chain = [
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBE85_0304, // s_mov_b32 s5, s4
+            0xBE86_0305, // s_mov_b32 s6, s5
+            0x8007_0606, // s_add_u32 s7, s6, s6
+            0xBF06_8007, // s_cmp_eq_u32 s7, 0
+            0xBF85_0001, // s_cbranch_scc1 -> the join
+            0xBE87_0381, // s_mov_b32 s7, 1
+            0xBE88_0307, // the join: s_mov_b32 s8, s7
+            S_ENDPGM,
+        ];
+        agree(&chain, vec![], vec![], |p, l| {
+            let s4 = written(p, "s_mov_b32", 4);
+            for depth in 0..=6 {
+                assert_eq!(l.computed_with(s4, depth), depth >= 2, "s4, {depth} moves");
+            }
+            let one = written(p, "s_mov_b32", 7);
+            assert!(l.read_as_number(one) && !l.computed_with(one, 6), "the 1 the join reads");
+            let s8 = written(p, "s_mov_b32", 8);
+            assert!(!l.read_as_number(s8) && !l.computed_with(s8, 6), "s8, read by nothing");
+        });
+        let (layout, used) = texture_tables();
+        agree(WATERFALL_PICKED_WAVE32, layout, used, |p, l| {
+            let dword = written(p, "s_load_dwordx8", 24);
+            assert!(l.read_as_number(dword) && !l.computed_with(dword, 6), "s24");
+        });
+        for (words, (layout, used)) in [
+            (WATERFALL_FETCHED_WAVE32, texture_tables()),
+            (WATERFALL_JOINED_WAVE32, texture_and_uav_tables()),
+            (WATERFALL_JOINED_MIXED_WAVE32, texture_and_uav_tables()),
+        ] {
+            agree(words, layout, used, |_, _| {});
+        }
+    }
+
     #[test]
     fn scalar_bit_tests_lower() {
         // Each tests one bit of a constant into SCC and branches on it (only
@@ -15701,5 +16227,174 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// Lowers a one-wave (32-lane) triangle mesh program without outputs, with
+    /// `LEONIDA_MESH_LOOP_EXITS` on or off (`exits`).
+    fn lower_mesh(words: &[u32], exits: bool) -> Result<Lowered, crate::ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        let was = super::TEST_MESH_LOOP_EXITS.replace(Some(exits));
+        let l = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 32,
+        });
+        super::TEST_MESH_LOOP_EXITS.set(was);
+        l
+    }
+
+    /// A loop closed by a plain jump (`s_branch`) whose exit, a branch before the latch, is never
+    /// taken: s2 counts up from 0 and the loop is left when it is 0 again, so every lane runs to
+    /// the iteration limit, as with a count read from data the host has not got yet. In a mesh
+    /// program the limit joins that exit (`Lower::find_exit_caps`, after
+    /// trustno1-coder/VIctory-NVIDIA 6bbb6bca) and no lane leaves the program from inside the
+    /// loop; with `LEONIDA_MESH_LOOP_EXITS=0`, and in a compute program, the latch leaves through
+    /// the abort block as before.
+    #[test]
+    fn a_mesh_loop_closed_by_a_jump_stops_at_its_own_exit() {
+        let words = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // loop: s_add_i32 s2, s2, 1
+            0xBF06_8002, // s_cmp_eq_u32 s2, 0
+            0xBF85_0002, // s_cbranch_scc1 -> s_endpgm
+            0x7E04_0202, // v_mov_b32 v2, s2
+            0xBF82_FFFB, // s_branch -> loop
+            S_ENDPGM,
+        ];
+        let mesh = lower_mesh(&words, true).unwrap();
+        assert_eq!((mesh.exit_caps, mesh.aborts), (1, false));
+        let off = lower_mesh(&words, false).unwrap();
+        assert_eq!((off.exit_caps, off.aborts), (0, true));
+        let compute = lower_with(&words, vec![], vec![]).unwrap();
+        assert_eq!((compute.exit_caps, compute.aborts), (0, true));
+    }
+
+    /// Mesh loops closed by a plain jump that keep the abort block: one with a path to its latch
+    /// that passes no exit (the jump past the exit test when s2 is 7), and an inner loop whose
+    /// only exit is a branch back to the outer loop's head (a `continue` of the outer loop). The
+    /// outer loop's count decides that branch: taken as the inner loop's exit it would leave the
+    /// inner loop no limit at all.
+    #[test]
+    fn a_mesh_loop_without_an_exit_on_every_iteration_keeps_its_abort() {
+        let skipped = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // loop: s_add_i32 s2, s2, 1
+            0xBF06_8702, // s_cmp_eq_u32 s2, 7
+            0xBF85_0002, // s_cbranch_scc1 -> latch
+            0xBF06_8002, // s_cmp_eq_u32 s2, 0
+            0xBF85_0001, // s_cbranch_scc1 -> s_endpgm
+            0xBF82_FFFA, // latch: s_branch -> loop
+            S_ENDPGM,
+        ];
+        let nested = [
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0x8104_8104, // outer: s_add_i32 s4, s4, 1
+            0xBF06_8004, // s_cmp_eq_u32 s4, 0
+            0xBF85_0005, // s_cbranch_scc1 -> s_endpgm
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // inner: s_add_i32 s2, s2, 1
+            0xBF06_8002, // s_cmp_eq_u32 s2, 0
+            0xBF85_FFF9, // s_cbranch_scc1 -> outer
+            0xBF82_FFFC, // s_branch -> inner
+            S_ENDPGM,
+        ];
+        for (name, words) in [("skipped", &skipped[..]), ("nested", &nested[..])] {
+            let l = lower_mesh(words, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((l.exit_caps, l.aborts), (0, true), "{name}");
+        }
+    }
+
+    /// Lowers a vertex program that exports only the position (`exp pos0`).
+    fn lower_vertex(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        use super::super::container::SigElement;
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![position],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// The 2026 console compiler writes an f16 result into v2 of a vertex program, the primitive
+    /// id on the console, which no host vertex shader has, and masks off the half the write
+    /// keeps (`v_fma_mixlo_f16`, then `v_and_b32 0xffff`; after trustno1-coder/VIctory-NVIDIA
+    /// 6bbb6bca). The kept half is zeros (`Lower::kept_half`), so the export of v2 translates,
+    /// with the high half written too (`v_fma_mixhi_f16`); v2 exported whole still stops at
+    /// "the primitive id".
+    #[test]
+    fn a_half_written_over_the_primitive_id_keeps_zeros() {
+        // v_fma_mixlo_f16 (0x21) or v_fma_mixhi_f16 (0x22) v2, 1.0, 1.0, 0.5; v_and_b32 v2, mask, v2
+        let written = |op: u32, mask: u32| [0xCC00_0002 | op << 16, 0x03C1_E4F2, 0x3604_04FF, mask];
+        let export = [0xF800_08CF, 0x0202_0202, S_ENDPGM]; // exp pos0 v2, v2, v2, v2 done
+        for (name, op, mask) in [
+            ("v_fma_mixlo_f16", 0x21, 0xFFFF),
+            ("v_fma_mixhi_f16", 0x22, 0xFFFF_0000),
+        ] {
+            let words: Vec<u32> = written(op, mask).into_iter().chain(export).collect();
+            lower_vertex(&words).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let Err(crate::ShaderError::Unsupported { what, .. }) = lower_vertex(&export) else {
+            panic!("v2 exported whole translated");
+        };
+        assert_eq!(what, "the primitive id");
     }
 }

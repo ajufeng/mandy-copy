@@ -30,6 +30,7 @@ import time
 import unicodedata
 from typing import Callable, Optional, TextIO
 
+# -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_mode import published_mode  # noqa: E402
 from report_paths import case_insensitive_volume, path_key, same_report_path  # noqa: E402
@@ -161,11 +162,14 @@ def save_cache(path: str, entries: dict[str, dict]) -> None:
         ) as f:
             tmp = f.name
             json.dump({"version": CACHE_VERSION, "files": dict(sorted(entries.items()))}, f, indent=1)
-        if os.name != "nt":
-            os.chmod(tmp, published_mode(path))  # do not publish NamedTemporaryFile's private 0600 mode
+        os.chmod(tmp, published_mode(path))
         os.replace(tmp, path)
     except BaseException:
         if tmp is not None:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp)
             except OSError:

@@ -57,6 +57,11 @@ struct Phase {
     /// those of the phase, in order (ms).
     shown_last: Option<std::time::Instant>,
     shown: Vec<f32>,
+    /// Leonida: the card's idle microseconds so far (`crate::host::CARD_IDLE_TOTAL_US`) when the
+    /// phase's frames began to count (its second second), for its card idle and busy time a frame;
+    /// and the submitting thread's worked microseconds then (`crate::host::worked`).
+    idle_from: Option<u64>,
+    worked_from: Option<u64>,
 }
 
 static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
@@ -121,10 +126,15 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         draws: 0,
         shown_last: None,
         shown: Vec::new(),
+        idle_from: None,
+        worked_from: None,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
         p.draws += drawn.saturating_sub(p.drawn);
+        // (From the end of the frame before the first counted one: the counted frames' span.)
+        p.idle_from.get_or_insert(crate::host::CARD_IDLE_TOTAL_US.load(Relaxed));
+        p.worked_from.get_or_insert_with(crate::host::worked);
     }
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
@@ -137,15 +147,24 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (shown_jitter, shown_spread) = jitter(&p.shown);
     let shown_mean = p.shown.iter().sum::<f32>() / p.shown.len().max(1) as f32;
     let (mean, median, most) = summary(&mut p.frames);
+    // The card's idle time a frame over the counted frames, and what is left of their mean.
+    let idle = p.idle_from.map_or(0.0, |from| {
+        crate::host::CARD_IDLE_TOTAL_US.load(Relaxed).saturating_sub(from) as f32 / 1e3 / p.frames.len().max(1) as f32
+    });
+    let worked = p.worked_from.map_or(0.0, |from| {
+        crate::host::worked().saturating_sub(from) as f32 / 1e3 / p.frames.len().max(1) as f32
+    });
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
         "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
-         title presents jitter {title_jitter:.1} ms spread {title_spread:.1}; host presents {} mean {shown_mean:.1} ms jitter {shown_jitter:.1} spread {shown_spread:.1}",
+         title presents jitter {title_jitter:.1} ms spread {title_spread:.1}; host presents {} mean {shown_mean:.1} ms jitter {shown_jitter:.1} spread {shown_spread:.1}; \
+         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}",
         p.number,
         on.join(" "),
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64,
-        p.shown.len()
+        p.shown.len(),
+        (mean - idle).max(0.0)
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
@@ -154,6 +173,8 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
     p.shown.clear();
+    p.idle_from = None;
+    p.worked_from = None;
 }
 
 #[cfg(test)]

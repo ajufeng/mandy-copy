@@ -6,9 +6,11 @@ Exit 1 means "the run completed and found a mismatch", so a crash that leaks out
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -35,7 +37,33 @@ class UnexpectedExceptionTest(unittest.TestCase):
         self.assertIn("Traceback (most recent call last)", text)
         self.assertIn("simulated bug inside a handler", text)
         self.assertIn("this is a bug in compare.py, not a pixel mismatch", text)
+        self.assertIn("<repo>/tools/conformance/compare.py", text.replace(os.sep, "/"))
+        self.assertNotIn(str(SCRIPT.parents[2]), text)
         self.assertNotIn("NameError", text)
+
+    def test_raw_traceback_is_available_on_request(self):
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"LEONIDA_COMPARE_RAW_TRACEBACK": "1"}), \
+                mock.patch.object(C, "command_inspect", crash), contextlib.redirect_stderr(err):
+            code = C.main(["inspect", "--image", "unused.png"])
+        self.assertEqual(code, C.EXIT_ERROR)
+        self.assertIn(str(SCRIPT.parents[2]), err.getvalue())
+
+    def test_selftest_unexpected_failure_cleans_scratch_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for failure in ("first print", "fixture work"):
+                with self.subTest(failure=failure):
+                    scratch = os.path.join(tmp, failure.replace(" ", "-"))
+                    os.mkdir(scratch)
+                    patches = [mock.patch.object(C.tempfile, "mkdtemp", return_value=scratch)]
+                    if failure == "first print":
+                        patches.append(mock.patch("builtins.print", side_effect=BrokenPipeError))
+                    else:
+                        patches.append(mock.patch.object(C, "run_selftest_steps", side_effect=RuntimeError("boom")))
+                    with patches[0], patches[1], contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises((BrokenPipeError, RuntimeError)):
+                            C.command_selftest(None)
+                    self.assertFalse(os.path.exists(scratch))
 
     def test_handler_crash_exits_2_as_a_script(self):
         # The same path through the command line: the exit status a calling script sees.

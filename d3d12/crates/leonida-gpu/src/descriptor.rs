@@ -1184,6 +1184,8 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                // (A reused entry keeps the generation `forget` gave it.)
+                view_generation_set(i, self.list[i as usize].1);
                 i
             }
         };
@@ -1231,6 +1233,132 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether [`view_at`] answers from what this thread read before: table entries from [`VIEW_CACHED`] while their
+/// generation in [`VIEW_GENERATIONS`] is still the one read, and the shapes of placed views from [`SHAPES_SEEN`].
+/// Every slot a draw reads through a table in place, and every view of placed memory, took the [`VIEWS`] read lock:
+/// two changes of one count that all the list threads change, `view_at` 2.2 % of their samples on its own (profile
+/// `listdrs`, 2026-11-29). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later): the cache of table entries checked by
+/// generation and the shapes per thread (242d0c6). Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B.
+fn view_cache() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked!("LEONIDA_VIEW_CACHE")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("LEONIDA_VIEW_CACHE"))
+    }
+}
+
+/// Table entries whose generation [`VIEW_GENERATIONS`] mirrors.
+const VIEW_GENERATIONS_HELD: usize = 1 << 20;
+
+/// The generation of each of the first [`VIEW_GENERATIONS_HELD`] table entries ([`Views::list`]), read without the
+/// lock by [`view_cached`]. Fixed in size, so it never moves while read. Stored under the write lock wherever an
+/// entry's generation is set: [`Views::entry`] when it makes or reuses one, [`forget`] when it gives one a new
+/// generation. Kept whether the cache is on or not, so that [`view_cache`] can change by turns. 0: no entry.
+static VIEW_GENERATIONS: std::sync::LazyLock<Box<[std::sync::atomic::AtomicU32]>> =
+    std::sync::LazyLock::new(|| (0..VIEW_GENERATIONS_HELD).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+
+/// Entry `i` has `generation` now (with the [`VIEWS`] write lock held).
+fn view_generation_set(i: u32, generation: u32) {
+    if let Some(at) = VIEW_GENERATIONS.get(i as usize) {
+        at.store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Entries of the per-thread cache of table entries (direct-mapped by entry).
+const VIEW_CACHE_SLOTS: usize = 8192;
+
+thread_local! {
+    /// Table entries [`view_at`] read on this thread: (entry, generation, view). Right while the entry's generation
+    /// in [`VIEW_GENERATIONS`] is still the one kept: an entry's view changes only when it is used again, after
+    /// [`forget`] gave it a new generation.
+    static VIEW_CACHED: std::cell::RefCell<Vec<Option<(u32, u32, View)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The shapes of placed views this thread read ([`Views::shapes`]), by their number: a shape never changes or
+    /// goes once it has a number.
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's answers from the cache and reads under the lock, not yet in [`VIEW_CACHE_COUNTS`].
+    static VIEW_CACHE_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The views [`view_at`] answered from this thread's cache, and those it read under the lock with the cache on,
+/// since the start (added 1,024 at a time).
+pub(crate) static VIEW_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn view_cache_counted(hit: bool) {
+    VIEW_CACHE_LOCAL.with(|local| {
+        let (mut hits, mut misses) = local.get();
+        if hit {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+        if hits + misses >= 1024 {
+            use std::sync::atomic::Ordering::Relaxed;
+            VIEW_CACHE_COUNTS[0].fetch_add(u64::from(hits), Relaxed);
+            VIEW_CACHE_COUNTS[1].fetch_add(u64::from(misses), Relaxed);
+            (hits, misses) = (0, 0);
+        }
+        local.set((hits, misses));
+    });
+}
+
+/// The view this thread read for entry `i` at `generation`, if it kept it and `generation` is still the entry's.
+fn view_cached(i: u32, generation: u32) -> Option<View> {
+    let current = VIEW_GENERATIONS
+        .get(i as usize)
+        .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire) == generation);
+    if !current {
+        return None;
+    }
+    VIEW_CACHED.with_borrow(|c| match c.get(i as usize % VIEW_CACHE_SLOTS) {
+        Some(Some((at, g, view))) if *at == i && *g == generation => Some(view.clone()),
+        _ => None,
+    })
+}
+
+/// This thread read entry `i` at `generation` as `view` under the lock just now.
+fn view_remember(i: u32, generation: u32, view: &View) {
+    if i as usize >= VIEW_GENERATIONS_HELD {
+        return;
+    }
+    VIEW_CACHED.with_borrow_mut(|c| {
+        if c.is_empty() {
+            c.resize(VIEW_CACHE_SLOTS, None);
+        }
+        c[i as usize % VIEW_CACHE_SLOTS] = Some((i, generation, view.clone()));
+    });
+}
+
+/// The view of placed memory the record words name ([`placed_words`]), its shape from this thread's
+/// [`SHAPES_SEEN`] once read.
+fn placed_at(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
+    let (unordered, resource, rest) = match seen {
+        Some(shape) => shape,
+        None => {
+            let shape = *views_read().shapes.get(number)?;
+            SHAPES_SEEN.with_borrow_mut(|s| {
+                if s.len() <= number {
+                    s.resize(number + 1, None);
+                }
+                s[number] = Some(shape);
+            });
+            shape
+        }
+    };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// Which of six kinds [`kept`] counts a view under: [`KIND_CONSTANT`],
@@ -1503,6 +1631,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        view_generation_set(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1512,13 +1641,28 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    let cache = view_cache();
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if cache && let Some(view) = view_cached(i, generation) {
+                view_cache_counted(true);
+                return Some(view);
+            }
+            let found = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())
+            };
+            if cache {
+                view_cache_counted(false);
+                if let Some(view) = &found {
+                    view_remember(i, generation, view);
+                }
+            }
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if cache => placed_at(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
@@ -2327,6 +2471,51 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    /// A view a thread kept for a table entry answers only while the entry's generation is the one it kept: once
+    /// the resource is released, and when the entry is used again for another view, the old view is never the
+    /// answer (`LEONIDA_VIEW_CACHE`). Placed views' shapes are kept per thread and stay right.
+    #[test]
+    fn kept_views_go_stale_with_their_entry() {
+        let null = std::ptr::null();
+        let slots = [0u64; 2 * 4];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        let old = 0x7778_0000usize;
+        create_srv(null, old as This, std::ptr::null(), a);
+        let [_, i, generation] = record_at(a).expect("a record");
+        let view = view_at(i, generation).expect("a view");
+        view_remember(i, generation, &view);
+        assert_eq!(view_cached(i, generation), Some(View::Shader(old, None)));
+        forget(old);
+        assert_eq!(view_cached(i, generation), None, "stale once released");
+        assert_eq!(view_at(i, generation), None);
+        let new = 0x7779_0000usize;
+        create_srv(null, new as This, std::ptr::null(), b);
+        let [_, j, newer] = record_at(b).expect("a record");
+        // (The tests share the table: another may have taken the freed entry first.)
+        if j == i {
+            assert_ne!(newer, generation, "a used entry has a new generation");
+        }
+        assert_eq!(view_cached(i, generation), None, "the old words find nothing");
+        assert_eq!(view_cached(j, newer), None, "not read on this thread yet");
+        view_remember(j, newer, &view_at(j, newer).expect("a view"));
+        assert_eq!(view_cached(j, newer), Some(View::Shader(new, None)));
+        forget(new);
+        assert_eq!(view_cached(j, newer), None);
+        if inline() {
+            // A placed view, twice from this thread's shapes: the same as under the lock, at either address.
+            let texture: [u32; 14] = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
+            for address in [0x7775_0000u32, 0x7776_0000] {
+                let sampled = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, address, 0xd, 0, 0, 0, 0];
+                create_placed_srv(null, &texture, &sampled, a);
+                let [_, i, generation] = record_at(a).expect("a record");
+                let locked = views_read().placed_of(i, generation);
+                assert!(locked.is_some());
+                assert_eq!(placed_at(i, generation), locked);
+                assert_eq!(placed_at(i, generation), locked, "from the shape this thread kept");
+            }
+        }
     }
 
     /// The title places its shader-visible heap in its own memory

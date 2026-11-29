@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <new>
 #include <utility>
 
@@ -1887,6 +1888,13 @@ int check_xbox_slots() {
     // 78 SetFrameIntervalX(output, interval_us, latency, flags): S_OK, not forwarded to PC slot 78.
     EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK);
     EXPECT(mock->calls[78] == 0 && xs::device_slot_hits(78) == 1);
+    // RT-526: the first call of a slot in the generic branch keeps its caller (no formatter here: hex), a reset
+    // forgets it with the first-call flag, and the next call records it again.
+    EXPECT(xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).rfind("0x", 0) == 0);
+    xs::reset_device_proxy_stats();
+    EXPECT(!xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).empty());
+    EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK);
+    EXPECT(xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).rfind("0x", 0) == 0);
     // 79 ScheduleFrameEventX(event, offset_us, pEvent, flags): S_OK, not forwarded to PC slot 79.
     EXPECT(hr_of(raw(device, 79, 0, 0, 0x1234, 0)) == S_OK);
     EXPECT(mock->calls[79] == 0 && xs::device_slot_hits(79) == 1);
@@ -4295,10 +4303,12 @@ int check_list_values() {
     raw(lv, 14, 1, 1, 1);
     EXPECT(hr_of(raw(lv, 9)) == S_OK);
     g_queue_call_count = 0;
-    const ULONGLONG started = GetTickCount64();
+    // steady_clock, not GetTickCount64: its 15.6 ms steps can report 15 ms for a 30 ms wait
+    const auto started = std::chrono::steady_clock::now();
     EXPECT(submit(qb, lv) == 0);
     EXPECT(g_queue_call_count == 2 && queue_call_is(0, qb_mock, 15, word(b_gate), 2));
-    EXPECT(xs::list_values_idle(3000) && fence_completed(b_gate) == 2 && GetTickCount64() - started >= 20);
+    EXPECT(xs::list_values_idle(3000) && fence_completed(b_gate) == 2 &&
+           std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(20));
     stats = xs::list_value_stats();
     EXPECT(stats.gates_timed_out == 1 && stats.waits_met_at_submit >= 1);
     xs::set_list_value_wait_timeout_ms(5000);
@@ -5035,6 +5045,11 @@ int check_console_command_list() {
     raw(list_proxy, 61, 0x10, 0x20, 0x30, 0x40);
     EXPECT(real_list->calls[59] == 1);
     EXPECT(real_list->args[59][0] == 0x10);
+
+    // Console slot 80 (DispatchX(x, y, z, flags)) -> PC slot 14 (Dispatch(x, y, z))
+    raw(list_proxy, 80, 16, 2, 1, 0x8020);
+    EXPECT(real_list->calls[14] == 1);
+    EXPECT(real_list->args[14][0] == 16 && real_list->args[14][1] == 2 && real_list->args[14][2] == 1);
 
     // Console slot 148 (AllocateUploadMemory) -> an upload-arena pointer (the boot stack's arena, which the merge
     // kept; main's stub returned 0)

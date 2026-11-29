@@ -31,6 +31,7 @@ parse, the report still includes the other trace.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import re
@@ -75,13 +76,15 @@ class TraceError(ValueError):
     """The file is unreadable or holds no valid trace event."""
 
 
+@contextmanager
 def _open_text(path: str):
     """Read UTF-8 or use the byte-order mark to decode a UTF-16 trace."""
     try:
         with open(path, "rb") as raw:
             head = raw.read(2)
         encoding = "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-        return open(path, encoding=encoding, errors="replace")
+        with open(path, encoding=encoding, errors="replace") as stream:
+            yield stream
     except OSError as e:
         raise TraceError(f"cannot read {path}: {e.strerror or e}") from e
 
@@ -360,7 +363,14 @@ def parse_d3d12(path: str, limit: int = 10) -> dict:
                 if line.strip() and not _record_render(record, render):
                     trace["ignored_lines"] += 1
                 continue
-            seq, method, outcome = int(match.group(1)), match.group(2), match.group(3)
+            try:
+                seq = int(match.group(1))
+            except ValueError:
+                # Corrupt sequence fields can exceed Python's integer digit limit.
+                # Treat them like other malformed lines and keep later calls.
+                trace["ignored_lines"] += 1
+                continue
+            method, outcome = match.group(2), match.group(3)
             trace["calls"] += 1
             expected = trace["last_seq"] + 1
             if seq != expected:
@@ -502,7 +512,8 @@ def format_text(summary: dict, limit: int) -> str:
             if startup["file_open_failed_count"] > limit:
                 out.append(f"    ... {startup['file_open_failed_count'] - limit} more")
         if startup["int3_skipped"]:
-            out.append(f"  int3 skipped (LEONIDA_SKIP_INT3, one per address): {_tail(startup['int3_skipped'], limit)}")
+            out.append("  int3 skipped (LEONIDA_SKIP_INT3: one per address; LEONIDA_SKIP_ASSERTS: each one): "
+                       f"{_tail(startup['int3_skipped'], limit)}")
         if startup["exception_count"]:
             out.append(f"  exceptions: {startup['exception_count']}")
             for exc in startup["exceptions"][:limit]:

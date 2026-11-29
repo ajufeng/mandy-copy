@@ -275,7 +275,8 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   # /MAP writes gta6rt.map next to the exe (link.exe and lld-link): gta6rt_no_tls_callbacks names each TLS callback from
   # it, to tell the C++ runtime's __dyn_tls_init (tlsdyn.obj) and __dyn_tls_dtor (tlsdtor.obj) from Rust std's own
   # callback. It does not change the exe.
-  target_link_options(gta6rt PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /STACK:${GTA6RT_STACK} /MAP)
+  # /STACK goes last: tests/test_build_runtime_fallback.py reads the reserve at the end of this line.
+  target_link_options(gta6rt PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /MAP /STACK:${GTA6RT_STACK})
   target_link_libraries(gta6rt PRIVATE gta6rt_bcpack gta6rt_d3d12_xs_rootsig gta6rt_xtaskqueue psapi)
 
   # Root-signature forwarding test: needs a real PC d3d12.lib to serialize the synthetic descriptors.
@@ -391,6 +392,15 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xg_xs_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xg_xs_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xg_xs_test PRIVATE /OPT:NOREF)
+
+  # Console allocation sizes for render targets and depth-stencil targets.
+  add_executable(d3d12_xs_alloc_size_test
+    test/d3d12_xs_alloc_size_test.cpp
+  )
+  target_include_directories(d3d12_xs_alloc_size_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(d3d12_xs_alloc_size_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(d3d12_xs_alloc_size_test PRIVATE /W4 /permissive- /utf-8)
+  target_link_options(d3d12_xs_alloc_size_test PRIVATE /OPT:NOREF)
 
   # acphal shim ABI test: resolves the registered acphal.dll exports through the registry.
   add_executable(acphal_test
@@ -533,6 +543,15 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_link_options(lifecycle_test PRIVATE /OPT:NOREF)
   target_link_libraries(lifecycle_test PRIVATE user32)
 
+  # LEONIDA_IO_TRACE (shims/io_trace.h): read lines written through and readable while the trace is open. The test
+  # hands safe_name an unreadable pointer, and copy_name's load faults inline in its __try: clang-cl catches that only
+  # with asynchronous exceptions, as for dstorage.cpp above.
+  add_executable(io_trace_test test/io_trace_test.cpp)
+  target_include_directories(io_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_compile_definitions(io_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(io_trace_test PRIVATE /W4 /permissive- /utf-8 $<$<CXX_COMPILER_ID:Clang>:/EHa>)
+  add_test(NAME io_trace COMMAND io_trace_test)
+
   # Console paths (GAME:) and the write overlay: the file shims resolved through the registry, over temporary folders.
   add_executable(file_system_test
     test/file_system_test.cpp
@@ -554,6 +573,16 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(int3_skip_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(int3_skip_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(int3_skip_test PRIVATE /OPT:NOREF)
+
+  # LEONIDA_SKIP_ASSERTS (src/assert_skip.h): int3 in a page no host module owns, stepped over up to a limit.
+  add_executable(assert_skip_test
+    test/assert_skip_test.cpp
+    shims/registry.cpp
+  )
+  target_include_directories(assert_skip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(assert_skip_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(assert_skip_test PRIVATE /W4 /permissive- /utf-8)
+  target_link_options(assert_skip_test PRIVATE /OPT:NOREF)
 
   # Offline WinHTTP for mapped images (the package's XCurl.dll and libHttpClient.GDK.dll); no network is touched.
   add_executable(winhttp_offline_test
@@ -856,6 +885,10 @@ elseif(NOT WIN32)
 endif()
 
 include(CTest)
+# Every rule that writes a generated/<name> file (the GLSL test shaders, d3d12_stubs.h, ...) expects the folder to
+# exist, and only some of them make it: with -j a fresh build could run one of the others first ("Failed to open
+# file"). Make it once here, before any rule runs.
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/generated)
 # LEONIDA_TRANSLATOR_DEPS: what the rules that run test/shaders/build.py depend on besides their .asm files.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator_deps.cmake")
 if(BUILD_TESTING)
@@ -907,15 +940,13 @@ if(BUILD_TESTING)
     target_link_libraries(title_window_test PRIVATE user32)
     add_test(NAME title_window COMMAND title_window_test)
 
-    # LEONIDA_TITLE_HUD's counters in the title bar of another thread's window (shims/title_hud.h): user32 and DXGI.
-    add_executable(title_hud_test test/title_hud_test.cpp)
-    target_include_directories(title_hud_test PRIVATE shims)
-    target_compile_definitions(title_hud_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    add_executable(d3d12_xs_placed_depth_test test/d3d12_xs_placed_depth_test.cpp)
+    target_include_directories(d3d12_xs_placed_depth_test PRIVATE shims)
+    target_compile_definitions(d3d12_xs_placed_depth_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     if(MSVC)
-      target_compile_options(title_hud_test PRIVATE /W4 /permissive- /utf-8)
+      target_compile_options(d3d12_xs_placed_depth_test PRIVATE /W4 /permissive- /utf-8)
     endif()
-    target_link_libraries(title_hud_test PRIVATE Vulkan::Headers user32 psapi)
-    add_test(NAME title_hud COMMAND title_hud_test)
+    add_test(NAME d3d12_xs_placed_depth COMMAND d3d12_xs_placed_depth_test)
   endif()
 
   # LEONIDA_DEV_OVERLAY's text and the phase bookkeeping behind it (src/dev_overlay.h): no window, GPU or game file.
@@ -1243,7 +1274,12 @@ if(BUILD_TESTING)
     target_link_libraries(tiny_game_fixed PRIVATE xgameruntime_stub)
     target_compile_definitions(tiny_game_fixed PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_compile_options(tiny_game_fixed PRIVATE /W4 /permissive- /utf-8 /EHsc)
-    target_link_options(tiny_game_fixed PRIVATE /FIXED /DYNAMICBASE:NO /BASE:0x140000000)
+    # /INCREMENTAL:NO, here and on the fixtures linked with /NODEFAULTLIB below: such an image can have no base
+    # relocations, and VS 2026 18.6's linker (MSVC 14.51) crashes on an incremental relink of one ("LNK1000: Internal
+    # error during IncrCalcPtrs"). CMake's Ninja and Makefile generators relink every target once in each clean Debug
+    # or RelWithDebInfo build (/debug /INCREMENTAL by default), with only its manifest resource changed, to embed it.
+    # Fixed in VS 2026 18.7; tests/test_runtime_incremental_link.py keeps a new fixture of this kind covered.
+    target_link_options(tiny_game_fixed PRIVATE /FIXED /DYNAMICBASE:NO /BASE:0x140000000 /INCREMENTAL:NO)
     set_target_properties(tiny_game_fixed PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/game/$<CONFIG>"
     )
@@ -1363,7 +1399,7 @@ if(BUILD_TESTING)
     add_library(tiny_tls_cb_only SHARED test/fixtures/tiny_tls_cb_only.cpp)
     target_compile_definitions(tiny_tls_cb_only PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(tiny_tls_cb_only PRIVATE /W4 /permissive- /utf-8 /GS-)
-    target_link_options(tiny_tls_cb_only PRIVATE /NODEFAULTLIB /ENTRY:DllMainCRTStartup)
+    target_link_options(tiny_tls_cb_only PRIVATE /NODEFAULTLIB /ENTRY:DllMainCRTStartup /INCREMENTAL:NO)
     target_link_libraries(tiny_tls_cb_only PRIVATE kernel32)
     set_target_properties(tiny_tls_cb_only PROPERTIES
       OUTPUT_NAME tiny_tls_cb_only
@@ -1448,7 +1484,7 @@ if(BUILD_TESTING)
     # DllMain's only work is that one call. No game files.
     add_library(dll_thread_calls SHARED test/fixtures/dll_thread_calls.cpp)
     target_compile_options(dll_thread_calls PRIVATE /W4 /permissive- /utf-8 /GS-)
-    target_link_options(dll_thread_calls PRIVATE /NODEFAULTLIB /ENTRY:dll_thread_calls_main)
+    target_link_options(dll_thread_calls PRIVATE /NODEFAULTLIB /ENTRY:dll_thread_calls_main /INCREMENTAL:NO)
     target_link_libraries(dll_thread_calls PRIVATE kernel32)
     set_target_properties(dll_thread_calls PROPERTIES
       OUTPUT_NAME dll_thread_calls
@@ -1482,7 +1518,7 @@ if(BUILD_TESTING)
     add_library(fixed_base_probe SHARED test/fixtures/fixed_base_probe.cpp)
     target_compile_options(fixed_base_probe PRIVATE /W4 /permissive- /utf-8 /GS-)
     target_link_options(fixed_base_probe PRIVATE /NODEFAULTLIB /ENTRY:fixed_base_probe_main /FIXED /DYNAMICBASE:NO
-                        /BASE:0x7E0000000)
+                        /BASE:0x7E0000000 /INCREMENTAL:NO)
     target_link_libraries(fixed_base_probe PRIVATE kernel32)
     set_target_properties(fixed_base_probe PROPERTIES
       OUTPUT_NAME fixed_base_probe
@@ -1518,7 +1554,7 @@ if(BUILD_TESTING)
     if(GAMEINPUT_LIBRARY)
       add_library(gameinput_host SHARED test/fixtures/gameinput_host.cpp)
       target_compile_options(gameinput_host PRIVATE /W4 /permissive- /utf-8 /GS-)
-      target_link_options(gameinput_host PRIVATE /NODEFAULTLIB /ENTRY:gameinput_host_main)
+      target_link_options(gameinput_host PRIVATE /NODEFAULTLIB /ENTRY:gameinput_host_main /INCREMENTAL:NO)
       target_link_libraries(gameinput_host PRIVATE kernel32 ${GAMEINPUT_LIBRARY})
       set_target_properties(gameinput_host PROPERTIES
         OUTPUT_NAME gameinput_host
@@ -1652,6 +1688,11 @@ if(BUILD_TESTING)
   add_test(NAME resource_detile COMMAND resource_detile_test)
   add_executable(descriptor_table_test test/descriptor_table_test.cpp)
   add_test(NAME descriptor_table COMMAND descriptor_table_test)
+  add_executable(queue_holds_test test/queue_holds_test.cpp)
+  if(WIN32 AND MSVC)
+    target_compile_options(queue_holds_test PRIVATE /W4 /permissive- /EHsc /utf-8)
+  endif()
+  add_test(NAME queue_holds COMMAND queue_holds_test)
   add_executable(shader_library_test test/shader_library_test.cpp)
   add_test(NAME shader_library COMMAND shader_library_test)
   add_executable(native_pso_blend_test test/native_pso_blend_test.cpp)
@@ -1808,6 +1849,9 @@ if(BUILD_TESTING)
   if(WIN32 AND TARGET xg_xs_test)
     add_test(NAME xg_xs COMMAND xg_xs_test)
   endif()
+  if(WIN32 AND TARGET d3d12_xs_alloc_size_test)
+    add_test(NAME d3d12_xs_alloc_size COMMAND d3d12_xs_alloc_size_test)
+  endif()
   if(WIN32 AND TARGET acphal_test)
     add_test(NAME acphal COMMAND acphal_test)
     add_test(NAME acphal_noncached_only COMMAND acphal_test --noncached-only)
@@ -1836,6 +1880,9 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET int3_skip_test)
     add_test(NAME int3_skip COMMAND int3_skip_test)
+  endif()
+  if(WIN32 AND TARGET assert_skip_test)
+    add_test(NAME assert_skip COMMAND assert_skip_test)
   endif()
   if(WIN32 AND TARGET winhttp_offline_test)
     add_test(NAME winhttp_offline COMMAND winhttp_offline_test)
@@ -2035,6 +2082,12 @@ if(BUILD_TESTING)
              "-DTOOL=$<TARGET_FILE:gta6rt>" "-DWANT=${GTA6RT_STACK}"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_stack_reserve.cmake")
     add_test(NAME run_tiny_game_stack COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 stack)
+    # LEONIDA_SKIP_ASSERTS (src/assert_skip.h): two int3 in the mapped image, in no host module, are stepped over and
+    # the game carries on to its normal exit. Without the variable the first one would end the run.
+    add_test(NAME run_tiny_game_skip_asserts COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 int3)
+    set_tests_properties(run_tiny_game_skip_asserts PROPERTIES
+      ENVIRONMENT "LEONIDA_SKIP_ASSERTS=2"
+      FAIL_REGULAR_EXPRESSION "tiny_game: FAIL|LEONIDA_SKIP_ASSERTS: [^\n]* is not")
     # A /GA executable under --run and --init reads its TLS from slot 0, and the trace names gta6rt.exe as the image
     # whose index 0 moved.
     add_test(NAME run_tiny_tls_ga COMMAND ${CMAKE_COMMAND}
@@ -2132,6 +2185,10 @@ if(TARGET Vulkan::Headers)
   add_executable(vulkan_device_fault_test test/vulkan_device_fault_test.cpp)
   target_link_libraries(vulkan_device_fault_test PRIVATE Vulkan::Headers)
   add_test(NAME vulkan_device_fault COMMAND vulkan_device_fault_test)
+  add_executable(address_binding_test test/address_binding_test.cpp)
+  target_link_libraries(address_binding_test PRIVATE Vulkan::Headers)
+  add_test(NAME address_binding COMMAND address_binding_test)
+
   # The AMD breadcrumbs (LEONIDA_DEVICE_MARKERS): seq numbering, marker writes and the likely-hang verdict, on the CPU.
   add_executable(vulkan_device_markers_test test/vulkan_device_markers_test.cpp)
   target_link_libraries(vulkan_device_markers_test PRIVATE Vulkan::Headers)
@@ -2146,6 +2203,18 @@ if(TARGET Vulkan::Headers)
     endif()
     add_test(NAME submit_mutex COMMAND submit_mutex_test)
     set_tests_properties(submit_mutex PROPERTIES TIMEOUT 60)
+  endif()
+
+  # The title HUD reads the memory probe header, which includes Vulkan types.
+  if(WIN32 AND BUILD_TESTING)
+    add_executable(title_hud_test test/title_hud_test.cpp)
+    target_include_directories(title_hud_test PRIVATE shims)
+    target_compile_definitions(title_hud_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    if(MSVC)
+      target_compile_options(title_hud_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    target_link_libraries(title_hud_test PRIVATE Vulkan::Headers user32 psapi)
+    add_test(NAME title_hud COMMAND title_hud_test)
   endif()
 
   foreach(tool vk_harness vk_ps_sweep vk_texture_test vk_sampler_test vk_compute_test vk_store_test vk_pipeline_check vk_command_replay_test
@@ -2197,6 +2266,11 @@ if(TARGET Vulkan::Headers)
   target_link_libraries(xdxr_builder_validation_test PRIVATE Vulkan::Headers)
   if(BUILD_TESTING)
     add_test(NAME xdxr_builder_validation COMMAND xdxr_builder_validation_test)
+  endif()
+  add_executable(uav_clear_unit_test test/uav_clear_unit_test.cpp)
+  target_link_libraries(uav_clear_unit_test PRIVATE Vulkan::Headers)
+  if(BUILD_TESTING)
+    add_test(NAME uav_clear_unit COMMAND uav_clear_unit_test)
   endif()
   # LEONIDA_VK_DEVICE names the GPU in every harness (docs/testing.md, "Choosing the GPU"): a filter that matches no
   # device fails the run in vk_descriptor_bench and vk_sandbox too, instead of testing another GPU (TEST-1141).
@@ -2268,7 +2342,9 @@ if(TARGET Vulkan::Headers)
     if(Python3_FOUND)
       add_test(NAME xdxr_build_check COMMAND "${Python3_EXECUTABLE}" -I
                "${CMAKE_CURRENT_SOURCE_DIR}/../tools/xdxr_bvh.py" check-build "${LEONIDA_XDXR_OUT}" --rays 1000)
-      set_tests_properties(xdxr_build_check PROPERTIES FIXTURES_REQUIRED xdxr_build_cases SKIP_RETURN_CODE 77)
+      # CPU-bound (validates every case and traces 1000 rays in Python): 61-79 s on a desktop CPU, 212 s measured on a
+      # slower host. Its own TIMEOUT wins over a `ctest --timeout 120` (docs/testing.md), which would cut it short.
+      set_tests_properties(xdxr_build_check PROPERTIES FIXTURES_REQUIRED xdxr_build_cases SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
   endif()
   # VulkanQueue/VulkanContext query-state synchronization (remove_query_pool vs commit, cross-queue plan/commit)
@@ -2439,6 +2515,7 @@ if(TARGET Vulkan::Headers)
   if(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
     set(_null_descriptors_spv ${CMAKE_CURRENT_BINARY_DIR}/generated/cs_null_descriptors.spv)
     add_custom_command(OUTPUT ${_null_descriptors_spv}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
       COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} -V --target-env vulkan1.3 -o ${_null_descriptors_spv}
               ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_null_descriptors.comp
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_null_descriptors.comp
@@ -2534,6 +2611,16 @@ if(TARGET Vulkan::Headers)
   endif()
   if(BUILD_TESTING)
     add_test(NAME vulkan_scratch COMMAND vulkan_scratch_test)
+  endif()
+  # CPU-only: the address guard's page-table buffer is shared by the device's queue families
+  # (runtime/src/address_guard_buffer.h).
+  add_executable(address_guard_buffer_test test/address_guard_buffer_test.cpp)
+  target_link_libraries(address_guard_buffer_test PRIVATE Vulkan::Headers)
+  if(MSVC)
+    target_compile_options(address_guard_buffer_test PRIVATE /W4 /permissive- /utf-8)
+  endif()
+  if(BUILD_TESTING)
+    add_test(NAME address_guard_buffer COMMAND address_guard_buffer_test)
   endif()
   if(WIN32)
     # CPU-only: a completed GPU label is stored into a page the D3D12 layer watches (read-only until written) and
@@ -3278,6 +3365,8 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_indirect_group_budget PROPERTIES SKIP_RETURN_CODE 77
         ENVIRONMENT "LEONIDA_INDIRECT_GROUP_BUDGET=2")
       set_tests_properties(d3d12_indirect_dispatch_count PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME d3d12_bundle_indirect_dispatch COMMAND d3d12_indirect_dispatch_count_test --bundle)
+      set_tests_properties(d3d12_bundle_indirect_dispatch PROPERTIES SKIP_RETURN_CODE 77)
 
       # A single ordinary compute PSO and direct dispatch for cold/warm production journal comparisons;
       # only the authored two-counter shader is shared with the indirect test.
@@ -4335,7 +4424,9 @@ if(TARGET Vulkan::Headers)
                                  LEONIDA_TEST_VS_SPV="${LEONIDA_TEST_VS}" LEONIDA_TEST_PS_SPV="${LEONIDA_TEST_PS}")
       target_compile_options(d3d12_msaa_draw_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_msaa_draw COMMAND d3d12_msaa_draw_test)
-      set_tests_properties(d3d12_msaa_draw PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME d3d12_custom_samples COMMAND d3d12_msaa_draw_test --custom-samples)
+      add_test(NAME d3d12_sample_grid_reset COMMAND d3d12_msaa_draw_test --sample-grid)
+      set_tests_properties(d3d12_msaa_draw d3d12_custom_samples d3d12_sample_grid_reset PROPERTIES SKIP_RETURN_CODE 77)
       # Geometry shaders: a VS+GS+PS pipeline whose GS emits each triangle twice.
       add_executable(d3d12_geometry_test test/d3d12_geometry_test.cpp shims/d3d12_xs_device.cpp shims/d3d12_xs_pso_stream.cpp
                      ${LEONIDA_TEST_VS} ${LEONIDA_TEST_GS_DOUBLE} ${LEONIDA_TEST_PS})
@@ -4560,13 +4651,18 @@ if(TARGET Vulkan::Headers)
     # Subgroup size control in PSOs, end to end: runtime/test/shaders/cs_w64x_readlane.asm translated natively and with
     # --wave64-emulate, and cs_wqm_w32.asm, built here with tools/rdna2spirv.py through test/shaders/build.py. Needs
     # llvm-mc with the AMDGPU target (LLVM_MC in the environment, as for the other shader tests, or llvm-mc on PATH)
-    # and the Vulkan SDK's spirv tools; without them the test is not built.
+    # and the Vulkan SDK's spirv tools; without them the test is not built. build.py gets the folder of the spirv-as
+    # CMake found (LEONIDA_SPIRV_TOOLS), like the other shader rules, so the tools need not be on PATH.
     if(DEFINED ENV{LLVM_MC})
       set(LEONIDA_LLVM_MC "$ENV{LLVM_MC}")
     else()
       find_program(LEONIDA_LLVM_MC llvm-mc HINTS "C:/msys64/ucrt64/bin")
     endif()
-    if(LEONIDA_LLVM_MC AND Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+    find_program(LEONIDA_SPIRV_AS spirv-as HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+    find_program(LEONIDA_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+    if(LEONIDA_LLVM_MC AND LEONIDA_SPIRV_AS AND LEONIDA_SPIRV_VAL AND Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+      get_filename_component(LEONIDA_SPIRV_TOOLS_DIR ${LEONIDA_SPIRV_AS} DIRECTORY)
+      file(TO_NATIVE_PATH "${LEONIDA_SPIRV_TOOLS_DIR}" LEONIDA_SPIRV_TOOLS_NATIVE)
       set(LEONIDA_SG_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/subgroup_shaders)
       set(LEONIDA_SG_INDEXES "")
       foreach(case "w64_native;cs_w64x_readlane;0" "w64_emulated;cs_w64x_readlane;1" "w32_native;cs_wqm_w32;0"
@@ -4579,8 +4675,8 @@ if(TARGET Vulkan::Headers)
           OUTPUT ${index}
           # The standalone harness runs these with the V# at s[0:3]; d3d12_subgroup_test passes it as four root
           # constants, which the D3D12 compute layout puts at s[4:7] (LEONIDA_USER_DATA_SHIFT=4, D3D-448).
-          COMMAND ${CMAKE_COMMAND} -E env LLVM_MC=${LEONIDA_LLVM_MC} LEONIDA_W64_EMULATE=${emulate}
-                  LEONIDA_USER_DATA_SHIFT=4
+          COMMAND ${CMAKE_COMMAND} -E env "LLVM_MC=${LEONIDA_LLVM_MC}" "LEONIDA_SPIRV_TOOLS=${LEONIDA_SPIRV_TOOLS_NATIVE}"
+                  LEONIDA_W64_EMULATE=${emulate} LEONIDA_USER_DATA_SHIFT=4
                   $<TARGET_FILE:Python3::Interpreter> -I ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/build.py
                   ${LEONIDA_SG_DIR}/${folder} ${shader}
           DEPENDS ${LEONIDA_TRANSLATOR_DEPS}
@@ -4610,7 +4706,7 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_subgroup COMMAND d3d12_subgroup_test)
       set_tests_properties(d3d12_subgroup PROPERTIES SKIP_RETURN_CODE 77)
     else()
-      message(STATUS "llvm-mc (set LLVM_MC) or glslangValidator not found: d3d12_subgroup_test is not built")
+      message(STATUS "llvm-mc (set LLVM_MC), spirv-as/spirv-val or glslangValidator not found: d3d12_subgroup_test is not built")
     endif()
 
     # Clears on every format class against WARP (needs a Vulkan GPU; exit 77 without one).
@@ -4818,6 +4914,13 @@ if(TARGET Vulkan::Headers)
     add_test(NAME replay_pipeline_compiles COMMAND replay_pipeline_compiles_test)
     add_test(NAME replay_pipeline_compiles_strict COMMAND replay_pipeline_compiles_test)
     set_tests_properties(replay_pipeline_compiles_strict PROPERTIES ENVIRONMENT "LEONIDA_STRICT_REPLAY=1")
+    # A dropped ExecuteIndirect(DISPATCH) prepares and emits no clamp pass, and owns no list budget (no GPU).
+    add_executable(replay_dropped_indirect_clamp_test test/replay_dropped_indirect_clamp_test.cpp)
+    target_link_libraries(replay_dropped_indirect_clamp_test PRIVATE Vulkan::Headers)
+    if(WIN32)
+      target_compile_definitions(replay_dropped_indirect_clamp_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    add_test(NAME replay_dropped_indirect_clamp COMMAND replay_dropped_indirect_clamp_test)
     # The request hook of ComputePipeline / GraphicsPipeline that pipeline_order.h's recorder hangs on (no GPU).
     add_executable(replay_pipeline_order_hook_test test/replay_pipeline_order_hook_test.cpp)
     target_link_libraries(replay_pipeline_order_hook_test PRIVATE Vulkan::Headers)
@@ -4854,6 +4957,13 @@ if(TARGET Vulkan::Headers)
       target_compile_definitions(clear_color_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
     add_test(NAME clear_color COMMAND clear_color_test)
+    # CPU side of the Depth24 emulation (src/depth24.h) under every floating-point rounding mode; no GPU, no Vulkan.
+    add_executable(depth24_cpu_test test/depth24_cpu_test.cpp)
+    target_link_libraries(depth24_cpu_test PRIVATE Vulkan::Headers)
+    if(WIN32)
+      target_compile_definitions(depth24_cpu_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    add_test(NAME depth24_cpu COMMAND depth24_cpu_test)
     # FramePacer of the Xbox presentation path on a fake clock (src/frame_pacer.h); no GPU, no Vulkan.
     add_executable(frame_pacer_test test/frame_pacer_test.cpp)
     find_package(Threads REQUIRED)
@@ -4907,6 +5017,13 @@ if(TARGET Vulkan::Headers)
     add_executable(replay_uav_clear_offset_test test/replay_uav_clear_offset_test.cpp)
     target_link_libraries(replay_uav_clear_offset_test PRIVATE Vulkan::Headers)
     add_test(NAME replay_uav_clear_offset COMMAND replay_uav_clear_offset_test)
+    # GPU replay helpers: cached device proc lookups, BAR-aware memory fallback, and failure cleanup (no GPU).
+    add_executable(vk_helper_proc_cache_test test/vk_helper_proc_cache_test.cpp)
+    target_link_libraries(vk_helper_proc_cache_test PRIVATE Vulkan::Headers)
+    if(WIN32)
+      target_compile_definitions(vk_helper_proc_cache_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    add_test(NAME vk_helper_proc_cache COMMAND vk_helper_proc_cache_test)
     # ResolveQueryData suspends conditional rendering around un-ended vkCmdFillBuffer runs as well as dispatches (D3D-148).
     add_executable(replay_query_predication_test test/replay_query_predication_test.cpp)
     target_link_libraries(replay_query_predication_test PRIVATE Vulkan::Headers)

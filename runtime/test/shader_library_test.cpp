@@ -13,6 +13,13 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #define CHECK(condition) do {                                    \
     if (!(condition)) {                                          \
         std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); \
@@ -541,6 +548,16 @@ int main() {
         input.seekg(0, std::ios::end);
         CHECK(read_spirv_words(input, input.tellg()) == header);
     }
+    {
+        const std::vector<std::uint32_t> module = {0x07230203, 0x00010300, 0, 1, 0, 0x00010000};
+        std::string reversed(reinterpret_cast<const char*>(module.data()), module.size() * sizeof(module.front()));
+        for (std::size_t offset = 0; offset < reversed.size(); offset += sizeof(module.front())) {
+            std::reverse(reversed.begin() + offset, reversed.begin() + offset + sizeof(module.front()));
+        }
+        std::istringstream input(reversed);
+        input.seekg(0, std::ios::end);
+        CHECK(read_spirv_words(input, input.tellg()) == module);
+    }
     for (const auto& bad : {std::string{}, header_bytes.substr(0, 16), header_bytes + 'x',
                             std::string("bad!") + header_bytes.substr(4)}) {
         std::istringstream input(bad);
@@ -659,6 +676,33 @@ int main() {
     std::filesystem::create_directories(dir);
     const std::string hash = sha256_hex(skewed(600));
     const std::string hash2 = sha256_hex(bytes("another program"));
+#ifdef _WIN32
+    // A complete JSON object in the readable prefix must not hide a read error in the tail.
+    {
+        const auto locked_dir = dir / "locked-tail";
+        std::filesystem::create_directory(locked_dir);
+        const auto path = locked_dir / "index.json";
+        constexpr DWORD lock_offset = 64 * 1024;
+        {
+            std::ofstream index(path, std::ios::binary);
+            index << "{}" << std::string(lock_offset - 2, ' ') << '!';
+            CHECK(index.good());
+        }
+        const HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lock != INVALID_HANDLE_VALUE);
+        OVERLAPPED range{};
+        range.Offset = lock_offset;
+        const BOOL locked = LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range);
+        ShaderLibrary partial;
+        std::string error;
+        const bool loaded = locked && partial.load(locked_dir, &error);
+        CloseHandle(lock);
+        CHECK(locked);
+        CHECK(!loaded);
+        CHECK(!partial.loaded() && error == "index.json could not be read");
+    }
+#endif
     {
         std::ofstream index(dir / "index.json", std::ios::binary);
         index << "\xef\xbb\xbf" "{\"cs_test\": {\"stage\": \"cs\", \"fssm_sha256\": \"" << hash
@@ -675,7 +719,7 @@ int main() {
                  " \"ps_out\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << hash << "\", \"inputs\": [0, 1, 28, 29], "
                  "\"outputs\": [0, 2], \"f16_halves\": {\"0\": [28, 29], \"bad\": [1], \"-1\": [1, 2], "
                  "\"+2\": [3, 4], \" 3\": [5, 6], \"4294967296\": [9, 10], \"99999999999999999999\": [11, 12], "
-                 "\"7\": [20, 21]}},\n"
+                 "\"7\": [20, 21]}, \"needs_maintenance8\": true},\n"
                  " \"ps_native\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << hash2 << "\", \"wave64\": true, "
                  "\"subgroup_size\": 64},\n"
                  " \"cs_emulated\": {\"stage\": \"cs\", \"fssm_sha256\": \"" << hash2 << "\", \"wave64\": true, "
@@ -704,6 +748,7 @@ int main() {
           vs_all[1]->input_signature[0].register_index == 0);
     const ShaderEntry* ps = library.find("ps", hash);
     CHECK(ps && ps->outputs.size() == 2 && ps->outputs[1] == 2);
+    CHECK(ps->needs_maintenance8 && !vs->needs_maintenance8);  // read from the index; absent means false
     CHECK(ps->inputs.size() == 4 && ps->inputs[0] == 0 && ps->inputs[3] == 29);
     CHECK(ps->f16_halves.size() == 2 && ps->f16_halves.at(0)[0] == 28 && ps->f16_halves.at(0)[1] == 29 &&
           ps->f16_halves.at(7)[0] == 20 && ps->f16_halves.at(7)[1] == 21);
@@ -720,6 +765,36 @@ int main() {
           emulated->emulated());
     CHECK(emulated->lds_bytes == 33332 && entry->lds_bytes == 0);  // workgroup bytes, emulation included (SHADER-309)
     CHECK(library.spirv(*entry).size() == 5);
+
+    // JSON names are UTF-8 even when the host filesystem's narrow encoding is not.
+    {
+        const auto folder = dir / "utf8";
+        std::filesystem::create_directories(folder);
+        {
+            std::ofstream index(folder / "index.json", std::ios::binary);
+            index << "{\"cs_\\u00e9\": {\"stage\": \"cs\", \"fssm_sha256\": \"" << hash << "\"},"
+                     "\"cs_alias\": {\"stage\": \"cs\", \"spv\": \"explicit_\\u00e9.spv\", \"fssm_sha256\": \""
+                  << hash2 << "\"}}";
+        }
+        const std::uint32_t words[5] = {0x07230203, 0x00010500, 0, 1, 0};
+        for (const auto* name : {u8"cs_\u00e9.spv", u8"explicit_\u00e9.spv"}) {
+            std::ofstream module(folder / name, std::ios::binary);
+            module.write(reinterpret_cast<const char*>(words), sizeof(words));
+            CHECK(module.good());
+        }
+        ShaderLibrary utf8;
+        CHECK(utf8.load(folder));
+        for (const auto& key : {hash, hash2}) {
+            const auto* module = utf8.find("cs", key);
+            CHECK(module && utf8.spirv_bytes(*module) == sizeof(words));
+            CHECK(utf8.spirv(*module).size() == 5);
+        }
+        auto fallback = *utf8.find("cs", hash2);
+        fallback.name = "\xc3";  // an incomplete UTF-8 sequence in the default name
+        CHECK(utf8.spirv_bytes(fallback) == sizeof(words));
+        CHECK(utf8.spirv(fallback).size() == 5);
+    }
+
     // A relative folder (LEONIDA_SHADERS=spirv) is fixed when it is loaded: the modules are read later, after the title
     // may have changed the current directory, and must still come from the folder that was loaded.
     {

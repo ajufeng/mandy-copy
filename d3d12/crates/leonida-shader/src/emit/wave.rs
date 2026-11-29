@@ -397,7 +397,13 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 _ => one(Sym::Unknown),
             }
         };
-        let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+        // A v_add_f16 whose op_sel picks a high half (of a source, or the destination's) is not the
+        // low-half sum the folds read, so it is not followed. (v_permlanex16's same bits are its
+        // fetch-inactive and bound controls, and stay out of this.) After Bebrik229/
+        // VIctory-NVIDIA-Hybrid 360f5979a0 and aa8cd0c02c (co-author prostozazozin; GPL-3.0, as this),
+        // the two together.
+        let high_half = name == "v_add_f16" && v.opsel != 0;
+        let modifiers = v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
         if name == "v_readlane_b32" {
             let (Some(Operand::Scalar { code, .. }), Some(src), Some(lane)) =
                 (v.dst, v.src.first(), v.src.get(1))
@@ -1183,6 +1189,51 @@ mod tests {
         // lanes two apart first, neighbours second: every lane counted once, but
         // (x0 + x2) + (x1 + x3) rounds differently from (x0 + x1) + (x2 + x3)
         let (found, _) = shape(&words(quads, pairs));
+        assert_eq!(found, None);
+    }
+
+    /// The same tree with its add across the two rows in the VOP3 form: followed with op_sel 0,
+    /// and not when op_sel picks the sources' high halves (not the low-half sum the folds read).
+    #[test]
+    fn a_sum_of_high_halves_is_not_followed() {
+        let words = |add: [u32; 2]| {
+            [
+                0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+                0xD501_0001,
+                0x0012_0E80, // v_cndmask_b32 v1, 0, v7, s[4:5]
+                0x6402_02E9,
+                0xDE54_C101, // v_add_f16 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+                0x6402_02E9,
+                0x9360_1201, // v_add_f16 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+                0x6402_02E9,
+                0x0009_2401, // v_add_f16 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+                0x6402_02FA,
+                0xFF09_4001, // v_add_f16 v1, v1, v1 row_mirror bound_ctrl:1
+                0xD778_0002,
+                0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+                add[0],
+                add[1], // v_add_f16 v1, v2, v1 (VOP3)
+                0xD760_0007,
+                0x0001_4101, // v_readlane_b32 s7, v1, 32
+                0x6402_0207, // v_add_f16 v1, s7, v1
+                0xD760_0007,
+                0x0001_0101, // v_readlane_b32 s7, v1, 0
+                0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+            ]
+        };
+        let shape = |w: &[u32]| {
+            let p = build(w, true);
+            let insts = &p.blocks[0].insts;
+            let saved = insts[0].write(Reg::S(4)).unwrap();
+            let v7 = p.inputs.iter().find_map(|&(r, v)| (r == Reg::V(7)).then_some(v)).unwrap();
+            let total = insts[insts.len() - 3].write(Reg::S(7)).unwrap();
+            (sections(&p, 0)[&0].shapes.get(&total).copied(), Shape::Active(Op::AddH, v7, saved, 0))
+        };
+        let low = vop3(1, 0x132, 258, 257, 0); // v_add_f16 v1, v2, v1
+        let (found, want) = shape(&words(low));
+        assert_eq!(found, Some(want));
+        let high = [low[0] | 3 << 11, low[1]]; // op_sel:[1,1,0]
+        let (found, _) = shape(&words(high));
         assert_eq!(found, None);
     }
 

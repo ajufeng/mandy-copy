@@ -510,6 +510,49 @@ unsafe impl Send for BakeList {}
 /// upload-only host command list.
 static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(None);
 
+/// Leonida: bake upload lists sent ahead ([`bake_ahead`]) and not known to have run yet, with the
+/// number of their submission.
+static BAKE_FLYING: std::sync::Mutex<Vec<(BakeList, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a decoration bake's uploads are sent ahead as a flight of their own (`Host::execute_gated`),
+/// their slots shown by the gate's thread once the card has run them, and the list with the bake's
+/// draw sent behind a gate in the card's queue that opens then, instead of settling everything in
+/// the air, waiting for the uploads and showing the slots then (`LEONIDA_BAKE_AHEAD=1`, or by turns
+/// with `LEONIDA_AB`; off by default). Either way no list sees a slot's new view before its upload
+/// has run, and the bake's draw sees it. On a tour (2026-11-29) the synchronous form was the one
+/// submission waited for in play ("lists run synchronously"): 0.2 a frame, 20 to 60 ms each, 3.5 to
+/// 12.4 ms a frame of a list thread's time. With the gate right behind the uploads (the first form
+/// of this) the card waited 2.2 to 3.4 ms at each while the slots were shown, and in turns of 4 s
+/// moving (33 pairs) the frame was the same: median +0.9 +-1.6 ms (the median pair -0.4). In front of
+/// the bake's list, as now, no submission made the card wait at it, and the frame was still the same
+/// (33 pairs: +2.0 +-1.8 ms, the median pair +0.2), with no fault in 546 frames of a recorded tour:
+/// the list threads' waits do not reach the frame here, so it stays off.
+fn bake_ahead() -> bool {
+    const SWITCH: &str = "LEONIDA_BAKE_AHEAD";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(SWITCH))
+}
+
+/// Leonida: the bake's upload list just sent ahead as submission `number` ([`bake_ahead`]) waits in
+/// [`BAKE_FLYING`] until the card has run it; the slot takes one there that it has run (reset), or
+/// none, and a new one is made at the next bake.
+fn bake_flown(slot: &mut Option<BakeList>, number: u64) {
+    let mut flying = BAKE_FLYING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = slot.take() {
+        flying.push((list, number));
+    }
+    let finished = crate::host::finished_submission();
+    if let Some(i) = flying.iter().position(|&(_, n)| n <= finished) {
+        let (list, _) = flying.swap_remove(i);
+        list.0.reset();
+        *slot = Some(list);
+    }
+}
+
 /// Pending descriptor publications for a synchronous bake upload pass: slots
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
 /// upload list has finished executing on the host GPU.
@@ -517,6 +560,12 @@ struct BakeSync {
     publish: Vec<(u32, u64, u64)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
+
+/// Leonida: a bake's [`BakeSync::keep`], let go on the gate's thread once its slots are shown
+/// ([`bake_ahead`]).
+struct BakeKept(#[allow(dead_code)] Vec<std::sync::Arc<crate::resource::HostTexture>>);
+// SAFETY: reference-counted host textures (D3D12 objects, free-threaded), only dropped there.
+unsafe impl Send for BakeKept {}
 
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
@@ -1048,6 +1097,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
+    /// of the record's words, the tested depth target and the side ([`entry_once`]): the list's epoch then, whether
+    /// the view was of that depth target, and whether it showed an aliased texture.
+    entry_ready: std::collections::HashMap<u64, (u64, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap number
     /// (`HostHeap::id`: a heap made at the same address is another),
     /// first, count; given back when the list has run, is reset or released.
@@ -1193,6 +1246,7 @@ impl State {
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
+        self.entry_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1296,6 +1350,7 @@ impl State {
             _root_uav_slots: std::mem::take(&mut self.root_uav_slots),
         };
         self.fresh_tables.clear();
+        self.entry_ready.clear();
         self.recording = 0;
         self.tables_gone = true;
         Some(held)
@@ -1772,6 +1827,64 @@ fn recheck_every() -> u64 {
     *EVERY.get_or_init(|| {
         std::env::var("LEONIDA_HEAP_RECHECK_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300)
     })
+}
+
+/// The look count of a slot a look found changed with nothing told of it
+/// ([`painted_every`]): looked at again every so many frames for good, not by
+/// [`RECHECK_FRAMES`].
+const PAINTED: u8 = u8::MAX;
+
+/// How many frames apart a texture picked by index is looked at once a look
+/// found it changed with nothing to tell of it (`LEONIDA_PAINTED_EVERY=<frames>`,
+/// 8 unless said, at most 120; 0: as before, by [`RECHECK_FRAMES`] and then
+/// [`recheck_every`]).
+///
+/// Such a texture is one the title paints through another view of its pages
+/// (all of 191 in a run on an RTX 3080 Ti had blocks shown elsewhere): changed
+/// again and again 13 to 53 frames after its upload, the schedule's looks,
+/// and between looks shown as it was up to 40 frames before. Here the look
+/// after a change comes in the next frame ([`recheck_soon`]), and then the
+/// schedule began again: 4, 12, 40 frames on. A look reads 48 KiB. After
+/// trustno1-coder/VIctory-NVIDIA cbf5d68d and 76db3ec3 (Chris James, GPL-3.0,
+/// as this), where it is off unless given a number of frames.
+fn painted_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("LEONIDA_PAINTED_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).min(120)
+    })
+}
+
+/// The memory (start addresses) of textures a look found painted, with
+/// [`painted_every`]: one uploaded there again starts at that pace, under
+/// whatever slot, and not by [`RECHECK_FRAMES`] (the mark was a slot's, and a
+/// slot written again lost it: such textures were found changed for the first
+/// time 56 and 176 frames after their upload there). At most
+/// [`PAINTED_AT_MOST`] addresses; memory used again for another texture costs
+/// that one a look every few frames.
+static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+const PAINTED_AT_MOST: usize = 4096;
+
+/// `at` holds a texture a look found painted ([`PAINTED_AT`]).
+fn painted_at(at: u64) {
+    let mut set = PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() >= PAINTED_AT_MOST {
+        set.clear();
+    }
+    set.insert(at);
+}
+
+/// The wait and look count of an upload's first look: at [`painted_every`]'s
+/// pace for memory found painted before ([`PAINTED_AT`]), else as given.
+fn first_look(at: u64, wait: u64, looks: u8) -> (u64, u8) {
+    if painted_every() > 0
+        && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&at))
+    {
+        (wait.min(painted_every()), PAINTED)
+    } else {
+        (wait, looks)
+    }
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -2286,7 +2399,7 @@ impl State {
         // (`crate::fg::gbuffer`). The pass is the one with four or more targets, one of them two 16-bit floats
         // (DXGI format 34), and a depth target of that size.
         const VELOCITY: u32 = 34;
-        if crate::fg::active() && views.len() >= 4 && self.depth != 0 {
+        if crate::fg::collecting() && views.len() >= 4 && self.depth != 0 {
             let velocity = (0..views.len().min(8)).find(|&i| formats[i] == VELOCITY && titles[i] != 0);
             if let (Some(i), Some((depth, _))) = (velocity, dsv.as_ref())
                 && let Some(motion) = views[i].0
@@ -2696,6 +2809,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // What the dynamic slots made from here on show is this list's to keep
+        // (`crate::descriptor::host::keep_by_list`).
+        let _keeping = crate::descriptor::host::keeping(list);
         let l = &list.list;
         // What is drawn or dispatched with it may write through unordered
         // access: the title's next wait for shader writes is one
@@ -3517,6 +3633,9 @@ impl State {
                 }
             }
             let exact = bake_exact();
+            // (With the uploads sent ahead: the number of their submission, once the list is let
+            // go of the slot below.)
+            let mut flown = None;
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
@@ -3549,7 +3668,35 @@ impl State {
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
-                if bake_list.has_recorded_work() {
+                let recorded = bake_list.has_recorded_work();
+                if bake_ahead() && (recorded || !sync.publish.is_empty()) {
+                    if recorded {
+                        bake_list.close();
+                    }
+                    // Shown by the gate's thread, the heap looked up again there (it may be gone).
+                    let at = std::ptr::from_ref(heap) as usize;
+                    let BakeSync { publish, keep } =
+                        std::mem::replace(&mut sync, BakeSync { publish: Vec::new(), keep: Vec::new() });
+                    let keep = BakeKept(keep);
+                    let show = move || {
+                        crate::descriptor::with_heap(at, |heap| {
+                            if let Some(host) = heap.host() {
+                                for (index, handle, key) in publish {
+                                    let _ = host.publish_uploaded_slot(index, handle, key);
+                                }
+                            }
+                        });
+                        drop(keep);
+                    };
+                    let (number, _) = gpu.execute_gated(recorded.then_some(bake_list), Box::new(show));
+                    if recorded {
+                        if number == 0 {
+                            bake_list.reset();
+                        } else {
+                            flown = Some(number);
+                        }
+                    }
+                } else if recorded {
                     bake_list.close();
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
@@ -3565,6 +3712,12 @@ impl State {
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
+                if let Some(number) = flown {
+                    bake_flown(&mut bake_slot, number);
+                }
+                // The bake's draw picks by index what this pass, or one on another thread, uploaded:
+                // its list waits behind a gate not opened yet (none in the synchronous form).
+                list.wait_gate(crate::host::gate_pending());
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return;
             }
@@ -3896,6 +4049,8 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            // The look count the upload's first look starts from ([`PAINTED`]).
+            let mut looks_next = 0;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 let now = crate::texture::fingerprint(at, len);
                 // Leonida: a change the look's three windows did not see
@@ -3916,9 +4071,15 @@ impl State {
                 }
                 if now == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match (RECHECK_FRAMES.get(usize::from(looks) + 1), recheck_every()) {
-                        (Some(wait), _) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // A texture found painted keeps its pace for good ([`painted_every`]).
+                    let next = if looks == PAINTED && painted_every() > 0 {
+                        Some((painted_every(), PAINTED))
+                    } else {
+                        RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
+                    };
+                    match (next, recheck_every()) {
+                        (Some((wait, looks)), _) => {
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
                         // Past the schedule: on a slow beat for as long as
                         // the slot shows this texture (`recheck_every`).
@@ -3946,6 +4107,13 @@ impl State {
                 }
                 if recheck_soon() {
                     again_in = 1;
+                }
+                // Painted through another view: looked at on a steady beat from now on, at that
+                // memory under any slot ([`painted_every`]; the next look still comes at once).
+                if painted_every() > 0 {
+                    looks_next = PAINTED;
+                    again_in = again_in.min(painted_every());
+                    painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -4160,7 +4328,8 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        let (wait, looks) = first_look(at, again_in, looks_next);
+                        host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -4291,7 +4460,8 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    let (wait, looks) = first_look(at, again_in, looks_next);
+                    host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
@@ -4975,8 +5145,8 @@ impl State {
     }
 
     /// (False if the entry's view was not gone through: no table, heap or view of it.)
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -4989,7 +5159,51 @@ impl State {
         let mirrored = host.mirror(index, handle, true);
         let went = mirrored.is_some();
         if let Some(view) = mirrored {
-            readable(list, u.kind, &view);
+            // What the view shows this list brought up to date for a shader that reads it, and nothing changed in
+            // the list since: not again ([`entry_once`]). The host slot is made either way (`mirror` above).
+            let key = (u.kind == ResourceType::Srv && ready_once() && entry_once())
+                .then(|| crate::descriptor::record_at(handle))
+                .flatten()
+                .map(|words| {
+                    let tested = TESTED_DEPTH.get().0 as u64;
+                    let mut h = RecordHash::default();
+                    h.add(words);
+                    h.add([tested as u32, (tested >> 32) as u32, u32::from(compute)]);
+                    h.0
+                });
+            let known = key
+                .and_then(|key| self.entry_ready.get(&key).copied())
+                .filter(|&(epoch, _, aliased)| epoch == list.epoch() && !(aliased && list_alias_exact()));
+            if key.is_some() {
+                entry_once_counted(known.is_some());
+            }
+            match (key, known) {
+                (_, Some((_, depth, _))) => {
+                    if depth {
+                        let tested = TESTED_DEPTH.get();
+                        TESTED_DEPTH.set((tested.0, true));
+                    }
+                }
+                (Some(key), None) => {
+                    let before = TESTED_DEPTH.get();
+                    let _ = crate::residency::take_staging_deferred();
+                    TESTED_DEPTH.set((before.0, false));
+                    let aliased = readable(list, u.kind, &view);
+                    let depth = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((before.0, before.1 || depth));
+                    // (A texture whose staging was put off is not up to date yet: as the views of tables made
+                    // afresh, `Listed::ready`.)
+                    if !crate::residency::take_staging_deferred() {
+                        if self.entry_ready.len() >= 16384 {
+                            self.entry_ready.clear();
+                        }
+                        self.entry_ready.insert(key, (list.epoch(), depth, aliased));
+                    }
+                }
+                (None, None) => {
+                    readable(list, u.kind, &view);
+                }
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -5164,7 +5378,9 @@ impl State {
                 self.views_untold |= untold;
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
+            // table's address (tagged: a heap object is aligned, a table is on 32 bytes).
+            let content = content_tables();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -5177,12 +5393,26 @@ impl State {
                         h.add([u32::MAX, slot.into(), k]);
                     }
                 }
-                (table, n, h.0)
+                (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0)
             };
+            // The title's own slots of this table.
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                // The same table at another place of the title's heap ([`content_tables`]): its own slots there
+                // are a table's as well, as those of the place it was made for were made so below.
+                if content {
+                    let elsewhere = known.title != title_first;
+                    content_counted(elsewhere);
+                    if elsewhere {
+                        known.title = title_first;
+                        if let Some(title) = title_first {
+                            title_slots_tabled(list, host, group, &selected, table, title, n);
+                        }
+                    }
+                }
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
@@ -5257,12 +5487,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false, title: title_first });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -6807,6 +7036,76 @@ struct FreshTable {
     /// Whether an entry a reader had brought up to date showed an aliased
     /// texture ([`list_alias_exact`]): such a table is never left as it is.
     aliased: bool,
+    /// The first of the title's own slots of the table that were made a table's last ([`content_tables`]).
+    title: Option<u32>,
+}
+
+/// Whether tables made afresh are known by their heap and what they hold, not by where they lie in the title's heap.
+/// The title has a draw's tables at new places in its heap every time, holding the same few views: each was made
+/// afresh again in the list, its slots taken, its descriptors copied and its views brought up to date. Known by what
+/// they hold, the slots made for the first are bound for the others in the list, and the title's own slots of each
+/// place are still made a table's, out of the queue of textures picked by index, and the textures read made in place
+/// ([`title_slots_tabled`]). From crossducking/RAZDA4A-XEN (GPL-3.0), its content-addressed tables (wave 15's notes:
+/// the tables' mirroring 24.8 ms a frame to 4.4-10.6); written here anew. Off unless `LEONIDA_CONTENT_TABLES=1`; by
+/// turns under A/B.
+fn content_tables() -> bool {
+    crate::asked!("LEONIDA_CONTENT_TABLES")
+}
+
+/// Tables made afresh found again by what they hold ([`content_tables`]): at the same place, at another, since the
+/// start (added 256 at a time per thread).
+pub(crate) static CONTENT_TABLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn content_counted(elsewhere: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|local| {
+        let (mut same, mut other) = local.get();
+        if elsewhere {
+            other += 1;
+        } else {
+            same += 1;
+        }
+        if same + other >= 256 {
+            CONTENT_TABLES[0].fetch_add(u64::from(same), Ordering::Relaxed);
+            CONTENT_TABLES[1].fetch_add(u64::from(other), Ordering::Relaxed);
+            (same, other) = (0, 0);
+        }
+        local.set((same, other));
+    });
+}
+
+/// A table made afresh for another place of the title's heap, read at `table` ([`content_tables`]): the title's own
+/// slots there, from `title` on, are made a table's as [`State::tables`] makes those of the place it is made for: all
+/// of them (of a big one only those the shader names), and those of textures out of the queue of textures picked by
+/// index, made in place after the list if the draw reads them.
+fn title_slots_tabled(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    group: &TableGroup,
+    selected: &[u32],
+    table: u64,
+    title: u32,
+    n: u32,
+) {
+    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+        host.slot_tabled(title + k);
+    }
+    for k in 0..n {
+        let handle = table + u64::from(k) * 32;
+        let Some(view) = crate::descriptor::view(handle) else {
+            continue;
+        };
+        if !crate::descriptor::host::is_texture_view(&view) {
+            continue;
+        }
+        let kind = group.entry(k).map(|u| u.kind).or_else(|| selected.binary_search(&k).ok().and_then(|_| view_kind(&view)));
+        host.texture_slot_tabled(title + k, kind.is_some());
+        if kind.is_some() {
+            host.mirror_after(list, title + k, handle);
+        }
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -6814,6 +7113,44 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("LEONIDA_READY_ONCE")
+}
+
+/// Whether a view of a table read in place that the list brought up to date already, for a shader that reads it,
+/// is left at that while nothing in the list changes, as the views of tables made afresh are ([`ready_once`],
+/// `Listed::ready`). The title has a draw's tables at new addresses each time, so every entry of every table it
+/// reads in place looked up its buffer's copy, its texture's host copy and state again at every draw (`readable`
+/// 15 % of the list threads' samples, profile `listdrs`, 2026-11-29). A view of an aliased texture is gone through
+/// again ([`list_alias_exact`]), and one whose staging was put off is not taken as up to date. From
+/// ReZOnGithub/VIctory-lap (GPL-3.0-or-later), its ENTRY_ONCE (1d52e85). On since 2026-11-29: by turns of 4 s
+/// standing (runs d56 and d62, three clean runs) the frame's median -1.59 +-0.39, -0.70 +-0.31 and -0.55 +-0.27 ms,
+/// and a tour with it on (run d60) showed nothing the tours without it do not. `LEONIDA_ENTRY_ONCE=0`: every entry is
+/// brought up to date at every draw, as before; by turns under A/B.
+fn entry_once() -> bool {
+    crate::toggled!("LEONIDA_ENTRY_ONCE")
+}
+
+/// Entries of tables read in place asked about ([`entry_once`]): brought up to date, found so, since the start
+/// (added 256 at a time per thread).
+pub(crate) static ENTRY_ONCE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn entry_once_counted(known: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|local| {
+        let (mut done, mut found) = local.get();
+        if known {
+            found += 1;
+        } else {
+            done += 1;
+        }
+        if done + found >= 256 {
+            ENTRY_ONCE[0].fetch_add(u64::from(done), Ordering::Relaxed);
+            ENTRY_ONCE[1].fetch_add(u64::from(found), Ordering::Relaxed);
+            (done, found) = (0, 0);
+        }
+        local.set((done, found));
+    });
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

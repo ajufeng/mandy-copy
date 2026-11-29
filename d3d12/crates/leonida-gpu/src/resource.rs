@@ -1513,6 +1513,73 @@ impl Drop for Held {
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// How often [`TARGETS_AT`] changed: raised under its lock before each change.
+#[cfg(windows)]
+static TARGETS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Whether [`alias_source`] takes it from what this thread found before that no texture the host writes lies in a
+/// placed texture's memory, while [`TARGETS_AT`] has not changed since ([`ALIAS_NONE`]). Every view of a placed
+/// texture a draw reads asks, on every list thread, under that one lock; nearly all find nothing. A texture found is
+/// still asked for under the lock: it is held from there ([`alias_of`]). From ReZOnGithub/VIctory-lap
+/// (GPL-3.0-or-later), its ALIAS_QUICK (242d0c6), here for the answers that find nothing. Off unless
+/// `LEONIDA_ALIAS_QUICK=1`; by turns under A/B.
+#[cfg(windows)]
+fn alias_quick() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ALIAS_QUICK_TEST.get() {
+        return on;
+    }
+    crate::asked!("LEONIDA_ALIAS_QUICK")
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's own setting of [`alias_quick`] on its thread.
+    static ALIAS_QUICK_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+const ALIAS_NONE_SLOTS: usize = 1024;
+
+#[cfg(windows)]
+thread_local! {
+    /// Placed textures this thread found no texture in the memory of: the texture, its memory, the count of
+    /// [`TARGETS_CHANGED`] read before it was looked up (direct-mapped by texture).
+    static ALIAS_NONE: std::cell::RefCell<Vec<(usize, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lookups [`alias_quick`] answered from this thread's memory and those it made under the lock, since the start
+/// (added 1,024 at a time per thread).
+#[cfg(windows)]
+pub(crate) static ALIAS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn alias_counted(quick: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|local| {
+        let (mut quickly, mut locked) = local.get();
+        if quick {
+            quickly += 1;
+        } else {
+            locked += 1;
+        }
+        if quickly + locked >= 1024 {
+            use std::sync::atomic::Ordering::Relaxed;
+            ALIAS_QUICK[0].fetch_add(u64::from(quickly), Relaxed);
+            ALIAS_QUICK[1].fetch_add(u64::from(locked), Relaxed);
+            (quickly, locked) = (0, 0);
+        }
+        local.set((quickly, locked));
+    });
+}
+
+#[cfg(windows)]
+fn alias_none_slot(this: usize) -> usize {
+    (this.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % ALIAS_NONE_SLOTS
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1580,9 +1647,33 @@ fn alias_source<T>(this: This, found: impl FnOnce(This) -> Option<T>) -> Option<
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    // Found before that nothing lies there, and the table is as it was then ([`alias_quick`]). (The count is read
+    // before the lookup: a texture put in the table meanwhile raised it first.)
+    let key = (this as usize, r.data() as u64);
+    let quick = alias_quick();
+    let changed = if quick { TARGETS_CHANGED.load(std::sync::atomic::Ordering::SeqCst) } else { 0 };
+    if quick {
+        let none = ALIAS_NONE.with_borrow(|c| c.get(alias_none_slot(key.0)).is_some_and(|e| *e == (key.0, key.1, changed)));
+        alias_counted(none);
+        if none {
+            return None;
+        }
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let Some(&other) = targets.get(&key.1) else {
+        drop(targets);
+        if quick {
+            ALIAS_NONE.with_borrow_mut(|c| {
+                if c.is_empty() {
+                    c.resize(ALIAS_NONE_SLOTS, (0, 0, 0));
+                }
+                c[alias_none_slot(key.0)] = (key.0, key.1, changed);
+            });
+        }
+        return None;
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -2859,8 +2950,12 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Not one asked for as reserved: cut from a block, it was
+    // never reserved, the card gave it no tiles and it was made whole again
+    // (`crate::tiles`; found by aki-gta6/aki-runtime ad214cd, KeethSmith: 1,596
+    // of 1,596 refused there).
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -3102,10 +3197,9 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            targets.insert(resource.data() as u64, at);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3132,6 +3226,7 @@ impl Drop for Resource {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                    TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     targets.remove(&at);
                 }
             }
@@ -4239,7 +4334,9 @@ mod tests {
         let readback = readback.unwrap();
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
-        let (_, before) = host_transition(image, 0x800).unwrap();
+        // (In the copy-source state already when the copy went back into
+        // title memory as the list closed: `crate::texback`.)
+        let before = host_transition(image, 0x800).map(|(_, before)| before);
         // The upload list holds the texture until it is reset.
         assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
@@ -4255,11 +4352,13 @@ mod tests {
         };
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
-            back.list.ResourceBarrier(&[crate::host::transition(
-                host_image,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            if let Some(before) = before {
+                back.list.ResourceBarrier(&[crate::host::transition(
+                    host_image,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
             back.list.CopyTextureRegion(
                 (&raw const out_to).cast(),
                 0,
@@ -4456,6 +4555,53 @@ mod tests {
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         assert!(!aliased(view), "and nothing is found in its place");
         resource_release(view);
+    }
+
+    /// What a thread found nothing in the memory of is looked up again once a texture the host writes is made
+    /// there (`LEONIDA_ALIAS_QUICK`): the table's count of changes ends the answer kept.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn a_texture_made_where_nothing_lay_is_found_by_the_quick_way() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        ALIAS_QUICK_TEST.set(Some(true));
+        let null = std::ptr::null();
+        let (mut memory, mut view, mut target) = (null, null, null);
+        // A texture the title fills: memory nothing the host writes lies in.
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &texture(4, 4, 42, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut memory),
+            S_OK
+        );
+        let at = resource(memory).data() as u64;
+        assert_eq!(
+            create_at_address(null, at, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
+            S_OK
+        );
+        resource(view).host.placed.store(true, Relaxed);
+        let before = ALIAS_QUICK[0].load(Relaxed) + ALIAS_QUICK[1].load(Relaxed);
+        assert!(!aliased(view));
+        assert!(!aliased(view), "kept: nothing lies there yet");
+        // A texture the host writes, made in that memory.
+        let target_desc = ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        };
+        assert_eq!(
+            create_at_address(null, at, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target),
+            S_OK
+        );
+        assert!(aliased(view), "found once the table changed");
+        assert_eq!(alias_of(view).map(|held| held.get()), Some(target));
+        resource_release(target);
+        assert!(!aliased(view), "and not after it went");
+        ALIAS_QUICK_TEST.set(None);
+        resource_release(view);
+        resource_release(memory);
+        // (The counts are added a thousand at a time: they may not have moved.)
+        let _ = before;
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
@@ -5022,9 +5168,7 @@ mod tests {
         // The draws: a triangle over the target at the depth of a class,
         // as the title's lighting places its rectangles.
         const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants = 1, b0)"
 cbuffer Drawn : register(b0) { uint number; };
-[RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     float z = float(number) * asfloat(0x37800080);
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, z, 1.0);
@@ -5041,10 +5185,21 @@ float4 lit() : SV_Target { return 1.0; }
         blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
         let mut formats = [DXGI_FORMAT(0); 8];
         formats[0] = DXGI_FORMAT(61);
-        // SAFETY: plain creation; the description points at live data.
+        let parameter = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        // SAFETY: the parameter has no descriptor ranges and the pipeline description
+        // points at live data.
         let (signature, pipeline) = unsafe {
-            let signature: ID3D12RootSignature =
-                host.device.CreateRootSignature(0, &vs[..]).unwrap();
+            let signature = crate::host::plane_root_signature(&host.device, &parameter).unwrap();
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&signature),
                 VS: code(&vs[..]),

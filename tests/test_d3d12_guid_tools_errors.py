@@ -96,10 +96,18 @@ class ToolErrorReporting(unittest.TestCase):
         self.assertIn("imports from d3d12_xs.dll: #50", p.stdout)
         self.assertIn("WARNING: these d3d12_xs.dll imports may be IID data", p.stdout)
 
-        p = self.run_tool("d3d12_guid_sites", image, "--header", header)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("1 known GUIDs from", p.stdout)
-        self.assertNotIn("Traceback", p.stderr)
+        # The first line is "{n} known GUIDs from {header}". The tool also adds tools/gdk_runtime_classes.json
+        # when that file is next to it (PR #487 on main), so the header's one entry is the difference from an
+        # empty header.
+        counts = {}
+        for h in (header, self.write("empty.h", b"")):
+            p = self.run_tool("d3d12_guid_sites", image, "--header", h)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
+            line = next((row for row in p.stdout.splitlines() if "known GUIDs from" in row), "")
+            self.assertIn(h, line)
+            counts[h] = int(line.split()[0])
+        self.assertEqual(counts[header] - counts[h], 1)
 
 
 if __name__ == "__main__":

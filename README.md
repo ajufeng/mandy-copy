@@ -157,13 +157,13 @@ builds into `Documents\Leonida`; `python -I make_game.py --help` lists every opt
 of work space (the asset export alone about 370 GB), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
-`--recursive` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
+`git clone --recursive https://github.com/ProjectLeonida/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the
 translator's contract, [docs/linux.md](docs/linux.md) the Linux steps.
 
 | Piece | Where it stands |
 |---|---|
 | Shaders: carve, unpack the native RDNA2 code, disassemble | all 26,503 |
-| Shaders: RDNA2 → SPIR-V | **26,503 / 26,503 translated** (2,236 vertex, 12,101 pixel, 2,689 compute, 9,282 mesh, 195 geometry) and 26,503 / 26,503 passing `spirv-val`. 23,841 are wave64: exact on 64-wide subgroups (AMD); on 32-wide subgroups (NVIDIA, Intel) compute and mesh shaders are exact with wave64 emulation, cross-half wave operations in vertex, pixel and geometry shaders still approximate. The hand-written GPU tests ran on more than 30 GPU and driver combinations ([#166](https://github.com/ItsNotRexed/Leonida/issues/166)) |
+| Shaders: RDNA2 → SPIR-V | **26,503 / 26,503 translated** (2,236 vertex, 12,101 pixel, 2,689 compute, 9,282 mesh, 195 geometry) and 26,503 / 26,503 passing `spirv-val`. 23,841 are wave64: exact on 64-wide subgroups (AMD); on 32-wide subgroups (NVIDIA, Intel) compute and mesh shaders are exact with wave64 emulation, cross-half wave operations in vertex, pixel and geometry shaders still approximate. The hand-written GPU tests ran on more than 30 GPU and driver combinations ([GPU test reports](gpu-test-results/)) |
 | Models | exported as OBJ with names, UVs and material references: 382,781 recovered in a ten-archive scan, 343,327 of them from `levels.rpf` ([notes](docs/models.md)) |
 | Textures | texture dictionaries and world texture pools exported as DDS; BCPack decoded for BC1-BC7 where the history it needs is known ([notes](docs/textures.md)) |
 | Audio | AWC banks exported whole: Opus losslessly as Ogg Opus, PCM as WAV, XMA2 through ffmpeg; 1,589 music and radio records measured ([notes](docs/audio.md), [config](docs/audio_config.md)) |

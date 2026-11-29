@@ -712,7 +712,7 @@ static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
 /// one the constants and tags carry.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tag(render: [u32; 2], jitter: [f32; 2], mv_pixels: [f32; 2], near: f32, far: f32, reset: bool) {
-    if state().is_none() {
+    if !collecting() {
         return;
     }
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -744,7 +744,7 @@ pub(crate) fn tag_plain(up: &crate::list::Upscale, colour: [u32; 2]) {
 
 /// The title's depth and motion vectors the DLSS upscale read (`crate::list::upscale_now`).
 pub(crate) fn note_titles(depth: u64, motion: u64) {
-    if state().is_none() {
+    if !collecting() {
         return;
     }
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -776,7 +776,7 @@ fn gbuffer_on() -> bool {
 /// presents are served later in the line, so the pass recorded last can be the next frame's, whose
 /// targets the card has not drawn yet when it runs the present being tagged.
 pub(crate) fn gbuffer(list: &crate::host::HostList, depth: u64, motion: u64, size: [u32; 2]) {
-    if state().is_none() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
+    if !collecting() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
         return;
     }
     // (the list's last bind of such a pass stands for it)
@@ -801,7 +801,7 @@ static GBUFFER_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// probe's), and taking whichever came last gave a generated frame that pass's depth and motion vectors
 /// now and then (four times in four seconds standing, 2026-11-29: a one-frame picture of garbage).
 pub(crate) fn gbuffer_submitted(depth: u64, motion: u64, size: [u32; 2]) {
-    if state().is_none() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
+    if !collecting() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
         return;
     }
     let area = u64::from(size[0]) * u64::from(size[1]);
@@ -1155,6 +1155,9 @@ static SHOWN: AtomicU32 = AtomicU32::new(1);
 
 /// For the frame-rate texts: frames shown per frame rendered; 1 when generation is off or failing.
 pub(crate) fn shown_per_frame() -> u32 {
+    if let Some(per) = crate::fsr::shown_per_frame() {
+        return per;
+    }
     if state().is_some() { SHOWN.load(Ordering::Relaxed).max(1) } else { 1 }
 }
 
@@ -1708,5 +1711,60 @@ mod hudless_tests {
         copies.clear();
         assert!(copies.submitted.is_empty());
     }
+}
+
+/// Leonida: whether upscales and the G-buffer pass hand their depth, motion vectors and numbers over: Streamline
+/// presents ([`active`]), or FidelityFX's frame interpolation swap chain does (`crate::fsr`).
+pub(crate) fn collecting() -> bool {
+    state().is_some() || crate::fsr::live_swap_chain()
+}
+
+/// Leonida: what the last upscale (or G-buffer pass) handed over, for FSR 3 frame generation (`crate::fsr`): its
+/// numbers, and the host copies of its depth and motion vectors with the states they are in at the present.
+pub(crate) struct Inputs {
+    pub(crate) render: [u32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) mv_pixels: [f32; 2],
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) reset: bool,
+    pub(crate) depth: (ID3D12Resource, u32),
+    pub(crate) motion: (ID3D12Resource, u32),
+    /// An upscale ran since the last present.
+    pub(crate) fresh: bool,
+}
+
+/// Leonida: at a present without Streamline ([`present_start`] takes them with it): [`Inputs`], if anything was
+/// handed over and its title resources are still there.
+pub(crate) fn inputs_for_present() -> Option<Inputs> {
+    if state().is_some() {
+        return None;
+    }
+    // The G-buffer pass of the frame this present shows (submitted before it), as in `present_start`.
+    gbuffer_at_present();
+    let fresh = TAGGED.swap(false, Ordering::Relaxed);
+    let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    let l = latest.as_ref()?;
+    // As in `present_start`: only a title resource that is still one, and its host copy as it is.
+    let look = |title: usize| {
+        let this = title as crate::object::This;
+        if this.is_null() || !crate::resource::is_resource(this) {
+            return None;
+        }
+        let copy = crate::resource::made_copy(this)?;
+        let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
+        Some((copy.texture.clone(), state))
+    };
+    Some(Inputs {
+        render: l.render,
+        jitter: l.jitter,
+        mv_pixels: l.mv_pixels,
+        near: l.near,
+        far: l.far,
+        reset: l.reset,
+        depth: look(l.depth)?,
+        motion: look(l.motion)?,
+        fresh,
+    })
 }
 

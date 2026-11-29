@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <new>
 #include <set>
@@ -336,6 +337,19 @@ void oom_during_start_and_enqueue() {
         PipelineWorkers pool(4);
         std::vector<std::atomic<int>> calls(6);
         const std::function<void(std::size_t)> job = [&calls](std::size_t i) { calls[i].fetch_add(1); };
+        // Whether run()'s queue_.push_back can succeed here, asked of a fresh deque of the same element type under
+        // the same OOM rather than read back from the counters under test.
+        bool pushed = true;
+        {
+            std::deque<void*> probe;
+            OomScope oom(OomScope::FailAll{});
+            try {
+                probe.push_back(nullptr);
+            } catch (const std::bad_alloc&) {
+                pushed = false;
+            }
+        }
+        const auto before = pool.stats();
         bool threw = false;
         try {
             OomScope oom(OomScope::FailAll{});
@@ -345,14 +359,18 @@ void oom_during_start_and_enqueue() {
         }
         check(!threw, "hard oom on first batch threw instead of running inline");
         for (auto& c : calls) check(c == 1, "hard oom inline fallback lost or repeated a job");
+        // libstdc++'s deque owns its first node from construction, so the one push_back may succeed; the batch is
+        // then counted and the caller runs it. When the push does fail, the inline fallback counts nothing.
         const auto during = pool.stats();
-        check(during.started == 0 && during.batches == 0 && during.jobs == 0 && during.running == 0,
+        check(during.started == 0 && during.running == 0, "hard oom started no worker");
+        check(pushed ? during.batches == before.batches + 1 && during.jobs == before.jobs + 6
+                     : during.batches == before.batches && during.jobs == before.jobs,
               "hard oom inline fallback kept stats clean");
 
         std::vector<std::atomic<int>> after(5);
         pool.run(after.size(), [&](std::size_t i) { after[i].fetch_add(1); });
         for (auto& c : after) check(c == 1, "batch after hard oom lost or repeated a job");
-        check(pool.stats().started == 4 && pool.stats().batches == 1 && pool.stats().running == 0,
+        check(pool.stats().started == 4 && pool.stats().batches == during.batches + 1 && pool.stats().running == 0,
               "pool works normally once memory is available again");
     }
 }

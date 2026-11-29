@@ -345,6 +345,8 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// What `textures` holds, read without its lock ([`QueueMarks`]).
+    marks: std::sync::Arc<QueueMarks>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -363,6 +365,11 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// The slots that may be in `placed`: set under its lock when a placed
+    /// view is noted there, taken out under it when a slot's view is
+    /// forgotten. A write of any other view into a slot not here needs
+    /// nothing of `placed` ([`spans_quick`]).
+    spanned: Slots,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1084,6 +1091,48 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: slot writes of a view that is not a placed texture's
+/// into a slot that holds none ([`spans_quick`]), which went past the lock
+/// of [`HostHeap::placed`], and the writes that took it.
+pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A write of a view that is not a placed texture's into a slot that holds
+/// none ([`HostHeap::spanned`]) leaves [`HostHeap::placed`] as it is, so it
+/// does not wait for its lock: every view the title wrote took that lock
+/// for one heap, and the passes over the textures picked by index hold it
+/// while they go through their slots (4 of the 16 ms a frame the
+/// submitting thread waited for one in a run of another port). Off by
+/// default (`LEONIDA_SPANS_QUICK=1`; `LEONIDA_AB` can name it): here the lock
+/// was not waited for, and in four runs by turns the submitting thread worked
+/// 0.12 to 0.30 ms a frame more with it (runs d41, d43; `docs/findings.md`).
+/// Ported from Belobug's VIctory-Belobug-AMD (a284ca7, via readmet3xt
+/// 96dfd9bb8) and trustno1's pull request #1937 (danielibabet), GPL-3.0.
+fn spans_quick() -> bool {
+    crate::asked!("LEONIDA_SPANS_QUICK")
+}
+
+/// One more slot write past the lock (`quick`) or under it, counted in
+/// [`SPANS_QUICK`] by each thread in batches: tens of thousands a frame, on
+/// many threads at once, and a shared counter's cache line is waited for as
+/// the lock was.
+fn spans_counted(quick: bool) {
+    const BATCH: u32 = 256;
+    thread_local! {
+        static COUNTED: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    let i = usize::from(!quick);
+    COUNTED.with(|n| {
+        let mut counts = n.get();
+        counts[i] += 1;
+        if counts[i] >= BATCH {
+            SPANS_QUICK[i].fetch_add(u64::from(counts[i]), std::sync::atomic::Ordering::Relaxed);
+            counts[i] = 0;
+        }
+        n.set(counts);
+    });
+}
+
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `LEONIDA_STALE_TEXTURES=0`: never, as before;
@@ -1215,6 +1264,77 @@ fn fair_due() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_FAIR_DUE").is_none_or(|v| v != "0"))
 }
 
+/// Which title slots the queue of textures picked by index holds, read
+/// without its lock: for each slot the write number of its entry (0: none).
+/// Changed only by the queue itself, under its lock; read without it by the
+/// places that would change nothing if they took it: a slot's record noted
+/// that takes out a slot the queue does not hold, or keeps one it holds
+/// (`seen`); a table read or a stale view that takes out a slot it does not
+/// hold. Whoever reads a mark while the queue changes it sees the slot as
+/// it was just before or just after: as if it had taken the lock a moment
+/// earlier or later, which it may always have done. A write (not `seen`)
+/// always takes the lock.
+///
+/// The recording threads, the heaps' records thread and the draws note
+/// every slot record they make in the queue, and most of those notes change
+/// nothing: in a run of another port other threads waited 33-44 s for the
+/// lock in 150 s. Ported from readmet3xt-lab's b377071 (VIctory lineage,
+/// GPL-3.0). Off by default (`LEONIDA_QUEUE_MARKS=1`; `LEONIDA_AB` can name
+/// it): here no one waited for that lock, and by turns the submitting thread
+/// worked +0.27 and +0.06 ms a frame with the marks (runs d41).
+#[derive(Default)]
+pub(crate) struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>);
+
+impl QueueMarks {
+    fn new(count: usize) -> Self {
+        QueueMarks((0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+    }
+
+    /// Under the queue's lock: slot `index` holds the entry of write
+    /// `write` (0: none).
+    fn set(&self, index: u32, write: u64) {
+        if let Some(mark) = self.0.get(index as usize) {
+            mark.store(write, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The write of slot `index`'s entry (0: none); `None`: past the marks,
+    /// the queue knows.
+    fn get(&self, index: u32) -> Option<u64> {
+        Some(self.0.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Whether the queue's marks ([`QueueMarks`]) spare its lock
+/// (`LEONIDA_QUEUE_MARKS=1`; off by default). The marks are kept either way.
+fn queue_marks() -> bool {
+    crate::asked!("LEONIDA_QUEUE_MARKS")
+}
+
+/// Since the start, the notes that left the queue's lock alone as they
+/// would have changed nothing ([`QueueMarks`]): of slot records, of table
+/// reads and of stale views. Counted by each thread in batches: hundreds of
+/// thousands of them in a few seconds, on many threads at once.
+pub(crate) static QUEUE_SPARED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// One more note at place `site` of [`QUEUE_SPARED`].
+fn queue_spared(site: usize) {
+    const BATCH: u32 = 64;
+    thread_local! {
+        static SPARED: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+    SPARED.with(|n| {
+        let mut counts = n.get();
+        counts[site] += 1;
+        if counts[site] >= BATCH {
+            QUEUE_SPARED[site].fetch_add(u64::from(counts[site]), std::sync::atomic::Ordering::Relaxed);
+            counts[site] = 0;
+        }
+        n.set(counts);
+    });
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1226,9 +1346,32 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// What `slots` holds, for reading without the lock (the host heap
+    /// keeps the same; none in tests made without a heap).
+    marks: std::sync::Arc<QueueMarks>,
 }
 
 impl TextureQueue {
+    /// An empty queue whose marks are `marks`.
+    fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
+        TextureQueue { marks, ..Default::default() }
+    }
+
+    /// Slot `index` holds `waiting` now.
+    fn put(&mut self, index: u32, waiting: Waiting) {
+        self.marks.set(index, waiting.write);
+        self.slots.insert(index, waiting);
+    }
+
+    /// Slot `index` leaves the queue; whether it was there.
+    fn take_out(&mut self, index: u32) -> bool {
+        let was = self.slots.remove(&index).is_some();
+        if was {
+            self.marks.set(index, 0);
+        }
+        was
+    }
+
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
@@ -1239,11 +1382,11 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        self.take_out(index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1312,7 +1455,7 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            self.take_out(index);
         }
     }
 
@@ -1403,7 +1546,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1924,6 +2067,70 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Whether what a dynamic slot shows is kept by the list that took the slot, not by the slot. A dynamic slot is a
+/// list's from when its tables take it until the list's submissions have run (`crate::list::recycle` gives it back,
+/// then resets the host list), and a list keeps what it is told to until its reset. Each slot kept its resource
+/// itself instead: its lock, a reference taken and the old one retired, for every slot of every table made afresh
+/// (`keep_ref` 5.4 % of the list threads' samples under `make_listed`, profile `list-d58`, 2026-11-29). A list sees
+/// the same few resources in most of its slots; it keeps each once ([`HostList::keep_once`]). Only while a list binds
+/// on the thread ([`keeping`]). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later), its KEEP_BY_LIST (1641cb6). On since
+/// 2026-11-29: by turns of 4 s standing (runs d65) the frame's median -1.33 +-0.58 and -0.51 +-0.25 ms, the submitting
+/// thread -0.51 +-0.28 and -0.53 +-0.15, 500 million slots a run kept so by 31 million keeps; a tour with it on (run
+/// d66). `LEONIDA_KEEP_BY_LIST=0`: each slot keeps its own, as before; by turns under A/B (a slot keeps what it showed
+/// during a phase without it until it is made again without it).
+#[cfg(windows)]
+fn keep_by_list() -> bool {
+    crate::toggled!("LEONIDA_KEEP_BY_LIST")
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The list that binds on this thread now ([`keeping`]); null: none.
+    static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The resources this thread had a list keep: (the list, its resets), their addresses.
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    static KEEP_BY_LIST_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// While it lives, dynamic slots made on this thread have what they show kept by its list ([`keep_by_list`]).
+#[cfg(windows)]
+pub(crate) struct Keeping(*const crate::host::HostList);
+
+/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots.
+#[cfg(windows)]
+pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+    Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+}
+
+#[cfg(windows)]
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPER.set(self.0);
+    }
+}
+
+/// Dynamic slots whose resource their list keeps ([`keep_by_list`]) since the start: all, and those that were the
+/// list's first of it (added 1,024 at a time per thread).
+#[cfg(windows)]
+pub(crate) static KEEP_BY_LIST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn keep_by_list_counted(first: bool) {
+    KEEP_BY_LIST_LOCAL.with(|local| {
+        let (mut all, mut firsts) = local.get();
+        all += 1;
+        firsts += u32::from(first);
+        if all >= 1024 {
+            use std::sync::atomic::Ordering::Relaxed;
+            KEEP_BY_LIST[0].fetch_add(u64::from(all), Relaxed);
+            KEEP_BY_LIST[1].fetch_add(u64::from(firsts), Relaxed);
+            (all, firsts) = (0, 0);
+        }
+        local.set((all, firsts));
+    });
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `LEONIDA_DYNAMIC_SLOTS`
@@ -2064,6 +2271,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2100,7 +2308,8 @@ impl HostHeap {
             structure_count: std::sync::atomic::AtomicU32::new(0),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::default(),
+            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            marks,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2114,6 +2323,7 @@ impl HostHeap {
                 }
                 spans
             },
+            spanned: Slots::new((count + extra) as usize),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3253,12 +3463,27 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                // Not in the queue: nothing to take out.
+                if self.queued(index) == Some(false) {
+                    queue_spared(1);
+                    return;
+                }
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.slots.remove(&index).is_some() {
+                if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
         }
+    }
+
+    /// Whether the queue of textures holds title slot `index`, by its marks
+    /// ([`QueueMarks`]), without its lock; `None`: ask the queue (the marks
+    /// are not used, or do not reach the slot).
+    fn queued(&self, index: u32) -> Option<bool> {
+        if !queue_marks() {
+            return None;
+        }
+        self.marks.get(index).map(|write| write != 0)
     }
 
     /// Whether title slot `index` was a table's within the last
@@ -3289,8 +3514,22 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
+        let keeps = texture && !read_now;
+        // Nothing changes when a slot made (not written) is one the queue
+        // holds: it stays as it is (`TextureQueue::written`); or when the
+        // slot is to leave a queue that does not hold it. (A write always
+        // changes the queue.)
+        let unchanged_if_queued = match (keeps, seen) {
+            (true, true) => Some(true),
+            (true, false) => None,
+            (false, _) => Some(false),
+        };
+        if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+            queue_spared(0);
+            return;
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        if keeps {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
@@ -3324,6 +3563,13 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         self.changed.take()
+    }
+
+    /// Whether title slot `index` may be in [`HostHeap::placed`]: one
+    /// [`HostHeap::spanned`] has, or one past its end.
+    fn may_be_spanned(&self, index: u32) -> bool {
+        let bit = 1u64 << (index % 64);
+        self.spanned.0.get(index as usize / 64).is_none_or(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -3373,8 +3619,14 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
+        let stale = if placed_view.is_none() && !self.may_be_spanned(index) && spans_quick() {
+            // Nothing of `placed` names the slot: forgetting it there
+            // would change nothing.
+            spans_counted(true);
+            Vec::new()
+        } else {
             use std::sync::atomic::Ordering::Relaxed;
+            spans_counted(false);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
@@ -3384,6 +3636,9 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
+                    // (Before the slot is in `placed`: a write that finds
+                    // it out of `spanned` then has nothing of it to forget.)
+                    self.spanned.put(index);
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
@@ -3392,15 +3647,23 @@ impl HostHeap {
                 }
                 None => {
                     placed.forget(index);
+                    self.spanned.remove(index);
                     Vec::new()
                 }
             }
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, _) in &stale {
-                textures.remove(slot);
+            // Only the ones the queue may hold.
+            let queued: Vec<u32> =
+                stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
+            if queued.is_empty() {
+                queue_spared(2);
+            } else {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in queued {
+                    textures.remove(slot);
+                }
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
@@ -3727,6 +3990,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if self.kept_by_list(index, resource.as_ref()) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3751,6 +4017,9 @@ impl HostHeap {
     /// one already, which is most of a list's view slots: two atomic changes of a count that every
     /// recording thread changes, 4 % of the list threads' samples with `keep` itself, 2026-11-29.)
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if self.kept_by_list(index, resource) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3765,6 +4034,36 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// With [`keep_by_list`]: a dynamic slot made while a list binds on this thread ([`keeping`]) has what it shows
+    /// kept by that list, once for all of the list's slots that show it. Whether that was done.
+    fn kept_by_list(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        if index < self.count || index >= self.count + self.dynamic || !keep_by_list() {
+            return false;
+        }
+        let list = KEEPER.get();
+        if list.is_null() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed while its guard lives, on this thread; the guard takes
+            // it back.
+            let list = unsafe { &*list };
+            // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
+            // keeps it keeps until its next reset.
+            let key = (std::ptr::from_ref(list) as usize, list.resets());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            keep_by_list_counted(fresh && list.keep_once(resource));
+        }
+        true
     }
 
     /// For the memory lines (`crate::census::log_slots`): every buffer and
@@ -7279,6 +7578,40 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(slots(u64::MAX), [2]);
     }
 
+    /// A write of another view into a slot that holds no placed texture view
+    /// leaves the spans as the write under their lock did; one into a slot
+    /// that holds one forgets it there, under the lock.
+    #[test]
+    fn writes_of_other_views_leave_the_spans_as_under_their_lock() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        // 64x64 BC7, one mip, at an address no other test and no title uses.
+        let at = 0x7fed_0000_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        let held = || {
+            let mut slots: Vec<u32> =
+                heap.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.keys().copied().collect();
+            slots.sort_unstable();
+            slots
+        };
+        let quick = || SPANS_QUICK[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(heap.note_buffer(1, Some(&view), false).is_empty());
+        assert_eq!((held(), heap.spanned.all(|_| true)), (vec![1], vec![1]));
+        // Slot 2 holds none: its write leaves slot 1's span, past the lock.
+        let before = quick();
+        assert!(heap.note_buffer(2, None, false).is_empty());
+        assert!(!spans_quick() || quick() > before);
+        assert_eq!((held(), heap.spanned.all(|_| true)), (vec![1], vec![1]));
+        // Slot 1's other view: forgotten in both.
+        assert!(heap.note_buffer(1, None, false).is_empty());
+        assert_eq!((held(), heap.spanned.all(|_| true)), (vec![], vec![]));
+        // Past the set's end: under the lock, as before.
+        assert!(heap.may_be_spanned(u32::MAX) && !heap.may_be_spanned(3));
+    }
+
     #[test]
     fn a_set_of_slots_holds_what_was_put_in() {
         let set = Slots::new(200);
@@ -7328,6 +7661,66 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+        // Notes that change nothing (taken out of a queue that does not
+        // hold the slot, made as the queue holds it) leave it as it is, and
+        // its marks say what it holds.
+        let marks = |heap: &HostHeap| (0..8).map(|i| heap.queued(i)).collect::<Vec<_>>();
+        let held = |queued: &[u32]| (0..8).map(|i| queue_marks().then_some(queued.contains(&i))).collect::<Vec<_>>();
+        assert_eq!(marks(&heap), held(&[2]));
+        heap.queue_texture(5, false, false, frame + 4 + TABLED_FRAMES);
+        heap.queue_texture(2, true, true, frame + 4 + TABLED_FRAMES);
+        heap.tabled_in(6, true, frame + 4 + TABLED_FRAMES);
+        assert_eq!(slots(u64::MAX), [2]);
+        assert_eq!(marks(&heap), held(&[2]));
+        heap.queue_texture(2, false, false, frame + 5 + TABLED_FRAMES);
+        assert_eq!(slots(u64::MAX), []);
+        assert_eq!(marks(&heap), held(&[]));
+    }
+
+    /// The queue's marks say which slots it holds, by the write of each
+    /// entry: set by writes and memory made due, kept by looks, uploads in
+    /// part and makes of a slot it holds, cleared when the slot leaves.
+    #[test]
+    fn the_texture_queue_marks_what_it_holds() {
+        let marks = std::sync::Arc::new(QueueMarks::new(32));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        q.written(1, 1, 0, false);
+        q.written(2, 1, 0, false);
+        let w1 = write(&q, 1);
+        assert_eq!(marks.get(1), Some(w1));
+        // Made as it is held: the entry and its mark stay.
+        q.written(1, 2, 0, true);
+        assert_eq!(marks.get(1), Some(w1));
+        q.done(1, w1);
+        assert_eq!(marks.get(1), Some(0));
+        // Written again; a done of the old write changes nothing.
+        q.written(1, 3, 0, false);
+        let w1b = write(&q, 1);
+        q.done(1, w1);
+        assert_eq!(marks.get(1), Some(w1b));
+        // Made due by memory: the new write is marked.
+        q.changed(1, 4, 5);
+        assert_eq!(marks.get(1), Some(write(&q, 1)));
+        assert_ne!(marks.get(1), Some(w1b));
+        // Looks, uploads in part and looks again keep entry and mark.
+        let w2 = write(&q, 2);
+        q.later(2, w2, 4, 4);
+        q.partly(2, w2, 6, 4096);
+        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
+        q.hold(2, w2, 9);
+        assert_eq!(marks.get(2), Some(w2));
+        q.remove(2);
+        assert_eq!(marks.get(2), Some(0));
+        assert!(q.take_out(1));
+        assert!(!q.take_out(1));
+        assert_eq!(marks.get(1), Some(0));
+        // Past the marks: not known.
+        assert_eq!(marks.get(32), None);
+        // A queue made without marks works as one with them.
+        let mut plain = TextureQueue::default();
+        plain.written(40, 1, 0, false);
+        assert!(plain.take_out(40));
     }
 
     #[test]

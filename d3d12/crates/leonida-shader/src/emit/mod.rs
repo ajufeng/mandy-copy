@@ -478,8 +478,8 @@ fn parse_paired_lanes(value: Option<&str>) -> PairedLanes {
 }
 
 /// The forms asked for one program by name ([`with_forms_for`]), over what the switches say for
-/// every program. Both only matter for a console wave64 compute program on a host of 32-lane
-/// waves that does not translate as it is: any other program is left alone.
+/// every program. The first two only matter for a console wave64 compute program on a host of
+/// 32-lane waves that does not translate as it is: any other program is left alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FormsFor {
     /// The paired form ([`paired`]) before every other, the forms the chain counts as exact
@@ -488,12 +488,22 @@ pub struct FormsFor {
     /// The wave-wide form ([`widen`]) before the approximate ones, as `LEONIDA_WAVE_WIDE=1` for
     /// this program, and not the paired form in its place.
     pub wide: bool,
+    /// Its LDS accesses taken as in bounds, as with `LEONIDA_LDS_BOUNDS=0` for this program
+    /// alone: the programs that use group-shared memory past the size their header gives
+    /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
+    pub lds_unbounded: bool,
 }
 
 thread_local! {
     /// See [`with_forms_for`].
     static FORMS_FOR: std::cell::Cell<FormsFor> =
-        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false }) };
+        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false }) };
+}
+
+/// Whether the program being translated on this thread takes its LDS accesses as in bounds
+/// ([`FormsFor::lds_unbounded`]).
+pub(super) fn lds_unbounded() -> bool {
+    FORMS_FOR.get().lds_unbounded
 }
 
 /// Runs `f` (a translation, on this thread) with `forms` asked for its program.
@@ -690,6 +700,27 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A console wave64 compute program asked for by name in the paired form ([`with_forms_for`])
+    // takes it before its own translation, also one that translates as it is: split into
+    // 32-lane halves, the decal heap's block movers (`CS_DefragHeap_Defrag` and the others) copy
+    // overlapping blocks of 1 KB, one half storing over what the other has not read yet (white
+    // blotches; voidopcode/vilocity add4873). Refused, it goes the usual way.
+    let named = FORMS_FOR.get();
+    let paired_tried = named.paired_first && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    if paired_tried {
+        let why = std::env::var_os("LEONIDA_WAVE_WHY").is_some();
+        let again = paired(c, native, p, why);
+        if why {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes (named, before its own): wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY paired lanes (named, before its own): {e}"),
+            }
+        }
+        if matches!(&again, Ok((_, wave)) if *wave != Some(64)) {
+            return again.map(|(shader, _)| shader);
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -717,10 +748,9 @@ pub fn emit(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // The paired form (`paired`): with `LEONIDA_PAIRED_LANES=first` before every other form,
         // else right before the wave-wide one. A program asked for by name ([`with_forms_for`])
-        // takes it first whatever the switch says.
-        let named = FORMS_FOR.get();
+        // took it first, above.
         let pairs = if named.paired_first { PairedLanes::First } else { paired_lanes() };
-        if pairs == PairedLanes::First {
+        if pairs == PairedLanes::First && !paired_tried {
             let again = paired(c, native, p, why);
             report(if named.paired_first { "paired lanes (first, named)" } else { "paired lanes (first)" }, &again);
             if done(&again) {
@@ -1171,6 +1201,10 @@ fn widen(
 /// at a barrier after they went their own ways (a barrier needs every wave of the group). From
 /// TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
 /// fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2).
+///
+/// A group of several console waves takes it too where they meet only at barriers each wave
+/// passes once whichever way it goes ([`barriers_on_every_way`]): the decal heap's relocations
+/// (`CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`), dropped every frame before.
 fn paired(
     c: &Container,
     native: &NativeProgram,
@@ -1210,10 +1244,11 @@ fn paired(
         return no("an LDS operation the paired form does not take");
     }
     let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
-    // (host waves of one group that went their own ways cannot meet again at a barrier; and
-    // without the wait for the group, `LEONIDA_GROUP_SYNC=0`, nothing orders the lanes' LDS)
+    // (host waves of one group that went their own ways cannot meet again at a barrier, unless
+    // every barrier is one each wave passes once, [`barriers_on_every_way`]; and without the
+    // wait for the group, `LEONIDA_GROUP_SYNC=0`, nothing orders the lanes' LDS)
     let several = threads > 64;
-    if several && p.blocks.len() > 1 && waits || group_sync() == 0 && (several || waits) {
+    if several && p.blocks.len() > 1 && waits && !barriers_on_every_way(p) || group_sync() == 0 && (several || waits) {
         return no("the paired form where host waves would have to meet");
     }
     // every per-lane branch the wave's; again while that leaves another branch per lane
@@ -1250,6 +1285,54 @@ fn paired(
         TEST_PAIRED_TAKEN.set(TEST_PAIRED_TAKEN.get() + 1);
     }
     r
+}
+
+/// Whether every console wave of a group meets the others at the same `s_barrier`s, each once,
+/// whichever way it goes between them: the program has a barrier and no indirect exit, and each
+/// block holding one lies on every way from the entry to every end (it dominates each reachable
+/// end) and in no loop. The paired form's host waves, one per console wave, then meet there as
+/// the console's waves do, though each walks its own loops between them (the decal heap's
+/// `CS_DefragHeap_ComputeRelocations`). After voidopcode/vilocity add4873 (GPL-3.0-or-later).
+fn barriers_on_every_way(p: &ir::Program) -> bool {
+    let n = p.blocks.len();
+    let barriers: Vec<usize> =
+        (0..n).filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")).collect();
+    if barriers.is_empty() || p.blocks.iter().any(|b| matches!(b.exit, ir::Exit::Indirect)) {
+        return false;
+    }
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    let idom = ir::idoms(&p.blocks, &order, &index);
+    // (`a` on every way from the entry to `b`)
+    let dominates = |a: usize, mut b: usize| loop {
+        if b == a {
+            return true;
+        }
+        if b == usize::MAX || idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
+    // (in a loop: reached again from its own successors)
+    let looped = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[x], true) {
+                stack.extend(p.blocks[x].exit.successors());
+            }
+        }
+        false
+    };
+    let ends: Vec<usize> =
+        (0..n).filter(|&b| matches!(p.blocks[b].exit, ir::Exit::End) && index[b] != usize::MAX).collect();
+    !ends.is_empty() && barriers.iter().all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
 }
 
 /// Which programs get the branches that close or leave their loops taken by each host wave

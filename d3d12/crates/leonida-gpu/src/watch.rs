@@ -820,11 +820,30 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than this, in pages, are asked about
+/// together: walking the pages between them costs less than another kernel
+/// call (a call that resets written pages costs 30-70 microseconds whatever
+/// the range). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
+///
+/// But the reset makes every written page between them clean again, the
+/// title's own pages among them, and the title's next write to each takes a
+/// fault to mark it written once more: two other ports join across far less
+/// for that (elaboratecl/VIctory-AMD-4K c825a48, 256 KiB, against fault
+/// storms on the title's threads; PlayGreg6Web 4a503204, 1 MiB, with the
+/// kernel's cost by the range: about 0.5 us a MiB). Named in `LEONIDA_AB`, the
+/// gap asked for against `LEONIDA_ASK_GAP_KB_AB` (256 when not set).
+fn ahead_gap() -> usize {
+    let kib = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let asked = *GAP.get_or_init(|| kib("LEONIDA_ASK_GAP_KB").unwrap_or(8 << 10));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_ASK_GAP_KB") {
+        static OTHER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let other = *OTHER.get_or_init(|| kib("LEONIDA_ASK_GAP_KB_AB").unwrap_or(256));
+        return (if on { asked } else { other }).saturating_mul(1024) / PAGE;
+    }
+    asked.saturating_mul(1024) / PAGE
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -859,13 +878,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // The runs asked about together: their pieces (from, to) and pages
     // (first, last). A piece alone is left to `writes` ([`ask_run`]).
     let mut runs: Vec<[usize; 4]> = Vec::new();
+    let gap = ahead_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);

@@ -4,9 +4,16 @@ The pre-compile writes pipeline_cache.d beside gta6rt.exe; boot.ps1 points the r
 LEONIDA_PIPELINE_JOURNAL_SEED_DIR a boot compiled again every pipeline the pre-compile had built. These cases run
 `boot.ps1 -DryRun` (nothing is launched, no game files are needed) against a temporary runtime folder and read the
 `[boot] env` lines it prints. Windows only: the script is Windows PowerShell.
+
+They also pin its LEONIDA_DEVICE_FAULT default, 2. With 1 the runtime also turns on NVIDIA's diagnostics config, which is
+part of every compute journal file name, so a boot read none of a journal pre-compiled without it; 2 keeps the
+device-fault report and checkpoints without that config. LEONIDA_AFTERMATH=1 gets 1 unless the user chose a value: the
+runtime reads LEONIDA_DEVICE_FAULT before LEONIDA_AFTERMATH, and only 1 gives the dump its diagnostics config. The
+README's table is read as text, on any system.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,12 +25,15 @@ REPO = Path(__file__).resolve().parents[1]
 BOOT = REPO / "scripts" / "windows-boot" / "boot.ps1"
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 SEED = "LEONIDA_PIPELINE_JOURNAL_SEED_DIR"
+DEVICE_FAULT = "LEONIDA_DEVICE_FAULT"
+AFTERMATH = "LEONIDA_AFTERMATH"
+README = REPO / "scripts" / "windows-boot" / "README.md"
 
 
 @unittest.skipUnless(sys.platform == "win32" and POWERSHELL, "boot.ps1 is a Windows PowerShell script")
 class BootJournalSeedTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="leonida_boot_seed_"))
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="leonida_boot_seed_")))  # not the RUNNER~1 short name
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.runtime = self.tmp / "port"
         self.runtime.mkdir()
@@ -32,18 +42,23 @@ class BootJournalSeedTest(unittest.TestCase):
         self.game.mkdir()
         self.out = self.tmp / "runs"
 
-    def env_lines(self, *pairs, shell=None, runtime=None, command_in=None):
+    def env_lines(self, *pairs, shell=None, set_env=None, runtime=None, command_in=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_") and k not in ("GTA6RT",)}
         env.update(shell or {})
         runtime = runtime or str(self.runtime / "gta6rt.exe")
         args = ["-DryRun", "-NoInput", "-Runtime", runtime, "-GameDir", str(self.game), "-OutDir", str(self.out), *pairs]
-        if command_in:
-            # Set-Location inside the session moves $PWD but not the process's current directory, as in an interactive shell.
-            # Parameter names stay bare (quoted, '-DryRun' would be a KEY=VALUE pair); every value is quoted.
-            quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in args)
+        if command_in or set_env:
+            # -SetEnv takes a hashtable, which only -Command can pass. Set-Location inside the session moves $PWD but not
+            # the process's current directory, as in an interactive shell. Parameter names stay bare (quoted, '-DryRun'
+            # would be a KEY=VALUE pair); every value is quoted.
+            def q(text):
+                return "'" + text.replace("'", "''") + "'"
+            quoted = " ".join(a if a.startswith("-") else q(a) for a in args)
+            if set_env:
+                quoted += " -SetEnv @{" + "; ".join(f"{q(k)} = {q(v)}" for k, v in set_env.items()) + "}"
+            location = f"Set-Location -LiteralPath {q(command_in)}; " if command_in else ""
             cmd = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-                   f"Set-Location -LiteralPath '{command_in.replace(chr(39), chr(39) * 2)}'; "
-                   f"& '{str(BOOT).replace(chr(39), chr(39) * 2)}' {quoted}"]
+                   f"{location}& {q(str(BOOT))} {quoted}"]
         else:
             cmd = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(BOOT), *args]
         # Windows PowerShell writes the console's OEM code page when its output is redirected.
@@ -113,9 +128,11 @@ class BootJournalSeedTest(unittest.TestCase):
         self.assertEqual(os.path.normcase(lines.get(SEED, "")), os.path.normcase(str(self.runtime / "pipeline_cache.d")))
 
     def test_no_seed_for_a_relative_cache_folder(self):
-        # The runtime resolves it against its own working folder, which this script cannot check.
         (self.runtime / "pipeline_cache.d").mkdir()
-        self.assertNotIn(SEED, self.env_lines("LEONIDA_PIPELINE_CACHE_DIR=relative\\cache"))
+        lines = self.env_lines("LEONIDA_PIPELINE_CACHE_DIR=relative\\cache", command_in=str(self.tmp))
+        self.assertNotIn(SEED, lines)
+        self.assertEqual(os.path.normcase(lines["LEONIDA_PIPELINE_CACHE_DIR"]),
+                         os.path.normcase(str(self.tmp / "relative" / "cache")))
 
     def test_a_long_path_prefix_names_the_same_folder(self):
         (self.runtime / "pipeline_cache.d").mkdir()
@@ -142,6 +159,60 @@ class BootJournalSeedTest(unittest.TestCase):
         (self.runtime / "pipeline_cache.d").mkdir()
         lines = self.env_lines(runtime="port\\gta6rt.exe", command_in=str(self.tmp))
         self.assertEqual(os.path.normcase(lines.get(SEED, "")), os.path.normcase(str(self.runtime / "pipeline_cache.d")))
+
+    def test_device_fault_default_leaves_the_journal_names_alone(self):
+        self.assertEqual(self.env_lines().get(DEVICE_FAULT), "2")
+
+    def test_device_fault_given_on_the_command_line_wins(self):
+        self.assertEqual(self.env_lines(f"{DEVICE_FAULT}=1").get(DEVICE_FAULT), "1")
+
+    def test_key_with_no_value_removes_device_fault(self):
+        self.assertNotIn(DEVICE_FAULT, self.env_lines(f"{DEVICE_FAULT}="))
+
+    def test_device_fault_set_in_the_shell_is_kept(self):
+        self.assertEqual(self.env_lines(shell={DEVICE_FAULT: "1"}).get(DEVICE_FAULT), "1")
+
+    def test_device_fault_given_with_set_env_wins(self):
+        self.assertEqual(self.env_lines(set_env={DEVICE_FAULT: "1"}).get(DEVICE_FAULT), "1")
+
+    def test_aftermath_gets_the_diagnostics_config(self):
+        # The runtime reads LEONIDA_DEVICE_FAULT first; with 2 a crash dump would have no shader debug info.
+        for how in ("argument", "shell", "set_env"):
+            with self.subTest(how=how):
+                pairs, kwargs = self.given(how, {AFTERMATH: "1"})
+                lines = self.env_lines(*pairs, **kwargs)
+                self.assertEqual(lines.get(AFTERMATH), "1")
+                self.assertEqual(lines.get(DEVICE_FAULT), "1")
+
+    def test_aftermath_keeps_a_device_fault_the_user_gave(self):
+        for how in ("argument", "shell", "set_env"):
+            with self.subTest(how=how):
+                pairs, kwargs = self.given(how, {DEVICE_FAULT: "2"})
+                self.assertEqual(self.env_lines(f"{AFTERMATH}=1", *pairs, **kwargs).get(DEVICE_FAULT), "2")
+
+    def test_aftermath_off_keeps_the_default(self):
+        # No LEONIDA_AFTERMATH at all is test_device_fault_default_leaves_the_journal_names_alone.
+        self.assertEqual(self.env_lines(f"{AFTERMATH}=0").get(DEVICE_FAULT), "2")
+
+    @staticmethod
+    def given(how, values):
+        """The values as KEY=VALUE arguments, or as env_lines' shell= or set_env=, the three ways a user sets them."""
+        if how == "argument":
+            return [f"{k}={v}" for k, v in values.items()], {}
+        return [], {how: values}
+
+
+class DeviceFaultReadmeTest(unittest.TestCase):
+    def test_readme_gives_the_default_2(self):
+        # Markdown marks (backticks, bold) are dropped, so a change of formatting alone does not fail this.
+        text = re.sub(r"[`*]", "", README.read_text(encoding="utf-8"))
+        rows = [cells for cells in (line.split("|") for line in text.splitlines() if line.startswith("|"))
+                if len(cells) > 3 and cells[1].strip() == DEVICE_FAULT]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0][2].strip(), "2", rows[0])
+        # No prose says the script sets 1 (the row of LEONIDA_PIPELINE_JOURNAL_SEED_DIR said so before).
+        said_1 = re.findall(rf"script\s+sets\s+(?:{DEVICE_FAULT}\s*=\s*)?1\b[^|]*", text)
+        self.assertEqual(said_1, [])
 
 
 if __name__ == "__main__":

@@ -228,13 +228,14 @@ DRM_SYSFS=${LEONIDA_DRM_SYSFS_DIR:-/sys/class/drm}
 if [ -n "$DEVICE" ]; then
   export MESA_VK_DEVICE_SELECT="$DEVICE!"
   # kwin and Xwayland's glamor on the card that renders, so the present path stays on one device.
-  dev_lc=${DEVICE,,}
+  lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }  # not ${x,,}: macOS's bash 3.2 lacks it
+  dev_lc=$(lc "$DEVICE")
   for n in "$DRM_SYSFS"/renderD*; do
     [ -e "$n" ] || continue
     ven=$(cat "$n/device/vendor" 2>/dev/null || true)
     did=$(cat "$n/device/device" 2>/dev/null || true)
     ven=${ven//$'\r'/}; did=${did//$'\r'/}
-    [ "${ven,,}:${did,,}" = "0x${dev_lc%%:*}:0x${dev_lc#*:}" ] \
+    [ "$(lc "$ven"):$(lc "$did")" = "0x${dev_lc%%:*}:0x${dev_lc#*:}" ] \
       && export KWIN_DRM_DEVICES=/dev/dri/${n##*/}
   done
 else
