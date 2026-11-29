@@ -1,11 +1,14 @@
 //! Release-mode quantitative performance benchmark suite (`vk-bench`) for the `vulkan/` Rust crates.
 //!
-//! Measures every committed crate across 7 suites (Command IR, Memory Coherence & OS PAL,
-//! Shader Recompiler Stack, Textures & Present, Scheduler & Pipelines, Xbox D3D12-X COM ABI,
-//! and Vulkan Replay Engine) with Markdown and structured JSON output for longitudinal
-//! regression tracking.
+//! Measures all 22 workspace crates across 13 benchmark suites (10 subsystem groups: Command IR,
+//! Memory Coherence & OS PAL, Shader Recompiler Stack, Textures & Present, Scheduler & Pipelines,
+//! Xbox D3D12-X COM ABI, Vulkan Replay Engine, Diagnostics, Native Linux Win64 Execution, and
+//! End-to-End Runtime Integration Bridge) with Markdown and structured JSON output for
+//! longitudinal regression tracking.
 
+mod bench_bridge;
 mod bench_cmd_ir;
+mod bench_diag_linux;
 mod bench_memory_pal;
 mod bench_replay_d3d12x;
 mod bench_sched_pipelines;
@@ -87,7 +90,7 @@ where
 
 /// Returns `true` if at least one GPU benchmark matches `cfg`'s active `--filter`.
 fn needs_gpu(cfg: &BenchConfig) -> bool {
-    const GPU_BENCHMARKS: [(&str, &str); 7] = [
+    const GPU_BENCHMARKS: [(&str, &str); 9] = [
         ("textures", "gpu_multi_mip_upload_minlod"),
         ("present", "gpu_mailbox_compose_3slot"),
         ("pipelines", "gpu_cold_monolithic"),
@@ -95,6 +98,8 @@ fn needs_gpu(cfg: &BenchConfig) -> bool {
         ("pipelines", "gpu_warm_disk_cache"),
         ("replay", "gpu_encode_1k_draws_barriers"),
         ("replay", "gpu_indirect_clamp_and_predication"),
+        ("bridge", "gpu_e2e_d3d12x_frame_loop"),
+        ("bridge", "gpu_e2e_rdna2_compute_dispatch"),
     ];
     GPU_BENCHMARKS
         .iter()
@@ -122,7 +127,12 @@ fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
     bench_textures_present::run(cfg, gpu.as_ref(), &mut report.results);
     bench_sched_pipelines::run(cfg, gpu.as_ref(), &mut report.results);
     bench_replay_d3d12x::run(cfg, gpu.as_ref(), &mut report.results);
+    bench_diag_linux::run(cfg, &mut report.results);
 
+    // Shut down and verify the shared `GpuContext` BEFORE `bench_bridge::run` boots its own
+    // `VulkanRuntimeHost`, ensuring at most one live `VulkanDevice` on the GPU at a time and
+    // guaranteeing `ctx` VVL verification runs even if the bridge suite fails.
+    let gpu_available = gpu.is_some();
     if let Some(ctx) = gpu {
         match ctx.shutdown_and_verify_vvl() {
             Ok(errs) => report.vvl_error_count = errs,
@@ -132,6 +142,9 @@ fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
             }
         }
     }
+
+    let bridge_vvl_errs = bench_bridge::run(cfg, gpu_available, &mut report.results)?;
+    report.vvl_error_count = report.vvl_error_count.saturating_add(bridge_vvl_errs);
 
     Ok(report)
 }
@@ -226,7 +239,18 @@ mod tests {
     #[test]
     fn needs_gpu_skips_vulkan_init_for_cpu_only_filters() {
         assert!(needs_gpu(&BenchConfig::default()));
-        for cpu_filter in ["cmd-ir", "memory", "os-pal", "shader", "scheduler", "d3d12x"] {
+        // Note: `"d3d12x/"` scopes to the CPU-only `d3d12x` suite, whereas bare `"d3d12x"` also
+        // matches GPU benchmark `bridge/gpu_e2e_d3d12x_frame_loop`.
+        for cpu_filter in [
+            "cmd-ir",
+            "memory",
+            "os-pal",
+            "shader",
+            "scheduler",
+            "d3d12x/",
+            "diag",
+            "linux-native",
+        ] {
             let cfg = BenchConfig {
                 filter: Some(cpu_filter.to_owned()),
                 ..BenchConfig::default()
@@ -236,7 +260,15 @@ mod tests {
                 "CPU-only filter `{cpu_filter}` must not initialize Vulkan GPU"
             );
         }
-        for gpu_filter in ["replay", "gpu_", "pipelines", "textures", "present"] {
+        for gpu_filter in [
+            "replay",
+            "gpu_",
+            "pipelines",
+            "textures",
+            "present",
+            "bridge",
+            "d3d12x",
+        ] {
             let cfg = BenchConfig {
                 filter: Some(gpu_filter.to_owned()),
                 ..BenchConfig::default()
@@ -339,6 +371,37 @@ mod tests {
             .find(|r| r.name == "zero_alloc_10_cycles")
             .expect("zero_alloc_10_cycles row");
         assert_eq!(zero_alloc.status, TargetStatus::Pass);
+
+        // Verify Wave 3 suites are emitted cleanly under `no_gpu: true`.
+        let api_ring = report
+            .results
+            .iter()
+            .find(|r| r.suite == "diag" && r.name == "api_ring_push")
+            .expect("diag/api_ring_push row");
+        assert!(
+            api_ring.notes.contains("steady_allocs=0 (0B)"),
+            "api_ring_push must verify 0 steady-state allocs, got: {}",
+            api_ring.notes
+        );
+        let linux_native_count = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "linux-native")
+            .count();
+        assert_eq!(
+            linux_native_count, 3,
+            "expected all 3 linux-native rows in quick CPU report"
+        );
+        let bridge_rows: Vec<_> = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "bridge")
+            .collect();
+        assert_eq!(bridge_rows.len(), 2, "expected both bridge rows");
+        assert!(
+            bridge_rows.iter().all(|r| r.iterations == 0),
+            "bridge GPU rows must be skipped (iterations == 0) under no_gpu: true"
+        );
 
         // Verify Markdown and JSON outputs are well-formed.
         let md = report.to_markdown();
