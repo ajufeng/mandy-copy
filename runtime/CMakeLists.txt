@@ -1641,6 +1641,19 @@ if(BUILD_TESTING)
     add_test(NAME startup_trace COMMAND startup_trace_test)
   endif()
 
+  # LEONIDA_CALL_TRACE (shims/call_trace.h): thunks, the two common stubs, RT_CALLER and the writer, on hand-written
+  # functions; two cases run in children of this executable (a killed process, a 1 MiB cap). It compiles no shim and
+  # links no loader. No game files, no GPU.
+  if(WIN32)
+    add_executable(call_trace_test test/call_trace_test.cpp)
+    target_include_directories(call_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+    target_compile_definitions(call_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(call_trace_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    target_link_options(call_trace_test PRIVATE /OPT:NOREF /OPT:NOICF)
+    add_test(NAME call_trace COMMAND call_trace_test)
+    set_tests_properties(call_trace PROPERTIES TIMEOUT 300)
+  endif()
+
   if(WIN32)
     add_executable(present_window_test test/present_window_test.cpp)
     target_link_libraries(present_window_test PRIVATE user32)

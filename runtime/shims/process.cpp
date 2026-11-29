@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "call_trace.h"
 #include "process_shim.h"
 #include "shims.h"
 
@@ -511,6 +512,7 @@ int __cdecl game_wgetmainargs(int* argc, wchar_t*** argv, wchar_t*** env, int ex
 // `p` is the entry point itself: run_entry can return (another thread ended the run) before this thread first runs,
 // so nothing of run_entry's frame may be read here.
 DWORD WINAPI game_thread(void* p) {
+    rt::call_trace::mark_main_thread();  // LEONIDA_CALL_TRACE: this thread's T line says `main`
     // An EXE entry point (mainCRTStartup and friends) takes the PEB pointer and returns the process exit code.
     auto entry = reinterpret_cast<DWORD(WINAPI*)(void*)>(p);
     const DWORD code = entry(nullptr);

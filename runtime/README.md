@@ -363,6 +363,8 @@ document names.
 | `LEONIDA_TITLE_MEMORY_MB` | unset | Caps the title memory limit (in MiB, clamped to `2048..65536`) reported by both `XSystemGetAppMemoryUsageLimit` (`xgameruntime.cpp`) and `XMemGetWorkingSetStatistics` (`xmem.cpp`). Useful on 16 GB RAM / low-VRAM hosts to prevent oversized title pools; invalid or non-positive values are ignored and fall back to the host memory report. |
 | `LEONIDA_TRACE_XGAMESAVE` | unset | *Diagnostic.* `1` logs one `[rt] xgamesave:` line to stderr per `XGameSave*` and `XGameSaveFiles*` call (`shims/xgameruntime_gamesave.cpp`): the call, its handles, container and blob names, sizes and HRESULT, after `t=<ms since the process started>ms tid=<thread>`. An async call also logs when its job is scheduled, when its work runs (with how long it waited on the queue), when it completes and when the title collects it with the `...Result` call. Blob contents are never logged. Read once per process; unset, a call costs one load. |
 | `LEONIDA_STACKS` | unset | Comma-separated whole seconds after the title's entry point is called (e.g. `90,180`). At each time `--run` suspends every other thread in turn just long enough to copy its context and stack, then unwinds the copy (title frames through the unwind tables the loader registers) and prints to stderr `[rt] stacks t=<s> thread <tid> (<thread description, or start address>):` and up to 40 `#i module+0xRVA` frames, innermost first; a chain identical to an earlier thread's prints `same as thread <tid>`. |
+| `LEONIDA_CALL_TRACE` | unset | *Diagnostic.* A path: writes the import call trace of the title there, one tab-separated line per call through the import tables of the main image and its DLLs, with the caller, the thread and a class for the return (never a raw value, a buffer or a string). The file is created new and gta6rt exits with code 2 when it exists or cannot be created. Details in [Import call trace](#import-call-trace-leonida_call_trace). |
+| `LEONIDA_CALL_TRACE_MAX_MB` | `4096` | *Diagnostic.* A whole number of MiB, `1` to `1048576`: the size at which `LEONIDA_CALL_TRACE` writes `# truncated` and stops recording. Anything else makes gta6rt exit with code 2. |
 
 ### Switches of the D3D12 layer for a retail boot
 
@@ -702,6 +704,17 @@ $env:LEONIDA_D3D12 = 'vulkan'
 Each trace line contains a sequence number, a fixed API name and an outcome. `called` marks a void API call
 whose validation may be deferred. `ok`, `failed` and `unsupported` report known results. `ignored` marks a no-op.
 Share only the lines prefixed with `[d3d12-trace]`. Other runtime diagnostics are separate.
+
+### Import call trace: `LEONIDA_CALL_TRACE`
+
+`LEONIDA_CALL_TRACE=<path>` records every call the title makes through its import tables ([shims/call_trace.h](shims/call_trace.h)),
+in the format `leonida-hle` writes, so the two runtimes' traces can be compared. Each traced
+import gets a small thunk and a common stub that logs the call (`C`, then `R` with the class of the return, or only `E` for
+the imports that cannot have a frame in front of them: `setjmp`, the noreturn calls, the variadics); `tools/call_trace_rules.def`
+says which imports are skipped and how a return is classified. The file is created new before any module is mapped and gta6rt
+refuses an existing path (exit code 2). It is written through mapped views, so it survives a crash and may end in NUL bytes
+and a partial line, and `LEONIDA_CALL_TRACE_MAX_MB` (default 4096) ends it with `# truncated`. It holds no game data: import
+and DLL names, `game+0xRVA` addresses, thread ids and return classes only. With the variable unset nothing changes.
 
 ### Startup trace: `--trace FILE`
 

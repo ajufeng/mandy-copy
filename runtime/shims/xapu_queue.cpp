@@ -42,6 +42,7 @@
 // the crate, fill() decodes the packet and writes its PCM instead.
 #include <windows.h>
 #include <intrin.h>
+#include "call_trace_caller.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -288,7 +289,7 @@ void fill(Connection& connection, Stream& stream, const ProcessCommand& c, Resul
 }
 
 HRESULT __stdcall XApuConnect(const ConnectInput* input, ConnectOutput* output, Connection** out) {
-    note("XApuConnect", input ? input->processing : ~0ull, _ReturnAddress());
+    note("XApuConnect", input ? input->processing : ~0ull, RT_CALLER());
     if (!input || !output || !out) return E_INVALIDARG;
     *out = nullptr;
     ConnectInput in;
@@ -349,7 +350,7 @@ HRESULT __stdcall XApuConnect(const ConnectInput* input, ConnectOutput* output, 
 }
 
 HRESULT __stdcall XApuDisconnect(Connection* c, uint32_t /*0x20 at the measured site*/) {
-    note("XApuDisconnect", 0, _ReturnAddress());
+    note("XApuDisconnect", 0, RT_CALLER());
     {
         std::unique_lock lock(g_live_mu);
         if (!live(c)) return E_INVALIDARG;
@@ -369,7 +370,7 @@ HRESULT __stdcall XApuEnqueueCommand(Connection* c, const void* command, uint32_
     if (!c || !command) return E_INVALIDARG;
     CommandId id;
     std::memcpy(&id, command, sizeof(id));
-    note("XApuEnqueueCommand", id.kind, _ReturnAddress());
+    note("XApuEnqueueCommand", id.kind, RT_CALLER());
     if (id.kind < kActivate || id.kind > kReset) return kInvalidCommand;
 
     const std::shared_lock live_lock(g_live_mu);
@@ -433,7 +434,7 @@ HRESULT __stdcall XApuEnqueueCommand(Connection* c, const void* command, uint32_
 }
 
 HRESULT __stdcall XApuDequeueResult(Connection* c, Result* out) {
-    note("XApuDequeueResult", 0, _ReturnAddress());
+    note("XApuDequeueResult", 0, RT_CALLER());
     if (!c || !out) return E_INVALIDARG;
     const std::shared_lock live_lock(g_live_mu);
     if (!live(c)) return E_INVALIDARG;
@@ -448,7 +449,7 @@ HRESULT __stdcall XApuDequeueResult(Connection* c, Result* out) {
 }
 
 uint32_t __stdcall XApuGetResultCount(Connection* c, uint32_t* dequeued_so_far) {
-    note("XApuGetResultCount", 0, _ReturnAddress());
+    note("XApuGetResultCount", 0, RT_CALLER());
     const std::shared_lock live_lock(g_live_mu);
     if (!live(c)) return 0;
     const std::lock_guard lock(c->mutex);

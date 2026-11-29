@@ -18,6 +18,7 @@
 // the title's 0, so the zeroed status reads as "command 0 done, no error" and the title does not wait.
 #include <windows.h>
 #include <intrin.h>
+#include "call_trace_caller.h"
 
 #include <cstdint>
 #include <cstring>
@@ -54,7 +55,7 @@ void note(const char* api, uint64_t value, const void* caller) {
 
 HRESULT __stdcall XDspConnectWithMaximumStreamLimit(void* buffer, uint32_t a, uint32_t b, uint32_t max_streams,
                                                     uint32_t flags, void** handle) {
-    note("XDspConnectWithMaximumStreamLimit", max_streams, _ReturnAddress());
+    note("XDspConnectWithMaximumStreamLimit", max_streams, RT_CALLER());
     (void)buffer;
     (void)a;
     (void)b;
@@ -65,13 +66,13 @@ HRESULT __stdcall XDspConnectWithMaximumStreamLimit(void* buffer, uint32_t a, ui
 }
 
 HRESULT __stdcall XDspDisconnect(void* handle) {
-    note("XDspDisconnect", 0, _ReturnAddress());
+    note("XDspDisconnect", 0, RT_CALLER());
     delete static_cast<DspConnection*>(handle);
     return S_OK;
 }
 
 HRESULT __stdcall XDspActivate(void* handle, const void* description, void** status, void** stream) {
-    note("XDspActivate", 0, _ReturnAddress());
+    note("XDspActivate", 0, RT_CALLER());
     (void)description;
     auto* c = static_cast<DspConnection*>(handle);
     if (!c) return E_INVALIDARG;
@@ -81,14 +82,14 @@ HRESULT __stdcall XDspActivate(void* handle, const void* description, void** sta
 }
 
 HRESULT __stdcall XDspDeactivate(void* handle, uint64_t, uint64_t, uint64_t) {
-    note("XDspDeactivate", 0, _ReturnAddress());
+    note("XDspDeactivate", 0, RT_CALLER());
     (void)handle;
     return S_OK;
 }
 
 // *id stays the 0 the title wrote, which the zeroed status block already reports as done.
 HRESULT __stdcall XDspSubmitCommand(void*, void*, uint32_t*) {
-    note("XDspSubmitCommand", 0, _ReturnAddress());
+    note("XDspSubmitCommand", 0, RT_CALLER());
     return S_OK;
 }
 

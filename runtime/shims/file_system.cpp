@@ -25,6 +25,7 @@
 // host directly.
 #include <windows.h>
 #include <intrin.h>
+#include "call_trace_caller.h"
 
 #include <atomic>
 #include <cstdio>
@@ -882,17 +883,17 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
     }
     const Target t = open_target(name, access, disposition);
     if (t.error) {
-        note_open_failure("CreateFileW", name, t.error, _ReturnAddress());
+        note_open_failure("CreateFileW", name, t.error, RT_CALLER());
         SetLastError(t.error);
         return INVALID_HANDLE_VALUE;
     }
     const HANDLE h = ::CreateFileW(t.path.c_str(), access, share, attributes, disposition, flags, template_file);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        note_open_failure("CreateFileW", name, error, _ReturnAddress());
+        note_open_failure("CreateFileW", name, error, RT_CALLER());
         SetLastError(error);
     } else {
-        note_open("CreateFileW", name, access, _ReturnAddress());
+        note_open("CreateFileW", name, access, RT_CALLER());
     }
     return h;
 }
@@ -915,17 +916,17 @@ HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD dispos
     }
     const Target t = open_target(name, access, disposition);
     if (t.error) {
-        note_open_failure("CreateFile2", name, t.error, _ReturnAddress());
+        note_open_failure("CreateFile2", name, t.error, RT_CALLER());
         SetLastError(t.error);
         return INVALID_HANDLE_VALUE;
     }
     const HANDLE h = ::CreateFile2(t.path.c_str(), access, share, disposition, params);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        note_open_failure("CreateFile2", name, error, _ReturnAddress());
+        note_open_failure("CreateFile2", name, error, RT_CALLER());
         SetLastError(error);
     } else {
-        note_open("CreateFile2", name, access, _ReturnAddress());
+        note_open("CreateFile2", name, access, RT_CALLER());
     }
     return h;
 }

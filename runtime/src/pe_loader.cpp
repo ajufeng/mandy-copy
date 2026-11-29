@@ -17,6 +17,7 @@
 #include <system_error>
 #include <vector>
 
+#include "../shims/call_trace.h"
 #include "../shims/shims.h"
 #include "../shims/startup_trace.h"
 #include "base_reservation.h"
@@ -1774,6 +1775,7 @@ Module& Loader::map_image(const std::filesystem::path& path, const std::string& 
         std::unique_lock lock(ranges_mutex_);
         ranges_.push_back({reinterpret_cast<uint64_t>(m->base), m->size, m->name});
     }
+    call_trace::add_module(lower(m->name).c_str(), m->base, m->size);
 
     std::memcpy(m->base, file.data(), oh.SizeOfHeaders);
     auto* sec = IMAGE_FIRST_SECTION(nt);
@@ -2281,8 +2283,21 @@ void Loader::bind_imports(Module& m) {
             }
             if (iat_rva < headers_end)
                 throw std::runtime_error(m.name + ": an import address table lands in the headers");
-            at<IMAGE_THUNK_DATA64>(m.base, static_cast<uint32_t>(iat_rva))->u1.Function =
-                reinterpret_cast<uint64_t>(resolve(m, dll, name, ord, by_ord));
+            void* bound = resolve(m, dll, name, ord, by_ord);
+            // LEONIDA_CALL_TRACE (shims/call_trace.h): the slot gets a thunk that records the call. An import bound to
+            // another title module is not traced and is named once; with the switch unset `bound` is stored as it is.
+            if (call_trace::enabled()) {
+                const ImportRecord& r = m.imports.back();
+                if (r.binding == Binding::Module) {
+                    call_trace::note_title_bound(dll.c_str());
+                } else {
+                    bound = call_trace::wrap(bound, dll.c_str(), r.name.c_str(),
+                                             r.binding == Binding::Shim   ? call_trace::Bind::Shim
+                                             : r.binding == Binding::Host ? call_trace::Bind::Host
+                                                                          : call_trace::Bind::Unimpl);
+                }
+            }
+            at<IMAGE_THUNK_DATA64>(m.base, static_cast<uint32_t>(iat_rva))->u1.Function = reinterpret_cast<uint64_t>(bound);
             if (delayed && startup_trace::enabled() && m.imports.back().binding == Binding::Unimplemented)
                 startup_trace::event("delay_import_unimplemented",
                                      "\"module\":" + startup_trace::quote(m.name) + ",\"import\":" +

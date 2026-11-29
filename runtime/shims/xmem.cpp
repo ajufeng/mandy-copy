@@ -17,6 +17,7 @@
 #include <winioctl.h>
 #include <filesystem>
 #include <intrin.h>
+#include "call_trace_caller.h"
 #include <malloc.h>
 #include <psapi.h>
 
@@ -237,12 +238,12 @@ void free_title_block(void* p) {
 }
 
 void* __stdcall XMemAlloc(size_t size, uint64_t attributes) {
-    note_attributes("XMemAlloc", attributes, size, _ReturnAddress());
+    note_attributes("XMemAlloc", attributes, size, RT_CALLER());
     return title_block(size);
 }
 
 void __stdcall XMemFree(void* p, uint64_t attributes) {
-    note_attributes("XMemFree", attributes, kNoSize, _ReturnAddress());
+    note_attributes("XMemFree", attributes, kNoSize, RT_CALLER());
     free_title_block(p);
 }
 
@@ -251,12 +252,12 @@ void __stdcall XMemFree(void* p, uint64_t attributes) {
 // so they take exactly XMemAlloc's and XMemFree's arguments. They share the heap: a block from either allocator may be
 // released by either free.
 void* __stdcall XMemAllocDefault(size_t size, uint64_t attributes) {
-    note_attributes("XMemAllocDefault", attributes, size, _ReturnAddress());
+    note_attributes("XMemAllocDefault", attributes, size, RT_CALLER());
     return title_block(size);
 }
 
 void __stdcall XMemFreeDefault(void* p, uint64_t attributes) {
-    note_attributes("XMemFreeDefault", attributes, kNoSize, _ReturnAddress());
+    note_attributes("XMemFreeDefault", attributes, kNoSize, RT_CALLER());
     free_title_block(p);
 }
 
@@ -1037,8 +1038,8 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
 
 void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
     drain_fault_notes();
-    note_attributes("XMemVirtualAlloc", attributes, size, _ReturnAddress());
-    void* result = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, _ReturnAddress());
+    note_attributes("XMemVirtualAlloc", attributes, size, RT_CALLER());
+    void* result = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, RT_CALLER());
     // Diagnostic: the title's large regions (windows and placeholders log their own), so a fault left to the title can
     // be matched to the region it is in.
     static std::atomic<int> shown{0};
@@ -1061,7 +1062,7 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
     }
     if (result && allocation_type == 0x20402000)
         rt::xmem::note_stream_reservation(reinterpret_cast<uintptr_t>(result), size,
-                                           reinterpret_cast<uintptr_t>(_ReturnAddress()) - kTitleImage);
+                                           reinterpret_cast<uintptr_t>(RT_CALLER()) - kTitleImage);
     // A reservation: a GPU-only one (no CPU access, PAGE_GRAPHICS_* bits) is paired with the CPU-mappable one of the
     // same size made just before it (src/title_page_watch.h, title_gpu_views).
     const DWORD host_type = allocation_type & kXmemHostAllocationTypeMask;
@@ -1069,7 +1070,7 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         const bool gpu_only = (protect & kPageGraphicsMask) && host_protect(protect) == PAGE_NOACCESS;
         const auto base = reinterpret_cast<uintptr_t>(result);
         const bool stream_queue_view = allocation_type == 0x20402000 && gpu_only &&
-            reinterpret_cast<uintptr_t>(_ReturnAddress()) - kTitleImage == 0x1e1d03e &&
+            reinterpret_cast<uintptr_t>(RT_CALLER()) - kTitleImage == 0x1e1d03e &&
             rt::xmem::slot31_runs() && rt::xmem::queue_page_mappings_enabled();
         if (leonida::title_gpu_views::note_reservation(base, size, gpu_only, stream_queue_view))
             std::fprintf(stderr, "[rt] xmem: GPU-only view %p (%llu MiB, protect 0x%lx) paired with CPU view %p (%s)\n",
@@ -2034,7 +2035,7 @@ void note_physical_attributes(uint64_t attributes, uint64_t count, const void* c
 // every page is 64 KiB, which all four callers' arithmetic agrees with.
 BOOL WINAPI XMemAllocatePhysicalPages(uint64_t attributes, uint64_t* page_count, uint64_t* page_array) {
     drain_fault_notes();
-    note_physical_attributes(attributes, page_count ? *page_count : 0, _ReturnAddress());
+    note_physical_attributes(attributes, page_count ? *page_count : 0, RT_CALLER());
     if (!page_count || (*page_count && !page_array)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2605,7 +2606,7 @@ BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
                 "\"api\":\"XMemTransferMemory\",\"type\":" + std::to_string(type) +
                     ",\"size\":" + std::to_string(static_cast<uint64_t>(size)) + ",\"caller\":" +
                     rt::startup_trace::quote(
-                        rt::startup_trace::where(reinterpret_cast<uint64_t>(_ReturnAddress()))));
+                        rt::startup_trace::where(reinterpret_cast<uint64_t>(RT_CALLER()))));
         }
     }
     return TRUE;
@@ -2740,7 +2741,7 @@ BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
     }
     BOOL result;
     if (releases) {
-        result = title_release(address, size, free_type, _ReturnAddress());
+        result = title_release(address, size, free_type, RT_CALLER());
     } else if (free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS)) {
         // A split or a merge of placeholders, which may be the title's windows: the pages it touches are part way
         // through changing until it returns, so the fault handler waits for it as it waits for a remap of xmem's.

@@ -36,6 +36,7 @@
 // and the slots no caller reaches (element coordinate, view descriptor), which log once and return E_NOTIMPL.
 #include <windows.h>
 #include <intrin.h>
+#include "call_trace_caller.h"
 
 #include <algorithm>
 #include <array>
@@ -102,14 +103,14 @@ void trace_desc(std::atomic<unsigned>& calls, const char* name, const void* call
 ULONG __stdcall add_ref(Computer* self) {
     static std::atomic<unsigned> calls{0};
     const ULONG refs = self->texture.layout.planes ? self->refs.fetch_add(1, std::memory_order_relaxed) + 1 : 1;
-    trace(calls, "slot 0", _ReturnAddress(), "this=%p refs=%lu", self, refs);
+    trace(calls, "slot 0", RT_CALLER(), "this=%p refs=%lu", self, refs);
     return refs;
 }
 
 ULONG __stdcall release(Computer* self) {
     static std::atomic<unsigned> calls{0};
     const ULONG refs = self->texture.layout.planes ? self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1 : 1;
-    trace(calls, "slot 1", _ReturnAddress(), "this=%p refs=%lu", self, refs);
+    trace(calls, "slot 1", RT_CALLER(), "this=%p refs=%lu", self, refs);
     if (!refs) delete self;
     return refs;
 }
@@ -118,7 +119,7 @@ HRESULT __stdcall get_layout(Computer* self, ResourceLayout* out) {
     static std::atomic<unsigned> calls{0};
     const auto& layout = self->texture.layout;
     const HRESULT hr = !layout.planes ? E_NOTIMPL : !out ? E_POINTER : S_OK;
-    trace(calls, "slot 2", _ReturnAddress(), "this=%p out=%p hr=0x%08x bytes=%llu align=%llu mips=%u planes=%u",
+    trace(calls, "slot 2", RT_CALLER(), "this=%p out=%p hr=0x%08x bytes=%llu align=%llu mips=%u planes=%u",
           self, out, uint32_t(hr), static_cast<unsigned long long>(layout.size),
           static_cast<unsigned long long>(layout.alignment), layout.mips, layout.planes);
     if (SUCCEEDED(hr)) {
@@ -130,14 +131,14 @@ HRESULT __stdcall get_layout(Computer* self, ResourceLayout* out) {
 uint64_t __stdcall get_size(Computer* self) {
     static std::atomic<unsigned> calls{0};
     const uint64_t bytes = self->texture.layout.size;
-    trace(calls, "slot 3", _ReturnAddress(), "this=%p bytes=%llu", self, static_cast<unsigned long long>(bytes));
+    trace(calls, "slot 3", RT_CALLER(), "this=%p bytes=%llu", self, static_cast<unsigned long long>(bytes));
     return bytes;
 }
 
 uint64_t __stdcall get_alignment(Computer* self) {
     static std::atomic<unsigned> calls{0};
     const uint64_t bytes = self->texture.layout.alignment;
-    trace(calls, "slot 4", _ReturnAddress(), "this=%p bytes=%llu", self, static_cast<unsigned long long>(bytes));
+    trace(calls, "slot 4", RT_CALLER(), "this=%p bytes=%llu", self, static_cast<unsigned long long>(bytes));
     return bytes;
 }
 
@@ -145,7 +146,7 @@ uint64_t __stdcall get_mip_offset(Computer* self, uint32_t plane, uint32_t level
     static std::atomic<unsigned> calls{0};
     const auto& layout = self->texture.layout;
     const uint64_t offset = plane < layout.planes && level < layout.mips ? layout.plane[plane].mips[level].offset : 0;
-    trace(calls, "slot 5", _ReturnAddress(), "this=%p plane=%u mip=%u offset=%llu",
+    trace(calls, "slot 5", RT_CALLER(), "this=%p plane=%u mip=%u offset=%llu",
           self, plane, level, static_cast<unsigned long long>(offset));
     return offset;
 }
@@ -163,7 +164,7 @@ uint64_t __stdcall get_element_offset(Computer* self, uint32_t plane, uint32_t l
             offset = address.offset(mip, address.tail_origin(mip), uint32_t(x), y, z);
         }
     }
-    trace(calls, "slot 6", _ReturnAddress(), "this=%p plane=%u mip=%u x=%llu y=%u z=%u sample=%u bit=%p offset=%llu",
+    trace(calls, "slot 6", RT_CALLER(), "this=%p plane=%u mip=%u x=%llu y=%u z=%u sample=%u bit=%p offset=%llu",
           self, plane, level, static_cast<unsigned long long>(x), y, z, sample, bit,
           static_cast<unsigned long long>(offset));
     return offset;
@@ -200,7 +201,7 @@ HRESULT __stdcall copy_into(Computer* self, void* dst, uint32_t plane, uint32_t 
     const HRESULT hr = copy_subresource<true>(self->texture, plane, sub, 0, src, dst, row, slice);
     // The texture's image on the PC GPU is filled from this memory: tell the D3D12 layer it changed.
     if (SUCCEEDED(hr)) leonida::title_texel_writes::note(dst, size_t(self->texture.layout.size));
-    trace(calls, "slot 8", _ReturnAddress(), "this=%p dst=%p plane=%u sub=%u src=%p row=%u slice=%u hr=0x%08x",
+    trace(calls, "slot 8", RT_CALLER(), "this=%p dst=%p plane=%u sub=%u src=%p row=%u slice=%u hr=0x%08x",
           self, dst, plane, sub, src, row, slice, uint32_t(hr));
     return hr;
 }
@@ -209,7 +210,7 @@ HRESULT __stdcall copy_from(Computer* self, void* dst, uint32_t plane, uint32_t 
                             const void* src, uint32_t row, uint32_t slice) {
     static std::atomic<unsigned> calls{0};
     const HRESULT hr = copy_subresource<false>(self->texture, plane, sub, sample, src, dst, row, slice);
-    trace(calls, "slot 9", _ReturnAddress(), "this=%p dst=%p plane=%u sub=%u sample=%u src=%p row=%u slice=%u hr=0x%08x",
+    trace(calls, "slot 9", RT_CALLER(), "this=%p dst=%p plane=%u sub=%u sample=%u src=%p row=%u slice=%u hr=0x%08x",
           self, dst, plane, sub, sample, src, row, slice, uint32_t(hr));
     return hr;
 }
@@ -255,7 +256,7 @@ HRESULT __stdcall get_tiling(Computer* self, uint32_t* total_tiles, PackedMips* 
         }
         if (count) *count = written;
     }
-    trace(calls, "slot 10", _ReturnAddress(),
+    trace(calls, "slot 10", RT_CALLER(),
           "this=%p total=%p packed=%p shape=%p count=%p first=%u out=%p requested=%u written=%u "
           "hr=0x%08x tiles=%u standard=%u tail=%u tile=%ux%u",
           self, total_tiles, packed, shape, count, first, tilings, requested, written, uint32_t(hr),
@@ -266,7 +267,7 @@ HRESULT __stdcall get_tiling(Computer* self, uint32_t* total_tiles, PackedMips* 
 template<size_t Slot>
 HRESULT __stdcall unimplemented_slot(Computer* self) {
     static std::atomic<unsigned> calls{0};
-    trace(calls, "unknown slot", _ReturnAddress(), "this=%p slot=%zu hr=0x80004001", self, Slot);
+    trace(calls, "unknown slot", RT_CALLER(), "this=%p slot=%zu hr=0x80004001", self, Slot);
     return E_NOTIMPL;
 }
 
@@ -673,7 +674,7 @@ uint64_t __stdcall mip_offset(Computer* c, uint32_t plane, uint32_t mip) {
 template <size_t Slot>
 HRESULT __stdcall unused_slot(Computer*) {
     static std::atomic<bool> warned{false};
-    warn_once(warned, "texture computer slot ", static_cast<int>(Slot), _ReturnAddress(),
+    warn_once(warned, "texture computer slot ", static_cast<int>(Slot), RT_CALLER(),
               "method not implemented; E_NOTIMPL");
     return kNotImpl;
 }
@@ -743,10 +744,10 @@ HRESULT __stdcall XGCreateTextureComputer(const void* desc, void** out) {
             // What xg_xs_layout.h cannot lay out, the second model may: targets, depth with stencil, other modes.
             port::ResourceDesc p;
             std::memcpy(&p, desc, sizeof(p));
-            hr = port::create(p, out, _ReturnAddress());
+            hr = port::create(p, out, RT_CALLER());
         }
     }
-    trace_desc(calls, "create", _ReturnAddress(), desc ? &d : nullptr, out, 0, hr, t.mode, t.layout.size);
+    trace_desc(calls, "create", RT_CALLER(), desc ? &d : nullptr, out, 0, hr, t.mode, t.layout.size);
     // A refused computer is not harmless: the title's texture lock reads the layout it would have written
     // without checking, so say which descriptions are refused (at most 32 lines).
     static std::atomic<unsigned> refused{0};
@@ -756,7 +757,7 @@ HRESULT __stdcall XGCreateTextureComputer(const void* desc, void** out) {
                      "layout=%#x flags=%#x (hr 0x%08x), caller %s\n",
                      d.dimension, static_cast<unsigned long long>(d.width), d.height, unsigned(d.depth_or_array),
                      unsigned(d.mips), d.format, d.samples, d.layout, d.flags, uint32_t(hr),
-                     rt::shims::module_offset(reinterpret_cast<uint64_t>(_ReturnAddress())).c_str());
+                     rt::shims::module_offset(reinterpret_cast<uint64_t>(RT_CALLER())).c_str());
     // LOCAL DIAGNOSTIC: LEONIDA_XG_TRACE_FORMAT=<DXGI format> logs the first 256 computers of that format whatever
     // LEONIDA_XG_TRACE's cap, with the layout the title asked for (which tiling its CPU writes use).
     static const uint32_t only = [] {
@@ -771,7 +772,7 @@ HRESULT __stdcall XGCreateTextureComputer(const void* desc, void** out) {
                      d.format, d.dimension, static_cast<unsigned long long>(d.width), d.height,
                      unsigned(d.depth_or_array), unsigned(d.mips), d.layout, d.flags, t.mode,
                      static_cast<unsigned long long>(t.layout.size), uint32_t(hr),
-                     rt::shims::module_offset(reinterpret_cast<uint64_t>(_ReturnAddress())).c_str());
+                     rt::shims::module_offset(reinterpret_cast<uint64_t>(RT_CALLER())).c_str());
     return hr;
 }
 
@@ -789,7 +790,7 @@ HRESULT __stdcall XGSuggestSwizzleMode(const void* desc, uint32_t options, uint3
             hr = S_OK;
         }
     }
-    trace_desc(calls, "suggest", _ReturnAddress(), desc ? &d : nullptr, out, options, hr, mode, 0);
+    trace_desc(calls, "suggest", RT_CALLER(), desc ? &d : nullptr, out, options, hr, mode, 0);
     return hr;
 }
 

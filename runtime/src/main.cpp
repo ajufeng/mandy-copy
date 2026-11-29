@@ -191,6 +191,7 @@ void start_title_peek(std::uint8_t* base) {
 #include "thread_sampler.h"
 #include "title_page_watch.h"
 #include "title_geometry_watch.h"
+#include "../shims/call_trace.h"
 #include "../shims/d3d12_trace.h"
 #include "../shims/d3d12_xs_device.h"
 #include "../shims/file_system.h"
@@ -590,8 +591,12 @@ int wmain(int argc, wchar_t** argv) {
         }
 
     try {
+        // LEONIDA_CALL_TRACE=<path> (shims/call_trace.h): created new before any module is mapped, so every import slot
+        // can get its thunk. Unset, nothing changes.
+        if (rt::call_trace::open_from_env() == rt::call_trace::OpenResult::Failed) return 2;
         rt::Loader loader(game_dir);
         rt::Module& main_module = loader.load(image);  // maps, binds and installs TLS; runs no image code
+        rt::call_trace::set_main_module(main_module.base);  // its caller field reads `game`
         // An executable with TLS that did not get index 0: its /GA code would read and write the TLS in slot 0, which
         // is gta6rt's own (or another executable's), so no code of it may run.
         const auto* main_nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
