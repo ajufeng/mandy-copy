@@ -1,9 +1,7 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! Grand Theft Auto VI presents so on Series S.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
@@ -103,30 +101,14 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
     compile_source(&source(sharpen(), clean()), entry, target)
 }
 
-fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
-    unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("compose"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-    }
-    code.ok_or_else(windows::core::Error::empty)
+fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: callers pass static NUL-terminated HLSL names from `s!`.
+    let code = unsafe { crate::compiler::compile_named(source, s!("compose"), entry, target, 0)? };
+    Ok(code.bytes()?.to_vec())
 }
 
 impl Composer {
@@ -135,17 +117,14 @@ impl Composer {
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
         );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.as_ptr().cast(),
+            BytecodeLength: b.len(),
+        };
+        // SAFETY: `vs` and `ps` stay alive through root-signature and PSO creation.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
             let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
-            };
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs),
@@ -290,9 +269,7 @@ mod source_tests {
     #[test]
     fn the_composer_compiles_with_and_without_the_nan_clamp() {
         let bytes = |source: &str| {
-            let blob = compile_source(source, s!("ps"), s!("ps_5_1")).expect("the composer's pixel program compiles");
-            // SAFETY: the blob's own bytes, copied while it lives.
-            unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec() }
+            compile_source(source, s!("ps"), s!("ps_5_1")).expect("the composer's pixel program compiles")
         };
         for sharpen in [0.0, 0.6] {
             let (with, without) = (bytes(&source(sharpen, true)), bytes(&source(sharpen, false)));
@@ -301,6 +278,22 @@ mod source_tests {
         compile_source(&source(0.6, true), s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
         assert!(source(0.25, true).starts_with("#define SHARPEN 0.250\n#define CLEAN 1\n"));
         assert!(source(0.0, false).contains("#define CLEAN 0\n"));
+
+        let src = source(0.6, true);
+        if let Some(vs) = crate::compiler::test_dxc_compile(&src, "vs", windows::core::w!("vs_6_0")) {
+            let vs = vs.expect("DXC compiles composer vs_6_0");
+            let ps = crate::compiler::test_dxc_compile(&src, "ps", windows::core::w!("ps_6_0"))
+                .unwrap()
+                .expect("DXC compiles composer ps_6_0");
+            assert!(!ps.is_empty());
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let _root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &vs).expect("DXC composer root signature");
+                }
+            }
+        }
     }
 }
 

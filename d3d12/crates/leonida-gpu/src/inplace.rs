@@ -40,8 +40,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -766,14 +764,11 @@ impl Rig {
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
-        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; then the
-        // blob's own bytes, which hold the root signature too.
+        // SAFETY: literal names are NUL-terminated; `code` owns `bytes`
+        // through root-signature and PSO creation.
         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
-            let code = code.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let code = crate::compiler::compile_named(SHADE_SOURCE, s!("inplace"), s!("main"), s!("cs_5_1"), 0)?;
+            let bytes = code.bytes()?;
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -811,6 +806,8 @@ impl Rig {
         Ok(best)
     }
 }
+
+const SHADE_SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
 
 fn fill(at: *mut u8, len: usize, seed: u8) {
     for i in 0..len {
@@ -1535,6 +1532,24 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn inplace_probe_shader_compiles_with_embedded_root_signature() {
+        // SAFETY: literal NUL-terminated names.
+        let fxc = unsafe { crate::compiler::compile_named(SHADE_SOURCE, s!("inplace"), s!("main"), s!("cs_5_1"), 0) }
+            .expect("inplace probe cs_5_1 compiles");
+        assert!(!fxc.bytes().unwrap().is_empty());
+        if let Some(dxc) = crate::compiler::test_dxc_compile(SHADE_SOURCE, "main", windows::core::w!("cs_6_0")) {
+            let bytes = dxc.expect("DXC compiles inplace probe cs_6_0");
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let _root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &bytes).expect("DXC inplace probe root signature");
+                }
+            }
         }
     }
 }

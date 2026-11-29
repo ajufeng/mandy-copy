@@ -33,28 +33,13 @@ return float4(p, 0.5, 1);
 float4 ps() : SV_Target { return float4(1, 0.5, 0.25, 1); }
 "#;
 
-fn compile(entry: &str, target: &str) -> Vec<u8> {
-    let entry = std::ffi::CString::new(entry).unwrap();
-    let target = std::ffi::CString::new(target).unwrap();
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names outlive the call.
+fn compile(entry: PCSTR, target: PCSTR) -> Vec<u8> {
+    // SAFETY: callers pass static NUL-terminated HLSL names from `s!`.
     unsafe {
-        D3DCompile(
-            SHADERS.as_ptr().cast(),
-            SHADERS.len(),
-            s!("bench"),
-            None,
-            None,
-            PCSTR(entry.as_ptr().cast()),
-            PCSTR(target.as_ptr().cast()),
-            0,
-            0,
-            &mut code,
-            None,
-        )
-        .unwrap();
-        let code = code.unwrap();
-        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+        crate::compiler::compile_named(SHADERS, s!("bench"), entry, target, 0)
+            .unwrap()
+            .bytes()
+            .unwrap()
             .to_vec()
     }
 }
@@ -226,7 +211,7 @@ fn bench_indirect_draw_barriers() {
         let frequency = queue.GetTimestampFrequency().unwrap() as f64;
 
         // The pipeline: tiny triangles into a small target.
-        let (vs, ps) = (compile("vs", "vs_5_1"), compile("ps", "ps_5_1"));
+        let (vs, ps) = (compile(s!("vs"), s!("vs_5_1")), compile(s!("ps"), s!("ps_5_1")));
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).unwrap();
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

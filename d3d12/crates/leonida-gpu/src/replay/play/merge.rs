@@ -9,9 +9,6 @@
 //! CPU to a buffer the card writes, words the card has written since the
 //! start of the frame (which are not what was last put there) stay.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-
 use super::*;
 
 const SOURCE: &str = r#"
@@ -152,28 +149,17 @@ impl Player {
         if !on || self.merger.is_some() {
             return Ok(());
         }
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the blob's own
-        // bytes.
+        // SAFETY: literal names are NUL-terminated; `code` owns `bytes` through
+        // root-signature and PSO creation.
         let (root, pso) = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                None,
-                None,
-                None,
+            let code = crate::compiler::compile_named(
+                SOURCE,
+                windows::core::s!("replay merge"),
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
                 0,
-                0,
-                &mut code,
-                None,
             )?;
-            let code = code.context("no merge shader")?;
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
+            let bytes = code.bytes()?;
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso =
                 self.device
@@ -287,5 +273,48 @@ impl Player {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_shader_compiles_with_embedded_root_signature() {
+        // SAFETY: literal NUL-terminated names.
+        let fxc = unsafe {
+            crate::compiler::compile_named(
+                SOURCE,
+                windows::core::s!("replay merge"),
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+            )
+        }
+        .expect("merge cs_5_1 compiles");
+        assert!(!fxc.bytes().unwrap().is_empty());
+
+        if let Some(dxc) = crate::compiler::test_dxc_compile(SOURCE, "main", windows::core::w!("cs_6_0")) {
+            let bytes = dxc.expect("DXC compiles merge cs_6_0");
+            if let Some(host) = crate::host::host() {
+                // SAFETY: signed DXIL blob with embedded root signature.
+                unsafe {
+                    let root: ID3D12RootSignature =
+                        host.device.CreateRootSignature(0, &bytes).expect("DXC merge root signature");
+                    let _pso: ID3D12PipelineState = host
+                        .device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: bytes.as_ptr().cast(),
+                                BytecodeLength: bytes.len(),
+                            },
+                            ..Default::default()
+                        })
+                        .expect("DXC merge compute PSO");
+                }
+            }
+        }
     }
 }

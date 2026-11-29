@@ -7,7 +7,8 @@ use std::sync::LazyLock;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Dxc::{
-    CLSID_DxcCompiler, DXC_CP_UTF8, DxcBuffer, IDxcBlob, IDxcCompiler3, IDxcIncludeHandler, IDxcResult,
+    CLSID_DxcCompiler, DXC_CP_UTF8, DXC_OUT_ERRORS, DxcBuffer, IDxcBlob, IDxcBlobUtf8, IDxcBlobUtf16, IDxcCompiler3,
+    IDxcIncludeHandler, IDxcResult,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -117,6 +118,10 @@ fn load_app_dll(path: &Path) -> Result<HMODULE> {
 fn load_dxc() -> Result<CreateInstance> {
     let exe = std::env::current_exe().map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let dir = exe.parent().filter(|dir| dir.is_absolute()).ok_or_else(|| Error::new(E_FAIL, "no executable directory"))?;
+    load_dxc_from(dir)
+}
+
+fn load_dxc_from(dir: &Path) -> Result<CreateInstance> {
     let compiler = load_app_dll(&dir.join("dxcompiler.dll"))?;
     // SAFETY: initialized module and NUL-terminated export name.
     let factory = unsafe { GetProcAddress(compiler, s!("DxcCreateInstance")) }
@@ -126,7 +131,7 @@ fn load_dxc() -> Result<CreateInstance> {
             // by absolute path so DXC's later lookup by base name finds it without a path search.
             load_app_dll(&dir.join("dxil.dll"))?;
             // SAFETY: resolved the named DXC export; CreateInstance matches dxcapi.h.
-            Ok(unsafe { std::mem::transmute::<_, CreateInstance>(factory) })
+            Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstance>(factory) })
         });
     if factory.is_err() {
         // SAFETY: we own this reference and won't use the address after an unsuccessful load.
@@ -151,15 +156,46 @@ fn compile_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWST
         let result: IDxcResult = compiler.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>)?;
         let status = result.GetStatus()?;
         if let Err(error) = status.ok() {
-            if let Ok(errors) = result.GetErrorBuffer() {
-                if let Some(text) = blob_bytes(&errors, errors.GetBufferPointer(), errors.GetBufferSize()) {
-                    return Err(Error::new(status, String::from_utf8_lossy(text).trim_end_matches('\0')));
-                }
+            if let Some(message) = dxc_errors(&result) {
+                tracing::warn!("DXC: {message}");
+                return Err(Error::new(status, message));
             }
             return Err(error);
         }
         result.GetResult().map(CompiledShader::Dxc)
     }
+}
+
+/// # Safety
+/// `result` must be a live DXC compile result on the current thread.
+unsafe fn dxc_errors(result: &IDxcResult) -> Option<String> {
+    if unsafe { result.HasOutput(DXC_OUT_ERRORS) }.as_bool() {
+        let mut output_name = None::<IDxcBlobUtf16>;
+        let mut errors = None::<IDxcBlobUtf8>;
+        if unsafe { result.GetOutput(DXC_OUT_ERRORS, &mut output_name, &mut errors) }.is_ok()
+            && let Some(errors) = errors
+        {
+            // SAFETY: pointer and length describe the UTF-8 bytes owned by `errors`.
+            if let Some(text) = unsafe {
+                blob_bytes(&errors, errors.GetStringPointer().0.cast_mut().cast(), errors.GetStringLength())
+            } {
+                let message = String::from_utf8_lossy(text).trim_end_matches('\0').trim_end().to_owned();
+                if !message.is_empty() {
+                    return Some(message);
+                }
+            }
+        }
+    }
+    if let Ok(errors) = unsafe { result.GetErrorBuffer() } {
+        // SAFETY: pointer and size describe the fallback diagnostic blob owned by `errors`.
+        if let Some(text) = unsafe { blob_bytes(&errors, errors.GetBufferPointer(), errors.GetBufferSize()) } {
+            let message = String::from_utf8_lossy(text).trim_end_matches('\0').trim_end().to_owned();
+            if !message.is_empty() {
+                return Some(message);
+            }
+        }
+    }
+    None
 }
 
 /// # Safety
@@ -170,4 +206,116 @@ unsafe fn blob_bytes(_blob: &impl Interface, pointer: *mut c_void, size: usize) 
     }
     // SAFETY: the caller ties the range to the owning blob, and its length and pointer were checked.
     Some(unsafe { std::slice::from_raw_parts(pointer.cast(), size) })
+}
+
+#[cfg(test)]
+pub(crate) fn test_dxc_compile(source: &str, entry: &str, profile: PCWSTR) -> Option<Result<Vec<u8>>> {
+    static TEST_DXC: LazyLock<Option<CreateInstance>> = LazyLock::new(|| {
+        let pair = |dir: &Path| dir.is_absolute() && dir.join("dxcompiler.dll").is_file() && dir.join("dxil.dll").is_file();
+        if let Some(dir) = std::env::var_os("LEONIDA_TEST_DXC_DIR").map(std::path::PathBuf::from).filter(|d| pair(d)) {
+            return load_dxc_from(&dir).ok();
+        }
+        let kits = std::path::PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits").join("10").join("bin");
+        let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(kits)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path().join("x64")))
+            .filter(|d| pair(d))
+            .collect();
+        candidates.sort();
+        candidates.into_iter().rev().find_map(|dir| load_dxc_from(&dir).ok())
+    });
+    let create = (*TEST_DXC)?;
+    Some(compile_dxc(create, source, entry, profile).and_then(|code| Ok(code.bytes()?.to_vec())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState, ID3D12RootSignature,
+    };
+
+    #[test]
+    fn native_compile_preserves_embedded_root_signatures_and_reports_invalid_hlsl() {
+        // SAFETY: literal NUL-terminated names.
+        let cs = unsafe {
+            compile_named(crate::host::CARD_COMPARE, s!("card compare"), s!("main"), s!("cs_5_1"), 0)
+        }
+        .expect("CARD_COMPARE compiles with FXC");
+        let bytes = cs.bytes().expect("compiled bytes");
+        assert!(!bytes.is_empty());
+
+        let unbounded = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=unbounded))"
+ByteAddressBuffer tables[] : register(t0);
+RWByteAddressBuffer out_buf : register(u0);
+[RootSignature("UAV(u0), " RS)]
+[numthreads(1, 1, 1)]
+void main() { out_buf.Store(0, tables[0].Load(0)); }
+"#;
+        // SAFETY: literal NUL-terminated names.
+        let table_cs = unsafe {
+            compile_named(
+                unbounded,
+                s!("unbounded"),
+                s!("main"),
+                s!("cs_5_1"),
+                D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES,
+            )
+        }
+        .expect("unbounded descriptor table shader compiles");
+        let table_bytes = table_cs.bytes().expect("compiled bytes");
+
+        if let Some(host) = crate::host::host() {
+            // SAFETY: valid compiled blobs with embedded root signatures.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).expect("CARD_COMPARE root signature");
+                let _pso: ID3D12PipelineState = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .expect("CARD_COMPARE compute PSO");
+                let _table_root: ID3D12RootSignature =
+                    host.device.CreateRootSignature(0, table_bytes).expect("unbounded table root signature");
+            }
+        }
+
+        // SAFETY: literal NUL-terminated names.
+        let bad = unsafe { compile_named("void main( {", s!("invalid"), s!("main"), s!("cs_5_1"), 0) };
+        assert!(bad.is_err(), "invalid HLSL must fail compilation");
+    }
+
+    #[test]
+    fn dxc_compiles_card_compare_with_embedded_root_signature_and_utf8_errors() {
+        let Some(compiled) = test_dxc_compile(crate::host::CARD_COMPARE, "main", w!("cs_6_0")) else {
+            eprintln!("skipping DXC unit check: no dxcompiler.dll + dxil.dll pair found");
+            return;
+        };
+        let bytes = compiled.expect("DXC compiles CARD_COMPARE as cs_6_0");
+        assert!(!bytes.is_empty());
+        if let Some(host) = crate::host::host() {
+            // SAFETY: signed DXIL blob with embedded root signature.
+            unsafe {
+                let root: ID3D12RootSignature =
+                    host.device.CreateRootSignature(0, &bytes).expect("DXC CARD_COMPARE root signature");
+                let _pso: ID3D12PipelineState = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .expect("DXC CARD_COMPARE compute PSO");
+            }
+        }
+
+        let bad = test_dxc_compile("void main( { not_hlsl;", "main", w!("cs_6_0"))
+            .expect("DXC remains available")
+            .expect_err("invalid HLSL must fail DXC compilation");
+        let msg = bad.message();
+        assert!(msg.contains("error:"), "expected UTF-8 DXC diagnostic in Error::message(), got: {msg:?}");
+    }
 }
