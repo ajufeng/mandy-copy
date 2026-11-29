@@ -1,0 +1,427 @@
+//! Graphics and compute state flushing onto `VkCommandBuffer` (`Full160` & `TailUbo128`).
+
+use ash::vk;
+use vk_backend::{
+    FULL_PC_USER_PIXEL_MASK_OFFSET, PipelineLayoutTier, PUSH_CONSTANT_BYTES_FULL,
+    PUSH_CONSTANT_BYTES_TAIL_UBO, VulkanDevice,
+};
+use vk_cmd_ir::IndexFormat;
+
+use crate::error::ReplayError;
+use crate::gpu_alloc::{TailUboData, TailUboRing};
+use crate::resources::{ReplayPipelineEntry, ReplayResourceTable};
+use crate::scratch::EmitScratch;
+
+use super::{ReplayStateCache, USER_ROOT_DWORDS, map_primitive_topology};
+
+impl ReplayStateCache {
+    /// Flushes all dirty graphics pipeline, descriptor-set, push-constant/tail-UBO, and dynamic
+    /// state onto `cmd` before a draw call using zero heap allocations (`EmitScratch`).
+    ///
+    /// # Safety
+    /// `cmd` must be recording inside an active dynamic rendering scope compatible with the bound
+    /// graphics pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn flush_graphics(
+        &mut self,
+        device: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+        scratch: &mut EmitScratch,
+        tail_ubo_ring: Option<&mut TailUboRing>,
+        use_rect_list_gs: bool,
+        override_topology: Option<vk::PrimitiveTopology>,
+        skip_index_bind: bool,
+        skip_vb0_bind: bool,
+    ) -> Result<ReplayPipelineEntry, ReplayError> {
+        let pso_id = self
+            .graphics_pso_id
+            .ok_or_else(|| ReplayError::InvalidArgument("draw without graphics pipeline".into()))?;
+        let entry = resources
+            .pipeline(pso_id)
+            .ok_or(ReplayError::MissingPipeline(pso_id))?;
+        let raw = device.raw();
+        let caps = device.caps();
+
+        // 1. Graphics pipeline (with OMSetSampleMaskX twin or RECTLIST GS variant).
+        let vk_pipe = self.select_graphics_pipeline(&entry, use_rect_list_gs);
+        if self.emitted_gfx_pipeline != Some(vk_pipe) {
+            // SAFETY: `cmd` is recording and `vk_pipe` is a live graphics pipeline.
+            unsafe {
+                raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, vk_pipe);
+            }
+            self.emitted_gfx_pipeline = Some(vk_pipe);
+            self.stats.pipeline_binds += 1;
+        } else {
+            self.stats.pipeline_elided += 1;
+        }
+
+        // 2. Bindless Set 0 descriptor set (if present and not already bound on this layout).
+        if let Some(set0) = resources.set0_descriptor_set
+            && self.emitted_gfx_set0 != Some((entry.layout, set0))
+        {
+            // SAFETY: `set0` matches Set 0 of `entry.layout`.
+            unsafe {
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    entry.layout,
+                    0,
+                    &[set0],
+                    &[],
+                );
+            }
+            self.emitted_gfx_set0 = Some((entry.layout, set0));
+        }
+
+        // 3. Push constants + Set 1 dynamic tail UBO (`Full160` offset 152 vs `TailUbo128` offset 24).
+        let tail = TailUboData {
+            heap_base: resources.heap_base,
+            code_base: resources.code_base,
+            mesh_out_va: self.mesh_out_va,
+            user_pixel_mask: u32::from(self.quad_mask),
+            flags: self.runtime_flags,
+        };
+        // SAFETY: `cmd` is recording and `entry.layout` matches the active tier.
+        unsafe {
+            self.flush_root_and_tail(
+                raw,
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                &entry,
+                tail,
+                scratch,
+                tail_ubo_ring,
+            )?;
+        }
+
+        // 4. Dynamic viewports.
+        if self.emitted_viewports_dirty && self.viewport_count > 0 {
+            scratch.viewports.clear();
+            for vp in &self.viewports[..self.viewport_count] {
+                scratch.viewports.push(vk::Viewport {
+                    x: vp.x,
+                    y: vp.y,
+                    width: vp.width,
+                    height: vp.height,
+                    min_depth: vp.min_depth,
+                    max_depth: vp.max_depth,
+                });
+            }
+            // SAFETY: `scratch.viewports` is non-empty and within device limits.
+            unsafe { raw.cmd_set_viewport(cmd, 0, &scratch.viewports) };
+            self.emitted_viewports_dirty = false;
+            self.stats.viewport_sets += 1;
+        }
+
+        // 5. Dynamic scissors.
+        if self.emitted_scissors_dirty && self.scissor_count > 0 {
+            scratch.scissors.clear();
+            for sc in &self.scissors[..self.scissor_count] {
+                let x = sc.left.max(0);
+                let y = sc.top.max(0);
+                let w = sc.right.saturating_sub(x).max(0) as u32;
+                let h = sc.bottom.saturating_sub(y).max(0) as u32;
+                scratch.scissors.push(vk::Rect2D {
+                    offset: vk::Offset2D { x, y },
+                    extent: vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                });
+            }
+            // SAFETY: `scratch.scissors` contains valid non-negative offsets and extents.
+            unsafe { raw.cmd_set_scissor(cmd, 0, &scratch.scissors) };
+            self.emitted_scissors_dirty = false;
+            self.stats.scissor_sets += 1;
+        }
+
+        // 6. Blend constants, stencil ref, depth bounds.
+        if self.emitted_blend_dirty
+            && let Some(rgba) = self.blend_factor
+        {
+            // SAFETY: `cmd` is recording.
+            unsafe { raw.cmd_set_blend_constants(cmd, &rgba) };
+            self.emitted_blend_dirty = false;
+        }
+        if self.emitted_stencil_dirty
+            && let Some(reference) = self.stencil_ref
+        {
+            // SAFETY: `cmd` is recording.
+            unsafe {
+                raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, reference);
+            }
+            self.emitted_stencil_dirty = false;
+        }
+        if self.emitted_depth_bounds_dirty
+            && caps.depth_bounds
+            && let Some((min, max)) = self.depth_bounds
+        {
+            // SAFETY: `caps.depth_bounds` is enabled on this device.
+            unsafe { raw.cmd_set_depth_bounds(cmd, min, max) };
+            self.emitted_depth_bounds_dirty = false;
+        }
+
+        // 7. Primitive topology (skip for mesh pipelines).
+        if !entry.is_mesh {
+            let vk_topo = override_topology.or_else(|| self.topology.map(map_primitive_topology));
+            if let Some(topo) = vk_topo
+                && caps.extended_dynamic_state
+                && self.emitted_topology != Some(topo)
+            {
+                // SAFETY: Vulkan 1.3 core `cmd_set_primitive_topology` is enabled.
+                unsafe { raw.cmd_set_primitive_topology(cmd, topo) };
+                self.emitted_topology = Some(topo);
+            }
+        }
+
+        // 8. Index buffer (unless overridden by QUADLIST expanded index buffer).
+        if !skip_index_bind
+            && !entry.is_mesh
+            && let Some(ib) = self.index_buffer
+            && !ib.va.is_null()
+        {
+            let (buf, offset, _, _) = resources
+                .resolve_va(ib.va)
+                .ok_or(ReplayError::UnresolvableVa(ib.va))?;
+            let idx_ty = match ib.format {
+                IndexFormat::U16 => vk::IndexType::UINT16,
+                IndexFormat::U32 => vk::IndexType::UINT32,
+            };
+            if self.emitted_index_buffer != Some((buf, offset, idx_ty)) {
+                // SAFETY: `buf` is a live index buffer and `offset` is aligned to `idx_ty`.
+                unsafe { raw.cmd_bind_index_buffer(cmd, buf, offset, idx_ty) };
+                self.emitted_index_buffer = Some((buf, offset, idx_ty));
+            }
+        }
+
+        // 9. Vertex buffers (dirty slots or dynamic-stride mode transition, zero heap allocs).
+        if !entry.is_mesh {
+            for (slot, maybe_vb) in self.vertex_buffers.iter().enumerate() {
+                if maybe_vb.is_some()
+                    && self.emitted_vb_dynamic_stride[slot] != Some(entry.dynamic_vertex_stride)
+                {
+                    self.emitted_vb_dirty_mask |= 1u32 << slot;
+                }
+            }
+        }
+        if !entry.is_mesh && self.emitted_vb_dirty_mask != 0 {
+            let mut mask = self.emitted_vb_dirty_mask;
+            if skip_vb0_bind {
+                mask &= !1u32;
+            }
+            for (slot, maybe_vb) in self.vertex_buffers.iter().enumerate() {
+                if (mask & (1u32 << slot)) == 0 {
+                    continue;
+                }
+                if let Some(vb) = *maybe_vb
+                    && !vb.va.is_null()
+                {
+                    let (buf, offset, _, _) = resources
+                        .resolve_va(vb.va)
+                        .ok_or(ReplayError::UnresolvableVa(vb.va))?;
+                    let stride = u64::from(vb.stride_bytes);
+                    let size = u64::from(vb.size_bytes);
+                    // SAFETY: `buf` is live; pass `pStrides` whenever the bound PSO declared
+                    // `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` (including `stride == 0` for
+                    // constant/instanced attributes per `VUID-vkCmdDraw-None-08608`).
+                    unsafe {
+                        if caps.extended_dynamic_state && entry.dynamic_vertex_stride {
+                            let sizes_arr = [size];
+                            let strides_arr = [stride];
+                            let sizes_opt = if size > 0 { Some(&sizes_arr[..]) } else { None };
+                            raw.cmd_bind_vertex_buffers2(
+                                cmd,
+                                slot as u32,
+                                &[buf],
+                                &[offset],
+                                sizes_opt,
+                                Some(&strides_arr[..]),
+                            );
+                        } else {
+                            raw.cmd_bind_vertex_buffers(cmd, slot as u32, &[buf], &[offset]);
+                        }
+                    }
+                    self.emitted_vb_dynamic_stride[slot] = Some(entry.dynamic_vertex_stride);
+                }
+            }
+            self.emitted_vb_dirty_mask &= if skip_vb0_bind { 1u32 } else { 0u32 };
+        }
+
+        Ok(entry)
+    }
+
+    /// Flushes dirty compute pipeline, descriptor-set, and push-constant/tail-UBO state onto `cmd`.
+    ///
+    /// # Safety
+    /// `cmd` must be recording outside any dynamic rendering scope.
+    pub unsafe fn flush_compute(
+        &mut self,
+        device: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+        scratch: &mut EmitScratch,
+        tail_ubo_ring: Option<&mut TailUboRing>,
+    ) -> Result<ReplayPipelineEntry, ReplayError> {
+        let pso_id = self.compute_pso_id.ok_or_else(|| {
+            ReplayError::InvalidArgument("dispatch without compute pipeline".into())
+        })?;
+        let entry = resources
+            .pipeline(pso_id)
+            .ok_or(ReplayError::MissingPipeline(pso_id))?;
+        let raw = device.raw();
+
+        if self.emitted_cmp_pipeline != Some(entry.base) {
+            // SAFETY: `cmd` is recording and `entry.base` is a live compute pipeline.
+            unsafe {
+                raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, entry.base);
+            }
+            self.emitted_cmp_pipeline = Some(entry.base);
+            self.stats.pipeline_binds += 1;
+        } else {
+            self.stats.pipeline_elided += 1;
+        }
+
+        if let Some(set0) = resources.set0_descriptor_set
+            && self.emitted_cmp_set0 != Some((entry.layout, set0))
+        {
+            // SAFETY: `set0` matches Set 0 of `entry.layout`.
+            unsafe {
+                raw.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    entry.layout,
+                    0,
+                    &[set0],
+                    &[],
+                );
+            }
+            self.emitted_cmp_set0 = Some((entry.layout, set0));
+        }
+
+        let tail = TailUboData {
+            heap_base: resources.heap_base,
+            code_base: resources.code_base,
+            mesh_out_va: self.mesh_out_va,
+            user_pixel_mask: u32::from(self.quad_mask),
+            flags: self.runtime_flags,
+        };
+        // SAFETY: `cmd` is recording outside dynamic rendering.
+        unsafe {
+            self.flush_root_and_tail(
+                raw,
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                &entry,
+                tail,
+                scratch,
+                tail_ubo_ring,
+            )?;
+        }
+
+        Ok(entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn flush_root_and_tail(
+        &mut self,
+        raw: &ash::Device,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        entry: &ReplayPipelineEntry,
+        tail: TailUboData,
+        scratch: &mut EmitScratch,
+        tail_ubo_ring: Option<&mut TailUboRing>,
+    ) -> Result<(), ReplayError> {
+        let is_gfx = bind_point == vk::PipelineBindPoint::GRAPHICS;
+        let pc_key = (
+            entry.layout,
+            entry.push_constant_stages,
+            entry.push_constant_bytes,
+            tail.heap_base,
+            tail.code_base,
+        );
+        let prev_pc_key = if is_gfx {
+            self.emitted_gfx_pc_key
+        } else {
+            self.emitted_cmp_pc_key
+        };
+
+        if prev_pc_key != Some(pc_key) && entry.push_constant_bytes > 0 {
+            let src = if is_gfx {
+                &self.gfx_root
+            } else {
+                &self.cmp_root
+            };
+            scratch.push_constants[..USER_ROOT_DWORDS].copy_from_slice(src);
+            scratch.push_constants[32] = tail.heap_base as u32;
+            scratch.push_constants[33] = (tail.heap_base >> 32) as u32;
+            scratch.push_constants[34] = tail.code_base as u32;
+            scratch.push_constants[35] = (tail.code_base >> 32) as u32;
+            scratch.push_constants[36] = tail.mesh_out_va as u32;
+            scratch.push_constants[37] = (tail.mesh_out_va >> 32) as u32;
+            // Offset 152 (dword 38): `user_pixel_mask` on Full160 tier!
+            debug_assert_eq!(FULL_PC_USER_PIXEL_MASK_OFFSET, 38 * 4);
+            scratch.push_constants[38] = tail.user_pixel_mask;
+            scratch.push_constants[39] = tail.flags;
+
+            let max_tier_bytes = match self.layout_tier {
+                PipelineLayoutTier::Full160 => PUSH_CONSTANT_BYTES_FULL,
+                PipelineLayoutTier::TailUbo128 { .. } => PUSH_CONSTANT_BYTES_TAIL_UBO,
+            };
+            let push_bytes = entry.push_constant_bytes.min(max_tier_bytes) as usize;
+            if push_bytes > 0 {
+                // SAFETY: `entry.layout`, `entry.push_constant_stages`, and `push_bytes` match
+                // the pipeline layout's push-constant range.
+                unsafe {
+                    raw.cmd_push_constants(
+                        cmd,
+                        entry.layout,
+                        entry.push_constant_stages,
+                        0,
+                        scratch.push_constant_bytes(push_bytes),
+                    );
+                }
+                self.stats.push_constant_updates += 1;
+            }
+            if is_gfx {
+                self.emitted_gfx_pc_key = Some(pc_key);
+            } else {
+                self.emitted_cmp_pc_key = Some(pc_key);
+            }
+        }
+
+        // On `TailUbo128`, bind Set 1 Binding 0 dynamic UBO whenever tail words (including
+        // `user_pixel_mask` at offset 24) or pipeline layout changed.
+        if matches!(self.layout_tier, PipelineLayoutTier::TailUbo128 { .. })
+            && let Some(ring) = tail_ubo_ring
+        {
+            let emitted_tail = if is_gfx {
+                &mut self.emitted_gfx_tail
+            } else {
+                &mut self.emitted_cmp_tail
+            };
+            if *emitted_tail != Some((entry.layout, tail)) {
+                let dyn_offset = ring.push(tail)?;
+                let set1 = ring.descriptor_set();
+                // SAFETY: `set1` matches Set 1 Binding 0 (`UNIFORM_BUFFER_DYNAMIC`) of
+                // `entry.layout`, and `dyn_offset` is aligned to `minUniformBufferOffsetAlignment`.
+                unsafe {
+                    raw.cmd_bind_descriptor_sets(
+                        cmd,
+                        bind_point,
+                        entry.layout,
+                        1,
+                        &[set1],
+                        &[dyn_offset],
+                    );
+                }
+                *emitted_tail = Some((entry.layout, tail));
+                self.stats.tail_ubo_updates += 1;
+            }
+        }
+
+        Ok(())
+    }
+
+}

@@ -1,0 +1,507 @@
+//! Graphics draw, `QUADLIST`/`RECTLIST` expansion, and `ExecuteIndirect` replay helpers.
+
+use ash::vk;
+use vk_backend::QueueRole;
+use vk_cmd_ir::{
+    ExecuteIndirectDesc, IndirectCommandKind, IndirectRootArg, PipelineId, PrimitiveTopology,
+};
+
+use crate::breadcrumbs::BreadcrumbKind;
+use crate::error::ReplayError;
+use crate::gpu_alloc::{ScratchBatch, ScratchSlice};
+use crate::resources::ReplayResourceTable;
+
+use super::{ReplayContext, ReplayRecorder, ReplayStats};
+
+impl ReplayRecorder {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn replay_draw(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        list_gen: u64,
+        cmd_index: u32,
+        resources: &mut ReplayResourceTable,
+        scratch_batch: &mut ScratchBatch,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        stats: &mut ReplayStats,
+        note_seq: &mut impl FnMut(u64),
+    ) -> Result<(), ReplayError> {
+                let topo = self.state.topology();
+                let is_quad = topo == Some(PrimitiveTopology::QuadList);
+                let is_rect = topo == Some(PrimitiveTopology::RectList);
+                let has_rect_gs = is_rect
+                    && self
+                        .state
+                        .graphics_pso_id()
+                        .and_then(|id| resources.pipeline(id))
+                        .is_some_and(|e| e.rect_list_gs.is_some());
+
+                // Pre-passes for QUADLIST or compute-fallback RECTLIST MUST run strictly outside
+                // dynamic rendering and outside conditional rendering!
+                let quad_expanded = if is_quad {
+                    // SAFETY: `cmd` is recording.
+                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                    // SAFETY: Outside dynamic rendering and conditional rendering.
+                    let exp = unsafe {
+                        ctx.quad_expander.expand_non_indexed(
+                            cmd,
+                            scratch_batch,
+                            vertex_count,
+                            first_vertex,
+                        )?
+                    };
+                    self.state.invalidate_compute_emitted();
+                    exp
+                } else {
+                    None
+                };
+
+                let rect_expanded = if is_rect && !has_rect_gs {
+                    if let Some(vb0) = self.state.vertex_buffer(0) {
+                        // SAFETY: `cmd` is recording.
+                        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                        // SAFETY: Outside dynamic rendering and conditional rendering.
+                        let exp = unsafe {
+                            ctx.rect_expander.expand(
+                                cmd,
+                                resources,
+                                scratch_batch,
+                                vb0,
+                                vertex_count,
+                                first_vertex,
+                                0,
+                            )?
+                        };
+                        self.state.invalidate_compute_emitted();
+                        exp
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if is_quad && quad_expanded.is_none() {
+                    return Ok(());
+                }
+                if is_rect && !has_rect_gs && rect_expanded.is_none() {
+                    return Ok(());
+                }
+
+                // Open conditional rendering BEFORE dynamic rendering (if not already active) so
+                // conditional scope cleanly wraps the entire rendering pass.
+                if !self.rendering.is_active() {
+                    // SAFETY: Outside dynamic rendering.
+                    unsafe { self.ensure_predication_open(ctx, cmd) };
+                }
+                self.rendering
+                    .set_fallback_render_area(self.state.active_render_area());
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    self.rendering
+                        .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                }
+                if self.rendering.is_active() {
+                    // SAFETY: Inside dynamic rendering if predication wasn't opened yet.
+                    unsafe { self.ensure_predication_open(ctx, cmd) };
+                }
+
+                let pso_id = self.state.graphics_pso_id().unwrap_or(PipelineId(0));
+                // SAFETY: Legal both inside and outside dynamic rendering (`VK_AMD_buffer_marker`
+                // / `VK_NV_device_diagnostic_checkpoints` / CPU ring).
+                let seq = unsafe {
+                    ctx.breadcrumbs.mark_begin(
+                        cmd,
+                        queue_role,
+                        BreadcrumbKind::Draw,
+                        list_gen,
+                        cmd_index,
+                        pso_id,
+                        vertex_count,
+                        instance_count,
+                    )
+                };
+                note_seq(seq);
+
+                // SAFETY: Dynamic rendering is active.
+                let entry = unsafe {
+                    self.state.flush_graphics(
+                        &ctx.device,
+                        cmd,
+                        resources,
+                        &mut self.scratch,
+                        ctx.tail_ubo_ring.as_mut(),
+                        has_rect_gs,
+                        if is_quad || is_rect {
+                            Some(vk::PrimitiveTopology::TRIANGLE_LIST)
+                        } else {
+                            None
+                        },
+                        quad_expanded.is_some(),
+                        rect_expanded.is_some(),
+                    )?
+                };
+
+                let raw = ctx.device.raw();
+                if let Some(exp) = quad_expanded {
+                    // SAFETY: Dynamic rendering is active; expanded 32-bit index buffer is live.
+                    unsafe {
+                        raw.cmd_bind_index_buffer(
+                            cmd,
+                            exp.index_buffer.buffer,
+                            exp.index_buffer.offset,
+                            vk::IndexType::UINT32,
+                        );
+                        raw.cmd_draw_indexed(
+                            cmd,
+                            exp.triangle_index_count,
+                            instance_count,
+                            0,
+                            0,
+                            first_instance,
+                        );
+                    }
+                    self.state.invalidate_index_buffer_emitted();
+                } else if let Some(exp) = rect_expanded {
+                    let stride = u64::from(
+                        self.state
+                            .vertex_buffer(0)
+                            .map(|v| v.stride_bytes)
+                            .unwrap_or(0),
+                    );
+                    let size = u64::from(exp.triangle_vertex_count).saturating_mul(stride);
+                    // SAFETY: Dynamic rendering is active; expanded vertex buffer is live and
+                    // passes `pStrides` when the PSO uses dynamic vertex stride (`VUID-vkCmdDraw-None-08608`).
+                    unsafe {
+                        if ctx.device.caps().extended_dynamic_state && entry.dynamic_vertex_stride {
+                            let sizes = [size];
+                            let strides = [stride];
+                            let sizes_opt = if size > 0 { Some(&sizes[..]) } else { None };
+                            raw.cmd_bind_vertex_buffers2(
+                                cmd,
+                                0,
+                                &[exp.vertex_buffer.buffer],
+                                &[exp.vertex_buffer.offset],
+                                sizes_opt,
+                                Some(&strides[..]),
+                            );
+                        } else {
+                            raw.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[exp.vertex_buffer.buffer],
+                                &[exp.vertex_buffer.offset],
+                            );
+                        }
+                        raw.cmd_draw(
+                            cmd,
+                            exp.triangle_vertex_count,
+                            instance_count,
+                            0,
+                            first_instance,
+                        );
+                    }
+                    self.state.invalidate_vertex_buffer0_emitted();
+                } else {
+                    // SAFETY: Dynamic rendering is active and graphics state is flushed.
+                    unsafe {
+                        raw.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+                    }
+                }
+
+                // SAFETY: Legal inside dynamic rendering.
+                unsafe { ctx.breadcrumbs.mark_end(cmd, queue_role, seq) };
+                stats.draws += 1;
+            
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn replay_draw_indexed(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        list_gen: u64,
+        cmd_index: u32,
+        resources: &mut ReplayResourceTable,
+        scratch_batch: &mut ScratchBatch,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+        stats: &mut ReplayStats,
+        note_seq: &mut impl FnMut(u64),
+    ) -> Result<(), ReplayError> {
+                let topo = self.state.topology();
+                let is_quad = topo == Some(PrimitiveTopology::QuadList);
+                let is_rect = topo == Some(PrimitiveTopology::RectList);
+                let has_rect_gs = is_rect
+                    && self
+                        .state
+                        .graphics_pso_id()
+                        .and_then(|id| resources.pipeline(id))
+                        .is_some_and(|e| e.rect_list_gs.is_some());
+
+                let quad_expanded = if is_quad {
+                    let ib = self.state.index_buffer().ok_or_else(|| {
+                        ReplayError::InvalidArgument("QUADLIST DrawIndexed without index buffer".into())
+                    })?;
+                    // SAFETY: `cmd` is recording.
+                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                    // SAFETY: Outside dynamic rendering and conditional rendering.
+                    let exp = unsafe {
+                        ctx.quad_expander.expand_indexed(
+                            cmd,
+                            resources,
+                            scratch_batch,
+                            ib,
+                            index_count,
+                            first_index,
+                        )?
+                    };
+                    self.state.invalidate_compute_emitted();
+                    if exp.is_none() {
+                        return Ok(());
+                    }
+                    exp
+                } else {
+                    None
+                };
+
+                if is_rect && !has_rect_gs {
+                    if index_count < 3 {
+                        return Ok(());
+                    }
+                    return Err(ReplayError::UnsupportedFeature(
+                        "indexed RECTLIST requires a Geometry Shader PSO variant".into(),
+                    ));
+                }
+
+                if !self.rendering.is_active() {
+                    // SAFETY: Outside dynamic rendering.
+                    unsafe { self.ensure_predication_open(ctx, cmd) };
+                }
+                self.rendering
+                    .set_fallback_render_area(self.state.active_render_area());
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    self.rendering
+                        .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                }
+                if self.rendering.is_active() {
+                    // SAFETY: Inside dynamic rendering.
+                    unsafe { self.ensure_predication_open(ctx, cmd) };
+                }
+
+                let pso_id = self.state.graphics_pso_id().unwrap_or(PipelineId(0));
+                // SAFETY: Legal inside dynamic rendering.
+                let seq = unsafe {
+                    ctx.breadcrumbs.mark_begin(
+                        cmd,
+                        queue_role,
+                        BreadcrumbKind::DrawIndexed,
+                        list_gen,
+                        cmd_index,
+                        pso_id,
+                        index_count,
+                        instance_count,
+                    )
+                };
+                note_seq(seq);
+
+                // SAFETY: Dynamic rendering is active.
+                let _entry = unsafe {
+                    self.state.flush_graphics(
+                        &ctx.device,
+                        cmd,
+                        resources,
+                        &mut self.scratch,
+                        ctx.tail_ubo_ring.as_mut(),
+                        has_rect_gs,
+                        if is_quad || is_rect {
+                            Some(vk::PrimitiveTopology::TRIANGLE_LIST)
+                        } else {
+                            None
+                        },
+                        quad_expanded.is_some(),
+                        false,
+                    )?
+                };
+
+                let raw = ctx.device.raw();
+                if let Some(exp) = quad_expanded {
+                    // SAFETY: Dynamic rendering is active and scratch index buffer is live.
+                    unsafe {
+                        raw.cmd_bind_index_buffer(
+                            cmd,
+                            exp.index_buffer.buffer,
+                            exp.index_buffer.offset,
+                            vk::IndexType::UINT32,
+                        );
+                        raw.cmd_draw_indexed(
+                            cmd,
+                            exp.triangle_index_count,
+                            instance_count,
+                            0,
+                            vertex_offset,
+                            first_instance,
+                        );
+                    }
+                    self.state.invalidate_index_buffer_emitted();
+                } else {
+                    // SAFETY: Dynamic rendering is active and graphics state is flushed.
+                    unsafe {
+                        raw.cmd_draw_indexed(
+                            cmd,
+                            index_count,
+                            instance_count,
+                            first_index,
+                            vertex_offset,
+                            first_instance,
+                        );
+                    }
+                }
+
+                // SAFETY: Legal inside dynamic rendering.
+                unsafe { ctx.breadcrumbs.mark_end(cmd, queue_role, seq) };
+                stats.draws += 1;
+            
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn replay_execute_indirect(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        list_gen: u64,
+        cmd_index: u32,
+        resources: &mut ReplayResourceTable,
+        desc: &ExecuteIndirectDesc,
+        root_args: &[IndirectRootArg],
+        scratch_batch: &mut ScratchBatch,
+        list_budget_slot: &mut Option<ScratchSlice>,
+        note_seq: &mut impl FnMut(u64),
+    ) -> Result<(), ReplayError> {
+        // GPU-authored per-command root argument overrides require device-side command-buffer
+        // generation or indirect descriptor updates; fail fast before suspending rendering or
+        // allocating scratch / dispatching `indirect_clamp.comp`.
+        if !root_args.is_empty() {
+            return Err(ReplayError::UnsupportedFeature(
+                "ExecuteIndirect with per-command root argument overrides is not yet supported"
+                    .into(),
+            ));
+        }
+
+        // 1. Suspend dynamic rendering AND conditional rendering before running `indirect_clamp.comp`
+        //    (clamping MUST execute strictly outside dynamic rendering and unconditionally!).
+        // SAFETY: `cmd` is recording.
+        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+
+        // 2. Run GPU argument clamp pre-pass (or resolve raw buffers if `LEONIDA_VK_INDIRECT_CLAMP=0`).
+        // SAFETY: Strictly outside dynamic rendering and conditional rendering.
+        let prepared = unsafe {
+            ctx.indirect.prepare_and_clamp(
+                cmd,
+                resources,
+                scratch_batch,
+                list_budget_slot,
+                desc,
+            )?
+        };
+        if prepared.clamped {
+            self.state.invalidate_compute_emitted();
+        }
+
+        // 3. Re-open conditional rendering (if active) and resume dynamic rendering with
+        //    `VK_ATTACHMENT_LOAD_OP_LOAD` (NEVER `CLEAR`!) for graphics/mesh indirect draws.
+        if desc.kind == IndirectCommandKind::Dispatch {
+            // SAFETY: Outside dynamic rendering.
+            unsafe { self.ensure_predication_open(ctx, cmd) };
+            let pso_id = self.state.compute_pso_id().unwrap_or(PipelineId(0));
+            // SAFETY: `cmd` is recording outside dynamic rendering.
+            let seq = unsafe {
+                ctx.breadcrumbs.mark_begin(
+                    cmd,
+                    queue_role,
+                    BreadcrumbKind::DispatchIndirect,
+                    list_gen,
+                    cmd_index,
+                    pso_id,
+                    desc.max_command_count,
+                    desc.arg_stride_bytes,
+                )
+            };
+            note_seq(seq);
+            // SAFETY: Outside dynamic rendering.
+            let _entry = unsafe {
+                self.state.flush_compute(
+                    &ctx.device,
+                    cmd,
+                    resources,
+                    &mut self.scratch,
+                    ctx.tail_ubo_ring.as_mut(),
+                )?
+            };
+            // SAFETY: Outside dynamic rendering, compute PSO is bound.
+            unsafe {
+                ctx.indirect.emit_indirect(cmd, &prepared)?;
+                ctx.breadcrumbs.mark_end(cmd, queue_role, seq);
+            }
+        } else {
+            self.rendering
+                .set_fallback_render_area(self.state.active_render_area());
+            // SAFETY: Open conditional rendering BEFORE resuming dynamic rendering (`LOAD_OP_LOAD`).
+            unsafe {
+                self.ensure_predication_open(ctx, cmd);
+                self.rendering
+                    .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+            }
+            let pso_id = self.state.graphics_pso_id().unwrap_or(PipelineId(0));
+            // SAFETY: Legal inside dynamic rendering.
+            let seq = unsafe {
+                ctx.breadcrumbs.mark_begin(
+                    cmd,
+                    queue_role,
+                    BreadcrumbKind::DrawIndirect,
+                    list_gen,
+                    cmd_index,
+                    pso_id,
+                    desc.max_command_count,
+                    desc.arg_stride_bytes,
+                )
+            };
+            note_seq(seq);
+            let is_mesh = desc.kind == IndirectCommandKind::DispatchMesh;
+            // SAFETY: Dynamic rendering is active (`LOAD_OP_LOAD`).
+            let _entry = unsafe {
+                self.state.flush_graphics(
+                    &ctx.device,
+                    cmd,
+                    resources,
+                    &mut self.scratch,
+                    ctx.tail_ubo_ring.as_mut(),
+                    false,
+                    None,
+                    is_mesh,
+                    is_mesh,
+                )?
+            };
+            // SAFETY: Dynamic rendering is active and graphics/mesh PSO is bound.
+            unsafe {
+                ctx.indirect.emit_indirect(cmd, &prepared)?;
+                ctx.breadcrumbs.mark_end(cmd, queue_role, seq);
+            }
+        }
+
+        Ok(())
+    }
+}

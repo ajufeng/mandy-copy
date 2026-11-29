@@ -1,0 +1,469 @@
+//! Core Command-IR Replay Engine (`ReplayContext`, `ReplayRecorder`, `ReplayedSegment`).
+
+mod commands;
+mod draws;
+
+use std::sync::Arc;
+
+use ash::vk;
+use smallvec::SmallVec;
+use vk_backend::{PipelineLayoutTier, QueueRole, UnifiedPipelineLayout, VulkanDevice};
+use vk_cmd_ir::{RecordedCommandList, RestoreOp, Segment};
+use vk_scheduler::SubmitWork;
+
+use crate::breadcrumbs::BreadcrumbTracker;
+use crate::clears_queries::ClearQueryEngine;
+use crate::copies::copy_clip_enabled;
+use crate::error::ReplayError;
+use crate::gpu_alloc::{
+    DEFAULT_SCRATCH_CHUNK_BYTES, DEFAULT_TAIL_UBO_SLOTS, DeviceScratchPool, ScratchBatch,
+    ScratchSlice, TailUboRing,
+};
+use crate::indirect::IndirectClampEngine;
+use crate::predication::{ActivePredication, PredicateEngine};
+use crate::rendering::{RenderingScope, RenderingScopeStats};
+use crate::resources::ReplayResourceTable;
+use crate::scratch::EmitScratch;
+use crate::state::{ReplayStateCache, StateCacheStats};
+use crate::sync::{RecordedWriteValue, WriteValueEngine};
+use crate::topology::{QuadIndexExpander, RectListComputeExpander};
+use crate::xdxr::XdxrBuilder;
+
+/// Cumulative replay telemetry for a replayed command-list segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayStats {
+    pub commands_replayed: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub mesh_dispatches: u64,
+    pub indirect_calls: u64,
+    pub copies: u64,
+    pub copies_clipped_dropped: u64,
+    pub resolves: u64,
+    pub discards: u64,
+    pub clears: u64,
+    pub barriers: u64,
+    pub global_syncs: u64,
+    pub write_values: u64,
+    pub xdxr_builds: u64,
+    pub indirect_args_synced: bool,
+    pub rendering: RenderingScopeStats,
+    pub state_cache: StateCacheStats,
+}
+
+/// Output produced by replaying a [`Segment`] into a `vk::CommandBuffer`.
+///
+/// Retain `scratch_batch` until the submission's timeline ticket completes; dropping it recycles
+/// its device-local BDA scratch chunks back to [`DeviceScratchPool`].
+pub struct ReplayedSegment {
+    /// Device-local scratch allocations consumed by helper passes in this segment.
+    pub scratch_batch: ScratchBatch,
+    /// In-stream `WriteValue32/64` records emitted by this segment (for retirement CPU mirroring).
+    pub recorded_writes: SmallVec<[RecordedWriteValue; 4]>,
+    /// Inclusive breadcrumb sequence range `[first_seq, last_seq]` emitted for this segment.
+    pub breadcrumb_range: Option<(u64, u64)>,
+    /// Telemetry counters for this segment.
+    pub stats: ReplayStats,
+}
+
+impl ReplayedSegment {
+    /// Wraps `cmd` and an optional immutable `list` snapshot into a [`vk_scheduler::SubmitWork`]
+    /// ready for `SchedulerHandle::submit`.
+    pub fn into_submit_work(
+        &self,
+        cmd: vk::CommandBuffer,
+        list: Option<Arc<RecordedCommandList>>,
+    ) -> SubmitWork {
+        let mut work = SubmitWork::from_command_buffer(cmd);
+        work.recorded_list = list;
+        work
+    }
+}
+
+/// Shared device-level replay subsystem container owning all internal Vulkan compute pipelines,
+/// timeline-recycled scratch pools, timestamp readback ring, optional `TailUboRing`, and
+/// [`BreadcrumbTracker`].
+pub struct ReplayContext {
+    device: Arc<VulkanDevice>,
+    layout_tier: PipelineLayoutTier,
+    scratch_pool: Arc<DeviceScratchPool>,
+    pub(super) tail_ubo_ring: Option<TailUboRing>,
+    pub xdxr: XdxrBuilder,
+    pub indirect: IndirectClampEngine,
+    pub quad_expander: QuadIndexExpander,
+    pub rect_expander: RectListComputeExpander,
+    pub predication: PredicateEngine,
+    pub clears_queries: ClearQueryEngine,
+    pub write_value: WriteValueEngine,
+    pub breadcrumbs: BreadcrumbTracker,
+    pub(super) copy_clip: bool,
+}
+
+impl ReplayContext {
+    /// Initializes all 7 Xbox GPU replay subsystems on `device` for `layout_tier`.
+    ///
+    /// Pass `unified_layout` when using [`PipelineLayoutTier::TailUbo128`] so the Set 1 Binding 0
+    /// dynamic [`TailUboRing`] is allocated automatically.
+    pub fn new(
+        device: Arc<VulkanDevice>,
+        layout_tier: PipelineLayoutTier,
+        unified_layout: Option<&UnifiedPipelineLayout>,
+    ) -> Result<Self, ReplayError> {
+        let tail_ubo_ring = match (layout_tier, unified_layout) {
+            (PipelineLayoutTier::TailUbo128 { tail_ubo_stride }, Some(ul)) => {
+                if let Some(set1_layout) = ul.set1_tail_ubo_layout() {
+                    // SAFETY: `set1_layout` comes from `UnifiedPipelineLayout` created on `device`.
+                    Some(unsafe {
+                        TailUboRing::new(
+                            Arc::clone(&device),
+                            set1_layout,
+                            tail_ubo_stride,
+                            DEFAULT_TAIL_UBO_SLOTS,
+                        )?
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let scratch_pool = Arc::new(DeviceScratchPool::new(
+            Arc::clone(&device),
+            DEFAULT_SCRATCH_CHUNK_BYTES,
+        ));
+        let xdxr = XdxrBuilder::new(Arc::clone(&device))?;
+        let indirect = IndirectClampEngine::new(Arc::clone(&device))?;
+        let quad_expander = QuadIndexExpander::new(Arc::clone(&device))?;
+        let rect_expander = RectListComputeExpander::new(Arc::clone(&device))?;
+        let predication = PredicateEngine::new(Arc::clone(&device))?;
+        let clears_queries = ClearQueryEngine::new(Arc::clone(&device))?;
+        let write_value = WriteValueEngine::new(Arc::clone(&device))?;
+        let breadcrumbs = BreadcrumbTracker::new(Arc::clone(&device))?;
+
+        Ok(Self {
+            device,
+            layout_tier,
+            scratch_pool,
+            tail_ubo_ring,
+            xdxr,
+            indirect,
+            quad_expander,
+            rect_expander,
+            predication,
+            clears_queries,
+            write_value,
+            breadcrumbs,
+            copy_clip: copy_clip_enabled(),
+        })
+    }
+
+    #[inline]
+    pub fn device(&self) -> &Arc<VulkanDevice> {
+        &self.device
+    }
+
+    #[inline]
+    pub fn layout_tier(&self) -> PipelineLayoutTier {
+        self.layout_tier
+    }
+
+    #[inline]
+    pub fn scratch_pool(&self) -> &Arc<DeviceScratchPool> {
+        &self.scratch_pool
+    }
+
+    #[inline]
+    pub fn copy_clip_enabled(&self) -> bool {
+        self.copy_clip
+    }
+
+    #[inline]
+    pub fn set_copy_clip_enabled(&mut self, enabled: bool) {
+        self.copy_clip = enabled;
+    }
+
+    #[inline]
+    pub fn tail_ubo_ring_mut(&mut self) -> Option<&mut TailUboRing> {
+        self.tail_ubo_ring.as_mut()
+    }
+
+    /// Resets the Set 1 `TailUboRing` epoch counter once prior submissions using the ring have
+    /// retired on the GPU timeline.
+    #[inline]
+    pub fn reset_tail_ubo_epoch(&mut self) {
+        if let Some(ref mut ring) = self.tail_ubo_ring {
+            ring.reset_epoch();
+        }
+    }
+}
+
+/// Reusable, zero-steady-state-allocation command-IR replay recorder.
+///
+/// Retains [`EmitScratch`], [`ReplayStateCache`], and [`RenderingScope`] across segments so
+/// steady-state recording executes with zero per-draw heap allocations.
+pub struct ReplayRecorder {
+    pub(super) state: ReplayStateCache,
+    pub(super) rendering: RenderingScope,
+    pub(super) scratch: EmitScratch,
+    pub(super) active_predication: Option<ActivePredication>,
+    pub(super) indirect_args_synced: bool,
+}
+
+impl ReplayRecorder {
+    /// Creates a reusable [`ReplayRecorder`] matching `layout_tier`.
+    pub fn new(layout_tier: PipelineLayoutTier) -> Self {
+        Self {
+            state: ReplayStateCache::new(layout_tier),
+            rendering: RenderingScope::new(),
+            scratch: EmitScratch::new(),
+            active_predication: None,
+            indirect_args_synced: false,
+        }
+    }
+
+    #[inline]
+    pub fn state(&self) -> &ReplayStateCache {
+        &self.state
+    }
+
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut ReplayStateCache {
+        &mut self.state
+    }
+
+    #[inline]
+    pub fn rendering(&self) -> &RenderingScope {
+        &self.rendering
+    }
+
+    #[inline]
+    pub fn scratch(&self) -> &EmitScratch {
+        &self.scratch
+    }
+
+    /// Replays all commands in `segment` of `list` into `cmd`, restoring any `segment.entry_state`
+    /// snapshot before executing segment commands and cleanly suspending dynamic rendering and
+    /// conditional rendering before returning.
+    ///
+    /// # Safety
+    /// `cmd` must be a valid primary `VkCommandBuffer` in the recording state (`vkBeginCommandBuffer`
+    /// already called) on a queue compatible with `queue_role`, outside any render pass instance.
+    pub unsafe fn replay_segment_into_raw_cmd(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        resources: &mut ReplayResourceTable,
+        list: &RecordedCommandList,
+        segment: &Segment,
+    ) -> Result<ReplayedSegment, ReplayError> {
+        self.state.reset();
+        self.rendering.reset();
+        self.scratch.clear_all();
+        self.active_predication = None;
+        self.indirect_args_synced = false;
+
+        let mut scratch_batch = ctx.scratch_pool.begin_batch();
+        let mut list_budget_slot: Option<ScratchSlice> = None;
+        let mut recorded_writes: SmallVec<[RecordedWriteValue; 4]> = SmallVec::new();
+        let mut stats = ReplayStats::default();
+        let mut first_seq: Option<u64> = None;
+        let mut last_seq: Option<u64> = None;
+        let list_gen = list.generation();
+        let arena = list.arena();
+
+        // 1. Restore carried-forward dynamic state across mid-list `WaitValue` segment splits.
+        if let Some(ref snapshot) = segment.entry_state {
+            let mut restore_err: Option<ReplayError> = None;
+            snapshot.emit_restore_ops(arena, |op| {
+                if restore_err.is_some() {
+                    return;
+                }
+                // SAFETY: `cmd` is recording outside dynamic rendering.
+                if let Err(err) = unsafe {
+                    self.apply_restore_op(ctx, cmd, resources, &mut scratch_batch, op)
+                } {
+                    restore_err = Some(err);
+                }
+            });
+            if let Some(err) = restore_err {
+                // SAFETY: Clean up any open conditional rendering scope before error return.
+                unsafe { self.close_all_scopes(ctx, cmd, resources) };
+                return Err(err);
+            }
+        }
+
+        // 2. Replay every command in this segment.
+        let cmds = list.segment_commands(segment);
+        for (local_idx, cmd_ir) in cmds.iter().enumerate() {
+            let cmd_index = (segment.command_start + local_idx) as u32;
+            stats.commands_replayed += 1;
+
+            // SAFETY: Caller guarantees `cmd` is in recording state.
+            let step_res = unsafe {
+                self.replay_one_command(
+                    ctx,
+                    cmd,
+                    queue_role,
+                    list_gen,
+                    cmd_index,
+                    resources,
+                    arena,
+                    cmd_ir,
+                    &mut scratch_batch,
+                    &mut list_budget_slot,
+                    &mut recorded_writes,
+                    &mut stats,
+                    &mut first_seq,
+                    &mut last_seq,
+                )
+            };
+            if let Err(err) = step_res {
+                // SAFETY: Always close rendering & conditional scopes cleanly on error.
+                unsafe { self.close_all_scopes(ctx, cmd, resources) };
+                return Err(err);
+            }
+        }
+
+        // 3. Close any open dynamic rendering scope and conditional rendering scope cleanly.
+        // SAFETY: `cmd` is still in recording state.
+        unsafe { self.close_all_scopes(ctx, cmd, resources) };
+
+        stats.indirect_args_synced = self.indirect_args_synced;
+        stats.rendering = self.rendering.stats;
+        stats.state_cache = self.state.stats;
+
+        let breadcrumb_range = first_seq.zip(last_seq);
+        Ok(ReplayedSegment {
+            scratch_batch,
+            recorded_writes,
+            breadcrumb_range,
+            stats,
+        })
+    }
+
+    /// Replays every segment of `list` into `cmd` sequentially (convenience helper for lists
+    /// without mid-list `WaitValue` splits).
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::replay_segment_into_raw_cmd`].
+    pub unsafe fn replay_list_into_raw_cmd(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        resources: &mut ReplayResourceTable,
+        list: &RecordedCommandList,
+    ) -> Result<SmallVec<[ReplayedSegment; 2]>, ReplayError> {
+        let mut out = SmallVec::new();
+        for seg in list.segments() {
+            // SAFETY: Caller upholds `cmd` recording contract.
+            let res = unsafe {
+                self.replay_segment_into_raw_cmd(ctx, cmd, queue_role, resources, list, seg)?
+            };
+            out.push(res);
+        }
+        Ok(out)
+    }
+
+    unsafe fn close_all_scopes(
+        &mut self,
+        ctx: &ReplayContext,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+    ) {
+        // SAFETY: Caller guarantees `cmd` is recording.
+        unsafe {
+            self.rendering.suspend(&ctx.device, cmd, resources);
+            if let Some(ref mut pred) = self.active_predication {
+                ctx.predication.end_scope(cmd, pred);
+            }
+        }
+    }
+
+    pub(super) unsafe fn suspend_for_non_rendering(
+        &mut self,
+        ctx: &ReplayContext,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+        pause_predication: bool,
+    ) {
+        // SAFETY: Caller guarantees `cmd` is recording.
+        unsafe {
+            self.rendering.suspend(&ctx.device, cmd, resources);
+            if pause_predication && let Some(ref mut pred) = self.active_predication {
+                ctx.predication.end_scope(cmd, pred);
+            }
+        }
+    }
+
+    pub(super) unsafe fn ensure_predication_open(&mut self, ctx: &ReplayContext, cmd: vk::CommandBuffer) {
+        if let Some(ref mut pred) = self.active_predication {
+            // SAFETY: Caller guarantees `cmd` is recording and predication is safe to open here.
+            unsafe { ctx.predication.begin_scope(cmd, pred) };
+        }
+    }
+
+    unsafe fn apply_restore_op(
+        &mut self,
+        ctx: &mut ReplayContext,
+        cmd: vk::CommandBuffer,
+        resources: &mut ReplayResourceTable,
+        scratch_batch: &mut ScratchBatch,
+        op: RestoreOp<'_>,
+    ) -> Result<(), ReplayError> {
+        match op {
+            RestoreOp::SetDescriptorHeaps(_) => {}
+            RestoreOp::SetGraphicsPipeline(pso) => self.state.set_graphics_pipeline(pso),
+            RestoreOp::SetSampleMask(mask) => self.state.set_sample_mask(mask),
+            RestoreOp::SetComputePipeline(pso) => self.state.set_compute_pipeline(pso),
+            RestoreOp::SetRootData {
+                bind_point,
+                offset_dwords,
+                values,
+            } => self.state.set_root_data(bind_point, offset_dwords, values),
+            RestoreOp::SetRenderTargets { rtvs, dsv } => {
+                // SAFETY: `cmd` is recording outside dynamic rendering.
+                unsafe {
+                    self.rendering
+                        .set_render_targets(&ctx.device, cmd, resources, rtvs, dsv);
+                }
+            }
+            RestoreOp::SetViewports(vps) => self.state.set_viewports(vps),
+            RestoreOp::SetScissors(scs) => self.state.set_scissors(scs),
+            RestoreOp::SetDepthBounds { min, max } => self.state.set_depth_bounds(min, max),
+            RestoreOp::SetBlendFactor(rgba) => self.state.set_blend_factor(rgba),
+            RestoreOp::SetStencilRef(r) => self.state.set_stencil_ref(r),
+            RestoreOp::SetPrimitiveTopology(t) => self.state.set_topology(t),
+            RestoreOp::SetIndexBuffer(ib) => self.state.set_index_buffer(ib),
+            RestoreOp::SetVertexBuffer { slot, view } => {
+                self.state.set_vertex_buffers(slot, &[view]);
+            }
+            RestoreOp::SetPredication { va, op } => {
+                // SAFETY: `cmd` is outside dynamic rendering and conditional rendering.
+                let captured = unsafe {
+                    ctx.predication
+                        .capture_predicate(cmd, resources, scratch_batch, va, op)?
+                };
+                self.state.invalidate_compute_emitted();
+                self.active_predication = Some(captured);
+            }
+            RestoreOp::ResumeQuery(q) => {
+                // SAFETY: `cmd` is recording.
+                unsafe {
+                    ctx.clears_queries.record_begin_query(
+                        cmd,
+                        resources,
+                        &mut self.rendering,
+                        q.heap,
+                        q.kind,
+                        q.index,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+}
