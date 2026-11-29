@@ -708,6 +708,7 @@ enum PickedAddress {
     HeapDwordx8,
     HeapBranchPhiDwordx8,
     HeapSplitOffset4,
+    HeapLoopSplitOffset4,
     TableDwordx4,
     HeapGlobalDwordx4,
 }
@@ -778,14 +779,39 @@ fn picked_address_program(kind: PickedAddress) -> NativeProgram {
             ]);
         }
         PickedAddress::HeapSplitOffset4 => {
-            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) via `(s0 << 5) | 4`.
+            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) via `((s0 << 5) | 4) | 4`.
             w.extend([
                 0x8F12_8500, // s_lshl_b32 s18, s0, 5
                 0x8813_8412, // s_or_b32 s19, s18, 4
+                0x8813_8413, // s_or_b32 s19, s19, 4 (overlapping OR bit stays +4)
                 0xF400_0703,
                 0x2400_0000, // s_load_dword s28, s[6:7], s18
                 0xF400_0743,
                 0x2600_0000, // s_load_dword s29, s[6:7], s19
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapLoopSplitOffset4 => {
+            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) through a loop-carried
+            // `+4` phi (`phi((s0 << 5) | 4, phi + 32)`).
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0xF400_0703,
+                0x2400_0000, // s_load_dword s28, s[6:7], s18
+                0x8813_8412, // s_or_b32 s19, s18, 4
+                0xF400_0743,
+                0x2600_0000, // loop: s_load_dword s29, s[6:7], s19
+                0x8013_A013, //       s_add_u32 s19, s19, 32
+                0xBF06_FF00,
+                0x0000_0063, //       s_cmp_eq_u32 s0, 99
+                0xBF85_FFFA, //       s_cbranch_scc1 -6 -> loop
                 0x871D_FF1D,
                 0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
                 0x901E_831C, // s_lshr_b32 s30, s28, 3
@@ -886,11 +912,12 @@ fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card(
     const BASE_41BIT: u64 = 0x312_3400_0000;
     const PICKED_SLOT: u32 = 19;
     const TABLE_BASE_SLOT: u32 = 8;
-    const ALL_KINDS: [PickedAddress; 6] = [
+    const ALL_KINDS: [PickedAddress; 7] = [
         PickedAddress::HeapDwordx4,
         PickedAddress::HeapDwordx8,
         PickedAddress::HeapBranchPhiDwordx8,
         PickedAddress::HeapSplitOffset4,
+        PickedAddress::HeapLoopSplitOffset4,
         PickedAddress::TableDwordx4,
         PickedAddress::HeapGlobalDwordx4,
     ];
@@ -914,21 +941,63 @@ fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card(
         }
     }
 
-    // Negative check: `(s0 << 5) | 8` (`dword 2`, not part of the 64-bit address) is refused.
-    let mut bad_split = picked_address_program(PickedAddress::HeapSplitOffset4);
-    let bad_pat = 0x8813_8412u32.to_le_bytes();
-    let pos = bad_split
+    // Negative checks:
+    // 1)Loop-carried `(s0 << 5) | 8` (`phi + 32`, dword 2) is refused.
+    let mut bad_loop_plus8 = picked_address_program(PickedAddress::HeapLoopSplitOffset4);
+    let or4_pat = 0x8813_8412u32.to_le_bytes();
+    let pos = bad_loop_plus8
         .code
         .chunks_exact(4)
-        .position(|c| c == bad_pat)
+        .position(|c| c == or4_pat)
         .expect("s_or_b32 s19, s18, 4 present");
-    bad_split.code[4 * pos..4 * pos + 4].copy_from_slice(&0x8813_8812u32.to_le_bytes());
-    match build_compute_shader(&bad_split) {
+    bad_loop_plus8.code[4 * pos..4 * pos + 4].copy_from_slice(&0x8813_8812u32.to_le_bytes());
+    match build_compute_shader(&bad_loop_plus8) {
         Err(ShaderError::Unsupported { what, .. }) => {
             assert_eq!(what, "a descriptor read only as data");
         }
-        other => panic!("expected refusal on +8 byte offset, got {:?}", other.map(|_| ())),
+        other => panic!("expected refusal on loop +8 offset, got {:?}", other.map(|_| ())),
     }
+
+    // 2) Non-32-stride loop (`phi((s0 << 5) | 4, phi + 4)`) is refused.
+    let mut bad_loop_stride4 = picked_address_program(PickedAddress::HeapLoopSplitOffset4);
+    let add32_pat = 0x8013_A013u32.to_le_bytes();
+    let apos = bad_loop_stride4
+        .code
+        .chunks_exact(4)
+        .position(|c| c == add32_pat)
+        .expect("s_add_u32 s19, s19, 32 present");
+    bad_loop_stride4.code[4 * apos..4 * apos + 4].copy_from_slice(&0x8013_8413u32.to_le_bytes());
+    match build_compute_shader(&bad_loop_stride4) {
+        Err(ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a descriptor read only as data");
+        }
+        other => panic!("expected refusal on phi + 4 loop stride, got {:?}", other.map(|_| ())),
+    }
+
+    // 3) Unaligned `v0 << 2` per-lane `global_load_dwordx4` is refused.
+    let mut bad_unaligned_global = picked_address_program(PickedAddress::HeapGlobalDwordx4);
+    let g_prefix: Vec<u8> = [0x362C_0081u32, 0x4A2C_2C00, 0x342C_2C85]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let upos = bad_unaligned_global
+        .code
+        .windows(g_prefix.len())
+        .position(|w| w == g_prefix)
+        .expect("HeapGlobalDwordx4 prefix present");
+    let unaligned_seq: Vec<u8> = [
+        0x342C_0082u32, // v_lshlrev_b32 v22, 2, v0 (4-byte stride, not 32-byte)
+        0xBF80_0000,
+        0xBF80_0000,
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    bad_unaligned_global.code[upos..upos + unaligned_seq.len()].copy_from_slice(&unaligned_seq);
+    assert!(
+        build_compute_shader(&bad_unaligned_global).is_err(),
+        "unaligned v0 << 2 global_load must be refused"
+    );
 
     // Fixed-offset `Table` `global_load_dwordx4` (`a.dynamic.is_none()`) lowers via
     // `USER_VIEW_ADDRESS` rather than `SLOT_ADDRESSES`.

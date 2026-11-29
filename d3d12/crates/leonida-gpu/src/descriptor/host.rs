@@ -3539,6 +3539,33 @@ impl HostHeap {
         if runs.is_empty() {
             return;
         }
+        // Evict freed dynamic slots from `structures` *before* returning them
+        // to `self.next`, keeping zero lock nesting while ensuring no concurrent
+        // `dynamic(n)` caller can reallocate `[first, end)` before eviction.
+        if self.structure_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let limit = self.count.saturating_add(self.dynamic);
+            let floor = self.title_count.max(self.count);
+            if runs
+                .iter()
+                .any(|&(first, n)| n > 0 && first >= floor && first < limit)
+            {
+                let mut map = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+                let before = map.len();
+                map.retain(|&slot, _| {
+                    slot < self.title_count
+                        || !runs.iter().any(|&(first, n)| {
+                            n > 0
+                                && first >= self.count
+                                && slot >= first
+                                && slot < first.saturating_add(n).min(limit)
+                        })
+                });
+                if map.len() != before {
+                    self.structure_count
+                        .store(map.len() as u32, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (mut given, mut any) = (0, false);
         for &(first, n) in runs {
@@ -3551,27 +3578,9 @@ impl HostHeap {
                 any = true;
             }
         }
-        drop(guard);
         if any {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            if self.structure_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                let limit = self.count.saturating_add(self.dynamic);
-                let mut map = self.structures.lock().unwrap_or_else(|e| e.into_inner());
-                let before = map.len();
-                map.retain(|&slot, _| {
-                    slot < self.title_count
-                        || !runs.iter().any(|&(first, n)| {
-                            first >= self.count
-                                && slot >= first
-                                && slot < first.saturating_add(n).min(limit)
-                        })
-                });
-                if map.len() != before {
-                    self.structure_count
-                        .store(map.len() as u32, std::sync::atomic::Ordering::Release);
-                }
-            }
         }
     }
 
