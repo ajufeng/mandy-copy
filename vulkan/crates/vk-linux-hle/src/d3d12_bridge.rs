@@ -1,0 +1,105 @@
+//! Native Linux x86-64 **`extern "win64"`** `d3d12_x.dll` / `d3d12_xs.dll` and
+//! `XboxBvhBuilder.dll` bridge forwarding directly to `vk-d3d12x`.
+//!
+//! Creates real `DeviceX` COM objects (`extern "win64"` vtable) callable directly from guest
+//! Win64 machine code with zero intermediate C++ or Wine layers.
+
+use std::ffi::c_void;
+
+use vk_d3d12x::{
+    D3d12BuildRaytracingAsDesc, D3d12BuildRaytracingAsInputs, D3d12RaytracingAsPostbuildInfoDesc,
+    D3d12RaytracingAsPrebuildInfo, D3d12XboxBuildRaytracingAsBatchedDesc2,
+    D3d12XboxCreateDeviceParameters, D3d12XboxXdxrStreamDesc, E_FAIL, Guid, HResult, ListXObject,
+};
+
+use crate::abi::hle_ffi_guard;
+
+pub use vk_d3d12x::{
+    D3D12XBOX_CHECKED_VERSION, D3D12XboxCreateDevice, IID_ID3D12_DEVICE, IID_IUNKNOWN, S_OK,
+};
+
+/// `d3d12_x!D3D12XboxCreateDevice` (`extern "win64"`): panic-guarded bridge forwarding directly
+/// to [`vk_d3d12x::D3D12XboxCreateDevice`], returning a real `DeviceX` COM pointer.
+///
+/// # Safety
+/// `params`, `riid`, and `ppv_device` may be null (validated safely by `vk-d3d12x`); when
+/// non-null they must point to valid readable/writable guest memory matching the Xbox ABI.
+pub unsafe extern "win64" fn d3d12_xbox_create_device(
+    adapter: *const c_void,
+    params: *const D3d12XboxCreateDeviceParameters,
+    riid: *const Guid,
+    ppv_device: *mut *mut c_void,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Direct pass-through to `vk_d3d12x::D3D12XboxCreateDevice` which validates all
+        // guest pointers for null/alignment and guards its own FFI boundary.
+        unsafe { vk_d3d12x::D3D12XboxCreateDevice(adapter, params, riid, ppv_device) }
+    })
+}
+
+/// `XboxBvhBuilder!GetRaytracingAccelerationStructurePrebuildInfo` (`extern "win64"`).
+///
+/// # Safety
+/// Guest pointers are validated by `vk-d3d12x`.
+pub unsafe extern "win64" fn bvh_get_prebuild_info(
+    p_inputs: *const D3d12BuildRaytracingAsInputs,
+    p_stream_desc: *const D3d12XboxXdxrStreamDesc,
+    p_out_info: *mut D3d12RaytracingAsPrebuildInfo,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Direct pass-through to `vk_d3d12x` validated FFI export.
+        unsafe {
+            vk_d3d12x::GetRaytracingAccelerationStructurePrebuildInfo(
+                p_inputs,
+                p_stream_desc,
+                p_out_info,
+            )
+        }
+    })
+}
+
+/// `XboxBvhBuilder!BuildRaytracingAccelerationStructure` (`extern "win64"`).
+///
+/// # Safety
+/// Guest pointers are validated by `vk-d3d12x`.
+pub unsafe extern "win64" fn bvh_build_as(
+    list: *mut ListXObject,
+    p_desc: *const D3d12BuildRaytracingAsDesc,
+    num_postbuild_info_descs: u32,
+    p_postbuild_info_descs: *const D3d12RaytracingAsPostbuildInfoDesc,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Direct pass-through to `vk_d3d12x` validated FFI export.
+        unsafe {
+            vk_d3d12x::BuildRaytracingAccelerationStructure(
+                list,
+                p_desc,
+                num_postbuild_info_descs,
+                p_postbuild_info_descs,
+            )
+        }
+    })
+}
+
+/// `XboxBvhBuilder!BuildRaytracingAccelerationStructureBatched2X` (`extern "win64"`).
+///
+/// # Safety
+/// Guest pointers are validated by `vk-d3d12x`.
+pub unsafe extern "win64" fn bvh_build_as_batched_2x(
+    list: *mut ListXObject,
+    num_descs: u32,
+    p_descs: *const D3d12XboxBuildRaytracingAsBatchedDesc2,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Direct pass-through to `vk_d3d12x` validated FFI export.
+        unsafe {
+            vk_d3d12x::BuildRaytracingAccelerationStructureBatched2X(list, num_descs, p_descs)
+        }
+    })
+}
+
+/// Returns the live `extern "win64"` address of [`d3d12_xbox_create_device`].
+#[inline]
+pub fn d3d12_xbox_create_device_addr() -> usize {
+    d3d12_xbox_create_device as *const () as usize
+}
