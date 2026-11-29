@@ -634,6 +634,16 @@ pub(super) fn allows_static_samplers(host: &crate::host::Host) -> bool {
 
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
+/// The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when
+/// unset; a large value writes it whatever its size, as before). Larger, it is written at the end of the run only.
+fn in_play_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("LEONIDA_LIBRARY_PLAY_SAVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        mb.saturating_mul(1 << 20)
+    })
+}
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -662,11 +672,27 @@ pub(crate) fn save(now: bool) {
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
+        // SAFETY: a plain query.
+        let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
         if added == 0 {
             0
+        } else if !now && size as u64 > in_play_most() {
+            // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
+            // while playing (a place first seen) asked for that every 20 s: with 1.2 GB of it, a frame of 8.9 s
+            // as it was written, and the game ended 8 s later at the next one (run rs2-r1440, 2026-11-28). What
+            // was made stays counted, and the end of the run writes it ([`super::save_pipeline_cache`]); the
+            // driver's own cache on disk keeps those pipelines meanwhile. The list of pipelines to start early
+            // is still written below (it is small).
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    bytes = size,
+                    most = in_play_most(),
+                    "host pipeline library: not written while the title runs (it is larger than LEONIDA_LIBRARY_PLAY_SAVE_MB); the end of the run writes it"
+                )
+            });
+            0
         } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");

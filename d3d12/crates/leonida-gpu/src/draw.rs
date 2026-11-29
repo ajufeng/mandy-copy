@@ -1981,6 +1981,14 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        // A graphics pipeline set brings its own sample mask back (the console's sample mask of
+        // `OMSetSampleMaskX` lasts until the next graphics pipeline; the title sets it again after
+        // the pipeline where it wants one). Kept across it, draws of the next pipelines lost a
+        // quarter to three quarters of their pixels in a quad pattern. A compute pipeline set
+        // leaves it.
+        if self.pixel_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.pixel_mask = None;
+        }
     }
 
     /// `OMSetSampleMaskX(mask)`: the mask the later draws are made under, as the pixels of each
@@ -5299,6 +5307,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::fg::hudless_wanted() {
+            self.before_presented_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -5327,6 +5338,28 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Leonida: while frame generation makes frames (`crate::fg::hudless_wanted`), before a draw into
+    /// one colour target and no depth: the draw is told to `crate::fg::before_target_draw`, which copies
+    /// the picture without the interface in front of the title's interface composite when the target is
+    /// a texture the title presents. `triangle`: one triangle, one instance (the composite's shape).
+    /// Only a copy and its barrier are recorded; the draw's preparation makes the target a render
+    /// target again. From trustno1-coder/VIctory-NVIDIA's `before_shown_target` (GPL-3.0-or-later).
+    fn before_presented_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::fg::before_target_draw(list, target as This, p, triangle);
     }
 
     /// Whether the bound pipeline completes rectangles itself, in the
@@ -5417,6 +5450,10 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
             crate::drops::begin();
+        }
+        // (Never the interface composite, which is not indexed: only counted when into a presented texture.)
+        if crate::fg::hudless_wanted() {
+            self.before_presented_target(list, false);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {

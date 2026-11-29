@@ -1511,6 +1511,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Leonida: the number of the copy of the picture without the interface the list recorded
+    /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
+    hudless: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5514,6 +5517,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6927,6 +6931,16 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Leonida: the copies of the picture without the interface these lists recorded, in
+        // submission order; the next present of their texture tags the first (`crate::fg`).
+        if crate::fg::hudless_wanted() {
+            for run in runs {
+                let id = run.take_hudless();
+                if id != 0 {
+                    crate::fg::hudless_submitted(id);
+                }
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7882,6 +7896,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8949,6 +8964,21 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Leonida: the list recorded copy `id` of the picture without the interface (`crate::fg`).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The copy [`HostList::mark_hudless`] noted, 0: none.
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken (at submission).
+    fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -11294,7 +11324,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -11778,6 +11808,28 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        // Leonida: whether the title presents the interface on a plane of its own (what frame generation could be
+        // given as the interface, apart from the scene), said each time that changes, a few times at most.
+        {
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let now = if overlay.is_some() { 2 } else { 1 };
+            if LAST.swap(now, Ordering::Relaxed) != now && SAID.fetch_add(1, Ordering::Relaxed) < 6 {
+                match overlay {
+                    Some((over, _)) => {
+                        // SAFETY: a live overlay resource.
+                        let d = unsafe { over.GetDesc() };
+                        tracing::info!(
+                            frame,
+                            scene = ?(desc.Width, desc.Height, desc.Format.0),
+                            interface = ?(d.Width, d.Height, d.Format.0),
+                            "presents: the interface on a plane of its own over the scene"
+                        );
+                    }
+                    None => tracing::info!(frame, scene = ?(desc.Width, desc.Height, desc.Format.0), "presents: one plane"),
+                }
+            }
+        }
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
@@ -12127,7 +12179,8 @@ impl Host {
             crate::ab::shown();
             // Leonida: with bars, frame generation is told where in the buffer the picture is.
             crate::fg::picture_box((!whole).then_some([placed.left, placed.top, width, height]));
-            crate::fg::present_start(frame);
+            // (With one plane, the texture whose copy without the interface is tagged.)
+            crate::fg::present_start(frame, (!composed).then_some(texture));
             if p.presents_tearing {
                 // ([`tearing`]: shown at once; a refused one ends that for the run.)
                 let shown = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
