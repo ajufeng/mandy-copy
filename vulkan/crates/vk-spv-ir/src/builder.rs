@@ -250,6 +250,11 @@ impl IrBuilder {
             .intern_const(ty, ConstValue::Float(v.to_bits() as u64))
     }
 
+    pub fn const_f64_bits(&mut self, bits: u64) -> ValueId {
+        let ty = self.ty_f64();
+        self.module.intern_const(ty, ConstValue::Float(bits))
+    }
+
     pub fn const_composite(&mut self, ty: TypeId, elements: &[ValueId]) -> ValueId {
         self.module
             .intern_const(ty, ConstValue::Composite(SmallVec::from_slice(elements)))

@@ -18,6 +18,9 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
     if lower_sopc_sopk(ctx, inst)? {
         return Ok(());
     }
+    if super::scalar_ops::lower_scalar_ext(ctx, inst)? {
+        return Ok(());
+    }
 
     let u32_ty = ctx.b.ty_u32();
     let i32_ty = ctx.b.ty_i32();

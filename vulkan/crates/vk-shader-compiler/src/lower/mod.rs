@@ -6,9 +6,11 @@ mod bvh_rtz;
 mod gs_io;
 pub mod mem;
 mod mem_ds_exp;
+mod mem_ds_ext;
 mod mem_format;
 mod mem_format_fns;
 mod mem_format_tables;
+mod mem_vmem_ext;
 pub mod mimg;
 mod mimg_atomic;
 mod mimg_coords;
@@ -21,8 +23,12 @@ pub mod scalar;
 mod scalar_ops;
 pub mod valu;
 mod valu_cmp;
+mod valu_ext;
+mod valu_f16;
+mod valu_f64;
 mod valu_helpers;
 mod valu_int;
+mod valu_packed;
 pub mod vintrp;
 
 use rustc_hash::FxHashMap;
@@ -78,6 +84,8 @@ pub struct LowerCtx<'a> {
     /// Backing `StorageClass::Function` locals allocated lazily for cross-block registers.
     sgpr_vars: Vec<Option<ValueId>>,
     vgpr_vars: Vec<Option<ValueId>>,
+    /// Lazily allocated `[u32; 256]` function-local mirror for relative VGPR indexing (`v_movrel*`/`v_swaprel`).
+    pub(crate) vgpr_rel_arr: Option<ValueId>,
     ttmp_vars: [Option<ValueId>; 16],
     vcc_lo_var: ValueId,
     vcc_hi_var: ValueId,
@@ -137,6 +145,7 @@ impl<'a> LowerCtx<'a> {
             gs_state: gs_io::GsRuntimeState::default(),
             sgpr_vars: vec![None; NUM_SGPRS],
             vgpr_vars: vec![None; NUM_VGPRS],
+            vgpr_rel_arr: None,
             ttmp_vars: [None; 16],
             vcc_lo_var,
             vcc_hi_var,

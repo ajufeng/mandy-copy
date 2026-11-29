@@ -1459,3 +1459,77 @@ fn footprints_huge_num_subresources_and_slot25_maybe_uninit() {
         assert_ne!(val_console.size_in_bytes, u64::MAX);
     }
 }
+
+/// Wave 2B bonus fix (#784): `ListX::Reset` clears `last_closed` BEFORE `rec.reset_with_pipeline`
+/// so the very first `Reset` after `Close` reuses the slab with zero extra recycle-pool lag.
+#[test]
+fn list_reset_first_cycle_reuses_slab_without_lag() {
+    let dev_ptr = create_device_x(DeviceRuntimeConfig::default());
+    let dev = dev_ptr.as_raw();
+
+    type CreateAllocFn =
+        unsafe extern "win64" fn(*mut DeviceXObject, u32, *const Guid, *mut *mut c_void) -> HResult;
+    type CreateListFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        u32,
+        u32,
+        *mut c_void,
+        *mut PsoXObject,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> HResult;
+    type DrawFn = unsafe extern "win64" fn(*mut ListXObject, u32, u32, u32, u32);
+    type CloseFn = unsafe extern "win64" fn(*mut ListXObject) -> HResult;
+    type ResetListFn =
+        unsafe extern "win64" fn(*mut ListXObject, *mut AllocatorXObject, *mut PsoXObject) -> HResult;
+
+    // SAFETY: Exercising CreateCommandList -> Draw -> Close -> Reset slab reuse statistics.
+    unsafe {
+        let create_a: CreateAllocFn = vtable_fn(dev, device_slots::CREATE_COMMAND_ALLOCATOR);
+        let create_l: CreateListFn = vtable_fn(dev, device_slots::CREATE_COMMAND_LIST);
+
+        let mut raw_a = std::ptr::null_mut();
+        assert_eq!(create_a(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut raw_a), S_OK);
+        let alloc = ComPtr::from_raw_owned(raw_a.cast::<AllocatorXObject>()).unwrap();
+
+        let mut raw_l = std::ptr::null_mut();
+        assert_eq!(
+            create_l(
+                dev,
+                0,
+                0,
+                alloc.as_void_ptr(),
+                std::ptr::null_mut(),
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                &mut raw_l,
+            ),
+            S_OK
+        );
+        let list = ComPtr::from_raw_owned(raw_l.cast::<ListXObject>()).unwrap();
+
+        let draw: DrawFn = vtable_fn(list.as_raw(), list_slots::DRAW_INSTANCED);
+        let close: CloseFn = vtable_fn(list.as_raw(), list_slots::CLOSE);
+        let reset_list: ResetListFn = vtable_fn(list.as_raw(), list_slots::RESET);
+
+        let stats_init = list.inner.recorder.lock().allocator_stats();
+        assert_eq!(stats_init.fresh_allocations, 1);
+        assert_eq!(stats_init.recycled_reuses, 0);
+
+        draw(list.as_raw(), 3, 1, 0, 0);
+        assert_eq!(close(list.as_raw()), S_OK);
+        assert!(list.inner.closed_snapshot().is_some());
+
+        // First Reset after Close MUST immediately recycle the single pooled slab!
+        assert_eq!(reset_list(list.as_raw(), alloc.as_raw(), std::ptr::null_mut()), S_OK);
+        assert!(list.inner.closed_snapshot().is_none());
+        let stats_after_first_reset = list.inner.recorder.lock().allocator_stats();
+        assert_eq!(
+            stats_after_first_reset.fresh_allocations, 1,
+            "first Reset after Close must not allocate a second slab"
+        );
+        assert_eq!(
+            stats_after_first_reset.recycled_reuses, 1,
+            "first Reset after Close must immediately reuse the closed slab"
+        );
+    }
+}

@@ -580,9 +580,21 @@ fn collect_inst_caps(
                     .insert(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
             }
         }
+        Op::ImageSampleImplicitLod { operands, .. }
+        | Op::ImageSampleExplicitLod { operands, .. }
+        | Op::ImageSampleDrefImplicitLod { operands, .. }
+        | Op::ImageSampleDrefExplicitLod { operands, .. }
+        | Op::ImageFetch { operands, .. } => {
+            if operands.min_lod.is_some() {
+                meta.capabilities.insert(cap::MIN_LOD);
+            }
+        }
         Op::ImageGather { operands, .. } | Op::ImageDrefGather { operands, .. } => {
             if operands.offset.is_some() {
                 meta.capabilities.insert(cap::IMAGE_GATHER_EXTENDED);
+            }
+            if operands.min_lod.is_some() {
+                meta.capabilities.insert(cap::MIN_LOD);
             }
         }
         Op::ImageQuerySizeLod { .. }

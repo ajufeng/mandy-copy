@@ -272,10 +272,15 @@ impl ListXInner {
         if rec.is_open() {
             return E_FAIL;
         }
+        if self.list_type == CommandListType::Copy && initial_pso.is_some() {
+            return E_INVALIDARG;
+        }
+        // Clear `last_closed` BEFORE `rec.reset_with_pipeline(...)` so `CommandAllocator::acquire`
+        // sees a unique `Arc` reference and recycles the slab on the very first `Reset` after `Close`.
+        *self.last_closed.lock() = None;
         if rec.reset_with_pipeline(initial_pso).is_err() {
             return E_INVALIDARG;
         }
-        *self.last_closed.lock() = None;
         if let Some(ref a) = new_alloc {
             a.inner.on_list_opened();
         } else {

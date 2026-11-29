@@ -56,6 +56,13 @@ pub unsafe fn emit_resource_barriers(
     }
     scratch.clear_barriers();
     let cond = device.caps().conditional_rendering;
+    let stage_feats = SyncStageFeatures {
+        cond_rendering: cond,
+        geometry_shader: device.caps().geometry_shader,
+        // `vk-backend` does not enable `VkPhysicalDeviceFeatures::tessellationShader`; gate
+        // tessellation stage bits to satisfy VUID-Vk*MemoryBarrier2-{src,dst}StageMask-03930.
+        tessellation_shader: false,
+    };
 
     for &barrier in barriers {
         match barrier {
@@ -158,8 +165,8 @@ pub unsafe fn emit_resource_barriers(
                 access_before,
                 access_after,
             } => {
-                let src_stage = map_barrier_sync(sync_before, cond);
-                let dst_stage = map_barrier_sync(sync_after, cond);
+                let src_stage = map_barrier_sync(sync_before, stage_feats);
+                let dst_stage = map_barrier_sync(sync_after, stage_feats);
                 scratch.memory_barriers.push(
                     vk::MemoryBarrier2::default()
                         .src_stage_mask(src_stage)
@@ -177,8 +184,8 @@ pub unsafe fn emit_resource_barriers(
                 access_before,
                 access_after,
             } => {
-                let src_stage = map_barrier_sync(sync_before, cond);
-                let dst_stage = map_barrier_sync(sync_after, cond);
+                let src_stage = map_barrier_sync(sync_before, stage_feats);
+                let dst_stage = map_barrier_sync(sync_after, stage_feats);
                 let src_access = map_barrier_access(access_before, src_stage);
                 let dst_access = map_barrier_access(access_after, dst_stage);
                 if let Some(buf) = resources.buffer(resource) {
@@ -228,8 +235,8 @@ pub unsafe fn emit_resource_barriers(
                     }
                     let mips = mip_count.max(1).min(max_mips - first_mip);
                     let layers = array_size.max(1).min(max_layers - first_array_slice);
-                    let src_stage = map_barrier_sync(sync_before, cond);
-                    let dst_stage = map_barrier_sync(sync_after, cond);
+                    let src_stage = map_barrier_sync(sync_before, stage_feats);
+                    let dst_stage = map_barrier_sync(sync_after, stage_feats);
                     let src_access = map_barrier_access(access_before, src_stage);
                     let dst_access = map_barrier_access(access_after, dst_stage);
                     let new_layout = map_barrier_layout(layout_after, img);
@@ -586,7 +593,15 @@ fn push_image_range_barriers(
 /// D3D12 `D3D12_BARRIER_ACCESS_NO_ACCESS` (`0x8000_0000`).
 const D3D12_BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
-fn map_barrier_sync(sync: BarrierSync, cond_rendering: bool) -> vk::PipelineStageFlags2 {
+/// Enabled device stage features gating optional Vulkan pipeline stage bits (`VUID-03929/03930`).
+#[derive(Clone, Copy, Debug)]
+struct SyncStageFeatures {
+    cond_rendering: bool,
+    geometry_shader: bool,
+    tessellation_shader: bool,
+}
+
+fn map_barrier_sync(sync: BarrierSync, feats: SyncStageFeatures) -> vk::PipelineStageFlags2 {
     let bits = sync.0;
     if bits == 0 {
         return vk::PipelineStageFlags2::NONE;
@@ -609,11 +624,14 @@ fn map_barrier_sync(sync: BarrierSync, cond_rendering: bool) -> vk::PipelineStag
     }
     if (bits & (1 << 3)) != 0 {
         // VERTEX_SHADING
-        out |= vk::PipelineStageFlags2::VERTEX_INPUT
-            | vk::PipelineStageFlags2::VERTEX_SHADER
-            | vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
-            | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER
-            | vk::PipelineStageFlags2::GEOMETRY_SHADER;
+        out |= vk::PipelineStageFlags2::VERTEX_INPUT | vk::PipelineStageFlags2::VERTEX_SHADER;
+        if feats.tessellation_shader {
+            out |= vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
+                | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
+        }
+        if feats.geometry_shader {
+            out |= vk::PipelineStageFlags2::GEOMETRY_SHADER;
+        }
         handled |= 1 << 3;
     }
     if (bits & (1 << 4)) != 0 {
@@ -655,7 +673,7 @@ fn map_barrier_sync(sync: BarrierSync, cond_rendering: bool) -> vk::PipelineStag
     if (bits & (1 << 11)) != 0 {
         // EXECUTE_INDIRECT (also covers predication on D3D12)
         out |= vk::PipelineStageFlags2::DRAW_INDIRECT;
-        if cond_rendering {
+        if feats.cond_rendering {
             out |= vk::PipelineStageFlags2::CONDITIONAL_RENDERING_EXT;
         }
         handled |= 1 << 11;
@@ -667,11 +685,14 @@ fn map_barrier_sync(sync: BarrierSync, cond_rendering: bool) -> vk::PipelineStag
     }
     if (bits & (1 << 13)) != 0 {
         // NON_PIXEL_SHADING
-        out |= vk::PipelineStageFlags2::VERTEX_SHADER
-            | vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
-            | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER
-            | vk::PipelineStageFlags2::GEOMETRY_SHADER
-            | vk::PipelineStageFlags2::COMPUTE_SHADER;
+        out |= vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER;
+        if feats.tessellation_shader {
+            out |= vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
+                | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
+        }
+        if feats.geometry_shader {
+            out |= vk::PipelineStageFlags2::GEOMETRY_SHADER;
+        }
         handled |= 1 << 13;
     }
     if (bits & (1 << 14)) != 0 {
@@ -734,5 +755,36 @@ fn map_barrier_layout(layout: BarrierLayout, img: ReplayImageBinding) -> vk::Ima
         BarrierLayout::CopySource => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         BarrierLayout::CopyDest => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         BarrierLayout::Present => vk::ImageLayout::PRESENT_SRC_KHR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_barrier_sync_gates_tessellation_and_geometry_stages() {
+        let tess = vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
+            | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
+        let off = SyncStageFeatures {
+            cond_rendering: false,
+            geometry_shader: false,
+            tessellation_shader: false,
+        };
+        let on = SyncStageFeatures {
+            cond_rendering: false,
+            geometry_shader: true,
+            tessellation_shader: true,
+        };
+        for sync in [BarrierSync(1 << 3), BarrierSync(1 << 13)] {
+            let s_off = map_barrier_sync(sync, off);
+            assert!(!s_off.intersects(tess), "VUID-03930: tessellation must be excluded when off");
+            assert!(!s_off.contains(vk::PipelineStageFlags2::GEOMETRY_SHADER));
+            assert!(s_off.contains(vk::PipelineStageFlags2::VERTEX_SHADER));
+
+            let s_on = map_barrier_sync(sync, on);
+            assert!(s_on.contains(tess), "tessellation stages must be included when enabled");
+            assert!(s_on.contains(vk::PipelineStageFlags2::GEOMETRY_SHADER));
+        }
     }
 }

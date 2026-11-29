@@ -13,54 +13,66 @@ pub(crate) fn default_vcc_op(wave: WaveSize) -> Operand {
     }
 }
 
-/// Reads a VALU `u32` source operand, applying DPP16/DPP8/SDWA when present on `src[0]`/`src[1]`.
-pub(crate) fn read_valu_src_u32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, idx: usize) -> ValueId {
-    let mut val = ctx.read_op_u32(inst.src[idx]);
-    if let Some(ext) = ctx.program.ext_mod(inst).copied() {
-        match ext {
-            ExtMod::Dpp16 {
+/// Applies DPP16 or DPP8 cross-lane swizzle to `src[0]` when present on `inst`.
+pub(crate) fn apply_dpp_src0(
+    ctx: &mut LowerCtx<'_>,
+    inst: &MachineInst,
+    idx: usize,
+    val: ValueId,
+) -> ValueId {
+    if idx != 0 {
+        return val;
+    }
+    match ctx.program.ext_mod(inst).copied() {
+        Some(ExtMod::Dpp16 {
+            ctrl,
+            row_mask,
+            bank_mask,
+            bound_ctrl,
+            ..
+        }) => {
+            let active = ctx.read_active();
+            let (dpp_val, write_en) = ctx.wave.dpp16(
+                &mut ctx.b,
+                &mut ctx.wave_state,
+                val,
                 ctrl,
                 row_mask,
                 bank_mask,
                 bound_ctrl,
-                ..
-            } if idx == 0 => {
-                let active = ctx.read_active();
-                let (dpp_val, write_en) = ctx.wave.dpp16(
-                    &mut ctx.b,
-                    &mut ctx.wave_state,
-                    val,
-                    ctrl,
-                    row_mask,
-                    bank_mask,
-                    bound_ctrl,
-                    active,
-                );
-                ctx.dpp_write_en = Some(write_en);
-                val = dpp_val;
-            }
-            ExtMod::Dpp8 { lanes, .. } if idx == 0 => {
-                let active = ctx.read_active();
-                val = ctx
-                    .wave
-                    .dpp8(&mut ctx.b, &mut ctx.wave_state, val, lanes, active);
-            }
-            ExtMod::Sdwa {
-                src0_sel,
-                src1_sel,
-                src0_sext,
-                src1_sext,
-                ..
-            } if idx <= 1 => {
-                let (sel, sext) = if idx == 0 {
-                    (src0_sel, src0_sext)
-                } else {
-                    (src1_sel, src1_sext)
-                };
-                val = apply_sdwa_src(ctx, val, sel, sext);
-            }
-            _ => {}
+                active,
+            );
+            ctx.dpp_write_en = Some(write_en);
+            dpp_val
         }
+        Some(ExtMod::Dpp8 { lanes, .. }) => {
+            let active = ctx.read_active();
+            ctx.wave
+                .dpp8(&mut ctx.b, &mut ctx.wave_state, val, lanes, active)
+        }
+        _ => val,
+    }
+}
+
+/// Reads a VALU `u32` source operand, applying DPP16/DPP8/SDWA when present on `src[0]`/`src[1]`.
+pub(crate) fn read_valu_src_u32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, idx: usize) -> ValueId {
+    let mut val = ctx.read_op_u32(inst.src[idx]);
+    val = apply_dpp_src0(ctx, inst, idx, val);
+    if let Some(ExtMod::Sdwa {
+        src0_sel,
+        src1_sel,
+        src0_sext,
+        src1_sext,
+        ..
+    }) = ctx.program.ext_mod(inst).copied()
+        && idx <= 1
+    {
+        let (sel, sext) = if idx == 0 {
+            (src0_sel, src0_sext)
+        } else {
+            (src1_sel, src1_sext)
+        };
+        val = apply_sdwa_src(ctx, val, sel, sext);
     }
     val
 }
@@ -99,7 +111,7 @@ pub(crate) fn write_valu_dst_u32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, val
     ctx.write_op_u32(inst.dst, val);
 }
 
-fn apply_sdwa_src(ctx: &mut LowerCtx<'_>, val: ValueId, sel: u8, sext: bool) -> ValueId {
+pub(crate) fn apply_sdwa_src(ctx: &mut LowerCtx<'_>, val: ValueId, sel: u8, sext: bool) -> ValueId {
     let u32_ty = ctx.b.ty_u32();
     let i32_ty = ctx.b.ty_i32();
     let (offset, width) = match sel {
@@ -138,7 +150,7 @@ fn apply_sdwa_src(ctx: &mut LowerCtx<'_>, val: ValueId, sel: u8, sext: bool) -> 
     }
 }
 
-fn apply_sdwa_dst(
+pub(crate) fn apply_sdwa_dst(
     ctx: &mut LowerCtx<'_>,
     val: ValueId,
     old: ValueId,
@@ -172,56 +184,6 @@ fn apply_sdwa_dst(
             count: c_w,
         },
     )
-}
-
-pub(crate) fn read_f16_lane(ctx: &mut LowerCtx<'_>, op: Operand, mods: ValuMods, idx: u8) -> ValueId {
-    let raw = ctx.read_op_u32_offset(op, 0, true);
-    let c16 = ctx.b.const_u32(16);
-    let c_ffff = ctx.b.const_u32(0xFFFF);
-    let half = if ((mods.op_sel >> idx) & 1) != 0 {
-        ctx.b.shift_right_logical(raw, c16)
-    } else {
-        ctx.b.bitwise_and(raw, c_ffff)
-    };
-    let u16_ty = ctx.b.ty_u16();
-    let f16_ty = ctx.b.ty_f16();
-    let h_u16 = ctx.b.emit_val(u16_ty, InstFlags::NONE, Op::UConvert(half));
-    let mut val = ctx.b.bitcast(f16_ty, h_u16);
-    if ((mods.abs >> idx) & 1) != 0 {
-        val = ctx.b.glsl(f16_ty, GlslOp::FAbs, &[val], InstFlags::NONE);
-    }
-    if ((mods.neg >> idx) & 1) != 0 {
-        val = ctx.b.emit_val(f16_ty, InstFlags::NONE, Op::FNegate(val));
-    }
-    val
-}
-
-pub(crate) fn write_f16_lane(ctx: &mut LowerCtx<'_>, dst: Operand, mut val: ValueId, mods: ValuMods) {
-    let f16_ty = ctx.b.ty_f16();
-    let u16_ty = ctx.b.ty_u16();
-    let u32_ty = ctx.b.ty_u32();
-    if mods.clamp {
-        let c0 = ctx.b.const_f16_bits(0x0000);
-        let c1 = ctx.b.const_f16_bits(0x3C00);
-        val = ctx
-            .b
-            .glsl(f16_ty, GlslOp::FClamp, &[val, c0, c1], InstFlags::NO_CONTRACTION);
-    }
-    let h_u16 = ctx.b.bitcast(u16_ty, val);
-    let h_u32 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::UConvert(h_u16));
-    let old = ctx.read_op_u32(dst);
-    let merged = if (mods.op_sel & 0x8) != 0 {
-        let c_ffff = ctx.b.const_u32(0xFFFF);
-        let c16 = ctx.b.const_u32(16);
-        let lo = ctx.b.bitwise_and(old, c_ffff);
-        let hi = ctx.b.shift_left(h_u32, c16);
-        ctx.b.bitwise_or(lo, hi)
-    } else {
-        let c_hi = ctx.b.const_u32(0xFFFF_0000);
-        let hi = ctx.b.bitwise_and(old, c_hi);
-        ctx.b.bitwise_or(hi, h_u32)
-    };
-    ctx.write_op_u32(dst, merged);
 }
 
 /// Legacy RDNA2 `v_mul_legacy_f32`: `0 * anything (incl. Inf/NaN) = +0.0`.

@@ -386,6 +386,9 @@ fn lower_flat_global(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), C
     };
 
     let active = ctx.read_active();
+    if super::mem_vmem_ext::try_lower_flat_global_ext(ctx, inst, base_addr, active, glc_dlc)? {
+        return Ok(());
+    }
     match inst.opcode {
         Opcode::GlobalLoadDword
         | Opcode::GlobalLoadDwordx2
@@ -662,6 +665,18 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
             glc_dlc,
         };
         return lower_formatted_buffer(ctx, inst, &buf_ctx);
+    }
+
+    if super::mem_vmem_ext::try_lower_buffer_ext(
+        ctx,
+        inst,
+        base_addr,
+        off64,
+        total_bytes64,
+        act_buf,
+        glc_dlc,
+    )? {
+        return Ok(());
     }
 
     match inst.opcode {

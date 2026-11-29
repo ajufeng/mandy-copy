@@ -6,8 +6,7 @@ use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId, WaveSize};
 use super::LowerCtx;
 use super::valu_cmp::try_lower_vcmp;
 use super::valu_helpers::{
-    emit_fma_f32, emit_fmul_legacy_f32, read_f16_lane, read_valu_src_f32, read_valu_src_u32,
-    write_f16_lane, write_valu_dst_u32,
+    emit_fma_f32, emit_fmul_legacy_f32, read_valu_src_f32, read_valu_src_u32, write_valu_dst_u32,
 };
 use super::valu_int::try_lower_valu_int;
 use crate::error::CompileError;
@@ -27,6 +26,18 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         return Ok(());
     }
     if try_lower_valu_int(ctx, inst)? {
+        return Ok(());
+    }
+    if super::valu_f16::try_lower_valu_f16(ctx, inst, mods)? {
+        return Ok(());
+    }
+    if super::valu_packed::try_lower_valu_packed(ctx, inst, mods)? {
+        return Ok(());
+    }
+    if super::valu_f64::try_lower_valu_f64(ctx, inst, mods)? {
+        return Ok(());
+    }
+    if super::valu_ext::try_lower_valu_ext(ctx, inst, mods)? {
         return Ok(());
     }
 
@@ -409,42 +420,6 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let byte = ctx.b.bitwise_and(shifted, c_ff);
             let r = ctx.b.convert_u_to_f(f32_ty, byte);
             ctx.write_f32_mod(inst.dst, r, mods);
-            Ok(())
-        }
-
-        // --- Float16 Scalar VALU ---
-        Opcode::VAddF16 | Opcode::VSubF16 | Opcode::VMulF16 | Opcode::VMinF16 | Opcode::VMaxF16 => {
-            let a = read_f16_lane(ctx, inst.src[0], mods, 0);
-            let b = read_f16_lane(ctx, inst.src[1], mods, 1);
-            let r = match inst.opcode {
-                Opcode::VAddF16 => ctx.b.fadd_no_contraction(a, b),
-                Opcode::VSubF16 => ctx
-                    .b
-                    .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FSub(a, b)),
-                Opcode::VMulF16 => ctx.b.fmul_no_contraction(a, b),
-                Opcode::VMinF16 => {
-                    ctx.b
-                        .glsl(f16_ty, GlslOp::NMin, &[a, b], InstFlags::NO_CONTRACTION)
-                }
-                _ => ctx
-                    .b
-                    .glsl(f16_ty, GlslOp::NMax, &[a, b], InstFlags::NO_CONTRACTION),
-            };
-            write_f16_lane(ctx, inst.dst, r, mods);
-            Ok(())
-        }
-        Opcode::VFmaF16 | Opcode::VFmacF16 => {
-            let a = read_f16_lane(ctx, inst.src[0], mods, 0);
-            let b = read_f16_lane(ctx, inst.src[1], mods, 1);
-            let c = if inst.opcode == Opcode::VFmacF16 {
-                read_f16_lane(ctx, inst.dst, ValuMods::default(), 2)
-            } else {
-                read_f16_lane(ctx, inst.src[2], mods, 2)
-            };
-            let r = ctx
-                .b
-                .glsl(f16_ty, GlslOp::Fma, &[a, b, c], InstFlags::NO_CONTRACTION);
-            write_f16_lane(ctx, inst.dst, r, mods);
             Ok(())
         }
 

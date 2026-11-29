@@ -253,6 +253,7 @@ pub mod cap {
     pub const CULL_DISTANCE: u32 = 33;
     pub const SAMPLE_RATE_SHADING: u32 = 35;
     pub const INT8: u32 = 39;
+    pub const MIN_LOD: u32 = 42;
     pub const SAMPLED_1D: u32 = 43;
     pub const IMAGE_1D: u32 = 44;
     pub const SAMPLED_CUBE_ARRAY: u32 = 45;

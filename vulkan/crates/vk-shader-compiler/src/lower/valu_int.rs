@@ -475,6 +475,36 @@ pub(crate) fn try_lower_valu_int(
             let r = ctx.b.iadd(cnt, b);
             ctx.write_op_u32(inst.dst, r);
         }
+        Opcode::VMbcntLoU32B32 | Opcode::VMbcntHiU32B32 => {
+            let mask = read_s0(ctx);
+            let acc = read_s1(ctx);
+            let lane = ctx.wave.lane_id(&mut ctx.b, &mut ctx.wave_state);
+            let c0 = ctx.b.const_u32(0);
+            let c1 = ctx.b.const_u32(1);
+            let c31 = ctx.b.const_u32(31);
+            let c32 = ctx.b.const_u32(32);
+            let c_all = ctx.b.const_u32(u32::MAX);
+            let below_mask = if inst.opcode == Opcode::VMbcntLoU32B32 {
+                let inrange = ctx.b.uless_than(lane, c32);
+                let sh = ctx.b.bitwise_and(lane, c31);
+                let one_sh = ctx.b.shift_left(c1, sh);
+                let m1 = ctx.b.isub(one_sh, c1);
+                ctx.b.select(inrange, m1, c_all)
+            } else {
+                let rel = ctx.b.isub(lane, c32);
+                let inrange = ctx.b.uless_than(rel, c32);
+                let sh = ctx.b.bitwise_and(rel, c31);
+                let one_sh = ctx.b.shift_left(c1, sh);
+                let m1 = ctx.b.isub(one_sh, c1);
+                let hi_mask = ctx.b.select(inrange, m1, c0);
+                let lt32 = ctx.b.uless_than(lane, c32);
+                ctx.b.select(lt32, c0, hi_mask)
+            };
+            let masked = ctx.b.bitwise_and(mask, below_mask);
+            let cnt = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::BitCount(masked));
+            let r = ctx.b.iadd(cnt, acc);
+            write_valu_dst_u32(ctx, inst, r);
+        }
         Opcode::VFfblB32 => {
             let a = read_s0(ctx);
             let r = ctx.b.glsl(u32_ty, GlslOp::FindILsb, &[a], InstFlags::NONE);

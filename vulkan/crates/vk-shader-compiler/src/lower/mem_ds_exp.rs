@@ -35,6 +35,9 @@ pub(crate) fn lower_ds(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(),
     }
 
     let off16 = inst.src[3].imm_i32().unwrap_or(0) as u16;
+    if super::mem_ds_ext::try_lower_ds_ext(ctx, inst, off16)? {
+        return Ok(());
+    }
     let c2 = ctx.b.const_u32(2);
 
     match inst.opcode {
@@ -228,7 +231,7 @@ pub(crate) fn lower_ds(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(),
 }
 
 /// Unconditional OOB-guarded LDS read (`dword_idx < lds_bound_dwords`, OOB -> `0`).
-fn lds_read_u32(ctx: &mut LowerCtx<'_>, dword_idx: ValueId, pc: u32) -> Result<ValueId, CompileError> {
+pub(crate) fn lds_read_u32(ctx: &mut LowerCtx<'_>, dword_idx: ValueId, pc: u32) -> Result<ValueId, CompileError> {
     let lds = ctx.abi.lds_var.ok_or_else(|| CompileError::Lowering {
         pc,
         detail: "LDS read in shader without Workgroup LDS".to_string(),
@@ -262,7 +265,7 @@ fn lds_read_u32(ctx: &mut LowerCtx<'_>, dword_idx: ValueId, pc: u32) -> Result<V
 }
 
 /// Unconditional OOB-guarded LDS write (`dword_idx < lds_bound_dwords`, OOB dropped cleanly).
-fn lds_write_u32(
+pub(crate) fn lds_write_u32(
     ctx: &mut LowerCtx<'_>,
     dword_idx: ValueId,
     val: ValueId,
