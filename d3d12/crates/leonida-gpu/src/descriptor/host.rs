@@ -3545,10 +3545,9 @@ impl HostHeap {
         if self.structure_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
             let limit = self.count.saturating_add(self.dynamic);
             let floor = self.title_count.max(self.count);
-            if runs
-                .iter()
-                .any(|&(first, n)| n > 0 && first >= floor && first < limit)
-            {
+            if runs.iter().any(|&(first, n)| {
+                n > 0 && first >= self.count && first < limit && first.saturating_add(n) > floor
+            }) {
                 let mut map = self.structures.lock().unwrap_or_else(|e| e.into_inner());
                 let before = map.len();
                 map.retain(|&slot, _| {
@@ -7652,6 +7651,37 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             0
         );
         assert!(heap.structure_addresses().is_empty());
+
+        // 6. On a capped view heap (`count < title_count < limit`), freeing a
+        // dynamic run that straddles `title_count` evicts dynamic structure slots
+        // at/above `title_count` while preserving capped title slots below it.
+        let capped =
+            HostHeap::new(false, leonida_shader::emit::view_heap_limit() - 16).unwrap();
+        assert!(capped.count < capped.title_count);
+        assert!(capped.title_count < capped.count + capped.dynamic);
+        let title_hi = capped.title_count - 2;
+        capped.write_address(title_hi, tlas_a);
+        capped.note_structure(title_hi, Some(&as_srv));
+        capped.next.lock().unwrap_or_else(|e| e.into_inner()).0 =
+            capped.title_count - capped.count - 4;
+        let straddle = capped.dynamic_locked(12).unwrap();
+        assert_eq!(straddle, capped.title_count - 4);
+        capped.make_at(capped.title_count + 3, &as_placed);
+        let mut capped_addrs = capped.structure_addresses();
+        capped_addrs.sort_unstable();
+        assert_eq!(capped_addrs, vec![tlas_b, tlas_a]);
+        capped.release_many(&[(straddle, 12)]);
+        assert_eq!(
+            capped.structure_count.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(capped.structure_addresses(), vec![tlas_a]);
+        capped.clear_structure(title_hi);
+        assert_eq!(
+            capped.structure_count.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(capped.structure_addresses().is_empty());
     }
 }
 
