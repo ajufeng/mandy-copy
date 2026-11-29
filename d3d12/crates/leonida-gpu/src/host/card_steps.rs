@@ -1190,6 +1190,9 @@ static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 #[cfg(feature = "diagnostics")]
 fn noted(ops: &[Op]) {
+    if super::compact_frame_log() {
+        return;
+    }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Default::default);
     for op in ops {

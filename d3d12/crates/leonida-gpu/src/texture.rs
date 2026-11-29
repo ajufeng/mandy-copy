@@ -264,7 +264,7 @@ pub(crate) fn alias_counting() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn alias_source_moved(texture: &ID3D12Resource, wanted: u32) {
     use windows::core::Interface;
-    if wanted & WRITTEN_STATES == 0 || !alias_counting() {
+    if wanted & WRITTEN_STATES == 0 || !alias_counting() || crate::host::compact_frame_log() {
         return;
     }
     if let Some(map) = ALIAS_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -290,7 +290,7 @@ fn alias_counted(placed: This, from: &ID3D12Resource, through: &Through, new_sou
     };
     ALIAS_COUNTS[0].fetch_add(1, Relaxed);
     ALIAS_COUNTS[kind].fetch_add(1, Relaxed);
-    if kind == 1 || !alias_counting() {
+    if kind == 1 || !alias_counting() || crate::host::compact_frame_log() {
         return;
     }
     let source = from.as_raw() as usize;

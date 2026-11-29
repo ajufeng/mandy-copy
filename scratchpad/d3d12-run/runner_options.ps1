@@ -1,7 +1,7 @@
 $unattendedPaths = 'LEONIDA_CAPTURE', 'LEONIDA_RECORD', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
 $unattendedExperimentToggles = @(
     'LEONIDA_BATCH_KEPT', 'LEONIDA_STREAM_FRONT', 'LEONIDA_WIDE_HALF', 'LEONIDA_NULL_VIEW_SOURCE',
-    'LEONIDA_INDEX_HEAP_SPANS'
+    'LEONIDA_INDEX_HEAP_SPANS', 'LEONIDA_COMPACT_FRAME_LOG'
 )
 $unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_AB', 'LEONIDA_KBM') + $unattendedExperimentToggles + $unattendedPaths
 # Scalar entries written by the D3D12 F1 menu. Review new entries for storage effects before adding them.

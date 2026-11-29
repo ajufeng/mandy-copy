@@ -23,6 +23,7 @@ leonida-lua.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
+leonida-core = { workspace = true, features = ["diagnostics"] }
 tempfile.workspace = true
 
 [features]

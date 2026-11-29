@@ -195,6 +195,9 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -217,6 +220,9 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
@@ -248,6 +254,9 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     };
     add(n, 1);
     add(t, us);
+    if crate::host::compact_frame_log() {
+        return;
+    }
     // Every submission is named (some forty a frame): the same lists run
     // every frame, and the eight longest waits of a line were one list
     // eight times.
@@ -293,6 +302,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -301,6 +313,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -1088,6 +1103,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
+    if crate::host::compact_frame_log() {
+        return;
+    }
     OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
     let (unsent, calls) = (unsent + ns, calls + 1);
@@ -1113,6 +1131,9 @@ pub(crate) fn submission_begins() {
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let (user, kernel) = thread_times();
     ENTERED.with(|e| e.set((user, kernel)));
     let ours = OURS.with(|o| o.replace(0));
@@ -1132,6 +1153,9 @@ pub(crate) fn submission_ends(lock: u64) {
     let now = now_us();
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
+    if crate::host::compact_frame_log() {
+        return;
+    }
     let (user, kernel) = thread_times();
     let (u, k) = ENTERED.with(|e| e.get());
     LEFT.with(|l| l.set(Some((now, user, kernel))));
@@ -1171,6 +1195,13 @@ pub(crate) fn presented() {
     PRESENTED_AT.store(now_us(), Relaxed);
     RECORDED_SINCE.store(false, Relaxed);
     SUBMITTED_SINCE.store(false, Relaxed);
+}
+
+/// Preserve the panel's counter window when no detailed report consumes it.
+pub(crate) fn reset_counters() {
+    for i in 0..COUNTERS {
+        taken(i);
+    }
 }
 
 fn page_faults() -> u64 {

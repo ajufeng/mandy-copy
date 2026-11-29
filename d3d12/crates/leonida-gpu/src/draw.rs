@@ -5810,7 +5810,7 @@ impl State {
             }
         } else {
             #[cfg(feature = "diagnostics")]
-            if self.batch.is_some() && batch_why() {
+            if self.batch.is_some() && batch_why() && !crate::host::compact_frame_log() {
                 BATCH_WHY[2].fetch_add(1, Ordering::Relaxed);
                 let why = if self.views_untold {
                     "a table its bind did not go through"
@@ -5949,6 +5949,7 @@ impl State {
                     BATCH_WHY[4].fetch_add(1, Ordering::Relaxed);
                 }
                 if (stale || b.wrote)
+                    && !crate::host::compact_frame_log()
                     && let Some((_, bytes, writer)) = list.batch_writer_of(arguments, len)
                 {
                     let reader = crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.clone());

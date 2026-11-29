@@ -405,7 +405,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
-    {
+    if !crate::host::compact_frame_log() {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
     }
@@ -502,7 +502,7 @@ static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std:
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// With the frame line: what port #2 did per frame over `frames`.
-pub(crate) fn line(frames: f64) {
+pub(crate) fn line(frames: f64, detailed: bool) {
     if !wanted() {
         return;
     }
@@ -513,6 +513,9 @@ pub(crate) fn line(frames: f64) {
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
+    if !detailed {
+        return;
+    }
     if IMAGE[2].load(Relaxed) == 0 {
         tracing::info!("renderer port 2 (LEONIDA_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
         return;

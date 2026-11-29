@@ -3838,7 +3838,7 @@ static WIDE_WRITES: Mutex<Option<std::collections::HashMap<(usize, usize, usize)
 /// raw address (1).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
-    if len < 1 << 20 {
+    if len < 1 << 20 || compact_frame_log() {
         return;
     }
     let mut all = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
@@ -3860,6 +3860,9 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
 
 #[cfg(feature = "diagnostics")]
 fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) {
+    if compact_frame_log() {
+        return;
+    }
     let i = written.partition_point(|r| r.1 <= at);
     let (from, to) = written.get(i).copied().unwrap_or((0, 0));
     let mut blamed = BLAMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3870,13 +3873,17 @@ fn blame(kind: &'static str, written: &[(usize, usize)], at: usize, len: usize) 
 /// Why [`card_steps`] left the submission to the wait that comes next.
 #[cfg(feature = "diagnostics")]
 fn refused(why: &'static str) {
-    *BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, why);
+    if !compact_frame_log() {
+        *BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, why);
+    }
 }
 
 /// The wait that comes next is for these ranges ([`stale_under_flights`]).
 #[cfg(feature = "diagnostics")]
 fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
-    if let Some((shadow, from, _)) = stale.first() {
+    if !compact_frame_log()
+        && let Some((shadow, from, _)) = stale.first()
+    {
         let (start, len) = shadow.span();
         let key = ("title memory changed under shader writes", crate::shadow::stale_why(), 0, start as usize, len as usize);
         BLAMED.lock().unwrap_or_else(|e| e.into_inner()).0 = Some((key, *from));
@@ -3887,6 +3894,9 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
+    if compact_frame_log() {
+        return;
+    }
     let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
@@ -11555,6 +11565,12 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Fixed for the process so detailed meter collectors can skip their report-only work too.
+pub(crate) fn compact_frame_log() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| std::env::var_os("LEONIDA_COMPACT_FRAME_LOG").is_some_and(|v| v == "1"))
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -11588,8 +11604,8 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    /// Counts a presented frame and returns the new caption's figures when due.
+    fn report_presented_frame(&mut self) -> Option<(f64, f64, f64)> {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "leonida_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -11601,7 +11617,7 @@ impl Meter {
         }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
-            return;
+            return None;
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -11610,6 +11626,41 @@ impl Meter {
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        if compact_frame_log() {
+            self.compact_report(frames, fps, ms, draws);
+        } else {
+            self.detailed_report(frames, fps, ms, draws);
+        }
+        Some((fps, ms, draws))
+    }
+
+    fn compact_report(&mut self, frames: f64, fps: f64, ms: f64, draws: f64) {
+        let dropped = crate::draw::take_dropped() as f64 / frames;
+        let indirect = crate::list::take_indirect() as f64 / frames;
+        // The diagnostic panel samples these before the meter, just as it does in detailed mode.
+        for counter in CARD_CLOCK_US
+            .iter()
+            .chain(&PREPARING)
+            .chain(&COPY_BACK)
+            .chain(&crate::shadow::CARD_STATS)
+        {
+            counter.swap(0, Ordering::Relaxed);
+        }
+        crate::port_descriptors::line(frames, false);
+        #[cfg(feature = "diagnostics")]
+        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            self.logged = std::time::Instant::now();
+            crate::copystat::reset_counters();
+            self.copy_stats_frames = 0;
+        }
+        tracing::info!(
+            "{fps:.1} fps, {ms:.1} ms/frame, {draws:.0} draws/frame, \
+             dropped {dropped:.0} recorded draws or dispatches and {indirect:.0} indirect ({} pipelines being made)",
+            crate::pipeline::making(),
+        );
+    }
+
+    fn detailed_report(&mut self, frames: f64, fps: f64, ms: f64, draws: f64) {
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -11643,7 +11694,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::draw::list_alias_line(frames);
         crate::descriptor::sync_line(frames);
-        crate::port_descriptors::line(frames);
+        crate::port_descriptors::line(frames, true);
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
@@ -11876,6 +11927,12 @@ impl Meter {
                 }
             }
         }
+    }
+
+    fn frame(&mut self, hwnd: HWND) {
+        let Some((fps, ms, draws)) = self.report_presented_frame() else {
+            return;
+        };
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -11916,6 +11973,112 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod frame_meter_tests {
+    use super::*;
+    use std::io::{Read, Seek};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "LEONIDA_TEST_FRAME_METER_CHILD";
+    const REPORTS: usize = 20;
+    const PRESENTS_PER_REPORT: usize = 12;
+
+    #[test]
+    fn frame_meter_preserves_presents_and_reduces_periodic_output() {
+        if std::env::var_os(CHILD).is_some() {
+            synthetic_presents();
+            return;
+        }
+        for compact in [false, true] {
+            let mut stderr = tempfile::tempfile().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("LEONIDA_") {
+                    child.env_remove(key);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "host::frame_meter_tests::frame_meter_preserves_presents_and_reduces_periodic_output",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("NO_COLOR", "1")
+                .env("LEONIDA_LOG", "info,leonida_gpu::frame=debug")
+                .env("LEONIDA_COMPACT_FRAME_LOG", if compact { "1" } else { "0" })
+                .stderr(Stdio::from(stderr.try_clone().unwrap()))
+                .output()
+                .unwrap();
+            let mut log = String::new();
+            stderr.rewind().unwrap();
+            stderr.read_to_string(&mut log).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}\n{log}");
+            assert!(stdout.contains("synthetic reports"), "{stdout}");
+            let count = |message: &str| log.lines().filter(|line| line.contains(message)).count();
+            assert_eq!(count("leonida_gpu::frame: present token="), REPORTS * PRESENTS_PER_REPORT);
+            assert_eq!(count(" fps, "), if compact { REPORTS } else { REPORTS / 5 });
+            assert_eq!(count("indirect mesh dispatches:"), if compact { 0 } else { REPORTS });
+            assert_eq!(count("recording per frame ("), if compact { 0 } else { REPORTS / 5 });
+            assert_eq!(count("  copied whole (memory not watched):"), if compact { 0 } else { REPORTS / 5 });
+            assert_eq!(count("synthetic warning"), 1);
+            assert_eq!(count("synthetic error"), 1);
+            eprintln!(
+                "compact={compact}: {} events, {} bytes\n{stdout}",
+                log.lines().count(),
+                log.len(),
+            );
+        }
+    }
+
+    fn synthetic_presents() {
+        // The live path already has a device. Leave it absent for this CPU-only exercise.
+        assert!(HOST.set(None).is_ok());
+        leonida_core::logging::init("info");
+        let mut meter = Meter::new();
+        let mut took = Vec::new();
+        for report in 1..=REPORTS {
+            crate::copystat::whole(4096, 4096, 10);
+            let mut named = false;
+            crate::copystat::card_waited(20, || {
+                named = true;
+                String::from("synthetic work")
+            });
+            assert_eq!(named, !compact_frame_log());
+            for _ in 1..PRESENTS_PER_REPORT {
+                assert!(meter.report_presented_frame().is_none());
+            }
+            let detailed_due = report % 5 == 0;
+            meter.since = Instant::now() - Duration::from_secs(1);
+            meter.logged = Instant::now() - Duration::from_secs(if detailed_due { 5 } else { 0 });
+            let began = Instant::now();
+            let (fps, _ms, draws) = meter.report_presented_frame().unwrap();
+            took.push((detailed_due, began.elapsed().as_micros()));
+            assert_eq!(METER_FPS_TENTHS.load(Ordering::Relaxed), (fps * 10.0).round() as u32);
+            assert_eq!(draws, 0.0);
+            assert_eq!(
+                crate::copystat::peek(crate::copystat::C::Frames),
+                (report % 5 * PRESENTS_PER_REPORT) as u64
+            );
+        }
+        tracing::warn!("synthetic warning");
+        tracing::error!("synthetic error");
+        let median = |detailed_due| {
+            let mut durations: Vec<_> =
+                took.iter().filter_map(|&(due, us)| (due == detailed_due).then_some(us)).collect();
+            durations.sort_unstable();
+            durations[durations.len() / 2]
+        };
+        println!(
+            "synthetic reports median: ordinary {} us, five-second {} us",
+            median(false),
+            median(true)
+        );
     }
 }
 

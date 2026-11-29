@@ -74,6 +74,9 @@ fn thread_name() -> String {
 /// A buffer of `kind` and `size` bytes was made since `began`, for the line
 /// of the source `at`; `pooled`: from a block.
 pub(crate) fn made(kind: usize, size: u64, pooled: bool, began: Instant, at: &'static Location<'static>) {
+    if super::compact_frame_log() {
+        return;
+    }
     let us = began.elapsed().as_micros() as u64;
     let who = WHO.with(Cell::get);
     let name = (who == usize::MAX).then(thread_name);

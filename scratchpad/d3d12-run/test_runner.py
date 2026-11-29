@@ -166,6 +166,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_rejects_invalid_renderer_experiment_options(self):
         invalid = {
+            "LEONIDA_COMPACT_FRAME_LOG": ("true", "01", "2", 1),
             "LEONIDA_BATCH_KEPT": ("true", "01", 1),
             "LEONIDA_STREAM_FRONT": ("true", "01", 1),
             "LEONIDA_WIDE_HALF": ("true", "01", 1),
@@ -193,6 +194,21 @@ class RunnerTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"Unattended option {option}", result.stderr)
                     self.assertFalse((self.attempt / "space.json").exists())
+
+    def test_compact_frame_log_is_fixed_only(self):
+        option = "LEONIDA_COMPACT_FRAME_LOG"
+        for value in ("0", "1"):
+            with self.subTest(value=value):
+                options = {option: value}
+                self.options(options)
+                result = self.call_preflight()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("effective-options.json"), options)
+                self.assertEqual(self.read("space.json")["estimates"], [])
+        self.options({"LEONIDA_AB": f"30,{option}"})
+        result = self.call_preflight()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unattended option LEONIDA_AB", result.stderr)
 
     def test_validates_saved_renderer_experiment_options(self):
         self.options({"LEONIDA_LOG": "info"})
