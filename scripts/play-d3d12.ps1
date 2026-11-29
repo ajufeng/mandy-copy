@@ -27,6 +27,7 @@
 # -Fullscreen    the game's window borderless over its whole monitor (Alt+Enter switches while it runs)
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
+# -FidelityFxDir  the folder containing AMD's two signed DLLs, if they are installed elsewhere
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
@@ -57,6 +58,7 @@ param(
     [switch]$MotionBlur,
     [switch]$Fullscreen,
     [switch]$FsrFrameGen,
+    [string]$FidelityFxDir = '',
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
@@ -102,6 +104,7 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
+if ($FidelityFxDir) { $launch.FidelityFxDir = $FidelityFxDir }
 foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'Fullscreen', 'FsrFrameGen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }

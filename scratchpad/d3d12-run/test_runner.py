@@ -244,6 +244,49 @@ class RunnerTests(unittest.TestCase):
                     self.assertIn(error, result.stderr)
                     self.assertFalse((self.attempt / "space.json").exists())
 
+    def test_presentation_switches_forward_fixed_options_with_no_frame_gen(self):
+        fixture = self.scripts / "presentation recipe.ps1"
+        fixture.write_text(
+            'param($OptionsPath, $Worktree)\n'
+            "$ErrorActionPreference = 'Stop'\n"
+            ". (Join-Path $PSScriptRoot 'runner_options.ps1')\n"
+            '$options = Read-UnattendedOptions $OptionsPath\n'
+            '$launch = @{NoFrameGen=$true; More=$options}\n'
+            'Add-UnattendedPresentationOptions $launch $options $Worktree\n'
+            '$launch | ConvertTo-Json -Depth 3\n',
+            encoding="utf-8", newline="\n",
+        )
+        enabled = {"LEONIDA_FSR_FRAMEGEN": "1", "LEONIDA_FULLSCREEN": "1"}
+        disabled = {"LEONIDA_FSR_FRAMEGEN": "0", "LEONIDA_FULLSCREEN": "0"}
+        for options in ({}, disabled, enabled):
+            with self.subTest(options=options):
+                self.options(options)
+                result = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                        str(fixture), str(self.attempt / "options.json"), str(self.source),
+                    ],
+                    cwd=self.root, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = {"NoFrameGen": True, "More": options}
+                if options == enabled:
+                    expected.update(
+                        FsrFrameGen=True, Fullscreen=True,
+                        FidelityFxDir=str(self.source / "d3d12/target/diag/fidelityfx"),
+                    )
+                self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_presentation_switches_reject_invalid_fixed_values_and_a_b(self):
+        for option in ("LEONIDA_FSR_FRAMEGEN", "LEONIDA_FULLSCREEN"):
+            for options in ({option: "2"}, {"LEONIDA_AB": f"30,{option}"}):
+                with self.subTest(options=options):
+                    self.options(options)
+                    result = self.call_preflight()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Unattended option {next(iter(options))}", result.stderr)
+                    self.assertFalse((self.attempt / "space.json").exists())
+
     def test_validates_saved_renderer_experiment_options(self):
         self.options({"LEONIDA_LOG": "info"})
         menu = self.source / "d3d12/leonida-settings.txt"

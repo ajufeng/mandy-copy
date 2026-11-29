@@ -74,6 +74,7 @@ try {
     if ($Profile -eq 'S') { $launch.SeriesS = $true }
     if (-not $Generated) { $launch.NoFrameGen = $true }
     if ($NoPrecompile) { $launch.NoPrecompile = $true }
+    Add-UnattendedPresentationOptions $launch $options $Worktree
     $launch | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$dir\recipe.json"
     Get-Process cargo,rustc,cmake,cl,link -ErrorAction SilentlyContinue |
         Select-Object Id,Name,Path | ConvertTo-Json | Set-Content -LiteralPath "$dir\builds-at-launch.json"
