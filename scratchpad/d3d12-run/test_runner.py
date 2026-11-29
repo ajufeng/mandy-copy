@@ -224,6 +224,34 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(self.read("effective-options.json"), options)
                 self.assertEqual(self.read("space.json")["estimates"], [])
 
+    def test_accepts_fixed_page_write_modes(self):
+        for value in ("0", "1", "slots", "guards", "all"):
+            with self.subTest(value=value):
+                options = {"LEONIDA_PAGE_WRITES": value}
+                self.options(options)
+                result = self.call_preflight()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("effective-options.json"), options)
+                self.assertEqual(self.read("space.json")["estimates"], [])
+
+    def test_rejects_invalid_page_write_modes_and_a_b(self):
+        cases = (
+            ({"LEONIDA_PAGE_WRITES": "2"}, "", "Unattended option LEONIDA_PAGE_WRITES needs 0, 1, slots, guards, or all"),
+            ({"LEONIDA_PAGE_WRITES": "ALL"}, "", "Unattended option LEONIDA_PAGE_WRITES needs 0, 1, slots, guards, or all"),
+            ({"LEONIDA_PAGE_WRITES": 1}, "", "Unattended option LEONIDA_PAGE_WRITES needs a nonempty string"),
+            ({"LEONIDA_AB": "30,LEONIDA_PAGE_WRITES"}, "", "Unattended option LEONIDA_AB"),
+            ({}, "LEONIDA_PAGE_WRITES=2\n", "Saved menu setting LEONIDA_PAGE_WRITES needs 0, 1, slots, guards, or all"),
+        )
+        menu = self.source / "d3d12/leonida-settings.txt"
+        for options, contents, error in cases:
+            with self.subTest(options=options, menu=contents):
+                self.options(options)
+                menu.write_text(contents, encoding="utf-8", newline="\n")
+                result = self.call_preflight()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse((self.attempt / "space.json").exists())
+
     def test_rejects_invalid_write_watch_guard_options(self):
         menu = self.source / "d3d12/leonida-settings.txt"
         for option in ("LEONIDA_PORT_GUARD", "LEONIDA_PORT_GUARD_PLAN"):

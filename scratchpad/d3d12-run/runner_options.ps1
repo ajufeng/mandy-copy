@@ -4,7 +4,7 @@ $unattendedExperimentToggles = @(
     'LEONIDA_INDEX_HEAP_SPANS', 'LEONIDA_COMPACT_FRAME_LOG', 'LEONIDA_PORT_GUARD', 'LEONIDA_PORT_GUARD_PLAN',
     'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FULLSCREEN'
 )
-$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_AB', 'LEONIDA_KBM') + $unattendedExperimentToggles + $unattendedPaths
+$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_AB', 'LEONIDA_KBM', 'LEONIDA_PAGE_WRITES') + $unattendedExperimentToggles + $unattendedPaths
 # Scalar entries written by the D3D12 F1 menu. Review new entries for storage effects before adding them.
 $unattendedMenuScalars = @(
     'LEONIDA_UPSCALE', 'LEONIDA_RENDER_SCALE', 'LEONIDA_FRAME_GEN', 'LEONIDA_ASPECT', 'LEONIDA_PRESENT_SCALE',
@@ -33,6 +33,9 @@ function Assert-UnattendedScalarValue([string]$Name, [string]$Value, [string]$So
     }
     if ($Name -in $unattendedExperimentToggles -and $Value -cnotmatch '\A[01]\z') {
         throw "$Source $Name needs 0 or 1."
+    }
+    if ($Name -eq 'LEONIDA_PAGE_WRITES' -and $Value -cnotmatch '\A(?:0|1|slots|guards|all)\z') {
+        throw "$Source $Name needs 0, 1, slots, guards, or all."
     }
     if ($Name -eq 'LEONIDA_AB') {
         # The renderer needs more than one second per phase. Pairs put the planner on bit 0.
