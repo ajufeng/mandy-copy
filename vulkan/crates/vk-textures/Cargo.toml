@@ -1,0 +1,23 @@
+[package]
+name = "vk-textures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vk-backend.workspace = true
+vk-cmd-ir.workspace = true
+vk-memory.workspace = true
+vk-scheduler.workspace = true
