@@ -375,7 +375,6 @@ dependencies = [
  "rustc-hash",
  "smallvec",
  "thiserror",
- "vk-rdna-decode",
 ]
 
 [[package]]

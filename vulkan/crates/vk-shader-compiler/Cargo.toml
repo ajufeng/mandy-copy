@@ -1,0 +1,22 @@
+[package]
+name = "vk-shader-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vk-rdna-decode.workspace = true
+vk-spv-emit.workspace = true
+vk-spv-ir.workspace = true
+
+[dev-dependencies]
+vk-spv-interp.workspace = true

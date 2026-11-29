@@ -5,6 +5,7 @@ members = [
     "crates/vk-spv-ir",
     "crates/vk-spv-emit",
     "crates/vk-spv-interp",
+    "crates/vk-shader-compiler",
     "crates/vk-memory",
     "crates/vk-cmd-ir",
     "crates/vk-backend",
@@ -23,6 +24,8 @@ publish = false
 vk-rdna-decode = { path = "crates/vk-rdna-decode" }
 vk-spv-ir = { path = "crates/vk-spv-ir" }
 vk-spv-emit = { path = "crates/vk-spv-emit" }
+vk-spv-interp = { path = "crates/vk-spv-interp" }
+vk-shader-compiler = { path = "crates/vk-shader-compiler" }
 vk-memory = { path = "crates/vk-memory" }
 vk-cmd-ir = { path = "crates/vk-cmd-ir" }
 vk-backend = { path = "crates/vk-backend" }
