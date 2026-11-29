@@ -118,9 +118,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("Put saved menu output LEONIDA_RECORD in options.json", result.stderr)
 
     def test_accepts_renderer_experiment_options_without_budgeting_paths(self):
-        for mode, seconds in (("0", 2), ("1", 600)):
-            with self.subTest(mode=mode, seconds=seconds):
-                options = {"LEONIDA_BATCH_KEPT": mode, "LEONIDA_AB": f"{seconds},LEONIDA_BATCH_KEPT"}
+        for switch, mode, seconds in (("LEONIDA_BATCH_KEPT", "0", 2), ("LEONIDA_STREAM_FRONT", "1", 600)):
+            with self.subTest(switch=switch, mode=mode, seconds=seconds):
+                options = {switch: mode, "LEONIDA_AB": f"{seconds},{switch}"}
                 self.options(options)
                 result = self.call_preflight()
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -130,10 +130,12 @@ class RunnerTests(unittest.TestCase):
     def test_rejects_invalid_renderer_experiment_options(self):
         invalid = {
             "LEONIDA_BATCH_KEPT": ("true", "01", 1),
+            "LEONIDA_STREAM_FRONT": ("true", "01", 1),
             "LEONIDA_AB": (
                 "0,LEONIDA_BATCH_KEPT", "1,LEONIDA_BATCH_KEPT", "601,LEONIDA_BATCH_KEPT",
                 "2.0,LEONIDA_BATCH_KEPT", "inf,LEONIDA_BATCH_KEPT", "2,LEONIDA_MEMORY_DUMP",
                 "2,leonida_batch_kept", "2,LEONIDA_BATCH_KEPT,LEONIDA_MEMORY_DUMP", "2,LEONIDA_BATCH_KEPT\n",
+                "2,leonida_stream_front", "2,LEONIDA_BATCH_KEPT,LEONIDA_STREAM_FRONT",
             ),
         }
         for option, values in invalid.items():

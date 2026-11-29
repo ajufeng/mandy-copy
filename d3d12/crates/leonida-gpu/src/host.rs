@@ -5036,6 +5036,7 @@ mod card_steps;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
+mod front;
 #[cfg(feature = "diagnostics")]
 mod panel;
 // Leonida: the F1 settings menu and the frame-rate line, in every build.
@@ -9729,9 +9730,10 @@ mod address_hash_tests {
 /// copy at a time: nanoseconds, and how many. Ahead of all that: the wait for
 /// the submission lock, the steps done on the card planned ([`card_steps`]),
 /// the flights waited for, the heaps' records and what is swept; and, at the
-/// end, the wait for the heaps' records.
+/// end, the wait for the heaps' records. Of the lists' steps, planning front
+/// refreshes has its own counter.
 #[cfg(feature = "diagnostics")]
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
@@ -9775,7 +9777,7 @@ fn split_line(frames: f64) {
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (LEONIDA_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (LEONIDA_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (LEONIDA_ASK_EARLY). Planning front refreshes {:.1} ms",
         ms[0],
         ms[8],
         ms[1],
@@ -9799,6 +9801,7 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+        ms[16],
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -9992,6 +9995,18 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("LEONIDA_REFRESH_FRONT")))
 }
 
+/// Folds the serial front refresh plan directly from the lists while
+/// `LEONIDA_STREAM_FRONT=1` is set, or by turns with `LEONIDA_AB`.
+fn stream_front() -> bool {
+    const SWITCH: &str = "LEONIDA_STREAM_FRONT";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(SWITCH))
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -10163,7 +10178,20 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{Touch, fold_touches, front::FrontPlan, front_spans, join_keys};
+
+    fn streamed(steps: impl IntoIterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
+        let mut front = FrontPlan::new();
+        for step in steps {
+            match step {
+                Touch::Refresh(key, from, to) => front.refresh(key, from, to, || key),
+                Touch::Write(key) => front.write(key),
+                Touch::Part => front.next_part(),
+                Touch::Title | Touch::Nothing => {}
+            }
+        }
+        front.into_spans().collect()
+    }
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -10202,14 +10230,51 @@ mod front_tests {
                 }
                 folds.push(fold_touches(mine.into_iter()));
             }
-            let want = front_spans(whole.into_iter());
+            let want = front_spans(whole.iter().copied());
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
+            assert_eq!(streamed(whole.iter().copied()), want, "parts {parts:?}");
+
+            // The serial planner includes the endpoints of empty ranges in
+            // the min/max. The parallel planner has its own rules per list.
+            for touch in &mut whole {
+                if let Touch::Refresh(_, from, to) = touch
+                    && next(3) == 0
+                {
+                    *to = *from;
+                }
+            }
+            let got = streamed(whole.iter().copied());
+            assert_eq!(got, front_spans(whole.into_iter()), "parts with empty ranges {parts:?}");
         }
+    }
+
+    #[test]
+    fn first_touch_orders_copies_and_eligible_refreshes_resolve_them_once() {
+        let mut front = FrontPlan::new();
+        let mut resolved = Vec::new();
+        front.write(1);
+        front.refresh(1, 0, 100, || panic!("a write in this part defers the refresh"));
+        front.refresh(2, 10, 20, || {
+            resolved.push(2);
+            2
+        });
+        front.refresh(2, 10, 20, || panic!("duplicate refresh resolves the same copy"));
+        front.refresh(3, 90, 90, || 3);
+        front.next_part();
+        front.refresh(1, 20, 20, || {
+            resolved.push(1);
+            1
+        });
+        front.refresh(1, 40, 40, || panic!("the first empty refresh resolved the copy"));
+        front.refresh(2, 40, 40, || panic!("a later part uses the same copy"));
+        assert_eq!(resolved, [2, 1]);
+        assert_eq!(front.into_spans().collect::<Vec<_>>(), [(1, 20, 40), (2, 10, 40)]);
     }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
+#[cfg_attr(test, derive(Clone, Copy))]
 enum Touch {
     /// A refresh of a copy (by address), from, to.
     Refresh(usize, usize, usize),
@@ -10497,14 +10562,31 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
+        let spans = self.plan_front(runs, parts, &mut due, &mut planning);
+        #[cfg(feature = "diagnostics")]
+        SPLIT[16].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.refresh_spans(spans, due, planning);
+    }
+
+    fn plan_front(
+        &mut self,
+        runs: &[&HostList],
+        parts: &[usize],
+        due: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+        planning: &mut crate::timeline::Span,
+    ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
         // Renderer port #6: each list's part made on the threads beside, and
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
-        if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
+        if crate::watch::port_guard_plan()
+            && runs.len() >= 2
+            && runs.iter().map(|list| list.deferred().copies.len()).sum::<usize>() >= WIDE_PLAN_STEPS
+        {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
@@ -10534,9 +10616,32 @@ impl Batch {
                     }
                 }
             }
-            let spans = join_fronts(&fronts, parts);
-            self.refresh_spans(spans, due, planning);
-            return;
+            return join_fronts(&fronts, parts);
+        }
+        if stream_front() {
+            let mut front = front::FrontPlan::new();
+            let textures = wide_textures();
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    front.next_part();
+                }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            front.refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len, || shadow.clone());
+                        }
+                        Step::GpuWrite(shadow, ..) => front.write(std::sync::Arc::as_ptr(shadow) as usize),
+                        Step::Texture(staging) if textures => {
+                            if self.texture_due(staging) {
+                                due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            planning.next("refreshes in front: the spans");
+            return front.into_spans().collect();
         }
         if self.kept {
             // The copies refreshed, by address: as the submission's one asking
@@ -10567,12 +10672,10 @@ impl Batch {
             }
             planning.next("refreshes in front: the spans");
             let found = front_spans(self.touches.drain(..));
-            let spans: Vec<_> = found
+            return found
                 .into_iter()
                 .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
                 .collect();
-            self.refresh_spans(spans, due, planning);
-            return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
@@ -10602,11 +10705,10 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        front_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
-            .collect();
-        self.refresh_spans(spans, due, planning);
+            .collect()
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
