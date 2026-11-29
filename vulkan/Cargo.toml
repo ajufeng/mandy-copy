@@ -16,8 +16,13 @@ members = [
     "crates/vk-replay",
     "crates/vk-os-pal",
     "crates/vk-d3d12x",
+    "crates/vk-diag",
+    "crates/vk-linux-loader",
+    "crates/vk-linux-hle",
+    "crates/vk-hle-bridge",
     "apps/vk-spv-cli",
     "apps/vk-bench",
+    "apps/leonida-vk",
 ]
 
 [workspace.package]
@@ -42,6 +47,10 @@ vk-pipelines = { path = "crates/vk-pipelines" }
 vk-textures = { path = "crates/vk-textures" }
 vk-present = { path = "crates/vk-present" }
 vk-os-pal = { path = "crates/vk-os-pal" }
+vk-replay = { path = "crates/vk-replay" }
+vk-d3d12x = { path = "crates/vk-d3d12x" }
+vk-linux-loader = { path = "crates/vk-linux-loader" }
+vk-hle-bridge = { path = "crates/vk-hle-bridge" }
 
 # Shared lockstep dependencies (matching d3d12/Cargo.toml versions)
 thiserror = "2.0.21"

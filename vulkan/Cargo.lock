@@ -98,6 +98,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "leonida-vk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "vk-backend",
+ "vk-hle-bridge",
+ "vk-os-pal",
+ "vk-pipelines",
+ "vk-present",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,11 +381,13 @@ dependencies = [
  "serde_json",
  "vk-backend",
  "vk-cmd-ir",
+ "vk-d3d12x",
  "vk-memory",
  "vk-os-pal",
  "vk-pipelines",
  "vk-present",
  "vk-rdna-decode",
+ "vk-replay",
  "vk-scheduler",
  "vk-shader-compiler",
  "vk-spv-emit",
@@ -404,6 +421,79 @@ dependencies = [
  "vk-rdna-decode",
  "vk-scheduler",
  "vk-textures",
+]
+
+[[package]]
+name = "vk-diag"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "vk-backend",
+ "vk-cmd-ir",
+ "vk-memory",
+ "vk-pipelines",
+ "vk-replay",
+ "vk-scheduler",
+]
+
+[[package]]
+name = "vk-hle-bridge"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "parking_lot",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "vk-backend",
+ "vk-cmd-ir",
+ "vk-d3d12x",
+ "vk-memory",
+ "vk-os-pal",
+ "vk-pipelines",
+ "vk-present",
+ "vk-rdna-decode",
+ "vk-replay",
+ "vk-scheduler",
+ "vk-shader-compiler",
+ "vk-textures",
+]
+
+[[package]]
+name = "vk-linux-hle"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "rustc-hash",
+ "thiserror",
+ "tracing",
+ "vk-d3d12x",
+ "vk-linux-loader",
+ "vk-memory",
+ "vk-os-pal",
+ "vk-present",
+]
+
+[[package]]
+name = "vk-linux-loader"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "rustc-hash",
+ "thiserror",
+ "tracing",
+ "vk-os-pal",
 ]
 
 [[package]]

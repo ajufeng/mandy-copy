@@ -1,0 +1,24 @@
+[package]
+name = "vk-linux-hle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vk-d3d12x = { workspace = true }
+vk-linux-loader = { workspace = true }
+vk-memory = { workspace = true }
+vk-os-pal = { workspace = true }
+vk-present = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
