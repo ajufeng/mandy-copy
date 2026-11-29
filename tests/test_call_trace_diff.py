@@ -655,6 +655,38 @@ class HeaderTests(TraceDiffCase):
         proc = self.run_tool(left, mk(*BASE, rules="AAAAAAAAAAAAAAAA"))
         self.assertNotIn("WARNING", proc.stdout)
 
+    def test_dropped_last_value_wins_and_warns(self):
+        left = Tr(extra_lines=["# dropped 3"])
+        left.call(1, "kernel32!A")
+        left.raw("# dropped 12")
+        left.call(1, "kernel32!B")
+        right = mk("kernel32!A", "kernel32!B")
+        proc = self.run_tool(left.text(), right)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertIn("dropped=12", lines[0])
+        self.assertIn("dropped=0", lines[1])
+        self.assertIn("WARNING: left: the writer dropped 12 records", proc.stdout)
+        self.assertIn("may be drops, not behaviour", proc.stdout)
+        self.assertNotIn("WARNING: right", proc.stdout)
+        rc, data = self.run_json(left.text(), right)
+        self.assertEqual((data["left"]["dropped"], data["right"]["dropped"]), (12, 0))
+        self.assertEqual(data["left"]["title_bound_calls"], 0)
+
+    def test_dropped_zero_has_no_warning(self):
+        proc = self.run_tool(mk("kernel32!A", extra_lines=["# dropped 0"]), mk("kernel32!A"))
+        self.assertNotIn("WARNING", proc.stdout)
+
+    def test_malformed_dropped_exit_2_with_line_number(self):
+        for bad in ("# dropped", "# dropped many", "# dropped -1", "# dropped 1 2", "# dropped 0x10"):
+            with self.subTest(bad):
+                tr = Tr()
+                tr.call(1, "kernel32!A")
+                tr.raw(bad)  # header 1, T 2, C 3, R 4, bad 5
+                proc = self.run_tool(tr.text(), mk("kernel32!A"))
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("left.trace:5:", proc.stderr)
+
     def test_truncated_is_shown_per_side(self):
         left = Tr(extra_lines=["# truncated"])
         left.call(1, "kernel32!A")

@@ -9,6 +9,7 @@ Trace format (version 1; `parse_trace` is the only place that knows it): UTF-8, 
     # leonida-call-trace 1 stack=<gta6rt|leonida-hle> rules=<16 hex>
     # title-bound <dll>        imports of this DLL go to a title module and are untraced (any position)
     # truncated                the size cap was reached and tracing stopped
+    # dropped <n>              records dropped so far (writer lock not taken in time); repeated, the last one wins
     <seq> <tid> T <start> <created>                      a thread's first traced call
     <seq> <tid> C <module>!<function> <caller> <bind>    call entered
     <seq> <tid> R <call-seq> <ret>                       the call with that seq returned
@@ -21,6 +22,9 @@ a partial last line: trailing NULs are stripped and a last line without a traili
 line is an error with file and line number, and so is a seq that does not exceed the previous one. Blank lines are
 ignored; other `#` lines are comments; a file without the header is accepted with a WARNING. The file is read line by
 line, so its size is not limited by memory, only the calls kept (about 150 bytes each) are.
+
+A dropped C is a call missing entirely and a dropped R leaves its C open, so the report warns when a side has
+dropped records.
 
 A call is a C record joined with its R record by call-seq (nested calls appear as C C R R), or an E record. A C with no
 R is `open` (it never returned: a crash, a longjmp or a call still running at the end). Return classes: `hr:0x<8 hex>`
@@ -85,6 +89,7 @@ _RULES = re.compile(r"(?:^|\s)rules=(\S+)")
 _RULES_VALUE = re.compile(r"[0-9a-fA-F]{16}\Z")
 _TITLE_BOUND = re.compile(r"#\s*title-bound\s+(\S+)\s*\Z")
 _TRUNCATED = re.compile(r"#\s*truncated\s*\Z")
+_DROPPED = re.compile(r"#\s*dropped(?:\s+(.*?))?\s*\Z")
 
 
 class TraceError(Exception):
@@ -127,6 +132,7 @@ class Trace:
         self.rules = None
         self.has_header = False
         self.truncated = False
+        self.dropped = 0  # records the writer dropped (lock not taken in time): the last `# dropped` value
         self.title_bound = set()
         self.threads = []
         self.ncalls = 0
@@ -189,6 +195,12 @@ def parse_trace(path):
                         trace.title_bound.add(bound.group(1).lower())
                     elif _TRUNCATED.match(line):
                         trace.truncated = True
+                    else:
+                        lost = _DROPPED.match(line)
+                        if lost:
+                            if lost.group(1) is None or not _decimal(lost.group(1)):
+                                fail("bad dropped count %r (a decimal integer)" % (lost.group(1) or ""))
+                            trace.dropped = int(lost.group(1))
                     continue
                 fields = line.split("\t")
                 if len(fields) < 3:
@@ -595,9 +607,14 @@ def format_report(info, divergences, counts, thread_only, opens, limit):
     out = []
     for side in ("left", "right"):
         i = info[side]
-        out.append("%s: %s (%s) records=%d threads=%d rules=%s truncated=%s unimpl=%d" % (
+        out.append("%s: %s (%s) records=%d threads=%d rules=%s truncated=%s unimpl=%d dropped=%d" % (
             side, i["label"], i["path"], i["records"], i["threads"], i["rules"] or "-",
-            "yes" if i["truncated"] else "no", i["unimpl"]))
+            "yes" if i["truncated"] else "no", i["unimpl"], i["dropped"]))
+
+    for side in ("left", "right"):
+        if info[side]["dropped"]:
+            out.append("WARNING: %s: the writer dropped %d records (lock not taken in time): calls missing from "
+                       "this side and its open calls may be drops, not behaviour" % (side, info[side]["dropped"]))
     for side in ("left", "right"):
         if not info[side]["header"]:
             out.append("WARNING: %s: no leonida-call-trace header" % os.path.basename(info[side]["path"]))
@@ -606,7 +623,7 @@ def format_report(info, divergences, counts, thread_only, opens, limit):
                    % (info["left"]["rules"] or "-", info["right"]["rules"] or "-"))
     if info["title_bound"]:
         out.append("title-bound modules dropped from both sides: %s (calls dropped: left=%d right=%d)" % (
-            ", ".join(info["title_bound"]), info["left"]["dropped"], info["right"]["dropped"]))
+            ", ".join(info["title_bound"]), info["left"]["title_bound_calls"], info["right"]["title_bound_calls"]))
     if info["thread"] is not None:
         out.append("limited to thread %s" % info["thread"])
     out.append("divergences: %d (showing %d)" % (len(divergences), min(limit, len(divergences))))
@@ -651,7 +668,8 @@ def _side_info(trace, path, threads, dropped):
             "rules": trace.rules, "truncated": trace.truncated, "stack": trace.stack,
             "header": trace.has_header,
             "unimpl": sum(1 for c in calls if c.bind == "unimpl"),
-            "dropped": trace.ncalls - len(calls) if dropped else 0}
+            "dropped": trace.dropped,
+            "title_bound_calls": trace.ncalls - len(calls) if dropped else 0}
 
 
 def main(argv=None):
