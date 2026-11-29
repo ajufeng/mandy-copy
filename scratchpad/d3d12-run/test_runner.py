@@ -138,6 +138,32 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(self.read("effective-options.json"), options)
                 self.assertEqual(self.read("space.json")["estimates"], [])
 
+    def test_heap_span_index_is_fixed_only(self):
+        option = "LEONIDA_INDEX_HEAP_SPANS"
+        menu = self.source / "d3d12/leonida-settings.txt"
+        defaults = {"LEONIDA_LOG": "info"}
+        cases = (
+            ({option: "2"}, "", f"Unattended option {option} needs 0 or 1"),
+            (defaults, f"{option}=2\n", f"Saved menu setting {option} needs 0 or 1"),
+            ({"LEONIDA_AB": f"30,{option}"}, "", "Unattended option LEONIDA_AB"),
+            ({"LEONIDA_AB": f"30,LEONIDA_STREAM_FRONT,{option}"}, "", "Unattended option LEONIDA_AB"),
+            (defaults, f"LEONIDA_AB=30,{option}\n", "Saved menu setting LEONIDA_AB"),
+            ({option: "0"}, f"{option}=0\n", None),
+            ({option: "1"}, f"{option}=1\n", None),
+        )
+        for options, contents, error in cases:
+            with self.subTest(options=options, menu=contents):
+                self.options(options)
+                menu.write_text(contents, encoding="utf-8", newline="\n")
+                result = self.call_preflight()
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.read("effective-options.json"), options)
+                    self.assertEqual(self.read("space.json")["estimates"], [])
+
     def test_rejects_invalid_renderer_experiment_options(self):
         invalid = {
             "LEONIDA_BATCH_KEPT": ("true", "01", 1),
