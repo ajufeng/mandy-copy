@@ -118,6 +118,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    borderless_at_start(hwnd, parent, style);
     hwnd
 }
 
@@ -144,6 +145,7 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    borderless_at_start(hwnd, parent, style);
     hwnd
 }
 
@@ -251,12 +253,121 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// Leonida: a title window as it was before it went borderless (its styles and place on the screen), to be put back.
+struct Windowed {
+    hwnd: usize,
+    style: u32,
+    ex_style: u32,
+    rect: RECT,
+}
+
+/// The one window that is borderless now, if any.
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// The styles a borderless window drops: the caption, the frame and its buttons, and the edges.
+const FRAMED: u32 = wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX;
+const EDGES: u32 = wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE;
+
+/// `LEONIDA_FULLSCREEN=1` (the launcher's `-Fullscreen`, or the F1 menu): the title's window starts borderless.
+fn fullscreen_asked() -> bool {
+    std::env::var_os("LEONIDA_FULLSCREEN").is_some_and(|v| v == "1")
+}
+
+/// A top-level window the title made, borderless from the start when [`fullscreen_asked`].
+fn borderless_at_start(hwnd: HWND, parent: HWND, style: u32) {
+    if hwnd.is_null() || !parent.is_null() || style & wm::WS_CHILD != 0 || !fullscreen_asked() {
+        return;
+    }
+    set_borderless(hwnd, true);
+}
+
+/// The whole of the monitor `hwnd` is on (most of it), in screen coordinates.
+fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: plain queries; `info` has its size set.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// Leonida: `hwnd` without its frame over the whole of its monitor (`on`), or back as it was. The swap chain is not
+/// made again: its picture is scaled to the window as before (`LEONIDA_PRESENT_SCALE`). Whether it changed.
+fn set_borderless(hwnd: HWND, on: bool) -> bool {
+    let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    let is_on = windowed.as_ref().is_some_and(|w| w.hwnd == hwnd as usize);
+    if on == is_on {
+        return false;
+    }
+    // SAFETY: a window of this process; styles and places are read and set as Windows documents.
+    unsafe {
+        if on {
+            let Some(screen) = monitor_of(hwnd) else { return false };
+            let mut rect = RECT::default();
+            wm::GetWindowRect(hwnd, &mut rect);
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+            *windowed = Some(Windowed { hwnd: hwnd as usize, style, ex_style, rect });
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !FRAMED) | wm::WS_POPUP) as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex_style & !EDGES) as i32);
+            wm::SetWindowPos(
+                hwnd,
+                wm::HWND_TOP,
+                screen.left,
+                screen.top,
+                screen.right - screen.left,
+                screen.bottom - screen.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER,
+            );
+            tracing::info!(screen = ?(screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top), "the title's window is borderless over its monitor (Alt+Enter: back)");
+        } else {
+            let Some(w) = windowed.take() else { return false };
+            // Only the frame and the edges come back: the rest is as the window is now. A window made borderless
+            // as it was made had not been shown yet, and its whole old style would hide it again.
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+            let changed = FRAMED | wm::WS_POPUP;
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !changed) | (w.style & changed)) as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ((ex_style & !EDGES) | (w.ex_style & EDGES)) as i32);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                w.rect.left,
+                w.rect.top,
+                w.rect.right - w.rect.left,
+                w.rect.bottom - w.rect.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER,
+            );
+            tracing::info!("the title's window is a window again (Alt+Enter: borderless)");
+        }
+    }
+    true
+}
+
+/// Alt+Enter, pressed (not held: the key's previous state, bit 30, is up).
+fn alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    const VK_RETURN: usize = 0x0D;
+    message == wm::WM_SYSKEYDOWN && wparam == VK_RETURN && lparam & (1 << 29) != 0 && lparam & (1 << 30) == 0
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Leonida: Alt+Enter switches between the window and borderless fullscreen. DXGI's own Alt+Enter (an exclusive
+    // fullscreen, which the presenter turns off with DXGI_MWA_NO_ALT_ENTER) left the picture frozen. Neither the
+    // key nor its character (a beep) reaches the title.
+    if alt_enter(message, wparam, lparam) {
+        let on = !WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd as usize);
+        set_borderless(hwnd, on);
+        return 0;
+    }
+    if message == wm::WM_SYSCHAR && wparam == 0x0D {
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -638,5 +749,93 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// The borderless tests share [`WINDOWED`], the one window that is borderless now: one at a time.
+    static BORDERLESS: Mutex<()> = Mutex::new(());
+
+    /// Alt+Enter takes a framed window borderless over its monitor and back to its frame and place; a held key's
+    /// repeats and a plain Enter do nothing.
+    #[test]
+    fn alt_enter_switches_borderless_and_back() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("borderless"),
+            wm::WS_OVERLAPPEDWINDOW,
+            20,
+            30,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let alt_down = 1 << 29;
+        let held = alt_down | 1 << 30;
+        // SAFETY: our window, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            let style = || wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let rect = || {
+                let mut r = RECT::default();
+                wm::GetWindowRect(hwnd, &mut r);
+                (r.left, r.top, r.right, r.bottom)
+            };
+            let before = rect();
+            assert_ne!(style() & wm::WS_CAPTION, 0);
+            let send = |message: u32, key: usize, lparam: isize| wm::SendMessageW(hwnd, message, key, lparam);
+            send(wm::WM_KEYDOWN, 0x0D, 0);
+            assert_ne!(style() & wm::WS_CAPTION, 0, "Enter alone");
+            send(wm::WM_SYSKEYDOWN, 0x0D, alt_down);
+            assert_eq!(style() & (wm::WS_CAPTION | wm::WS_THICKFRAME), 0);
+            assert_ne!(style() & wm::WS_POPUP, 0);
+            let screen = monitor_of(hwnd).unwrap();
+            assert_eq!(rect(), (screen.left, screen.top, screen.right, screen.bottom));
+            send(wm::WM_SYSKEYDOWN, 0x0D, held);
+            assert_ne!(style() & wm::WS_POPUP, 0, "a repeat of the held key");
+            send(wm::WM_SYSKEYDOWN, 0x0D, alt_down);
+            assert_ne!(style() & wm::WS_CAPTION, 0);
+            assert_eq!(style() & wm::WS_POPUP, 0);
+            assert_eq!(rect(), before);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// A window made borderless before it was first shown (`LEONIDA_FULLSCREEN=1`) stays shown when Alt+Enter
+    /// gives it its frame back.
+    #[test]
+    fn borderless_from_the_start_stays_shown_when_framed_again() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("borderless from the start"),
+            wm::WS_OVERLAPPEDWINDOW,
+            20,
+            30,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            assert!(set_borderless(hwnd, true));
+            wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
+            assert_ne!(wm::IsWindowVisible(hwnd), 0);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            assert_ne!(style & wm::WS_CAPTION, 0);
+            assert_ne!(wm::IsWindowVisible(hwnd), 0, "hidden again by the style it had before it was shown");
+            wm::DestroyWindow(hwnd);
+        }
     }
 }
