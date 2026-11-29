@@ -834,20 +834,19 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
-pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+pub(crate) fn ask_ahead(ranges: impl Iterator<Item = (usize, usize)>) {
     let own = ask_ranges();
     // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`. (Looked at before the ranges are put in
-    // order, which each of a submission's flushes did to find this out.)
+    // hold is left to `writes`. Check before visiting even the first range:
+    // the submission's flushes can supply their candidates lazily.
     if own && journal().kept {
         return;
     }
     let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .map(|(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -1118,7 +1117,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
+    ask_ahead(ranges.iter().copied());
     ask_rest(ranges);
 }
 
@@ -5157,7 +5156,7 @@ mod tests {
         assert_ne!(p, 0);
         // One range: `ask_ahead` leaves it.
         let ranges = [(p, p + 4 * PAGE)];
-        ask_ahead(&ranges);
+        ask_ahead(ranges.into_iter());
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
@@ -5165,6 +5164,42 @@ mod tests {
         let last = journal().notes.range(p / PAGE + 1, p / PAGE + 2).first().map(|n| n.1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_standing_asking_leaves_flush_ranges_unvisited() {
+        const CHILD: &str = "LEONIDA_TEST_STANDING_ASKING";
+        if std::env::var_os(CHILD).is_none() {
+            // Other tests also use the process-wide journal.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::tests::a_standing_asking_leaves_flush_ranges_unvisited"])
+                .env(CHILD, "1")
+                .env("LEONIDA_ASK_RANGES", "1")
+                .env("LEONIDA_ASK_ONCE", "1")
+                .env_remove("LEONIDA_AB")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        // SAFETY: a private write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let ranges = [(p, p + PAGE)];
+        let mut visited = 0;
+        ask_ahead(ranges.into_iter().inspect(|_| visited += 1));
+        assert_eq!(visited, 1);
+        ask_once(&ranges);
+        assert!(journal().kept);
+        ask_ahead(ranges.into_iter().inspect(|_| visited += 1));
+        ask_once_end();
+        assert_eq!(visited, 1);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
