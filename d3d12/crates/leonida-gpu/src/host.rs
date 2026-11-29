@@ -13459,6 +13459,105 @@ mod refresh_tests {
         });
     }
 
+    /// Pending Shadows share the copy budget. An exhausted budget must
+    /// preserve the later reference until the next ordinary refresh.
+    #[test]
+    fn shared_merge_budget_defers_second_shadow_in_both_orders() {
+        const LO: usize = 4096;
+        const LEN: usize = 512;
+        let mut before = vec![0x31; PAGE];
+        before[0] = 0x12;
+        before[LO - 1] = 0x23;
+        before[LO + LEN] = 0x44;
+        before[PAGE - 1] = 0x65;
+
+        for order in [[0, 1], [1, 0]] {
+            let copies: [Carded; 2] =
+                std::array::from_fn(|_| Carded::new(title(PAGE, false), PAGE, 0));
+            let after: [Vec<u8>; 2] = std::array::from_fn(|index| {
+                let mut expected = before.clone();
+                expected[LO..LO + LEN].fill(0x81 + index as u8);
+                expected
+            });
+            for (copy, expected) in copies.iter().zip(&after) {
+                // SAFETY: a fresh private writable title allocation of one page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(before.as_ptr(), copy.start as *mut u8, PAGE)
+                };
+                assert_eq!(copy.shadow.update(copy.start, PAGE), PAGE);
+                copy.shadow.take_dirty();
+                copy.shadow.writing(copy.start, PAGE);
+                assert!(copy.shadow.writes_pending());
+                // SAFETY: an interior range of the same private title page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        expected[LO..LO + LEN].as_ptr(),
+                        (copy.start + LO) as *mut u8,
+                        LEN,
+                    )
+                };
+            }
+
+            let check = |index: usize, held: &[u8]| {
+                let copy = &copies[index];
+                // SAFETY: these initialized test pages have no other writers.
+                let title = unsafe { std::slice::from_raw_parts(copy.start as *const u8, PAGE) };
+                let actual = unsafe { std::slice::from_raw_parts(copy.data as *const u8, PAGE) };
+                assert_eq!(
+                    title,
+                    after[index].as_slice(),
+                    "title changed: order={order:?}, copy={index}"
+                );
+                assert_eq!(
+                    actual, held,
+                    "held bytes differ: order={order:?}, copy={index}"
+                );
+            };
+
+            let [first, second] = order;
+            let mut runs_left = 1;
+            let merge = |index: usize, runs_left: &mut usize| {
+                let copy = &copies[index];
+                copy.shadow.merge_under_writes(copy.start, PAGE, runs_left)
+            };
+            assert!(
+                !merge(first, &mut runs_left),
+                "first merge settled: {order:?}"
+            );
+            assert_eq!(
+                runs_left, 0,
+                "first merge did not consume the run: {order:?}"
+            );
+            check(first, &after[first]);
+            check(second, &before);
+
+            assert!(
+                merge(second, &mut runs_left),
+                "second merge did not defer: {order:?}"
+            );
+            assert_eq!(runs_left, 0);
+            assert!(copies[second].shadow.writes_pending());
+            check(second, &before);
+
+            for (index, copy) in copies.iter().enumerate() {
+                // Simulate a completed copy-back with no changes of its own.
+                copy.shadow
+                    .copy_back_done(&[(copy.start, copy.start + PAGE)]);
+                assert!(!copy.shadow.writes_pending());
+                check(
+                    index,
+                    if index == second {
+                        &before
+                    } else {
+                        &after[index]
+                    },
+                );
+                copy.shadow.update(copy.start, PAGE);
+                check(index, &after[index]);
+            }
+        }
+    }
+
     /// The title's bytes put in under shader writes, for a copy of 174 MB
     /// whose shader writes were declared as 40 ranges that overlap, with 12
     /// pages written since. Run with `--ignored --nocapture`, and with
