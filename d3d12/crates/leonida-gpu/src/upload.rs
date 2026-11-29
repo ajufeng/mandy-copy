@@ -31,7 +31,10 @@ const EARLY_PIECE: usize = 64 << 20;
 const POOL_PIECES: usize = 32;
 
 const LOW_START: usize = 1 << 32;
-const LOW_END: usize = 1 << 37;
+/// Exclusive upper bound of the shader-reachable low window: stops below
+/// `MEMORY_PAGES - 1` (`0x1f_ffff`), which `lower.rs` and `memory.rs` keep
+/// permanently empty as the out-of-range clamp sentinel.
+const LOW_END: usize = (leonida_shader::emit::MEMORY_PAGES as usize - 1) * BLOCK;
 const OUT_START: usize = 1 << 37;
 const OUT_END: usize = 1 << 40;
 
@@ -171,6 +174,10 @@ fn reserve_in_low_window(len: usize) -> Option<usize> {
 /// `GetWriteWatch` from walking a single multi-gigabyte VAD per submission.
 static EARLY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+fn early_pieces_for_mb(mb: usize) -> usize {
+    mb / (EARLY_PIECE >> 20)
+}
+
 /// Reserves [`EARLY`] once.
 pub(crate) fn reserve_early() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
@@ -181,21 +188,24 @@ pub(crate) fn reserve_early() {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if builder { 3200 } else { 0 });
-        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..(mb << 20) / EARLY_PIECE {
-            let got = allocate_between(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH, OUT_START, OUT_END)
-                .or_else(|_| allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH));
-            let Ok(at) = got else {
-                break;
-            };
-            early.push(at);
-        }
-        // Lowest first when popped.
-        early.sort_unstable_by(|a, b| b.cmp(a));
+        let pieces = {
+            let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..early_pieces_for_mb(mb) {
+                let got = allocate_between(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH, OUT_START, OUT_END)
+                    .or_else(|_| allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH));
+                let Ok(at) = got else {
+                    break;
+                };
+                early.push(at);
+            }
+            // Lowest first when popped.
+            early.sort_unstable_by(|a, b| b.cmp(a));
+            early.len()
+        };
         if mb > 0 {
             tracing::info!(
                 mb,
-                pieces = early.len(),
+                pieces,
                 "write-watched arena space reserved early (LEONIDA_LOW_EARLY_MB)"
             );
         }
@@ -474,6 +484,9 @@ mod tests {
         assert!(from_pool(0).is_none());
         assert!(reserve(0).is_none());
         assert!(reserve_out_of_reach(0).is_none());
+        assert_eq!(early_pieces_for_mb(3200), 50);
+        assert_eq!(early_pieces_for_mb(63), 0);
+        assert_eq!(early_pieces_for_mb(usize::MAX), usize::MAX / 64);
         let upload = Upload::from_heap(128).unwrap();
         let Kind::Heap(bytes) = &upload.0 else {
             panic!("expected a heap upload");
@@ -533,19 +546,45 @@ mod tests {
     }
 
     #[test]
-    fn pool_slices_lie_in_low_37bit_window_and_track_writes_independently() {
+    fn pool_slices_lie_in_low_37bit_window_below_sentinel_and_track_writes_independently() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let sentinel_start = (leonida_shader::emit::MEMORY_PAGES as usize - 1) * BLOCK;
+        assert_eq!(LOW_END, sentinel_start);
         reserve_space();
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!pool.is_empty());
+            for &(start, _) in pool.iter() {
+                assert!(
+                    start >= LOW_START && start + EARLY_PIECE <= sentinel_start,
+                    "pool piece {start:#x}..{:#x} reaches sentinel {sentinel_start:#x}",
+                    start + EARLY_PIECE
+                );
+            }
+        }
+        // Highest top-down block in the low window stays strictly below
+        // `MEMORY_PAGES - 1` and passes `memory.rs`'s mappability check.
+        let top = allocate_in_window(BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH | MEM_TOP_DOWN)
+            .expect("top-down block below sentinel");
+        assert!(top + BLOCK <= sentinel_start);
+        assert!(crate::memory::mappable_page((top / BLOCK) as u64));
+        assert!(!crate::memory::mappable_page(u64::from(leonida_shader::emit::MEMORY_PAGES) - 1));
+        release(top);
+
         let a = from_pool(BLOCK).expect("first 64 KiB pool slice");
         let b = from_pool(BLOCK).expect("second 64 KiB pool slice");
         assert!((LOW_START..LOW_END).contains(&a) && (LOW_START..LOW_END).contains(&b));
         assert_ne!(a, b);
-        let _ = crate::watch::writes(a, a + BLOCK, false).expect("slice a write-watched");
-        let _ = crate::watch::writes(b, b + BLOCK, false).expect("slice b write-watched");
-        // SAFETY: writing to slice `a` leaves slice `b` clean.
+        assert!(crate::memory::mappable_page((a / BLOCK) as u64));
+        assert!(crate::memory::mappable_page((b / BLOCK) as u64));
+        let (before_a, _) = crate::watch::writes(a, a + BLOCK, false).expect("slice a write-watched");
+        let (before_b, _) = crate::watch::writes(b, b + BLOCK, false).expect("slice b write-watched");
+        // SAFETY: writing to slice `a` advances `a`'s write-watch asking while leaving `b` untouched.
         unsafe { (a as *mut u32).write_volatile(0x1234_5678) };
-        let (_, dirty_a) = crate::watch::writes(a, a + BLOCK, false).unwrap();
+        let (after_a, dirty_a) = crate::watch::writes(a, a + BLOCK, false).unwrap();
         let (_, dirty_b) = crate::watch::writes(b, b + BLOCK, false).unwrap();
-        assert_eq!(dirty_a.len(), 1);
-        assert!(dirty_b.is_empty());
+        assert!(after_a > before_a);
+        assert_eq!(dirty_a, vec![(a / BLOCK, after_a)]);
+        assert!(dirty_b.iter().all(|&(_, w)| w <= before_b));
     }
 }

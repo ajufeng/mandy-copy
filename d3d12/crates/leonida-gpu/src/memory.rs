@@ -307,9 +307,7 @@ impl Memory {
         if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
             return false;
         }
-        let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let ours = page_is_title_memory(page);
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
@@ -319,24 +317,7 @@ impl Memory {
 
     /// Gives a copy a number, if one is left.
     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
-        let key = Arc::as_ptr(&shadow) as usize;
-        if let Some(&n) = self.numbers.get(&key) {
-            return Some(n);
-        }
-        if self.copies.len() >= COPIES as usize {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
-            return None;
-        }
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return None;
-        }
-        self.copies.push(shadow);
-        let n = self.copies.len() - 1;
-        self.numbers.insert(key, n);
-        Some(n)
+        number_into(&mut self.copies, &mut self.numbers, shadow)
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
@@ -424,38 +405,13 @@ impl Memory {
         let frame = self.frame;
         let arenas = self.arenas.len();
         let pages = self.pages.len();
-        let mut numbers = std::mem::take(&mut self.numbers);
-        let mut copies = std::mem::take(&mut self.copies);
-        let got = another_from(
+        let copies = &mut self.copies;
+        let numbers = &mut self.numbers;
+        let Some((n, at)) = another_from(
             &mut self.failed_arena_frame,
             frame,
             || crate::upload::reserve_out_of_reach(ARENA as usize),
-            |at| {
-                let shadow = crate::shadow::by_address(at as u64, ARENA)?;
-                let key = Arc::as_ptr(&shadow) as usize;
-                if let Some(&n) = numbers.get(&key) {
-                    return Some(n);
-                }
-                if copies.len() >= COPIES as usize {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            COPIES,
-                            "title memory by address: no number left for another copy; its pages read zeros"
-                        );
-                    });
-                    return None;
-                }
-                // SAFETY: a live buffer.
-                let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-                if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-                    return None;
-                }
-                copies.push(shadow);
-                let n = copies.len() - 1;
-                numbers.insert(key, n);
-                Some(n)
-            },
+            |at| crate::shadow::by_address(at as u64, ARENA).and_then(|s| number_into(copies, numbers, s)),
             crate::upload::release,
             |why| {
                 let count = WHY[why].fetch_add(1, Relaxed) + 1;
@@ -470,10 +426,7 @@ impl Memory {
                     );
                 }
             },
-        );
-        self.numbers = numbers;
-        self.copies = copies;
-        let Some((n, at)) = got else {
+        ) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -963,6 +916,50 @@ fn packed_len(header: u64) -> Option<u64> {
     // builder's own program of a structure's size stores one more.
     let len = (nodes + 1) * 64;
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
+}
+
+fn page_is_title_memory(page: u64) -> bool {
+    let at = (page * PAGE) as usize;
+    crate::texture::committed(at as *const u8, PAGE as usize)
+        && crate::watch::writes(at, at + PAGE as usize, true).is_some()
+}
+
+/// Whether `page` lies in the mappable directory range `[0x1_0000, MEMORY_PAGES - 1)`
+/// (strictly below the empty `MEMORY_PAGES - 1` clamp sentinel) and is committed
+/// write-watched/guarded memory.
+#[cfg(test)]
+pub(crate) fn mappable_page(page: u64) -> bool {
+    (0x1_0000..u64::from(MEMORY_PAGES) - 1).contains(&page) && page_is_title_memory(page)
+}
+
+fn number_into(
+    copies: &mut Vec<Arc<Shadow>>,
+    numbers: &mut HashMap<usize, usize>,
+    shadow: Arc<Shadow>,
+) -> Option<usize> {
+    let key = Arc::as_ptr(&shadow) as usize;
+    if let Some(&n) = numbers.get(&key) {
+        return Some(n);
+    }
+    if copies.len() >= COPIES as usize {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                COPIES,
+                "title memory by address: no number left for another copy; its pages read zeros"
+            );
+        });
+        return None;
+    }
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        return None;
+    }
+    copies.push(shadow);
+    let n = copies.len() - 1;
+    numbers.insert(key, n);
+    Some(n)
 }
 
 /// Allocates and numbers one arena for `frame`, skipping further tries in the
