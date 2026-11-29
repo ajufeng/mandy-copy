@@ -342,7 +342,7 @@ impl LoadedImage {
             block.seal()?;
         }
 
-        call_trace::seal();
+        call_trace::seal()?;
         self.write_slots(&slots)?;
         tracing::info!(
             hle = report.hle,

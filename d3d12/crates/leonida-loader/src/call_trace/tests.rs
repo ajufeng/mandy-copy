@@ -180,6 +180,11 @@ fn malformed_rules_are_refused() {
         "CT_SKIP(\"a\\n\")",
         "CT_HR_MOD(\"a\",)",
         "CT_()",
+        // Argument counts are checked per macro, and a macro of another build is refused at open.
+        "CT_HR_MOD(\"a\")",
+        "CT_SKIP(\"a\", \"b\")",
+        "CT_SKIP()",
+        "CT_UNKNOWN(\"a\")",
     ] {
         assert!(parse_rules(bad).is_err(), "{bad}");
     }
@@ -383,6 +388,19 @@ fn global_lines() -> Vec<String> {
     file_lines(trace_path())
 }
 
+/// The highest seq written so far: a test counts only the lines after the one it saw before its run, because
+/// Windows reuses thread ids quickly and an earlier thread may have had the same one.
+fn max_seq() -> u64 {
+    records().last().map_or(0, |r| r.seq)
+}
+
+/// The `T` lines of a thread after `since`, found by what identifies it: id and creation time.
+fn t_lines(recs: &[Rec], since: u64, tid: u64, created: u64) -> Vec<&Rec> {
+    recs.iter()
+        .filter(|r| r.kind == 'T' && r.seq > since && r.tid == tid && r.f[1] == created.to_string())
+        .collect()
+}
+
 fn records() -> Vec<Rec> {
     records_of(&global_lines())
 }
@@ -390,7 +408,7 @@ fn records() -> Vec<Rec> {
 fn thunk(target: usize, module: &str, function: &str) -> usize {
     init();
     let at = wrap(target, module, function, Bind::Hle);
-    seal();
+    seal().unwrap();
     assert_ne!(at, target, "{module}!{function} was not wrapped");
     at
 }
@@ -899,7 +917,7 @@ fn return_values_are_classified_and_never_written_raw() {
         name: "ct_class.dll!U32".into(),
     }));
     let at = emit_thunk(site, COMMON.load(Ordering::SeqCst) + WRAP_AT).unwrap();
-    seal();
+    seal().unwrap();
     RETURNS.store(0xabcd_ef01_2345_6789, Ordering::SeqCst);
     let g: extern "system" fn() -> u64 = unsafe { std::mem::transmute(at) };
     g();
@@ -914,7 +932,7 @@ fn an_unimplemented_import_is_traced_at_entry_with_bind_unimpl() {
     // A stub in an unsealed block is code all the same.
     let target = addr(bump as extern "system" fn(u64) -> u64);
     let at = wrap(target, "ct_unimpl.dll", "Missing", Bind::Unimpl);
-    seal();
+    seal().unwrap();
     assert_ne!(at, target);
     // SAFETY: a thunk to the entry stub, which jumps on to `bump`.
     let g: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(at) };
@@ -972,18 +990,22 @@ fn the_main_thread_and_other_threads_have_a_t_line() {
             let g: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(f) };
             g(1);
             g(2);
-            u64::from(unsafe { GetCurrentThreadId() })
+            (u64::from(unsafe { GetCurrentThreadId() }), thread_created())
         })
         .join()
         .unwrap()
     };
-    let (main_tid, other_tid) = (run(true), run(false));
+    // One run after the other: the second thread may well have the first one's id.
+    let before_main = max_seq();
+    let main_thread = run(true);
+    let before_other = max_seq();
+    let other_thread = run(false);
     let recs = records();
-    for (tid, start) in [(main_tid, Some("main")), (other_tid, None)] {
-        let ts: Vec<&Rec> = recs
-            .iter()
-            .filter(|r| r.kind == 'T' && r.tid == tid)
-            .collect();
+    for ((tid, created), since, start) in [
+        (main_thread, before_main, Some("main")),
+        (other_thread, before_other, None),
+    ] {
+        let ts = t_lines(&recs, since, tid, created);
         assert_eq!(ts.len(), 1, "one T line for the thread");
         match start {
             Some(s) => assert_eq!(ts[0].f[0], s),
@@ -992,7 +1014,11 @@ fn the_main_thread_and_other_threads_have_a_t_line() {
         }
         let first = recs
             .iter()
-            .find(|r| r.tid == tid && r.f.first().is_some_and(|f| f.starts_with("ct_thread.dll")))
+            .find(|r| {
+                r.seq > since
+                    && r.tid == tid
+                    && r.f.first().is_some_and(|f| f.starts_with("ct_thread.dll"))
+            })
             .unwrap();
         assert!(
             ts[0].seq < first.seq,
@@ -1011,7 +1037,8 @@ fn four_threads_across_a_view_boundary() {
         "bump",
     );
     const CALLS: u64 = 16_000;
-    let tids: Vec<u64> = (0..4)
+    let before = max_seq();
+    let threads: Vec<(u64, u64)> = (0..4)
         .map(|_| {
             std::thread::spawn(move || {
                 // SAFETY: a thunk of `bump`.
@@ -1019,7 +1046,7 @@ fn four_threads_across_a_view_boundary() {
                 for i in 0..CALLS {
                     assert_eq!(g(i), i + 1);
                 }
-                u64::from(unsafe { GetCurrentThreadId() })
+                (u64::from(unsafe { GetCurrentThreadId() }), thread_created())
             })
         })
         .collect::<Vec<_>>()
@@ -1043,16 +1070,12 @@ fn four_threads_across_a_view_boundary() {
         "seq strictly increasing in file order"
     );
     assert_eq!(recs[0].seq, 1);
-    for tid in tids {
-        assert_eq!(
-            recs.iter()
-                .filter(|r| r.kind == 'T' && r.tid == tid)
-                .count(),
-            1
-        );
+    for (tid, created) in threads {
+        assert_eq!(t_lines(&recs, before, tid, created).len(), 1);
     }
     let calls = calls_in(&recs, "ct_mt.dll!bump");
     assert_eq!(calls.len() as u64, 4 * CALLS);
+    assert!(calls.iter().all(|c| c.c.seq > before));
     assert!(
         calls
             .iter()
@@ -1110,7 +1133,7 @@ fn child_off() {
     assert_eq!(wrap(f, "kernel32.dll", "CreateFileW", Bind::Hle), f);
     assert_eq!(wrap(f, "ct.dll", "Missing", Bind::Unimpl), f);
     note_title_bound("ct.dll");
-    seal();
+    seal().unwrap();
     assert!(!enabled());
     assert_eq!(thunk_blocks(), 0, "no thunk block with the switch unset");
     assert_eq!(COMMON.load(Ordering::SeqCst), 0, "no stub installed");
@@ -1183,7 +1206,7 @@ fn child_kill() {
             Bind::Hle,
         ))
     };
-    seal();
+    seal().unwrap();
     for i in 0..3 {
         good(i);
     }
@@ -1229,6 +1252,66 @@ fn a_killed_process_leaves_its_lines_and_the_open_call() {
     );
 }
 
+/// The cap hits between `wrap` and `seal` (a late bind while title threads run): the thunks must still be sealed
+/// and callable, and record nothing.
+#[test]
+fn child_seal() {
+    if !in_child("seal") {
+        return;
+    }
+    assert!(open_from_env().unwrap());
+    let (base, size) = exe_range();
+    add_module("game", base, size);
+    let bump_fn = addr(bump as extern "system" fn(u64) -> u64);
+    let call = |at: usize, x: u64| {
+        // SAFETY: a thunk of `bump`.
+        let g: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(at) };
+        g(x)
+    };
+    let driver = wrap(bump_fn, "ct_seal.dll", "driver", Bind::Hle);
+    seal().unwrap();
+    // Made before the cap, not sealed yet.
+    let early = wrap(bump_fn, "ct_seal.dll", "early", Bind::Hle);
+    assert_ne!(early, bump_fn);
+    let mut i = 0;
+    while enabled() {
+        assert_eq!(call(driver, i), i + 1);
+        i += 1;
+        assert!(i < 200_000, "1 MiB is filled long before");
+    }
+    assert!(!enabled(), "the cap stopped the recording");
+    // Made after it.
+    let late = wrap(bump_fn, "ct_seal.dll", "late", Bind::Hle);
+    assert_ne!(late, bump_fn, "installed: thunks are still made");
+    seal().unwrap();
+    assert_eq!(call(early, 10), 11);
+    assert_eq!(call(late, 20), 21);
+    let writes = records_of(&file_lines(&PathBuf::from(
+        std::env::var_os(ENV_PATH).unwrap(),
+    )));
+    assert!(calls_in(&writes, "ct_seal.dll!early").is_empty());
+    assert!(calls_in(&writes, "ct_seal.dll!late").is_empty());
+    println!("child_seal-reached-the-end");
+}
+
+#[test]
+fn a_cap_between_wrap_and_seal_leaves_callable_thunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seal.trace");
+    let out = child("seal", &[(ENV_PATH, &path)], Some("1"));
+    ran(&out, "seal");
+    assert!(out.status.success());
+    let lines = file_lines(&path);
+    assert_eq!(lines.iter().filter(|l| *l == "# truncated").count(), 1);
+}
+
+#[test]
+fn an_unusable_rules_text_is_an_error() {
+    assert!(build_rules("CT_HR_MOD(\"a\")").is_err());
+    assert!(build_rules("CT_NOPE(\"a\")").is_err());
+    assert!(build_rules(RULES).is_ok());
+}
+
 #[test]
 fn child_cap() {
     if !in_child("cap") {
@@ -1245,7 +1328,7 @@ fn child_cap() {
             Bind::Hle,
         ))
     };
-    seal();
+    seal().unwrap();
     let mut stopped_at = None;
     for i in 0..60_000u64 {
         assert_eq!(f(i), i + 1, "calls go on after the cap");

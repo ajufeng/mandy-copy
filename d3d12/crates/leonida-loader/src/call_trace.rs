@@ -136,9 +136,29 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>> {
             };
             rest = next.trim_start();
         }
+        match arity(name) {
+            None => bail!(at("unknown rule")),
+            Some(n) if n != args.len() => {
+                bail!(at(&format!(
+                    "{name} takes {n} argument(s), not {}",
+                    args.len()
+                )))
+            }
+            Some(_) => {}
+        }
         rules.push((name.to_owned(), args));
     }
     Ok(rules)
+}
+
+/// How many string arguments a rule macro takes; `None` for a macro this build does not know.
+fn arity(name: &str) -> Option<usize> {
+    match name {
+        "CT_SKIP" | "CT_SKIP_HAS" | "CT_SKIP_MODULE" | "CT_ENTRY" | "CT_ENTRY_HAS" | "CT_VOID"
+        | "CT_BOOL" | "CT_U32" | "CT_HR" | "CT_NOT_HR" => Some(1),
+        "CT_HR_MOD" => Some(2),
+        _ => None,
+    }
 }
 
 fn is_macro_char(b: u8) -> bool {
@@ -212,34 +232,43 @@ struct Rules {
     hash: u64,
 }
 
+/// The committed rules, parsed once; an error is a rules file this build cannot use (reported by [`open`]).
+fn rules_result() -> &'static Result<Rules, String> {
+    static PARSED: OnceLock<Result<Rules, String>> = OnceLock::new();
+    PARSED.get_or_init(|| build_rules(RULES).map_err(|e| format!("{e:#}")))
+}
+
 fn rules() -> &'static Rules {
-    static PARSED: OnceLock<Rules> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        // The file is committed and checked by a test: a malformed one is a bug of this build.
-        let parsed = parse_rules(RULES).expect("tools/call_trace_rules.def");
-        let mut r = Rules {
-            hash: hash_rules(&parsed),
-            ..Rules::default()
-        };
-        for (name, args) in parsed {
-            let one = args.first().cloned().unwrap_or_default();
-            match name.as_str() {
-                "CT_SKIP" => drop(r.skip.insert(one)),
-                "CT_SKIP_HAS" => r.skip_has.push(one),
-                "CT_SKIP_MODULE" => r.skip_module.push(one),
-                "CT_ENTRY" => drop(r.entry.insert(one)),
-                "CT_ENTRY_HAS" => r.entry_has.push(one),
-                "CT_VOID" => drop(r.void.insert(one)),
-                "CT_BOOL" => drop(r.boolean.insert(one)),
-                "CT_U32" => drop(r.u32.insert(one)),
-                "CT_HR" => drop(r.hr.insert(one)),
-                "CT_HR_MOD" => r.hr_mod.push((one, args[1].clone())),
-                "CT_NOT_HR" => drop(r.not_hr.insert(one)),
-                other => panic!("tools/call_trace_rules.def: unknown rule {other}"),
-            }
+    // Only reached once `open` has accepted the file.
+    rules_result()
+        .as_ref()
+        .unwrap_or_else(|e| panic!("tools/call_trace_rules.def: {e}"))
+}
+
+fn build_rules(text: &str) -> Result<Rules> {
+    let parsed = parse_rules(text)?;
+    let mut r = Rules {
+        hash: hash_rules(&parsed),
+        ..Rules::default()
+    };
+    for (name, args) in parsed {
+        let one = args.first().cloned().unwrap_or_default();
+        match name.as_str() {
+            "CT_SKIP" => drop(r.skip.insert(one)),
+            "CT_SKIP_HAS" => r.skip_has.push(one),
+            "CT_SKIP_MODULE" => r.skip_module.push(one),
+            "CT_ENTRY" => drop(r.entry.insert(one)),
+            "CT_ENTRY_HAS" => r.entry_has.push(one),
+            "CT_VOID" => drop(r.void.insert(one)),
+            "CT_BOOL" => drop(r.boolean.insert(one)),
+            "CT_U32" => drop(r.u32.insert(one)),
+            "CT_HR" => drop(r.hr.insert(one)),
+            "CT_HR_MOD" => r.hr_mod.push((one, args[1].clone())),
+            "CT_NOT_HR" => drop(r.not_hr.insert(one)),
+            other => bail!("unknown rule {other}"),
         }
-        r
-    })
+    }
+    Ok(r)
 }
 
 /// Applies the rules to an import: `module` is the lower-case DLL name, `function` the import name or `#ordinal`.
@@ -407,8 +436,10 @@ pub fn thunk_blocks() -> usize {
 fn emit_thunk(site: &'static Site, stub: usize) -> Option<usize> {
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if p.base.is_null() || p.used + THUNK_SIZE > BLOCK_SIZE {
-        // A full block is sealed on the way (nothing writes into it again).
-        seal_locked(&mut p);
+        // A full block is sealed on the way (nothing writes into it again); `seal` reports a failure.
+        if !seal_locked(&mut p) {
+            SEAL_FAILED.store(true, Ordering::Relaxed);
+        }
         // SAFETY: fresh anonymous allocation.
         let base = unsafe {
             VirtualAlloc(
@@ -441,33 +472,44 @@ fn emit_thunk(site: &'static Site, stub: usize) -> Option<usize> {
     Some(at as usize)
 }
 
-fn seal_locked(p: &mut Pending) {
+/// Set when a block could not be made executable on the way (a full block is sealed by [`emit_thunk`]).
+static SEAL_FAILED: AtomicBool = AtomicBool::new(false);
+
+fn seal_locked(p: &mut Pending) -> bool {
     if p.base.is_null() {
-        return;
+        return true;
     }
     let mut old = 0;
     // SAFETY: `base..base+BLOCK_SIZE` is the allocation made in `emit_thunk`; it is leaked on purpose, as title
     // code may hold the thunk addresses for the life of the process.
-    unsafe {
-        VirtualProtect(
+    let ok = unsafe {
+        let ok = VirtualProtect(
             p.base as *const c_void,
             BLOCK_SIZE,
             PAGE_EXECUTE_READ,
             &mut old,
-        );
+        ) != 0;
         FlushInstructionCache(GetCurrentProcess(), p.base as *const c_void, BLOCK_SIZE);
-    }
+        ok
+    };
     p.base = std::ptr::null_mut();
     p.used = 0;
+    ok
 }
 
 /// Makes the thunks emitted since the last call executable. Call it after the wraps of one bind, before the
-/// addresses are written into the import tables. Nothing to do with the trace off.
-pub fn seal() {
-    if !enabled() {
-        return;
+/// addresses are written into the import tables, and fail the bind on an error: the thunks are in memory that
+/// cannot run. It seals whatever is pending even if the size cap has stopped the recording meanwhile (thunks made
+/// after the cap record nothing). Nothing to do when no thunk was made, so with the trace off.
+pub fn seal() -> Result<()> {
+    let sealed = seal_locked(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if !sealed || SEAL_FAILED.swap(false, Ordering::Relaxed) {
+        bail!(
+            "VirtualProtect for the call trace thunks failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
-    seal_locked(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -504,6 +546,10 @@ static NEXT_MODULE: AtomicUsize = AtomicUsize::new(0);
 /// Registers a title module (`"game"` for the main image, the lower-case DLL name for the title's DLLs) so that
 /// callers and thread starts inside it are written as `name+0x<rva>`. Lock-free; at most 64 modules.
 pub fn add_module(name: &str, base: usize, size: usize) {
+    // Nothing with the trace off: no slot, no allocation.
+    if COMMON.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let i = NEXT_MODULE.fetch_add(1, Ordering::Relaxed);
     if i >= MAX_MODULES {
         return;
@@ -775,7 +821,8 @@ pub fn open_from_env() -> Result<bool> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| mb > 0)
         .unwrap_or(DEFAULT_MAX_MB);
-    open(Path::new(&path), mb << 20, false)?;
+    // A value too large for a byte count is clamped: no cap in effect.
+    open(Path::new(&path), mb.saturating_mul(1 << 20), false)?;
     Ok(true)
 }
 
@@ -786,7 +833,10 @@ pub fn open(path: &Path, cap_bytes: u64, delete_on_close: bool) -> Result<()> {
         bail!("the call trace is already open");
     }
     // Parsed before the file exists: a broken rules file must not leave a trace behind.
-    let hash = rules().hash;
+    let hash = match rules_result() {
+        Ok(r) => r.hash,
+        Err(e) => bail!("the call trace rules (tools/call_trace_rules.def) are unusable: {e}"),
+    };
     let common = install_common()?;
     let mut w = Writer::create(path, cap_bytes, delete_on_close)?;
     let mut b = Buf::new();
@@ -810,7 +860,7 @@ pub fn note_title_bound(dll: &str) {
     let lower = dll.to_ascii_lowercase();
     let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(w) = guard.as_mut() else { return };
-    if w.title_bound.contains(&lower) {
+    if !enabled() || w.title_bound.contains(&lower) {
         return;
     }
     let mut b = Buf::new();
@@ -1028,7 +1078,10 @@ fn is_code(address: usize) -> bool {
 /// import descriptor's DLL name; `function` the import name or `#ordinal`. Imports bound to an `Unimpl` stub are
 /// traced at entry only. Call [`seal`] before the returned addresses can be called.
 pub fn wrap(target: usize, module: &str, function: &str, bind: Bind) -> usize {
-    if !enabled() {
+    // Installed, not merely recording: after the size cap a thunk is still made (and sealed) so that a bind in
+    // progress gets addresses it can call; the record functions check `enabled`.
+    let common = COMMON.load(Ordering::Acquire);
+    if common == 0 {
         return target;
     }
     let module = module.to_ascii_lowercase();
@@ -1043,10 +1096,6 @@ pub fn wrap(target: usize, module: &str, function: &str, bind: Bind) -> usize {
         }
     };
     if bind != Bind::Unimpl && !is_code(target) {
-        return target;
-    }
-    let common = COMMON.load(Ordering::Acquire);
-    if common == 0 {
         return target;
     }
     let mut name = format!("{module}!{function}");
