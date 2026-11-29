@@ -770,9 +770,92 @@ fn gbuffer_on() -> bool {
 /// depth target of the same size). They are what the FidelityFX upscale is given on that path (the probe of
 /// the same run: depth 2560x1440 format 19, motion vectors 2560x1440 format 34, in pixels, depth from 10000
 /// down to 0.15), so its numbers are used: no jitter is known here, and none is told.
-pub(crate) fn gbuffer(depth: u64, motion: u64, size: [u32; 2]) {
+///
+/// Recorded with the host list that binds them (`list`) and handed over when that list is submitted
+/// ([`gbuffer_submitted`]): lists are recorded as the title records them (the thin threads) while the
+/// presents are served later in the line, so the pass recorded last can be the next frame's, whose
+/// targets the card has not drawn yet when it runs the present being tagged.
+pub(crate) fn gbuffer(list: &crate::host::HostList, depth: u64, motion: u64, size: [u32; 2]) {
     if state().is_none() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
         return;
+    }
+    // (the list's last bind of such a pass stands for it)
+    list.mark_gbuffer(depth, motion, size);
+}
+
+/// The depth and motion vectors last handed over, and how often they were other textures than the time
+/// before (the title's own double buffering, if it has any).
+static GBUFFER_LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static GBUFFER_SWAPS: AtomicU64 = AtomicU64::new(0);
+
+/// The largest G-buffer pass submitted since the last present (area, depth, motion vectors, size):
+/// what the next present tags ([`gbuffer_at_present`]).
+static GBUFFER_PENDING: Mutex<Option<(u64, u64, u64, [u32; 2])>> = Mutex::new(None);
+/// Passes submitted that a larger one of their frame stood before.
+static GBUFFER_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// A host list that bound a G-buffer pass ([`gbuffer`]) is submitted (submissions and presents are
+/// served in the title's order, on one thread). Of the passes submitted before a present,
+/// the largest is the one it tags: the title also fills smaller targets of the same kind (a pass of four
+/// or more targets, motion vectors among them, and a depth of their size: 960x960 at the test save, a
+/// probe's), and taking whichever came last gave a generated frame that pass's depth and motion vectors
+/// now and then (four times in four seconds standing, 2026-11-29: a one-frame picture of garbage).
+pub(crate) fn gbuffer_submitted(depth: u64, motion: u64, size: [u32; 2]) {
+    if state().is_none() || !gbuffer_on() || UPSCALE_TAGS.load(Ordering::Relaxed) {
+        return;
+    }
+    let area = u64::from(size[0]) * u64::from(size[1]);
+    let mut pending = lock(&GBUFFER_PENDING);
+    match *pending {
+        // (The same pass bound again in another of the frame's lists: about six a frame at the test save.)
+        Some((_, d, m, _)) if (d, m) == (depth, motion) => {}
+        Some((largest, .., kept)) if largest >= area => {
+            let n = GBUFFER_PASSED_OVER.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(n, ?size, ?kept, "frame generation: another G-buffer pass of the frame, no larger than the one kept, passed over");
+            }
+        }
+        Some((_, .., kept)) => {
+            let n = GBUFFER_PASSED_OVER.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(n, size = ?kept, larger = ?size, "frame generation: a smaller G-buffer pass of the same frame passed over");
+            }
+            *pending = Some((area, depth, motion, size));
+        }
+        None => *pending = Some((area, depth, motion, size)),
+    }
+}
+
+/// At a present ([`present_start`]): the largest G-buffer pass submitted since the last present
+/// ([`gbuffer_submitted`]) is the one it tags; none submitted, the last one stays.
+fn gbuffer_at_present() {
+    let Some((area, depth, motion, size)) = lock(&GBUFFER_PENDING).take() else { return };
+    // A frame whose only such pass is far smaller than the last one tagged (under half its area: the
+    // title's own dynamic resolution moves less, 1080 to 1440 lines being 0.56) keeps the last one.
+    if let Some(l) = LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && area * 2 < u64::from(l.render[0]) * u64::from(l.render[1])
+    {
+        let n = GBUFFER_PASSED_OVER.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(n, ?size, kept = ?l.render, "frame generation: a frame's only G-buffer pass is far smaller than the last one; that one stays");
+        }
+        return;
+    }
+    {
+        let mut last = lock(&GBUFFER_LAST);
+        if *last != (0, 0) && *last != (depth, motion) {
+            let n = GBUFFER_SWAPS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    depth = format_args!("{depth:#x}"),
+                    motion = format_args!("{motion:#x}"),
+                    ?size,
+                    "frame generation: the G-buffer pass's depth or motion vectors are other textures than the frame before"
+                );
+            }
+        }
+        *last = (depth, motion);
     }
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     if latest.is_none() {
@@ -856,6 +939,8 @@ fn constants(l: &Latest) -> sl::Constants {
 /// presented when it is one plane (`None`: two planes composed).
 pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     let Some(fg) = state() else { return };
+    // The G-buffer pass of the frame this present shows (submitted before it).
+    gbuffer_at_present();
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let count = FRAME.load(Ordering::Relaxed);
     // The amount, at the first present and whenever the menu changed it (looked at twice a second

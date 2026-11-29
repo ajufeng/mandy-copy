@@ -2673,15 +2673,71 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// write-combined and GPU read-only regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    if all.is_empty() {
+    for list in [&WRITE_COMBINED, &GPU_READ_ONLY] {
+        let mut all = list.write().unwrap_or_else(|e| e.into_inner());
+        if all.is_empty() {
+            continue;
+        }
+        all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    }
+    ANY_GPU_READ_ONLY.store(!GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+}
+
+// Leonida: title memory the console has the GPU read only.
+
+/// Title memory whose console protection gives the GPU access but not to write
+/// (`PAGE_GRAPHICS_NOACCESS`, `_READONLY`, `_EXECUTE`, `_EXECUTE_READ`; the title's 32-bit graphics heap has
+/// three such parts: 10 MB, 1 MB and its 27 MB of command and argument memory), as `[start, end)`
+/// ([`title_memory_gpu_read_only`]).
+static GPU_READ_ONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Whether [`GPU_READ_ONLY`] holds anything (looked at before its lock).
+static ANY_GPU_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title asked for `[at, at + len)` with the GPU reading it only: on the console no shader writes
+/// there (a write would fault).
+pub fn title_memory_gpu_read_only(at: usize, len: usize) {
+    if len == 0 {
         return;
     }
-    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+    all.sort_unstable();
+    ANY_GPU_READ_ONLY.store(true, Ordering::Relaxed);
 }
+
+/// The parts of `[start, end)` that lie in GPU read-only title memory, in order and cut to it.
+fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
+    if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || start >= end {
+        return Vec::new();
+    }
+    let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().filter(|&&(from, to)| from < end && to > start).map(|&(from, to)| (from.max(start), to.min(end))).collect()
+}
+
+/// Whether shader writes declared over GPU read-only title memory are left out of the copy-back
+/// (`LEONIDA_GPU_READ_ONLY_NO_BACK`, on unless `0`; `LEONIDA_AB` switches it by turns): the console
+/// cannot have a shader write there, so those bytes are not kept, compared, fetched or landed. Standing
+/// at the waterside (2026-11-29, RTX 4060 Ti): 1,340 MB a frame were declared written there (the views
+/// bound for unordered access reach over the 32-bit heap's read-only parts), and in turns of 3 s (23
+/// phases) the frame was 0.76 +-0.72 ms shorter with them left out (means 1.29 +-0.79). What it risks: the
+/// title changing a part's protection later (`VirtualProtect` may change the GPU bits; the runtime does
+/// not see it), after which writes there would not come back.
+fn gpu_ro_no_back() -> bool {
+    const SWITCH: &str = "LEONIDA_GPU_READ_ONLY_NO_BACK";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(SWITCH).is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line: bytes shaders were declared to write in GPU read-only title memory,
+/// and of them those left out of the copy-back ([`gpu_ro_no_back`]).
+pub(crate) static GPU_RO_DECLARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
@@ -3520,6 +3576,22 @@ mod write_combined_tests {
         write_combined_freed(other, 0);
         assert!(!is_write_combined(other as u64, 0x1000), "the allocation released");
     }
+
+    /// A declared range is cut into the parts that lie in GPU read-only title memory, in order and
+    /// clipped to the range; none outside them, none once let go.
+    #[test]
+    fn gpu_read_only_parts_of_a_range() {
+        use super::{gpu_read_only_parts, title_memory_gpu_read_only};
+        let base = 0x7e00_0000_0000u64;
+        title_memory_gpu_read_only(base as usize + 0x3000, 0x2000);
+        title_memory_gpu_read_only(base as usize, 0x1000);
+        assert_eq!(gpu_read_only_parts(base + 0x800, base + 0x4000), [(base + 0x800, base + 0x1000), (base + 0x3000, base + 0x4000)]);
+        assert_eq!(gpu_read_only_parts(base + 0x1000, base + 0x3000), [], "between them");
+        assert_eq!(gpu_read_only_parts(base + 0x4000, base + 0x4000), [], "an empty range");
+        write_combined_freed(base as usize + 0x3000, 0);
+        assert_eq!(gpu_read_only_parts(base, base + 0x8000), [(base, base + 0x1000)], "the second let go");
+        write_combined_freed(base as usize, 0);
+    }
 }
 
 #[cfg(test)]
@@ -3907,6 +3979,27 @@ impl Shadow {
         if self.elide_skip() {
             self.elide_skipped(len);
             return;
+        }
+        // Leonida: parts the console has the GPU read only cannot have been written there
+        // (`title_memory_gpu_read_only`, `LEONIDA_GPU_READ_ONLY_NO_BACK`): counted, and left out with the switch.
+        let read_only = gpu_read_only_parts(address, address + len);
+        if !read_only.is_empty() {
+            let bytes: u64 = read_only.iter().map(|&(from, to)| to - from).sum();
+            GPU_RO_DECLARED[0].fetch_add(bytes, Ordering::Relaxed);
+            if gpu_ro_no_back() {
+                GPU_RO_DECLARED[1].fetch_add(bytes, Ordering::Relaxed);
+                let mut at = address;
+                for (from, to) in read_only {
+                    if from > at {
+                        list.defer_gpu_write(self, at as usize, (from - at) as usize);
+                    }
+                    at = at.max(to);
+                }
+                if at < address + len {
+                    list.defer_gpu_write(self, at as usize, (address + len - at) as usize);
+                }
+                return;
+            }
         }
         list.defer_gpu_write(self, address as usize, len as usize);
     }

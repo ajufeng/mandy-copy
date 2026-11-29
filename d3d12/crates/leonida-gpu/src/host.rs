@@ -1514,6 +1514,9 @@ pub(crate) struct HostList {
     /// Leonida: the number of the copy of the picture without the interface the list recorded
     /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
     hudless: std::sync::atomic::AtomicU64,
+    /// Leonida: the G-buffer pass's depth, motion vectors and size the list bound last
+    /// (`crate::fg::gbuffer`); taken when the list is submitted.
+    gbuffer: Mutex<Option<(u64, u64, [u32; 2])>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4997,6 +5000,8 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::draw::dispatch_sizes_line(frames);
     #[cfg(feature = "diagnostics")]
+    crate::draw::indirect_runs_line(frames);
+    #[cfg(feature = "diagnostics")]
     crate::draw::batch_why_line(frames);
     crate::watch::port_guard_line(frames);
     #[cfg(feature = "diagnostics")]
@@ -5518,6 +5523,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                gbuffer: Mutex::new(None),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6941,6 +6947,13 @@ impl Host {
                 }
             }
         }
+        // Leonida: the G-buffer passes' depth and motion vectors these lists recorded, likewise: the
+        // presents served after this submission tag them, not those of a frame recorded since.
+        for run in runs {
+            if let Some((depth, motion, size)) = run.take_gbuffer() {
+                crate::fg::gbuffer_submitted(depth, motion, size);
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7897,6 +7910,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.hudless.store(0, Ordering::Relaxed);
+        *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8974,6 +8988,17 @@ impl HostList {
     /// The copy [`HostList::mark_hudless`] noted, 0: none.
     pub(crate) fn hudless(&self) -> u64 {
         self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// Leonida: the list bound the G-buffer pass's depth and motion vectors of `size`
+    /// (`crate::fg::gbuffer`).
+    pub(crate) fn mark_gbuffer(&self, depth: u64, motion: u64, size: [u32; 2]) {
+        *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = Some((depth, motion, size));
+    }
+
+    /// What [`HostList::mark_gbuffer`] noted, taken (at submission).
+    fn take_gbuffer(&self) -> Option<(u64, u64, [u32; 2])> {
+        self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// As [`HostList::hudless`], taken (at submission).
@@ -11528,11 +11553,15 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let [ro_declared, ro_left] =
+                [0, 1].map(|i| crate::shadow::GPU_RO_DECLARED[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if passes + compares + wc_left + ro_declared > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (LEONIDA_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (LEONIDA_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (LEONIDA_WC_NO_BACK); \
+                     {ro_declared:.1} MB declared written in memory the console has the GPU read only, {ro_left:.1} MB of it \
+                     left out (LEONIDA_GPU_READ_ONLY_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

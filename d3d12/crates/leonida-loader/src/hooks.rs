@@ -75,6 +75,12 @@ pub(crate) const RENDER_SCALE_ENV: &str = "LEONIDA_RENDER_SCALE";
 /// Environment variable that makes the title use its own temporal upscaler
 /// on every console profile (Series S otherwise picks FSR).
 pub(crate) const OWN_UPSCALER_ENV: &str = "LEONIDA_OWN_UPSCALER";
+/// Leonida: environment variable for the title's own dynamic resolution (`0.2..=1.0` of the output size). The own
+/// upscaler takes the larger of a minimum (2/3 as shipped) and the scale the title picks frame by frame;
+/// [`RENDER_SCALE_ENV`] pins both to one value. This sets the minimum alone and leaves the title's choice above it,
+/// so the title can render less in a heavy scene, as the console does (0.75 with a 2560x1440 output: 1080 to 1440
+/// lines). A valid [`RENDER_SCALE_ENV`] wins over it.
+pub(crate) const RENDER_SCALE_MIN_ENV: &str = "LEONIDA_RENDER_SCALE_MIN";
 
 /// Leonida: environment variable that tops the title's output modes at 2560x1440 (Series X: the 3840x2160 row
 /// of its mode table becomes 2560x1440, so it never finds a 4K mode and presents 1440p): [`OUTPUT_ENV`] with
@@ -272,13 +278,15 @@ fn parse_scale(text: &str) -> Option<f32> {
 /// # Safety
 /// As `disarm_watchdog`.
 pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
-    let scale = std::env::var(RENDER_SCALE_ENV).ok();
+    let scale = std::env::var(RENDER_SCALE_ENV).ok().filter(|v| !v.trim().is_empty());
+    let min = std::env::var(RENDER_SCALE_MIN_ENV).ok().filter(|v| !v.trim().is_empty());
+    let pinned = scale.as_deref().and_then(parse_scale).is_some();
     let own = std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0");
     let fsr = std::env::var_os(FSR_UPSCALER_ENV).is_some_and(|v| v == "1");
     let output = std::env::var(OUTPUT_ENV).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
         std::env::var_os(OUTPUT_1440_ENV).is_some_and(|v| v == "1").then(|| "2560x1440".to_owned())
     });
-    if scale.is_none() && !own && !fsr && output.is_none() {
+    if scale.is_none() && min.is_none() && !own && !fsr && output.is_none() {
         return 0;
     }
     // Every image the loader maps comes here (the title's DLLs too); only
@@ -320,6 +328,20 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
                 }
             }
             None => tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0"),
+        }
+    }
+    if let Some(text) = min.filter(|_| !pinned) {
+        match parse_scale(&text) {
+            Some(min) => {
+                // The minimum alone (the first of the render-scale patches); the title's own choice stays above it.
+                if let Some(p) = render_scale_patches(base, min, false).into_iter().next() {
+                    // SAFETY: forwarded from this function's contract.
+                    let done = unsafe { apply(base, &p.borrowed()) };
+                    applied += usize::from(done);
+                    tracing::info!(min, applied = done, "the title's own dynamic resolution: its lowest render scale set, the scale above it left to the title ({RENDER_SCALE_MIN_ENV})");
+                }
+            }
+            None => tracing::warn!(text, "{RENDER_SCALE_MIN_ENV} wants a number in 0.2..=1.0"),
         }
     }
     applied

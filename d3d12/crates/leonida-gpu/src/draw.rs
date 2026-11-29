@@ -156,7 +156,7 @@ impl TableGroup {
 }
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum Root {
     #[default]
     None,
@@ -1064,6 +1064,108 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The title's calls on this list since its reset, those of them that set a root argument,
+    /// and what its last indirect execution had: what a next one could be merged with
+    /// ([`indirect_runs_line`]).
+    #[cfg(feature = "diagnostics")]
+    calls: u64,
+    #[cfg(feature = "diagnostics")]
+    root_calls: u64,
+    #[cfg(feature = "diagnostics")]
+    last_indirect: Option<LastIndirect>,
+}
+
+/// A buffer of 256 zeros on the card, for the empty indirect executions of `LEONIDA_EXP_EMPTY_INDIRECT`
+/// ([`State::execute_indirect`]).
+#[cfg(feature = "diagnostics")]
+struct Empty(ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Empty {}
+// SAFETY: as above.
+#[cfg(feature = "diagnostics")]
+unsafe impl Sync for Empty {}
+
+/// [`Empty`], made the first time (committed memory of the default heap starts zeroed).
+#[cfg(feature = "diagnostics")]
+fn empty_record() -> Option<&'static Empty> {
+    static EMPTY: std::sync::OnceLock<Option<Empty>> = std::sync::OnceLock::new();
+    EMPTY
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            let done = unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            };
+            tracing::info!(made = done.is_ok(), "empty indirect records for LEONIDA_EXP_EMPTY_INDIRECT");
+            done.ok()?;
+            made.map(Empty)
+        })
+        .as_ref()
+}
+
+/// An indirect execution's place in its list's calls and what it ran with ([`State::note_indirect_run`]).
+#[cfg(feature = "diagnostics")]
+struct LastIndirect {
+    calls: u64,
+    root_calls: u64,
+    pipeline: usize,
+    kind: u32,
+    stride: u32,
+    roots: Vec<Root>,
+}
+
+/// Since the last frame-rate line, the title's indirect executions: all of them; after one with
+/// the same pipeline, kind and record stride on the same list with no other call of the title's
+/// between; with only root argument sets between that left every root argument as it was; that
+/// changed one; that changed more; with other calls between; after one with another pipeline,
+/// kind or stride; the first of their list; those of at most one record; those with a count in
+/// a buffer. How many could run as fewer, longer executions (diagnostics).
+/// (Then, of the root arguments that changed between two executions of one pipeline: tables,
+/// views, constants, others.)
+#[cfg(feature = "diagnostics")]
+static INDIRECT_RUNS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// `LEONIDA_INDIRECT_RUNS=1` (diagnostics; off): [`INDIRECT_RUNS`] counted, which copies every indirect
+/// execution's root arguments. Standing at the test save on 2026-11-29 (RTX 4060 Ti, 1080 lines): about
+/// 13,000 executions a frame, every one of at most one record with no count in a buffer, none after one
+/// of its pipeline with nothing between; between two of one pipeline the title sets 1.7 tables, 0.9
+/// views and 0.9 constants on average. An empty execution after each of the mesh ones
+/// (`LEONIDA_EXP_EMPTY_INDIRECT`, on and off by turns of 3 s, 57 phases) cost +0.67 +-0.77 ms a frame:
+/// the executions themselves cost the card next to nothing, so merging them would not pay.
+#[cfg(feature = "diagnostics")]
+fn indirect_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_INDIRECT_RUNS"))
+}
+
+/// For the frame-rate line: the title's indirect executions by what came between them ([`INDIRECT_RUNS`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn indirect_runs_line(frames: f64) {
+    let n: [f64; 14] = std::array::from_fn(|i| INDIRECT_RUNS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if n[0] > 0.0 {
+        tracing::info!(
+            "the title's indirect executions per frame: {:.0}; after one of the same pipeline and signature on their list: {:.0} with no \
+             call between, {:.0} with only root argument sets between that left them as they were, {:.0} that changed one root \
+             argument, {:.0} that changed more, {:.0} with other calls between; {:.0} after another pipeline or signature, {:.0} \
+             first of their list; {:.0} of at most one record, {:.0} with a count in a buffer; root arguments changed between \
+             two of one pipeline: {:.0} tables, {:.0} views, {:.0} constants, {:.0} other",
+            n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[12], n[13]
+        );
+    }
 }
 
 impl Drop for State {
@@ -1115,7 +1217,20 @@ fn scissor_test() -> bool {
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
 /// by what the shader's triangles cover.
+///
+/// Also by turns, as timing experiments (`LEONIDA_AB` switches): `LEONIDA_EXP_MESH_SKIP` (what the
+/// mesh draws cost the card in all) and `LEONIDA_EXP_MESH_ONE_PIXEL` (what is left of it without
+/// their pixels: the mesh programs' own share).
 fn mesh_test() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    {
+        if crate::ab::pick("LEONIDA_EXP_MESH_SKIP") == Some(true) {
+            return 1;
+        }
+        if crate::ab::pick("LEONIDA_EXP_MESH_ONE_PIXEL") == Some(true) {
+            return 2;
+        }
+    }
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LEONIDA_MESH_TEST").as_deref() {
         Ok("skip") => 1,
@@ -2035,15 +2150,33 @@ impl State {
         }
     }
 
+    /// A call of the title's on this list ([`indirect_runs_line`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn tick(&mut self) {
+        self.calls += 1;
+    }
+
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.root_calls += 1;
+        }
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -2161,11 +2294,11 @@ impl State {
                 // SAFETY: live host resources.
                 let (m, d) = unsafe { (motion.GetDesc(), depth.GetDesc()) };
                 if (m.Width, m.Height) == (d.Width, d.Height) {
-                    crate::fg::gbuffer(self.depth as u64, titles[i] as u64, [m.Width as u32, m.Height]);
+                    crate::fg::gbuffer(list, self.depth as u64, titles[i] as u64, [m.Width as u32, m.Height]);
                 }
             }
         }
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let now =(keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("LEONIDA_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -4704,9 +4837,11 @@ impl State {
     }
 
     /// A mesh draw under `LEONIDA_MESH_TEST=scissor` rasterises one pixel:
-    /// the scissors before it (`on`), the title's after it.
-    fn mesh_scissor(&self, list: &HostList, on: bool) {
-        if mesh_test() != 2 {
+    /// the scissors before it (`on`), the title's after it. `mode`: [`mesh_test`] as it was
+    /// for the draw (taken once, so that the title's scissors come back whatever a switch by
+    /// turns did in between).
+    fn mesh_scissor(&self, list: &HostList, on: bool, mode: u8) {
+        if mode != 2 {
             return;
         }
         if on {
@@ -4724,7 +4859,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         // (A test of the mesh programs leaves some out on purpose.)
-        let held = mesh_test() == 1 || !mesh_kept(self.pipeline);
+        let mode = mesh_test();
+        let held = mode == 1 || !mesh_kept(self.pipeline);
         if held {
             crate::drops::begin();
             crate::drops::note(Why::SkipList);
@@ -4735,7 +4871,7 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    self.mesh_scissor(list, true);
+                    self.mesh_scissor(list, true, mode);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
@@ -4748,7 +4884,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-                    self.mesh_scissor(list, false);
+                    self.mesh_scissor(list, false, mode);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -5262,6 +5398,9 @@ impl State {
                     }
                 }
             }
+            // The table's descriptor copies noted by `make_listed`, in one call
+            // (`LEONIDA_BATCH_DESCRIPTORS`): before anything else can make these slots.
+            crate::descriptor::host::flush_listed();
             made.push((slot, first * 32));
         }
         made
@@ -5723,6 +5862,62 @@ impl State {
         Some((scratch, at))
     }
 
+    /// What came between this indirect execution and the one before it on the list
+    /// ([`INDIRECT_RUNS`]): whether the two could run as one.
+    #[cfg(feature = "diagnostics")]
+    fn note_indirect_run(&mut self, kind: u32, stride: u32, max: u32, counted: bool) {
+        const DISPATCH: u32 = 2;
+        let roots = if kind == DISPATCH { &self.compute } else { &self.graphics };
+        let class = match &self.last_indirect {
+            Some(l) if l.pipeline == self.pipeline && l.kind == kind && l.stride == stride => {
+                // (This call is counted already: `tick` comes first.)
+                let between = self.calls.saturating_sub(l.calls + 1);
+                let root_sets = self.root_calls - l.root_calls;
+                if between == 0 {
+                    1
+                } else if between == root_sets {
+                    let n = roots.len().max(l.roots.len());
+                    let mut changed = 0;
+                    for i in (0..n).filter(|&i| roots.get(i) != l.roots.get(i)) {
+                        changed += 1;
+                        let at = match roots.get(i) {
+                            Some(Root::Table(_)) => 10,
+                            Some(Root::View(_)) => 11,
+                            Some(Root::Constants(_)) => 12,
+                            _ => 13,
+                        };
+                        INDIRECT_RUNS[at].fetch_add(1, Ordering::Relaxed);
+                    }
+                    match changed {
+                        0 => 2,
+                        1 => 3,
+                        _ => 4,
+                    }
+                } else {
+                    5
+                }
+            }
+            Some(_) => 6,
+            None => 7,
+        };
+        INDIRECT_RUNS[0].fetch_add(1, Ordering::Relaxed);
+        INDIRECT_RUNS[class].fetch_add(1, Ordering::Relaxed);
+        if max <= 1 {
+            INDIRECT_RUNS[8].fetch_add(1, Ordering::Relaxed);
+        }
+        if counted {
+            INDIRECT_RUNS[9].fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_indirect = Some(LastIndirect {
+            calls: self.calls,
+            root_calls: self.root_calls,
+            pipeline: self.pipeline,
+            kind,
+            stride,
+            roots: roots.clone(),
+        });
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -5739,6 +5934,10 @@ impl State {
         // Why it does not run, if it does not: counted by the caller
         // (`crate::drops`, the row of indirect executions).
         crate::drops::begin();
+        #[cfg(feature = "diagnostics")]
+        if indirect_runs_on() {
+            self.note_indirect_run(kind, stride, max, count.is_some());
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5827,7 +6026,8 @@ impl State {
             why("no host signature");
             return false;
         };
-        if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
+        let mode = if kind == MESH { mesh_test() } else { 0 };
+        if kind == MESH && (mode == 1 || !mesh_kept(self.pipeline)) {
             crate::drops::note(Why::SkipList);
             why("mesh draws are switched off (LEONIDA_MESH_TEST=skip)");
             return false;
@@ -5952,7 +6152,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
-            self.mesh_scissor(list, true);
+            self.mesh_scissor(list, true, mode);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -5966,8 +6166,20 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        // Timing experiment (`LEONIDA_AB` switch `LEONIDA_EXP_EMPTY_INDIRECT`): after each of the title's
+        // mesh executions one more of the same signature, whose record launches nothing (a buffer of
+        // zeros): what an indirect execution costs the card by itself, its work aside.
+        #[cfg(feature = "diagnostics")]
+        if kind == MESH
+            && crate::ab::pick("LEONIDA_EXP_EMPTY_INDIRECT") == Some(true)
+            && let Some(zero) = empty_record()
+        {
+            // SAFETY: an open list with everything set; a buffer of zeros larger than any record, kept
+            // for good, read through implicit promotion from the common state.
+            unsafe { list.list.ExecuteIndirect(&signature, 1, &zero.0, 0, None::<&ID3D12Resource>, 0) };
+        }
         if kind == MESH {
-            self.mesh_scissor(list, false);
+            self.mesh_scissor(list, false, mode);
         }
         if let Some(pack) = pack {
             // The records set three words of its user data.

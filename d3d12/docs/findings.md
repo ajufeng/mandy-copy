@@ -808,3 +808,101 @@ formats (`CreateCommittedResource3`) can be read through the view itself, which 
   and no pass of its own around a direct dispatch. Their 16 to 17 ms of a timing run are not the many: the 830
   under 5 us each (463 of them `CS_ComputeImposterTransform`, 0.5 us each) are 0.9 ms together, 15 kinds over 200
   us each are 6.6 ms and 42 kinds of 50 to 200 us 4.2 ms: the screen-sized passes.
+
+## Where the frame goes at the launcher's default, and what a "native" runtime would change (2026-11-29)
+
+The same PC and save, the launcher's default since e4973b5db: Series X, a 2560x1440 output, the title's own dynamic
+resolution from 1080 lines up (it sat at 1080 here), frame generation off for the measurements.
+
+- **The card: 56 ms a frame** in a timing run (`LEONIDA_GPU_TIMING=1`), busy about 92 % of the frame in plain runs.
+  Indirect executions 31 ms in 12,900 to 13,100 a frame, dispatches 12.9 ms in 1,530, direct mesh draws 5.8 ms in
+  2,760, clamp batches 3.5 ms in 940. The forty heaviest kinds of command are 26 ms together and the heaviest one
+  1.5 ms: no one program to take on, a long tail of small draws (indirect mesh draws ask for 44,000 to 53,000 groups
+  a frame together, about four each).
+- **The indirect executions themselves cost next to nothing.** Counted (`LEONIDA_INDIRECT_RUNS=1`): every one of
+  them has at most one record and no count in a buffer; none follows one of its pipeline with nothing between; between
+  two of one pipeline the title sets 1.7 tables, 0.9 views and 0.9 constants on average (6,500 of 13,000 such pairs).
+  An empty execution after each of the title's mesh ones (`LEONIDA_AB=3,LEONIDA_EXP_EMPTY_INDIRECT`, 57 phases):
+  +0.67 +-0.77 ms a frame. Merging executions into longer ones would save nothing.
+- **The submit thread: 55 to 65 ms busy a frame** ("sub worked"), sampled (`LEONIDA_PROFILE`, 9,400 samples): the
+  submissions 64 % (refreshes of host copies 14 %, shadow updates 8 %, the write watch 7 %), the presents 22 % (13.5 %
+  of it the present smoother's sleep), and about 45 % of all samples waits. Its own line: preparing 48 ms a frame
+  (copies of title memory 17.6 ms, 65 MB), copying back 23 ms (1.1 MB: mostly waiting for the card).
+
+- **With no mesh draw at all the frame is still about 50 ms.** Every mesh draw left out by turns of 3 s
+  (`LEONIDA_AB=3,LEONIDA_EXP_MESH_SKIP`: 8,600 to 15,000 draws a frame down to 850 to 1,300, about 37 ms of the card's
+  timed work), each phase against the two around it (`G:\gta6port\tools\ab_pairs.py`, 38 pairs): -7.7 ms (median of
+  the pairs' medians; in the world -5 to -12), the frame 48 to 57 ms. The submit thread then sets it: it works 53.6 ms
+  a frame in that run. Taking work off the card alone stops there; the copies have to go first or together.
+
+So both walls stand at about the frame, and the card is the first. A runtime that lets the card read title memory
+where it lies (D33T0X/Native-Runtime, 2026-11-28/29: no per-frame copies, lists recorded straight into Direct3D 12
+on the title's threads) takes away part of the second wall, not the first: its shaders come from the same
+translator family, and the card's 56 ms are the translated programs' own work. Its world frames took 0.4 to
+0.83 s (debug-layer builds, ray tracing off) by its own notes. Leonida already records on the title's threads
+(the thin threads) and keeps windows of title memory in card memory the CPU maps (`LEONIDA_WINDOWS_BAR_MB`); the
+title's 32-bit graphics heap read in place cost 290 ms a frame on this card (31,000 fills a frame read out of that
+memory on the CPU: `LEONIDA_PORT_CONSTANTS`, above), so
+what may stay on the card follows the console's own memory classes (write-combined garlic the CPU rarely reads,
+coherent onion it reads), not a rule for all. Nor does Vulkan open another way on this PC: driver 616.64 offers
+`VK_EXT_external_memory_host` and `VK_KHR_map_memory2` but not `VK_EXT_map_memory_placed` (vulkaninfo, 2026-11-29),
+so card memory cannot be mapped at the title's own addresses there either.
+
+Picture faults found on the way:
+
+- **Frame generation tagged another pass's depth and motion vectors now and then.** The title fills a second pass
+  that looks like the G-buffer to the test in `State::set_targets` (four or more targets, motion vectors among them, a
+  depth of their size): 960x960, a probe's. Whichever was recorded last was tagged, and recorded at once on the thin
+  threads, before the present of the frame before was served: four switches in four seconds standing. Now each list
+  carries the pass it bound to its submission, and a present tags the largest one submitted before it (a frame
+  whose only such pass is under half the last one's area keeps the last).
+- **Console programs' LDS accesses past their allocation reached the translator's own words** (the halves' counter,
+  the exchange, the ticket, a packed neighbour's slice): no bound at all before. Bounded now, as on the console (a
+  read gives 0, a write or atomic is dropped), after D33T0X/Native-Runtime 733b7cc and 745db9a (`xlate`,
+  GPL-3.0-or-later), whose runs had a program clearing 4,096 bytes of its 3,300 write into the exchange
+  (`LEONIDA_LDS_BOUNDS=0`: as before).
+- **Copy-back elision (`LEONIDA_COPYBACK_ELIDE`, from maren-halv/VIctory-DXR) is not usable here.** Named in
+  `LEONIDA_AB` its watching runs in both phases: the submitting thread's list steps took 446 ms a frame against 21.7
+  in the start before on the same build (frames 495 ms median, the card 25 % busy), and in the whole run it
+  promoted no copy and left out nothing (its own line: 0 promoted, 0 demoted, 0 declarations skipped). What it
+  watches for, a big copy only the card ever changes, did not occur standing at the waterside.
+
+- **Windows given a side in the card's memory do not pay either** (`LEONIDA_CARD_WINDOWS_MB=1024` with
+  `LEONIDA_CARD_RESERVE_BUDGETS=1`, after TaynanGT/Vice-Tay f3dfb5b; one start each, same save): 345 windows got a
+  card side and none was left in the PC's memory (892 MB read over the bus before), and the frame went from 57.0 to
+  66.2 ms median (the submitting thread 54.9 to 59.7 ms worked: those windows' bytes are now sent up), at 10,300 and
+  11,100 draws. Not taken.
+
+- **The title's 32-bit graphics heap is five parts the console treats apart.** The title makes its 185 MB
+  placeholder into graphics memory with five `MEM_REPLACE_PLACEHOLDER` calls, whose protections `XMemVirtualAlloc`
+  now logs too (they returned before it did): 10 MB `0x1004` (CPU cached, GPU read-only), 1 MB `0x1404`
+  (write-combined, GPU read-only), 27 MB `0x8404` (write-combined, GPU execute-read: command and argument
+  memory), 47 MB `0x2404` (write-combined, GPU read-write) and 100 MB `0x2004` (CPU cached, GPU read-write). The
+  copy that carries most of a frame's traffic (174 MB, starting 11 MB in) spans the last four, so the whole-copy
+  rule of `LEONIDA_WC_NO_BACK` never takes it; shader writes declared over its GPU read-only parts can be nothing
+  on the console. Those parts are now left out of what shaders are declared to write
+  (`LEONIDA_GPU_READ_ONLY_NO_BACK`, on; `Shadow::gpu_writes`): 1,340 MB a frame were declared there standing,
+  and in turns of 3 s (23 phases) the frame was 0.76 +-0.72 ms shorter without them (means 1.29 +-0.79).
+
+- **The eight list threads, sampled** (`LEONIDA_PROFILE` on `leonida-list`, 81,000 samples in a minute standing):
+  43 % of their samples wait (35 % for work, 8 % on contended locks), so they are not what holds the frame. Of the
+  rest, `State::bind` is 51.5 % of all samples (mostly through the indirect executions' `prepare_for`),
+  `HostHeap::make_listed` 17.4 % (view creation 7.9 %, a `CopyDescriptorsSimple` a slot), `readable` 14.7 %,
+  `shadow::lookup` 6.3 %, the slots' references (`HostHeap::keep` 5.2 %, the COM reference counts 4 %), and the
+  driver and Direct3D runtime about 15 %. Now `keep` takes no reference for a slot that holds the resource already,
+  and a table's copies can go in one call (`LEONIDA_BATCH_DESCRIPTORS`, after PL-VIP/sureVI 60cc6e4): in turns of
+  3 s (66 phases) the frame was the same (-0.01 +-0.31 ms) and no device was lost, so it stays off: the list
+  threads have room, and what they spend does not hold the frame.
+
+What this points to, in order: the CPU's share first, since it stands right behind the card standing and in front
+of it moving (the card waited 21.5 ms a frame behind the submit thread on the tour) - the copy-back of
+write-combined memory by its memory class (the console's own rules: the CPU reads garlic only uncached, so rarely),
+copy-back elision (`LEONIDA_COPYBACK_ELIDE`), and the list threads' 290 to 340 ms of CPU a frame (the process uses
+530 to 600 ms of CPU a frame, 8.7 of the 7600X's 12 threads: at 33 ms a frame there is not room for that); then
+the card's own 55 ms.
+
+- **`CS_DefragHeap_ComputeRelocations` (`02384a60fda6f2d0`) is dropped every frame**, and two particle programs
+  (`5e3dd99e0f067aee`, `57f1b81de55c2842`) with it: no 32-lane form takes them. The first is a group of 128 threads
+  (two console waves) that shares LDS between them through atomics (`ds_add_rtn_u32`, `ds_cmpst_rtn_b32`), lane counts
+  (`v_mbcnt`) and lane reads (`v_readlane`) inside lane branches; the others are one console wave with LDS read and
+  written in one lane branch region (`LEONIDA_WAVE_WHY=1`). Neither the paired nor the wave-wide form takes them.

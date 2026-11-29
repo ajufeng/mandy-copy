@@ -3,9 +3,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game <folder with game_scarlett_master.exe>
 #
-# By default the game runs as on an Xbox Series X, rendering 2560x1440 (render scale 2/3 of its 3840x2160 output)
-# with its own temporal upscaler; -SeriesS runs the lighter Series S profile instead, where the game renders its own
-# 720p picture and DLSS takes it to 1080p. -Resolution sets the rendered height (Series X: 1080 or 1440). DLSS and DLSS
+# By default the game runs as on an Xbox Series X with a 2560x1440 output and its own dynamic resolution and temporal
+# upscaler: it renders between 1080 and 1440 lines by how long its frames take (-Lowest 1080); -SeriesS runs the
+# lighter Series S profile instead, where the game renders its own 720p picture and DLSS takes it to 1080p.
+# -Resolution holds one rendered height instead (Series X: 1080 or 1440), -Lowest sets the lowest one. DLSS and DLSS
 # frame generation need a few of NVIDIA's own files that no repository may carry: d3d12\Get-NVIDIA-DLSS.cmd fetches
 # them from NVIDIA's GitHub once (about 70 MB). Without them the picture is stretched to the screen instead.
 # In the game: F1 = settings (frame generation, frame-rate cap, DLSS preset ...), F3 = the numbers panel.
@@ -26,6 +27,9 @@
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
+# -Lowest        the lowest height of the title's own dynamic resolution (1080 by default on Series X): it renders
+#                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
+#                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -Capture       F9 in the game saves that frame and the pictures it drew
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
@@ -43,6 +47,7 @@ param(
     [switch]$SeriesS,
     [switch]$Quality,
     [ValidateSet('', '2160', '1440', '1080', '720', '540', '480')][string]$Resolution = '',
+    [ValidateSet('', '1440', '1080', '720', '540', '480')][string]$Lowest = '',
     [ValidateSet('', 'quality', 'balanced', 'performance', 'ultra')][string]$Dlss = '',
     [ValidateSet(0, 2, 3, 4, 5, 6)][int]$FrameGen = 0,
     [switch]$NoFrameGen,
@@ -84,8 +89,9 @@ $launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion)
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true
-    # 1440 lines and the title's own upscaler, unless DLSS (which frame generation brings with it) makes the output.
-    if (-not $Resolution -and -not $Dlss -and -not $FrameGen) { $Resolution = '1440' }
+    # 1080 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
+    # (-Resolution) or DLSS (which -FrameGen brings with it) makes the output.
+    if (-not $Resolution -and -not $Lowest -and -not $Dlss -and -not $FrameGen) { $Lowest = '1080' }
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
@@ -95,5 +101,6 @@ foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
 if ($Resolution) { $launch.Resolution = $Resolution }
+if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
