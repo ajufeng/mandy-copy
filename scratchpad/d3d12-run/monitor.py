@@ -2,12 +2,13 @@ import ctypes as c
 from ctypes import wintypes as w
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_space import capacity
+from verify_space import capacity, read_manifest
 from run_job import RunJob
 
 STORAGE_INTERVAL = 0.5
@@ -89,19 +90,31 @@ def finish(folder, job, reason, terminate=True):
     (folder / "end.txt").write_text(reason, encoding="utf-8", newline="\n")
 
 
-def monitor(folder):
-    root = int((folder / "pid.txt").read_text(encoding="utf-8-sig").strip())
-    born = int((folder / "created.txt").read_text(encoding="utf-8-sig").strip())
-    deadline = born / 10_000_000 - 11_644_473_600 + 1200
-    deadline_reason = "20 minute limit"
+def run_deadline(folder, born):
+    minutes = read_manifest(folder).get("time_limit_minutes", 20)
+    if type(minutes) is not int or not 1 <= minutes <= 90:
+        raise ValueError("time_limit_minutes must be an integer from 1 to 90")
+    deadline = born / 10_000_000 - 11_644_473_600 + minutes * 60
     stop_at = folder / "stop-at.txt"
     if stop_at.exists():
         configured_deadline = float(stop_at.read_text(encoding="utf-8-sig").strip())
+        if not math.isfinite(configured_deadline):
+            raise ValueError("stop-at.txt must contain a finite Unix timestamp")
         if configured_deadline < deadline:
-            deadline = configured_deadline
-            deadline_reason = "configured stop time"
+            return configured_deadline, "configured stop time"
+    return deadline, f"{minutes} minute limit"
+
+
+def monitor(folder):
+    root = int((folder / "pid.txt").read_text(encoding="utf-8-sig").strip())
+    born = int((folder / "created.txt").read_text(encoding="utf-8-sig").strip())
 
     with RunJob.attach(root, born) as job:
+        try:
+            deadline, deadline_reason = run_deadline(folder, born)
+        except (OSError, ValueError) as error:
+            finish(folder, job, f"Invalid run deadline: {error}")
+            return
         if (folder / "stop").exists() or time.time() >= deadline:
             finish(folder, job, "stopped before launch")
             return

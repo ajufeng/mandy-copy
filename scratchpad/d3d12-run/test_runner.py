@@ -42,13 +42,14 @@ class RunnerTests(unittest.TestCase):
         self.attempt.mkdir()
         self.temp = self.root / "shared temp"
 
-    def call_preflight(self):
+    def call_preflight(self, *args):
         return subprocess.run(
             [
                 "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 str(self.scripts / "start.ps1"), "-Name", self.attempt.name,
                 "-Source", self.source.name, "-RunRoot", str(self.runs),
                 "-TempDir", str(self.temp), "-Python", sys.executable, "-PreflightOnly",
+                *args,
             ],
             cwd=self.root, capture_output=True, text=True, timeout=10,
         )
@@ -89,7 +90,23 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(budget["estimates"], [[str(output), 12 * 1024 ** 3]])
         self.assertEqual(budget["system_commit_target_gib"], 62)
         self.assertEqual(budget["minimum_start_system_gib"], 20)
+        self.assertEqual(budget["time_limit_minutes"], 20)
         self.assertFalse((self.attempt / "pid.txt").exists())
+
+    def test_accepts_bounded_run_minutes(self):
+        for minutes in (1, 90):
+            with self.subTest(minutes=minutes):
+                result = self.call_preflight("-TimeLimitMinutes", str(minutes))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("space.json")["time_limit_minutes"], minutes)
+
+    def test_rejects_invalid_run_minutes(self):
+        for minutes in ("0", "91", "1.5", "NaN"):
+            with self.subTest(minutes=minutes):
+                result = self.call_preflight("-TimeLimitMinutes", minutes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("TimeLimitMinutes", result.stderr)
+                self.assertFalse((self.attempt / "space.json").exists())
 
     def test_rejects_an_unbudgeted_saved_menu_path(self):
         self.options({"LEONIDA_LOG": "info"})
@@ -142,6 +159,22 @@ class RunnerTests(unittest.TestCase):
         result = self.call_preflight()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_accepts_only_classic_for_explicit_input_layout(self):
+        self.options({"LEONIDA_KBM": "CLASSIC"})
+        result = self.call_preflight()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unattended option LEONIDA_KBM needs classic", result.stderr)
+        self.options({"LEONIDA_KBM": "classic"})
+        menu = self.source / "d3d12/leonida-settings.txt"
+        menu.write_text("LEONIDA_KBM=other\n", encoding="utf-8", newline="\n")
+        result = self.call_preflight()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Saved menu setting LEONIDA_KBM needs classic", result.stderr)
+        menu.write_text("LEONIDA_KBM=classic\n", encoding="utf-8", newline="\n")
+        result = self.call_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read("effective-options.json")["LEONIDA_KBM"], "classic")
+
     def test_worker_environment_cleanup_is_process_local(self):
         command = (
             ". './runner_options.ps1'; Clear-UnattendedRuntimeEnvironment; "
@@ -162,7 +195,7 @@ class CapacityAdapterTests(unittest.TestCase):
             manifest = path / "space.json"
             budget = dict(
                 system=directory, output=directory, temp=directory, cargo_target=directory,
-                start_system_gib=0, start_work_gib=0,
+                start_system_gib=0, start_work_gib=0, time_limit_minutes=90,
             )
             for estimate in (0, 2 ** 62):
                 manifest.write_text(json.dumps({**budget, "estimate_bytes": estimate}), encoding="utf-8", newline="\n")
@@ -180,7 +213,7 @@ class CapacityAdapterTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
 class MonitorTests(unittest.TestCase):
-    def run_monitor(self, attempt, **floors):
+    def run_monitor(self, attempt, expected_reason="Storage stop:", **floors):
         directory = str(attempt)
         budget = dict(system=directory, output=directory, temp=directory, cargo_target=directory, **floors)
         (attempt / "space.json").write_text(json.dumps(budget), encoding="utf-8", newline="\n")
@@ -195,7 +228,7 @@ class MonitorTests(unittest.TestCase):
             )
             self.assertEqual(monitor.returncode, 0, monitor.stderr)
             root.wait(timeout=5)
-            self.assertIn("Storage stop:", (attempt / "end.txt").read_text(encoding="utf-8"))
+            self.assertIn(expected_reason, (attempt / "end.txt").read_text(encoding="utf-8"))
         finally:
             if root.poll() is None:
                 root.kill()
@@ -212,6 +245,36 @@ class MonitorTests(unittest.TestCase):
             attempt = Path(directory)
             self.run_monitor(attempt, start_system_gib=0, start_work_gib=0, stop_system_gib=2 ** 31)
             self.assertTrue((attempt / "guard-ready").exists())
+
+    def test_deadline_uses_default_and_earlier_absolute_stop(self):
+        from monitor import run_deadline
+
+        born = (11_644_473_600 + 100) * 10_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            attempt = Path(directory)
+            manifest = attempt / "space.json"
+            stop = attempt / "stop-at.txt"
+            manifest.write_text("{}", encoding="utf-8", newline="\n")
+            self.assertEqual(run_deadline(attempt, born), (1300, "20 minute limit"))
+            manifest.write_text('{"time_limit_minutes":90}', encoding="utf-8", newline="\n")
+            self.assertEqual(run_deadline(attempt, born), (5500, "90 minute limit"))
+            stop.write_text("2000.5\n", encoding="utf-8", newline="\n")
+            self.assertEqual(run_deadline(attempt, born), (2000.5, "configured stop time"))
+            stop.write_text("6000\n", encoding="utf-8", newline="\n")
+            self.assertEqual(run_deadline(attempt, born), (5500, "90 minute limit"))
+
+    def test_invalid_or_elapsed_deadline_stops_before_readiness(self):
+        cases = (
+            (True, "100", "Invalid run deadline: time_limit_minutes"),
+            (90, "NaN", "Invalid run deadline: stop-at.txt"),
+            (90, "100", "stopped before launch"),
+        )
+        for minutes, stop, reason in cases:
+            with self.subTest(minutes=minutes, stop=stop), tempfile.TemporaryDirectory() as directory:
+                attempt = Path(directory)
+                (attempt / "stop-at.txt").write_text(stop, encoding="utf-8", newline="\n")
+                self.run_monitor(attempt, expected_reason=reason, time_limit_minutes=minutes)
+                self.assertFalse((attempt / "guard-ready").exists())
 
 
 if __name__ == "__main__":

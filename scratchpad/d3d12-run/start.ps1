@@ -8,6 +8,7 @@ param(
     [string]$TempDir = 'D:\Leonida-d3d12-run\tmp',
     [string]$Python = 'C:\Python314\python.exe',
     [ValidateRange(0, 2147483647)][int]$SystemCommitTargetGiB = 62,
+    [ValidatePattern('\A(?:[1-9]|[1-8][0-9]|90)\z')][string]$TimeLimitMinutes = '20',
     [switch]$PreflightOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,7 @@ try {
         cargo_target = Join-Path $runtime 'target'
         extra_paths = @($runtime, (Join-Path $RunRoot 'state\cache-2'))
         estimates = @()
+        time_limit_minutes = [int]$TimeLimitMinutes
         # One title run used 15.5 GiB on C: abruptly. Retain room for that and the 4 GiB stop floor.
         minimum_start_system_gib = 20
         system_commit_target_gib = $SystemCommitTargetGiB

@@ -1,5 +1,5 @@
 $unattendedPaths = 'LEONIDA_CAPTURE', 'LEONIDA_RECORD', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
-$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_BATCH_KEPT', 'LEONIDA_AB') + $unattendedPaths
+$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_BATCH_KEPT', 'LEONIDA_AB', 'LEONIDA_KBM') + $unattendedPaths
 # Scalar entries written by the D3D12 F1 menu. Review new entries for storage effects before adding them.
 $unattendedMenuScalars = @(
     'LEONIDA_UPSCALE', 'LEONIDA_RENDER_SCALE', 'LEONIDA_FRAME_GEN', 'LEONIDA_ASPECT', 'LEONIDA_PRESENT_SCALE',
@@ -23,6 +23,9 @@ function Get-RunnerDirectoryPath([string]$Path) {
 }
 
 function Assert-UnattendedScalarValue([string]$Name, [string]$Value, [string]$Source) {
+    if ($Name -eq 'LEONIDA_KBM' -and $Value -cne 'classic') {
+        throw "$Source $Name needs classic."
+    }
     if ($Name -eq 'LEONIDA_BATCH_KEPT' -and $Value -notin '0', '1') {
         throw "$Source $Name needs 0 or 1."
     }
