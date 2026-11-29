@@ -12,6 +12,9 @@
 
 pub mod error;
 pub mod format;
+pub mod gpu_detile;
+mod gpu_detile_helper;
+pub mod gpu_detile_spv;
 pub mod layout;
 pub mod registry;
 pub mod shadow;
@@ -26,6 +29,14 @@ pub use format::{
     has_tsharp_index, is_r64ui_atomic_format, is_zombie_tsharp, minimal_mutable_format_list,
     mutable_image_create_flags, tsharp_index_of, tsharp_index_word, tsharp_key, tsharp_kind_of,
     vk_format_element,
+};
+pub use gpu_detile::{
+    BdaStagingBuffer, GpuDetileBarrier, GpuDetileDispatch, GpuDetileHelper, GpuDetileParams,
+    GpuDetilePipeline, GpuDetilePushConstants, GpuDetileSubresource, upload_tiled_subresource_gpu,
+    upload_tiled_subresource_gpu_from_bda,
+};
+pub use gpu_detile_spv::{
+    GPU_DETILE_PUSH_CONSTANT_BYTES, GPU_DETILE_SPIRV, GPU_DETILE_WORKGROUP_SIZE_X,
 };
 pub use layout::{MipLayout, MipTailPlacement, SurfaceDesc, SurfaceDimension, SurfaceLayout, SwizzleMode};
 pub use registry::{
