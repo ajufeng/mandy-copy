@@ -366,6 +366,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-d3d12x"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rustc-hash",
+ "smallvec",
+ "thiserror",
+ "tracing",
+ "vk-backend",
+ "vk-cmd-ir",
+ "vk-memory",
+ "vk-pipelines",
+ "vk-present",
+ "vk-rdna-decode",
+ "vk-scheduler",
+ "vk-textures",
+]
+
+[[package]]
 name = "vk-memory"
 version = "0.1.0"
 dependencies = [
@@ -376,6 +395,18 @@ dependencies = [
  "smallvec",
  "thiserror",
  "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "vk-os-pal"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "thiserror",
+ "tracing",
+ "vk-memory",
  "windows-sys",
 ]
 
@@ -421,6 +452,24 @@ dependencies = [
  "smallvec",
  "thiserror",
  "zlib-rs",
+]
+
+[[package]]
+name = "vk-replay"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "parking_lot",
+ "rustc-hash",
+ "smallvec",
+ "thiserror",
+ "tracing",
+ "vk-backend",
+ "vk-cmd-ir",
+ "vk-memory",
+ "vk-pipelines",
+ "vk-scheduler",
+ "vk-textures",
 ]
 
 [[package]]
