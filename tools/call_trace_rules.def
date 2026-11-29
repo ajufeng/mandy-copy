@@ -101,6 +101,8 @@ CT_SKIP("toupper")
 CT_SKIP("tolower")
 CT_SKIP("towupper")
 CT_SKIP("towlower")
+// SVML vector math (__vdecl_*) passes arguments in YMM registers, which the stubs do not preserve.
+CT_SKIP_HAS("__vdecl")
 
 // No frame may sit between these and their caller (setjmp records the caller's frame), they never return, they
 // start an unwind, or they take more variadic arguments than the wrap stub copies.
@@ -116,6 +118,12 @@ CT_ENTRY("RtlUnwind")
 CT_ENTRY("RtlUnwindEx")
 CT_ENTRY("RtlRestoreContext")
 CT_ENTRY("RtlCaptureContext")
+CT_ENTRY("RtlCaptureContext2")
+// Stack walks and caller lookups: a wrap frame would end the walk at the stub or return the stub's address.
+CT_ENTRY("RtlCaptureStackBackTrace")
+CT_ENTRY("CaptureStackBackTrace")
+CT_ENTRY("RtlWalkFrameChain")
+CT_ENTRY("RtlGetCallersAddress")
 CT_ENTRY("exit")
 CT_ENTRY("_exit")
 CT_ENTRY("_Exit")
