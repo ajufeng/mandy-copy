@@ -1,5 +1,6 @@
 $unattendedPaths = 'LEONIDA_CAPTURE', 'LEONIDA_RECORD', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
-$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_BATCH_KEPT', 'LEONIDA_AB', 'LEONIDA_KBM') + $unattendedPaths
+$unattendedExperimentToggles = 'LEONIDA_BATCH_KEPT', 'LEONIDA_STREAM_FRONT', 'LEONIDA_WIDE_HALF'
+$unattendedOptions = @('LEONIDA_LOG', 'LEONIDA_AB', 'LEONIDA_KBM') + $unattendedExperimentToggles + $unattendedPaths
 # Scalar entries written by the D3D12 F1 menu. Review new entries for storage effects before adding them.
 $unattendedMenuScalars = @(
     'LEONIDA_UPSCALE', 'LEONIDA_RENDER_SCALE', 'LEONIDA_FRAME_GEN', 'LEONIDA_ASPECT', 'LEONIDA_PRESENT_SCALE',
@@ -26,14 +27,15 @@ function Assert-UnattendedScalarValue([string]$Name, [string]$Value, [string]$So
     if ($Name -eq 'LEONIDA_KBM' -and $Value -cne 'classic') {
         throw "$Source $Name needs classic."
     }
-    if ($Name -eq 'LEONIDA_BATCH_KEPT' -and $Value -notin '0', '1') {
+    if ($Name -in $unattendedExperimentToggles -and $Value -notin '0', '1') {
         throw "$Source $Name needs 0 or 1."
     }
     if ($Name -eq 'LEONIDA_AB') {
-        # The renderer needs more than one second per phase. Limit guarded runs to this one switch.
-        if ($Value -cnotmatch '\A([0-9]{1,3}),LEONIDA_BATCH_KEPT\z' -or
+        # The renderer needs more than one second per phase. The pair puts the planner on bit 0 and helpers on bit 1.
+        if ($Value -cnotmatch '\A([0-9]{1,3}),(?:LEONIDA_BATCH_KEPT|LEONIDA_WIDE_HALF|LEONIDA_STREAM_FRONT(?:,LEONIDA_WIDE_HALF)?)\z' -or
             [int]$Matches[1] -lt 2 -or [int]$Matches[1] -gt 600) {
-            throw "$Source $Name needs <seconds>,LEONIDA_BATCH_KEPT with an integer from 2 to 600."
+            throw ("$Source $Name needs <seconds>,<switch> with an integer from 2 to 600. " +
+                'Use LEONIDA_BATCH_KEPT, LEONIDA_STREAM_FRONT or LEONIDA_WIDE_HALF alone, or the pair LEONIDA_STREAM_FRONT,LEONIDA_WIDE_HALF.')
         }
     }
 }
