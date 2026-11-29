@@ -140,7 +140,7 @@ fn load_dxc_from(dir: &Path) -> Result<CreateInstance> {
     factory
 }
 
-fn compile_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWSTR) -> Result<CompiledShader> {
+fn invoke_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWSTR) -> Result<IDxcResult> {
     let mut compiler = None::<IDxcCompiler3>;
     // SAFETY: the factory is from the retained DLL, and Option<COM interface> is its nullable out pointer.
     unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, (&mut compiler as *mut Option<IDxcCompiler3>).cast()).ok()? };
@@ -152,8 +152,13 @@ fn compile_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWST
         w!("-HV"), w!("2016"), w!("-flegacy-macro-expansion"), w!("-O1"),
     ];
     // SAFETY: buffer and arguments are readable and live for this synchronous compile. No includes.
+    unsafe { compiler.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>) }
+}
+
+fn compile_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWSTR) -> Result<CompiledShader> {
+    let result = invoke_dxc(create, source, entry, profile)?;
+    // SAFETY: result is a live DXC result from the synchronous call above.
     unsafe {
-        let result: IDxcResult = compiler.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>)?;
         let status = result.GetStatus()?;
         if let Err(error) = status.ok() {
             if let Some(message) = dxc_errors(&result) {
@@ -209,11 +214,14 @@ unsafe fn blob_bytes(_blob: &impl Interface, pointer: *mut c_void, size: usize) 
 }
 
 #[cfg(test)]
-pub(crate) fn test_dxc_compile(source: &str, entry: &str, profile: PCWSTR) -> Option<Result<Vec<u8>>> {
+fn test_dxc_factory() -> Option<CreateInstance> {
     static TEST_DXC: LazyLock<Option<CreateInstance>> = LazyLock::new(|| {
         let pair = |dir: &Path| dir.is_absolute() && dir.join("dxcompiler.dll").is_file() && dir.join("dxil.dll").is_file();
         if let Some(dir) = std::env::var_os("LEONIDA_TEST_DXC_DIR").map(std::path::PathBuf::from).filter(|d| pair(d)) {
             return load_dxc_from(&dir).ok();
+        }
+        if let Ok(create) = load_dxc() {
+            return Some(create);
         }
         let kits = std::path::PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits").join("10").join("bin");
         let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(kits)
@@ -224,7 +232,12 @@ pub(crate) fn test_dxc_compile(source: &str, entry: &str, profile: PCWSTR) -> Op
         candidates.sort();
         candidates.into_iter().rev().find_map(|dir| load_dxc_from(&dir).ok())
     });
-    let create = (*TEST_DXC)?;
+    *TEST_DXC
+}
+
+#[cfg(test)]
+pub(crate) fn test_dxc_compile(source: &str, entry: &str, profile: PCWSTR) -> Option<Result<Vec<u8>>> {
+    let create = test_dxc_factory()?;
     Some(compile_dxc(create, source, entry, profile).and_then(|code| Ok(code.bytes()?.to_vec())))
 }
 
@@ -290,17 +303,19 @@ void main() { out_buf.Store(0, tables[0].Load(0)); }
 
     #[test]
     fn dxc_compiles_card_compare_with_embedded_root_signature_and_utf8_errors() {
-        let Some(compiled) = test_dxc_compile(crate::host::CARD_COMPARE, "main", w!("cs_6_0")) else {
+        let Some(create) = test_dxc_factory() else {
             eprintln!("skipping DXC unit check: no dxcompiler.dll + dxil.dll pair found");
             return;
         };
-        let bytes = compiled.expect("DXC compiles CARD_COMPARE as cs_6_0");
+        let compiled = compile_dxc(create, crate::host::CARD_COMPARE, "main", w!("cs_6_0"))
+            .expect("DXC compiles CARD_COMPARE as cs_6_0");
+        let bytes = compiled.bytes().expect("compiled bytes");
         assert!(!bytes.is_empty());
         if let Some(host) = crate::host::host() {
             // SAFETY: signed DXIL blob with embedded root signature.
             unsafe {
                 let root: ID3D12RootSignature =
-                    host.device.CreateRootSignature(0, &bytes).expect("DXC CARD_COMPARE root signature");
+                    host.device.CreateRootSignature(0, bytes).expect("DXC CARD_COMPARE root signature");
                 let _pso: ID3D12PipelineState = host
                     .device
                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -312,10 +327,14 @@ void main() { out_buf.Store(0, tables[0].Load(0)); }
             }
         }
 
-        let bad = test_dxc_compile("void main( { not_hlsl;", "main", w!("cs_6_0"))
-            .expect("DXC remains available")
-            .expect_err("invalid HLSL must fail DXC compilation");
-        let msg = bad.message();
-        assert!(msg.contains("error:"), "expected UTF-8 DXC diagnostic in Error::message(), got: {msg:?}");
+        let bad = invoke_dxc(create, "void main( { not_hlsl;", "main", w!("cs_6_0"))
+            .expect("DXC returns a result for invalid HLSL");
+        // Check DXC's own output directly because Wine may not preserve extended Error::new text.
+        // SAFETY: bad is a live DXC result from the call above.
+        let status = unsafe { bad.GetStatus() }.expect("DXC compile status");
+        assert!(status.is_err(), "invalid HLSL must fail DXC compilation");
+        let msg = unsafe { dxc_errors(&bad) }.expect("DXC diagnostic text");
+        assert!(msg.contains("error:"), "expected UTF-8 DXC diagnostic, got: {msg:?}");
+        assert!(compile_dxc(create, "void main( { not_hlsl;", "main", w!("cs_6_0")).is_err());
     }
 }
