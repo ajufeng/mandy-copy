@@ -13584,6 +13584,7 @@ mod refresh_tests {
     /// and with `LEONIDA_LIGHT_REFRESH=0` for the way it was.
     /// `LEONIDA_BENCH_HEAP_SWEEP=legacy|indexed` adds the real heap sweep
     /// before each large submission. Run each mode in its own process.
+    /// `LEONIDA_BENCH_SWEEP_ORDER=native` preserves the selected sweep order.
     #[test]
     #[ignore]
     fn frame_of_refreshes() {
@@ -13715,7 +13716,8 @@ mod refresh_tests {
                 asking[1] / measured,
                 sweep_visits as f64 / measured,
             );
-            println!("timed work excludes synthetic observations, validation and canonical ordering, simulated title writes, and landing thread spawn/join; landing still runs beside refresh");
+            println!("heap sweep order={}", sweep.order_name());
+            println!("timed work excludes synthetic observations, validation and fixture ordering, simulated title writes, and landing thread spawn/join; landing still runs beside refresh");
         }
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));

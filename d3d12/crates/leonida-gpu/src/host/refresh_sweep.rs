@@ -35,6 +35,7 @@ impl Slot {
 
 pub(super) struct SweepFixture {
     mode: &'static str,
+    native_order: bool,
     sweep: HeapSweepProbe,
     slots: Vec<Slot>,
     order: HashMap<usize, usize>,
@@ -47,6 +48,11 @@ impl SweepFixture {
             Ok("legacy") => ("legacy", false),
             Ok("indexed") => ("indexed", true),
             _ => panic!("LEONIDA_BENCH_HEAP_SWEEP must be legacy or indexed"),
+        };
+        let native_order = match std::env::var("LEONIDA_BENCH_SWEEP_ORDER").as_deref() {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok("native") => true,
+            _ => panic!("LEONIDA_BENCH_SWEEP_ORDER must be native or unset"),
         };
         assert_eq!(small.len(), 4_400);
         let copies = small.len();
@@ -86,6 +92,7 @@ impl SweepFixture {
         assert_eq!(order.len(), copies);
         let mut fixture = Self {
             mode,
+            native_order,
             sweep: HeapSweepProbe::new(indexed),
             slots,
             order,
@@ -99,6 +106,14 @@ impl SweepFixture {
 
     pub(super) fn mode(&self) -> &'static str {
         self.mode
+    }
+
+    pub(super) fn order_name(&self) -> &'static str {
+        if self.native_order {
+            "native"
+        } else {
+            "canonical"
+        }
     }
 
     pub(super) fn frame(
@@ -135,8 +150,7 @@ impl SweepFixture {
         small: &[SmallRange],
     ) -> Vec<SmallRange> {
         assert_eq!(refreshes.len(), small.len());
-        let mut ordered = vec![None; small.len()];
-        for (copy, from, to) in refreshes {
+        let checked = refreshes.into_iter().map(|(copy, from, to)| {
             let index = self.order[&(Arc::as_ptr(&copy) as usize)];
             let (original, at, len) = &small[index];
             assert!(Arc::ptr_eq(original, &copy));
@@ -145,14 +159,30 @@ impl SweepFixture {
                 (*at as u64, (*at + *len) as u64),
                 "copy {index}"
             );
+            (index, (copy, from as usize, (to - from) as usize))
+        });
+        if self.native_order {
+            let mut seen = vec![false; small.len()];
+            return checked
+                .map(|(index, range)| {
+                    assert!(
+                        !std::mem::replace(&mut seen[index], true),
+                        "duplicate copy {index}"
+                    );
+                    range
+                })
+                .collect();
+        }
+
+        // Preserve the original submission's three flush groups in
+        // canonical mode. Native mode retains the backend's emitted order.
+        let mut ordered = vec![None; small.len()];
+        for (index, range) in checked {
             assert!(
-                ordered[index]
-                    .replace((copy, from as usize, (to - from) as usize))
-                    .is_none()
+                ordered[index].replace(range).is_none(),
+                "duplicate copy {index}"
             );
         }
-        // Both backends may enumerate by copy identity differently. Preserve
-        // the original submission's three flush groups in both timings.
         ordered.into_iter().map(Option::unwrap).collect()
     }
 }
