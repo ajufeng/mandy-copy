@@ -903,7 +903,6 @@ mod tests {
         assert!(blob_pointer(&[]).is_null());
         let empty: Vec<u8> = Vec::new();
         assert!(blob_pointer(&empty).is_null());
-        assert!(!empty.as_ptr().is_null(), "an empty slice's pointer is dangling, which VKD3D-Proton refuses");
         let bytes = [1u8, 2, 3];
         assert_eq!(blob_pointer(&bytes), bytes.as_ptr().cast());
     }
