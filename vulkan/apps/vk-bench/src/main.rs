@@ -1,11 +1,13 @@
 //! Release-mode quantitative performance benchmark suite (`vk-bench`) for the `vulkan/` Rust crates.
 //!
-//! Measures every committed crate across 5 suites (Command IR, Memory Coherence & OS PAL,
-//! Shader Recompiler Stack, Textures & Present, and Scheduler & Pipelines) with Markdown and
-//! structured JSON output for longitudinal regression tracking.
+//! Measures every committed crate across 7 suites (Command IR, Memory Coherence & OS PAL,
+//! Shader Recompiler Stack, Textures & Present, Scheduler & Pipelines, Xbox D3D12-X COM ABI,
+//! and Vulkan Replay Engine) with Markdown and structured JSON output for longitudinal
+//! regression tracking.
 
 mod bench_cmd_ir;
 mod bench_memory_pal;
+mod bench_replay_d3d12x;
 mod bench_sched_pipelines;
 mod bench_shader;
 mod bench_textures_present;
@@ -83,8 +85,24 @@ where
     Ok(Some(cfg))
 }
 
+/// Returns `true` if at least one GPU benchmark matches `cfg`'s active `--filter`.
+fn needs_gpu(cfg: &BenchConfig) -> bool {
+    const GPU_BENCHMARKS: [(&str, &str); 7] = [
+        ("textures", "gpu_multi_mip_upload_minlod"),
+        ("present", "gpu_mailbox_compose_3slot"),
+        ("pipelines", "gpu_cold_monolithic"),
+        ("pipelines", "gpu_gpl_4part_fast_link"),
+        ("pipelines", "gpu_warm_disk_cache"),
+        ("replay", "gpu_encode_1k_draws_barriers"),
+        ("replay", "gpu_indirect_clamp_and_predication"),
+    ];
+    GPU_BENCHMARKS
+        .iter()
+        .any(|&(suite, name)| cfg.matches(suite, name))
+}
+
 fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
-    let gpu = if cfg.no_gpu {
+    let gpu = if cfg.no_gpu || !needs_gpu(cfg) {
         None
     } else {
         match GpuContext::try_new() {
@@ -103,6 +121,7 @@ fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
     bench_shader::run(cfg, &mut report.results);
     bench_textures_present::run(cfg, gpu.as_ref(), &mut report.results);
     bench_sched_pipelines::run(cfg, gpu.as_ref(), &mut report.results);
+    bench_replay_d3d12x::run(cfg, gpu.as_ref(), &mut report.results);
 
     if let Some(ctx) = gpu {
         match ctx.shutdown_and_verify_vvl() {
@@ -202,6 +221,31 @@ mod tests {
         assert!(parse_args(["--iters".into(), "0".into()]).is_err());
         assert!(parse_args(["--unknown".into()]).is_err());
         assert!(parse_args(["--help".into()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn needs_gpu_skips_vulkan_init_for_cpu_only_filters() {
+        assert!(needs_gpu(&BenchConfig::default()));
+        for cpu_filter in ["cmd-ir", "memory", "os-pal", "shader", "scheduler", "d3d12x"] {
+            let cfg = BenchConfig {
+                filter: Some(cpu_filter.to_owned()),
+                ..BenchConfig::default()
+            };
+            assert!(
+                !needs_gpu(&cfg),
+                "CPU-only filter `{cpu_filter}` must not initialize Vulkan GPU"
+            );
+        }
+        for gpu_filter in ["replay", "gpu_", "pipelines", "textures", "present"] {
+            let cfg = BenchConfig {
+                filter: Some(gpu_filter.to_owned()),
+                ..BenchConfig::default()
+            };
+            assert!(
+                needs_gpu(&cfg),
+                "GPU filter `{gpu_filter}` must request Vulkan GPU context"
+            );
+        }
     }
 
     #[test]
