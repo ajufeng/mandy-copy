@@ -1775,7 +1775,7 @@ Module& Loader::map_image(const std::filesystem::path& path, const std::string& 
         std::unique_lock lock(ranges_mutex_);
         ranges_.push_back({reinterpret_cast<uint64_t>(m->base), m->size, m->name});
     }
-    call_trace::add_module(lower(m->name).c_str(), m->base, m->size);
+    if (call_trace::enabled()) call_trace::add_module(lower(m->name).c_str(), m->base, m->size);
 
     std::memcpy(m->base, file.data(), oh.SizeOfHeaders);
     auto* sec = IMAGE_FIRST_SECTION(nt);

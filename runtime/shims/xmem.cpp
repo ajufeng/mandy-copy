@@ -2728,7 +2728,7 @@ BOOL title_release(void* address, SIZE_T size, DWORD free_type, const void* call
 
 // The pages are freed with the GPU label regions locked (src/gpu_label_memory.h), so a completed label is never
 // stored into pages that are going away.
-BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
+BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type, const void* caller) {
     drain_fault_notes();
     const bool releases = (free_type & MEM_RELEASE) && !(free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS));
     const uintptr_t start = reinterpret_cast<uintptr_t>(address);
@@ -2741,7 +2741,7 @@ BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
     }
     BOOL result;
     if (releases) {
-        result = title_release(address, size, free_type, RT_CALLER());
+        result = title_release(address, size, free_type, caller);
     } else if (free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS)) {
         // A split or a merge of placeholders, which may be the title's windows: the pages it touches are part way
         // through changing until it returns, so the fault handler waits for it as it waits for a remap of xmem's.
@@ -2770,10 +2770,11 @@ BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
 }
 
 BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
+    const void* const caller = RT_CALLER();  // the shim's own frame: read before the lambda below
     DWORD saved = ERROR_SUCCESS;
     const bool ok = leonida::label::memory().release_pages(
         reinterpret_cast<std::uintptr_t>(address), size, (free_type & MEM_RELEASE) != 0, [&] {
-            const BOOL result = title_free_impl(address, size, free_type);
+            const BOOL result = title_free_impl(address, size, free_type, caller);
             saved = GetLastError();
             return !!result;
         });
@@ -2781,11 +2782,12 @@ BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
     return ok ? TRUE : FALSE;
 }
 BOOL WINAPI TitleVirtualFreeEx(HANDLE process,LPVOID address,SIZE_T size,DWORD flags) {
+    const void* const caller = RT_CALLER();
     if(GetProcessId(process)!=GetCurrentProcessId())return ::VirtualFreeEx(process,address,size,flags);
     DWORD saved = ERROR_SUCCESS;
     const bool ok = leonida::label::memory().release_pages(
         reinterpret_cast<std::uintptr_t>(address), size, (flags & MEM_RELEASE) != 0, [&] {
-            const BOOL result = title_free_impl(address, size, flags);
+            const BOOL result = title_free_impl(address, size, flags, caller);
             saved = GetLastError();
             return !!result;
         });

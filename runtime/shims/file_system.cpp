@@ -875,37 +875,44 @@ bool touch_pages(void* buffer, DWORD size) {
     return all;
 }
 
-HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
-                            DWORD disposition, DWORD flags, HANDLE template_file) {
+// `caller` is the exported shim's RT_CALLER(): read there, in the frame the title called, not in this helper.
+HANDLE create_file_w_impl(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
+                          DWORD disposition, DWORD flags, HANDLE template_file, const void* caller) {
     if (!name) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     const Target t = open_target(name, access, disposition);
     if (t.error) {
-        note_open_failure("CreateFileW", name, t.error, RT_CALLER());
+        note_open_failure("CreateFileW", name, t.error, caller);
         SetLastError(t.error);
         return INVALID_HANDLE_VALUE;
     }
     const HANDLE h = ::CreateFileW(t.path.c_str(), access, share, attributes, disposition, flags, template_file);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        note_open_failure("CreateFileW", name, error, RT_CALLER());
+        note_open_failure("CreateFileW", name, error, caller);
         SetLastError(error);
     } else {
-        note_open("CreateFileW", name, access, RT_CALLER());
+        note_open("CreateFileW", name, access, caller);
     }
     return h;
 }
 
+HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
+                            DWORD disposition, DWORD flags, HANDLE template_file) {
+    return create_file_w_impl(name, access, share, attributes, disposition, flags, template_file, RT_CALLER());
+}
+
 HANDLE WINAPI create_file_a(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
                             DWORD disposition, DWORD flags, HANDLE template_file) {
+    const void* const caller = RT_CALLER();
     if (!name) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     const std::wstring wide = widen_ansi(name);
-    return create_file_w(wide.c_str(), access, share, attributes, disposition, flags, template_file);
+    return create_file_w_impl(wide.c_str(), access, share, attributes, disposition, flags, template_file, caller);
 }
 
 HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD disposition,

@@ -32,7 +32,7 @@ int g_failures = 0;
 
 // The same rules hash as leonida-hle asserts; tests/test_call_trace_rules.py recomputes it from the rules file and
 // fails when the two differ, so a rule change shows up in both stacks.
-constexpr const char kExpectedRulesHash[] = "d22dbdf1c9e57073";
+constexpr const char kExpectedRulesHash[] = "873cd3bb78a70bc5";
 
 std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
@@ -92,7 +92,7 @@ Parsed parse(const std::wstring& path) {
         text.resize(nl == std::string::npos ? 0 : nl + 1);
     }
     static const std::regex header(R"(# leonida-call-trace 1 stack=gta6rt rules=[0-9a-f]{16})");
-    static const std::regex bound(R"(# title-bound [!-~]+)");
+    static const std::regex bound(R"(# (title-bound [!-~]+|dropped [1-9]\d*))");
     static const std::regex where(R"((\?|[!-~]+\+0x[0-9a-f]+))");
     static const std::regex t_line(R"(\d+\t\d+\tT\t(main|\?|[a-z0-9_.\-]+\+0x[0-9a-f]+)\t\d+)");
     static const std::regex c_line(
@@ -278,7 +278,11 @@ void case_rules() {
         const Decision d = decide(pr.module, pr.fn);
         CHECK(d.action == pr.action && (pr.action != kWrap || d.cls == pr.cls));
     }
-    CHECK(sizeof kRules / sizeof kRules[0] == 199);
+    // Stack walks cannot have a wrap frame in front of them; SVML passes YMM arguments the stubs do not carry.
+    CHECK(decide("kernel32.dll", "RtlCaptureStackBackTrace").action == kEntry);
+    CHECK(decide("kernel32.dll", "RtlCaptureContext2").action == kEntry);
+    CHECK(decide("vcruntime140.dll", "__vdecl_sin2").action == kSkip);
+    CHECK(sizeof kRules / sizeof kRules[0] == 205);
     char hash[24];
     std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(rules_hash()));
     CHECK(std::string(kExpectedRulesHash) == hash);
@@ -336,6 +340,18 @@ void case_header_and_modules() {
     for (const std::string& c : p.comments) bound += c == "# title-bound foo.dll";
     CHECK(bound == 1);  // named once, lower-cased
     CHECK(ct::detail::g_stub && ct::g_wrap_ret == ct::detail::g_stub + 0x159);
+    // `jmp [r10]` (41 FF 22 at 0x7F) is not an epilogue the unwinder knows: the entry stub's function ends before it,
+    // so a stack walk there treats it as a leaf and finds the return address at [rsp].
+    if (ct::detail::g_stub) {
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(ct::detail::g_stub + 0x7E), &base, nullptr);
+        CHECK(f != nullptr && f->BeginAddress == 0 && f->EndAddress == 0x7F);
+        CHECK(RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(ct::detail::g_stub + 0x7F), &base, nullptr) == nullptr);
+        CHECK(RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(ct::detail::g_stub + 0x81), &base, nullptr) == nullptr);
+        CHECK(ct::detail::g_stub[0x7F] == 0x41 && ct::detail::g_stub[0x80] == 0xFF && ct::detail::g_stub[0x81] == 0x22);
+        PRUNTIME_FUNCTION w = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(ct::g_wrap_ret), &base, nullptr);
+        CHECK(w != nullptr && w->BeginAddress == 0x90 && w->EndAddress == 0x19A);
+    }
 }
 
 void case_ints() {
@@ -501,18 +517,104 @@ void case_classes() {
     }
 }
 
+HANDLE g_start = nullptr;    // workers wait for it, so they are all running before any records
+HANDLE g_release = nullptr;  // and for this one after they have recorded, so no thread id is reused
+volatile LONG g_recorded = 0;
+
 DWORD WINAPI worker(void* p) {
     auto f = reinterpret_cast<uint64_t(__stdcall*)(uint64_t)>(p);
+    WaitForSingleObject(g_start, INFINITE);
     uint64_t sum = 0;
     for (uint64_t i = 0; i < 20000; ++i) sum += f(i);
+    InterlockedIncrement(&g_recorded);
+    WaitForSingleObject(g_release, INFINITE);
     return sum == 20000ull * 20001 / 2 ? 0 : 1;
+}
+
+uint64_t __stdcall bulk_target(uint64_t x) { return x * 3; }
+
+// 400 distinct sites need more than one 64 KiB pool of Sites (341 each).
+void case_many_sites() {
+    constexpr int kSites = 400;
+    std::vector<uint64_t(__stdcall*)(uint64_t)> fns;
+    for (int i = 0; i < kSites; ++i) fns.push_back(traced(&bulk_target, ("bulk" + std::to_string(i)).c_str()));
+    for (int i = 0; i < kSites; ++i) CHECK(fns[static_cast<size_t>(i)](static_cast<uint64_t>(i)) == 3ull * static_cast<uint64_t>(i));
+    const Parsed p = parse(g_trace);
+    CHECK(p.bad.empty());
+    int found = 0;
+    for (const Rec& r : p.recs)
+        if (r.kind == 'C' && r.f[3].rfind("ctt.dll!bulk", 0) == 0) ++found;
+    CHECK(found == kSites);
+    for (int i : {0, 340, 341, 399}) {
+        const auto c = calls_of(p, "ctt.dll!bulk" + std::to_string(i));
+        CHECK(c.size() == 1 && ret_of(p, c[0]) != nullptr);
+    }
+}
+
+// The writer lock is taken with a bound: a record that cannot get it is dropped after about 10 ms, and the next one
+// that does says so.
+struct LockHolder {
+    HANDLE locked;
+    HANDLE release;
+};
+DWORD WINAPI hold_writer_lock(void* p) {
+    auto* h = static_cast<LockHolder*>(p);
+    AcquireSRWLockExclusive(&ct::detail::g_lock);
+    SetEvent(h->locked);
+    WaitForSingleObject(h->release, INFINITE);
+    ReleaseSRWLockExclusive(&ct::detail::g_lock);
+    return 0;
+}
+
+void case_dropped_record() {
+    LockHolder h{CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE t = CreateThread(nullptr, 0, hold_writer_lock, &h, 0, nullptr);
+    WaitForSingleObject(h.locked, INFINITE);
+    auto f = traced(&stress, "dropped_probe");
+    LARGE_INTEGER freq, a, b;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&a);
+    const uint64_t got = f(41);
+    QueryPerformanceCounter(&b);
+    CHECK(got == 42);  // the call itself went through
+    const double ms = 1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(freq.QuadPart);
+    CHECK(ms < 100.0);
+    if (ms >= 100.0) std::printf("  the dropped call took %.1f ms\n", ms);
+    SetEvent(h.release);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    CloseHandle(h.locked);
+    CloseHandle(h.release);
+    CHECK(ct::detail::g_dropped.load() == 1);
+    CHECK(f(1) == 2);
+    const Parsed p = parse(g_trace);
+    CHECK(p.bad.empty());
+    int dropped_line = -1, call_line = -1, calls = 0;
+    for (size_t i = 0; i < p.lines.size(); ++i) {
+        if (p.lines[i] == "# dropped 1") dropped_line = static_cast<int>(i);
+        if (p.lines[i].find("ctt.dll!dropped_probe") != std::string::npos) {
+            call_line = static_cast<int>(i);
+            ++calls;
+        }
+    }
+    CHECK(calls == 1);  // the first call left no C and no R
+    CHECK(dropped_line >= 0 && call_line > dropped_line);
+    const auto c = calls_of(p, "ctt.dll!dropped_probe");
+    CHECK(c.size() == 1 && ret_of(p, c[0]) != nullptr);
 }
 
 void case_threads() {
     constexpr int kThreads = 4;
     auto f = traced(&stress, "stress");
     HANDLE h[kThreads];
+    g_start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_recorded = 0;
     for (HANDLE& t : h) t = CreateThread(nullptr, 0, worker, reinterpret_cast<void*>(f), 0, nullptr);
+    SetEvent(g_start);
+    for (int waited = 0; g_recorded < kThreads && waited < 120000; waited += 5) Sleep(5);
+    CHECK(g_recorded == kThreads);
+    SetEvent(g_release);
     for (HANDLE t : h) {
         WaitForSingleObject(t, INFINITE);
         DWORD code = 99;
@@ -520,6 +622,8 @@ void case_threads() {
         CHECK(code == 0);
         CloseHandle(t);
     }
+    CloseHandle(g_start);
+    CloseHandle(g_release);
     CHECK(file_size(g_trace) >= 2 * ct::detail::kViewBytes);  // the lines crossed a view boundary
     const Parsed p = parse(g_trace);
     CHECK(p.bad.empty());
@@ -622,6 +726,10 @@ int child_main(const std::wstring& mode, const std::wstring& path) {
         auto f = traced(&stress, "stress");
         for (uint64_t i = 0; i < 40000; ++i)
             if (f(i) != i + 1) return 4;
+        if (ct::enabled()) return 5;  // the cap was reached
+        void* late = ct::wrap(reinterpret_cast<void*>(&stress), "ctt.dll", "after_cap", ct::Bind::Shim);
+        if (late != reinterpret_cast<void*>(&stress)) return 6;  // no new thunk once recording has stopped
+        if (f(5) != 6) return 7;                                 // an old one still forwards
         return 0;
     }
     auto b = traced(&before_kill, "before_kill");
@@ -673,6 +781,8 @@ int wmain(int argc, wchar_t** argv) {
     case_nested();
     case_unchanged_returns();
     case_classes();
+    case_many_sites();
+    case_dropped_record();
     case_threads();
     case_main_thread();
     case_killed_child();

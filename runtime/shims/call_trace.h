@@ -17,6 +17,7 @@
 //   # leonida-call-trace 1 stack=gta6rt rules=<16 hex>
 //   # title-bound <dll>
 //   # truncated
+//   # dropped <count>                                    records given up on (writer lock held for 10 ms), cumulative
 //   <seq> <tid> T <start> <created>                      a thread's first traced call
 //   <seq> <tid> C <module>!<function> <caller> <bind>    call entered
 //   <seq> <tid> R <call-seq> <ret>                       that call returned
@@ -149,7 +150,10 @@ constexpr Decision decide(const char* module, const char* fn) {
 }
 
 // ---- the common stub: the bytes the Rust harness exercised (20 integer arguments, float arguments, a struct return,
-// the last error and a panic unwinding through both stubs), copied as they are -------------------------------------
+// the last error and a panic unwinding through both stubs), copied as they are with one change: the entry stub's
+// RUNTIME_FUNCTION (byte 0x1c4) ends at 0x7F, not 0x82. The unwinder does not take `jmp [r10]` (41 FF 22, at 0x7F) for
+// an epilogue, so a walk of a thread stopped there would read a frame that is already gone; outside the function it
+// is a leaf and the return address is at [rsp], which is where it is after the `add rsp, 0x98` before it. ----------
 
 constexpr size_t kBlobSize = 0x1d8;
 constexpr size_t kWrapOffset = 0x090;     // wrap stub; the entry stub is at 0
@@ -186,7 +190,7 @@ inline constexpr uint8_t kBlob[kBlobSize] = {
     /* 190 */ 0x00, 0x00, 0x48, 0x81, 0xC4, 0x38, 0x01, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
     /* 1a0 */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     /* 1b0 */ 0x01, 0x07, 0x02, 0x00, 0x07, 0x01, 0x13, 0x00, 0x01, 0x07, 0x02, 0x00, 0x07, 0x01, 0x27, 0x00,
-    /* 1c0 */ 0x00, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00,
+    /* 1c0 */ 0x00, 0x00, 0x00, 0x00, 0x7F, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00,
     /* 1d0 */ 0x9A, 0x01, 0x00, 0x00, 0xB8, 0x01, 0x00, 0x00,
 };
 
@@ -209,6 +213,7 @@ inline constexpr size_t kViewBytes = size_t{4} << 20;
 inline constexpr size_t kPoolBytes = size_t{64} << 10;
 inline constexpr uint32_t kModules = 64;
 inline constexpr uint64_t kDefaultCapMiB = 4096;
+inline constexpr size_t kPremapRoom = 352;  // a line is at most 320 bytes; the marker 12
 
 struct ModEntry {
     std::atomic<uintptr_t> base;  // written last, with release: non-zero means the entry is complete
@@ -230,6 +235,10 @@ inline HANDLE g_map = nullptr;
 inline uint8_t* g_view = nullptr;
 inline uint64_t g_view_off = 0;  // file offset of g_view
 inline uint64_t g_pos = 0;       // file offset of the next byte
+inline HANDLE g_next_map = nullptr;   // the view after g_view, mapped before it is needed
+inline uint8_t* g_next_view = nullptr;
+inline std::atomic<uint64_t> g_dropped{0};  // records given up on because the writer lock stayed taken
+inline uint64_t g_dropped_said = 0;         // under g_lock: the count the last `# dropped` line carried
 inline uint64_t g_cap = 0;
 inline uint8_t* g_stub = nullptr;
 inline ModEntry g_mods[kModules] = {};
@@ -294,35 +303,48 @@ struct Line {
 
 // ---- writer (under g_lock) ---------------------------------------------------------------------------------------
 
+inline bool map_pair(uint64_t off, HANDLE* map, uint8_t** view) {
+    const uint64_t end = off + kViewBytes;  // creating the mapping extends the file
+    HANDLE m = CreateFileMappingW(g_file, nullptr, PAGE_READWRITE, static_cast<DWORD>(end >> 32),
+                                  static_cast<DWORD>(end), nullptr);
+    if (!m) return false;
+    auto* v = static_cast<uint8_t*>(
+        MapViewOfFile(m, FILE_MAP_WRITE, static_cast<DWORD>(off >> 32), static_cast<DWORD>(off), kViewBytes));
+    if (!v) {
+        CloseHandle(m);
+        return false;
+    }
+    *map = m;
+    *view = v;
+    return true;
+}
+
 inline bool map_view(uint64_t off) {
     if (g_view) UnmapViewOfFile(g_view);
     g_view = nullptr;
     if (g_map) CloseHandle(g_map);
     g_map = nullptr;
-    const uint64_t end = off + kViewBytes;  // creating the mapping extends the file
-    g_map = CreateFileMappingW(g_file, nullptr, PAGE_READWRITE, static_cast<DWORD>(end >> 32), static_cast<DWORD>(end),
-                               nullptr);
-    if (!g_map) return false;
-    g_view = static_cast<uint8_t*>(
-        MapViewOfFile(g_map, FILE_MAP_WRITE, static_cast<DWORD>(off >> 32), static_cast<DWORD>(off), kViewBytes));
-    if (!g_view) {
-        CloseHandle(g_map);
-        g_map = nullptr;
-        return false;
-    }
+    if (!map_pair(off, &g_map, &g_view)) return false;
     g_view_off = off;
     return true;
 }
 
-// A line that crosses the end of a view is split.
+// A line that crosses the end of a view is split; the next view is normally mapped long before (see put).
 inline void append(const char* p, size_t n) {
     while (n) {
         size_t room = kViewBytes - static_cast<size_t>(g_pos - g_view_off);
         if (!room) {
-            if (!map_view(g_view_off + kViewBytes)) {
+            if (!g_next_view && !map_pair(g_view_off + kViewBytes, &g_next_map, &g_next_view)) {
                 g_on.store(false, std::memory_order_release);
                 return;
             }
+            UnmapViewOfFile(g_view);
+            CloseHandle(g_map);
+            g_view = g_next_view;
+            g_map = g_next_map;
+            g_next_view = nullptr;
+            g_next_map = nullptr;
+            g_view_off += kViewBytes;
             room = kViewBytes;
         }
         const size_t k = n < room ? n : room;
@@ -333,7 +355,9 @@ inline void append(const char* p, size_t n) {
     }
 }
 
-// True when the line was written. At the cap `# truncated` is written instead and recording stops.
+// True when the line was written. At the cap `# truncated` is written instead and recording stops. The next view is
+// mapped while the current one still has room for a line (and the marker), so when that mapping fails the file can
+// still end in `# truncated`.
 inline bool put(const char* p, size_t n) {
     if (!g_on.load(std::memory_order_relaxed)) return false;
     if (g_pos + n + 16 > g_cap) {
@@ -341,8 +365,48 @@ inline bool put(const char* p, size_t n) {
         g_on.store(false, std::memory_order_release);
         return false;
     }
+    const size_t room = kViewBytes - static_cast<size_t>(g_pos - g_view_off);
+    if (room < kPremapRoom && !g_next_view && g_view_off + kViewBytes < g_cap &&
+        !map_pair(g_view_off + kViewBytes, &g_next_map, &g_next_view)) {
+        if (room >= 12) append("# truncated\n", 12);  // true here: the previous record saw kPremapRoom and left 32
+        g_on.store(false, std::memory_order_release);
+        return false;
+    }
     append(p, n);
     return g_on.load(std::memory_order_relaxed);
+}
+
+// The writer lock, taken with a bound: a title that suspends one of its threads inside enter or leave (SuspendThread,
+// GetThreadContext) would otherwise wait for a lock that thread holds. After 10 ms the record is dropped and counted;
+// the next record that gets the lock says so (`# dropped <cumulative count>`).
+inline bool lock_writer() {
+    if (TryAcquireSRWLockExclusive(&g_lock)) return true;
+    LARGE_INTEGER freq{}, start{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    const LONGLONG limit = freq.QuadPart / 100;
+    for (;;) {
+        SwitchToThread();
+        if (TryAcquireSRWLockExclusive(&g_lock)) return true;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - start.QuadPart >= limit) {
+            g_dropped.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+}
+
+inline void unlock_writer() { ReleaseSRWLockExclusive(&g_lock); }
+
+// Under the lock, before the next record.
+inline void say_dropped() {
+    const uint64_t d = g_dropped.load(std::memory_order_relaxed);
+    if (d == g_dropped_said) return;
+    Line l;
+    l.sz("# dropped ");
+    l.dec(d);
+    l.c('\n');
+    if (put(l.b, l.n)) g_dropped_said = d;
 }
 
 // ---- the two functions the stubs call: host APIs only, last error saved and restored ---------------------------
@@ -374,47 +438,46 @@ inline void thread_info(ThreadInfo& ti) {
                      : 0;
 }
 
-// Returns the call's seq, 0 when it was not recorded.
+// Returns the call's seq, 0 when it was not recorded (also when the writer lock could not be had: see lock_writer).
 inline uint64_t __stdcall enter(const Site* s, void* ret) {
     if (!g_on.load(std::memory_order_relaxed)) return 0;
     const DWORD error = GetLastError();
     const DWORD tid = GetCurrentThreadId();
     ThreadInfo ti{};
     const bool first = !t_seen;
-    if (first) {
-        t_seen = true;
-        thread_info(ti);
-    }
+    if (first) thread_info(ti);
     uint64_t seq = 0;
-    AcquireSRWLockExclusive(&g_lock);
-    if (first && g_on.load(std::memory_order_relaxed)) {
-        Line l;
-        l.dec(++g_seq);
-        l.c('\t');
-        l.dec(tid);
-        l.s("\tT\t", 3);
-        l.s(ti.start, ti.start_len);
-        l.c('\t');
-        l.dec(ti.created);
-        l.c('\n');
-        put(l.b, l.n);
+    if (lock_writer()) {
+        say_dropped();
+        if (first && g_on.load(std::memory_order_relaxed)) {
+            Line l;
+            l.dec(++g_seq);
+            l.c('\t');
+            l.dec(tid);
+            l.s("\tT\t", 3);
+            l.s(ti.start, ti.start_len);
+            l.c('\t');
+            l.dec(ti.created);
+            l.c('\n');
+            if (put(l.b, l.n)) t_seen = true;  // a dropped record leaves the T line for the thread's next call
+        }
+        if (g_on.load(std::memory_order_relaxed)) {
+            Line l;
+            const uint64_t n = ++g_seq;
+            l.dec(n);
+            l.c('\t');
+            l.dec(tid);
+            l.s(s->wrap ? "\tC\t" : "\tE\t", 3);
+            l.s(s->name, s->name_len);
+            l.c('\t');
+            l.addr(reinterpret_cast<uintptr_t>(ret));
+            l.c('\t');
+            l.s(s->bind, s->bind_len);
+            l.c('\n');
+            if (put(l.b, l.n)) seq = n;
+        }
+        unlock_writer();
     }
-    if (g_on.load(std::memory_order_relaxed)) {
-        Line l;
-        const uint64_t n = ++g_seq;
-        l.dec(n);
-        l.c('\t');
-        l.dec(tid);
-        l.s(s->wrap ? "\tC\t" : "\tE\t", 3);
-        l.s(s->name, s->name_len);
-        l.c('\t');
-        l.addr(reinterpret_cast<uintptr_t>(ret));
-        l.c('\t');
-        l.s(s->bind, s->bind_len);
-        l.c('\n');
-        if (put(l.b, l.n)) seq = n;
-    }
-    ReleaseSRWLockExclusive(&g_lock);
     SetLastError(error);
     return seq;
 }
@@ -434,20 +497,22 @@ inline void __stdcall leave(const Site* s, uint64_t seq, uint64_t rax) {
             else if (rax == ~0ull || rax == 0xffffffffull) r.sz("p:-1");
             else r.sz("p:1");
     }
-    AcquireSRWLockExclusive(&g_lock);
-    if (g_on.load(std::memory_order_relaxed)) {
-        Line l;
-        l.dec(++g_seq);
-        l.c('\t');
-        l.dec(tid);
-        l.s("\tR\t", 3);
-        l.dec(seq);
-        l.c('\t');
-        l.s(r.b, r.n);
-        l.c('\n');
-        put(l.b, l.n);
+    if (lock_writer()) {
+        say_dropped();
+        if (g_on.load(std::memory_order_relaxed)) {
+            Line l;
+            l.dec(++g_seq);
+            l.c('\t');
+            l.dec(tid);
+            l.s("\tR\t", 3);
+            l.dec(seq);
+            l.c('\t');
+            l.s(r.b, r.n);
+            l.c('\n');
+            put(l.b, l.n);
+        }
+        unlock_writer();
     }
-    ReleaseSRWLockExclusive(&g_lock);
     SetLastError(error);
 }
 
@@ -478,9 +543,13 @@ inline uint8_t* make_stub() {
     std::memcpy(page + kEnterSlot, &e, 8);
     std::memcpy(page + kLeaveSlot, &l, 8);
     DWORD old = 0;
-    if (!RtlAddFunctionTable(reinterpret_cast<PRUNTIME_FUNCTION>(page + kFunctionTable), 2,
-                             reinterpret_cast<DWORD64>(page)) ||
-        !VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &old)) {
+    auto* table = reinterpret_cast<PRUNTIME_FUNCTION>(page + kFunctionTable);
+    if (!RtlAddFunctionTable(table, 2, reinterpret_cast<DWORD64>(page))) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    if (!VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &old)) {
+        RtlDeleteFunctionTable(table);  // before the memory goes: the table must not outlive the page
         VirtualFree(page, 0, MEM_RELEASE);
         return nullptr;
     }
@@ -609,7 +678,8 @@ inline void note_title_bound(const char* dll) {
     size_t n = std::strlen(dll);
     if (n > sizeof name - 1) n = sizeof name - 1;
     for (size_t k = 0; k < n; ++k) name[k] = printable(lower_char(dll[k]));
-    AcquireSRWLockExclusive(&g_lock);
+    if (!lock_writer()) return;
+    say_dropped();
     bool seen = false;
     for (uint32_t i = 0; i < g_nbound; ++i)
         if (std::strcmp(g_bound[i], name) == 0) seen = true;
@@ -621,7 +691,7 @@ inline void note_title_bound(const char* dll) {
         l.c('\n');
         put(l.b, l.n);
     }
-    ReleaseSRWLockExclusive(&g_lock);
+    unlock_writer();
 }
 
 // The address to store in the import slot: `target` itself when the trace is off, the rules skip the import, or the

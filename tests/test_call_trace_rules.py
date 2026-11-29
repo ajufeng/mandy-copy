@@ -134,7 +134,7 @@ def raw_return_address_uses(root=ROOT):
 class CallTraceRulesTest(unittest.TestCase):
     def test_grammar(self):
         rules = parse_rules(read(RULES))
-        self.assertEqual(len(rules), 199)  # leonida-hle asserts the same count
+        self.assertEqual(len(rules), 205)  # leonida-hle asserts the same count
         self.assertEqual({m for m, _ in rules} - set(MACROS), set())
 
     def test_grammar_rejects(self):
