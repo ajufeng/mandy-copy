@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
+use crate::call_trace::{self, Bind};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
@@ -282,11 +283,31 @@ impl LoadedImage {
                         address,
                         provenance,
                     } => {
-                        match provenance {
-                            Provenance::Hle => report.hle += 1,
-                            Provenance::Host => report.host += 1,
-                            Provenance::Title => report.title += 1,
-                        }
+                        let bind = match provenance {
+                            Provenance::Hle => {
+                                report.hle += 1;
+                                Some(Bind::Hle)
+                            }
+                            Provenance::Host => {
+                                report.host += 1;
+                                Some(Bind::Host)
+                            }
+                            Provenance::Title => {
+                                report.title += 1;
+                                call_trace::note_title_bound(&module.dll);
+                                None
+                            }
+                        };
+                        // Traced by import identity, whatever it binds to (`LEONIDA_CALL_TRACE`; unset: unchanged).
+                        let address = match bind {
+                            Some(bind) if call_trace::enabled() => call_trace::wrap(
+                                address,
+                                &module.dll,
+                                &entry.symbol.to_string(),
+                                bind,
+                            ),
+                            _ => address,
+                        };
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
@@ -305,7 +326,14 @@ impl LoadedImage {
                     policy,
                     calls: AtomicU64::new(0),
                 }));
-                slots.push((slot, block.emit(site)?));
+                let stub = block.emit(site)?;
+                // Entry-only in the trace, so the stub's return address stays the title's.
+                let stub = if call_trace::enabled() {
+                    call_trace::wrap(stub, dll, &site.symbol, Bind::Unimpl)
+                } else {
+                    stub
+                };
+                slots.push((slot, stub));
                 report.missing.push(MissingImport {
                     dll: site.dll.clone(),
                     symbol: site.symbol.clone(),
@@ -314,6 +342,7 @@ impl LoadedImage {
             block.seal()?;
         }
 
+        call_trace::seal();
         self.write_slots(&slots)?;
         tracing::info!(
             hle = report.hle,
@@ -442,6 +471,8 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                // `start=main` in the call trace.
+                call_trace::mark_main_thread();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

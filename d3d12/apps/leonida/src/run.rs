@@ -72,6 +72,15 @@ pub fn run(
     drop(prepared);
     drop(original);
     leonida_hle::runtime::set_main_image(image.base());
+    // `LEONIDA_CALL_TRACE=<path>`: every import call of the title goes to that file (call_trace.rs); the file must be
+    // new, and the title does not start without it. Unset: nothing changes.
+    if leonida_loader::call_trace::open_from_env()? {
+        leonida_loader::call_trace::add_module(
+            "game",
+            image.base(),
+            image.info().size_of_image as usize,
+        );
+    }
     // Where the Lua mods' memory scan looks (`LEONIDA_LUA=0`: nothing reads it).
     leonida_lua::set_image(image.base(), image.info().size_of_image as usize);
     leonida_hle::runtime::set_image_path(image.base(), exe);
@@ -123,6 +132,7 @@ pub fn run(
             leonida_hle::modules::ffx::set_real_create(real);
         }
         println!("title dll      {name} at {:#x}", dll.base());
+        leonida_loader::call_trace::add_module(name, dll.base(), dll.info().size_of_image as usize);
         leonida_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
     let imported: Vec<&str> = image
@@ -448,6 +458,11 @@ impl LateDlls {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
+                    );
+                    leonida_loader::call_trace::add_module(
+                        name,
+                        dll.base(),
+                        dll.info().size_of_image as usize,
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));

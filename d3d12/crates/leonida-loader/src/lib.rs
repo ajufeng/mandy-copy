@@ -21,6 +21,9 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// The import call trace (`LEONIDA_CALL_TRACE`), the format both runtimes write (tools/call_trace_diff.py).
+#[cfg(windows)]
+pub mod call_trace;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
