@@ -1600,11 +1600,13 @@ impl<T> Default for SweepState<T> {
     fn default() -> Self {
         static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self::new(*INDEXED.get_or_init(|| {
-            indexed_sweep_allowed(
-                crate::switch::on("LEONIDA_INDEX_HEAP_SPANS"),
-                sweep_spans_in_ab,
-                sweep_spans,
-            )
+            let requested = crate::switch::on("LEONIDA_INDEX_HEAP_SPANS");
+            let indexed = indexed_sweep_allowed(requested, sweep_spans_in_ab, sweep_spans);
+            if requested {
+                let backend = if indexed { "indexed" } else { "legacy" };
+                tracing::info!(backend, "heap buffer span sweep backend selected");
+            }
+            indexed
         }))
     }
 }

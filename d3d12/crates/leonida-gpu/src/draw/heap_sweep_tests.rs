@@ -66,6 +66,23 @@ fn indexed_sweep_selector_preserves_legacy_overrides() {
 }
 
 #[test]
+#[ignore = "run in a fresh process with the sweep flags and expected backend"]
+fn indexed_sweep_production_default() {
+    let expected = std::env::var("LEONIDA_BENCH_EXPECT_HEAP_SWEEP")
+        .expect("set LEONIDA_BENCH_EXPECT_HEAP_SWEEP to legacy or indexed");
+    assert!(
+        matches!(expected.as_str(), "legacy" | "indexed"),
+        "unknown expected heap sweep backend {expected}"
+    );
+    let actual = match super::BufferSweep::default().ranges {
+        SweepState::Legacy(_) => "legacy",
+        SweepState::Indexed(_) => "indexed",
+    };
+    assert_eq!(actual, expected.as_str());
+    println!("production heap sweep backend={actual}");
+}
+
+#[test]
 fn indexed_sweep_matches_all_slots_during_rotations_and_recovery() {
     let copies: Vec<_> = (0..32).map(Arc::new).collect();
     let mut sweeps = [SweepState::new(false), SweepState::new(true)];
