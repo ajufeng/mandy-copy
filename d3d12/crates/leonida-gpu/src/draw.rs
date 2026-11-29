@@ -1521,11 +1521,135 @@ impl<T> SweepRanges<T> {
     }
 }
 
+mod heap_sweep;
+#[cfg(test)]
+mod heap_sweep_tests;
+
+/// The incremental mode is chosen once and keeps its own heap state.
+enum SweepState<T> {
+    Legacy(SweepRanges<T>),
+    Indexed(heap_sweep::IndexedSweep<T>),
+}
+
+impl<T> SweepState<T> {
+    fn new(indexed: bool) -> Self {
+        if indexed {
+            Self::Indexed(Default::default())
+        } else {
+            Self::Legacy(Default::default())
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Legacy(sweep) => sweep.clear(),
+            Self::Indexed(sweep) => sweep.clear(),
+        }
+    }
+
+    fn forget_part(&mut self, part: u32) {
+        match self {
+            Self::Legacy(sweep) => sweep.forget_part(part),
+            Self::Indexed(sweep) => sweep.forget_part(part),
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<Span<T>>) {
+        match self {
+            Self::Legacy(sweep) => sweep.set(slot, range),
+            Self::Indexed(sweep) => sweep.set(slot, range),
+        }
+    }
+
+    fn snapshot(&mut self) -> SweepSnapshot<'_, T> {
+        match self {
+            Self::Legacy(sweep) => {
+                let (spans, views) = sweep.spans();
+                SweepSnapshot::Legacy { spans, views }
+            }
+            Self::Indexed(sweep) => {
+                sweep.finish();
+                SweepSnapshot::Indexed(sweep)
+            }
+        }
+    }
+}
+
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::new(*INDEXED.get_or_init(|| crate::switch::on("LEONIDA_INDEX_HEAP_SPANS")))
+    }
+}
+
+/// Both paths emit the same span per live copy. Iteration order has never
+/// been part of this contract: the legacy snapshot is a hash table.
+enum SweepSnapshot<'a, T> {
+    Legacy {
+        spans: crate::host::ByCopy<Span<T>>,
+        views: u32,
+    },
+    Indexed(&'a heap_sweep::IndexedSweep<T>),
+}
+
+impl<T> SweepSnapshot<'_, T> {
+    fn counts(&self) -> (usize, u32) {
+        match self {
+            Self::Legacy { spans, views } => (spans.len(), *views),
+            Self::Indexed(sweep) => (sweep.len(), sweep.views()),
+        }
+    }
+
+    fn for_each(&self, visit: impl FnMut(&Span<T>)) {
+        match self {
+            Self::Legacy { spans, .. } => spans.values().for_each(visit),
+            Self::Indexed(sweep) => sweep.values().for_each(visit),
+        }
+    }
+}
+
+fn clamped_heap_refresh(
+    (shadow, from, to): &crate::host::aside::Refresh,
+) -> crate::host::aside::Refresh {
+    (shadow.clone(), *from, (*to).min(*from + shadow.left(*from)))
+}
+
+/// Exercises the real span state with synthetic slot observations and real
+/// Shadows, without a title descriptor heap.
+#[cfg(test)]
+pub(crate) struct HeapSweepProbe(SweepState<crate::shadow::Shadow>);
+
+#[cfg(test)]
+impl HeapSweepProbe {
+    #[allow(dead_code)] // Used by combined worker/heap sweep experiments.
+    pub(crate) fn new(indexed: bool) -> Self {
+        Self(SweepState::new(indexed))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn pass(
+        &mut self,
+        revisited_part: Option<u32>,
+        updates: impl IntoIterator<Item = (u32, Option<crate::host::aside::Refresh>)>,
+    ) -> Vec<crate::host::aside::Refresh> {
+        if let Some(part) = revisited_part {
+            self.0.forget_part(part);
+        }
+        for (slot, range) in updates {
+            self.0.set(slot, range);
+        }
+        let snapshot = self.0.snapshot();
+        let mut refreshes = Vec::with_capacity(snapshot.counts().0);
+        snapshot.for_each(|span| refreshes.push(clamped_heap_refresh(span)));
+        refreshes
+    }
+}
+
 /// Descriptor-derived references belong to the heap that produced them.
 #[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: SweepRanges<crate::shadow::Shadow>,
+    ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
@@ -2014,8 +2138,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover ([`sweep_spans`]).
-    let (spans, views) = kept.ranges.spans();
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let BufferSweep {
+        ranges, unwatched, ..
+    } = &mut *kept;
+    let spans = ranges.snapshot();
+    let (copies, views) = spans.counts();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -2025,24 +2152,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // costs some 30 ms a frame this way.
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
-        std::env::var("LEONIDA_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+        std::env::var("LEONIDA_UNWATCHED_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found = Vec::with_capacity(copies);
+    let mut bytes = 0;
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    spans.for_each(|span @ (shadow, from, to)| {
+        bytes += to - from;
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
-            if let Some(&(last, low, high)) = kept.unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
+            if let Some(&(last, low, high)) = unwatched.get(&id)
+                && frame >= last
+                && frame - last < every
+                && low <= *from
+                && *to <= high
             {
                 next_unwatched.insert(id, (last, low, high));
-                continue;
+                return;
             }
             next_unwatched.insert(id, (frame, *from, *to));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
-    }
-    kept.unwatched = next_unwatched;
+        found.push(clamped_heap_refresh(span));
+    });
+    drop(spans);
+    *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -2059,7 +2195,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
