@@ -1,0 +1,487 @@
+//! Cheap `Clone + Send + Sync` [`SchedulerHandle`] for submitting work, sparse binds,
+//! deferred mappings, fences, and non-blocking caller-thread timeline waits.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use smallvec::SmallVec;
+use vk_backend::{DeviceFaultReport, QueueRole};
+use vk_cmd_ir::RecordedCommandList;
+use vk_memory::{PhysFrameId, SubmissionSnapshot, SubmitCreditPermit, SubmitCredits};
+
+use crate::error::SchedulerError;
+use crate::gates::{FenceId, extract_segment_writes};
+use crate::sparse::SparseBatch;
+use crate::timeline::QueueTicket;
+
+use super::worker::{RecordedSegmentItem, SchedulerMsg};
+use super::{
+    CALLER_WAIT_SLICE, DeferredPageMappingOp, LIFECYCLE_DEVICE_LOST, LIFECYCLE_SHUTTING_DOWN,
+    SchedulerStats, SharedState, SubmissionReceipt, SubmitWork,
+};
+
+/// Cheap `Clone + Send + Sync` handle to the single-owner [`super::QueueScheduler`] actor.
+#[derive(Clone)]
+pub struct SchedulerHandle {
+    pub(super) tx: Sender<SchedulerMsg>,
+    pub(super) shared: Arc<SharedState>,
+}
+
+impl SchedulerHandle {
+    fn acquire_credit(&self) -> Result<SubmitCreditPermit, SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        match self.shared.credits.acquire() {
+            Ok(permit) => {
+                if let Some(err) = self.shared.current_error() {
+                    drop(permit);
+                    return Err(err);
+                }
+                Ok(permit)
+            }
+            Err(_) => Err(self
+                .shared
+                .current_error()
+                .unwrap_or(SchedulerError::Shutdown)),
+        }
+    }
+
+    fn send_msg(&self, msg: SchedulerMsg) -> Result<(), SchedulerError> {
+        self.tx.send(msg).map_err(|_| {
+            self.shared
+                .current_error()
+                .unwrap_or(SchedulerError::Shutdown)
+        })
+    }
+
+    /// Enqueues a work submission on `role` without blocking on held gates or GPU execution.
+    ///
+    /// If `work.snapshot` is `None`, acquires a pre-lock [`SubmitCredits`] permit (caller must
+    /// hold no leveled locks). If `work.snapshot` is `Some(_)`, reuses the snapshot's embedded
+    /// pre-lock permit without re-acquiring credits (safe to call under L3 `SubmitSnapshotLock`).
+    ///
+    /// # Safety
+    /// Every `vk::CommandBuffer` in `work.command_buffers` must be a valid, executable primary
+    /// command buffer created from this scheduler's `VulkanDevice` on `role`'s queue family,
+    /// and all GPU resources referenced by those command buffers must remain live until the
+    /// returned submission's [`QueueTicket`] completes.
+    pub unsafe fn submit(
+        &self,
+        role: QueueRole,
+        work: SubmitWork,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        let permit = if work.snapshot.is_some() {
+            if let Some(err) = self.shared.current_error() {
+                return Err(err);
+            }
+            None
+        } else {
+            Some(self.acquire_credit()?)
+        };
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::SubmitWork {
+            role,
+            work: Box::new(work),
+            permit,
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Enqueues a work submission using a caller-supplied pre-lock [`SubmitCreditPermit`].
+    ///
+    /// Safe to invoke while holding Level 3 `SubmitSnapshotLock` because no credit acquisition
+    /// occurs inside this call (plan §3.3 Step 4).
+    ///
+    /// # Safety
+    /// Same command-buffer and resource-lifetime invariants as [`Self::submit`].
+    pub unsafe fn submit_with_permit(
+        &self,
+        role: QueueRole,
+        work: SubmitWork,
+        permit: SubmitCreditPermit,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            drop(permit);
+            return Err(err);
+        }
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::SubmitWork {
+            role,
+            work: Box::new(work),
+            permit: Some(permit),
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Enqueues a work submission paired with a [`SubmissionSnapshot`] (whose embedded
+    /// pre-lock permit prevents double-acquisition and L3 lock-order violations).
+    ///
+    /// # Safety
+    /// Same command-buffer and resource-lifetime invariants as [`Self::submit`].
+    pub unsafe fn submit_with_snapshot(
+        &self,
+        role: QueueRole,
+        mut work: SubmitWork,
+        snapshot: SubmissionSnapshot,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        work.snapshot = Some(snapshot);
+        // SAFETY: Caller upholds `submit`'s command-buffer and lifetime contract.
+        unsafe { self.submit(role, work) }
+    }
+
+    /// Splits a [`RecordedCommandList`] along its `WaitValue` segments and enqueues the
+    /// entire list non-blockingly under a **single** pre-lock [`SubmitCreditPermit`] (so lists
+    /// with more segments than `credit_capacity` never self-deadlock).
+    pub fn submit_recorded_list(
+        &self,
+        list: Arc<RecordedCommandList>,
+        touched_frames: SmallVec<[PhysFrameId; 8]>,
+    ) -> Result<SmallVec<[SubmissionReceipt; 2]>, SchedulerError> {
+        let permit = self.acquire_credit()?;
+        let role = QueueRole::from_command_list_type(list.list_type());
+        let mut receipts = SmallVec::new();
+        let mut segments = SmallVec::new();
+        for seg in list.segments() {
+            let mut work = SubmitWork::new();
+            work.touched_frames = touched_frames.clone();
+            work.entry_gate = seg.entry_wait.map(Into::into);
+            work.writes = extract_segment_writes(&list, seg);
+            work.recorded_list = Some(Arc::clone(&list));
+            let (reply, rx) = crossbeam_channel::bounded(1);
+            receipts.push(SubmissionReceipt { rx });
+            segments.push(RecordedSegmentItem {
+                work: Box::new(work),
+                reply,
+            });
+        }
+        self.send_msg(SchedulerMsg::SubmitRecordedList {
+            role,
+            segments,
+            permit: Some(permit),
+        })?;
+        Ok(receipts)
+    }
+
+    /// Submits a 4-step cross-queue sparse bind/unbind batch on [`QueueRole::SparseBind`].
+    ///
+    /// # Safety
+    /// Every `vk::Buffer` and non-null `vk::DeviceMemory` handle in `batch` must be valid,
+    /// live, created from this scheduler's `VulkanDevice`, and remain alive until the
+    /// returned `QueueTicket` retires.
+    pub unsafe fn submit_sparse(
+        &self,
+        batch: SparseBatch,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        let permit = self.acquire_credit()?;
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::SubmitSparse {
+            batch: Box::new(batch),
+            permit: Some(permit),
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Queues a deferred `CopyPageMappingsBatchX` operation strictly behind any held gates
+    /// currently pending on `role`.
+    ///
+    /// # Safety
+    /// If `op` is [`DeferredPageMappingOp::Sparse`], all raw Vulkan handles in its
+    /// [`SparseBatch`] must uphold [`Self::submit_sparse`]'s safety invariants.
+    pub unsafe fn enqueue_deferred_page_mapping(
+        &self,
+        role: QueueRole,
+        op: DeferredPageMappingOp,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        let permit = self.acquire_credit()?;
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::DeferredPageMapping {
+            role,
+            op,
+            permit: Some(permit),
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Safe convenience wrapper queueing a host-only deferred callback behind held gates on `role`.
+    pub fn enqueue_deferred_callback(
+        &self,
+        role: QueueRole,
+        cb: Box<dyn FnOnce() + Send>,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        // SAFETY: `DeferredPageMappingOp::Callback` contains zero raw Vulkan handles.
+        unsafe { self.enqueue_deferred_page_mapping(role, DeferredPageMappingOp::Callback(cb)) }
+    }
+
+    /// Enqueues a D3D12 Wait-before-Signal fence wait on `role`.
+    pub fn enqueue_fence_wait(
+        &self,
+        role: QueueRole,
+        fence_id: FenceId,
+        value: u64,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        let permit = self.acquire_credit()?;
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::FenceWait {
+            role,
+            fence_id,
+            value,
+            permit: Some(permit),
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Enqueues a D3D12 GPU fence signal on `role` (bypasses `SubmitCredits` so a producer
+    /// signal can never be starved behind held gates on another queue).
+    pub fn enqueue_fence_signal(
+        &self,
+        role: QueueRole,
+        fence_id: FenceId,
+        value: u64,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::FenceSignal {
+            role,
+            fence_id,
+            value,
+            reply,
+        })?;
+        Ok(SubmissionReceipt { rx })
+    }
+
+    /// Registers a D3D12 fence and returns its permanently addressable Console Fence Slot 12
+    /// `Arc<AtomicU64>` value word (`u64::MAX` on `DeviceLost` or actor panic).
+    pub fn register_fence(&self, fence_id: FenceId, initial_value: u64) -> Arc<AtomicU64> {
+        let word = self.shared.fences.register(fence_id, initial_value);
+        if self.shared.current_error().is_none() {
+            let _ = self.tx.send(SchedulerMsg::RegisterFence {
+                fence_id,
+                initial_value,
+            });
+        }
+        word
+    }
+
+    /// Returns the stable addressable Console Fence Slot 12 `Arc<AtomicU64>` word for `fence_id`.
+    pub fn fence_value_word(&self, fence_id: FenceId) -> Arc<AtomicU64> {
+        self.shared.fences.word(fence_id)
+    }
+
+    /// Signals a D3D12 fence from the CPU (supports virtual rewind without `.max()` clamping;
+    /// updates the Fence Slot 12 `AtomicU64` synchronously and wakes held waiters).
+    pub fn signal_fence_cpu(&self, fence_id: FenceId, value: u64) -> Result<(), SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        self.shared.fences.store(fence_id, value);
+        self.send_msg(SchedulerMsg::FenceCpuSignal { fence_id, value })
+    }
+
+    /// Notifies the scheduler whether a Present is queued (enables release condition (b)).
+    pub fn notify_present(&self, queued: bool) -> Result<(), SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        self.send_msg(SchedulerMsg::NotifyPresent { queued })
+    }
+
+    /// Nudges the actor to immediately re-poll held gates (e.g. after a CPU write to `ValueMemory`).
+    pub fn wake_pump(&self) -> Result<(), SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        self.send_msg(SchedulerMsg::WakePump)
+    }
+
+    /// Waits on the **caller thread** (never blocking the Level 0 actor thread) for `ticket`
+    /// to complete within `timeout`, checking for `DeviceLost`/`Shutdown` every 5 ms.
+    pub fn wait_ticket(
+        &self,
+        ticket: QueueTicket,
+        timeout: Duration,
+    ) -> Result<bool, SchedulerError> {
+        if ticket.is_trivially_signaled() {
+            return match self.shared.current_error() {
+                Some(err) => Err(err),
+                None => Ok(true),
+            };
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.shared.current_error() {
+                return Err(err);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(CALLER_WAIT_SLICE);
+
+            if let Some(ref sync) = self.shared.mock_sync {
+                if sync.wait_ticket_slice(ticket, slice) {
+                    return Ok(true);
+                }
+            } else {
+                let pool = self.shared.timelines.read().clone().ok_or_else(|| {
+                    self.shared
+                        .current_error()
+                        .unwrap_or(SchedulerError::Shutdown)
+                })?;
+                match pool.wait_for(ticket, slice) {
+                    Ok(true) => {
+                        let _ = self.tx.send(SchedulerMsg::WakePump);
+                        return Ok(true);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        if err.is_device_lost() {
+                            let msg = err.to_string();
+                            self.shared.mark_device_lost(msg.clone(), None);
+                            let _ = self.tx.send(SchedulerMsg::GenuineDeviceLost { detail: msg });
+                            return Err(self.shared.make_device_lost_error());
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Waits on the **caller thread** (never blocking the Level 0 actor thread) until all
+    /// submitted GPU work across all 5 queues has retired within `timeout`.
+    pub fn wait_idle(&self, timeout: Duration) -> Result<bool, SchedulerError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(err) = self.shared.current_error() {
+                return Err(err);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(CALLER_WAIT_SLICE);
+
+            if let Some(ref sync) = self.shared.mock_sync {
+                if sync.wait_idle_slice(slice) {
+                    return Ok(true);
+                }
+            } else {
+                let pool = self.shared.timelines.read().clone().ok_or_else(|| {
+                    self.shared
+                        .current_error()
+                        .unwrap_or(SchedulerError::Shutdown)
+                })?;
+                match pool.wait_idle(slice) {
+                    Ok(true) => {
+                        let _ = self.tx.send(SchedulerMsg::WakePump);
+                        return Ok(true);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        if err.is_device_lost() {
+                            let msg = err.to_string();
+                            self.shared.mark_device_lost(msg.clone(), None);
+                            let _ = self.tx.send(SchedulerMsg::GenuineDeviceLost { detail: msg });
+                            return Err(self.shared.make_device_lost_error());
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Queries a point-in-time [`SchedulerStats`] snapshot from the actor.
+    pub fn stats(&self) -> Result<SchedulerStats, SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::QueryStats { reply })?;
+        rx.recv().map_err(|_| {
+            self.shared
+                .current_error()
+                .unwrap_or(SchedulerError::Shutdown)
+        })?
+    }
+
+    /// Returns the `(SparseBind, T_bind)` ticket required before recycling physical backing
+    /// slots of `frames`.
+    pub fn backing_recycle_ticket(
+        &self,
+        frames: &[PhysFrameId],
+    ) -> Result<QueueTicket, SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.send_msg(SchedulerMsg::BackingRecycleTicket {
+            frames: SmallVec::from_slice(frames),
+            reply,
+        })?;
+        rx.recv().map_err(|_| {
+            self.shared
+                .current_error()
+                .unwrap_or(SchedulerError::Shutdown)
+        })?
+    }
+
+    /// Mock-only helper advancing the simulated completed timeline counter for `role`.
+    pub fn mock_complete_queue(
+        &self,
+        role: QueueRole,
+        completed_val: u64,
+    ) -> Result<(), SchedulerError> {
+        if let Some(err) = self.shared.current_error() {
+            return Err(err);
+        }
+        self.send_msg(SchedulerMsg::MockCompleteQueue {
+            role,
+            completed_val,
+        })
+    }
+
+    /// Injects a simulated device-loss event, immediately poisoning `SubmitCredits`,
+    /// Console Fence Slot 12 words (`u64::MAX`), and failing all pending/held callers
+    /// without invoking `vkGetDeviceFaultInfoEXT` on a non-lost `VkDevice`.
+    pub fn inject_device_lost(&self, detail: impl Into<String>) {
+        let msg = detail.into();
+        self.shared.mark_device_lost(msg.clone(), None);
+        let _ = self.tx.send(SchedulerMsg::InjectDeviceLost { detail: msg });
+    }
+
+    /// Returns `true` if `VK_ERROR_DEVICE_LOST` (or an actor panic) has occurred.
+    #[inline]
+    pub fn is_device_lost(&self) -> bool {
+        self.shared.lifecycle.load(Ordering::Acquire) == LIFECYCLE_DEVICE_LOST
+    }
+
+    /// Returns `true` if shutdown has started or completed.
+    #[inline]
+    pub fn is_shutdown(&self) -> bool {
+        self.shared.lifecycle.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
+    }
+
+    /// Returns any captured `VK_EXT_device_fault` report recorded upon genuine device loss.
+    pub fn device_fault_report(&self) -> Option<DeviceFaultReport> {
+        self.shared.fault_report.lock().clone()
+    }
+
+    /// Returns the underlying pre-lock [`SubmitCredits`] pool.
+    #[inline]
+    pub fn submit_credits(&self) -> &SubmitCredits {
+        &self.shared.credits
+    }
+}
