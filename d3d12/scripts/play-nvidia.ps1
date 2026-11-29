@@ -49,6 +49,7 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
+#                  -More @{LEONIDA_BATCH_KEPT='0'} turns off Series X batch reuse.
 # -DryRun          prints the settings this start would run with (after the F1 menu's saved ones) and stops: nothing
 #                  is built or started
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -403,15 +404,19 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
 # What the F1 menu saved (leonida-settings.txt, git-ignored), over the settings above. An empty value unsets one.
 $menuFile = Join-Path $root 'leonida-settings.txt'
 $smooth = -not $NoSmoothMotion
+$batchKeptInMenu = $false
 if (Test-Path $menuFile) {
     foreach ($line in Get-Content $menuFile) {
         if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { continue }
         $k = $Matches[1]; $v = $Matches[2].Trim()
         if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
         if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
+        if ($k -eq 'LEONIDA_BATCH_KEPT') { $batchKeptInMenu = $true }
         if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
     }
 }
+# Reuse a submission's batch for the next one on its thread. Use the effective console, and honor saved unsets.
+if ($console -eq 'series-x' -and -not $batchKeptInMenu) { $settings.LEONIDA_BATCH_KEPT = '1' }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
