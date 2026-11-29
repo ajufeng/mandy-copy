@@ -11,7 +11,10 @@ workspace = true
 
 [dependencies]
 vk-backend = { workspace = true }
+vk-diag = { workspace = true }
 vk-hle-bridge = { workspace = true }
+vk-linux-hle = { workspace = true }
+vk-linux-loader = { workspace = true }
 vk-os-pal = { workspace = true }
 vk-pipelines = { workspace = true }
 vk-present = { workspace = true }

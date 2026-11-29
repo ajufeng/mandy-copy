@@ -49,7 +49,9 @@ vk-present = { path = "crates/vk-present" }
 vk-os-pal = { path = "crates/vk-os-pal" }
 vk-replay = { path = "crates/vk-replay" }
 vk-d3d12x = { path = "crates/vk-d3d12x" }
+vk-diag = { path = "crates/vk-diag" }
 vk-linux-loader = { path = "crates/vk-linux-loader" }
+vk-linux-hle = { path = "crates/vk-linux-hle" }
 vk-hle-bridge = { path = "crates/vk-hle-bridge" }
 
 # Shared lockstep dependencies (matching d3d12/Cargo.toml versions)
