@@ -257,8 +257,9 @@ static LEARNED: [(AtomicUsize, AtomicU64); 1 << 9] = [const { (AtomicUsize::new(
 
 /// A store at `rip` would leave the memory as it is, or not. With
 /// `LEONIDA_WRITE_SITES=<file>`, a place that can be made to look first
-/// (`can_look`) and mostly left it is written into that file, for the next
-/// start (`leonida_loader::write_sites`).
+/// (`can_look`) and mostly left it is written into that file behind the
+/// executable's PE identity header, for the next start
+/// (`leonida_loader::write_sites`).
 fn learn(rip: usize, same: bool, can_look: bool) {
     let slot = &LEARNED[(rip as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 55 & 511];
     let there = slot.0.compare_exchange(0, rip, Relaxed, Relaxed).unwrap_or_else(|there| there);
@@ -275,40 +276,366 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     };
     // (Not here, under a fault of the title's.)
     std::thread::spawn(move || {
-        let Some((image, offset)) = place(rip) else {
+        let Some((image, offset, identity)) = place_and_identity(rip) else {
             return;
         };
-        use std::io::Write;
-        let line = format!("{image} {offset:x}\n");
-        let known = std::fs::read_to_string(&file).unwrap_or_default();
-        if known.lines().any(|l| l.starts_with(line.trim_end())) {
-            return;
+        if matches!(record_site(std::path::Path::new(&file), &image, &identity, offset), Ok(true)) {
+            tracing::info!(
+                image,
+                offset = format_args!("{offset:#x}"),
+                stayed,
+                changed,
+                "a write of the title's that mostly changes nothing, noted"
+            );
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&file) {
-            let _ = file.write_all(line.as_bytes());
-        }
-        tracing::info!(image, offset = format_args!("{offset:#x}"), stayed, changed, "a write of the title's that mostly changes nothing, noted");
     });
 }
 
-/// The file name of the image `address` is in, and where in it.
-fn place(address: usize) -> Option<(String, usize)> {
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
-    };
-    const FLAGS: u32 = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    let mut module = std::ptr::null_mut();
-    let mut name = [0u16; 1024];
-    // SAFETY: an address, and room for the answers.
-    let n = unsafe {
-        if GetModuleHandleExW(FLAGS, address as *const u16, &mut module) == 0 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeIdentity {
+    timestamp: u32,
+    size_of_image: u32,
+    text_blake3: [u8; 32],
+}
+
+impl PeIdentity {
+    fn from_pe_bytes(bytes: &[u8]) -> Option<Self> {
+        const DOS_E_LFANEW: usize = 0x3c;
+        const MACHINE_AMD64: u16 = 0x8664;
+        const PE32_PLUS_MAGIC: u16 = 0x020b;
+        const OPT_SIZE_OF_IMAGE: usize = 56;
+        const SECTION_HEADER_SIZE: usize = 40;
+        const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+        const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+
+        let read_u16 = |b: &[u8], at: usize| -> Option<u16> {
+            Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+        };
+        let read_u32 = |b: &[u8], at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+        };
+
+        if bytes.get(0..2) != Some(b"MZ") {
             return None;
         }
-        GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32)
-    } as usize;
-    let path = String::from_utf16_lossy(&name[..n]);
-    let file = path.rsplit(['\\', '/']).next()?.to_owned();
-    (!file.is_empty()).then(|| (file, address - module as usize))
+        let lfanew = read_u32(bytes, DOS_E_LFANEW)? as usize;
+        if bytes.get(lfanew..lfanew.checked_add(4)?) != Some(b"PE\0\0") {
+            return None;
+        }
+        let fh = lfanew.checked_add(4)?;
+        if read_u16(bytes, fh)? != MACHINE_AMD64 {
+            return None;
+        }
+        let num_sections = read_u16(bytes, fh.checked_add(2)?)? as usize;
+        if num_sections == 0 || num_sections > 96 {
+            return None;
+        }
+        let timestamp = read_u32(bytes, fh.checked_add(4)?)?;
+        let opt_size = read_u16(bytes, fh.checked_add(16)?)? as usize;
+        if opt_size < 112 {
+            return None;
+        }
+        let opt = fh.checked_add(20)?;
+        if read_u16(bytes, opt)? != PE32_PLUS_MAGIC {
+            return None;
+        }
+        let size_of_image = read_u32(bytes, opt.checked_add(OPT_SIZE_OF_IMAGE)?)?;
+        if size_of_image == 0 {
+            return None;
+        }
+        let sec_table = opt.checked_add(opt_size)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut code_sections = 0usize;
+        for i in 0..num_sections {
+            let sec_off = sec_table.checked_add(i.checked_mul(SECTION_HEADER_SIZE)?)?;
+            let sec = bytes.get(sec_off..sec_off.checked_add(SECTION_HEADER_SIZE)?)?;
+            let name = &sec[0..8];
+            let virtual_size = read_u32(sec, 8)?;
+            let virtual_address = read_u32(sec, 12)?;
+            let size_of_raw_data = read_u32(sec, 16)?;
+            let pointer_to_raw_data = read_u32(sec, 20)?;
+            let characteristics = read_u32(sec, 36)?;
+            if characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) == 0 {
+                continue;
+            }
+            let code_len = match (virtual_size, size_of_raw_data) {
+                (0, 0) | (_, 0) => continue,
+                (0, raw) => raw as usize,
+                (virt, raw) => virt.min(raw) as usize,
+            };
+            if (virtual_address as usize).checked_add(code_len)? > size_of_image as usize {
+                return None;
+            }
+            let start = pointer_to_raw_data as usize;
+            let body = bytes.get(start..start.checked_add(code_len)?)?;
+            hasher.update(name);
+            hasher.update(&virtual_address.to_le_bytes());
+            hasher.update(&virtual_size.to_le_bytes());
+            hasher.update(&(code_len as u32).to_le_bytes());
+            hasher.update(&characteristics.to_le_bytes());
+            hasher.update(body);
+            code_sections += 1;
+        }
+        if code_sections == 0 {
+            return None;
+        }
+        Some(Self {
+            timestamp,
+            size_of_image,
+            text_blake3: *hasher.finalize().as_bytes(),
+        })
+    }
+
+    fn header_line(&self, image: &str) -> String {
+        let mut hex = String::with_capacity(64);
+        for b in self.text_blake3 {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!(
+            "# leonida-write-sites v1 {image} timestamp={:08x} size={:08x} text_blake3={hex}",
+            self.timestamp, self.size_of_image
+        )
+    }
+
+    fn parse_header_line(line: &str) -> Option<(String, Self)> {
+        let parse_u32 = |s: &str| -> Option<u32> {
+            let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            (!h.is_empty() && h.len() <= 8).then(|| u32::from_str_radix(h, 16).ok())?
+        };
+        let mut words = line.split_whitespace();
+        if words.next()? != "#" || words.next()? != "leonida-write-sites" || words.next()? != "v1" {
+            return None;
+        }
+        let image = words.next()?;
+        if image.is_empty() {
+            return None;
+        }
+        let timestamp = parse_u32(words.next()?.strip_prefix("timestamp=")?)?;
+        let size_of_image = parse_u32(words.next()?.strip_prefix("size=")?)?;
+        if size_of_image == 0 {
+            return None;
+        }
+        let hash_hex = words.next()?.strip_prefix("text_blake3=")?;
+        if hash_hex.len() != 64 || words.next().is_some() {
+            return None;
+        }
+        let mut text_blake3 = [0u8; 32];
+        for (i, slot) in text_blake3.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(hash_hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        }
+        Some((
+            image.to_owned(),
+            Self {
+                timestamp,
+                size_of_image,
+                text_blake3,
+            },
+        ))
+    }
+}
+
+fn record_site(
+    path: &std::path::Path,
+    image: &str,
+    identity: &PeIdentity,
+    offset: usize,
+) -> std::io::Result<bool> {
+    use std::sync::Mutex;
+    static FILE_LOCK: Mutex<()> = Mutex::new(());
+    struct ImageSection {
+        image: String,
+        identity: PeIdentity,
+        offsets: Vec<usize>,
+        valid: bool,
+    }
+
+    let is_hdr = |t: &str| {
+        let mut w = t.split_whitespace();
+        w.next() == Some("#") && w.next() == Some("leonida-write-sites")
+    };
+
+    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut sections: Vec<ImageSection> = Vec::new();
+    let mut corrupt_header_seen = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if is_hdr(trimmed) {
+                match PeIdentity::parse_header_line(trimmed) {
+                    Some((hdr_image, hdr_id)) => {
+                        corrupt_header_seen = false;
+                        if let Some(sec) = sections
+                            .iter_mut()
+                            .find(|s| s.image.eq_ignore_ascii_case(&hdr_image))
+                        {
+                            if !sec.valid || sec.identity != hdr_id {
+                                sec.valid = false;
+                            }
+                        } else {
+                            sections.push(ImageSection {
+                                image: hdr_image,
+                                identity: hdr_id,
+                                offsets: Vec::new(),
+                                valid: true,
+                            });
+                        }
+                    }
+                    None => corrupt_header_seen = true,
+                }
+            }
+            continue;
+        }
+        let mut words = trimmed.split_whitespace();
+        let (Some(line_img), Some(off_tok)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if words.next().is_some() {
+            continue;
+        }
+        if corrupt_header_seen {
+            if let Some(sec) = sections
+                .iter_mut()
+                .find(|s| s.image.eq_ignore_ascii_case(line_img))
+            {
+                sec.valid = false;
+            }
+            continue;
+        }
+        if let Some(sec) = sections
+            .iter_mut()
+            .find(|s| s.image.eq_ignore_ascii_case(line_img))
+        {
+            if sec.valid {
+                let hex = off_tok
+                    .strip_prefix("0x")
+                    .or_else(|| off_tok.strip_prefix("0X"))
+                    .unwrap_or(off_tok);
+                if let Ok(off) = usize::from_str_radix(hex, 16)
+                    && !sec.offsets.contains(&off)
+                {
+                    sec.offsets.push(off);
+                }
+            }
+        } else {
+            sections.push(ImageSection {
+                image: line_img.to_owned(),
+                identity: *identity,
+                offsets: Vec::new(),
+                valid: false,
+            });
+        }
+    }
+
+    if let Some(sec) = sections
+        .iter_mut()
+        .find(|s| s.image.eq_ignore_ascii_case(image))
+    {
+        if sec.valid && sec.identity == *identity {
+            if sec.offsets.contains(&offset) {
+                return Ok(false);
+            }
+            sec.offsets.push(offset);
+        } else {
+            tracing::warn!(
+                image,
+                "replacing stale or unheadered LEONIDA_WRITE_SITES entries with current executable identity"
+            );
+            *sec = ImageSection {
+                image: image.to_owned(),
+                identity: *identity,
+                offsets: vec![offset],
+                valid: true,
+            };
+        }
+    } else {
+        sections.push(ImageSection {
+            image: image.to_owned(),
+            identity: *identity,
+            offsets: vec![offset],
+            valid: true,
+        });
+    }
+    sections.retain(|s| s.valid);
+
+    let mut rendered = String::new();
+    for sec in &sections {
+        rendered.push_str(&sec.identity.header_line(&sec.image));
+        rendered.push('\n');
+        for &off in &sec.offsets {
+            use std::fmt::Write;
+            let _ = writeln!(rendered, "{} {off:x}", sec.image);
+        }
+    }
+    std::fs::write(path, rendered.as_bytes())?;
+    Ok(true)
+}
+
+fn module_info(address: usize) -> Option<(usize, std::path::PathBuf, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    const FLAGS: u32 =
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: queries the module containing `address` without changing its reference count.
+    if unsafe { GetModuleHandleExW(FLAGS, address as *const u16, &mut module) } == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `module` is a live module handle and `buf` holds `buf.len()` writable `u16`s.
+        let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            let path = std::path::PathBuf::from(OsString::from_wide(&buf[..n]));
+            let file = path.file_name()?.to_string_lossy().into_owned();
+            return (!file.is_empty()).then_some((module as usize, path, file));
+        }
+        buf.resize(buf.len().checked_mul(2)?, 0);
+    }
+}
+
+fn place_and_identity(address: usize) -> Option<(String, usize, PeIdentity)> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Vec<(usize, PeIdentity)>> = Mutex::new(Vec::new());
+    let (base, path, file) = module_info(address)?;
+    let offset = address.checked_sub(base)?;
+    if let Some(&(_, id)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(b, _)| b == base)
+    {
+        return Some((file, offset, id));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let id = PeIdentity::from_pe_bytes(&bytes)?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|&(b, _)| b == base) {
+        cache.push((base, id));
+    }
+    Some((file, offset, id))
+}
+
+/// The file name of the image `address` is in, and where in it.
+#[cfg(feature = "diagnostics")]
+fn place(address: usize) -> Option<(String, usize)> {
+    let (base, _, file) = module_info(address)?;
+    Some((file, address.checked_sub(base)?))
 }
 
 /// The places with the most faulting stores, for the log: offset in its
@@ -401,6 +728,36 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
 mod tests {
     use super::*;
 
+    fn synthetic_pe_file(timestamp: u32, size_of_image: u32, code: &[u8]) -> Vec<u8> {
+        const LFANEW: usize = 0x40;
+        const OPT_SIZE: usize = 0xf0;
+        const RAW_OFFSET: usize = 0x200;
+        let raw_size = code.len().max(1).next_multiple_of(0x200);
+        let mut file = vec![0u8; RAW_OFFSET + raw_size];
+        file[0..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&(LFANEW as u32).to_le_bytes());
+        file[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+        let fh = LFANEW + 4;
+        file[fh..fh + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        file[fh + 2..fh + 4].copy_from_slice(&1u16.to_le_bytes());
+        file[fh + 4..fh + 8].copy_from_slice(&timestamp.to_le_bytes());
+        file[fh + 16..fh + 18].copy_from_slice(&(OPT_SIZE as u16).to_le_bytes());
+        file[fh + 18..fh + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+        let opt = fh + 20;
+        file[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+        file[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        file[opt + 60..opt + 64].copy_from_slice(&(RAW_OFFSET as u32).to_le_bytes());
+        let sec = opt + OPT_SIZE;
+        file[sec..sec + 5].copy_from_slice(b".text");
+        file[sec + 8..sec + 12].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        file[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[sec + 16..sec + 20].copy_from_slice(&(raw_size as u32).to_le_bytes());
+        file[sec + 20..sec + 24].copy_from_slice(&(RAW_OFFSET as u32).to_le_bytes());
+        file[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        file[RAW_OFFSET..RAW_OFFSET + code.len()].copy_from_slice(code);
+        file
+    }
+
     #[test]
     fn sites_that_fill_blocks_are_told_from_others() {
         assert!(sparse(0) && sparse(1000) && sparse(3 << 32));
@@ -413,5 +770,25 @@ mod tests {
         assert!(overlap(10 * B + 5, 10 * B + 900, 8), "in one block");
         assert!(!overlap(10 * B + 5, 12 * B, 8) && !overlap(10 * B, 9 * B, B));
         assert!(overlap(10 * B, 9 * B, B + 1));
+    }
+
+    #[test]
+    fn recorded_sites_carry_pe_identity_and_replace_stale_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("write-sites.txt");
+        let code_v1 = [0x49, 0x89, 0xc9, 0x41, 0x80, 0x49, 0x31, 0x80, 0xc3];
+        let code_v2 = [0x49, 0x89, 0xc9, 0x41, 0x80, 0x49, 0x31, 0x40, 0xc3];
+        let id_v1 = PeIdentity::from_pe_bytes(&synthetic_pe_file(0x65ab_cdef, 0x2000, &code_v1)).unwrap();
+        let id_v2 = PeIdentity::from_pe_bytes(&synthetic_pe_file(0x65ab_cdf0, 0x2000, &code_v2)).unwrap();
+
+        std::fs::write(&path, "sample.dll 1001\n").unwrap();
+        assert!(record_site(&path, "sample.dll", &id_v1, 0x1003).unwrap());
+        assert!(!record_site(&path, "sample.dll", &id_v1, 0x1003).unwrap());
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first, format!("{}\nsample.dll 1003\n", id_v1.header_line("sample.dll")));
+
+        assert!(record_site(&path, "sample.dll", &id_v2, 0x1008).unwrap());
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(second, format!("{}\nsample.dll 1008\n", id_v2.header_line("sample.dll")));
     }
 }
