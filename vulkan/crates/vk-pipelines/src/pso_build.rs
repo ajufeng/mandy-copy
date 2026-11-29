@@ -1,0 +1,440 @@
+//! Monolithic Compute & Graphics Vulkan pipeline creation with `VkPipelineCreationFeedback`
+//! and crash-safe per-pipeline disk caching.
+
+use std::ffi::CString;
+use std::sync::Arc;
+
+use ash::vk;
+use smallvec::SmallVec;
+use vk_backend::{DeviceCapabilities, UnifiedPipelineLayout, VulkanDevice};
+
+use crate::cache::{
+    OwnedPipelineCache, PipelineCacheKey, PipelineCacheStore, PipelineCacheTelemetry,
+    PipelineCreationFeedbackInfo,
+};
+use crate::compile_gate::PipelineKind;
+use crate::error::PipelineError;
+use crate::pso::{
+    CompiledPipeline, ComputePsoDesc, GraphicsPsoDesc, OwnedShaderModule, PipelineBuildMode,
+    ShaderStageInput, SpecDataStorage, dynamic_states_for_caps, validated_required_subgroup_size,
+};
+
+fn is_depth_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::D16_UNORM
+            | vk::Format::X8_D24_UNORM_PACK32
+            | vk::Format::D32_SFLOAT
+            | vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT
+    )
+}
+
+fn is_stencil_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::S8_UINT
+            | vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT
+    )
+}
+
+/// Validates stage combinations, `VkPipelineRenderingCreateInfo` format aspects (VUID-06589),
+/// sample count, and static device feature requirements before calling `vkCreateGraphicsPipelines`.
+pub fn validate_graphics_pso_desc(
+    caps: &DeviceCapabilities,
+    desc: &GraphicsPsoDesc,
+) -> Result<(), PipelineError> {
+    let has_vs = desc.vertex_shader.is_some();
+    let has_ms = desc.mesh_shader.is_some();
+    let has_ts = desc.task_shader.is_some();
+    let has_gs = desc.geometry_shader.is_some();
+
+    if has_vs && has_ms {
+        return Err(PipelineError::InvalidDescriptor(
+            "graphics PSO cannot specify both vertex and mesh shaders".into(),
+        ));
+    }
+    if !has_vs && !has_ms {
+        return Err(PipelineError::InvalidDescriptor(
+            "graphics PSO requires either a vertex shader or a mesh shader".into(),
+        ));
+    }
+    if has_ts && !has_ms {
+        return Err(PipelineError::InvalidDescriptor(
+            "task shader requires a mesh shader stage".into(),
+        ));
+    }
+    if has_ms && has_gs {
+        return Err(PipelineError::InvalidDescriptor(
+            "mesh shader pipeline cannot include a geometry shader stage".into(),
+        ));
+    }
+    if has_ms && !caps.mesh_shader {
+        return Err(PipelineError::UnsupportedCapability(
+            "mesh shader stage requested but device lacks VK_EXT_mesh_shader::meshShader".into(),
+        ));
+    }
+    if has_ts && !caps.task_shader {
+        return Err(PipelineError::UnsupportedCapability(
+            "task shader stage requested but device lacks VK_EXT_mesh_shader::taskShader".into(),
+        ));
+    }
+    if has_gs && !caps.geometry_shader {
+        return Err(PipelineError::UnsupportedCapability(
+            "geometry shader stage requested but device lacks geometryShader".into(),
+        ));
+    }
+
+    let df = desc.rendering.depth_format;
+    let sf = desc.rendering.stencil_format;
+    if df != vk::Format::UNDEFINED && !is_depth_format(df) {
+        return Err(PipelineError::InvalidDescriptor(format!(
+            "rendering depth_format {df:?} lacks a depth aspect"
+        )));
+    }
+    if sf != vk::Format::UNDEFINED && !is_stencil_format(sf) {
+        return Err(PipelineError::InvalidDescriptor(format!(
+            "rendering stencil_format {sf:?} lacks a stencil aspect"
+        )));
+    }
+    if df != vk::Format::UNDEFINED && sf != vk::Format::UNDEFINED && df != sf {
+        return Err(PipelineError::InvalidDescriptor(format!(
+            "VUID-06589: depth_format {df:?} != stencil_format {sf:?}"
+        )));
+    }
+    for &cf in &desc.rendering.color_formats {
+        if cf != vk::Format::UNDEFINED && (is_depth_format(cf) || is_stencil_format(cf)) {
+            return Err(PipelineError::InvalidDescriptor(format!(
+                "rendering color_format {cf:?} is a depth/stencil format"
+            )));
+        }
+    }
+    if desc.sample_count.as_raw().count_ones() != 1 {
+        return Err(PipelineError::InvalidDescriptor(format!(
+            "sample_count {:?} must be a single VkSampleCountFlagBits bit",
+            desc.sample_count
+        )));
+    }
+
+    if desc.rasterizer.polygon_mode != vk::PolygonMode::FILL
+        && !(caps.extended_dynamic_state3 && caps.eds3_polygon_mode)
+    {
+        return Err(PipelineError::UnsupportedCapability(
+            "non-FILL polygon_mode requires extendedDynamicState3PolygonMode".into(),
+        ));
+    }
+
+    let all_blend_dynamic = caps.extended_dynamic_state3
+        && caps.eds3_color_blend_enable
+        && caps.eds3_color_blend_equation
+        && caps.eds3_color_write_mask;
+    if !caps.independent_blend && !all_blend_dynamic {
+        let atts = desc.normalized_vk_blend_attachments();
+        if let Some((first, rest)) = atts.split_first() {
+            for att in rest {
+                if att.blend_enable != first.blend_enable
+                    || att.src_color_blend_factor != first.src_color_blend_factor
+                    || att.dst_color_blend_factor != first.dst_color_blend_factor
+                    || att.color_blend_op != first.color_blend_op
+                    || att.src_alpha_blend_factor != first.src_alpha_blend_factor
+                    || att.dst_alpha_blend_factor != first.dst_alpha_blend_factor
+                    || att.alpha_blend_op != first.alpha_blend_op
+                    || att.color_write_mask != first.color_write_mask
+                {
+                    return Err(PipelineError::UnsupportedCapability(
+                        "per-MRT distinct blend state requires independentBlend or EDS3 dynamic blend"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn destroy_partial_pipelines(device: &VulkanDevice, partial: &[vk::Pipeline]) {
+    for &p in partial {
+        if p != vk::Pipeline::null() {
+            // SAFETY: Non-null handles returned in a partial error Vec belong to `device`.
+            unsafe { device.raw().destroy_pipeline(p, None) };
+        }
+    }
+}
+
+/// Compiles a compute `VkPipeline` using `UnifiedPipelineLayout`, per-pipeline disk cache
+/// (if provided), and `VkPipelineCreationFeedbackCreateInfo`.
+pub fn build_compute_pipeline(
+    device: Arc<VulkanDevice>,
+    layout: &UnifiedPipelineLayout,
+    desc: &ComputePsoDesc,
+    cache_store: Option<&PipelineCacheStore>,
+    telemetry: &PipelineCacheTelemetry,
+) -> Result<CompiledPipeline, PipelineError> {
+    let key = PipelineCacheKey::compute_for_layout(
+        device.cache_identity_hash(),
+        layout.tier(),
+        PipelineKind::Compute,
+        &[desc.shader.spec_digest],
+        desc.state_digest(),
+    );
+    let owned_cache = match cache_store {
+        Some(store) => store.open_vk_cache(Arc::clone(&device), key)?,
+        None => OwnedPipelineCache::new(Arc::clone(&device), None)?,
+    };
+
+    let module = OwnedShaderModule::new(Arc::clone(&device), &desc.shader.spirv)?;
+    let entry_c = CString::new(desc.shader.entry_point.as_str()).map_err(|_| {
+        PipelineError::InvalidDescriptor("compute entry point contains interior NUL".into())
+    })?;
+    let spec_storage = desc.spec_params.map(SpecDataStorage::from_params);
+    let spec_info = spec_storage.as_ref().map(SpecDataStorage::info);
+
+    let mut req_sg = validated_required_subgroup_size(
+        device.caps(),
+        vk::ShaderStageFlags::COMPUTE,
+        desc.shader.required_subgroup_size,
+    )
+    .map(|sz| {
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sz)
+    });
+
+    let mut stage_ci = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module.raw())
+        .name(&entry_c);
+    if let Some(ref si) = spec_info {
+        stage_ci = stage_ci.specialization_info(si);
+    }
+    if let Some(ref mut sg) = req_sg {
+        stage_ci = stage_ci.push_next(sg);
+    }
+
+    let mut pipeline_fb = vk::PipelineCreationFeedback::default();
+    let mut stage_fbs = [vk::PipelineCreationFeedback::default(); 1];
+    let mut fb_ci = vk::PipelineCreationFeedbackCreateInfo::default()
+        .pipeline_creation_feedback(&mut pipeline_fb)
+        .pipeline_stage_creation_feedbacks(&mut stage_fbs);
+
+    let ci = vk::ComputePipelineCreateInfo::default()
+        .stage(stage_ci)
+        .layout(layout.pipeline_layout())
+        .push_next(&mut fb_ci);
+
+    // SAFETY: `device`, `owned_cache`, `module`, and `layout` are all valid and live across the call.
+    let pipelines = unsafe {
+        device
+            .raw()
+            .create_compute_pipelines(owned_cache.raw(), &[ci], None)
+            .map_err(|(partial, res)| {
+                destroy_partial_pipelines(&device, &partial);
+                PipelineError::vk("vkCreateComputePipelines", res)
+            })?
+    };
+
+    let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
+    telemetry.record_feedback(fb_info);
+
+    if let Some(store) = cache_store {
+        let _ = store.persist_vk_cache(key, &owned_cache);
+    }
+
+    // SAFETY: `pipelines[0]` was just created from `device` and ownership transfers to `CompiledPipeline`.
+    Ok(unsafe {
+        CompiledPipeline::from_raw(
+            device,
+            pipelines[0],
+            PipelineKind::Compute,
+            key,
+            fb_info,
+            PipelineBuildMode::Monolithic,
+            desc.side_effects,
+            false,
+        )
+    })
+}
+
+/// Compiles a monolithic graphics (or mesh) `VkPipeline` using `UnifiedPipelineLayout`,
+/// dynamic rendering (`VkPipelineRenderingCreateInfo`), capability-gated dynamic states,
+/// per-pipeline disk cache, and `VkPipelineCreationFeedbackCreateInfo`.
+pub fn build_monolithic_graphics_pipeline(
+    device: Arc<VulkanDevice>,
+    layout: &UnifiedPipelineLayout,
+    desc: &GraphicsPsoDesc,
+    cache_store: Option<&PipelineCacheStore>,
+    telemetry: &PipelineCacheTelemetry,
+) -> Result<CompiledPipeline, PipelineError> {
+    let caps = device.caps();
+    validate_graphics_pso_desc(caps, desc)?;
+    let is_mesh = desc.mesh_shader.is_some();
+
+    let spec_digests = desc.spec_digests();
+    let key = PipelineCacheKey::compute_for_layout(
+        device.cache_identity_hash(),
+        layout.tier(),
+        PipelineKind::GraphicsOrMesh,
+        &spec_digests,
+        desc.state_digest(),
+    );
+    let owned_cache = match cache_store {
+        Some(store) => store.open_vk_cache(Arc::clone(&device), key)?,
+        None => OwnedPipelineCache::new(Arc::clone(&device), None)?,
+    };
+
+    let stage_specs: SmallVec<[(vk::ShaderStageFlags, &ShaderStageInput); 5]> = [
+        (vk::ShaderStageFlags::VERTEX, &desc.vertex_shader),
+        (vk::ShaderStageFlags::TASK_EXT, &desc.task_shader),
+        (vk::ShaderStageFlags::MESH_EXT, &desc.mesh_shader),
+        (vk::ShaderStageFlags::GEOMETRY, &desc.geometry_shader),
+        (vk::ShaderStageFlags::FRAGMENT, &desc.fragment_shader),
+    ]
+    .into_iter()
+    .filter_map(|(flag, opt)| opt.as_ref().map(|s| (flag, s)))
+    .collect();
+
+    let mut owned_modules: SmallVec<[OwnedShaderModule; 5]> = SmallVec::new();
+    let mut entry_names: SmallVec<[CString; 5]> = SmallVec::new();
+    let mut sg_infos: SmallVec<
+        [Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>; 5],
+    > = SmallVec::new();
+    for &(flag, s) in &stage_specs {
+        owned_modules.push(OwnedShaderModule::new(Arc::clone(&device), &s.spirv)?);
+        let cname = CString::new(s.entry_point.as_str()).map_err(|_| {
+            PipelineError::InvalidDescriptor("shader entry point contains interior NUL".into())
+        })?;
+        entry_names.push(cname);
+        sg_infos.push(
+            validated_required_subgroup_size(caps, flag, s.required_subgroup_size).map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
+            }),
+        );
+    }
+
+    let spec_storage = desc.spec_params.map(SpecDataStorage::from_params);
+    let spec_info = spec_storage.as_ref().map(SpecDataStorage::info);
+
+    let mut stage_cis: SmallVec<[vk::PipelineShaderStageCreateInfo<'_>; 5]> = SmallVec::new();
+    for ((idx, &(flag, _)), sg_slot) in stage_specs.iter().enumerate().zip(sg_infos.iter_mut()) {
+        let mut st = vk::PipelineShaderStageCreateInfo::default()
+            .stage(flag)
+            .module(owned_modules[idx].raw())
+            .name(&entry_names[idx]);
+        if let Some(ref si) = spec_info {
+            st = st.specialization_info(si);
+        }
+        if let Some(sg) = sg_slot.as_mut() {
+            st = st.push_next(sg);
+        }
+        stage_cis.push(st);
+    }
+
+    let vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&desc.vertex_input.bindings)
+        .vertex_attribute_descriptions(&desc.vertex_input.attributes);
+    let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(desc.topology.to_vk())
+        .primitive_restart_enable(desc.primitive_restart_enable);
+    let viewport_ci = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    // Static `depthClampEnable` and non-FILL `polygonMode` require core features not enabled
+    // by `vk-backend`; keep static fields VUID-safe (`false` / `FILL`) and apply via EDS3 dynamic state.
+    let raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(false)
+        .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(desc.rasterizer.cull_mode)
+        .front_face(desc.rasterizer.front_face)
+        .depth_bias_enable(desc.rasterizer.depth_bias_enable)
+        .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
+        .depth_bias_clamp(desc.rasterizer.depth_bias_clamp)
+        .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
+        .line_width(1.0);
+    let msaa_ci =
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+
+    let read_only = desc.rendering.read_only_dsv;
+    let ds_ci = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(desc.depth_stencil.depth_test_enable)
+        .depth_write_enable(!read_only && desc.depth_stencil.depth_write_enable)
+        .depth_compare_op(desc.depth_stencil.depth_compare_op)
+        .depth_bounds_test_enable(caps.depth_bounds && desc.depth_stencil.depth_bounds_test_enable)
+        .stencil_test_enable(desc.depth_stencil.stencil_test_enable)
+        .front(desc.depth_stencil.front.to_vk(read_only))
+        .back(desc.depth_stencil.back.to_vk(read_only));
+
+    let vk_blend_attachments = desc.normalized_vk_blend_attachments();
+    let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(false)
+        .attachments(&vk_blend_attachments);
+
+    let dyn_states =
+        dynamic_states_for_caps(caps, desc.vertex_input.use_dynamic_vertex_input, is_mesh);
+    let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+    let mut rendering_ci = vk::PipelineRenderingCreateInfo::default()
+        .view_mask(desc.rendering.view_mask)
+        .color_attachment_formats(&desc.rendering.color_formats)
+        .depth_attachment_format(desc.rendering.depth_format)
+        .stencil_attachment_format(desc.rendering.stencil_format);
+
+    let mut pipeline_fb = vk::PipelineCreationFeedback::default();
+    let mut stage_fbs: SmallVec<[vk::PipelineCreationFeedback; 5]> =
+        SmallVec::from_elem(vk::PipelineCreationFeedback::default(), stage_cis.len());
+    let mut fb_ci = vk::PipelineCreationFeedbackCreateInfo::default()
+        .pipeline_creation_feedback(&mut pipeline_fb)
+        .pipeline_stage_creation_feedbacks(&mut stage_fbs);
+
+    let mut gp_ci = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stage_cis)
+        .viewport_state(&viewport_ci)
+        .rasterization_state(&raster_ci)
+        .multisample_state(&msaa_ci)
+        .depth_stencil_state(&ds_ci)
+        .color_blend_state(&blend_ci)
+        .dynamic_state(&dyn_ci)
+        .layout(layout.pipeline_layout())
+        .push_next(&mut rendering_ci)
+        .push_next(&mut fb_ci);
+    if !is_mesh {
+        gp_ci = gp_ci
+            .vertex_input_state(&vertex_input_ci)
+            .input_assembly_state(&input_assembly_ci);
+    }
+
+    // SAFETY: All referenced slices, modules, layout, and cache outlive `create_graphics_pipelines`.
+    let pipelines = unsafe {
+        device
+            .raw()
+            .create_graphics_pipelines(owned_cache.raw(), &[gp_ci], None)
+            .map_err(|(partial, res)| {
+                destroy_partial_pipelines(&device, &partial);
+                PipelineError::vk("vkCreateGraphicsPipelines", res)
+            })?
+    };
+
+    let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
+    telemetry.record_feedback(fb_info);
+
+    if let Some(store) = cache_store {
+        let _ = store.persist_vk_cache(key, &owned_cache);
+    }
+
+    // SAFETY: `pipelines[0]` was created from `device` and ownership transfers to `CompiledPipeline`.
+    Ok(unsafe {
+        CompiledPipeline::from_raw(
+            device,
+            pipelines[0],
+            PipelineKind::GraphicsOrMesh,
+            key,
+            fb_info,
+            PipelineBuildMode::Monolithic,
+            desc.side_effects,
+            desc.sample_mask_twin,
+        )
+    })
+}
