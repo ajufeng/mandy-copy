@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 rustc-hash.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 vk-spv-ir.workspace = true
 
