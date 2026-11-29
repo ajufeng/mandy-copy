@@ -118,6 +118,8 @@ pub(crate) fn remap_bundle_command(
         | Command::CopyMemory { .. }
         | Command::CopyTextureRegion(_)
         | Command::CopyResource { .. }
+        | Command::ResolveSubresource(_)
+        | Command::DiscardResource(_)
         | Command::ClearRenderTarget(_)
         | Command::ClearDepthStencil(_)
         | Command::ClearUavUint(_)

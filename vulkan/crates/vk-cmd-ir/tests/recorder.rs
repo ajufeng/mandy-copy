@@ -6,12 +6,12 @@ use std::sync::Arc;
 use vk_cmd_ir::{
     ActiveQuery, Command, CommandAllocator, CommandListType, CommandRecorder, CommandSignatureId,
     CompareOp, CopyClipResult, CopyTextureRegionDesc, DebugMarkerKind, DescriptorHeapBinding,
-    DescriptorHeapId, DescriptorHeapKind, DescriptorHeapsBinding, ExecuteIndirectDesc,
-    FULL_QUAD_SAMPLE_MASK, GpuVa, IndexBufferView, IndexFormat, IndirectCommandKind,
-    IndirectRootArg, IndirectRootArgKind, IrError, PipelineBindPoint, PipelineId,
-    PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RenderTargetView,
-    ResourceId, RestoreOp, ScissorRect, SliceRef, TextureBox, TextureCopyLocation, TextureShape,
-    ValueSize, Viewport, record_bundle,
+    DescriptorHeapId, DescriptorHeapKind, DescriptorHeapsBinding, DiscardRegionInput,
+    ExecuteIndirectDesc, FULL_QUAD_SAMPLE_MASK, GpuVa, IndexBufferView, IndexFormat,
+    IndirectCommandKind, IndirectRootArg, IndirectRootArgKind, IrError, PipelineBindPoint,
+    PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind,
+    RenderTargetView, ResolveSubresourceDesc, ResourceId, RestoreOp, ScissorRect, SliceRef,
+    TextureBox, TextureCopyLocation, TextureShape, ValueSize, Viewport, record_bundle,
 };
 
 #[test]
@@ -644,4 +644,88 @@ fn leading_debug_marker_before_wait_value_is_preserved() {
             ..
         }
     ));
+}
+
+#[test]
+fn resolve_subresource_and_discard_resource_record_isolate_and_reject_in_bundles() {
+    let resolve_desc = ResolveSubresourceDesc {
+        dst: ResourceId(101),
+        dst_subresource: 2,
+        src: ResourceId(102),
+        src_subresource: 0,
+        dxgi_format: 28,
+    };
+    let mut rects = [ScissorRect {
+        left: 16,
+        top: 32,
+        right: 256,
+        bottom: 128,
+    }];
+
+    // Both commands are disallowed inside D3D12-X bundles.
+    assert_eq!(
+        record_bundle(|b| b.resolve_subresource(resolve_desc)).unwrap_err(),
+        IrError::CommandDisallowedInBundle
+    );
+    assert_eq!(
+        record_bundle(|b| b.discard_resource(ResourceId(101), None)).unwrap_err(),
+        IrError::CommandDisallowedInBundle
+    );
+
+    // Record on a Direct list: ResolveSubresource + whole-resource Discard + regional Discard.
+    let mut rec = CommandRecorder::new(CommandListType::Direct);
+    rec.resolve_subresource(resolve_desc).unwrap();
+    rec.discard_resource(ResourceId(101), None).unwrap();
+    rec.discard_resource(
+        ResourceId(102),
+        Some(DiscardRegionInput {
+            first_subresource: 1,
+            num_subresources: 3,
+            rects: &rects,
+        }),
+    )
+    .unwrap();
+
+    // Mutate caller rect slice after recording to verify arena snapshot isolation.
+    rects[0].right = 9999;
+    assert_eq!(rects[0].right, 9999);
+
+    let snap = rec.close().unwrap();
+    assert_eq!(snap.commands().len(), 3);
+    assert_eq!(snap.segments().len(), 1);
+    assert!(snap.segments()[0].has_gpu_work);
+
+    match snap.commands()[0] {
+        Command::ResolveSubresource(r) => {
+            assert!(snap.commands()[0].is_gpu_work());
+            assert!(!snap.commands()[0].is_allowed_in_bundle());
+            assert_eq!(*snap.arena().get_one(r), resolve_desc);
+        }
+        other => panic!("expected ResolveSubresource, got {other:?}"),
+    }
+
+    match snap.commands()[1] {
+        Command::DiscardResource(r) => {
+            assert!(snap.commands()[1].is_gpu_work());
+            assert!(!snap.commands()[1].is_allowed_in_bundle());
+            let d = snap.arena().get_one(r);
+            assert_eq!(d.resource, ResourceId(101));
+            assert!(d.region.is_none());
+        }
+        other => panic!("expected DiscardResource (whole), got {other:?}"),
+    }
+
+    match snap.commands()[2] {
+        Command::DiscardResource(r) => {
+            let d = snap.arena().get_one(r);
+            assert_eq!(d.resource, ResourceId(102));
+            let reg = d.region.expect("expected DiscardRegion");
+            assert_eq!(reg.first_subresource, 1);
+            assert_eq!(reg.num_subresources, 3);
+            let stored_rects = snap.arena().get(reg.rects);
+            assert_eq!(stored_rects.len(), 1);
+            assert_eq!(stored_rects[0].right, 256);
+        }
+        other => panic!("expected DiscardResource (region), got {other:?}"),
+    }
 }

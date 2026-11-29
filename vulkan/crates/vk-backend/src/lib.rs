@@ -32,13 +32,14 @@ pub use bindless::{
 };
 pub use caps::{
     DEFAULT_SPARSE_HEADROOM_BYTES, DEFAULT_TARGET_APERTURE_BYTES, DescriptorLimits,
-    DeviceCapabilities, DeviceIdentity, DeviceTier, KHR_MAINTENANCE7_NAME, PNextChainPlan,
-    REBAR_MIN_HEAP_BYTES, VulkanMemoryFacts, summarize_memory_heaps,
+    DeviceCapabilities, DeviceIdentity, DeviceTier, KHR_MAINTENANCE7_NAME,
+    KHR_PIPELINE_BINARY_NAME, PNextChainPlan, REBAR_MIN_HEAP_BYTES, VulkanMemoryFacts,
+    summarize_memory_heaps,
 };
 pub use device::{
     DeviceConfig, DeviceExtensions, DeviceFaultReport, DeviceQueues, DeviceSelection,
-    ENV_VK_DEVICE, MemoryBudgetSnapshot, QueueHandle, QueuePlan, QueueRole, QueueSlotPlan,
-    VulkanDevice,
+    ENV_DEVICE_FAULT, ENV_VK_DEVICE, MemoryBudgetSnapshot, QueueHandle, QueuePlan, QueueRole,
+    QueueSlotPlan, VulkanDevice, compute_cache_identity_hash,
 };
 pub use error::BackendError;
 pub use instance::{

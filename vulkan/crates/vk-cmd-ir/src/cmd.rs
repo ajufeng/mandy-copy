@@ -5,10 +5,10 @@ use crate::arena::{ArenaRef, ArenaSlice, SliceRef};
 use crate::types::{
     BuildRaytracingAsDesc, ClearDepthStencilDesc, ClearRenderTargetDesc, ClearUavFloatDesc,
     ClearUavUintDesc, CompareOp, CopyTextureRegionDesc, DebugMarkerKind, DescriptorHeapsBinding,
-    ExecuteIndirectDesc, GpuVa, IndexBufferView, PipelineBindPoint, PipelineId, PipelineSyncFlags,
-    PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RenderTargetBinding,
-    ResolveQueryDesc, ResourceBarrier, ResourceId, ScissorRect, ValueSize, VertexBufferView,
-    Viewport, WriteValueFlags,
+    DiscardResourceDesc, ExecuteIndirectDesc, GpuVa, IndexBufferView, PipelineBindPoint,
+    PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind,
+    RenderTargetBinding, ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId,
+    ScissorRect, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
 };
 
 /// Full 4-bit 2x2 quad pixel sample mask (`0x0F` = all four pixels of every 2x2 quad active).
@@ -136,6 +136,11 @@ pub enum Command {
         dst: ResourceId,
         src: ResourceId,
     },
+    /// Xbox `ResolveSubresource` (console slot 19): resolves a multisampled subresource into a
+    /// non-multisampled destination subresource.
+    ResolveSubresource(ArenaRef<ResolveSubresourceDesc>),
+    /// D3D12 `DiscardResource`: indicates prior resource/subresource contents may be discarded.
+    DiscardResource(ArenaRef<DiscardResourceDesc>),
     ClearRenderTarget(ArenaRef<ClearRenderTargetDesc>),
     ClearDepthStencil(ArenaRef<ClearDepthStencilDesc>),
     ClearUavUint(ArenaRef<ClearUavUintDesc>),
@@ -204,6 +209,8 @@ impl Command {
                 | Self::CopyMemory { .. }
                 | Self::CopyTextureRegion(_)
                 | Self::CopyResource { .. }
+                | Self::ResolveSubresource(_)
+                | Self::DiscardResource(_)
                 | Self::ClearRenderTarget(_)
                 | Self::ClearDepthStencil(_)
                 | Self::ClearUavUint(_)

@@ -10,6 +10,8 @@ use ash::vk;
 
 /// Extension name string for `VK_KHR_maintenance7`.
 pub const KHR_MAINTENANCE7_NAME: &CStr = c"VK_KHR_maintenance7";
+/// Extension name string for `VK_KHR_pipeline_binary`.
+pub const KHR_PIPELINE_BINARY_NAME: &CStr = c"VK_KHR_pipeline_binary";
 
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR`.
 const STYPE_MAINTENANCE7_FEATURES_KHR: vk::StructureType =
@@ -17,6 +19,9 @@ const STYPE_MAINTENANCE7_FEATURES_KHR: vk::StructureType =
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR`.
 const STYPE_MAINTENANCE7_PROPERTIES_KHR: vk::StructureType =
     vk::StructureType::from_raw(1_000_562_001);
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR`.
+const STYPE_PIPELINE_BINARY_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_483_000);
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES`.
 const STYPE_VULKAN_1_4_FEATURES: vk::StructureType = vk::StructureType::from_raw(55);
 
@@ -177,3 +182,41 @@ unsafe impl vk::TaggedStructure for PhysicalDeviceVulkan14Features<'_> {
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceVulkan14Features<'_> {}
 // SAFETY: Khronos spec defines `VkPhysicalDeviceVulkan14Features` extending `DeviceCreateInfo`.
 unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceVulkan14Features<'_> {}
+
+/// `VkPhysicalDevicePipelineBinaryFeaturesKHR` (`VK_KHR_pipeline_binary`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalDevicePipelineBinaryFeaturesKHR<'a> {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub pipeline_binaries: vk::Bool32,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+impl Default for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_PIPELINE_BINARY_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            pipeline_binaries: vk::FALSE,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl PhysicalDevicePipelineBinaryFeaturesKHR<'_> {
+    #[inline]
+    pub fn pipeline_binaries(mut self, value: bool) -> Self {
+        self.pipeline_binaries = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+}
+
+// SAFETY: `#[repr(C)]` struct begins with `(s_type, p_next)` matching Khronos `vulkan_core.h`.
+unsafe impl vk::TaggedStructure for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {
+    const STRUCTURE_TYPE: vk::StructureType = STYPE_PIPELINE_BINARY_FEATURES_KHR;
+}
+// SAFETY: Khronos spec defines `VkPhysicalDevicePipelineBinaryFeaturesKHR` extending `Features2`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {}
+// SAFETY: Khronos spec defines `VkPhysicalDevicePipelineBinaryFeaturesKHR` extending `DeviceCreateInfo`.
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {}

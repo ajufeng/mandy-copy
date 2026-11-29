@@ -13,7 +13,8 @@ use ash::vk;
 use vk_memory::{ArenaCapabilities, LEVEL_SWAPCHAIN, LeveledLock};
 
 use crate::caps::vk_ext::{
-    KHR_MAINTENANCE7_NAME, PhysicalDeviceMaintenance7FeaturesKHR, PhysicalDeviceVulkan14Features,
+    KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME, PhysicalDeviceMaintenance7FeaturesKHR,
+    PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDeviceVulkan14Features,
 };
 use crate::caps::{
     DEFAULT_TARGET_APERTURE_BYTES, DeviceCapabilities, DeviceTier, VulkanMemoryFacts,
@@ -26,6 +27,24 @@ use crate::quirks::{DriverQuirks, QuirkOverrides};
 /// Environment variable overriding physical device selection:
 /// accepts an integer index (`0`), PCI ID (`1002:164e`), or case-insensitive name substring.
 pub const ENV_VK_DEVICE: &str = "LEONIDA_VK_DEVICE";
+
+/// Environment variable opting into `VK_EXT_device_fault` (`1`/`true`/`on`, default `false`).
+///
+/// Kept default-OFF because enabling `VK_EXT_device_fault` alters NVIDIA pipeline cache keys
+/// (`docs/d3d12_vulkan.md:2815-2818`).
+pub const ENV_DEVICE_FAULT: &str = "LEONIDA_DEVICE_FAULT";
+
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
 
 /// Physical device selection rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +111,10 @@ pub struct DeviceConfig {
     pub enable_swapchain: bool,
     /// Request `bufferDeviceAddressCaptureReplay` when supported by hardware.
     pub enable_capture_replay: bool,
+    /// Opt-in to `VK_EXT_device_fault` when supported by hardware (default `false`, or
+    /// `LEONIDA_DEVICE_FAULT=1`). Kept default-OFF because enabling `VK_EXT_device_fault`
+    /// changes NVIDIA pipeline cache keys.
+    pub enable_device_fault: bool,
     /// Target guest VA aperture in bytes for [`ArenaCapabilities`].
     pub target_aperture_bytes: u64,
 }
@@ -104,6 +127,7 @@ impl Default for DeviceConfig {
             quirk_overrides: QuirkOverrides::from_env(),
             enable_swapchain: false,
             enable_capture_replay: true,
+            enable_device_fault: env_flag_enabled(ENV_DEVICE_FAULT),
             target_aperture_bytes: DEFAULT_TARGET_APERTURE_BYTES,
         }
     }
@@ -251,15 +275,20 @@ impl VulkanDevice {
         let enable_mesh_ext = caps.mesh_shader || caps.task_shader;
         let enable_capture_replay =
             config.enable_capture_replay && caps.buffer_device_address_capture_replay;
+        let enable_device_fault = config.enable_device_fault && caps.device_fault;
         let enable_ext_host_image_copy =
             caps.host_image_copy && !caps.host_image_copy_via_vulkan14;
         let enable_v14_host_image_copy =
             caps.host_image_copy && caps.host_image_copy_via_vulkan14;
+        let enable_ext_maintenance5_for_binary =
+            caps.pipeline_binary && !caps.chain_plan.is_vulkan14;
 
         // Normalize `caps` to the exact feature/extension state enabled on this `VkDevice`
-        // so `device.caps()`, `arena_capabilities()`, and `ZeroPage` never diverge (MUST-FIX #2).
+        // so `device.caps()`, `arena_capabilities()`, `cache_identity_hash()`, and `ZeroPage`
+        // never diverge.
         caps.swapchain = enable_swapchain;
         caps.buffer_device_address_capture_replay = enable_capture_replay;
+        caps.device_fault = enable_device_fault;
         if !enable_mesh_ext {
             caps.mesh_shader = false;
             caps.task_shader = false;
@@ -280,7 +309,7 @@ impl VulkanDevice {
         if caps.barycentric {
             push_ext(vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME);
         }
-        if caps.device_fault {
+        if enable_device_fault {
             push_ext(vk::EXT_DEVICE_FAULT_NAME);
         }
         if caps.memory_budget {
@@ -298,6 +327,27 @@ impl VulkanDevice {
         if caps.graphics_pipeline_library {
             push_ext(vk::KHR_PIPELINE_LIBRARY_NAME);
             push_ext(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME);
+        }
+        if caps.vertex_input_dynamic_state {
+            push_ext(vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME);
+        }
+        if caps.shader_object {
+            push_ext(vk::EXT_SHADER_OBJECT_NAME);
+        }
+        if enable_ext_maintenance5_for_binary {
+            push_ext(vk::KHR_MAINTENANCE5_NAME);
+        }
+        if caps.pipeline_binary {
+            push_ext(KHR_PIPELINE_BINARY_NAME);
+        }
+        if caps.memory_priority {
+            push_ext(vk::EXT_MEMORY_PRIORITY_NAME);
+        }
+        if caps.pageable_device_local_memory {
+            push_ext(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME);
+        }
+        if caps.eds3_depth_clip_enable {
+            push_ext(vk::EXT_DEPTH_CLIP_ENABLE_NAME);
         }
         if caps.extended_dynamic_state3 {
             push_ext(ash::ext::extended_dynamic_state3::NAME);
@@ -365,17 +415,34 @@ impl VulkanDevice {
         let mut bary_feat = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
             .fragment_shader_barycentric(caps.barycentric);
         let mut fault_feat =
-            vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(caps.device_fault);
+            vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(enable_device_fault);
         let mut robust2_feat =
             vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(caps.null_descriptor);
         let mut cond_render_feat = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default()
             .conditional_rendering(caps.conditional_rendering);
         let mut gpl_feat = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
             .graphics_pipeline_library(caps.graphics_pipeline_library);
+        let mut vid_feat = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default()
+            .vertex_input_dynamic_state(caps.vertex_input_dynamic_state);
+        let mut shader_obj_feat = vk::PhysicalDeviceShaderObjectFeaturesEXT::default()
+            .shader_object(caps.shader_object);
+        let mut pipe_bin_feat = PhysicalDevicePipelineBinaryFeaturesKHR::default()
+            .pipeline_binaries(caps.pipeline_binary);
+        let mut mem_prio_feat = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default()
+            .memory_priority(caps.memory_priority);
+        let mut pageable_mem_feat =
+            vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default()
+                .pageable_device_local_memory(caps.pageable_device_local_memory);
+        let mut depth_clip_feat = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default()
+            .depth_clip_enable(caps.eds3_depth_clip_enable);
         let mut eds3_feat = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
             .extended_dynamic_state3_polygon_mode(caps.eds3_polygon_mode)
             .extended_dynamic_state3_color_write_mask(caps.eds3_color_write_mask)
-            .extended_dynamic_state3_sample_mask(caps.eds3_sample_mask);
+            .extended_dynamic_state3_sample_mask(caps.eds3_sample_mask)
+            .extended_dynamic_state3_color_blend_enable(caps.eds3_color_blend_enable)
+            .extended_dynamic_state3_color_blend_equation(caps.eds3_color_blend_equation)
+            .extended_dynamic_state3_depth_clamp_enable(caps.eds3_depth_clamp_enable)
+            .extended_dynamic_state3_depth_clip_enable(caps.eds3_depth_clip_enable);
         let mut host_img_copy_feat = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default()
             .host_image_copy(enable_ext_host_image_copy);
         let mut feat14 =
@@ -403,7 +470,7 @@ impl VulkanDevice {
         if caps.barycentric {
             create_info = create_info.push_next(&mut bary_feat);
         }
-        if caps.device_fault {
+        if enable_device_fault {
             create_info = create_info.push_next(&mut fault_feat);
         }
         if caps.null_descriptor {
@@ -414,6 +481,24 @@ impl VulkanDevice {
         }
         if caps.graphics_pipeline_library {
             create_info = create_info.push_next(&mut gpl_feat);
+        }
+        if caps.vertex_input_dynamic_state {
+            create_info = create_info.push_next(&mut vid_feat);
+        }
+        if caps.shader_object {
+            create_info = create_info.push_next(&mut shader_obj_feat);
+        }
+        if caps.pipeline_binary {
+            create_info = create_info.push_next(&mut pipe_bin_feat);
+        }
+        if caps.memory_priority {
+            create_info = create_info.push_next(&mut mem_prio_feat);
+        }
+        if caps.pageable_device_local_memory {
+            create_info = create_info.push_next(&mut pageable_mem_feat);
+        }
+        if caps.eds3_depth_clip_enable {
+            create_info = create_info.push_next(&mut depth_clip_feat);
         }
         if caps.extended_dynamic_state3 {
             create_info = create_info.push_next(&mut eds3_feat);
@@ -585,6 +670,14 @@ impl VulkanDevice {
         &self.enabled_extensions
     }
 
+    /// Computes a deterministic BLAKE3-256 pipeline/shader cache identity hash covering
+    /// device/driver identity, `pipeline_cache_uuid`, `enable_device_fault` (NVIDIA 621.40
+    /// cache-key sensitivity), subgroup/float/push-constant/pipeline-feature bits, quirks,
+    /// and sorted enabled device extensions.
+    pub fn cache_identity_hash(&self) -> [u8; 32] {
+        compute_cache_identity_hash(&self.caps, self.quirks, &self.enabled_extensions)
+    }
+
     /// Waits for all queues on this device to become idle.
     pub fn wait_idle(&self) -> Result<(), BackendError> {
         // SAFETY: `self.device` is valid.
@@ -674,6 +767,42 @@ impl Drop for VulkanDevice {
             self.device.destroy_device(None);
         }
     }
+}
+
+/// Pure BLAKE3-256 pipeline/shader cache identity digest helper used by
+/// [`VulkanDevice::cache_identity_hash`].
+pub fn compute_cache_identity_hash(
+    caps: &DeviceCapabilities,
+    quirks: DriverQuirks,
+    enabled_extensions: &[String],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"leonida-vk-cache-identity-v1\0");
+    h.update(&caps.identity.vendor_id.to_le_bytes());
+    h.update(&caps.identity.device_id.to_le_bytes());
+    h.update(&caps.identity.driver_id.as_raw().to_le_bytes());
+    h.update(&caps.identity.driver_version.to_le_bytes());
+    h.update(&caps.identity.pipeline_cache_uuid);
+    h.update(&[u8::from(caps.device_fault)]);
+    h.update(&caps.subgroup_size.to_le_bytes());
+    h.update(&[u8::from(caps.denorm_flush_to_zero_f32)]);
+    h.update(&caps.max_push_constants_size.to_le_bytes());
+    h.update(&[u8::from(caps.mesh_shader)]);
+    h.update(&[u8::from(caps.barycentric)]);
+    h.update(&[u8::from(caps.graphics_pipeline_library_fast_linking)]);
+    h.update(&[u8::from(caps.pipeline_binary)]);
+    h.update(&caps.feature_extension_mask().to_le_bytes());
+    h.update(&quirks.to_bitmask().to_le_bytes());
+
+    let mut sorted_exts: Vec<&str> = enabled_extensions.iter().map(String::as_str).collect();
+    sorted_exts.sort_unstable();
+    h.update(&(sorted_exts.len() as u32).to_le_bytes());
+    for ext in sorted_exts {
+        h.update(&(ext.len() as u32).to_le_bytes());
+        h.update(ext.as_bytes());
+    }
+
+    *h.finalize().as_bytes()
 }
 
 fn select_physical_device(
@@ -767,4 +896,10 @@ mod tests {
         );
     }
 
+    #[test]
+    fn device_config_default_disables_device_fault_when_env_unset() {
+        if std::env::var_os(ENV_DEVICE_FAULT).is_none() {
+            assert!(!DeviceConfig::default().enable_device_fault);
+        }
+    }
 }

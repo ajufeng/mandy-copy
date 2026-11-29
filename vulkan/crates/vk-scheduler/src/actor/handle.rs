@@ -316,13 +316,17 @@ impl SchedulerHandle {
                 None => Ok(true),
             };
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if let Some(err) = self.shared.current_error() {
                 return Err(err);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let slice = remaining.min(CALLER_WAIT_SLICE);
+            let slice = match deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(Instant::now())
+                    .min(CALLER_WAIT_SLICE),
+                None => CALLER_WAIT_SLICE,
+            };
 
             if let Some(ref sync) = self.shared.mock_sync {
                 if sync.wait_ticket_slice(ticket, slice) {
@@ -352,7 +356,9 @@ impl SchedulerHandle {
                 }
             }
 
-            if Instant::now() >= deadline {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
                 return Ok(false);
             }
         }
@@ -361,13 +367,17 @@ impl SchedulerHandle {
     /// Waits on the **caller thread** (never blocking the Level 0 actor thread) until all
     /// submitted GPU work across all 5 queues has retired within `timeout`.
     pub fn wait_idle(&self, timeout: Duration) -> Result<bool, SchedulerError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if let Some(err) = self.shared.current_error() {
                 return Err(err);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let slice = remaining.min(CALLER_WAIT_SLICE);
+            let slice = match deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(Instant::now())
+                    .min(CALLER_WAIT_SLICE),
+                None => CALLER_WAIT_SLICE,
+            };
 
             if let Some(ref sync) = self.shared.mock_sync {
                 if sync.wait_idle_slice(slice) {
@@ -397,7 +407,9 @@ impl SchedulerHandle {
                 }
             }
 
-            if Instant::now() >= deadline {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
                 return Ok(false);
             }
         }

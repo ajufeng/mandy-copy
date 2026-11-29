@@ -64,13 +64,32 @@ impl FenceRegistry {
 
     /// Stores `value` directly into `fence_id`'s live `AtomicU64` word (supporting D3D12
     /// CPU `Signal` virtual rewind without `.max()` clamping), unless poisoned.
+    ///
+    /// Holds `self.words` lock across the `poisoned` check and `word.store` while
+    /// [`Self::poison_all_device_lost`] takes `self.words.write()`, closing any TOCTOU window
+    /// between concurrent `signal_fence_cpu` and `DeviceLost`.
     pub fn store(&self, fence_id: FenceId, value: u64) {
-        let word = self.word(fence_id);
-        if self.poisoned.load(Ordering::Acquire) {
-            word.store(FENCE_DEVICE_LOST_VALUE, Ordering::Release);
-        } else {
-            word.store(value, Ordering::Release);
+        {
+            let map = self.words.read();
+            if let Some(word) = map.get(&fence_id) {
+                if self.poisoned.load(Ordering::Acquire) {
+                    word.store(FENCE_DEVICE_LOST_VALUE, Ordering::Release);
+                } else {
+                    word.store(value, Ordering::Release);
+                }
+                return;
+            }
         }
+        let mut map = self.words.write();
+        let target = if self.poisoned.load(Ordering::Acquire) {
+            FENCE_DEVICE_LOST_VALUE
+        } else {
+            value
+        };
+        let word = map
+            .entry(fence_id)
+            .or_insert_with(|| Arc::new(AtomicU64::new(target)));
+        word.store(target, Ordering::Release);
     }
 
     /// Reads the current value of `fence_id` (`u64::MAX` if poisoned, `0` if unregistered).
@@ -88,8 +107,8 @@ impl FenceRegistry {
     /// Poisons every registered fence word to [`FENCE_DEVICE_LOST_VALUE`] (`u64::MAX`)
     /// so any title thread polling Fence Slot 12 immediately observes device removal.
     pub fn poison_all_device_lost(&self) {
+        let map = self.words.write();
         self.poisoned.store(true, Ordering::Release);
-        let map = self.words.read();
         for word in map.values() {
             word.store(FENCE_DEVICE_LOST_VALUE, Ordering::Release);
         }

@@ -87,7 +87,7 @@ fn vvl_headless_init_probe_and_clean_teardown() {
 
     let caps = device.caps();
     eprintln!(
-        "VVL test device: {} (api={}.{}.{}, driver={:?}, tier={:?}, vvl_active={}, sync_val_active={}, maint7={}, sep_ds_access={}, eds3={})",
+        "VVL test device: {} (api={}.{}.{}, driver={:?}, tier={:?}, vvl_active={}, sync_val_active={}, maint7={}, sep_ds_access={}, eds3={}, gpl_fast={}, vid={}, shader_obj={}, pipe_bin={}, mem_prio={}, pageable={}, max_tl_diff={})",
         caps.identity.device_name,
         vk::api_version_major(caps.identity.api_version),
         vk::api_version_minor(caps.identity.api_version),
@@ -99,6 +99,13 @@ fn vvl_headless_init_probe_and_clean_teardown() {
         caps.maintenance7,
         caps.separate_depth_stencil_attachment_access,
         caps.extended_dynamic_state3,
+        caps.graphics_pipeline_library_fast_linking,
+        caps.vertex_input_dynamic_state,
+        caps.shader_object,
+        caps.pipeline_binary,
+        caps.memory_priority,
+        caps.pageable_device_local_memory,
+        caps.max_timeline_semaphore_value_difference,
     );
     if instance.is_validation_active() {
         assert!(
@@ -110,12 +117,36 @@ fn vvl_headless_init_probe_and_clean_teardown() {
     assert!(caps.dynamic_rendering);
     assert!(caps.synchronization2);
     assert!(caps.timeline_semaphore);
+    assert!(caps.max_timeline_semaphore_value_difference > 0);
     assert!(caps.buffer_device_address);
     assert!(caps.descriptor_indexing);
     assert!(caps.sparse_binding);
     assert!(caps.sparse_residency_buffer);
     assert!(caps.sparse_residency_aliased);
     assert!(caps.max_push_constants_size >= 128);
+
+    // Default DeviceConfig MUST keep VK_EXT_device_fault disabled (NVIDIA cache-key safety).
+    if std::env::var_os(vk_backend::ENV_DEVICE_FAULT).is_none() {
+        assert!(
+            !caps.device_fault,
+            "VK_EXT_device_fault must be default-OFF unless opted in"
+        );
+        assert!(
+            !device
+                .enabled_extensions()
+                .iter()
+                .any(|e| e == "VK_EXT_device_fault"),
+            "VK_EXT_device_fault must not be enabled by default"
+        );
+        assert!(device.query_device_fault().expect("query_device_fault").is_none());
+    }
+    let default_cache_hash = device.cache_identity_hash();
+    assert_eq!(
+        default_cache_hash,
+        device.cache_identity_hash(),
+        "cache_identity_hash must be deterministic"
+    );
+    assert_ne!(default_cache_hash, [0u8; 32]);
 
     // Optional budget query should succeed without VVL error if extension is enabled.
     if caps.memory_budget {
@@ -129,12 +160,54 @@ fn vvl_headless_init_probe_and_clean_teardown() {
     device.wait_idle().expect("wait_idle");
     drop(device);
 
+    // Test opt-in `enable_device_fault = true` vs explicit `enable_device_fault = false`.
+    let dev_fault_off = VulkanDevice::new(
+        instance.clone(),
+        &DeviceConfig {
+            allow_bring_up_tier: true,
+            enable_device_fault: false,
+            ..DeviceConfig::default()
+        },
+    )
+    .expect("device with enable_device_fault = false");
+    assert!(!dev_fault_off.caps().device_fault);
+    let hash_fault_off = dev_fault_off.cache_identity_hash();
+    drop(dev_fault_off);
+
+    let dev_fault_on = VulkanDevice::new(
+        instance.clone(),
+        &DeviceConfig {
+            allow_bring_up_tier: true,
+            enable_device_fault: true,
+            ..DeviceConfig::default()
+        },
+    )
+    .expect("device with enable_device_fault = true");
+    let hash_fault_on = dev_fault_on.cache_identity_hash();
+    if dev_fault_on.caps().chain_plan.ext_device_fault && dev_fault_on.caps().device_fault {
+        assert!(
+            dev_fault_on
+                .enabled_extensions()
+                .iter()
+                .any(|e| e == "VK_EXT_device_fault"),
+            "opt-in enable_device_fault = true must enable VK_EXT_device_fault when supported"
+        );
+        assert_ne!(
+            hash_fault_off, hash_fault_on,
+            "cache_identity_hash MUST differ when VK_EXT_device_fault is enabled vs disabled"
+        );
+    } else {
+        assert_eq!(hash_fault_off, hash_fault_on);
+    }
+    drop(dev_fault_on);
+
     // Also verify `enable_capture_replay = false` normalizes `caps()` & `arena_capabilities()`.
     let dev_no_cr = VulkanDevice::new(
         instance.clone(),
         &DeviceConfig {
             allow_bring_up_tier: true,
             enable_capture_replay: false,
+            enable_device_fault: false,
             ..DeviceConfig::default()
         },
     )
@@ -500,4 +573,117 @@ fn vvl_vulkan_memory_facts_rebar_and_forced_device_local_staged() {
     let _ = (auto_backing, auto_arena);
     drop(device);
     assert_zero_vvl_errors(&instance, "VulkanMemoryFacts ReBAR & DeviceLocalStagedSparse");
+}
+
+/// Negative Synchronization Validation canary test: intentionally submits two back-to-back
+/// `vkCmdFillBuffer` writes to the exact same buffer range without any barrier to prove
+/// `VK_EXT_validation_features` SyncVal is genuinely active and catching WAW hazards.
+///
+/// Note: Vulkan Synchronization Validation does NOT track accesses through raw
+/// `bufferDeviceAddress` pointers, so byte-exact output tests remain mandatory for BDA paths.
+#[test]
+fn vvl_negative_syncval_canary_catches_waw_buffer_hazard() {
+    let Some((instance, device)) = try_create_headless_device(QuirkOverrides::default()) else {
+        return;
+    };
+    if !instance.is_validation_active() {
+        eprintln!("SKIP: VK_LAYER_KHRONOS_validation not active in environment");
+        return;
+    }
+    assert!(
+        instance.is_sync_validation_active(),
+        "SyncVal must be active when VVL is enabled"
+    );
+    assert_zero_vvl_errors(&instance, "pre-canary baseline");
+
+    let raw = device.raw();
+    let direct_q = &device.queues().direct;
+
+    let buf_ci = vk::BufferCreateInfo::default()
+        .size(4096)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: `raw` is a valid device and `buf_ci` is spec-compliant.
+    let buf = unsafe { raw.create_buffer(&buf_ci, None) }.expect("create canary buffer");
+    // SAFETY: `buf` was just created on `raw`.
+    let req = unsafe { raw.get_buffer_memory_requirements(buf) };
+    let mem_type = select_memory_type(
+        device.vulkan_memory_facts(),
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        req.size,
+    )
+    .or_else(|| {
+        select_memory_type(
+            device.vulkan_memory_facts(),
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+            vk::MemoryPropertyFlags::empty(),
+            req.size,
+        )
+    })
+    .expect("memory type for canary buffer");
+    let alloc_ci = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    // SAFETY: Valid allocation matching `req`.
+    let mem = unsafe { raw.allocate_memory(&alloc_ci, None) }.expect("alloc canary memory");
+    // SAFETY: `mem` matches `buf` requirements.
+    unsafe { raw.bind_buffer_memory(buf, mem, 0) }.expect("bind canary buffer");
+
+    let pool_ci = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(direct_q.family_index)
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: Valid queue family index.
+    let pool = unsafe { raw.create_command_pool(&pool_ci, None) }.expect("create command pool");
+    let cmd_ai = vk::CommandBufferAllocateInfo::default()
+        .command_pool(pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: Valid pool.
+    let cmd = unsafe { raw.allocate_command_buffers(&cmd_ai) }.expect("alloc cmd")[0];
+
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: Recording two unbarriered WAW `vkCmdFillBuffer` writes into the same buffer range.
+    unsafe {
+        raw.begin_command_buffer(cmd, &begin).expect("begin cmd");
+        raw.cmd_fill_buffer(cmd, buf, 0, 256, 0x1111_1111);
+        // Intentional missing barrier -> SYNC-HAZARD-WRITE-AFTER-WRITE!
+        raw.cmd_fill_buffer(cmd, buf, 0, 256, 0x2222_2222);
+        raw.end_command_buffer(cmd).expect("end cmd");
+    }
+
+    let cmds = [cmd];
+    let submit_info = [vk::SubmitInfo::default().command_buffers(&cmds)];
+    direct_q
+        .with_exec_lock(|q| {
+            // SAFETY: Queue serialized by L1 exec lock; `cmd` and `buf` remain live until wait_idle.
+            unsafe { raw.queue_submit(q, &submit_info, vk::Fence::null()) }
+        })
+        .expect("queue_submit canary");
+    device.wait_idle().expect("wait_idle canary");
+
+    // Clean teardown before asserting so zero handle leaks occur.
+    // SAFETY: Device is idle and no GPU work references these handles.
+    unsafe {
+        raw.destroy_command_pool(pool, None);
+        raw.destroy_buffer(buf, None);
+        raw.free_memory(mem, None);
+    }
+    drop(device);
+
+    let err_count = instance.validation_error_count();
+    let errors = instance.validation_errors();
+    assert!(
+        err_count > 0,
+        "SyncVal negative canary MUST detect unbarriered WAW buffer hazard (got 0 errors)"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|msg| msg.contains("SYNC-HAZARD") || msg.contains("WRITE_AFTER_WRITE")),
+        "expected SyncVal WAW hazard diagnostic in captured errors, got: {errors:?}"
+    );
 }

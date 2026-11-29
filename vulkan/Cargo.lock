@@ -292,6 +292,7 @@ name = "vk-backend"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "blake3",
  "parking_lot",
  "rustc-hash",
  "smallvec",
@@ -349,6 +350,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vk-shader-compiler"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "smallvec",
+ "thiserror",
+ "tracing",
+ "vk-rdna-decode",
+ "vk-spv-emit",
+ "vk-spv-interp",
+ "vk-spv-ir",
+]
+
+[[package]]
 name = "vk-spv-emit"
 version = "0.1.0"
 dependencies = [
@@ -363,6 +378,7 @@ name = "vk-spv-interp"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "smallvec",
  "thiserror",
  "vk-spv-emit",
  "vk-spv-ir",

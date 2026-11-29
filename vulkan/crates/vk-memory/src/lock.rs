@@ -9,7 +9,7 @@
 //! - Any reentrancy (same level, same stripe) or lock inversion panics
 //!   immediately BEFORE blocking.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,16 +35,93 @@ pub const LEVEL_ADDRESS_SPACE: u8 = 5;
 /// Level 6 (Leaf ONLY): protect_stripes[64] (acquired strictly in ascending stripe order).
 pub const LEVEL_PROTECT_STRIPE: u8 = 6;
 
+/// Controls whether a lock hierarchy violation inside a [`VehContextGuard`] aborts the
+/// process immediately (`std::process::abort()`, avoiding undefined Rust unwinding inside a
+/// Windows VEH / POSIX signal handler) or panics (e.g. for `#[should_panic]` unit tests).
+///
+/// Defaults to `true` (abort without unwinding on VEH lock violations).
+static ABORT_ON_VEH_LOCK_VIOLATION: AtomicBool = AtomicBool::new(true);
+
+thread_local! {
+    /// Zero-allocation nesting counter marking the current thread as executing inside a
+    /// Vectored Exception Handler / signal handler critical path (Level 6 leaf ONLY).
+    static IN_VEH_CONTEXT: Cell<u32> = const { Cell::new(0) };
+    /// Optional thread-local override for abort-vs-panic on VEH lock violations (used by tests).
+    static VEH_ABORT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Configures whether lock violations detected inside [`VehContextGuard`] abort without
+/// unwinding (`true`, default) or panic (`false`, for unit tests).
+#[inline]
+pub fn set_abort_on_veh_lock_violation(abort: bool) {
+    ABORT_ON_VEH_LOCK_VIOLATION.store(abort, Ordering::Release);
+}
+
+/// Returns `true` if lock violations inside [`VehContextGuard`] will call `std::process::abort()`.
+#[inline]
+pub fn abort_on_veh_lock_violation() -> bool {
+    VEH_ABORT_OVERRIDE.with(|ov| ov.get()).unwrap_or_else(|| {
+        ABORT_ON_VEH_LOCK_VIOLATION.load(Ordering::Acquire)
+    })
+}
+
+/// Returns `true` if the calling thread is currently inside a [`VehContextGuard`].
+#[inline]
+pub fn is_in_veh_context() -> bool {
+    IN_VEH_CONTEXT.with(|c| c.get() > 0)
+}
+
+/// Zero-allocation RAII scope marking the current thread as executing inside a VEH / fault
+/// handler where only Level 6 [`ProtectStripeLock`] acquisitions are legal and unwinding is UB.
+pub struct VehContextGuard {
+    prev_override: Option<bool>,
+    has_override: bool,
+}
+
+impl VehContextGuard {
+    /// Enters a VEH context scope on the calling thread using the global
+    /// [`abort_on_veh_lock_violation`] policy (defaults to `true` = abort without unwinding).
+    #[inline]
+    pub fn enter() -> Self {
+        IN_VEH_CONTEXT.with(|c| c.set(c.get().saturating_add(1)));
+        Self {
+            prev_override: None,
+            has_override: false,
+        }
+    }
+
+    /// Enters a VEH context scope with an explicit thread-local abort-vs-panic policy.
+    #[inline]
+    pub fn enter_with_abort(abort: bool) -> Self {
+        IN_VEH_CONTEXT.with(|c| c.set(c.get().saturating_add(1)));
+        let prev_override = VEH_ABORT_OVERRIDE.with(|ov| ov.replace(Some(abort)));
+        Self {
+            prev_override,
+            has_override: true,
+        }
+    }
+}
+
+impl Drop for VehContextGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.has_override {
+            VEH_ABORT_OVERRIDE.with(|ov| ov.set(self.prev_override));
+        }
+        IN_VEH_CONTEXT.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 #[cfg(any(debug_assertions, test))]
 mod debug_tracker {
     use std::cell::RefCell;
 
-    /// Stack entry: `(level, stripe)` where `stripe == -1` for non-L6 locks and
-    /// `0..64` for Level 6 `protect_stripes`.
+    /// Stack entry: `(level, rank)` where `rank == -1` for single-per-level locks and
+    /// `rank >= 0` for ascending-rank groups (such as Level 6 `protect_stripes` `0..64`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct HeldLock {
         level: u8,
-        stripe: i16,
+        rank: i16,
     }
 
     const MAX_HELD_LOCKS: usize = 16;
@@ -60,7 +137,7 @@ mod debug_tracker {
             Self {
                 entries: [HeldLock {
                     level: 0,
-                    stripe: -1,
+                    rank: -1,
                 }; MAX_HELD_LOCKS],
                 len: 0,
             }
@@ -71,10 +148,14 @@ mod debug_tracker {
         }
 
         fn push(&mut self, entry: HeldLock) {
-            assert!(
-                self.len < MAX_HELD_LOCKS,
-                "lock hierarchy stack overflow (>{MAX_HELD_LOCKS} simultaneous locks)"
-            );
+            if self.len >= MAX_HELD_LOCKS {
+                if super::is_in_veh_context() && super::abort_on_veh_lock_violation() {
+                    std::process::abort();
+                }
+                panic!(
+                    "lock hierarchy stack overflow (>{MAX_HELD_LOCKS} simultaneous locks)"
+                );
+            }
             self.entries[self.len] = entry;
             self.len += 1;
         }
@@ -95,56 +176,72 @@ mod debug_tracker {
     pub fn assert_no_locks_held(context: &str) {
         HELD_LOCKS.with(|stack| {
             let s = stack.borrow();
-            assert!(
-                s.len == 0,
-                "lock hierarchy violation in {context}: must hold NO locks, but holding {:?}",
-                s.as_slice()
-            );
+            if s.len != 0 {
+                if super::is_in_veh_context() && super::abort_on_veh_lock_violation() {
+                    std::process::abort();
+                }
+                panic!(
+                    "lock hierarchy violation in {context}: must hold NO locks, but holding {:?}",
+                    s.as_slice()
+                );
+            }
         });
     }
 
-    /// Validates acquisition order and records `(level, stripe)` on the TLS stack.
-    pub fn enter(level: u8, stripe: i16) {
+    /// Validates acquisition order and records `(level, rank)` on the TLS stack.
+    pub fn enter(level: u8, rank: i16) {
+        let in_veh = super::is_in_veh_context();
+        if in_veh && level < super::LEVEL_PROTECT_STRIPE {
+            if super::abort_on_veh_lock_violation() {
+                std::process::abort();
+            }
+            panic!(
+                "lock hierarchy violation in VEH: attempted to acquire non-leaf L{level} lock"
+            );
+        }
+
         HELD_LOCKS.with(|stack| {
             let mut s = stack.borrow_mut();
             let mut max_level: i16 = -1;
-            let mut max_l6_stripe: i16 = -1;
+            let mut max_same_level_rank: i16 = -1;
             for entry in s.as_slice() {
                 if (entry.level as i16) > max_level {
                     max_level = entry.level as i16;
                 }
-                if entry.level == super::LEVEL_PROTECT_STRIPE && entry.stripe > max_l6_stripe {
-                    max_l6_stripe = entry.stripe;
+                if entry.level == level && entry.rank > max_same_level_rank {
+                    max_same_level_rank = entry.rank;
                 }
             }
 
             let ok = if (level as i16) > max_level {
                 true
             } else {
-                level == super::LEVEL_PROTECT_STRIPE
-                    && max_level == super::LEVEL_PROTECT_STRIPE as i16
-                    && stripe > max_l6_stripe
+                (level as i16) == max_level && rank >= 0 && rank > max_same_level_rank
             };
 
-            assert!(
-                ok,
-                "lock hierarchy violation: attempted to acquire (L{level}, stripe={stripe}) \
-                 while holding max_level=L{max_level}, max_l6_stripe={max_l6_stripe}, stack={:?}",
-                s.as_slice()
-            );
+            if !ok {
+                if in_veh && super::abort_on_veh_lock_violation() {
+                    std::process::abort();
+                }
+                panic!(
+                    "lock hierarchy violation: attempted to acquire (L{level}, rank={rank}) \
+                     while holding max_level=L{max_level}, max_rank={max_same_level_rank}, stack={:?}",
+                    s.as_slice()
+                );
+            }
 
-            s.push(HeldLock { level, stripe });
+            s.push(HeldLock { level, rank });
         });
     }
 
-    /// Removes the most recent matching `(level, stripe)` entry from the TLS stack.
-    pub fn exit(level: u8, stripe: i16) {
+    /// Removes the most recent matching `(level, rank)` entry from the TLS stack.
+    pub fn exit(level: u8, rank: i16) {
         HELD_LOCKS.with(|stack| {
             let mut s = stack.borrow_mut();
             if let Some(pos) = s
                 .as_slice()
                 .iter()
-                .rposition(|e| e.level == level && e.stripe == stripe)
+                .rposition(|e| e.level == level && e.rank == rank)
             {
                 s.remove(pos);
             }
@@ -155,6 +252,18 @@ mod debug_tracker {
     pub fn held_count() -> usize {
         HELD_LOCKS.with(|stack| stack.borrow().len)
     }
+
+    /// Returns the number of Level 6 protect-stripe locks currently held by this thread.
+    pub fn held_l6_count() -> usize {
+        HELD_LOCKS.with(|stack| {
+            stack
+                .borrow()
+                .as_slice()
+                .iter()
+                .filter(|e| e.level == super::LEVEL_PROTECT_STRIPE)
+                .count()
+        })
+    }
 }
 
 #[cfg(not(any(debug_assertions, test)))]
@@ -162,11 +271,15 @@ mod debug_tracker {
     #[inline(always)]
     pub fn assert_no_locks_held(_context: &str) {}
     #[inline(always)]
-    pub fn enter(_level: u8, _stripe: i16) {}
+    pub fn enter(_level: u8, _rank: i16) {}
     #[inline(always)]
-    pub fn exit(_level: u8, _stripe: i16) {}
+    pub fn exit(_level: u8, _rank: i16) {}
     #[inline(always)]
     pub fn held_count() -> usize {
+        0
+    }
+    #[inline(always)]
+    pub fn held_l6_count() -> usize {
         0
     }
 }
@@ -176,6 +289,13 @@ mod debug_tracker {
 #[inline]
 pub fn debug_held_lock_count() -> usize {
     debug_tracker::held_count()
+}
+
+/// Returns the number of Level 6 protect-stripe locks held by the current thread in debug/test
+/// builds (always 0 in release builds).
+#[inline]
+pub fn debug_held_l6_lock_count() -> usize {
+    debug_tracker::held_l6_count()
 }
 
 /// RAII token tracking a single lock acquisition on the thread-local stack.
@@ -833,5 +953,46 @@ mod tests {
         drop(p1);
         drop(p2);
         assert_eq!(credits.in_flight(), 0);
+    }
+
+    #[test]
+    fn debug_held_l6_lock_count_tracks_only_level6() {
+        let l3 = LeveledLock::<LEVEL_SUBMIT_SNAPSHOT, u32>::new(1);
+        let s1 = ProtectStripeLock::new(1, ());
+        let s4 = ProtectStripeLock::new(4, ());
+        assert_eq!(debug_held_l6_lock_count(), 0);
+        {
+            let _g3 = l3.lock();
+            assert_eq!(debug_held_lock_count(), 1);
+            assert_eq!(debug_held_l6_lock_count(), 0);
+            let _gs1 = s1.lock();
+            assert_eq!(debug_held_l6_lock_count(), 1);
+            let _gs4 = s4.lock();
+            assert_eq!(debug_held_l6_lock_count(), 2);
+        }
+        assert_eq!(debug_held_l6_lock_count(), 0);
+    }
+
+    #[test]
+    fn veh_context_allows_ascending_l6_stripes_and_reports_default_abort() {
+        assert!(abort_on_veh_lock_violation());
+        let s1 = ProtectStripeLock::new(1, ());
+        let s9 = ProtectStripeLock::new(9, ());
+        {
+            let _veh = VehContextGuard::enter();
+            assert!(is_in_veh_context());
+            let _g1 = s1.lock();
+            let _g9 = s9.lock();
+            assert_eq!(debug_held_l6_lock_count(), 2);
+        }
+        assert!(!is_in_veh_context());
+    }
+
+    #[test]
+    #[should_panic(expected = "lock hierarchy violation in VEH")]
+    fn veh_context_rejects_non_leaf_lock_when_abort_disabled_for_test() {
+        let l5 = LeveledRwLock::<LEVEL_ADDRESS_SPACE, u32>::new(0);
+        let _veh = VehContextGuard::enter_with_abort(false);
+        let _g5 = l5.read();
     }
 }

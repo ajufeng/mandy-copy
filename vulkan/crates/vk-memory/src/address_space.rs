@@ -830,6 +830,8 @@ impl AddressSpace {
     /// Handles a Vectored Exception Handler / Linux `SIGSEGV` write fault at `fault_va`
     /// (Level 6 ONLY: strictly zero heap allocations, zero L0–L5 locks, zero Vulkan calls).
     pub fn handle_veh_write_fault(&self, fault_va: u64) -> VehAction {
+        const MAX_VEH_CAS_RETRIES: usize = 8;
+
         let page_va = align_down_page(fault_va);
         let Some(initial) = self.radix.load(page_va) else {
             return VehAction::ContinueSearch;
@@ -838,45 +840,64 @@ impl AddressSpace {
             return VehAction::ContinueSearch;
         }
 
+        let _veh_guard = crate::lock::VehContextGuard::enter();
         let stripe = va_stripe_index(page_va);
         let _stripe_guard = self.protect_stripes[stripe].lock();
 
-        // Re-load leaf under stripe. If concurrently remapped to another guarded mapping,
-        // handle the new live guarded leaf cleanly; if unmapped, pass to next handler.
-        let Some(current) = self.radix.load(page_va) else {
-            return VehAction::ContinueSearch;
-        };
-        if !current.is_mapped() {
-            return VehAction::ContinueSearch;
-        }
-        if !current.is_guarded() {
-            // Another thread already unprotected this live mapping.
-            return VehAction::ContinueExecution;
+        // Retry CAS under the stripe lock if a concurrent update changed the leaf:
+        // - unmapped -> ContinueSearch
+        // - already unprotected by a racing thread -> ContinueExecution
+        // - remapped to a new guarded leaf -> retry unprotect + CAS cleanly
+        for _ in 0..MAX_VEH_CAS_RETRIES {
+            let Some(current) = self.radix.load(page_va) else {
+                return VehAction::ContinueSearch;
+            };
+            if !current.is_mapped() {
+                return VehAction::ContinueSearch;
+            }
+            if !current.is_guarded() {
+                // Another thread already unprotected this live mapping cleanly.
+                return VehAction::ContinueExecution;
+            }
+
+            if !self
+                .os_protect
+                .protect_read_write_in_fault(page_va, PAGE_SIZE, current.is_orig_exec())
+            {
+                return VehAction::ContinueSearch;
+            }
+
+            let unguarded = current.with_guarded(false);
+            match self.radix.compare_exchange_leaf(page_va, current, unguarded) {
+                Ok(_) => {
+                    if let Some(watch) = self.watch.get(current.frame_id as usize) {
+                        watch.bump_write_seq();
+                        watch.set_state(FrameState::CpuDirty);
+                        self.dirty.set(PhysFrameId(current.frame_id));
+                    }
+                    self.veh_fault_count.fetch_add(1, Ordering::Relaxed);
+                    return VehAction::ContinueExecution;
+                }
+                Err(actual) => {
+                    if !actual.is_mapped() {
+                        return VehAction::ContinueSearch;
+                    }
+                    if !actual.is_guarded() {
+                        // A racing thread already unprotected the live page cleanly.
+                        return VehAction::ContinueExecution;
+                    }
+                    // Still mapped and guarded (concurrent remap): retry under the stripe.
+                }
+            }
         }
 
-        if !self
-            .os_protect
-            .protect_read_write_in_fault(page_va, PAGE_SIZE, current.is_orig_exec())
-        {
-            return VehAction::ContinueSearch;
+        // Bounded remap-storm fallback: if the VA is still tracked and mapped, resume execution
+        // so the faulting instruction re-evaluates against the live mapping instead of crashing.
+        if self.radix.load(page_va).is_some_and(|l| l.is_mapped()) {
+            VehAction::ContinueExecution
+        } else {
+            VehAction::ContinueSearch
         }
-
-        let unguarded = current.with_guarded(false);
-        if self
-            .radix
-            .compare_exchange_leaf(page_va, current, unguarded)
-            .is_err()
-        {
-            return VehAction::ContinueSearch;
-        }
-
-        if let Some(watch) = self.watch.get(current.frame_id as usize) {
-            watch.bump_write_seq();
-            watch.set_state(FrameState::CpuDirty);
-            self.dirty.set(PhysFrameId(current.frame_id));
-        }
-        self.veh_fault_count.fetch_add(1, Ordering::Relaxed);
-        VehAction::ContinueExecution
     }
 
     /// Pins every mapped 64 KiB page in `[va_start, va_start + byte_len)` for host kernel
@@ -1169,6 +1190,145 @@ mod tests {
         );
         assert_eq!(
             space.handle_veh_write_fault(0x3_0000_0000),
+            VehAction::ContinueSearch
+        );
+    }
+
+    #[test]
+    fn veh_cas_retry_returns_continue_execution_when_racing_thread_unprotects() {
+        use std::sync::Mutex;
+
+        type HookFn = Box<dyn FnMut(u64) + Send>;
+
+        struct RacingProtectOps {
+            inner: VirtualPageProtectOps,
+            on_fault_protect: Mutex<Option<HookFn>>,
+        }
+
+        impl PageProtectOps for RacingProtectOps {
+            fn protect_read_only(
+                &self,
+                va: u64,
+                byte_len: u64,
+                orig_exec: bool,
+            ) -> Result<(), MemoryError> {
+                self.inner.protect_read_only(va, byte_len, orig_exec)
+            }
+            fn protect_read_write(
+                &self,
+                va: u64,
+                byte_len: u64,
+                orig_exec: bool,
+            ) -> Result<(), MemoryError> {
+                self.inner.protect_read_write(va, byte_len, orig_exec)
+            }
+            fn protect_read_write_in_fault(&self, va: u64, byte_len: u64, orig_exec: bool) -> bool {
+                let ok = self
+                    .inner
+                    .protect_read_write_in_fault(va, byte_len, orig_exec);
+                if let Some(hook) = self.on_fault_protect.lock().unwrap().as_mut() {
+                    hook(va);
+                }
+                ok
+            }
+            fn get_write_watch_reset(
+                &self,
+                base_va: u64,
+                byte_len: u64,
+                out_pages: &mut Vec<u64>,
+            ) -> Result<(), MemoryError> {
+                self.inner
+                    .get_write_watch_reset(base_va, byte_len, out_pages)
+            }
+        }
+
+        let ops = Arc::new(RacingProtectOps {
+            inner: VirtualPageProtectOps::new(),
+            on_fault_protect: Mutex::new(None),
+        });
+        let space = Arc::new(
+            AddressSpace::try_new(
+                AddressSpaceConfig {
+                    max_frames: 16,
+                    ..Default::default()
+                },
+                Arc::clone(&ops) as Arc<dyn PageProtectOps>,
+            )
+            .unwrap(),
+        );
+
+        let va = 0x2_0000_0000u64;
+        ops.inner.register_page(va, 1, false);
+        let sec = SectionView::try_new_zeroed().unwrap();
+        let h = space
+            .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+            .unwrap();
+        space
+            .map_va(va, h, 1, MAP_FLAG_IS_MEM_MAPPED | MAP_FLAG_IS_GUARDED)
+            .unwrap();
+
+        // Case 1: Racing thread clears IS_GUARDED right before CAS -> MUST return ContinueExecution!
+        {
+            let sp = Arc::clone(&space);
+            *ops.on_fault_protect.lock().unwrap() = Some(Box::new(move |page_va| {
+                if let Some(cur) = sp.radix().load(page_va) {
+                    let _ = sp
+                        .radix()
+                        .compare_exchange_leaf(page_va, cur, cur.with_guarded(false));
+                }
+            }));
+        }
+        assert_eq!(
+            space.handle_veh_write_fault(va + 64),
+            VehAction::ContinueExecution
+        );
+        assert!(!space.is_va_guarded(va));
+
+        // Case 2: Racing thread remaps to a fresh guarded leaf once -> CAS retries and succeeds!
+        space.unmap_va(va).unwrap();
+        space
+            .map_va(va, h, 1, MAP_FLAG_IS_MEM_MAPPED | MAP_FLAG_IS_GUARDED)
+            .unwrap();
+        {
+            let sp = Arc::clone(&space);
+            let mut fired = false;
+            *ops.on_fault_protect.lock().unwrap() = Some(Box::new(move |page_va| {
+                if !fired {
+                    fired = true;
+                    if let Some(cur) = sp.radix().load(page_va) {
+                        let bumped = VaLeaf::new(
+                            cur.frame_id,
+                            cur.mapping_gen.wrapping_add(1),
+                            cur.map_flags,
+                        );
+                        let _ = sp.radix().compare_exchange_leaf(page_va, cur, bumped);
+                    }
+                }
+            }));
+        }
+        assert_eq!(
+            space.handle_veh_write_fault(va + 128),
+            VehAction::ContinueExecution
+        );
+        assert!(!space.is_va_guarded(va));
+
+        // Case 3: Racing thread unmaps the page before CAS -> returns ContinueSearch.
+        space.unmap_va(va).unwrap();
+        space
+            .map_va(va, h, 1, MAP_FLAG_IS_MEM_MAPPED | MAP_FLAG_IS_GUARDED)
+            .unwrap();
+        {
+            let sp = Arc::clone(&space);
+            *ops.on_fault_protect.lock().unwrap() = Some(Box::new(move |page_va| {
+                if let Some(cur) = sp.radix().load(page_va) {
+                    let _ = sp
+                        .radix()
+                        .compare_exchange_leaf(page_va, cur, VaLeaf::UNMAPPED);
+                }
+            }));
+        }
+        assert_eq!(
+            space.handle_veh_write_fault(va + 256),
             VehAction::ContinueSearch
         );
     }

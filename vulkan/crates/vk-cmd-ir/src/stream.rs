@@ -23,11 +23,12 @@ use crate::state::{StateSnapshot, TrackedState};
 use crate::types::{
     BuildRaytracingAsDesc, ClearDepthStencilDesc, ClearDepthStencilFlags, ClearRenderTargetDesc,
     ClearUavFloatDesc, ClearUavUintDesc, CommandListType, CompareOp, CopyTextureRegionDesc,
-    DebugMarkerKind, DepthStencilView, DescriptorHeapsBinding, ExecuteIndirectDesc, GpuVa,
-    IndexBufferView, IndirectRootArg, PipelineBindPoint, PipelineId, PipelineSyncFlags,
-    PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RaytracingGeometryInput,
-    RenderTargetBinding, RenderTargetView, ResolveQueryDesc, ResourceBarrier, ResourceId,
-    ScissorRect, TextureCopyLocation, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
+    DebugMarkerKind, DepthStencilView, DescriptorHeapsBinding, DiscardRegion, DiscardRegionInput,
+    DiscardResourceDesc, ExecuteIndirectDesc, GpuVa, IndexBufferView, IndirectRootArg,
+    PipelineBindPoint, PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology,
+    QueryHeapId, QueryKind, RaytracingGeometryInput, RenderTargetBinding, RenderTargetView,
+    ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId, ScissorRect,
+    TextureCopyLocation, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
 };
 
 static NEXT_RECORDING_GEN: AtomicU64 = AtomicU64::new(1);
@@ -592,6 +593,34 @@ impl CommandRecorder {
 
     pub fn copy_resource(&mut self, dst: ResourceId, src: ResourceId) -> Result<(), IrError> {
         self.push_command(Command::CopyResource { dst, src })
+    }
+
+    /// Xbox `ResolveSubresource` (console slot 19): resolves multisampled `src` into `dst`.
+    pub fn resolve_subresource(&mut self, desc: ResolveSubresourceDesc) -> Result<(), IrError> {
+        self.reject_in_bundle()?;
+        let handle = self.active_mut()?.arena.push_one(desc);
+        self.push_command(Command::ResolveSubresource(handle))
+    }
+
+    /// D3D12 `DiscardResource`: marks the entire resource (`region == None`) or a subresource /
+    /// rect subset (`region == Some(...)`) as discardable.
+    pub fn discard_resource(
+        &mut self,
+        resource: ResourceId,
+        region: Option<DiscardRegionInput<'_>>,
+    ) -> Result<(), IrError> {
+        self.reject_in_bundle()?;
+        let list = self.active_mut()?;
+        let stored_region = region.map(|r| DiscardRegion {
+            first_subresource: r.first_subresource,
+            num_subresources: r.num_subresources,
+            rects: list.arena.push_slice(r.rects),
+        });
+        let desc_ref = list.arena.push_one(DiscardResourceDesc {
+            resource,
+            region: stored_region,
+        });
+        self.push_command(Command::DiscardResource(desc_ref))
     }
 
     pub fn clear_render_target(

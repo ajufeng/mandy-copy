@@ -1084,3 +1084,62 @@ fn wait_before_signal_fence_and_monotonic_same_queue_handshake() {
     assert_eq!(stats.gates.cycle_releases, 0);
     assert_eq!(stats.gates.quiescence_heuristic_releases, 0);
 }
+
+#[test]
+fn wait_ticket_and_wait_idle_accept_duration_max_without_panicking() {
+    let sched = QueueScheduler::spawn_mock(SchedulerConfig {
+        max_frames: 16,
+        mock_auto_retire: false,
+        ..SchedulerConfig::default()
+    })
+    .expect("spawn mock");
+    let handle = sched.handle();
+
+    // Idle scheduler: Duration::MAX must not overflow `Instant::now() + timeout`.
+    assert!(handle.wait_idle(Duration::MAX).expect("wait_idle"));
+
+    // Submit one mock ticket and retire it asynchronously while caller waits with Duration::MAX.
+    // SAFETY: Mock submission carries zero raw Vulkan handles.
+    let out = unsafe { handle.submit(QueueRole::Direct, SubmitWork::new()) }
+        .expect("submit")
+        .wait()
+        .expect("dispatch");
+    let h2 = handle.clone();
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
+        h2.mock_complete_queue(QueueRole::Direct, out.ticket.value)
+            .expect("complete");
+    });
+    assert!(
+        handle
+            .wait_ticket(out.ticket, Duration::MAX)
+            .expect("wait_ticket")
+    );
+    t.join().expect("join");
+    assert!(handle.wait_idle(Duration::MAX).expect("wait_idle"));
+}
+
+#[test]
+fn fence_registry_store_vs_poison_has_no_toctou_unpoison() {
+    use vk_scheduler::FenceRegistry;
+
+    for iter in 0..64u64 {
+        let reg = Arc::new(FenceRegistry::new());
+        let fid = FenceId(iter + 1);
+        let word = reg.register(fid, 0);
+
+        let reg_writer = Arc::clone(&reg);
+        let writer = thread::spawn(move || {
+            for v in 1..256u64 {
+                reg_writer.store(fid, v);
+            }
+        });
+        thread::yield_now();
+        reg.poison_all_device_lost();
+        writer.join().expect("writer join");
+
+        // Once poisoned, NO concurrent `store` may have overwritten `FENCE_DEVICE_LOST_VALUE`.
+        assert_eq!(word.load(Ordering::Acquire), FENCE_DEVICE_LOST_VALUE);
+        assert_eq!(reg.load(fid), FENCE_DEVICE_LOST_VALUE);
+    }
+}

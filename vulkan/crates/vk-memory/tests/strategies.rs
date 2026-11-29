@@ -15,8 +15,8 @@ use vk_memory::{
     ArenaAddressingKind, ArenaAddressingStrategy, ArenaCapabilities, DescriptorPatchPlan,
     FrameHandle, FrameQueueUseTable, MAX_STAGING_BURST_CHUNK_BYTES, MappingLease,
     MemoryBackingKind, MemoryBackingStrategy, MemoryBudgetTracker, MemoryCapabilities, MemoryError,
-    MemoryHeapInfo, MemoryTypeInfo, PAGE_SIZE, PhysFrameId, SPARSE_UNIT_BYTES, UploadPlan,
-    select_arena_kind, select_backing_kind, vk_memory_allocate_flags_info,
+    MemoryHeapInfo, MemoryTypeInfo, PAGE_SIZE, PhysFrameId, SPARSE_UNIT_BYTES, SlotResidencyState,
+    UploadPlan, select_arena_kind, select_backing_kind, vk_memory_allocate_flags_info,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -442,4 +442,148 @@ fn frame_queue_use_table_tracks_cross_queue_waits_without_conflating_timelines()
     assert!(!table.in_flight_on_any_queue(fid, &all_done));
     assert!(table.cross_queue_waits(fid, 1, &all_done).is_empty());
     assert_eq!(SPARSE_UNIT_BYTES, 32 * MIB);
+}
+
+#[test]
+fn cold_slot_oom_eviction_prioritizes_unmapped_then_lru_shared_clean_never_gpu_dirty_or_pinned() {
+    // 1. DeviceLocalStagedSparse: VRAM exhausted after 1 unit (512 slots).
+    {
+        let caps = device_local_only_sparse_caps();
+        let mut strat = DeviceLocalStagedSparse::try_new(&caps).unwrap();
+        let mut budget = MemoryBudgetTracker::new(1024 * MIB, true);
+        budget.update_driver_budget(544 * MIB, 0); // headroom 512 MiB -> exactly 1 unit (32 MiB)
+
+        let mut slots = Vec::with_capacity(512);
+        for _ in 0..512 {
+            slots.push(strat.allocate_slot(&mut budget).unwrap());
+        }
+        assert_eq!(strat.stats().vram_units, 1);
+
+        let f_gpu_dirty = FrameHandle::new(PhysFrameId(10), 1);
+        let f_pinned_unmapped = FrameHandle::new(PhysFrameId(11), 1);
+        let f_pinned_clean = FrameHandle::new(PhysFrameId(12), 1);
+        let f_clean_old = FrameHandle::new(PhysFrameId(13), 1);
+        let f_clean_new = FrameHandle::new(PhysFrameId(14), 1);
+        let f_unmapped = FrameHandle::new(PhysFrameId(15), 1);
+
+        strat.set_slot_residency(slots[0], Some(f_gpu_dirty), SlotResidencyState::GpuDirty, false);
+        strat.set_slot_residency(
+            slots[1],
+            Some(f_pinned_unmapped),
+            SlotResidencyState::UnmappedDetached,
+            true,
+        );
+        strat.set_slot_residency(
+            slots[2],
+            Some(f_pinned_clean),
+            SlotResidencyState::SharedClean,
+            true,
+        );
+        strat.set_slot_residency(
+            slots[3],
+            Some(f_clean_old),
+            SlotResidencyState::SharedClean,
+            false,
+        );
+        strat.set_slot_residency(
+            slots[4],
+            Some(f_clean_new),
+            SlotResidencyState::SharedClean,
+            false,
+        );
+        // Mark slots[5] unmapped AFTER slots[3] so its lru_seq is newer — unmapped MUST still win!
+        strat.set_slot_residency(
+            slots[5],
+            Some(f_unmapped),
+            SlotResidencyState::UnmappedDetached,
+            false,
+        );
+        // Touch slots[3] so slots[4] becomes the LRU SharedClean victim!
+        strat.touch_slot(slots[3]);
+
+        // 1st OOM allocation MUST evict unpinned UnmappedDetached (slots[5]).
+        let rec1 = strat.allocate_slot(&mut budget).unwrap();
+        assert_eq!(rec1, slots[5]);
+        let ev1 = strat.drain_evicted_slots();
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].slot, slots[5]);
+        assert_eq!(ev1[0].frame, Some(f_unmapped));
+        assert_eq!(ev1[0].previous_state, SlotResidencyState::UnmappedDetached);
+
+        // 2nd OOM allocation MUST evict LRU SharedClean (slots[4], since slots[3] was touched).
+        let rec2 = strat.allocate_slot(&mut budget).unwrap();
+        assert_eq!(rec2, slots[4]);
+        let ev2 = strat.drain_evicted_slots();
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].slot, slots[4]);
+        assert_eq!(ev2[0].frame, Some(f_clean_new));
+        assert_eq!(ev2[0].previous_state, SlotResidencyState::SharedClean);
+
+        // 3rd OOM allocation MUST evict remaining SharedClean (slots[3]).
+        let rec3 = strat.allocate_slot(&mut budget).unwrap();
+        assert_eq!(rec3, slots[3]);
+        let ev3 = strat.drain_evicted_slots();
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].slot, slots[3]);
+        assert_eq!(ev3[0].frame, Some(f_clean_old));
+
+        // 4th OOM allocation MUST FAIL: only GpuDirty, pinned UnmappedDetached, pinned SharedClean,
+        // and CpuDirty slots remain — NONE may ever be evicted!
+        assert!(matches!(
+            strat.allocate_slot(&mut budget),
+            Err(MemoryError::OutOfMemory(_))
+        ));
+        assert_eq!(strat.stats().evicted_slots, 3);
+        assert_eq!(strat.stats().oom_failures, 1);
+        assert_eq!(strat.stats().sysram_units, 0);
+    }
+
+    // 2. RebarHostSparse (without sysram spill): reclaims cold VRAM slots on OOM, never evicts GpuDirty/pinned.
+    {
+        let mut caps = rebar_host_caps();
+        caps.sparse_memory_type_bits = 0b001; // VRAM ReBAR only, no sysram spill type
+        let mut strat = RebarHostSparse::try_new(&caps).unwrap();
+        let mut budget = MemoryBudgetTracker::new(1024 * MIB, true);
+        budget.update_driver_budget(544 * MIB, 0);
+
+        let mut slots = Vec::with_capacity(512);
+        for _ in 0..512 {
+            slots.push(strat.allocate_slot(&mut budget).unwrap());
+        }
+        strat.set_slot_residency(
+            slots[0],
+            Some(FrameHandle::new(PhysFrameId(20), 1)),
+            SlotResidencyState::GpuDirty,
+            false,
+        );
+        strat.set_slot_residency(
+            slots[1],
+            Some(FrameHandle::new(PhysFrameId(21), 1)),
+            SlotResidencyState::SharedClean,
+            true,
+        );
+        strat.set_slot_residency(
+            slots[2],
+            Some(FrameHandle::new(PhysFrameId(22), 1)),
+            SlotResidencyState::SharedClean,
+            false,
+        );
+        strat.set_slot_residency(
+            slots[3],
+            Some(FrameHandle::new(PhysFrameId(23), 1)),
+            SlotResidencyState::UnmappedDetached,
+            false,
+        );
+
+        let r1 = strat.allocate_slot(&mut budget).unwrap();
+        assert_eq!(r1, slots[3]);
+        let r2 = strat.allocate_slot(&mut budget).unwrap();
+        assert_eq!(r2, slots[2]);
+        assert!(matches!(
+            strat.allocate_slot(&mut budget),
+            Err(MemoryError::OutOfMemory(_))
+        ));
+        assert_eq!(strat.stats().evicted_slots, 2);
+        assert_eq!(strat.stats().oom_failures, 1);
+    }
 }

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 ash.workspace = true
+blake3.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true

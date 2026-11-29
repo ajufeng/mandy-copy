@@ -12,6 +12,7 @@ pub mod rebar_host_sparse;
 use std::collections::VecDeque;
 
 use ash::vk;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::error::MemoryError;
@@ -276,6 +277,30 @@ pub struct ReadbackPlan {
     pub len: u32,
 }
 
+/// Residency and eviction eligibility state for an allocated 64 KiB sparse [`BackingSlot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotResidencyState {
+    /// Detached / unmapped physical frame with zero live guest VA references (highest eviction priority).
+    UnmappedDetached,
+    /// Clean GPU mirror matching the host `SectionView` (evictable in LRU order; re-uploadable).
+    SharedClean,
+    /// CPU-modified frame awaiting upload (not eligible for cold eviction).
+    CpuDirty,
+    /// GPU-modified frame with unlanded readbacks (**NEVER** eligible for eviction).
+    GpuDirty,
+}
+
+/// Record describing a cold 64 KiB [`BackingSlot`] reclaimed by eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictedSlot {
+    /// Evicted 64 KiB backing slot (now free or recycled).
+    pub slot: BackingSlot,
+    /// Physical frame previously backed by this slot, if associated.
+    pub frame: Option<FrameHandle>,
+    /// Residency state of the slot at the time of eviction (`UnmappedDetached` or `SharedClean`).
+    pub previous_state: SlotResidencyState,
+}
+
 /// Backing pool telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackingStats {
@@ -291,6 +316,10 @@ pub struct BackingStats {
     pub staged_chunks: u64,
     /// Total burst recycle splits (`> 64 MiB` or ring wrap).
     pub burst_recycles: u64,
+    /// Total cold slots reclaimed via `evict_cold_slot` (unmapped -> LRU `SharedClean`).
+    pub evicted_slots: u64,
+    /// Total allocation attempts that failed with `OutOfMemory` even after eviction retry.
+    pub oom_failures: u64,
 }
 
 /// Strategy trait strictly isolating hardware memory-backing implementations (§2.2.1, §3.3).
@@ -303,11 +332,34 @@ pub trait MemoryBackingStrategy: Send {
     fn allows_host_map_sparse_units(&self) -> bool;
 
     /// Allocates one 64 KiB sparse [`BackingSlot`], creating a new 32 MiB unit if needed
-    /// while respecting `budget`.
+    /// while respecting `budget`. On VRAM OOM, attempts cold-slot eviction once before failing.
     fn allocate_slot(&mut self, budget: &mut MemoryBudgetTracker) -> Result<BackingSlot, MemoryError>;
 
     /// Returns a 64 KiB [`BackingSlot`] to the free pool for zero-fragmentation recycling.
     fn free_slot(&mut self, slot: BackingSlot);
+
+    /// Updates residency metadata (`frame`, `state`, `pinned`) and bumps LRU recency for `slot`.
+    fn set_slot_residency(
+        &mut self,
+        slot: BackingSlot,
+        frame: Option<FrameHandle>,
+        state: SlotResidencyState,
+        pinned: bool,
+    );
+
+    /// Marks `slot` as recently used in the cold-eviction LRU tracker.
+    fn touch_slot(&mut self, slot: BackingSlot);
+
+    /// Evicts one cold 64 KiB slot in strict priority order:
+    /// 1. unpinned `SlotResidencyState::UnmappedDetached` (oldest first), then
+    /// 2. unpinned `SlotResidencyState::SharedClean` (LRU).
+    ///
+    /// **NEVER** evicts `SlotResidencyState::GpuDirty`, `CpuDirty`, or any `pinned` slot.
+    fn evict_cold_slot(&mut self) -> Option<EvictedSlot>;
+
+    /// Drains all [`EvictedSlot`] records accumulated by explicit or OOM-triggered evictions
+    /// so the caller can unbind sparse ranges and clear `FrameMeta::backing`.
+    fn drain_evicted_slots(&mut self) -> Vec<EvictedSlot>;
 
     /// Plans uploading `byte_len` bytes to `slot` at `dst_offset` for `timeline_val`.
     fn plan_upload(
@@ -590,11 +642,25 @@ impl ReadbackRing {
 // Shared 32 MiB Backing Unit Pool Helper
 // ============================================================================
 
-/// Manages 32 MiB sparse backing units and O(1) recycling of 64 KiB [`BackingSlot`]s.
+#[derive(Clone, Copy, Debug)]
+struct SlotResidencyRecord {
+    frame: Option<FrameHandle>,
+    state: SlotResidencyState,
+    pinned: bool,
+    last_used_seq: u64,
+}
+
+/// Manages 32 MiB sparse backing units and O(1) recycling + cold-slot eviction of 64 KiB
+/// [`BackingSlot`]s.
 pub(crate) struct SparseUnitPool {
     pub units: Vec<BackingUnitInfo>,
     free_slots: Vec<BackingSlot>,
     active_slots: usize,
+    resident: FxHashMap<BackingSlot, SlotResidencyRecord>,
+    lru_clock: u64,
+    pending_evictions: Vec<EvictedSlot>,
+    pub evicted_slots: u64,
+    pub oom_failures: u64,
 }
 
 impl SparseUnitPool {
@@ -603,11 +669,21 @@ impl SparseUnitPool {
             units: Vec::new(),
             free_slots: Vec::new(),
             active_slots: 0,
+            resident: FxHashMap::default(),
+            lru_clock: 0,
+            pending_evictions: Vec::new(),
+            evicted_slots: 0,
+            oom_failures: 0,
         }
     }
 
     pub fn unit_info(&self, unit_id: u16) -> Option<BackingUnitInfo> {
         self.units.get(unit_id as usize).copied()
+    }
+
+    fn next_lru_seq(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
     }
 
     pub fn pop_free_slot(&mut self) -> Option<BackingSlot> {
@@ -616,6 +692,16 @@ impl SparseUnitPool {
             u.allocated_slots += 1;
         }
         self.active_slots += 1;
+        let seq = self.next_lru_seq();
+        self.resident.insert(
+            slot,
+            SlotResidencyRecord {
+                frame: None,
+                state: SlotResidencyState::CpuDirty,
+                pinned: false,
+                last_used_seq: seq,
+            },
+        );
         Some(slot)
     }
 
@@ -646,20 +732,99 @@ impl SparseUnitPool {
             });
         }
         self.active_slots += 1;
-        Ok(BackingSlot {
+        let slot = BackingSlot {
             unit_id,
             slot_in_unit: 0,
-        })
+        };
+        let seq = self.next_lru_seq();
+        self.resident.insert(
+            slot,
+            SlotResidencyRecord {
+                frame: None,
+                state: SlotResidencyState::CpuDirty,
+                pinned: false,
+                last_used_seq: seq,
+            },
+        );
+        Ok(slot)
     }
 
     pub fn free_slot(&mut self, slot: BackingSlot) {
-        if let Some(u) = self.units.get_mut(slot.unit_id as usize)
+        if self.resident.remove(&slot).is_some()
+            && let Some(u) = self.units.get_mut(slot.unit_id as usize)
             && u.allocated_slots > 0
         {
             u.allocated_slots -= 1;
             self.active_slots = self.active_slots.saturating_sub(1);
             self.free_slots.push(slot);
         }
+    }
+
+    pub fn set_slot_residency(
+        &mut self,
+        slot: BackingSlot,
+        frame: Option<FrameHandle>,
+        state: SlotResidencyState,
+        pinned: bool,
+    ) {
+        let seq = self.next_lru_seq();
+        if let Some(rec) = self.resident.get_mut(&slot) {
+            rec.frame = frame;
+            rec.state = state;
+            rec.pinned = pinned;
+            rec.last_used_seq = seq;
+        }
+    }
+
+    pub fn touch_slot(&mut self, slot: BackingSlot) {
+        let seq = self.next_lru_seq();
+        if let Some(rec) = self.resident.get_mut(&slot) {
+            rec.last_used_seq = seq;
+        }
+    }
+
+    /// Evicts one cold slot with strict priority:
+    /// 1. unpinned `UnmappedDetached` (oldest `last_used_seq` first), then
+    /// 2. unpinned `SharedClean` (LRU).
+    ///
+    /// Never evicts `GpuDirty`, `CpuDirty`, or any `pinned` slot.
+    pub fn evict_cold_slot(&mut self) -> Option<EvictedSlot> {
+        let mut best: Option<(u8, u64, BackingSlot, SlotResidencyRecord)> = None;
+        for (&slot, &rec) in &self.resident {
+            if rec.pinned {
+                continue;
+            }
+            let tier = match rec.state {
+                SlotResidencyState::UnmappedDetached => 0u8,
+                SlotResidencyState::SharedClean => 1u8,
+                SlotResidencyState::CpuDirty | SlotResidencyState::GpuDirty => continue,
+            };
+            let cand_key = (tier, rec.last_used_seq, slot.unit_id, slot.slot_in_unit);
+            let is_better = match best {
+                None => true,
+                Some((bt, bseq, bslot, _)) => {
+                    cand_key < (bt, bseq, bslot.unit_id, bslot.slot_in_unit)
+                }
+            };
+            if is_better {
+                best = Some((tier, rec.last_used_seq, slot, rec));
+            }
+        }
+
+        let (_, _, victim_slot, victim_rec) = best?;
+        self.free_slot(victim_slot);
+        self.evicted_slots += 1;
+        let evicted = EvictedSlot {
+            slot: victim_slot,
+            frame: victim_rec.frame,
+            previous_state: victim_rec.state,
+        };
+        self.pending_evictions.push(evicted);
+        Some(evicted)
+    }
+
+    pub fn drain_evicted_slots(&mut self) -> Vec<EvictedSlot> {
+        std::mem::take(&mut self.pending_evictions)
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {

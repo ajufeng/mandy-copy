@@ -6,9 +6,9 @@
 use ash::vk;
 
 use crate::backing::{
-    BackingStats, DescriptorPatchPlan, MemoryBackingKind, MemoryBackingStrategy,
-    MemoryCapabilities, ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES, SparseUnitPool, StagingRing,
-    UploadPlan, select_memory_type,
+    BackingStats, DescriptorPatchPlan, EvictedSlot, MemoryBackingKind, MemoryBackingStrategy,
+    MemoryCapabilities, ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES, SlotResidencyState,
+    SparseUnitPool, StagingRing, UploadPlan, select_memory_type,
 };
 use crate::error::MemoryError;
 use crate::tlsf::MemoryBudgetTracker;
@@ -90,16 +90,46 @@ impl MemoryBackingStrategy for HeadlessLavapipeSparse {
         if let Some(slot) = self.pool.pop_free_slot() {
             return Ok(slot);
         }
-        if !budget.can_allocate_sparse(SPARSE_UNIT_BYTES) {
-            return Err(MemoryError::OutOfMemory("HeadlessLavapipeSparse budget exceeded"));
+        if budget.can_allocate_sparse(SPARSE_UNIT_BYTES) {
+            let slot = self.pool.add_unit(self.host_mem_type, false, true)?;
+            budget.record_sparse_alloc(SPARSE_UNIT_BYTES);
+            return Ok(slot);
         }
-        let slot = self.pool.add_unit(self.host_mem_type, false, true)?;
-        budget.record_sparse_alloc(SPARSE_UNIT_BYTES);
-        Ok(slot)
+        if self.pool.evict_cold_slot().is_some()
+            && let Some(slot) = self.pool.pop_free_slot()
+        {
+            return Ok(slot);
+        }
+        self.pool.oom_failures += 1;
+        Err(MemoryError::OutOfMemory(
+            "HeadlessLavapipeSparse budget exceeded",
+        ))
     }
 
     fn free_slot(&mut self, slot: BackingSlot) {
         self.pool.free_slot(slot);
+    }
+
+    fn set_slot_residency(
+        &mut self,
+        slot: BackingSlot,
+        frame: Option<FrameHandle>,
+        state: SlotResidencyState,
+        pinned: bool,
+    ) {
+        self.pool.set_slot_residency(slot, frame, state, pinned);
+    }
+
+    fn touch_slot(&mut self, slot: BackingSlot) {
+        self.pool.touch_slot(slot);
+    }
+
+    fn evict_cold_slot(&mut self) -> Option<EvictedSlot> {
+        self.pool.evict_cold_slot()
+    }
+
+    fn drain_evicted_slots(&mut self) -> Vec<EvictedSlot> {
+        self.pool.drain_evicted_slots()
     }
 
     fn plan_upload(
@@ -181,6 +211,8 @@ impl MemoryBackingStrategy for HeadlessLavapipeSparse {
             direct_writes: self.direct_writes,
             staged_chunks: self.staged_chunks,
             burst_recycles: 0,
+            evicted_slots: self.pool.evicted_slots,
+            oom_failures: self.pool.oom_failures,
         }
     }
 

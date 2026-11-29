@@ -11,9 +11,9 @@
 use ash::vk;
 
 use crate::backing::{
-    BackingStats, DescriptorPatchPlan, MemoryBackingKind, MemoryBackingStrategy,
-    MemoryCapabilities, ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES, SparseUnitPool, StagingRing,
-    UploadPlan, select_memory_type,
+    BackingStats, DescriptorPatchPlan, EvictedSlot, MemoryBackingKind, MemoryBackingStrategy,
+    MemoryCapabilities, ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES, SlotResidencyState,
+    SparseUnitPool, StagingRing, UploadPlan, select_memory_type,
 };
 use crate::error::MemoryError;
 use crate::tlsf::MemoryBudgetTracker;
@@ -116,18 +116,49 @@ impl MemoryBackingStrategy for RebarHostSparse {
             return Ok(slot);
         }
 
-        // VRAM headroom tightened: spill a cold unit to sysram only if sparse_memory_type_bits allows it.
+        // VRAM headroom tightened: reclaim a cold slot (unmapped -> LRU SharedClean; never
+        // GpuDirty or pinned) before spilling to sysram or returning OOM.
+        if self.pool.evict_cold_slot().is_some()
+            && let Some(slot) = self.pool.pop_free_slot()
+        {
+            return Ok(slot);
+        }
+
+        // No cold slot evictable: spill a cold unit to sysram only if sparse_memory_type_bits allows it.
         if let Some(sysram_mt) = self.sysram_spill_mem_type {
             return self.pool.add_unit(sysram_mt, true, true);
         }
 
+        self.pool.oom_failures += 1;
         Err(MemoryError::OutOfMemory(
-            "RebarHostSparse: VRAM headroom exhausted and no sysram sparse memory type available",
+            "RebarHostSparse: VRAM headroom exhausted, no cold slot evictable, and no sysram sparse memory type available",
         ))
     }
 
     fn free_slot(&mut self, slot: BackingSlot) {
         self.pool.free_slot(slot);
+    }
+
+    fn set_slot_residency(
+        &mut self,
+        slot: BackingSlot,
+        frame: Option<FrameHandle>,
+        state: SlotResidencyState,
+        pinned: bool,
+    ) {
+        self.pool.set_slot_residency(slot, frame, state, pinned);
+    }
+
+    fn touch_slot(&mut self, slot: BackingSlot) {
+        self.pool.touch_slot(slot);
+    }
+
+    fn evict_cold_slot(&mut self) -> Option<EvictedSlot> {
+        self.pool.evict_cold_slot()
+    }
+
+    fn drain_evicted_slots(&mut self) -> Vec<EvictedSlot> {
+        self.pool.drain_evicted_slots()
     }
 
     fn plan_upload(
@@ -234,6 +265,8 @@ impl MemoryBackingStrategy for RebarHostSparse {
             direct_writes: self.direct_writes,
             staged_chunks: self.staged_chunks,
             burst_recycles: self.burst_recycles,
+            evicted_slots: self.pool.evicted_slots,
+            oom_failures: self.pool.oom_failures,
         }
     }
 

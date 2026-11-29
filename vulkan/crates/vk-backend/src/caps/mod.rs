@@ -16,7 +16,7 @@ use crate::error::{BackendError, VkResultExt};
 mod probe;
 pub(crate) mod vk_ext;
 
-pub use vk_ext::KHR_MAINTENANCE7_NAME;
+pub use vk_ext::{KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME};
 
 
 /// Alias matching architecture plan terminology for `vk_memory::MemoryCapabilities`.
@@ -81,6 +81,18 @@ pub struct PNextChainPlan {
     pub ext_conditional_rendering: bool,
     /// `VK_EXT_graphics_pipeline_library` + `VK_KHR_pipeline_library` both advertised.
     pub ext_graphics_pipeline_library: bool,
+    /// `VK_EXT_vertex_input_dynamic_state` advertised.
+    pub ext_vertex_input_dynamic_state: bool,
+    /// `VK_EXT_shader_object` advertised.
+    pub ext_shader_object: bool,
+    /// `VK_KHR_pipeline_binary` advertised (with `VK_KHR_maintenance5` or Vulkan 1.4).
+    pub khr_pipeline_binary: bool,
+    /// `VK_EXT_memory_priority` advertised.
+    pub ext_memory_priority: bool,
+    /// `VK_EXT_pageable_device_local_memory` + `VK_EXT_memory_priority` both advertised.
+    pub ext_pageable_device_local_memory: bool,
+    /// `VK_EXT_depth_clip_enable` advertised (companion for `eds3_depth_clip_enable`).
+    pub ext_depth_clip_enable: bool,
     /// `VK_EXT_extended_dynamic_state` advertised (promoted in 1.3).
     pub ext_extended_dynamic_state: bool,
     /// `VK_EXT_extended_dynamic_state2` advertised (partially promoted in 1.3).
@@ -127,6 +139,14 @@ impl PNextChainPlan {
             ext_conditional_rendering: has(vk::EXT_CONDITIONAL_RENDERING_NAME),
             ext_graphics_pipeline_library: has(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
                 && has_name("VK_KHR_pipeline_library"),
+            ext_vertex_input_dynamic_state: has(vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME),
+            ext_shader_object: has(vk::EXT_SHADER_OBJECT_NAME),
+            khr_pipeline_binary: has(KHR_PIPELINE_BINARY_NAME)
+                && (v14 || has(vk::KHR_MAINTENANCE5_NAME)),
+            ext_memory_priority: has(vk::EXT_MEMORY_PRIORITY_NAME),
+            ext_pageable_device_local_memory: has(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME)
+                && has(vk::EXT_MEMORY_PRIORITY_NAME),
+            ext_depth_clip_enable: has(vk::EXT_DEPTH_CLIP_ENABLE_NAME),
             ext_extended_dynamic_state: has(ash::ext::extended_dynamic_state::NAME),
             ext_extended_dynamic_state2: has(ash::ext::extended_dynamic_state2::NAME),
             ext_extended_dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
@@ -269,6 +289,8 @@ pub struct DeviceCapabilities {
     // --- Vulkan 1.2 core features ---
     /// `timelineSemaphore`.
     pub timeline_semaphore: bool,
+    /// `VkPhysicalDeviceVulkan12Properties::maxTimelineSemaphoreValueDifference`.
+    pub max_timeline_semaphore_value_difference: u64,
     /// `bufferDeviceAddress`.
     pub buffer_device_address: bool,
     /// `bufferDeviceAddressCaptureReplay`.
@@ -355,6 +377,18 @@ pub struct DeviceCapabilities {
     pub conditional_rendering: bool,
     /// `VK_EXT_graphics_pipeline_library::graphicsPipelineLibrary`.
     pub graphics_pipeline_library: bool,
+    /// `VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::graphicsPipelineLibraryFastLinking`.
+    pub graphics_pipeline_library_fast_linking: bool,
+    /// `VK_EXT_vertex_input_dynamic_state::vertexInputDynamicState`.
+    pub vertex_input_dynamic_state: bool,
+    /// `VK_EXT_shader_object::shaderObject`.
+    pub shader_object: bool,
+    /// `VK_KHR_pipeline_binary::pipelineBinaries`.
+    pub pipeline_binary: bool,
+    /// `VK_EXT_memory_priority::memoryPriority`.
+    pub memory_priority: bool,
+    /// `VK_EXT_pageable_device_local_memory::pageableDeviceLocalMemory`.
+    pub pageable_device_local_memory: bool,
     /// `VK_EXT_extended_dynamic_state` (core in 1.3).
     pub extended_dynamic_state: bool,
     /// `VK_EXT_extended_dynamic_state2` (core in 1.3).
@@ -367,6 +401,14 @@ pub struct DeviceCapabilities {
     pub eds3_color_write_mask: bool,
     /// `VK_EXT_extended_dynamic_state3::extendedDynamicState3SampleMask`.
     pub eds3_sample_mask: bool,
+    /// `VK_EXT_extended_dynamic_state3::extendedDynamicState3ColorBlendEnable`.
+    pub eds3_color_blend_enable: bool,
+    /// `VK_EXT_extended_dynamic_state3::extendedDynamicState3ColorBlendEquation`.
+    pub eds3_color_blend_equation: bool,
+    /// `VK_EXT_extended_dynamic_state3::extendedDynamicState3DepthClampEnable`.
+    pub eds3_depth_clamp_enable: bool,
+    /// `VK_EXT_extended_dynamic_state3::extendedDynamicState3DepthClipEnable`.
+    pub eds3_depth_clip_enable: bool,
     /// `VK_EXT_host_image_copy::hostImageCopy` (or Vulkan 1.4 core `hostImageCopy`).
     pub host_image_copy: bool,
     /// `true` when `host_image_copy` comes from Vulkan 1.4 core rather than `VK_EXT_host_image_copy`.
@@ -584,10 +626,20 @@ impl DeviceCapabilities {
             self.null_descriptor,
             self.conditional_rendering,
             self.graphics_pipeline_library,
+            self.graphics_pipeline_library_fast_linking,
+            self.vertex_input_dynamic_state,
+            self.shader_object,
+            self.pipeline_binary,
+            self.memory_priority,
+            self.pageable_device_local_memory,
             self.extended_dynamic_state3,
             self.eds3_polygon_mode,
             self.eds3_color_write_mask,
             self.eds3_sample_mask,
+            self.eds3_color_blend_enable,
+            self.eds3_color_blend_equation,
+            self.eds3_depth_clamp_enable,
+            self.eds3_depth_clip_enable,
             self.host_image_copy,
             self.maintenance7,
             self.separate_depth_stencil_attachment_access,
@@ -692,6 +744,35 @@ mod tests {
         exts.insert("VK_KHR_pipeline_library".to_owned());
         let with_dep = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
         assert!(with_dep.ext_graphics_pipeline_library);
+    }
+
+    #[test]
+    fn pnext_chain_plan_guards_wave2_extension_dependencies() {
+        let mut exts = BTreeSet::new();
+        exts.insert("VK_EXT_pageable_device_local_memory".to_owned());
+        exts.insert("VK_KHR_pipeline_binary".to_owned());
+        exts.insert("VK_EXT_vertex_input_dynamic_state".to_owned());
+        exts.insert("VK_EXT_shader_object".to_owned());
+
+        // On Vulkan 1.3 without dependencies: pageable & pipeline_binary must stay off.
+        let p13_missing = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
+        assert!(!p13_missing.ext_pageable_device_local_memory);
+        assert!(!p13_missing.khr_pipeline_binary);
+        assert!(p13_missing.ext_vertex_input_dynamic_state);
+        assert!(p13_missing.ext_shader_object);
+
+        // On Vulkan 1.4: pipeline_binary is satisfied by core maintenance5.
+        let p14 = PNextChainPlan::from_api_and_extensions(vk::make_api_version(0, 1, 4, 0), &exts);
+        assert!(p14.khr_pipeline_binary);
+        assert!(!p14.ext_pageable_device_local_memory);
+
+        // Adding VK_EXT_memory_priority and VK_KHR_maintenance5 enables both on 1.3.
+        exts.insert("VK_EXT_memory_priority".to_owned());
+        exts.insert("VK_KHR_maintenance5".to_owned());
+        let p13_full = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
+        assert!(p13_full.ext_memory_priority);
+        assert!(p13_full.ext_pageable_device_local_memory);
+        assert!(p13_full.khr_pipeline_binary);
     }
 
     #[test]

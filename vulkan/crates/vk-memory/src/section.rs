@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::error::MemoryError;
 use crate::host_alloc::HostBox;
+use crate::lock::debug_held_l6_lock_count;
 use crate::va_map::PAGE_SIZE_USIZE;
 
 const WORDS_PER_PAGE: usize = PAGE_SIZE_USIZE / 8;
@@ -44,6 +45,11 @@ pub struct SectionView {
 impl SectionView {
     /// Allocates a zero-initialized 64 KiB atomic-backed section view on the private host heap.
     pub fn try_new_zeroed() -> Result<Arc<Self>, MemoryError> {
+        debug_assert_eq!(
+            debug_held_l6_lock_count(),
+            0,
+            "SectionView::try_new_zeroed must never be called while holding Level 6 protect stripes"
+        );
         let words = HostBox::<[AtomicU64; WORDS_PER_PAGE]>::try_new_zeroed()?;
         Ok(Arc::new(Self {
             backing: SectionBacking::OwnedAtomic(words),
@@ -64,6 +70,11 @@ impl SectionView {
         byte_len: usize,
         keepalive: Option<Box<dyn Send + Sync>>,
     ) -> Result<Arc<Self>, MemoryError> {
+        debug_assert_eq!(
+            debug_held_l6_lock_count(),
+            0,
+            "SectionView::from_external must never be called while holding Level 6 protect stripes"
+        );
         if byte_len < PAGE_SIZE_USIZE {
             return Err(MemoryError::RangeOutOfBounds {
                 offset: 0,
@@ -91,6 +102,11 @@ impl SectionView {
 
     /// Copies the current 64 KiB page image into `out` using relaxed atomic loads.
     pub fn read_page_snapshot(&self, out: &mut [u8; PAGE_SIZE_USIZE]) {
+        debug_assert_eq!(
+            debug_held_l6_lock_count(),
+            0,
+            "SectionView::read_page_snapshot must never dereference section memory under Level 6 stripes"
+        );
         match &self.backing {
             SectionBacking::OwnedAtomic(words) => {
                 for (i, w) in words.iter().enumerate() {
@@ -111,6 +127,11 @@ impl SectionView {
 
     /// Writes `data` at `offset` inside the 64 KiB frame using relaxed atomic stores.
     pub fn write_bytes(&self, offset: usize, data: &[u8]) -> Result<(), MemoryError> {
+        debug_assert_eq!(
+            debug_held_l6_lock_count(),
+            0,
+            "SectionView::write_bytes must never dereference section memory under Level 6 stripes"
+        );
         let end = offset
             .checked_add(data.len())
             .ok_or(MemoryError::RangeOutOfBounds {
@@ -178,6 +199,11 @@ impl SectionView {
 
     /// Reads `dst.len()` bytes starting at `offset` from the 64 KiB frame via relaxed atomic loads.
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), MemoryError> {
+        debug_assert_eq!(
+            debug_held_l6_lock_count(),
+            0,
+            "SectionView::read_bytes must never dereference section memory under Level 6 stripes"
+        );
         let end = offset
             .checked_add(dst.len())
             .ok_or(MemoryError::RangeOutOfBounds {

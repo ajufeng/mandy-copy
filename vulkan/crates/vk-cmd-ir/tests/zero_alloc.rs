@@ -11,13 +11,13 @@ use vk_cmd_ir::{
     CommandListType, CommandRecorder, CommandSignatureId, CompareOp, CopyClipResult,
     CopyTextureRegionDesc, DebugMarkerKind, DepthStencilView, DepthStencilViewFlags,
     DescriptorHeapBinding, DescriptorHeapId, DescriptorHeapKind, DescriptorHeapsBinding,
-    ExecuteIndirectDesc, GpuVa, IndexBufferView, IndexFormat, IndirectCommandKind,
-    IndirectRootArg, IndirectRootArgKind, PipelineBindPoint, PipelineId, PipelineSyncFlags,
-    PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RaytracingAsKind,
+    DiscardRegionInput, ExecuteIndirectDesc, GpuVa, IndexBufferView, IndexFormat,
+    IndirectCommandKind, IndirectRootArg, IndirectRootArgKind, PipelineBindPoint, PipelineId,
+    PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RaytracingAsKind,
     RaytracingGeometryInput, RecordedCommandList, RenderTargetView, ResolveQueryDesc,
-    ResourceBarrier, ResourceId, ResourceStates, ScissorRect, SliceRef, TextureCopyLocation,
-    TextureShape, ValueSize, VertexBufferView, Viewport, WriteValueFlags, XdxrBoxFormat,
-    record_bundle,
+    ResolveSubresourceDesc, ResourceBarrier, ResourceId, ResourceStates, ScissorRect, SliceRef,
+    TextureCopyLocation, TextureShape, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
+    XdxrBoxFormat, record_bundle,
 };
 
 struct CountingAllocator;
@@ -332,6 +332,23 @@ fn record_representative_frame(
         .unwrap();
     assert!(matches!(clip_outcome, CopyClipResult::Clipped(_)));
     rec.copy_resource(ResourceId(32), ResourceId(33)).unwrap();
+    rec.resolve_subresource(ResolveSubresourceDesc {
+        dst: ResourceId(34),
+        dst_subresource: 0,
+        src: ResourceId(35),
+        src_subresource: 0,
+        dxgi_format: 28,
+    })
+    .unwrap();
+    rec.discard_resource(
+        ResourceId(35),
+        Some(DiscardRegionInput {
+            first_subresource: 0,
+            num_subresources: 1,
+            rects: &scissors[..1],
+        }),
+    )
+    .unwrap();
     rec.clear_uav_uint(
         ResourceId(20),
         GpuVa(0x2_8000_0000),

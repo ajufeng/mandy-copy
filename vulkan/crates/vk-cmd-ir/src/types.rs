@@ -375,6 +375,40 @@ pub struct CopyTextureRegionDesc {
     pub src_box: Option<TextureBox>,
 }
 
+/// Out-of-line `ResolveSubresource` descriptor (console slot 19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResolveSubresourceDesc {
+    pub dst: ResourceId,
+    pub dst_subresource: u32,
+    pub src: ResourceId,
+    pub src_subresource: u32,
+    pub dxgi_format: u32,
+}
+
+/// Optional subresource and rect subset stored in [`crate::CommandArena`] for
+/// [`DiscardResourceDesc`] (`D3D12_DISCARD_REGION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardRegion {
+    pub first_subresource: u32,
+    pub num_subresources: u32,
+    pub rects: SliceRef<ScissorRect>,
+}
+
+/// Borrowed caller input for [`crate::CommandRecorder::discard_resource`] (`D3D12_DISCARD_REGION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardRegionInput<'a> {
+    pub first_subresource: u32,
+    pub num_subresources: u32,
+    pub rects: &'a [ScissorRect],
+}
+
+/// Out-of-line `DiscardResource` descriptor (D3D12 `DiscardResource`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardResourceDesc {
+    pub resource: ResourceId,
+    pub region: Option<DiscardRegion>,
+}
+
 /// Out-of-line `ClearRenderTarget` descriptor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClearRenderTargetDesc {

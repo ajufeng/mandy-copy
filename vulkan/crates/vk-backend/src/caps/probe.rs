@@ -7,7 +7,7 @@ use vk_memory::{MemoryHeapInfo, MemoryTypeInfo};
 
 use super::vk_ext::{
     PhysicalDeviceMaintenance7FeaturesKHR, PhysicalDeviceMaintenance7PropertiesKHR,
-    PhysicalDeviceVulkan14Features,
+    PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDeviceVulkan14Features,
 };
 use super::{
     DescriptorLimits, DeviceCapabilities, DeviceIdentity, DeviceTier, PNextChainPlan,
@@ -52,6 +52,7 @@ impl DeviceCapabilities {
         let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut props13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut ext_host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut maint7_props = PhysicalDeviceMaintenance7PropertiesKHR::default();
 
         let mut props2 = vk::PhysicalDeviceProperties2::default();
@@ -66,6 +67,9 @@ impl DeviceCapabilities {
         }
         if chain_plan.ext_external_memory_host {
             props2 = props2.push_next(&mut ext_host_mem_props);
+        }
+        if chain_plan.ext_graphics_pipeline_library {
+            props2 = props2.push_next(&mut gpl_props);
         }
         if chain_plan.khr_maintenance7 {
             props2 = props2.push_next(&mut maint7_props);
@@ -89,6 +93,13 @@ impl DeviceCapabilities {
         let mut robust2_feat = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut cond_render_feat = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
         let mut gpl_feat = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+        let mut vid_feat = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
+        let mut shader_obj_feat = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
+        let mut pipe_bin_feat = PhysicalDevicePipelineBinaryFeaturesKHR::default();
+        let mut mem_prio_feat = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+        let mut pageable_mem_feat =
+            vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+        let mut depth_clip_feat = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
         let mut eds_feat = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
         let mut eds2_feat = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
         let mut eds3_feat = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
@@ -134,6 +145,24 @@ impl DeviceCapabilities {
         }
         if chain_plan.ext_graphics_pipeline_library {
             feat2 = feat2.push_next(&mut gpl_feat);
+        }
+        if chain_plan.ext_vertex_input_dynamic_state {
+            feat2 = feat2.push_next(&mut vid_feat);
+        }
+        if chain_plan.ext_shader_object {
+            feat2 = feat2.push_next(&mut shader_obj_feat);
+        }
+        if chain_plan.khr_pipeline_binary {
+            feat2 = feat2.push_next(&mut pipe_bin_feat);
+        }
+        if chain_plan.ext_memory_priority {
+            feat2 = feat2.push_next(&mut mem_prio_feat);
+        }
+        if chain_plan.ext_pageable_device_local_memory {
+            feat2 = feat2.push_next(&mut pageable_mem_feat);
+        }
+        if chain_plan.ext_depth_clip_enable {
+            feat2 = feat2.push_next(&mut depth_clip_feat);
         }
         if chain_plan.ext_extended_dynamic_state && !chain_plan.vulkan13_struct {
             feat2 = feat2.push_next(&mut eds_feat);
@@ -312,8 +341,43 @@ impl DeviceCapabilities {
             && eds3_feat.extended_dynamic_state3_color_write_mask == vk::TRUE;
         let eds3_sample_mask = chain_plan.ext_extended_dynamic_state3
             && eds3_feat.extended_dynamic_state3_sample_mask == vk::TRUE;
-        let extended_dynamic_state3 =
-            eds3_polygon_mode || eds3_color_write_mask || eds3_sample_mask;
+        let eds3_color_blend_enable = chain_plan.ext_extended_dynamic_state3
+            && eds3_feat.extended_dynamic_state3_color_blend_enable == vk::TRUE;
+        let eds3_color_blend_equation = chain_plan.ext_extended_dynamic_state3
+            && eds3_feat.extended_dynamic_state3_color_blend_equation == vk::TRUE;
+        let eds3_depth_clamp_enable = chain_plan.ext_extended_dynamic_state3
+            && eds3_feat.extended_dynamic_state3_depth_clamp_enable == vk::TRUE;
+        let eds3_depth_clip_enable = chain_plan.ext_extended_dynamic_state3
+            && chain_plan.ext_depth_clip_enable
+            && depth_clip_feat.depth_clip_enable == vk::TRUE
+            && eds3_feat.extended_dynamic_state3_depth_clip_enable == vk::TRUE;
+        let extended_dynamic_state3 = eds3_polygon_mode
+            || eds3_color_write_mask
+            || eds3_sample_mask
+            || eds3_color_blend_enable
+            || eds3_color_blend_equation
+            || eds3_depth_clamp_enable
+            || eds3_depth_clip_enable;
+        let graphics_pipeline_library = chain_plan.ext_graphics_pipeline_library
+            && gpl_feat.graphics_pipeline_library == vk::TRUE;
+        let graphics_pipeline_library_fast_linking = graphics_pipeline_library
+            && gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
+        let vertex_input_dynamic_state = chain_plan.ext_vertex_input_dynamic_state
+            && vid_feat.vertex_input_dynamic_state == vk::TRUE;
+        let shader_object =
+            chain_plan.ext_shader_object && shader_obj_feat.shader_object == vk::TRUE;
+        let pipeline_binary =
+            chain_plan.khr_pipeline_binary && pipe_bin_feat.pipeline_binaries == vk::TRUE;
+        let memory_priority =
+            chain_plan.ext_memory_priority && mem_prio_feat.memory_priority == vk::TRUE;
+        let pageable_device_local_memory = memory_priority
+            && chain_plan.ext_pageable_device_local_memory
+            && pageable_mem_feat.pageable_device_local_memory == vk::TRUE;
+        let max_timeline_semaphore_value_difference = if chain_plan.vulkan12_struct {
+            props12.max_timeline_semaphore_value_difference
+        } else {
+            0
+        };
         let host_image_copy_via_vulkan14 =
             query_v14_features && feat14.host_image_copy == vk::TRUE;
         let host_image_copy = (chain_plan.ext_host_image_copy
@@ -342,6 +406,7 @@ impl DeviceCapabilities {
             image_cube_array: f10.image_cube_array == vk::TRUE,
             multi_draw_indirect: f10.multi_draw_indirect == vk::TRUE,
             timeline_semaphore: feat12.timeline_semaphore == vk::TRUE,
+            max_timeline_semaphore_value_difference,
             buffer_device_address: feat12.buffer_device_address == vk::TRUE,
             buffer_device_address_capture_replay: feat12.buffer_device_address_capture_replay
                 == vk::TRUE,
@@ -389,14 +454,23 @@ impl DeviceCapabilities {
             null_descriptor: chain_plan.ext_robustness2 && robust2_feat.null_descriptor == vk::TRUE,
             conditional_rendering: chain_plan.ext_conditional_rendering
                 && cond_render_feat.conditional_rendering == vk::TRUE,
-            graphics_pipeline_library: chain_plan.ext_graphics_pipeline_library
-                && gpl_feat.graphics_pipeline_library == vk::TRUE,
+            graphics_pipeline_library,
+            graphics_pipeline_library_fast_linking,
+            vertex_input_dynamic_state,
+            shader_object,
+            pipeline_binary,
+            memory_priority,
+            pageable_device_local_memory,
             extended_dynamic_state,
             extended_dynamic_state2,
             extended_dynamic_state3,
             eds3_polygon_mode,
             eds3_color_write_mask,
             eds3_sample_mask,
+            eds3_color_blend_enable,
+            eds3_color_blend_equation,
+            eds3_depth_clamp_enable,
+            eds3_depth_clip_enable,
             host_image_copy,
             host_image_copy_via_vulkan14,
             maintenance7,

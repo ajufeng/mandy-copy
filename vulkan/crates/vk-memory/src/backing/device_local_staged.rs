@@ -15,10 +15,10 @@ use ash::vk;
 use rustc_hash::FxHashMap;
 
 use crate::backing::{
-    BackingStats, DEFAULT_STAGING_RING_BYTES, DescriptorPatchPlan, MAX_INLINE_UPDATE_BUFFER_BYTES,
-    MAX_STAGING_BURST_CHUNK_BYTES, MemoryBackingKind, MemoryBackingStrategy, MemoryCapabilities,
-    ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES, SparseUnitPool, StagingRing, UploadPlan,
-    select_memory_type,
+    BackingStats, DEFAULT_STAGING_RING_BYTES, DescriptorPatchPlan, EvictedSlot,
+    MAX_INLINE_UPDATE_BUFFER_BYTES, MAX_STAGING_BURST_CHUNK_BYTES, MemoryBackingKind,
+    MemoryBackingStrategy, MemoryCapabilities, ReadbackPlan, ReadbackRing, SPARSE_UNIT_BYTES,
+    SlotResidencyState, SparseUnitPool, StagingRing, UploadPlan, select_memory_type,
 };
 use crate::error::MemoryError;
 use crate::tlsf::MemoryBudgetTracker;
@@ -171,21 +171,51 @@ impl MemoryBackingStrategy for DeviceLocalStagedSparse {
         if let Some(slot) = self.pool.pop_free_slot() {
             return Ok(slot);
         }
-        if !budget.can_allocate_sparse(SPARSE_UNIT_BYTES) {
-            return Err(MemoryError::OutOfMemory(
-                "DeviceLocalStagedSparse: VRAM headroom exhausted (sparse units strictly DEVICE_LOCAL)",
-            ));
+        if budget.can_allocate_sparse(SPARSE_UNIT_BYTES) {
+            // `host_mapped = false` strictly enforced!
+            let slot = self
+                .pool
+                .add_unit(self.sparse_device_local_mem_type, false, false)?;
+            budget.record_sparse_alloc(SPARSE_UNIT_BYTES);
+            return Ok(slot);
         }
-        // `host_mapped = false` strictly enforced!
-        let slot = self
-            .pool
-            .add_unit(self.sparse_device_local_mem_type, false, false)?;
-        budget.record_sparse_alloc(SPARSE_UNIT_BYTES);
-        Ok(slot)
+        // VRAM headroom exhausted: attempt single cold-slot eviction (unmapped -> LRU SharedClean;
+        // never GpuDirty or pinned) before failing OOM.
+        if self.pool.evict_cold_slot().is_some()
+            && let Some(slot) = self.pool.pop_free_slot()
+        {
+            return Ok(slot);
+        }
+        self.pool.oom_failures += 1;
+        Err(MemoryError::OutOfMemory(
+            "DeviceLocalStagedSparse: VRAM headroom exhausted and no cold slot evictable (sparse units strictly DEVICE_LOCAL)",
+        ))
     }
 
     fn free_slot(&mut self, slot: BackingSlot) {
         self.pool.free_slot(slot);
+    }
+
+    fn set_slot_residency(
+        &mut self,
+        slot: BackingSlot,
+        frame: Option<FrameHandle>,
+        state: SlotResidencyState,
+        pinned: bool,
+    ) {
+        self.pool.set_slot_residency(slot, frame, state, pinned);
+    }
+
+    fn touch_slot(&mut self, slot: BackingSlot) {
+        self.pool.touch_slot(slot);
+    }
+
+    fn evict_cold_slot(&mut self) -> Option<EvictedSlot> {
+        self.pool.evict_cold_slot()
+    }
+
+    fn drain_evicted_slots(&mut self) -> Vec<EvictedSlot> {
+        self.pool.drain_evicted_slots()
     }
 
     fn plan_upload(
@@ -313,6 +343,8 @@ impl MemoryBackingStrategy for DeviceLocalStagedSparse {
             direct_writes: 0,
             staged_chunks: self.staged_chunks,
             burst_recycles: self.burst_recycles,
+            evicted_slots: self.pool.evicted_slots,
+            oom_failures: self.pool.oom_failures,
         }
     }
 

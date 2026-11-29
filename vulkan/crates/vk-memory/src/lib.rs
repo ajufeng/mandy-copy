@@ -38,11 +38,11 @@ pub use arena::{
     ArenaTranslation, arena_buffer_create_flags, arena_buffer_usage_flags, select_arena_kind,
 };
 pub use backing::{
-    BackingStats, BackingUnitInfo, DEFAULT_STAGING_RING_BYTES, DescriptorPatchPlan,
+    BackingStats, BackingUnitInfo, DEFAULT_STAGING_RING_BYTES, DescriptorPatchPlan, EvictedSlot,
     MAX_STAGING_BURST_CHUNK_BYTES, MemoryBackingKind, MemoryBackingStrategy, MemoryCapabilities,
     MemoryHeapInfo, MemoryTypeInfo, ReadbackPlan, ReadbackRing, SLOTS_PER_SPARSE_UNIT,
-    SPARSE_UNIT_BYTES, StagingChunk, StagingRing, UploadPlan, select_backing_kind,
-    select_memory_type, vk_memory_allocate_flags_info,
+    SPARSE_UNIT_BYTES, SlotResidencyState, StagingChunk, StagingRing, UploadPlan,
+    select_backing_kind, select_memory_type, vk_memory_allocate_flags_info,
 };
 pub use error::MemoryError;
 pub use host_alloc::{HostBox, HostVec, Zeroable};
@@ -51,7 +51,8 @@ pub use lock::{
     LEVEL_PROTECT_STRIPE, LEVEL_RESOURCE_REGISTRY, LEVEL_SCHEDULER, LEVEL_SUBMIT_SNAPSHOT,
     LEVEL_SWAPCHAIN, LeveledLock, LeveledLockGuard, LeveledRwLock, LeveledRwLockReadGuard,
     LeveledRwLockWriteGuard, ProtectStripeGuard, ProtectStripeLock, SubmitCreditPermit,
-    SubmitCredits, debug_held_lock_count,
+    SubmitCredits, VehContextGuard, abort_on_veh_lock_violation, debug_held_l6_lock_count,
+    debug_held_lock_count, is_in_veh_context, set_abort_on_veh_lock_violation,
 };
 pub use piece_hash::{
     DEFAULT_PIECE_HASH_LRU_CAP_BYTES, HASH_TABLE_BYTES_PER_FRAME, PieceHashStore,
