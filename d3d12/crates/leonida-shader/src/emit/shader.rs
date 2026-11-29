@@ -152,6 +152,12 @@ pub const USER_PACK_GROUPS: u32 = 0x109;
 /// metadata's `slot` and `dword` are 0. (0x108 in trustno1-coder/VIctory-NVIDIA, where it was
 /// free; here it is [`USER_PACK_Y`].)
 pub const USER_PIXEL_MASK: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host computes: the byte offset in its
+/// descriptor heap (`handle - heap.start`) of the title's descriptor table in root parameter
+/// `slot`, unreplaced when the host snapshots that table's static entries into dynamic slots
+/// (`leonida_gpu::draw::State::tables`): what [`SLOT_ADDRESSES`] reads index from when a
+/// shader picks a descriptor from a table by a computed index.
+pub const USER_TABLE_BASE: u32 = 0x10b;
 
 /// The pixels of a 2x2 quad that the console's 64-bit sample mask (`OMSetSampleMaskX`) keeps, as
 /// [`USER_PIXEL_MASK`] holds them: bit `i` is sample 0 of pixel `i`, whose 16 samples are bits

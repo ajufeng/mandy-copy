@@ -2709,6 +2709,47 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
+        if a.param != CODE {
+            let sub_byte = self.slot_byte_mod32(a);
+            if sub.is_none()
+                && n <= 4
+                && matches!(sub_byte, 0 | 4)
+                && let Some(&rp) = self.x.native.layout.get(a.param)
+                && matches!(rp.root, RootType::ResourceHeap | RootType::Table)
+                && !self.x.res.descriptors.iter().any(|d| {
+                    d.source.leaves().into_iter().any(
+                        |l| matches!(*l, Source::Fetched { load, .. } if load == (b, i)),
+                    )
+                })
+            {
+                let addr = if rp.root == RootType::Table && a.dynamic.is_none() {
+                    self.view_address((b, i))?
+                } else {
+                    let slot = self.title_fetched_index((b, i))?;
+                    Some(self.slot_address(slot))
+                };
+                if let Some((lo, hi)) = addr {
+                    let start_word = sub_byte / 4;
+                    for k in 0..n {
+                        let dst_reg = Reg::V(reg + k as u8);
+                        match start_word + k {
+                            0 => self.write(inst, dst_reg, lo, guard),
+                            1 => self.write(inst, dst_reg, hi, guard),
+                            _ => {
+                                if let Some(v) = inst.write(dst_reg) {
+                                    self.vals.insert(
+                                        v,
+                                        Val::Missing("a descriptor's address or format read as data"),
+                                    );
+                                    self.stale.insert(v);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
         if let Some(d) = a.dynamic {
@@ -2718,42 +2759,6 @@ impl<'a> Lower<'a> {
         let h = if a.param == CODE {
             None
         } else {
-            if sub.is_none()
-                && n <= 4
-                && matches!(a.offset % 32, 0 | 4)
-                && self
-                    .x
-                    .native
-                    .layout
-                    .get(a.param)
-                    .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table))
-                && !self.x.res.descriptors.iter().any(|d| {
-                    d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Fetched { load, .. } if load == (b, i)),
-                    )
-                })
-            {
-                let start_word = (a.offset % 32) / 4;
-                let slot = self.fetched_index((b, i), 0, false)?;
-                let (lo, hi) = self.slot_address(slot);
-                for k in 0..n {
-                    let dst_reg = Reg::V(reg + k as u8);
-                    match start_word + k {
-                        0 => self.write(inst, dst_reg, lo, guard),
-                        1 => self.write(inst, dst_reg, hi, guard),
-                        _ => {
-                            if let Some(v) = inst.write(dst_reg) {
-                                self.vals.insert(
-                                    v,
-                                    Val::Missing("a descriptor's address or format read as data"),
-                                );
-                                self.stale.insert(v);
-                            }
-                        }
-                    }
-                }
-                return Ok(());
-            }
             let src = Source::Built {
                 address: a,
                 bits: 0,
@@ -4217,6 +4222,162 @@ impl<'a> Lower<'a> {
         (self.as_int(lo), self.as_int(hi))
     }
 
+    /// Byte offset inside a 32-byte descriptor slot (`0..32`) for `a`, folding
+    /// constant low-5-bit remainders of `a.dynamic` (`s_or_b32`, `v_or_b32`,
+    /// `v_lshl_or_b32`, `v_lshl_add_u32`, shifts, additions, and joins).
+    fn slot_byte_mod32(&self, a: Address) -> u32 {
+        let rem = a
+            .dynamic
+            .and_then(|d| self.dynamic_mod32(d, 6))
+            .unwrap_or(0);
+        a.offset.wrapping_add(rem) % 32
+    }
+
+    fn dynamic_mod32(&self, v: Value, depth: u8) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some(&(b, idx)) = self.phi_at.get(&v) {
+            let mut rem = None;
+            for &arg in &self.x.p.blocks[b].phis[idx].args {
+                if arg == v {
+                    continue;
+                }
+                let r = self.dynamic_mod32(arg, depth - 1)?;
+                if *rem.get_or_insert(r) != r {
+                    return None;
+                }
+            }
+            return rem;
+        }
+        let &b = self.def_block.get(&v)?;
+        let inst = self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.first().is_some_and(|w| w.1 == v))?;
+        let op_const = |op: &Operand| -> Option<u32> {
+            match *op {
+                Operand::Const(k) => crate::resource::inline(k),
+                Operand::Literal(x) => Some(x),
+                Operand::Scalar { code: NULL, .. } => Some(0),
+                _ => None,
+            }
+        };
+        let op_mod32 = |op: &Operand| -> Option<u32> {
+            match *op {
+                Operand::Const(k) => crate::resource::inline(k).map(|x| x % 32),
+                Operand::Literal(x) => Some(x % 32),
+                Operand::Scalar { code: NULL, .. } => Some(0),
+                Operand::Scalar { code, .. } => inst
+                    .read(Reg::S(code))
+                    .and_then(|rv| self.dynamic_mod32(rv, depth - 1)),
+                Operand::Vector { reg, .. } => inst
+                    .read(Reg::V(reg))
+                    .and_then(|rv| self.dynamic_mod32(rv, depth - 1)),
+                _ => None,
+            }
+        };
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sop { src, dst, imm } => match name {
+                "s_mov_b32" => op_mod32(src.first()?),
+                "s_movk_i32" => Some((i32::from((*imm)? as i16) as u32) % 32),
+                "s_lshl_b32" => {
+                    let sh = op_const(src.get(1)?)? & 31;
+                    if sh >= 5 {
+                        Some(0)
+                    } else {
+                        Some((op_mod32(src.first()?)? << sh) % 32)
+                    }
+                }
+                "s_add_u32" | "s_add_i32" => {
+                    Some(op_mod32(src.first()?)?.wrapping_add(op_mod32(src.get(1)?)?) % 32)
+                }
+                "s_addk_i32" => {
+                    let k = i32::from((*imm)? as i16) as u32;
+                    Some(op_mod32(dst.as_ref()?)?.wrapping_add(k) % 32)
+                }
+                "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                    let k = u32::from(name.as_bytes()[6] - b'0');
+                    Some((op_mod32(src.first()?)? << k).wrapping_add(op_mod32(src.get(1)?)?) % 32)
+                }
+                "s_or_b32" => {
+                    let (l, r) = (op_mod32(src.first()?)?, op_mod32(src.get(1)?)?);
+                    ((l & r) == 0).then_some((l | r) % 32)
+                }
+                "s_and_b32" => {
+                    let masked = op_const(src.first()?).is_some_and(|m| m & 31 == 0)
+                        || op_const(src.get(1)?).is_some_and(|m| m & 31 == 0);
+                    masked.then_some(0)
+                }
+                "s_mul_i32" => {
+                    let mult = op_const(src.first()?).is_some_and(|m| m.is_multiple_of(32))
+                        || op_const(src.get(1)?).is_some_and(|m| m.is_multiple_of(32));
+                    mult.then_some(0)
+                }
+                "s_mulk_i32" => {
+                    let m = i32::from((*imm)? as i16) as u32;
+                    m.is_multiple_of(32).then_some(0)
+                }
+                _ => None,
+            },
+            Fields::Valu(f) => {
+                if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+                    return None;
+                }
+                match name {
+                    "v_mov_b32" | "v_readfirstlane_b32" => op_mod32(f.src.first()?),
+                    "v_lshlrev_b32" => {
+                        let sh = op_const(f.src.first()?)? & 31;
+                        if sh >= 5 {
+                            Some(0)
+                        } else {
+                            Some((op_mod32(f.src.get(1)?)? << sh) % 32)
+                        }
+                    }
+                    "v_lshl_add_u32" => {
+                        let sh = op_const(f.src.get(1)?)? & 31;
+                        let base = if sh >= 5 {
+                            0
+                        } else {
+                            (op_mod32(f.src.first()?)? << sh) % 32
+                        };
+                        Some(base.wrapping_add(op_mod32(f.src.get(2)?)?) % 32)
+                    }
+                    "v_lshl_or_b32" => {
+                        let sh = op_const(f.src.get(1)?)? & 31;
+                        let base = if sh >= 5 {
+                            0
+                        } else {
+                            (op_mod32(f.src.first()?)? << sh) % 32
+                        };
+                        let rhs = op_mod32(f.src.get(2)?)?;
+                        ((base & rhs) == 0).then_some((base | rhs) % 32)
+                    }
+                    "v_add_nc_u32" | "v_add_co_u32" => {
+                        Some(op_mod32(f.src.first()?)?.wrapping_add(op_mod32(f.src.get(1)?)?) % 32)
+                    }
+                    "v_or_b32" => {
+                        let (l, r) = (op_mod32(f.src.first()?)?, op_mod32(f.src.get(1)?)?);
+                        ((l & r) == 0).then_some((l | r) % 32)
+                    }
+                    "v_and_b32" => {
+                        let masked = op_const(f.src.first()?).is_some_and(|m| m & 31 == 0)
+                            || op_const(f.src.get(1)?).is_some_and(|m| m & 31 == 0);
+                        masked.then_some(0)
+                    }
+                    "v_mul_lo_u32" => {
+                        let mult = op_const(f.src.first()?).is_some_and(|m| m.is_multiple_of(32))
+                            || op_const(f.src.get(1)?).is_some_and(|m| m.is_multiple_of(32));
+                        mult.then_some(0)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The title address (low dword, bits from 32 up) of the buffer or
     /// ray-tracing structure view whose descriptor the scalar load at `site`
     /// reads from a table entry (`shader.rs` `USER_VIEW_ADDRESS` where the
@@ -4232,13 +4393,13 @@ impl<'a> Lower<'a> {
         let Some(&rp) = self.x.native.layout.get(a.param) else {
             return Ok(None);
         };
-        if !matches!(a.offset % 32, 0 | 4) {
+        if !matches!(self.slot_byte_mod32(a), 0 | 4) {
             return Ok(None);
         }
         if rp.root == RootType::ResourceHeap
             || (rp.root == RootType::Table && a.dynamic.is_some())
         {
-            let slot = self.heap_index(site, 0, false)?;
+            let slot = self.title_heap_index(site)?;
             return Ok(Some(self.slot_address(slot)));
         }
         if rp.root != RootType::Table {
@@ -7942,15 +8103,19 @@ impl<'a> Lower<'a> {
             // A buffer or structure view the code only takes the address of,
             // to walk the memory behind it (a ray-tracing structure): the
             // address from the host, the other dwords have no value.
+            let start_word = self
+                .scalar
+                .get(&site)
+                .map_or(0, |&a| self.slot_byte_mod32(a) / 4);
             let address_only_x8 = count == 8
-                && !(2..8u8).any(|k| {
+                && start_word <= 1
+                && !((2 - start_word as u8)..8).any(|k| {
                     inst.write(Reg::S(code + k))
                         .is_some_and(|v| self.read_as_number(v))
                 });
             if (count <= 4 || address_only_x8)
                 && let Some((lo, hi)) = self.view_address(site)?
             {
-                let start_word = self.scalar.get(&site).map_or(0, |a| (a.offset % 32) / 4);
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     match start_word + k {
@@ -8148,7 +8313,10 @@ impl<'a> Lower<'a> {
                 // (A descriptor nothing uses as one gets it whenever the host can tell it, as
                 // a buffer whose address alone is read does.)
                 if first == 0
-                    && self.scalar.get(&site).is_some_and(|a| a.offset % 32 == 0)
+                    && self
+                        .scalar
+                        .get(&site)
+                        .is_some_and(|&a| self.slot_byte_mod32(a) == 0)
                     && (computed || unused.is_some())
                     && let Some((lo, hi)) = self.view_address(site)?
                 {
@@ -8210,25 +8378,31 @@ impl<'a> Lower<'a> {
         }
         let read = |k: u32| {
             inst.write(Reg::S(code + k as u8)).is_some_and(|v| {
-                self.x
-                    .p
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| i.reads.iter().any(|r| r.1 == v))
+                self.x.p.blocks.iter().any(|b| {
+                    b.phis.iter().any(|p| p.args.contains(&v))
+                        || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
+                })
             })
         };
+        let aligned = self
+            .scalar
+            .get(&site)
+            .is_some_and(|&a| self.slot_byte_mod32(a) == 0);
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         match count {
             // width (dwords 1-2), height (2), levels (3), depth (4); an image's
-            // dword 0 (base address) has no host value, so a load reading dword 0
-            // without dwords 2..8 is an address-only view read, not an image query.
-            8 if !(read(0) && !(2..8).any(read)) && (1..5).any(read) && used.is_none_or(|u| u.dwords == 8) => {
+            // dword 0 (base address) has no host value, and a 2D dimension query
+            // always reads at least one of dwords 2..5 at the descriptor's start.
+            8 if aligned
+                && !(read(0) && !(2..8).any(read))
+                && (2..5).any(read)
+                && used.is_none_or(|u| u.dwords == 8) =>
+            {
                 Some((0, (2 | u, 0x409), Some(2), uav, used))
             }
             // the record count
-            4 if read(2) && used.is_none_or(|u| u.dwords == 4) => {
+            4 if aligned && read(2) && used.is_none_or(|u| u.dwords == 4) => {
                 Some((0, (11 | u, 0), None, uav, used))
             }
             _ => None,
@@ -9340,6 +9514,108 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+    }
+
+    /// Evaluates `v` (a table base register or derived address in `param`) with
+    /// any `RootType::Table` user-data base replaced by [`super::shader::USER_TABLE_BASE`],
+    /// so [`SLOT_ADDRESSES`] reads index the title's heap slot rather than a
+    /// dynamic snapshot (`leonida_gpu::draw::State::tables`).
+    fn unreplaced_table_word(&mut self, param: usize, v: Value) -> Result<V, Why> {
+        let Some(&rp) = self.x.native.layout.get(param) else {
+            return self.i32_of(v);
+        };
+        if rp.root != RootType::Table {
+            return self.i32_of(v);
+        }
+        let title = self.host_word(RootType::Other(super::shader::USER_TABLE_BASE), rp.slot, 0);
+        if self.params.get(&v) == Some(&(param, 0)) {
+            return Ok(title);
+        }
+        let raw = self.i32_of(v)?;
+        let snap = match self.user(param, 0) {
+            Val::I32(x) => x,
+            Val::Bit(x) => self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32),
+            Val::Missing(w) => return Err(w),
+        };
+        let c = self.cur;
+        let delta = self.s.m.bin(c, Bin::Sub, title, snap);
+        Ok(self.s.m.bin(c, Bin::Add, raw, delta))
+    }
+
+    /// As [`Self::fetched_index`], indexing [`super::shader::SLOT_ADDRESSES`]
+    /// in the title's view heap (`USER_TABLE_BASE` for descriptor tables).
+    fn title_fetched_index(&mut self, load: Site) -> Result<V, Why> {
+        const WHY: Why = "a per-lane descriptor load";
+        let a = *self
+            .scalar
+            .get(&load)
+            .ok_or("an untracked descriptor load")?;
+        match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(RootType::Table | RootType::ResourceHeap) => {}
+            _ => return Err("a descriptor outside the heaps"),
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Flat {
+            addr: Some(Operand::Vector { reg, .. }),
+            saddr,
+            offset,
+            ..
+        } = li.fields
+        else {
+            return Err(WHY);
+        };
+        let c = self.cur;
+        let v_val = li.read(Reg::V(reg)).ok_or(WHY)?;
+        let mut at = match saddr {
+            Some(Operand::Scalar { code, .. }) if code != NULL => {
+                let v = self.i32_of(v_val)?;
+                let s_val = li.read(Reg::S(code)).ok_or(WHY)?;
+                let base = self.unreplaced_table_word(a.param, s_val)?;
+                self.s.m.bin(c, Bin::Add, base, v)
+            }
+            _ => self.unreplaced_table_word(a.param, v_val)?,
+        };
+        let k = self.s.m.i32(offset as i32 as u32);
+        at = self.s.m.bin(c, Bin::Add, at, k);
+        let shift = self.s.m.i32(5);
+        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+    }
+
+    /// As [`Self::heap_index`], indexing [`super::shader::SLOT_ADDRESSES`]
+    /// in the title's view heap (`USER_TABLE_BASE` for descriptor tables).
+    fn title_heap_index(&mut self, load: Site) -> Result<V, Why> {
+        let a = *self
+            .scalar
+            .get(&load)
+            .ok_or("an untracked descriptor load")?;
+        match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(RootType::Table | RootType::ResourceHeap) => {}
+            _ => return Err("a descriptor outside the heaps"),
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem {
+            base,
+            offset,
+            soffset,
+            ..
+        } = &li.fields
+        else {
+            return Err("a descriptor load");
+        };
+        let Operand::Scalar { code, .. } = *base else {
+            return Err("a descriptor load");
+        };
+        let c = self.cur;
+        let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
+        let mut addr = self.unreplaced_table_word(a.param, base)?;
+        let k = self.s.m.i32(*offset as u32);
+        addr = self.s.m.bin(c, Bin::Add, addr, k);
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            let so = self.operand(li, soffset)?;
+            addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        let shift = self.s.m.i32(5);
         Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
     }
 

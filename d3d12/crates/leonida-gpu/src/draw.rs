@@ -2310,9 +2310,14 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use leonida_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use leonida_shader::emit::{
+            USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_TABLE_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+        };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_TABLE_BASE {
+            return self.user_value(compute, slot, RootType::Table, 0);
         }
         // The pixels of each quad a masked pixel shader keeps (all four without a mask).
         if kind == leonida_shader::emit::USER_PIXEL_MASK {
@@ -6979,6 +6984,308 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn snapshotted_cbv_table_keeps_title_base_for_picked_view_addresses() {
+        use leonida_shader::emit::{
+            ROOT_CBV_SPACE, SLOT_ADDRESSES, USER_DATA_SPACE, USER_TABLE_BASE,
+        };
+        use leonida_shader::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let desc_words: [u32; 8] = [0, 64, 1, 1, 0, 0, 0, 0];
+        let mut heap_obj: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::descriptor::create_heap(
+                std::ptr::null(),
+                desc_words.as_ptr().cast(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut heap_obj,
+            ),
+            crate::object::S_OK
+        );
+        let release_heap = |h: crate::object::This| {
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(h, 0x10)(h);
+        };
+        let heap_ref = crate::descriptor::heap(heap_obj);
+        let Some(host_heap) = heap_ref.host() else {
+            release_heap(heap_obj);
+            return;
+        };
+
+        // Place descriptor table at title slot 4 (`offset = 128` bytes):
+        // - table slot 0 (title slot 4): CBV with constant `0x1357_2468` (triggers `tables()` snapshot)
+        // - table slot 2 (title slot 6): raw UAV output buffer (`n = 3` dynamic slots `first..first+3`)
+        // - table slot 19 (title slot 23, well past `n = 3`): acceleration-structure SRV (`0x312_3456_7890`)
+        let table = heap_ref.handle(4).expect("slot 4 in heap");
+        let mut cbv_backing = vec![0u32; 256];
+        let cbv_addr = (cbv_backing.as_mut_ptr() as u64).next_multiple_of(256);
+        // SAFETY: `cbv_backing` spans 1024 bytes, so `cbv_addr..cbv_addr + 256` lies inside it.
+        unsafe { (cbv_addr as *mut u32).write(0x1357_2468) };
+        crate::descriptor::create_cbv(
+            std::ptr::null(),
+            &[cbv_addr as u32, (cbv_addr >> 32) as u32, 256, 0],
+            table,
+        );
+
+        let tlas: u64 = 0x312_3456_7890;
+        let mut as_desc = [0u32; 10];
+        as_desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        as_desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        as_desc[4] = tlas as u32;
+        as_desc[5] = (tlas >> 32) as u32;
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            std::ptr::null(),
+            as_desc.as_ptr().cast(),
+            table + 19 * 32,
+        );
+
+        let words: [u32; 18] = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0      (CBV at table slot 0)
+            0xF420_0404,
+            0xFA00_0000, // s_buffer_load_dword s16, s[8:11], null   (reads CBV dword 0)
+            0xF408_0302,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 0x40    (UAV at table slot 2)
+            0x8F12_8500, // s_lshl_b32 s18, s0, 5                    (s18 = 19 * 32)
+            0xF408_0702,
+            0x2400_0000, // s_load_dwordx4 s[28:31], s[4:5], s18     (picked view address at slot 19)
+            0x7E00_0210, // v_mov_b32 v0, s16
+            0x7E02_021C, // v_mov_b32 v1, s28
+            0x7E04_021D, // v_mov_b32 v2, s29
+            0x7E06_02FF,
+            0xCAFE_BABE, // v_mov_b32 v3, 0xcafebabe
+            0xE078_0000,
+            0x8003_0000, // buffer_store_dwordx4 v[0:3], off, s[12:15], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let container = leonida_shader::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+        };
+        let ir = leonida_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = leonida_shader::structure::structure(&ir).unwrap();
+        let res = leonida_shader::resource::track(&ir, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = leonida_shader::io::raise(&ir, &native).unwrap();
+        let shader = leonida_shader::emit::emit(&container, &native, &ir, &st, &io, &res).unwrap();
+        assert_eq!(shader.root_srvs, vec![SLOT_ADDRESSES]);
+
+        let list = host.new_list().unwrap();
+        let mut state = super::State::default();
+        state.set_heaps(&[heap_obj]);
+        state.set_constants(true, 0, &[19, 0, 0, 0], 0);
+        state.set_table(true, 1, table);
+
+        let plan = super::TablePlan::new(&native.used, &shader.root_indexed_views);
+        let made = state.tables(&list, &plan, &shader.half_views, true);
+        assert_eq!(made.len(), 1);
+        let (1, snap_bytes) = made[0] else {
+            panic!("unexpected snapshot entry: {:?}", made.to_vec());
+        };
+        let first = snap_bytes / 32;
+        assert!(first >= 64, "snapshot must come from dynamic slots past static heap");
+
+        let dwords = shader.user_data_dwords();
+        let mut values = vec![0u32; dwords as usize];
+        let (mut saw_snap, mut saw_title) = (false, false);
+        for u in &shader.user_data {
+            if let RootType::Other(kind) = u.root {
+                let w = state.host_word(true, kind, u.slot, u.dword, None);
+                if kind == USER_TABLE_BASE && u.slot == 1 {
+                    assert_eq!(w, 4 * 32);
+                    saw_title = true;
+                }
+                values[u.index as usize] = w;
+                continue;
+            }
+            let fresh = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+            values[u.index as usize] = match fresh {
+                Some(&(_, offset)) => {
+                    saw_snap = true;
+                    offset
+                }
+                None => state.user_value(true, u.slot, u.root, u.dword),
+            };
+        }
+        assert!(saw_snap && saw_title);
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| {
+            let hp = D3D12_HEAP_PROPERTIES {
+                Type: heap_type,
+                ..Default::default()
+            };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain buffer creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let uav_buf = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let readback_buf = make_buf(
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        host_heap.raw_uav_at(first + 2, &uav_buf, 0, 16);
+
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(SLOT_ADDRESSES),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let (root, _) = crate::pipeline::host::root_signature(&host.device, &params, &[], true).unwrap();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed root signature pointer not released by the desc.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: shader.dxil.as_ptr().cast(),
+                BytecodeLength: shader.dxil.len(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: valid root signature and validated DXIL bytecode.
+        let pso: ID3D12PipelineState =
+            unsafe { host.device.CreateComputePipelineState(&pso_desc).unwrap() };
+
+        // SAFETY: open command list, live resources, and bound descriptor heap.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list
+                .SetComputeRoot32BitConstants(0, dwords, values.as_ptr().cast(), 0);
+            list.list
+                .SetComputeRootShaderResourceView(1, host_heap.addresses_gpu().unwrap());
+            list.list.Dispatch(1, 1, 1);
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&uav_buf),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.list.ResourceBarrier(&[barrier]);
+            list.list.CopyBufferRegion(&readback_buf, 0, &uav_buf, 0, 16);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        list.reset();
+
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: 16-byte readback buffer after GPU execution settled.
+        let got = unsafe {
+            readback_buf.Map(0, None, Some(&mut mapped)).unwrap();
+            let words = *(mapped as *const [u32; 4]);
+            readback_buf.Unmap(0, None);
+            words
+        };
+        assert_eq!(got, [0x1357_2468, tlas as u32, (tlas >> 32) as u32, 0xCAFE_BABE]);
+
+        state.tables_done();
+        release_heap(heap_obj);
     }
 }
 

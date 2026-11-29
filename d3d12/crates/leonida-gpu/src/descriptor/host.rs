@@ -252,6 +252,10 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
+    /// Total descriptor slots in the title's heap (clamped to
+    /// [`leonida_shader::emit::SLOT_STRIDES_COUNT`]); equals `count` unless
+    /// the host capped its shader-visible descriptor heap below the title's.
+    title_count: u32,
     /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -1989,6 +1993,7 @@ impl HostHeap {
         } else {
             leonida_shader::emit::view_heap_limit()
         };
+        let title_count = count.min(leonida_shader::emit::SLOT_STRIDES_COUNT);
         let raw = if sampler { 0 } else { leonida_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if null == 0 {
@@ -2066,6 +2071,7 @@ impl HostHeap {
             cpu,
             step,
             count,
+            title_count,
             dynamic: extra,
             sampler,
             raw,
@@ -3436,19 +3442,28 @@ impl HostHeap {
         }
     }
 
-    /// Writes the 64-bit title `address` (`low`, `high`) for view-heap slot
-    /// `index` into the host's [`leonida_shader::emit::SLOT_ADDRESSES`] table.
+    /// Writes the 64-bit title `address` for view-heap slot `index` into the
+    /// host's [`leonida_shader::emit::SLOT_ADDRESSES`] table with a single
+    /// 8-byte-aligned store so concurrent shaders never observe a torn half.
     #[inline]
     fn write_address(&self, index: u32, address: u64) {
         if let Some((_, _, data)) = &self.addresses
             && index < leonida_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping (`SLOT_STRIDES_COUNT` 8-byte pairs).
+            // SAFETY: `upload_buffer` is 64 KiB-aligned and `index < SLOT_STRIDES_COUNT`,
+            // so `(*data as *mut u64).add(index as usize)` is an 8-byte-aligned slot
+            // inside the mapping (atomic 64-bit store on x86-64 under `LEONIDA_LATE_WAIT=1`).
             unsafe {
-                let pair = (*data as *mut u32).add(index as usize * 2);
-                pair.write_volatile(address as u32);
-                pair.add(1).write_volatile((address >> 32) as u32);
+                (*data as *mut u64).add(index as usize).write_volatile(address);
             }
+        }
+    }
+
+    #[inline]
+    fn update_dynamic_address(&self, index: u32, address: u64, view: Option<&View>) {
+        if index >= self.title_count {
+            self.write_address(index, address);
+            self.note_structure(index, view);
         }
     }
 
@@ -3536,9 +3551,27 @@ impl HostHeap {
                 any = true;
             }
         }
+        drop(guard);
         if any {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if self.structure_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                let limit = self.count.saturating_add(self.dynamic);
+                let mut map = self.structures.lock().unwrap_or_else(|e| e.into_inner());
+                let before = map.len();
+                map.retain(|&slot, _| {
+                    slot < self.title_count
+                        || !runs.iter().any(|&(first, n)| {
+                            first >= self.count
+                                && slot >= first
+                                && slot < first.saturating_add(n).min(limit)
+                        })
+                });
+                if map.len() != before {
+                    self.structure_count
+                        .store(map.len() as u32, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
     }
 
@@ -3552,8 +3585,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.write_address(index, view_address(view).unwrap_or(0));
-        self.note_structure(index, Some(view));
+        self.update_dynamic_address(index, view_address(view).unwrap_or(0), Some(view));
         self.keep(index, kept.flatten());
     }
 
@@ -3606,8 +3638,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.write_address(index, made.address);
-            self.clear_structure(index);
+            self.update_dynamic_address(index, made.address, Some(&made.view));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3633,8 +3664,10 @@ impl HostHeap {
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
-            self.write_address(index, 0);
-            self.clear_structure(index);
+            if index < self.count || index >= self.title_count {
+                self.write_address(index, 0);
+                self.clear_structure(index);
+            }
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -3743,8 +3776,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3755,8 +3787,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         self.keep(index, None);
     }
 
@@ -3796,8 +3827,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3828,8 +3858,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         self.keep(index, None);
     }
 
@@ -3888,8 +3917,7 @@ impl HostHeap {
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
@@ -3941,8 +3969,7 @@ impl HostHeap {
         }
         self.twin_made(index, true);
         self.write_stride(index, 0);
-        self.write_address(index, 0);
-        self.clear_structure(index);
+        self.update_dynamic_address(index, 0, None);
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -4113,6 +4140,13 @@ impl HostHeap {
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
+            if !self.sampler && index < self.title_count {
+                // SAFETY: the handle is a descriptor slot in title memory.
+                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+                self.write_address(index, view.as_ref().and_then(view_address).unwrap_or(0));
+                self.note_structure(index, view.as_ref());
+            }
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5418,6 +5452,9 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
+            if !*unordered && desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 {
+                return None;
+            }
             if let Some(view) = placed_texture(view) {
                 return make(&view, at);
             }
@@ -7585,6 +7622,27 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(read_addr(dyn0 + 2), 0);
         heap.make_null(dyn0 + 3);
         assert_eq!(read_addr(dyn0 + 3), 0);
+
+        // 5. `release_many` drops freed dynamic acceleration-structure slots from
+        // `structures` and resets `structure_count` while preserving active slots.
+        assert!(heap.note_buffer(2, Some(&as_srv), false).is_empty());
+        heap.make_at(dyn0, &as_placed);
+        assert_eq!(
+            heap.structure_count.load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        heap.release_many(&[(dyn0, 4)]);
+        assert_eq!(
+            heap.structure_count.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(heap.structure_addresses(), vec![tlas_a]);
+        assert!(heap.note_buffer(2, None, false).is_empty());
+        assert_eq!(
+            heap.structure_count.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(heap.structure_addresses().is_empty());
     }
 }
 

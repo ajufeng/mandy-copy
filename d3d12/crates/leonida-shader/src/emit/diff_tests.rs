@@ -1253,14 +1253,13 @@ fn translated_compute_matches_pc() {
                 _ => 0,
             })
             .collect();
-        let view_addresses: Vec<u32> = vec![0; (super::SLOT_STRIDES_COUNT * 2) as usize];
         for (n, (slot, srv)) in root_views.into_iter().enumerate() {
             let data = if srv
                 && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES)
             {
                 view_strides.clone()
             } else if srv && slot == super::SLOT_ADDRESSES {
-                view_addresses.clone()
+                vec![0; (super::SLOT_STRIDES_COUNT * 2) as usize]
             } else {
                 assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
                 if srv {

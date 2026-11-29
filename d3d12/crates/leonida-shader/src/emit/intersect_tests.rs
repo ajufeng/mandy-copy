@@ -702,10 +702,12 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickedAddress {
     HeapDwordx4,
     HeapDwordx8,
+    HeapBranchPhiDwordx8,
+    HeapSplitOffset4,
     TableDwordx4,
     HeapGlobalDwordx4,
 }
@@ -738,11 +740,52 @@ fn picked_address_program(kind: PickedAddress) -> NativeProgram {
                 PickedAddress::HeapDwordx4 => 0xF408_0703,  // s_load_dwordx4 s[28:31], s[6:7], s18
                 PickedAddress::HeapDwordx8 => 0xF40C_0703,  // s_load_dwordx8 s[28:35], s[6:7], s18
                 PickedAddress::TableDwordx4 => 0xF408_0702, // s_load_dwordx4 s[28:31], s[4:5], s18
-                PickedAddress::HeapGlobalDwordx4 => unreachable!(),
+                _ => unreachable!(),
             };
             w.extend([
                 load,
                 0x2400_0000,
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapBranchPhiDwordx8 => {
+            // `s29` is masked inside the branch while `s28` flows directly into
+            // the merge block's `b.phis` before shifting/combining after join.
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0005, // s_cbranch_scc1 +5 -> alt
+                0xF40C_0703,
+                0x2400_0000, // s_load_dwordx8 s[28:35], s[6:7], s18
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0xBF82_0002, // s_branch +2 -> join
+                0xBE9C_0380, // alt: s_mov_b32 s28, 0
+                0xBE9D_0380, //      s_mov_b32 s29, 0
+                0x901E_831C, // join: s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, //       s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, //       s_or_b32 s30, s30, s31
+                0x901F_831D, //       s_lshr_b32 s31, s29, 3
+                0x4A02_021E, //       v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, //       v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapSplitOffset4 => {
+            // Loads `lo` (`s28`) at `+0` and `hi` (`s29`) via `(s0 << 5) | 4`.
+            w.extend([
+                0x8F12_8500, // s_lshl_b32 s18, s0, 5
+                0x8813_8412, // s_or_b32 s19, s18, 4
+                0xF400_0703,
+                0x2400_0000, // s_load_dword s28, s[6:7], s18
+                0xF400_0743,
+                0x2600_0000, // s_load_dword s29, s[6:7], s19
                 0x871D_FF1D,
                 0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
                 0x901E_831C, // s_lshr_b32 s30, s28, 3
@@ -842,14 +885,18 @@ fn picked_address_program(kind: PickedAddress) -> NativeProgram {
 fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card() {
     const BASE_41BIT: u64 = 0x312_3400_0000;
     const PICKED_SLOT: u32 = 19;
-    let structure = BASE_41BIT + u64::from(NODES);
-
-    for kind in [
+    const TABLE_BASE_SLOT: u32 = 8;
+    const ALL_KINDS: [PickedAddress; 6] = [
         PickedAddress::HeapDwordx4,
         PickedAddress::HeapDwordx8,
+        PickedAddress::HeapBranchPhiDwordx8,
+        PickedAddress::HeapSplitOffset4,
         PickedAddress::TableDwordx4,
         PickedAddress::HeapGlobalDwordx4,
-    ] {
+    ];
+    let structure = BASE_41BIT + u64::from(NODES);
+
+    for kind in ALL_KINDS {
         // Without the stand-in: lowers through both `SLOT_ADDRESSES` and `SLOT_MEMORY`,
         // and does not request the full bindless `SLOT_STRIDES` buffer sweep.
         let (full, _) = build_compute_shader(&picked_address_program(kind))
@@ -857,17 +904,80 @@ fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card(
         assert!(full.root_srvs.contains(&super::SLOT_ADDRESSES));
         assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(!full.root_srvs.contains(&super::SLOT_STRIDES));
+        if kind == PickedAddress::TableDwordx4 {
+            assert!(
+                full.user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(super::USER_TABLE_BASE) && u.slot == 1),
+                "TableDwordx4 must lower table base via USER_TABLE_BASE"
+            );
+        }
     }
+
+    // Negative check: `(s0 << 5) | 8` (`dword 2`, not part of the 64-bit address) is refused.
+    let mut bad_split = picked_address_program(PickedAddress::HeapSplitOffset4);
+    let bad_pat = 0x8813_8412u32.to_le_bytes();
+    let pos = bad_split
+        .code
+        .chunks_exact(4)
+        .position(|c| c == bad_pat)
+        .expect("s_or_b32 s19, s18, 4 present");
+    bad_split.code[4 * pos..4 * pos + 4].copy_from_slice(&0x8813_8812u32.to_le_bytes());
+    match build_compute_shader(&bad_split) {
+        Err(ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a descriptor read only as data");
+        }
+        other => panic!("expected refusal on +8 byte offset, got {:?}", other.map(|_| ())),
+    }
+
+    // Fixed-offset `Table` `global_load_dwordx4` (`a.dynamic.is_none()`) lowers via
+    // `USER_VIEW_ADDRESS` rather than `SLOT_ADDRESSES`.
+    let mut fixed_global = picked_address_program(PickedAddress::HeapGlobalDwordx4);
+    fixed_global.used.push(UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 16,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    });
+    let pat_global = [
+        0x362C_0081u32,
+        0x4A2C_2C00,
+        0x342C_2C85,
+        0xDC38_8000,
+        0x1206_0016,
+    ];
+    let pat_bytes: Vec<u8> = pat_global.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let gpos = fixed_global
+        .code
+        .windows(pat_bytes.len())
+        .position(|w| w == pat_bytes)
+        .expect("HeapGlobalDwordx4 sequence present");
+    let fixed_seq: [u32; 5] = [
+        0x7E2C_0280, // v_mov_b32 v22, 0
+        0xBF80_0000, // s_nop 0
+        0xBF80_0000, // s_nop 0
+        0xDC38_8040,
+        0x1204_0016, // global_load_dwordx4 v[18:21], v22, s[4:5] offset:64
+    ];
+    let fixed_bytes: Vec<u8> = fixed_seq.iter().flat_map(|w| w.to_le_bytes()).collect();
+    fixed_global.code[gpos..gpos + fixed_bytes.len()].copy_from_slice(&fixed_bytes);
+    let (fixed_shader, _) = build_compute_shader(&fixed_global).expect("fixed-offset global_load lowers");
+    assert!(!fixed_shader.root_srvs.contains(&super::SLOT_ADDRESSES));
+    assert!(fixed_shader.user_data.iter().any(|u| {
+        u.root == RootType::Other(super::USER_VIEW_ADDRESS) && u.slot == 1 && u.dword == 16
+    }));
 
     let _memory = Memory::at(BASE_41BIT);
     let (scene, batches) = scene();
-    let mut address_table = vec![0u32; 64 * 2];
-    // Populate slots 19 and 20 with high-bit stride noise in bits 16..31 of the
-    // high dword (matching console V# descriptors) alongside the 42-bit address.
-    for s in [PICKED_SLOT as usize, (PICKED_SLOT + 1) as usize] {
-        address_table[2 * s] = structure as u32;
-        address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
-    }
+    let scene_bytes = (scene.words.len() as u64 * 4).next_multiple_of(256);
+    let pad_words = (scene_bytes as usize / 4) - scene.words.len() + 64; // +256-byte zero gap
+    let alt_nodes_offset = u64::from(NODES) + (scene.words.len() + pad_words) as u64 * 4;
+    let structure_even = structure - 256;
+    let structure_odd = BASE_41BIT + alt_nodes_offset;
 
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
@@ -877,26 +987,60 @@ fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card(
         let Ok(host) = Host::new(warp) else {
             continue;
         };
-        for kind in [
-            PickedAddress::HeapDwordx4,
-            PickedAddress::HeapDwordx8,
-            PickedAddress::TableDwordx4,
-            PickedAddress::HeapGlobalDwordx4,
-        ] {
+        for kind in ALL_KINDS {
             let (shader, _) = build_compute_shader(&picked_address_program(kind))
                 .expect("lowers with TEST_MEMORY");
             assert_eq!(shader.root_srvs, vec![super::SLOT_ADDRESSES]);
             let (root, pso) = host
                 .compute_pipeline(&shader)
-                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-            let mut user = vec![0u32; shader.user_data.len().max(5)];
+                .unwrap_or_else(|e| panic!("{label} {kind:?}: compute_pipeline failed: {e}"));
+            let mut user = vec![0u32; shader.user_data_dwords().max(6) as usize];
             for u in &shader.user_data {
                 if u.root == RootType::Constants && u.slot == 0 && u.dword == 0 {
                     user[u.index as usize] = PICKED_SLOT;
+                } else if u.root == RootType::Other(super::USER_TABLE_BASE) && u.slot == 1 {
+                    // Decoupled from `RootType::Table` (which stays 0 so `Host` binds
+                    // the ray SRV at slot 0 and output UAV at slot 1).
+                    user[u.index as usize] = TABLE_BASE_SLOT * 32;
+                }
+            }
+            let mut address_table = vec![0u32; 64 * 2];
+            match kind {
+                PickedAddress::TableDwordx4 => {
+                    // Slot 19 is deliberately left 0; only `TABLE_BASE_SLOT + 19` is populated.
+                    let s = (TABLE_BASE_SLOT + PICKED_SLOT) as usize;
+                    address_table[2 * s] = structure as u32;
+                    address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
+                }
+                PickedAddress::HeapGlobalDwordx4 => {
+                    // Distinct 42-bit structure addresses per lane parity.
+                    let s0 = PICKED_SLOT as usize;
+                    let s1 = s0 + 1;
+                    address_table[2 * s0] = structure_even as u32;
+                    address_table[2 * s0 + 1] = ((structure_even >> 32) as u32) | 0xABCD_0000;
+                    address_table[2 * s1] = structure_odd as u32;
+                    address_table[2 * s1 + 1] = ((structure_odd >> 32) as u32) | 0xDEAD_0000;
+                }
+                _ => {
+                    let s = PICKED_SLOT as usize;
+                    address_table[2 * s] = structure as u32;
+                    address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
                 }
             }
             for (b, batch) in batches.iter().enumerate() {
-                let data = buffer(&scene, batch, 0);
+                let mut data = buffer(&scene, batch, 0);
+                if kind == PickedAddress::HeapGlobalDwordx4 {
+                    data.extend(std::iter::repeat_n(0u32, pad_words));
+                    data.extend(&scene.words);
+                    for (t, case) in batch.iter().enumerate() {
+                        if t % 2 == 0 && case.is_some() {
+                            // Even threads use `structure_even = structure - 256` (+32 8-byte units).
+                            let r = &mut data[t * (RECORD / 4) as usize..][..2];
+                            let p = (u64::from(r[0]) | u64::from(r[1]) << 32) + (256 >> 3);
+                            (r[0], r[1]) = (p as u32, (p >> 32) as u32);
+                        }
+                    }
+                }
                 let out = host
                     .dispatch(
                         &root,
@@ -923,14 +1067,14 @@ fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card(
                             groups: [1, 1, 1],
                         },
                     )
-                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                    .unwrap_or_else(|e| panic!("{label} {kind:?}: dispatch failed: {e}"));
                 for t in 0..THREADS as usize {
                     let want = match batch.get(t) {
                         Some(c) => expected(&scene, c, true),
                         None => BEFORE,
                     };
                     let got = &out[0][4 * t..4 * t + 4];
-                    assert_eq!(got, want, "{label} batch {b} thread {t}");
+                    assert_eq!(got, want, "{label} {kind:?} batch {b} thread {t}");
                 }
             }
         }
