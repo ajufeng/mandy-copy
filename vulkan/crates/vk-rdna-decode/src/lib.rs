@@ -1,1 +1,610 @@
-//! Crate vk-rdna-decode.
+//! Direct binary RDNA2 (GFX10.1 / GFX10.3 / gfx1013) ISA decoder and Xbox DXBC/FSSM/FSPX
+//! container parser for the Leonida Rust Vulkan shader recompiler.
+//!
+//! Zero `unsafe` code, zero external runtime tools, zero per-instruction heap allocations.
+
+pub mod blob_a;
+pub mod container;
+pub mod decode_mem;
+pub mod decode_scalar;
+pub mod decode_valu;
+pub mod dxbc;
+pub mod formats;
+pub mod inst;
+pub mod opcode;
+pub mod tables_mem;
+pub mod tables_scalar;
+pub mod tables_valu;
+
+use std::collections::{BTreeMap, HashSet};
+use thiserror::Error;
+
+pub use blob_a::{
+    BlendRegisters, DepthRasterRegisters, decode_blob_a_blend, decode_blob_a_depth_raster,
+    effective_cb_target_mask, mrt_nibble,
+};
+pub use container::{
+    CODE_END_UNSET, ComponentType, ContainerError, DB_DEPTH_BEFORE_SHADER,
+    DB_DEPTH_STENCIL_EXPORT_MASK, DxbcContainer, DxbcPart, ExportPatch, FourCC,
+    PalStageDescriptor, ProducerOutputRecord, ProgramHeader, PsInputRecord, Psv0Info,
+    PsvSigElement, RdefInfo, Sfi0Flags, ShaderStage, SignatureElement, VsInputRecord, WaveSize,
+    fssm_db_shader_control, fssm_pal_stages, fssm_wave_size, parse_fssm_programs,
+    parse_fspx_program, parse_programs, parse_psv0, parse_rdef, parse_sfi0, parse_shex_shdr_stage,
+    parse_signature,
+};
+pub use formats::{gfx10_format_name, mtbuf_format_name};
+pub use inst::{
+    DsSwizzleMode, ExportTargetKind, ExtMod, HwReg, MachineInst, MemFlags, NO_EXT, Operand,
+    OperandKind, SendMsg, SpecialReg, ValuMods, WaitCnt, inline_const_f16_bits, inline_const_f32,
+    inline_const_i32,
+};
+pub use opcode::{Encoding, Mcpu, OpSpec, Opcode};
+
+/// Errors produced while decoding an RDNA2 binary code stream.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum DecodeError {
+    #[error("code length {len} is not a multiple of 4 bytes")]
+    UnalignedCode { len: usize },
+    #[error("code length {len} exceeds 32-bit PC address space")]
+    CodeTooLarge { len: usize },
+    #[error("truncated instruction at pc {pc:#x}: need {need} bytes, only {avail} available")]
+    TruncatedInstruction { pc: u32, need: u8, avail: usize },
+    #[error("unrecognized RDNA2 encoding at pc {pc:#x} (word0={word0:#010x})")]
+    InvalidEncoding { pc: u32, word0: u32 },
+    #[error("unknown opcode {raw_opcode:#x} in encoding {encoding:?} at pc {pc:#x}")]
+    UnknownOpcode {
+        pc: u32,
+        encoding: Encoding,
+        raw_opcode: u16,
+    },
+    #[error("invalid source operand code {code} at pc {pc:#x}")]
+    InvalidOperand { pc: u32, code: u16 },
+    #[error("invalid SMEM sbase field {sbase_field} for buffer load/store at pc {pc:#x}")]
+    InvalidSmemBase { pc: u32, sbase_field: u8 },
+    #[error("unsupported partial-write VOPC DPP compare at pc {pc:#x}")]
+    UnsupportedPartialVopcDpp { pc: u32 },
+    #[error("branch at pc {pc:#x} targets out-of-bounds offset {target}")]
+    BranchTargetOutOfBounds { pc: u32, target: i64 },
+    #[error("branch target at pc {pc:#x} lands inside an existing instruction")]
+    MidInstructionBranch { pc: u32 },
+    #[error("compressed integer color export mrt{mrt} at pc {pc:#x} does not match patchable pkrtz epilogue")]
+    UnpatchableCompressedIntExport { pc: u32, mrt: u8 },
+    #[error(transparent)]
+    Container(#[from] ContainerError),
+}
+
+/// Decoder configuration controlling wave width, GFX10 sub-target aliases, and strictness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    pub wave_size: WaveSize,
+    pub mcpu: Mcpu,
+    /// When `false` (default), refuses partial-write VOPC DPP16 compares (`row_mask != 0xF || bank_mask != 0xF || !bound_ctrl`).
+    pub allow_partial_vopc_dpp: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self {
+            wave_size: WaveSize::Wave32,
+            mcpu: Mcpu::Gfx1013,
+            allow_partial_vopc_dpp: false,
+        }
+    }
+}
+
+/// Flat-arena decoded RDNA2 program (zero per-instruction heap allocations).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedProgram {
+    pub insts: Vec<MachineInst>,
+    pub literals: Vec<u32>,
+    pub nsa_vgprs: Vec<u8>,
+    pub ext_mods: Vec<ExtMod>,
+}
+
+impl DecodedProgram {
+    /// Resolve a `LiteralIdx` operand to its 32-bit immediate value.
+    #[inline]
+    pub fn literal(&self, op: Operand) -> Option<u32> {
+        op.literal_u32(&self.literals)
+    }
+
+    /// Resolve an `NsaSlice` operand to its slice of VGPR register numbers.
+    #[inline]
+    pub fn nsa_slice(&self, op: Operand) -> Option<&[u8]> {
+        match op.kind() {
+            OperandKind::NsaSlice { start, len } => {
+                let s = start as usize;
+                self.nsa_vgprs.get(s..s.checked_add(usize::from(len))?)
+            }
+            _ => None,
+        }
+    }
+
+    /// Look up the out-of-line [`ExtMod`] for an instruction, if present.
+    #[inline]
+    pub fn ext_mod(&self, inst: &MachineInst) -> Option<&ExtMod> {
+        inst.ext_mod(&self.ext_mods)
+    }
+}
+
+/// Internal decode context accumulating side-table literals, NSA slices, and extended modifiers.
+pub(crate) struct DecodeCtx<'a> {
+    pub(crate) code: &'a [u8],
+    pub(crate) opts: DecodeOptions,
+    pub(crate) literals: Vec<u32>,
+    pub(crate) nsa_vgprs: Vec<u8>,
+    pub(crate) ext_mods: Vec<ExtMod>,
+}
+
+impl<'a> DecodeCtx<'a> {
+    fn new(code: &'a [u8], opts: DecodeOptions) -> Self {
+        Self {
+            code,
+            opts,
+            literals: Vec::new(),
+            nsa_vgprs: Vec::new(),
+            ext_mods: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn wave32(&self) -> bool {
+        self.opts.wave_size.is_wave32()
+    }
+
+    #[inline]
+    pub(crate) fn read_u32(&self, inst_pc: u32, byte_off: u32) -> Result<u32, DecodeError> {
+        let start = (inst_pc as usize)
+            .checked_add(byte_off as usize)
+            .ok_or(DecodeError::TruncatedInstruction {
+                pc: inst_pc,
+                need: (byte_off + 4) as u8,
+                avail: 0,
+            })?;
+        let end = start.checked_add(4).ok_or(DecodeError::TruncatedInstruction {
+            pc: inst_pc,
+            need: (byte_off + 4) as u8,
+            avail: 0,
+        })?;
+        let b = self
+            .code
+            .get(start..end)
+            .ok_or(DecodeError::TruncatedInstruction {
+                pc: inst_pc,
+                need: (byte_off + 4) as u8,
+                avail: self.code.len().saturating_sub(inst_pc as usize),
+            })?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    pub(crate) fn push_literal(&mut self, lit: u32) -> u32 {
+        let idx = self.literals.len() as u32;
+        self.literals.push(lit);
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn push_nsa_vgprs(&mut self, vaddr0: u8, extra: &[u8]) -> u32 {
+        let start = self.nsa_vgprs.len() as u32;
+        self.nsa_vgprs.push(vaddr0);
+        self.nsa_vgprs.extend_from_slice(extra);
+        start
+    }
+
+    #[inline]
+    pub(crate) fn push_ext(&mut self, ext: ExtMod) -> u32 {
+        let idx = self.ext_mods.len() as u32;
+        self.ext_mods.push(ext);
+        idx
+    }
+}
+
+fn decode_one(ctx: &mut DecodeCtx<'_>, pc: u32) -> Result<MachineInst, DecodeError> {
+    let w0 = ctx.read_u32(pc, 0)?;
+    if (w0 >> 31) == 0 {
+        return decode_valu::decode_valu32(ctx, pc, w0);
+    }
+    if (w0 >> 30) == 0b10 {
+        return decode_scalar::decode_salu(ctx, pc, w0);
+    }
+    let hi6 = w0 >> 26;
+    if hi6 == 0x32 {
+        return decode_valu::decode_vintrp(pc, w0);
+    }
+    let w1 = ctx.read_u32(pc, 4)?;
+    match hi6 {
+        0x33 => decode_valu::decode_vop3p(ctx, pc, w0, w1),
+        0x35 => decode_valu::decode_vop3(ctx, pc, w0, w1),
+        0x36 => decode_mem::decode_ds(ctx, pc, w0, w1),
+        0x37 => decode_mem::decode_flat(ctx, pc, w0, w1),
+        0x38 => decode_mem::decode_mubuf(ctx, pc, w0, w1),
+        0x3A => decode_mem::decode_mtbuf(ctx, pc, w0, w1),
+        0x3C => decode_mem::decode_mimg(ctx, pc, w0, w1),
+        0x3D => decode_scalar::decode_smem(ctx, pc, w0, w1),
+        0x3E => Ok(decode_mem::decode_exp(pc, w0, w1)),
+        _ => Err(DecodeError::InvalidEncoding { pc, word0: w0 }),
+    }
+}
+
+/// Decode a raw RDNA2 machine-code slice linearly from offset `0` to `code.len()`.
+pub fn decode_linear(code: &[u8], opts: DecodeOptions) -> Result<DecodedProgram, DecodeError> {
+    if !code.len().is_multiple_of(4) {
+        return Err(DecodeError::UnalignedCode { len: code.len() });
+    }
+    if code.len() > u32::MAX as usize {
+        return Err(DecodeError::CodeTooLarge { len: code.len() });
+    }
+    let mut ctx = DecodeCtx::new(code, opts);
+    let mut insts = Vec::with_capacity(code.len() / 4);
+    let mut pc = 0u32;
+    while (pc as usize) < code.len() {
+        let inst = decode_one(&mut ctx, pc)?;
+        pc = inst.next_pc();
+        insts.push(inst);
+    }
+    Ok(DecodedProgram {
+        insts,
+        literals: ctx.literals,
+        nsa_vgprs: ctx.nsa_vgprs,
+        ext_mods: ctx.ext_mods,
+    })
+}
+
+enum Flow {
+    Next,
+    Stop,
+    Jump(u32),
+    Branch(u32),
+}
+
+fn control_flow(
+    inst: &MachineInst,
+    code_len: usize,
+    found: &BTreeMap<u32, MachineInst>,
+    literals: &[u32],
+) -> Result<Flow, DecodeError> {
+    let next = inst.next_pc();
+    let resolve_rel16 = || -> Result<u32, DecodeError> {
+        let delta = i64::from(inst.src[0].imm_i32().unwrap_or(0)) * 4;
+        let target = i64::from(next) + delta;
+        if target < 0 || target as usize >= code_len || (target % 4) != 0 {
+            return Err(DecodeError::BranchTargetOutOfBounds {
+                pc: inst.pc,
+                target,
+            });
+        }
+        Ok(target as u32)
+    };
+    match inst.opcode {
+        op if op.is_endpgm() => Ok(Flow::Stop),
+        Opcode::SBranch => Ok(Flow::Jump(resolve_rel16()?)),
+        op if op.is_sopp_branch() => Ok(Flow::Branch(resolve_rel16()?)),
+        Opcode::SCallB64 => Ok(Flow::Branch(resolve_rel16()?)),
+        Opcode::SSetpcB64 => match resolve_far_jump(inst, code_len, found, literals)? {
+            Some(target) => Ok(Flow::Jump(target)),
+            None => Ok(Flow::Stop),
+        },
+        _ => Ok(Flow::Next),
+    }
+}
+
+/// Extract a 32-bit unsigned constant from a `LiteralIdx` or integer `InlineConst` operand.
+#[inline]
+fn scalar_const_u32(op: Operand, literals: &[u32]) -> Option<u32> {
+    if let Some(lit) = op.literal_u32(literals) {
+        Some(lit)
+    } else {
+        op.imm_i32().map(|v| v as u32)
+    }
+}
+
+/// Match `dst == reg` and extract the constant operand from `(s(reg), imm)` (or `(imm, s(reg))` if commutative).
+fn match_reg_const_op(
+    inst: &MachineInst,
+    reg: u8,
+    commutative: bool,
+    literals: &[u32],
+) -> Option<u32> {
+    if !matches!(inst.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 1 } if d == reg) {
+        return None;
+    }
+    let s0_is_reg = matches!(inst.src[0].kind(), OperandKind::Sgpr { reg: r, dwords: 1 } if r == reg);
+    let s1_is_reg = matches!(inst.src[1].kind(), OperandKind::Sgpr { reg: r, dwords: 1 } if r == reg);
+    if s0_is_reg {
+        scalar_const_u32(inst.src[1], literals)
+    } else if commutative && s1_is_reg {
+        scalar_const_u32(inst.src[0], literals)
+    } else {
+        None
+    }
+}
+
+/// Match the exact contiguous 4-instruction far-jump sequence (`tools/rdna2spirv.py:19440-19457`):
+/// `s_getpc_b64 s[r:r+1]; s_add_u32|s_sub_u32 sr, sr, lo; s_addc_u32|s_subb_u32 s(r+1), s(r+1), hi; s_setpc_b64 s[r:r+1]`.
+fn match_far_jump_4(
+    getpc: &MachineInst,
+    lo_op: &MachineInst,
+    hi_op: &MachineInst,
+    setpc: &MachineInst,
+    literals: &[u32],
+) -> Option<i64> {
+    if getpc.next_pc() != lo_op.pc || lo_op.next_pc() != hi_op.pc || hi_op.next_pc() != setpc.pc {
+        return None;
+    }
+    if getpc.opcode != Opcode::SGetpcB64 || setpc.opcode != Opcode::SSetpcB64 {
+        return None;
+    }
+    let OperandKind::Sgpr { reg: r, dwords: 2 } = setpc.src[0].kind() else {
+        return None;
+    };
+    if !matches!(getpc.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 2 } if d == r) {
+        return None;
+    }
+    let hi_reg = r.checked_add(1)?;
+    let (is_sub, commutative) = match (lo_op.opcode, hi_op.opcode) {
+        (Opcode::SAddU32, Opcode::SAddcU32) => (false, true),
+        (Opcode::SSubU32, Opcode::SSubbU32) => (true, false),
+        _ => return None,
+    };
+    let lo = match_reg_const_op(lo_op, r, commutative, literals)?;
+    let hi = match_reg_const_op(hi_op, hi_reg, commutative, literals)?;
+    let mut k = i64::from(lo);
+    if hi == 0xFFFF_FFFF {
+        k -= 1i64 << 32;
+    } else if hi != 0 {
+        return None;
+    }
+    if is_sub {
+        k = -k;
+    }
+    Some(i64::from(getpc.next_pc()) + k)
+}
+
+/// Resolve far jumps (`s_getpc_b64` + `s_add/sub_u32` + `s_addc/subb_u32` + `s_setpc_b64`).
+fn resolve_far_jump(
+    setpc: &MachineInst,
+    code_len: usize,
+    found: &BTreeMap<u32, MachineInst>,
+    literals: &[u32],
+) -> Result<Option<u32>, DecodeError> {
+    let Some((_, hi_op)) = found.range(..setpc.pc).next_back() else {
+        return Ok(None);
+    };
+    let Some((_, lo_op)) = found.range(..hi_op.pc).next_back() else {
+        return Ok(None);
+    };
+    let Some((_, getpc)) = found.range(..lo_op.pc).next_back() else {
+        return Ok(None);
+    };
+    let Some(target) = match_far_jump_4(getpc, lo_op, hi_op, setpc, literals) else {
+        return Ok(None);
+    };
+    if target < 0 || target as usize >= code_len || (target % 4) != 0 {
+        return Err(DecodeError::BranchTargetOutOfBounds {
+            pc: setpc.pc,
+            target,
+        });
+    }
+    Ok(Some(target as u32))
+}
+
+/// Decode every RDNA2 instruction reachable from offset `0`, sorted by `pc`.
+///
+/// Skips unreachable constant tables embedded after `s_endpgm*`/`s_code_end`, resolves far jumps,
+/// and rejects mid-instruction branch targets or fall-through into undecodable bytes.
+pub fn decode_reachable(code: &[u8], opts: DecodeOptions) -> Result<DecodedProgram, DecodeError> {
+    if !code.len().is_multiple_of(4) {
+        return Err(DecodeError::UnalignedCode { len: code.len() });
+    }
+    if code.len() > u32::MAX as usize {
+        return Err(DecodeError::CodeTooLarge { len: code.len() });
+    }
+    if code.is_empty() {
+        return Ok(DecodedProgram::default());
+    }
+    let mut ctx = DecodeCtx::new(code, opts);
+    let mut found: BTreeMap<u32, MachineInst> = BTreeMap::new();
+    let mut pending = vec![0u32];
+
+    while let Some(mut pc) = pending.pop() {
+        while !found.contains_key(&pc) {
+            if (pc as usize) >= code.len() {
+                return Err(DecodeError::TruncatedInstruction {
+                    pc,
+                    need: 4,
+                    avail: 0,
+                });
+            }
+            let inst = decode_one(&mut ctx, pc)?;
+            let next = inst.next_pc();
+            let flow = control_flow(&inst, code.len(), &found, &ctx.literals)?;
+            found.insert(pc, inst);
+            match flow {
+                Flow::Next => pc = next,
+                Flow::Stop => break,
+                Flow::Jump(target) => pc = target,
+                Flow::Branch(target) => {
+                    pending.push(target);
+                    pc = next;
+                }
+            }
+        }
+    }
+
+    let insts: Vec<MachineInst> = found.into_values().collect();
+    for pair in insts.windows(2) {
+        if pair[0].next_pc() > pair[1].pc {
+            return Err(DecodeError::MidInstructionBranch { pc: pair[1].pc });
+        }
+    }
+
+    Ok(DecodedProgram {
+        insts,
+        literals: ctx.literals,
+        nsa_vgprs: ctx.nsa_vgprs,
+        ext_mods: ctx.ext_mods,
+    })
+}
+
+fn match_clean_pkrtz(ins: &MachineInst, dst_reg: u8) -> Option<(Operand, Operand)> {
+    if ins.opcode != Opcode::VCvtPkrtzF16F32 || ins.aux != 0 || ins.ext_idx != NO_EXT {
+        return None;
+    }
+    if !matches!(ins.dst.kind(), OperandKind::Vgpr { reg, dwords: 1 } if reg == dst_reg) {
+        return None;
+    }
+    Some((ins.src[0], ins.src[1]))
+}
+
+/// Pre-CFG integer `SV_Target` export unpatcher for pixel shaders (`tools/rdna2spirv.py:19464`).
+///
+/// On Xbox RDNA2, colour exports are packed: `exp mrtK` writes the **K-th declared `SV_Target`**
+/// in `OSG1` (sorted by `semantic_index`), not necessarily `SV_TargetK`. For every integer
+/// (`ComponentType::Uint` or `Sint`) target, matches Xbox's strict adjacent FP16
+/// `v_cvt_pkrtz_f16_f32` + `exp mrtK ... compr` epilogue (verifying no modifiers, no `r0 == r1`
+/// or cross-pair clobber, and no branch targets landing between `pkrtz` and `exp`), replaces the
+/// bypassed `pkrtz` ops with `s_nop 0` (preserving PCs), and rewrites `exp mrtK` to uncompressed
+/// mode masked by `OSG1.mask`.
+///
+/// Returns `Err(DecodeError::UnpatchableCompressedIntExport)` if a compressed integer `exp mrtK`
+/// does not match the patchable epilogue.
+pub fn unpatch_int_mrt_exports(
+    prog: &mut DecodedProgram,
+    osg1: &[SignatureElement],
+) -> Result<(), DecodeError> {
+    // Packed OSG1 SV_Target table (deduplicated & sorted by semantic_index).
+    let mut targets: Vec<(u32, ComponentType, u8)> = Vec::new();
+    for elem in osg1 {
+        if elem.system_value == 64 && elem.semantic_index < 8 {
+            if let Some(existing) = targets.iter_mut().find(|t| t.0 == elem.semantic_index) {
+                existing.2 |= elem.mask & 0xF;
+            } else {
+                targets.push((elem.semantic_index, elem.component_type, elem.mask & 0xF));
+            }
+        }
+    }
+    targets.sort_by_key(|t| t.0);
+    if !targets
+        .iter()
+        .any(|t| matches!(t.1, ComponentType::Uint | ComponentType::Sint))
+    {
+        return Ok(());
+    }
+
+    // Collect all branch target PCs (direct SOPP/s_call_b64 + far jumps) to reject mid-epilogue entries.
+    let mut branch_targets: HashSet<u32> = HashSet::new();
+    for (idx, br) in prog.insts.iter().enumerate() {
+        if br.opcode.is_sopp_branch() || br.opcode == Opcode::SCallB64 {
+            let delta = i64::from(br.src[0].imm_i32().unwrap_or(0)) * 4;
+            if let Ok(t) = u32::try_from(i64::from(br.next_pc()) + delta) {
+                branch_targets.insert(t);
+            }
+        } else if br.opcode == Opcode::SSetpcB64
+            && idx >= 3
+            && let Some(t) = match_far_jump_4(
+                &prog.insts[idx - 3],
+                &prog.insts[idx - 2],
+                &prog.insts[idx - 1],
+                br,
+                &prog.literals,
+            )
+            && let Ok(t32) = u32::try_from(t)
+        {
+            branch_targets.insert(t32);
+        }
+    }
+
+    let off_op = Operand::special(SpecialReg::Off, 1);
+    for idx in 0..prog.insts.len() {
+        let exp = prog.insts[idx];
+        if exp.opcode != Opcode::Exp {
+            continue;
+        }
+        let flags = exp.mem_flags();
+        if !flags.compr {
+            continue;
+        }
+        let OperandKind::ExportTarget { target, .. } = exp.dst2.kind() else {
+            continue;
+        };
+        let ExportTargetKind::Mrt(k) = ExportTargetKind::from_raw(target) else {
+            continue;
+        };
+        let Some(&(_, ctype, mask)) = targets.get(k as usize) else {
+            continue;
+        };
+        if !matches!(ctype, ComponentType::Uint | ComponentType::Sint) {
+            continue;
+        }
+
+        let err = || DecodeError::UnpatchableCompressedIntExport {
+            pc: exp.pc,
+            mrt: k,
+        };
+        let OperandKind::Vgpr { reg: r0, dwords: 1 } = exp.src[0].kind() else {
+            return Err(err());
+        };
+        let (raw, nop_idxs): ([Operand; 4], smallvec::SmallVec<[usize; 2]>) =
+            if exp.src[2] != off_op {
+                let OperandKind::Vgpr { reg: r1, dwords: 1 } = exp.src[2].kind() else {
+                    return Err(err());
+                };
+                if r0 == r1 || idx < 2 {
+                    return Err(err());
+                }
+                let m0 = match_clean_pkrtz(&prog.insts[idx - 2], r0).ok_or_else(err)?;
+                let m1 = match_clean_pkrtz(&prog.insts[idx - 1], r1).ok_or_else(err)?;
+                let clobbers_r0 = |op: Operand| {
+                    matches!(op.kind(), OperandKind::Vgpr { reg, dwords: 1 } if reg == r0)
+                };
+                if clobbers_r0(m1.0) || clobbers_r0(m1.1) {
+                    return Err(err());
+                }
+                ([m0.0, m0.1, m1.0, m1.1], smallvec::smallvec![idx - 2, idx - 1])
+            } else if idx >= 1
+                && let Some(m0) = match_clean_pkrtz(&prog.insts[idx - 1], r0)
+            {
+                ([m0.0, m0.1, off_op, off_op], smallvec::smallvec![idx - 1])
+            } else if idx >= 2
+                && prog.insts[idx - 1].opcode == Opcode::SNop
+                && let Some(m0) = match_clean_pkrtz(&prog.insts[idx - 2], r0)
+            {
+                ([m0.0, m0.1, off_op, off_op], smallvec::smallvec![idx - 2])
+            } else {
+                return Err(err());
+            };
+
+        let first_nop = nop_idxs[0];
+        if (first_nop + 1..=idx).any(|j| branch_targets.contains(&prog.insts[j].pc)) {
+            return Err(err());
+        }
+
+        let mut masked = [off_op; 4];
+        for c in 0..4 {
+            if ((mask >> c) & 1) != 0 {
+                masked[c] = raw[c];
+            }
+        }
+        for ni in nop_idxs {
+            let old = prog.insts[ni];
+            prog.insts[ni] = MachineInst {
+                pc: old.pc,
+                len_bytes: old.len_bytes,
+                encoding: Encoding::Sopp,
+                opcode: Opcode::SNop,
+                dst: Operand::NONE,
+                dst2: Operand::NONE,
+                src: [Operand::imm16(0, false), Operand::NONE, Operand::NONE, Operand::NONE],
+                aux: 0,
+                ext_idx: NO_EXT,
+            };
+        }
+        let mut new_flags = flags;
+        new_flags.compr = false;
+        prog.insts[idx].dst2 = Operand::export_target(target, mask);
+        prog.insts[idx].src = masked;
+        prog.insts[idx].aux = new_flags.to_aux();
+    }
+    Ok(())
+}
