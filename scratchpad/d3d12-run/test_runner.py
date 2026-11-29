@@ -125,6 +125,10 @@ class RunnerTests(unittest.TestCase):
             {"LEONIDA_WIDE_HALF": "1"},
             {"LEONIDA_AB": "30,LEONIDA_WIDE_HALF"},
             {"LEONIDA_AB": "30,LEONIDA_STREAM_FRONT,LEONIDA_WIDE_HALF"},
+            {"LEONIDA_NULL_VIEW_SOURCE": "0"},
+            {"LEONIDA_NULL_VIEW_SOURCE": "1"},
+            {"LEONIDA_AB": "30,LEONIDA_NULL_VIEW_SOURCE"},
+            {"LEONIDA_AB": "30,LEONIDA_STREAM_FRONT,LEONIDA_NULL_VIEW_SOURCE"},
         )
         for options in cases:
             with self.subTest(options=options):
@@ -139,6 +143,7 @@ class RunnerTests(unittest.TestCase):
             "LEONIDA_BATCH_KEPT": ("true", "01", 1),
             "LEONIDA_STREAM_FRONT": ("true", "01", 1),
             "LEONIDA_WIDE_HALF": ("true", "01", 1),
+            "LEONIDA_NULL_VIEW_SOURCE": ("true", "01", "2", "1\u00ad", 1),
             "LEONIDA_AB": (
                 "0,LEONIDA_BATCH_KEPT", "1,LEONIDA_BATCH_KEPT", "601,LEONIDA_BATCH_KEPT",
                 "2.0,LEONIDA_BATCH_KEPT", "inf,LEONIDA_BATCH_KEPT", "2,LEONIDA_MEMORY_DUMP",
@@ -147,6 +152,11 @@ class RunnerTests(unittest.TestCase):
                 "2,LEONIDA_WIDE_HALF,LEONIDA_STREAM_FRONT", "2,LEONIDA_WIDE_HALF,LEONIDA_WIDE_HALF",
                 "2,LEONIDA_BATCH_KEPT,LEONIDA_WIDE_HALF", "2,LEONIDA_STREAM_FRONT,leonida_wide_half",
                 "2,LEONIDA_STREAM_FRONT,LEONIDA_WIDE_HALF,LEONIDA_BATCH_KEPT",
+                "2,leonida_null_view_source", "2,LEONIDA_STREAM_FRONT,leonida_null_view_source",
+                "2,LEONIDA_NULL_VIEW_SOURCE,LEONIDA_STREAM_FRONT",
+                "2,LEONIDA_NULL_VIEW_SOURCE,LEONIDA_NULL_VIEW_SOURCE",
+                "2,LEONIDA_NULL_VIEW_SOURCE,LEONIDA_WIDE_HALF", "2,LEONIDA_BATCH_KEPT,LEONIDA_NULL_VIEW_SOURCE",
+                "2,LEONIDA_STREAM_FRONT,LEONIDA_NULL_VIEW_SOURCE,LEONIDA_WIDE_HALF",
             ),
         }
         for option, values in invalid.items():
@@ -164,22 +174,26 @@ class RunnerTests(unittest.TestCase):
         invalid = (
             ("LEONIDA_BATCH_KEPT", "yes"),
             ("LEONIDA_WIDE_HALF", "yes"),
+            ("LEONIDA_NULL_VIEW_SOURCE", "2"),
             ("LEONIDA_AB", "30,LEONIDA_RECORD"),
             ("LEONIDA_AB", "30,LEONIDA_WIDE_HALF,LEONIDA_STREAM_FRONT"),
+            ("LEONIDA_AB", "30,LEONIDA_NULL_VIEW_SOURCE,LEONIDA_STREAM_FRONT"),
         )
         for option, value in invalid:
-            with self.subTest(option=option):
+            with self.subTest(option=option, value=value):
                 menu.write_text(f"{option}={value}\n", encoding="utf-8", newline="\n")
                 result = self.call_preflight()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"Saved menu setting {option}", result.stderr)
                 self.assertFalse((self.attempt / "space.json").exists())
-        menu.write_text(
+        for contents in (
             "LEONIDA_BATCH_KEPT=0\nLEONIDA_AB=30,LEONIDA_STREAM_FRONT,LEONIDA_WIDE_HALF\n",
-            encoding="utf-8", newline="\n",
-        )
-        result = self.call_preflight()
-        self.assertEqual(result.returncode, 0, result.stderr)
+            "LEONIDA_NULL_VIEW_SOURCE=1\nLEONIDA_AB=30,LEONIDA_STREAM_FRONT,LEONIDA_NULL_VIEW_SOURCE\n",
+        ):
+            with self.subTest(contents=contents):
+                menu.write_text(contents, encoding="utf-8", newline="\n")
+                result = self.call_preflight()
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_accepts_only_classic_for_explicit_input_layout(self):
         self.options({"LEONIDA_KBM": "CLASSIC"})
