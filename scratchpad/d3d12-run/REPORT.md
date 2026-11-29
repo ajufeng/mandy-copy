@@ -1,6 +1,6 @@
 # D3D12 engineering run, 29 November 2026
 
-Heads rendered during the inspected rooftop police escape. At the same Chapter I bridge view, Series X improved from 17.52 to 17.85 rendered fps on the RX 6800. The Series X launcher default for submission buffer reuse is ready for an upstream claim. Two additional renderer optimizations are built for offline testing and await in-game measurement.
+The inspected characters had visible faces during the rooftop police escape. The last measured Series X bridge run improved from 17.52 to 17.85 rendered fps on the RX 6800 with submission buffer reuse. A new experimental build indexes live buffer ranges to reduce CPU work before submission. Gameplay measurement of that index is pending.
 
 ## Outdoor gameplay and Series X performance
 
@@ -16,6 +16,65 @@ On the Chapter I Gone Fishing mission, the boat remained at its starting positio
 Four matched pairs improved by 0.384, 0.268, 0.526 and 0.132 fps. Each pair comprised two 62-second windows after transition and screenshot overhead. Phases 20 and 21 were excluded because a log analysis ran during phase 20. The retained phases had no compiler overlap. Average draws differed by less than 0.5% within each pair. The small mean improvement repeated at this spot. The slow-frame tail remained effectively unchanged. Confidence is high in the recorded timings and limited for extrapolation to a different scene or machine.
 
 Commit d2192cdc2 changes the effective Series X launcher default and preserves the existing setting precedence, including an explicit zero. The submission algorithm already existed in host.rs and credits trustno1-coder/VIctory-NVIDIA commit 19720fe. No new shader behavior or lower resolution was introduced. The initial and final frames and timing evidence stay in the private world-ab-02 run directory. The game was stopped before the offline-only work below.
+
+## Larger Series X renderer experiment
+
+The outdoor trace identifies a CPU-side wait worth targeting. Across 695 saved bridge reports, preparing the advance heap list took a median 14.7 ms and the submitter waited 11.6 ms for it. Resolving slots took 5.0 ms and aggregating spans and building the output list took 7.5 ms. The GPU queue was empty for about 13 ms per frame, including about 11 ms while the submitter was working. These stages overlap. At the measured 17.848 fps, the mean frame interval was 56.03 ms. The 30 fps target requires 33.33 ms.
+
+### Incremental buffer ranges
+
+The opt-in index updates the owning buffer's range when a descriptor slot changes. Losing a unique endpoint triggers a scan of that buffer's remaining slots. Each live buffer still produces one bounded refresh in the original submission. The old implementation rebuilt the span list from partitions each pass. The new implementation retains one strong reference per live owner and drops unseen entries after revisiting a partition. LEONIDA_INDEX_HEAP_SPANS=1 selects the new path at startup. An explicit LEONIDA_SWEEP_SPANS=0 or an A/B run naming the old sweep switch retains its original behavior.
+
+The archived heap contained over 236,000 buffer views spanning up to 4,697 copies. The generated high-capacity fixtures spread 236,000 slots over 975,000 possible positions. Slot placement and churn are modeling assumptions. Each isolated workload ran 16 warmed pairs per process in five fresh processes. Every pair checked the exact owners and bounding ranges. Dense, smaller heaps used more array storage with the index (4.81 vs 3.00 MiB) and high-capacity heaps used less (13.81 vs 24.00 MiB). These figures exclude hash allocations. Respective hash capacities were 7,168 vs 57,344 entries in the dense case and 7,168 vs 114,688 in the sparse case.
+
+| Generated range collection | Original median | Indexed median | Median paired saving | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| Sparse heap, stable endpoints | 2.304 ms | 1.101 ms | 1.126 ms | 80/80 |
+| Dense, smaller heap | 0.812 ms | 0.387 ms | 0.408 ms | 80/80 |
+| Sparse heap with frequent endpoint changes | 10.787 ms | 3.433 ms | 7.154 ms | 80/80 |
+
+The broader fixture used 236,000 generated slots, 4,400 real renderer shadow buffers, one large and 29 smaller refresh submissions, and concurrent copy-back. Each process exercised ten measured synthetic frames after warm-up. The fixture resolves and verifies every emitted owner and extent outside the timer. It includes the range pass and the 30 submission refreshes. Synthetic setup, thread spawn and join, title code, GPU execution, presentation and other renderer stages are outside this timer.
+
+On the research branch with the upstream landing gate present, the combined workload in canonical output order measured 34.60 to 25.69 ms with the guard and journal ports disabled. Eight of eight process pairs improved, by a median paired 10.59 ms. With both ports enabled on both sides the same comparison measured 31.79 to 23.11 ms, faster in eight of eight pairs. Differences of the displayed medians can differ from the median of the eight within-pair differences.
+
+### Result on the selected candidate
+
+The selected Series X build uses the original landing code and keeps both renderer ports at their defaults. A second benchmark used 32 fresh processes, eight each for original/indexed range collection and canonical/native output order. Native mode submits each backend's own output sequence. Canonical mode first arranges both outputs in the same copy order. The seed initially gives every indexed owner an anchor in that order and keeps the owners live, so the indexed native and canonical sequences can coincide in this fixture. Different in-game heap lifetimes may produce different sequences.
+
+| Selected candidate, 10 warmed synthetic frames per process | Original median | Indexed median | Median paired saving | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| Sweep and 30 refreshes, native order | 34.605 ms | 26.845 ms | 8.540 ms (26.7%) | 7/8 |
+| Sweep alone, same native runs | 11.605 ms | 2.000 ms | 9.295 ms | 8/8 |
+| Sweep and 30 refreshes, canonical order | 44.545 ms | 24.465 ms | 16.545 ms (36.9%) | 8/8 |
+
+All eight native-order rounds reduced range collection time, but the subsequent large refresh cost a median paired 0.55 ms more and the 29 smaller refreshes cost 1.25 ms more. In the single losing round the combined measurement rose from 38.36 to 65.41 ms while range collection itself improved by 9.63 ms. The largest native-order saving was 25.50 ms. Excluding both extreme pairs still gives an 8.54 ms median saving across the other six. The PC was in active use and these runs varied considerably. The native-order combined row is the comparison most relevant to the candidate.
+
+The fixture verifies copy identities and ranges before each large submission. A separate regression exercised two pending shadows with one shared merge-budget run. In both orders the next copy deferred, retained all its bytes and caught up after simulated completion. This test includes neighboring sentinels and uses no GPU fence. No game bytes entered either test.
+
+The test binary used for this timing was built at 4a3ba93e4. The subsequent code commit ccac50c9f adds only a startup diagnostic for an explicit index request and a test of actual constructor selection. The candidate is local to codex/d3d12-series-x-lab. For a future bridge comparison, use that checkout's guarded start.ps1 and pass the same checkout as -Source. Use separate fixed settings LEONIDA_INDEX_HEAP_SPANS=0 and 1, the same save state and camera alignment, warmed caches, Series X, and -NoFrameGen. Verify the on-run log selects the indexed backend. Keep the earlier stream planner, null descriptor, and guard/journal settings identical across runs. Match 62-second windows and report the rendered rate and slow-frame tail. A new same-camera FPS measurement still requires a gameplay session.
+
+### Verification and storage
+
+The optimized diagnostic executable with mimalloc built at ccac50c9f. Its SHA-256 is 25808a24b867f7414614097e1f11c0098026b649432913ff918cd412ba3beeb2. Its guarded launcher passed 32 tests and the regular Series X launcher passed four dry-run tests. Five separate diagnostic test processes constructed the production heap state and confirmed the backend with the option unset, on, off, overridden by the legacy switch, and overridden by an A/B run naming the legacy switch. The range differential, both-order budget and streaming-planner checks passed. The full offline Rust workspace finished with 1,409 passed, 61 ignored and three baseline failures. These were the opaque descriptor copy assertion, the legacy multiply-add shader comparison and the lower.rs source-size limit. The baseline showed the same three failures before this work. On the research branch, the isolated port 6 shared-lock tests and the port 7 concurrency check also passed.
+
+Different Sol agents implemented and reviewed the renderer index and the fixed launcher option. Astra reviewed owner lifetime, the shared merge budget and integration, then independently checked the native-order pairs against the raw results. Confidence is high for the tested range equivalence and lower CPU workload on this machine. The game's frame-time change remains unmeasured.
+
+The storage monitor checked the build volumes twice per second with a 4 GiB stop threshold. Recorded free-space lows across these stages were 19.33 GiB on C:, 15.79 GiB on D: and 15.74 GiB on E:. Production build products went to D: and workspace test products to E:. Cleanup removed 39 old PDB and ILK files totaling 555.8 MiB from previously cleaned CMake builds and retired four temporary implementation checkouts after verifying the source commits were retained. The candidate, control timings and private run evidence are preserved.
+
+Two private fixed-setting recipes, seriesx-bridge-index-0 and seriesx-bridge-index-1, passed preflight at 20.09 GiB free on C:. At completion the same preflights correctly stopped at 19.33 GiB against the 20 GiB game-start reserve. Both checks left the worker absent. The offline build and measurements were complete before this check. The live reserve remains in force for the next gameplay session.
+
+### Landing and existing renderer switches
+
+A separate experiment evaluated adrianmjim's upstream change to skip storing eight-byte landing masks when no reader can request them, plus its follow-up for alias accounting. The private verification branch contains the original changes with attribution. Our additional AVX2 implementation accelerates computation only when the masks are needed and the CPU supports it. The direct benchmark exercised 306 generated fenced-readback pieces across 15 landing operations. All modes produced identical full-buffer checksums for the simulated title and its shadow, including 1,134,816 bytes written. The fixture starts from already-fetched buffers. [Upstream PR 2569](https://github.com/ProjectLeonida/mandy/pull/2569)
+
+| Generated work, eight process pairs | Before | After | Faster |
+| --- | ---: | ---: | ---: |
+| Direct landing, unused masks skipped | 2.093 ms | 1.668 ms | 8/8 |
+| Direct landing, AVX2 with exact history enabled | 2.226 ms | 1.924 ms | 7/8 |
+| Concurrent landing worker, unused masks skipped | 35.335 ms | 22.885 ms | 8/8 |
+| Concurrent submitter refresh workload, same runs | 21.530 ms | 22.590 ms | 2/8 |
+
+The landing worker overlaps the submitter. The selected build retains the original copy-back behavior because the faster worker did not consistently shorten submission time. The landing and AVX2 experiments remain available on codex/d3d12-series-x-verify at 77de8b711. The existing guard and journal switches together measured 19.80 to 17.62 ms in the earlier concurrent refresh-only workload and 22.67 to 21.25 ms in the no-holes variant. The journal also changes descriptor scheduling in the running renderer, which these generated timings do not exercise. Both ports remain at their existing settings.
 
 ## Offline renderer experiments
 
