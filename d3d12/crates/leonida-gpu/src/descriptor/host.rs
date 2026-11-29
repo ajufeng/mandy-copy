@@ -5979,6 +5979,9 @@ fn canonical_null_source() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 mod null_source_tests;
 
 #[cfg(test)]
+mod listed_raw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
