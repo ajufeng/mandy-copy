@@ -1,0 +1,491 @@
+//! Shared device runtime state (`DeviceState`), frame-pacer bridge trait, CPU view
+//! descriptor table, page-pool registry, and lazy fence-completion watcher shared by
+//! `DeviceX` and all child COM objects.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashMap;
+use vk_cmd_ir::{
+    CommandSignatureId, DepthStencilView, DescriptorHeapId, PipelineId, QueryHeapId,
+    RenderTargetView, ResourceId,
+};
+use vk_memory::{
+    AddressSpace, SYNTHETIC_TEX_KEY_ALIGN, VA_SYNTHETIC_TEX_END, VA_SYNTHETIC_TEX_START,
+};
+use vk_present::{
+    Clock, FrameEventKind, FramePacer, FrameStatMask, FrameStatistic, FrameWaitFlags,
+    FrameWaitOutcome, PacerStatus, PresentSync, PresentTiming,
+};
+use vk_scheduler::{FENCE_DEVICE_LOST_VALUE, FenceId, FenceRegistry, SchedulerHandle};
+use vk_textures::TextureRegistry;
+
+use crate::abi::ConsoleAbiEra;
+use crate::fence::FenceWaitHub;
+
+/// Default GPU timestamp frequency when no live Vulkan `timestampPeriod` is attached (100 MHz).
+pub const DEFAULT_TIMESTAMP_FREQUENCY_HZ: u64 = 100_000_000;
+
+/// Type-erased bridge to [`vk_present::FramePacer<C>`] allowing both production `SteadyClock`
+/// and deterministic test [`vk_present::ManualClock`] pacers.
+pub trait FramePacerBridge: Send + Sync {
+    fn set_frame_interval(&self, period_us: u32, latency: u32) -> PacerStatus;
+    fn schedule_frame_event(&self, event: FrameEventKind, offset_us: u32) -> PacerStatus;
+    fn wait_frame_event(
+        &self,
+        event: FrameEventKind,
+        timeout_ms: u32,
+        flags: FrameWaitFlags,
+    ) -> FrameWaitOutcome;
+    fn get_frame_statistics(&self, token: u64, mask: FrameStatMask) -> (bool, Vec<FrameStatistic>);
+    fn present_timing(&self, token: u64) -> PresentTiming;
+    fn commit_present_token(&self, token: u64, sync: PresentSync);
+    fn note_untokened_present(&self);
+    fn mark_device_lost(&self);
+}
+
+impl<C: Clock + 'static> FramePacerBridge for FramePacer<C> {
+    fn set_frame_interval(&self, period_us: u32, latency: u32) -> PacerStatus {
+        FramePacer::set_frame_interval(self, period_us, latency)
+    }
+
+    fn schedule_frame_event(&self, event: FrameEventKind, offset_us: u32) -> PacerStatus {
+        FramePacer::schedule_frame_event(self, event, offset_us)
+    }
+
+    fn wait_frame_event(
+        &self,
+        event: FrameEventKind,
+        timeout_ms: u32,
+        flags: FrameWaitFlags,
+    ) -> FrameWaitOutcome {
+        FramePacer::wait_frame_event(self, event, timeout_ms, flags)
+    }
+
+    fn get_frame_statistics(&self, token: u64, mask: FrameStatMask) -> (bool, Vec<FrameStatistic>) {
+        FramePacer::get_frame_statistics(self, token, mask)
+    }
+
+    fn present_timing(&self, token: u64) -> PresentTiming {
+        FramePacer::present_timing(self, token)
+    }
+
+    fn commit_present_token(&self, token: u64, sync: PresentSync) {
+        FramePacer::commit_present_token(self, token, sync)
+    }
+
+    fn note_untokened_present(&self) {
+        FramePacer::note_untokened_present(self)
+    }
+
+    fn mark_device_lost(&self) {
+        FramePacer::mark_device_lost(self)
+    }
+}
+
+/// Metadata recorded by `DeviceX` slots 74–75 (`RegisterPagePoolX` / `UnregisterPagePoolX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePoolRegistration {
+    pub handle: usize,
+    pub base_va: u64,
+    pub page_count: u32,
+}
+
+/// Record emitted whenever `QueueX::PresentX` runs (for compositor hooks and integration tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentEvent {
+    pub plane_count: u32,
+    pub primary_resource: Option<ResourceId>,
+    pub frame_token: u64,
+    pub sync: PresentSync,
+}
+
+/// CPU-side RTV / DSV descriptor table keyed by unified descriptor handle VA.
+///
+/// `OMSetRenderTargets`, `ClearRenderTargetView`, and `ClearDepthStencilView` look up
+/// descriptors here synchronously during command recording so subsequent guest mutations to
+/// CPU descriptor heaps cannot corrupt already-recorded command lists.
+#[derive(Default)]
+pub struct ViewDescriptorTable {
+    rtvs: FxHashMap<u64, RenderTargetView>,
+    dsvs: FxHashMap<u64, DepthStencilView>,
+}
+
+impl ViewDescriptorTable {
+    pub fn insert_rtv(&mut self, handle_va: u64, view: RenderTargetView) {
+        self.rtvs.insert(handle_va, view);
+    }
+
+    pub fn insert_dsv(&mut self, handle_va: u64, view: DepthStencilView) {
+        self.dsvs.insert(handle_va, view);
+    }
+
+    pub fn get_rtv(&self, handle_va: u64) -> Option<RenderTargetView> {
+        self.rtvs.get(&handle_va).copied()
+    }
+
+    pub fn get_dsv(&self, handle_va: u64) -> Option<DepthStencilView> {
+        self.dsvs.get(&handle_va).copied()
+    }
+
+    /// Copies a CPU RTV descriptor entry if present at `src_va` into `dst_va` (removing stale
+    /// `dst_va` if `src_va` is absent).
+    pub fn copy_rtv(&mut self, dst_va: u64, src_va: u64) {
+        if let Some(view) = self.rtvs.get(&src_va).copied() {
+            self.rtvs.insert(dst_va, view);
+        } else {
+            self.rtvs.remove(&dst_va);
+        }
+    }
+
+    /// Copies a CPU DSV descriptor entry if present at `src_va` into `dst_va` (removing stale
+    /// `dst_va` if `src_va` is absent).
+    pub fn copy_dsv(&mut self, dst_va: u64, src_va: u64) {
+        if let Some(view) = self.dsvs.get(&src_va).copied() {
+            self.dsvs.insert(dst_va, view);
+        } else {
+            self.dsvs.remove(&dst_va);
+        }
+    }
+}
+
+/// Construction configuration for [`DeviceState`] / `DeviceX`.
+pub struct DeviceRuntimeConfig {
+    pub abi_era: ConsoleAbiEra,
+    pub scheduler: Option<SchedulerHandle>,
+    pub fences: Option<Arc<FenceRegistry>>,
+    pub address_space: Option<Arc<AddressSpace>>,
+    pub frame_pacer: Option<Arc<dyn FramePacerBridge>>,
+    pub timestamp_frequency_hz: u64,
+    pub xmem_base: u64,
+    pub on_present: Option<Arc<dyn Fn(PresentEvent) + Send + Sync>>,
+    /// Optional portable OS-event signal callback invoked alongside Win32 `SetEvent` when an
+    /// asynchronous `ID3D12Fence::SetEventOnCompletion` handle fires (enables Linux testing).
+    pub on_event_signal: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+impl Default for DeviceRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            abi_era: ConsoleAbiEra::Newer,
+            scheduler: None,
+            fences: None,
+            address_space: None,
+            frame_pacer: None,
+            timestamp_frequency_hz: DEFAULT_TIMESTAMP_FREQUENCY_HZ,
+            xmem_base: vk_memory::VA_XMEM_START,
+            on_present: None,
+            on_event_signal: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WatcherControl {
+    stop: bool,
+    nudge_gen: u64,
+}
+
+struct WatcherSignal {
+    ctrl: Mutex<WatcherControl>,
+    cv: Condvar,
+}
+
+/// Shared runtime backing `DeviceX` and every child object it creates.
+pub struct DeviceState {
+    pub abi_era: ConsoleAbiEra,
+    pub scheduler: Option<SchedulerHandle>,
+    pub fences: Arc<FenceRegistry>,
+    pub address_space: Option<Arc<AddressSpace>>,
+    pub texture_registry: Mutex<TextureRegistry>,
+    pub frame_pacer: Arc<dyn FramePacerBridge>,
+    pub timestamp_frequency_hz: u64,
+    pub page_pools: Mutex<FxHashMap<usize, PagePoolRegistration>>,
+    pub views: Mutex<ViewDescriptorTable>,
+    pub on_present: Option<Arc<dyn Fn(PresentEvent) + Send + Sync>>,
+    pub on_event_signal: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    live_fences: Arc<Mutex<Vec<Weak<FenceWaitHub>>>>,
+    watcher_sig: Arc<WatcherSignal>,
+    watcher_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Synchronizes `GetDevice` COM identity lookup against primary `DeviceXObject` teardown.
+    pub(crate) owner_device_lock: Mutex<()>,
+    pub(crate) owner_device_raw: AtomicUsize,
+    next_resource_id: AtomicU64,
+    next_pso_id: AtomicU64,
+    next_fence_id: AtomicU64,
+    next_heap_id: AtomicU64,
+    next_cmd_sig_id: AtomicU64,
+    next_query_heap_id: AtomicU64,
+    next_page_pool_handle: AtomicUsize,
+    next_synthetic_va: AtomicU64,
+}
+
+impl DeviceState {
+    /// Builds a new [`DeviceState`] from `config`.
+    pub fn new(config: DeviceRuntimeConfig) -> Arc<Self> {
+        let fences = config
+            .fences
+            .unwrap_or_else(|| Arc::new(FenceRegistry::new()));
+        let frame_pacer = config
+            .frame_pacer
+            .unwrap_or_else(|| Arc::new(FramePacer::new_steady()));
+        Arc::new(Self {
+            abi_era: config.abi_era,
+            scheduler: config.scheduler,
+            fences,
+            address_space: config.address_space,
+            texture_registry: Mutex::new(TextureRegistry::new(config.xmem_base)),
+            frame_pacer,
+            timestamp_frequency_hz: config.timestamp_frequency_hz.max(1),
+            page_pools: Mutex::new(FxHashMap::default()),
+            views: Mutex::new(ViewDescriptorTable::default()),
+            on_present: config.on_present,
+            on_event_signal: config.on_event_signal,
+            live_fences: Arc::new(Mutex::new(Vec::new())),
+            watcher_sig: Arc::new(WatcherSignal {
+                ctrl: Mutex::new(WatcherControl::default()),
+                cv: Condvar::new(),
+            }),
+            watcher_thread: Mutex::new(None),
+            owner_device_lock: Mutex::new(()),
+            owner_device_raw: AtomicUsize::new(0),
+            next_resource_id: AtomicU64::new(1),
+            next_pso_id: AtomicU64::new(1),
+            next_fence_id: AtomicU64::new(1),
+            next_heap_id: AtomicU64::new(1),
+            next_cmd_sig_id: AtomicU64::new(1),
+            next_query_heap_id: AtomicU64::new(1),
+            next_page_pool_handle: AtomicUsize::new(1),
+            next_synthetic_va: AtomicU64::new(
+                VA_SYNTHETIC_TEX_START + u64::from(SYNTHETIC_TEX_KEY_ALIGN),
+            ),
+        })
+    }
+
+    /// Registers the primary `DeviceXObject` raw pointer so child `GetDevice` calls preserve COM
+    /// pointer identity without introducing a reference-count cycle.
+    pub(crate) fn register_owner_device(&self, raw_ptr: usize) {
+        let _guard = self.owner_device_lock.lock();
+        self.owner_device_raw.store(raw_ptr, Ordering::Release);
+    }
+
+    /// Clears the primary `DeviceXObject` pointer during `DeviceXInner::drop`.
+    pub(crate) fn clear_owner_device(&self) {
+        let _guard = self.owner_device_lock.lock();
+        self.owner_device_raw.store(0, Ordering::Release);
+    }
+
+    /// Allocates the next monotonic [`ResourceId`].
+    #[inline]
+    pub fn alloc_resource_id(&self) -> ResourceId {
+        ResourceId(self.next_resource_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`PipelineId`].
+    #[inline]
+    pub fn alloc_pipeline_id(&self) -> PipelineId {
+        PipelineId(self.next_pso_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`FenceId`].
+    #[inline]
+    pub fn alloc_fence_id(&self) -> FenceId {
+        FenceId(self.next_fence_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`DescriptorHeapId`].
+    #[inline]
+    pub fn alloc_heap_id(&self) -> DescriptorHeapId {
+        DescriptorHeapId(self.next_heap_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`CommandSignatureId`].
+    #[inline]
+    pub fn alloc_cmd_sig_id(&self) -> CommandSignatureId {
+        CommandSignatureId(self.next_cmd_sig_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`QueryHeapId`].
+    #[inline]
+    pub fn alloc_query_heap_id(&self) -> QueryHeapId {
+        QueryHeapId(self.next_query_heap_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next non-zero monotonic page-pool registration handle (DeviceX slot 74).
+    #[inline]
+    pub fn alloc_page_pool_handle(&self) -> usize {
+        loop {
+            let h = self.next_page_pool_handle.fetch_add(1, Ordering::Relaxed);
+            if h != 0 {
+                return h;
+            }
+        }
+    }
+
+    /// Allocates a unique synthetic committed-texture VA in `[4 GiB, 5 GiB)` (256 B aligned),
+    /// returning `None` if the synthetic VA range is exhausted (never reusing/colliding VAs).
+    pub fn alloc_synthetic_va(&self) -> Option<u64> {
+        let step = u64::from(SYNTHETIC_TEX_KEY_ALIGN);
+        let mut cur = self.next_synthetic_va.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(step)?;
+            if cur >= VA_SYNTHETIC_TEX_END {
+                return None;
+            }
+            match self.next_synthetic_va.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Registers a live [`FenceWaitHub`] weak reference so `mark_device_lost()` and the lazy
+    /// GPU fence watcher can wake all pending waiters without leaking fences.
+    pub(crate) fn register_live_fence(&self, hub: &Arc<FenceWaitHub>) {
+        let mut live = self.live_fences.lock();
+        live.retain(|w| w.strong_count() > 0);
+        live.push(Arc::downgrade(hub));
+    }
+
+    /// Ensures the single lazy per-device fence watcher thread is running and nudges it to poll
+    /// active asynchronous `SetEventOnCompletion` waiters.
+    pub(crate) fn nudge_fence_watcher(&self) {
+        if self.scheduler.is_none() {
+            return;
+        }
+        {
+            let mut slot = self.watcher_thread.lock();
+            if slot.is_none() {
+                let live_fences = Arc::clone(&self.live_fences);
+                let sig = Arc::clone(&self.watcher_sig);
+                let sched = self.scheduler.clone();
+                let fences = Arc::clone(&self.fences);
+                let on_event = self.on_event_signal.clone();
+                if let Ok(jh) = std::thread::Builder::new()
+                    .name("vk-d3d12x-fence-watch".to_owned())
+                    .spawn(move || {
+                        run_fence_watcher(live_fences, sig, sched, fences, on_event);
+                    })
+                {
+                    *slot = Some(jh);
+                }
+            }
+        }
+        let mut ctrl = self.watcher_sig.ctrl.lock();
+        ctrl.nudge_gen = ctrl.nudge_gen.wrapping_add(1);
+        self.watcher_sig.cv.notify_all();
+    }
+
+    /// Returns `true` if device loss has been latched on either the scheduler or fence registry.
+    pub fn is_device_lost(&self) -> bool {
+        self.fences.is_poisoned()
+            || self
+                .scheduler
+                .as_ref()
+                .is_some_and(SchedulerHandle::is_device_lost)
+    }
+
+    /// Poisons all fence slot-12 words to `u64::MAX`, wakes all pending fence waiters, and
+    /// notifies the frame pacer.
+    pub fn mark_device_lost(&self) {
+        self.fences.poison_all_device_lost();
+        let hubs: Vec<Arc<FenceWaitHub>> = {
+            let mut live = self.live_fences.lock();
+            live.retain(|w| w.strong_count() > 0);
+            live.iter().filter_map(Weak::upgrade).collect()
+        };
+        for hub in hubs {
+            hub.value_word
+                .store(FENCE_DEVICE_LOST_VALUE, Ordering::Release);
+            hub.notify_waiters(FENCE_DEVICE_LOST_VALUE, self.on_event_signal.as_deref());
+        }
+        self.frame_pacer.mark_device_lost();
+        let mut ctrl = self.watcher_sig.ctrl.lock();
+        ctrl.nudge_gen = ctrl.nudge_gen.wrapping_add(1);
+        self.watcher_sig.cv.notify_all();
+    }
+}
+
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        {
+            let mut ctrl = self.watcher_sig.ctrl.lock();
+            ctrl.stop = true;
+            self.watcher_sig.cv.notify_all();
+        }
+        if let Some(jh) = self.watcher_thread.lock().take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+fn run_fence_watcher(
+    live_fences: Arc<Mutex<Vec<Weak<FenceWaitHub>>>>,
+    sig: Arc<WatcherSignal>,
+    scheduler: Option<SchedulerHandle>,
+    fences: Arc<FenceRegistry>,
+    on_event_signal: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+) {
+    loop {
+        let hubs: Vec<Arc<FenceWaitHub>> = {
+            let mut list = live_fences.lock();
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        let lost = fences.is_poisoned()
+            || scheduler
+                .as_ref()
+                .is_some_and(SchedulerHandle::is_device_lost);
+        let mut any_pending = false;
+        for hub in &hubs {
+            let cur = if lost {
+                hub.value_word
+                    .store(FENCE_DEVICE_LOST_VALUE, Ordering::Release);
+                FENCE_DEVICE_LOST_VALUE
+            } else {
+                hub.value_word.load(Ordering::Acquire)
+            };
+            if hub.has_pending_waiters() {
+                hub.notify_waiters(cur, on_event_signal.as_deref());
+                if hub.has_pending_waiters() {
+                    any_pending = true;
+                }
+            }
+        }
+        let mut ctrl = sig.ctrl.lock();
+        if ctrl.stop {
+            break;
+        }
+        if any_pending {
+            let _ = sig.cv.wait_for(&mut ctrl, Duration::from_millis(1));
+        } else {
+            let gen_before = ctrl.nudge_gen;
+            while !ctrl.stop && ctrl.nudge_gen == gen_before {
+                sig.cv.wait(&mut ctrl);
+            }
+        }
+        if ctrl.stop {
+            break;
+        }
+    }
+}
+
+/// Converts a [`vk_present::PacerStatus`] into the matching Win32/D3D12 `HRESULT`.
+pub const fn pacer_status_to_hresult(status: PacerStatus) -> crate::types::HResult {
+    match status {
+        PacerStatus::Ok => crate::types::S_OK,
+        PacerStatus::TimedOutWithToken => crate::types::S_FALSE,
+        PacerStatus::Timeout => crate::types::HRESULT_WAIT_TIMEOUT,
+        PacerStatus::InvalidArg => crate::types::E_INVALIDARG,
+        PacerStatus::InvalidState => crate::types::HRESULT_INVALID_STATE,
+        PacerStatus::DeviceLost => crate::types::DXGI_ERROR_DEVICE_REMOVED,
+    }
+}

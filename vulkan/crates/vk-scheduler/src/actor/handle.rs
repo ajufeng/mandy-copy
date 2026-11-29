@@ -148,8 +148,33 @@ impl SchedulerHandle {
         list: Arc<RecordedCommandList>,
         touched_frames: SmallVec<[PhysFrameId; 8]>,
     ) -> Result<SmallVec<[SubmissionReceipt; 2]>, SchedulerError> {
-        let permit = self.acquire_credit()?;
         let role = QueueRole::from_command_list_type(list.list_type());
+        self.submit_recorded_list_with_snapshot(role, list, touched_frames, None)
+    }
+
+    /// Splits a [`RecordedCommandList`] along its `WaitValue` segments and enqueues the entire
+    /// list on `role` non-blockingly under a **single** pre-lock [`SubmitCreditPermit`].
+    ///
+    /// When `snapshot` is `Some`, it is attached to segment 0 and its embedded pre-lock permit
+    /// covers the entire multi-segment list without acquiring any additional credit (preventing
+    /// self-deadlock when `list.segments().len() > credit_capacity` with shared `SubmitCredits`).
+    /// When `snapshot` is `None`, acquires one pre-lock credit for the entire list.
+    pub fn submit_recorded_list_with_snapshot(
+        &self,
+        role: QueueRole,
+        list: Arc<RecordedCommandList>,
+        touched_frames: SmallVec<[PhysFrameId; 8]>,
+        mut snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<SmallVec<[SubmissionReceipt; 2]>, SchedulerError> {
+        let permit = if snapshot.is_some() {
+            if let Some(err) = self.shared.current_error() {
+                drop(snapshot);
+                return Err(err);
+            }
+            None
+        } else {
+            Some(self.acquire_credit()?)
+        };
         let mut receipts = SmallVec::new();
         let mut segments = SmallVec::new();
         for seg in list.segments() {
@@ -158,6 +183,7 @@ impl SchedulerHandle {
             work.entry_gate = seg.entry_wait.map(Into::into);
             work.writes = extract_segment_writes(&list, seg);
             work.recorded_list = Some(Arc::clone(&list));
+            work.snapshot = snapshot.take();
             let (reply, rx) = crossbeam_channel::bounded(1);
             receipts.push(SubmissionReceipt {
                 rx,
@@ -168,10 +194,15 @@ impl SchedulerHandle {
                 reply,
             });
         }
+        if segments.is_empty() {
+            drop(snapshot);
+            drop(permit);
+            return Ok(receipts);
+        }
         self.send_msg(SchedulerMsg::SubmitRecordedList {
             role,
             segments,
-            permit: Some(permit),
+            permit,
         })?;
         Ok(receipts)
     }
