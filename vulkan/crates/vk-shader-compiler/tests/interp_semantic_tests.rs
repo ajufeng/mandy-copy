@@ -697,3 +697,97 @@ fn interp_dpp16_mesh_ext_and_explicit_rejections() {
     let setpc_err = compile_program(&setpc_dec, &dpp_key).expect_err("unresolved s_setpc_b64 must reject");
     assert!(matches!(setpc_err, CompileError::InvalidCfg { .. }));
 }
+
+/// 9. Exact RDNA2 ISA semantics for `v_dot4_i32_i8` (wrapping, signed `clamp` saturation both ways,
+///    and VOP3P `op_sel:[0,1,0] op_sel_hi:[1,0,1]` 16-bit half-word selection) and `v_dot4_u32_u8`
+///    (wrapping, unsigned `clamp` saturation, and repeated accumulation), verified bit-for-bit
+///    against the `gfx1036` hardware words from `tests/semantic/fixtures/packed_dot4_{i8,u8}.asm`
+///    under BOTH native `OpSDot`/`OpUDot` and `integer_dot_fallback = true`.
+#[test]
+fn interp_packed_dot4_i8_and_u8_clamp_and_opsel_match_gfx1036() {
+    // Hardware VOP3P encoding of `v_dot4_i32_i8 v5, v6, v7, v8 op_sel:[0,1,0] op_sel_hi:[1,0,1]`:
+    // w0 = 0xCC165005 (opc=0x16, op_sel=0b010, op_sel_hi[2]=1, vdst=v5)
+    // w1 = 0x0C220F06 (op_sel_hi[1:0]=0b01, src2=v8(0x108), src1=v7(0x107), src0=v6(0x106))
+    let i8_asm = r#"
+        v_mov_b32 v1, 0x7f7f7f7f
+        v_mov_b32 v2, 0x7fffffff
+        v_dot4_i32_i8 v3, v1, v1, v2
+        v_dot4_i32_i8 v4, v1, v1, v2 clamp
+        v_mov_b32 v9, 0x80808080
+        v_mov_b32 v10, 0x80000000
+        v_dot4_i32_i8 v9, v9, v1, v10 clamp
+        v_mov_b32 v6, 0x04030201
+        v_mov_b32 v7, 0x08070605
+        v_mov_b32 v8, 0
+        .byte 0x05, 0x50, 0x16, 0xcc, 0x06, 0x0f, 0x22, 0x0c
+        v_cmp_eq_u32 vcc_lo, v0, 0
+        s_and_saveexec_b32 s4, vcc_lo
+        v_mov_b32 v11, 0
+        global_store_dword v11, v3, s[0:1] offset:0
+        global_store_dword v11, v4, s[0:1] offset:4
+        global_store_dword v11, v9, s[0:1] offset:8
+        global_store_dword v11, v5, s[0:1] offset:12
+        s_endpgm
+    "#;
+    let u8_asm = r#"
+        v_mov_b32 v1, 0x80ff0102
+        v_mov_b32 v2, 0x7f02ff03
+        v_mov_b32 v3, 5
+        v_dot4_u32_u8 v4, v1, v2, v3
+        v_mov_b32 v5, -1
+        v_dot4_u32_u8 v6, v5, v5, v5
+        v_dot4_u32_u8 v7, v5, v5, v5 clamp
+        v_mov_b32 v8, 0
+        v_dot4_u32_u8 v8, v1, v2, v8
+        v_dot4_u32_u8 v8, v1, v2, v8
+        v_cmp_eq_u32 vcc_lo, v0, 0
+        s_and_saveexec_b32 s4, vcc_lo
+        v_mov_b32 v9, 0
+        global_store_dword v9, v4, s[0:1] offset:0
+        global_store_dword v9, v6, s[0:1] offset:4
+        global_store_dword v9, v7, s[0:1] offset:8
+        global_store_dword v9, v8, s[0:1] offset:12
+        s_endpgm
+    "#;
+
+    let cases: &[(&str, &str, [u32; 4])] = &[
+        ("dot4_i8", i8_asm, [0x8000_FC03, 0x7FFF_FFFF, 0x8000_0000, 0x0000_003E]),
+        ("dot4_u8", u8_asm, [0x0000_4288, 0x0003_F803, 0xFFFF_FFFF, 0x0000_8506]),
+    ];
+
+    for &(tag, asm, expected) in cases {
+        let (_, dec) = decode_asm(asm, DecodeWave::Wave32);
+        for fallback in [false, true] {
+            let mut key = caps_cs(32).default_specialization_key(ShaderStage::Compute, WaveSize::Wave32);
+            key.integer_dot_fallback = fallback;
+            let compiled = compile_program(&dec, &key).expect("dot4 compile failed");
+            validate_spirv(&compiled.spirv, &format!("{tag}_fb_{fallback}"));
+            let out_addr: u64 = 0x8_0000_0000;
+            let mut pc = vec![0u8; 160];
+            put_u64(&mut pc, 0, out_addr);
+            let env = DispatchEnv::new()
+                .with_push_constants(pc)
+                .with_psb(out_addr, vec![0u8; 32]);
+            let res = run_compute(&compiled.spirv, &strict_cfg(32), &env).expect("dot4 interp");
+            let mem = &res.memory.psb_buffers[0];
+            let got = [
+                mem.read_u32(0).unwrap(),
+                mem.read_u32(4).unwrap(),
+                mem.read_u32(8).unwrap(),
+                mem.read_u32(12).unwrap(),
+            ];
+            assert_eq!(got, expected, "{tag} (fallback={fallback}) mismatch");
+        }
+    }
+
+    // Unsupported VOP3P `neg_lo` or non-default `op_sel[2]` on `v_dot4_i32_i8` must fail loudly.
+    let key = caps_cs(32).default_specialization_key(ShaderStage::Compute, WaveSize::Wave32);
+    for (bad_name, bad_asm) in [
+        ("neg_lo", ".byte 0x05, 0x40, 0x16, 0xcc, 0x06, 0x0f, 0x22, 0x3c\ns_endpgm\n"),
+        ("opsel_s2", ".byte 0x05, 0x60, 0x16, 0xcc, 0x06, 0x0f, 0x22, 0x1c\ns_endpgm\n"),
+    ] {
+        let (_, bad_dec) = decode_asm(bad_asm, DecodeWave::Wave32);
+        let err = compile_program(&bad_dec, &key).expect_err(bad_name);
+        assert!(matches!(err, CompileError::UnsupportedOpcode { .. }), "{bad_name}: {err:?}");
+    }
+}

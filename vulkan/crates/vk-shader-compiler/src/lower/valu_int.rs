@@ -1,6 +1,6 @@
 //! Integer, bitwise, bitfield, carry, and integer dot-product VALU lowering.
 
-use vk_rdna_decode::{MachineInst, Opcode};
+use vk_rdna_decode::{Encoding, MachineInst, Opcode};
 use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId};
 
 use super::LowerCtx;
@@ -522,8 +522,30 @@ pub(crate) fn try_lower_valu_int(
             ctx.write_op_u32(inst.dst, r);
         }
         Opcode::VDot4I32I8 | Opcode::VDot4cI32I8 => {
-            let a = read_s0(ctx);
-            let b = read_s1(ctx);
+            let mods = inst.valu_mods();
+            if inst.encoding == Encoding::Vop3p
+                && (mods.neg != 0
+                    || mods.abs != 0
+                    || (mods.op_sel & 4) != 0
+                    || (mods.op_sel_hi & 4) == 0)
+            {
+                return Err(CompileError::UnsupportedOpcode {
+                    pc: inst.pc,
+                    encoding: inst.encoding,
+                    opcode: inst.opcode,
+                });
+            }
+            let mut a = read_s0(ctx);
+            let mut b = read_s1(ctx);
+            if inst.encoding == Encoding::Vop3p {
+                a = dot4_select_halves(ctx, a, (mods.op_sel & 1) != 0, (mods.op_sel_hi & 1) != 0);
+                b = dot4_select_halves(
+                    ctx,
+                    b,
+                    ((mods.op_sel >> 1) & 1) != 0,
+                    ((mods.op_sel_hi >> 1) & 1) != 0,
+                );
+            }
             let c = if inst.opcode == Opcode::VDot4cI32I8 {
                 ctx.read_op_i32(inst.dst)
             } else {
@@ -544,12 +566,63 @@ pub(crate) fn try_lower_valu_int(
                     },
                 )
             };
-            let res = ctx.b.iadd(dot, c);
+            let mut res = ctx.b.iadd(dot, c);
+            if mods.clamp {
+                // `dot` is in [-65024, +65536] (always fits in i32), so signed overflow in `c + dot`
+                // occurs iff `c` and `dot` share a sign bit and `res` has the opposite sign bit.
+                let c_u = ctx.b.bitcast(u32_ty, c);
+                let dot_u = ctx.b.bitcast(u32_ty, dot);
+                let res_u = ctx.b.bitcast(u32_ty, res);
+                let same_x = ctx
+                    .b
+                    .emit_val(u32_ty, InstFlags::NONE, Op::BitwiseXor(c_u, dot_u));
+                let not_same = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::Not(same_x));
+                let diff_sum = ctx
+                    .b
+                    .emit_val(u32_ty, InstFlags::NONE, Op::BitwiseXor(c_u, res_u));
+                let ov_bits = ctx.b.bitwise_and(not_same, diff_sum);
+                let sign_mask = ctx.b.const_u32(0x8000_0000);
+                let ov_sign = ctx.b.bitwise_and(ov_bits, sign_mask);
+                let c0_u = ctx.b.const_u32(0);
+                let is_ov = ctx
+                    .b
+                    .emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(ov_sign, c0_u));
+                let c0_i = ctx.b.const_i32(0);
+                let c_neg = ctx
+                    .b
+                    .emit_val(bool_ty, InstFlags::NONE, Op::SLessThan(c, c0_i));
+                let sat_min = ctx.b.const_i32(i32::MIN);
+                let sat_max = ctx.b.const_i32(i32::MAX);
+                let sat = ctx.b.select(c_neg, sat_min, sat_max);
+                res = ctx.b.select(is_ov, sat, res);
+            }
             ctx.write_op_i32(inst.dst, res);
         }
         Opcode::VDot4U32U8 => {
-            let a = read_s0(ctx);
-            let b = read_s1(ctx);
+            let mods = inst.valu_mods();
+            if inst.encoding == Encoding::Vop3p
+                && (mods.neg != 0
+                    || mods.abs != 0
+                    || (mods.op_sel & 4) != 0
+                    || (mods.op_sel_hi & 4) == 0)
+            {
+                return Err(CompileError::UnsupportedOpcode {
+                    pc: inst.pc,
+                    encoding: inst.encoding,
+                    opcode: inst.opcode,
+                });
+            }
+            let mut a = read_s0(ctx);
+            let mut b = read_s1(ctx);
+            if inst.encoding == Encoding::Vop3p {
+                a = dot4_select_halves(ctx, a, (mods.op_sel & 1) != 0, (mods.op_sel_hi & 1) != 0);
+                b = dot4_select_halves(
+                    ctx,
+                    b,
+                    ((mods.op_sel >> 1) & 1) != 0,
+                    ((mods.op_sel_hi >> 1) & 1) != 0,
+                );
+            }
             let c = ctx.read_op_u32(inst.src[2]);
             let dot = if ctx.key.integer_dot_fallback {
                 let d_i = emit_dot4_fallback(ctx, a, b, false);
@@ -565,11 +638,61 @@ pub(crate) fn try_lower_valu_int(
                     },
                 )
             };
-            let res = ctx.b.iadd(dot, c);
+            let mut res = ctx.b.iadd(dot, c);
+            if mods.clamp {
+                // `dot` is in [0, 260100], so unsigned overflow in `c + dot` occurs iff `res < c`.
+                let is_ov = ctx.b.uless_than(res, c);
+                let c_max = ctx.b.const_u32(u32::MAX);
+                res = ctx.b.select(is_ov, c_max, res);
+            }
             ctx.write_op_u32(inst.dst, res);
         }
         _ => return Ok(false),
     }
 
     Ok(true)
+}
+
+/// Assembles a VOP3P `v_dot4_*` input dword from 16-bit halves selected by `op_sel` (`lo_half`)
+/// and `op_sel_hi` (`hi_half`); identity when `(!lo_half, hi_half)` (default `[0, 1]`).
+fn dot4_select_halves(
+    ctx: &mut LowerCtx<'_>,
+    x: ValueId,
+    lo_half: bool,
+    hi_half: bool,
+) -> ValueId {
+    if !lo_half && hi_half {
+        return x;
+    }
+    let u32_ty = ctx.b.ty_u32();
+    let c0 = ctx.b.const_u32(0);
+    let c16 = ctx.b.const_u32(16);
+    let lo = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::BitFieldUExtract {
+            base: x,
+            offset: if lo_half { c16 } else { c0 },
+            count: c16,
+        },
+    );
+    let hi = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::BitFieldUExtract {
+            base: x,
+            offset: if hi_half { c16 } else { c0 },
+            count: c16,
+        },
+    );
+    ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::BitFieldInsert {
+            base: lo,
+            insert: hi,
+            offset: c16,
+            count: c16,
+        },
+    )
 }

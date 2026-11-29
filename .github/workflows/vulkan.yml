@@ -1,0 +1,177 @@
+name: Vulkan Runtime (Rust)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "vulkan/**"
+      - "docs/shader_rust_divergences.toml"
+      - "scripts/run_rust_shader_parity.py"
+      - "scripts/run_rust_corpus_check.py"
+      - "scripts/check_no_game_data.py"
+      - "scripts/check_apt_key.py"
+      - "tests/semantic/fixtures/**"
+      - ".github/workflows/vulkan.yml"
+  pull_request:
+    paths:
+      - "vulkan/**"
+      - "docs/shader_rust_divergences.toml"
+      - "scripts/run_rust_shader_parity.py"
+      - "scripts/run_rust_corpus_check.py"
+      - "scripts/check_no_game_data.py"
+      - "scripts/check_apt_key.py"
+      - "tests/semantic/fixtures/**"
+      - ".github/workflows/vulkan.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Coalesce superseded pending pushes per branch without canceling an active main build.
+  group: vulkan-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  no-game-data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check no game data
+        run: python3 -I scripts/check_no_game_data.py
+
+  rust-vulkan-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Ensure Rust toolchain components
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            vulkan/target/
+          key: ${{ runner.os }}-vulkan-linux-${{ hashFiles('vulkan/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-vulkan-linux-
+      - name: Install llvm-mc (LLVM 21) and spirv-tools
+        shell: bash
+        run: |
+          # Verify apt.llvm.org's signing key fingerprint before trusting the repository.
+          key=$(mktemp)
+          curl -fsSL -o "$key" https://apt.llvm.org/llvm-snapshot.gpg.key
+          python3 -I scripts/check_apt_key.py "$key" 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg "$key"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-21 spirv-tools
+          LLVM_MC=/usr/lib/llvm-21/bin/llvm-mc
+          sudo ln -sf "$LLVM_MC" /usr/bin/llvm-mc
+          echo "LLVM_MC=$LLVM_MC" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          version_out=$("$LLVM_MC" --version)
+          printf '%s\n' "$version_out"
+          grep -q 'LLVM version 21\.' <<< "$version_out"
+          grep -q 'amdgcn' <<< "$version_out"
+          spirv-val --version
+      - name: Clippy (all workspace targets)
+        run: cargo clippy --manifest-path vulkan/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - name: Rustdoc (no warnings)
+        env:
+          # Allow pre-existing broken/private intra-doc links in untouched crates until a dedicated doc-link cleanup lands.
+          RUSTDOCFLAGS: "-D warnings -A rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links"
+        run: cargo doc --manifest-path vulkan/Cargo.toml --locked --workspace --no-deps
+      - name: CPU unit and integration tests (no GPU required)
+        env:
+          VK_ICD_FILENAMES: /nonexistent
+        shell: bash
+        run: |
+          cargo test --manifest-path vulkan/Cargo.toml --locked \
+            -p vk-rdna-decode \
+            -p vk-spv-ir \
+            -p vk-spv-emit \
+            -p vk-spv-interp \
+            -p vk-shader-compiler \
+            -p vk-memory \
+            -p vk-cmd-ir \
+            -p vk-os-pal \
+            -p vk-d3d12x \
+            -p vk-linux-loader \
+            -p vk-linux-hle \
+            -p vk-spv-cli
+          cargo test --manifest-path vulkan/Cargo.toml --locked --lib \
+            -p vk-backend \
+            -p vk-scheduler \
+            -p vk-pipelines \
+            -p vk-textures \
+            -p vk-present \
+            -p vk-replay \
+            -p vk-diag \
+            -p vk-hle-bridge
+          cargo test --manifest-path vulkan/Cargo.toml --locked --bins \
+            -p leonida-vk \
+            -p vk-bench
+          cargo run --manifest-path vulkan/Cargo.toml --locked -p vk-bench -- --quick --no-gpu
+      - name: Rust shader parity check (strict-stale)
+        shell: bash
+        run: |
+          python3 -m compileall -q scripts/run_rust_shader_parity.py scripts/run_rust_corpus_check.py
+          cargo build --manifest-path vulkan/Cargo.toml --locked --release -p vk-spv-cli
+          python3 -W error -I scripts/run_rust_shader_parity.py \
+            --check-divergences docs/shader_rust_divergences.toml \
+            --strict-stale
+
+  rust-vulkan-windows-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Rust Windows GNU target
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+          rustc --version
+      - name: Cache Cargo registry and Windows target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            vulkan/target/
+          key: ${{ runner.os }}-vulkan-win-gnu-${{ hashFiles('vulkan/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-vulkan-win-gnu-
+      - name: Cross-check workspace for x86_64-pc-windows-gnu
+        run: cargo check --manifest-path vulkan/Cargo.toml --locked --target x86_64-pc-windows-gnu --workspace

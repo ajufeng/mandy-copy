@@ -192,7 +192,7 @@ pub fn parse_listing(src: &str) -> Result<ParsedListing, AsmError> {
             None => trimmed,
         };
         if !code_part.is_empty() {
-            asm_lines.push(code_part.to_string());
+            asm_lines.push(normalize_asm_instruction(code_part));
         }
     }
 
@@ -200,6 +200,55 @@ pub fn parse_listing(src: &str) -> Result<ParsedListing, AsmError> {
         out.asm_text = asm_lines.join("\n") + "\n";
     }
     Ok(out)
+}
+
+/// Splits an optional leading label (`label: rest`) only when followed by whitespace or EOL.
+fn split_leading_label(line: &str) -> (Option<&str>, &str) {
+    if let Some(lbl) = extract_leading_label(line) {
+        let rest = &line.trim()[lbl.len()..];
+        if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return (Some(lbl), rest.trim());
+        }
+    }
+    (None, line.trim())
+}
+
+/// Desugars text-only RDNA2 assembly shorthands that have no distinct GFX10 hardware opcode
+/// (currently `v_dot4c_u32_u8[_e32|_e64] vdst, src0, src1 [mods]` -> `v_dot4_u32_u8 vdst, src0, src1, vdst [mods]`).
+fn normalize_asm_instruction(line: &str) -> String {
+    let (lbl, inst) = split_leading_label(line);
+    let Some(first_ws) = inst.find(|c: char| c.is_ascii_whitespace()) else {
+        return line.to_string();
+    };
+    let op = &inst[..first_ws];
+    if !matches!(
+        op.to_ascii_lowercase().as_str(),
+        "v_dot4c_u32_u8" | "v_dot4c_u32_u8_e32" | "v_dot4c_u32_u8_e64"
+    ) {
+        return line.to_string();
+    }
+    let operands = inst[first_ws..].trim();
+    let parts: Vec<&str> = operands.splitn(3, ',').map(str::trim).collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return line.to_string();
+    }
+    let (dst, src0) = (parts[0], parts[1]);
+    let (src1, mods) = match parts[2].find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (parts[2][..idx].trim(), parts[2][idx..].trim()),
+        None => (parts[2], ""),
+    };
+    if src1.contains(',') {
+        return line.to_string();
+    }
+    let rewritten = if mods.is_empty() {
+        format!("v_dot4_u32_u8 {dst}, {src0}, {src1}, {dst}")
+    } else {
+        format!("v_dot4_u32_u8 {dst}, {src0}, {src1}, {dst} {mods}")
+    };
+    match lbl {
+        Some(l) => format!("{l} {rewritten}"),
+        None => rewritten,
+    }
 }
 
 fn find_encoding_comment(line: &str) -> Option<usize> {
@@ -390,7 +439,129 @@ fn parse_mask(m: &str, line: &str) -> Result<u8, AsmError> {
     Ok(bits)
 }
 
-/// Cached `llvm-mc` assembler for RDNA2 (`gfx1013`) listings.
+/// Default RDNA2 dot-product `llvm-mc` feature flags enabled alongside `-mcpu=gfx1013` so
+/// GFX10.3 dot-product instructions assemble while preserving GFX10.1/gfx1013 legacy encodings.
+const DEFAULT_DOT_MATTRS: &[&str] = &[
+    "+dot1-insts", "+dot2-insts", "+dot5-insts", "+dot6-insts", "+dot7-insts", "+dot10-insts",
+];
+
+fn resolve_llvm_mc() -> String {
+    std::env::var("LLVM_MC")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "llvm-mc".to_string())
+}
+
+/// Parses a 3-element VOP3P modifier list `[b0,b1,b2]` (each `0` or `1`) into a 3-bit mask.
+fn parse_vop3p_bit3(raw: &str, line: &str) -> Result<u8, AsmError> {
+    let toks: Vec<&str> = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if toks.len() != 3 {
+        return Err(AsmError::BadDirective {
+            line: line.to_string(),
+            detail: format!("expected 3 bits in `{raw}`"),
+        });
+    }
+    let mut bits = 0u8;
+    for (i, &tok) in toks.iter().enumerate() {
+        match tok {
+            "0" => {}
+            "1" => bits |= 1u8 << i,
+            _ => {
+                return Err(AsmError::BadDirective {
+                    line: line.to_string(),
+                    detail: format!("invalid bit `{tok}` in `{raw}`"),
+                });
+            }
+        }
+    }
+    Ok(bits)
+}
+
+/// Strips explicit `op_sel:[...]` / `op_sel_hi:[...]` modifiers from `v_dot4_{i32_i8,u32_u8}`
+/// (LLVM's AMDGPU parser rejects them in text syntax despite VOP3P hardware support).
+fn extract_dot4_opsel(inst: &str) -> Result<Option<(String, u8, u8)>, AsmError> {
+    let Some(first_ws) = inst.find(|c: char| c.is_ascii_whitespace()) else {
+        return Ok(None);
+    };
+    let op = inst[..first_ws].to_ascii_lowercase();
+    if !matches!(
+        op.as_str(),
+        "v_dot4_i32_i8" | "v_dot4_i32_i8_e64" | "v_dot4_u32_u8" | "v_dot4_u32_u8_e64"
+    ) {
+        return Ok(None);
+    }
+    let lower = inst.to_ascii_lowercase();
+    if !lower.contains("op_sel:") && !lower.contains("op_sel_hi:") {
+        return Ok(None);
+    }
+    let (mut op_sel, mut op_sel_hi) = (0b000u8, 0b111u8);
+    let mut stripped = String::with_capacity(inst.len());
+    let mut pos = 0usize;
+    while pos < inst.len() {
+        let rem_lc = &lower[pos..];
+        let matched = if rem_lc.starts_with("op_sel_hi:") {
+            Some((true, "op_sel_hi:".len()))
+        } else if rem_lc.starts_with("op_sel:") {
+            Some((false, "op_sel:".len()))
+        } else {
+            None
+        };
+        if let Some((is_hi, key_len)) = matched {
+            let val_start = pos + key_len;
+            let Some(rel_close) = inst[val_start..].find(']') else {
+                return Err(AsmError::BadDirective {
+                    line: inst.to_string(),
+                    detail: "unterminated op_sel bracket".to_string(),
+                });
+            };
+            let val_end = val_start + rel_close + 1;
+            let bits = parse_vop3p_bit3(&inst[val_start..val_end], inst)?;
+            if is_hi { op_sel_hi = bits; } else { op_sel = bits; }
+            pos = val_end;
+            continue;
+        }
+        let ch = inst[pos..].chars().next().unwrap();
+        stripped.push(ch);
+        pos += ch.len_utf8();
+    }
+    Ok(Some((stripped.trim().to_string(), op_sel, op_sel_hi)))
+}
+
+/// Patches VOP3P `op_sel` (`w0[13:11]`) and `op_sel_hi` (`w1[28:27]` + `w0[14]`) bits into an
+/// assembled 8-byte (or 12-byte with literal) RDNA2 VOP3P instruction.
+fn patch_vop3p_opsel_bytes(bytes: &mut [u8], op_sel: u8, op_sel_hi: u8) -> Result<(), AsmError> {
+    if bytes.len() != 8 && bytes.len() != 12 {
+        return Err(AsmError::AssembleFailed(format!(
+            "expected 8- or 12-byte VOP3P encoding for v_dot4 op_sel patch, got {} bytes",
+            bytes.len()
+        )));
+    }
+    let w0 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let w1 = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if (w0 >> 23) != 0x198 {
+        return Err(AsmError::AssembleFailed(format!(
+            "unexpected non-VOP3P word0 0x{w0:08x} for v_dot4 op_sel patch"
+        )));
+    }
+    let op_sel_bits = u32::from(op_sel & 0x7);
+    let op_sel_hi_01 = u32::from(op_sel_hi & 0x3);
+    let op_sel_hi_2 = u32::from((op_sel_hi >> 2) & 0x1);
+    let patched_w0 = (w0 & !((0x7 << 11) | (0x1 << 14))) | (op_sel_bits << 11) | (op_sel_hi_2 << 14);
+    let patched_w1 = (w1 & !(0x3 << 27)) | (op_sel_hi_01 << 27);
+    bytes[0..4].copy_from_slice(&patched_w0.to_le_bytes());
+    bytes[4..8].copy_from_slice(&patched_w1.to_le_bytes());
+    Ok(())
+}
+
+/// Cached `llvm-mc` assembler for RDNA2 (`gfx1013` + dot-product mattrs) listings.
 #[derive(Default)]
 pub struct CachedAssembler {
     cache: HashMap<(String, String), Vec<u8>>,
@@ -413,11 +584,49 @@ impl CachedAssembler {
                 WaveSize::Wave64 => "+wavefrontsize64".to_string(),
             });
         }
+        for &feat in DEFAULT_DOT_MATTRS {
+            let bare = feat.trim_start_matches(['+', '-']);
+            if !mattr_parts
+                .iter()
+                .any(|m| m.trim_start_matches(['+', '-']).eq_ignore_ascii_case(bare))
+            {
+                mattr_parts.push(feat.to_string());
+            }
+        }
         if listing.asm_text.is_empty() {
             return Ok(Vec::new());
         }
         let mattr_str = mattr_parts.join(",");
-        self.assemble_text(&listing.asm_text, &mattr_str)
+        let effective_asm = self.lower_dot4_opsel_lines(&listing.asm_text, &mattr_str)?;
+        self.assemble_text(&effective_asm, &mattr_str)
+    }
+
+    /// Lowers any `v_dot4_{i32_i8,u32_u8}` lines with explicit `op_sel`/`op_sel_hi` into patched
+    /// inline `.byte` directives so single-pass assembly resolves labels across them cleanly.
+    fn lower_dot4_opsel_lines(&mut self, text: &str, mattr: &str) -> Result<String, AsmError> {
+        if !text.to_ascii_lowercase().contains("v_dot4_") {
+            return Ok(text.to_string());
+        }
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut modified = false;
+        for line in text.lines() {
+            let (lbl, inst) = split_leading_label(line);
+            if let Some((stripped, op_sel, op_sel_hi)) = extract_dot4_opsel(inst)? {
+                let mut raw = self.assemble_text(&format!("{stripped}\n"), mattr)?;
+                patch_vop3p_opsel_bytes(&mut raw, op_sel, op_sel_hi)?;
+                if let Some(l) = lbl {
+                    out_lines.push(l.to_string());
+                }
+                out_lines.push(format_dot_byte(&raw));
+                modified = true;
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        if !modified {
+            return Ok(text.to_string());
+        }
+        Ok(out_lines.join("\n") + "\n")
     }
 
     /// Assembles raw text with `llvm-mc -mcpu=gfx1013 -filetype=obj` and caches by `(mattr, text)`.
@@ -426,7 +635,7 @@ impl CachedAssembler {
         if let Some(hit) = self.cache.get(&key) {
             return Ok(hit.clone());
         }
-        let mut child = Command::new("llvm-mc")
+        let mut child = Command::new(resolve_llvm_mc())
             .args([
                 "-triple=amdgcn",
                 "-mcpu=gfx1013",
@@ -490,15 +699,13 @@ pub fn extract_elf64_text(obj: &[u8]) -> Result<Vec<u8>, AsmError> {
         return Err(AsmError::TruncatedElf("section header table"));
     }
 
+    let read_u64 = |off: usize, ctx: &'static str| -> Result<usize, AsmError> {
+        usize::try_from(u64::from_le_bytes(obj[off..off + 8].try_into().unwrap()))
+            .map_err(|_| AsmError::TruncatedElf(ctx))
+    };
     let str_hdr = shoff + shstrndx * shentsize;
-    let str_off = usize::try_from(u64::from_le_bytes(
-        obj[str_hdr + 24..str_hdr + 32].try_into().unwrap(),
-    ))
-    .map_err(|_| AsmError::TruncatedElf("shstrtab offset overflow"))?;
-    let str_sz = usize::try_from(u64::from_le_bytes(
-        obj[str_hdr + 32..str_hdr + 40].try_into().unwrap(),
-    ))
-    .map_err(|_| AsmError::TruncatedElf("shstrtab size overflow"))?;
+    let str_off = read_u64(str_hdr + 24, "shstrtab offset overflow")?;
+    let str_sz = read_u64(str_hdr + 32, "shstrtab size overflow")?;
     let str_end = str_off
         .checked_add(str_sz)
         .ok_or(AsmError::TruncatedElf("shstrtab end overflow"))?;
@@ -518,10 +725,8 @@ pub fn extract_elf64_text(obj: &[u8]) -> Result<Vec<u8>, AsmError> {
             .position(|&b| b == 0)
             .map_or(shstr.len(), |p| name_off + p);
         if &shstr[name_off..end] == b".text" {
-            let off = usize::try_from(u64::from_le_bytes(obj[h + 24..h + 32].try_into().unwrap()))
-                .map_err(|_| AsmError::TruncatedElf(".text offset overflow"))?;
-            let sz = usize::try_from(u64::from_le_bytes(obj[h + 32..h + 40].try_into().unwrap()))
-                .map_err(|_| AsmError::TruncatedElf(".text size overflow"))?;
+            let off = read_u64(h + 24, ".text offset overflow")?;
+            let sz = read_u64(h + 32, ".text size overflow")?;
             let text_end = off
                 .checked_add(sz)
                 .ok_or(AsmError::TruncatedElf(".text end overflow"))?;
@@ -557,21 +762,35 @@ pub fn spirv_to_base64(words: &[u32]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64[((n >> 18) & 63) as usize] as char);
         out.push(B64[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[(n & 63) as usize] as char
-        } else {
-            '='
-        });
+        out.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot4c_u32_u8_desugars_and_opsel_patches_vop3p() {
+        assert_eq!(normalize_asm_instruction("v_dot4c_u32_u8 v7, v0, v1"), "v_dot4_u32_u8 v7, v0, v1, v7");
+        assert_eq!(
+            normalize_asm_instruction(".L0: v_dot4c_u32_u8_e64 v7, v0, v1 op_sel:[0,1,0] clamp"),
+            ".L0: v_dot4_u32_u8 v7, v0, v1, v7 op_sel:[0,1,0] clamp"
+        );
+        for op in ["v_dot4_i32_i8", "v_dot4_i32_i8_e64", "v_dot4_u32_u8_e64"] {
+            let line = format!("{op} v5, v6, v7, v8 op_sel:[0,1,0] op_sel_hi:[1,0,1]");
+            let (s, sel, sel_hi) = extract_dot4_opsel(&line).unwrap().unwrap();
+            assert_eq!((s, sel, sel_hi), (format!("{op} v5, v6, v7, v8"), 0b010, 0b101));
+        }
+        let mut raw = [0x05u8, 0x40, 0x16, 0xcc, 0x06, 0x0f, 0x22, 0x1c];
+        patch_vop3p_opsel_bytes(&mut raw, 0b010, 0b101).unwrap();
+        assert_eq!(raw, [0x05, 0x50, 0x16, 0xcc, 0x06, 0x0f, 0x22, 0x0c]);
+    }
 }
