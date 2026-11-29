@@ -1,2 +1,34 @@
-//! End-to-end Vulkan runtime integration bridge wiring `vk-d3d12x`, `vk-scheduler`,
-//! `vk-replay`, `vk-pipelines`, `vk-textures`, `vk-memory`, `vk-present`, and `vk-os-pal`.
+//! `vk-hle-bridge`: End-to-end Vulkan runtime integration bridge wiring `vk-d3d12x`,
+//! `vk-scheduler`, `vk-replay`, `vk-pipelines`, `vk-textures`, `vk-memory`, `vk-present`,
+//! `vk-shader-compiler`, and `vk-os-pal`.
+//!
+//! Zero PCI vendor IDs or vendor names appear in `src/`, and Linux presentation is strictly
+//! headless or Wayland-native.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(unused_must_use)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+pub mod aot_warmer;
+pub mod compile_gate_adapter;
+pub mod error;
+mod present_bridge;
+pub mod probe;
+pub mod runtime_host;
+pub mod submitter;
+mod submitter_helpers;
+
+pub use aot_warmer::{AotManifestEntry, AotPipelineManifest, AotPipelineWarmer, AotWarmConfig, WarmReport};
+pub use compile_gate_adapter::{PipelineSubmitGate, ResolvedPipeline, SubmitGateStats};
+pub use error::BridgeError;
+pub use probe::{
+    PlatformProbeReport, ProbeReport, QueuePlanReport, QueueSlotReport, SelfTestReport,
+    VulkanProbeReport, probe_system, run_headless_self_test, synthetic_rdna2_store_lanes_kernel,
+};
+pub use runtime_host::{
+    DEFAULT_RUNTIME_MAX_FRAMES, DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES, RuntimeConfig,
+    VulkanRuntimeHost,
+};
+pub use submitter::{
+    LiveVulkanSubmitter, OwnedRenderTexture, PresentSourceInfo, SubmitSegmentOutcome,
+};
