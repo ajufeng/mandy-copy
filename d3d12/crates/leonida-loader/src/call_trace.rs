@@ -35,8 +35,9 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Wdk::System::Threading::NtQueryInformationThread;
@@ -311,6 +312,9 @@ pub fn classify(module: &str, function: &str) -> Decision {
 
 /// The common stub: entry stub 0x000..0x082, wrap stub 0x090..0x19a, `enter` pointer at 0x1a0, `leave` pointer at
 /// 0x1a8, UNWIND_INFO at 0x1b0 and 0x1b8, RUNTIME_FUNCTION[2] at 0x1c0 (relative to the blob start).
+/// One byte differs from the assembled source: the entry function's EndAddress (0x1c4) is 0x7F, not 0x82, so the
+/// final `jmp [r10]` (0x7F) is outside any unwind range, where the unwinder's leaf rule reads the return address
+/// at RSP (it does not recognise that jump as an epilogue). The instruction bytes are untouched.
 #[rustfmt::skip]
 const BLOB: [u8; 0x1d8] = [
     0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24,
@@ -341,7 +345,7 @@ const BLOB: [u8; 0x1d8] = [
     0x00, 0x00, 0x48, 0x81, 0xC4, 0x38, 0x01, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x01, 0x07, 0x02, 0x00, 0x07, 0x01, 0x13, 0x00, 0x01, 0x07, 0x02, 0x00, 0x07, 0x01, 0x27, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x7F, 0x00, 0x00, 0x00, 0xB0, 0x01, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00,
     0x9A, 0x01, 0x00, 0x00, 0xB8, 0x01, 0x00, 0x00,
 ];
 const WRAP_AT: usize = 0x090;
@@ -675,6 +679,8 @@ struct Writer {
     cap: u64,
     seq: u64,
     title_bound: Vec<String>,
+    /// The drop count the last `# dropped` line said.
+    dropped_written: u64,
 }
 // SAFETY: the raw view pointer and the file handle are used under the mutex only.
 unsafe impl Send for Writer {}
@@ -719,6 +725,7 @@ impl Writer {
             cap,
             seq: 0,
             title_bound: Vec::new(),
+            dropped_written: 0,
         };
         w.view = w.map(0)?;
         Ok(w)
@@ -800,6 +807,49 @@ impl Writer {
     }
 }
 
+impl Writer {
+    /// Says how many records were dropped for want of the lock, if that changed since the last time.
+    fn note_drops(&mut self) {
+        let dropped = DROPPED.load(Ordering::Relaxed);
+        if dropped == self.dropped_written {
+            return;
+        }
+        let mut b = Buf::new();
+        b.s(b"# dropped ");
+        b.dec(dropped);
+        b.c(b'\n');
+        if self.line(b.bytes()) {
+            self.dropped_written = dropped;
+        }
+    }
+}
+
+/// Records given up on because the writer lock was not free within [`LOCK_WAIT_MS`] (a thread suspended inside a
+/// record function by the title, for instance).
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// How long a record waits for the lock, in milliseconds (a static only so that the tests, whose threads share one
+/// busy trace on a loaded machine, can lengthen it).
+static LOCK_WAIT_MS: AtomicU64 = AtomicU64::new(10);
+
+/// The writer, waiting at most [`LOCK_WAIT_MS`] for it: a title may suspend a thread that holds the lock, and
+/// suspending (SuspendThread, GetThreadContext) goes through wrapped imports itself. `None` counts a drop.
+fn lock_bounded() -> Option<MutexGuard<'static, Option<Writer>>> {
+    let mut since: Option<Instant> = None;
+    loop {
+        match WRITER.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let wait = Duration::from_millis(LOCK_WAIT_MS.load(Ordering::Relaxed));
+        if since.get_or_insert_with(Instant::now).elapsed() >= wait {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// Whether records are still being written (false at the cap or on a write failure).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
@@ -858,7 +908,9 @@ pub fn note_title_bound(dll: &str) {
         return;
     }
     let lower = dll.to_ascii_lowercase();
-    let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut guard) = lock_bounded() else {
+        return;
+    };
     let Some(w) = guard.as_mut() else { return };
     if !enabled() || w.title_bound.contains(&lower) {
         return;
@@ -939,18 +991,22 @@ fn record_call(site: &Site, ret: usize) -> u64 {
     let mut caller = Buf::new();
     caller.address(ret);
     // The thread's first traced call writes its `T` line first (start and creation time found outside the lock).
-    let first = if RECORDED.with(|r| r.replace(true)) {
+    // The flag is set once the line is written: a record dropped for want of the lock leaves it for the next try.
+    let first = if RECORDED.with(Cell::get) {
         None
     } else {
         let mut start = Buf::new();
         thread_start(&mut start);
         Some((start, thread_created()))
     };
-    let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut guard) = lock_bounded() else {
+        return 0;
+    };
     let Some(w) = guard.as_mut() else { return 0 };
     if !enabled() {
         return 0;
     }
+    w.note_drops();
     if let Some((start, created)) = first {
         let mut b = Buf::new();
         b.dec(w.seq + 1);
@@ -965,6 +1021,7 @@ fn record_call(site: &Site, ret: usize) -> u64 {
             return 0;
         }
         w.seq += 1;
+        RECORDED.with(|r| r.set(true));
     }
     let seq = w.seq + 1;
     let mut b = Buf::new();
@@ -1009,11 +1066,14 @@ fn record_return(site: &Site, call_seq: u64, rax: u64) {
             }
         }
     }
-    let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut guard) = lock_bounded() else {
+        return;
+    };
     let Some(w) = guard.as_mut() else { return };
     if !enabled() {
         return;
     }
+    w.note_drops();
     let seq = w.seq + 1;
     let mut b = Buf::new();
     b.dec(seq);

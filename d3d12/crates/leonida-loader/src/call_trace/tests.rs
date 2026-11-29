@@ -12,13 +12,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 
 use super::*;
-use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    RtlCaptureStackBackTrace, RtlLookupFunctionEntry,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 
-/// FNV-1a 64 of `tools/call_trace_rules.def` (199 rules): the C++ side must compute the same.
-const RULES_HASH: u64 = 0xd22d_bdf1_c9e5_7073;
-const RULES_COUNT: usize = 199;
+/// FNV-1a 64 of `tools/call_trace_rules.def` (205 rules): the C++ side must compute the same.
+const RULES_HASH: u64 = 0x873c_d3bb_78a7_0bc5;
+const RULES_COUNT: usize = 205;
 
 // ---------------------------------------------------------------------------------------------------------
 // The blob against its assembler source (the `global_asm!` block of the harness that tested the bytes)
@@ -128,7 +130,11 @@ fn the_blob_is_its_assembler_source() {
         )
     };
     assert_eq!(assembled.len(), BLOB.len());
-    assert_eq!(assembled, &BLOB[..]);
+    // The one byte that differs: the entry function's EndAddress (0x1c4), 0x7F in the blob, 0x82 assembled.
+    let mut expected = assembled.to_vec();
+    assert_eq!(expected[RUNTIME_FUNCTIONS_AT + 4], 0x82);
+    expected[RUNTIME_FUNCTIONS_AT + 4] = 0x7F;
+    assert_eq!(expected, &BLOB[..]);
     assert_eq!(BLOB.len(), 0x1d8);
 }
 
@@ -143,7 +149,7 @@ fn the_blob_has_the_documented_offsets() {
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(table, [0, 0x82, 0x1b0, 0x90, 0x19a, 0x1b8]);
+    assert_eq!(table, [0, 0x7f, 0x1b0, 0x90, 0x19a, 0x1b8]);
     assert_eq!(WRAP_AT, 0x90);
     // The stubs read the site's target at offset 0.
     assert_eq!(std::mem::offset_of!(Site, target), 0);
@@ -295,17 +301,20 @@ fn is_comment(line: &str) -> bool {
     l == "truncated"
         || l.strip_prefix("title-bound ")
             .is_some_and(|d| !d.is_empty() && !d.contains(' '))
+        || l.strip_prefix("dropped ").is_some_and(is_dec)
         || l.strip_prefix("leonida-call-trace 1 stack=leonida-hle rules=")
             .is_some_and(|h| is_hex_after(h, "", Some(16)))
         || l.strip_prefix("leonida-call-trace 1 stack=gta6rt rules=")
             .is_some()
 }
 
-/// The complete lines of a trace file: trailing NULs stripped, a partial last line dropped.
+/// The complete lines of a trace file: cut at the first NUL (the unwritten end; a read of a file that is being
+/// written can also show a gap of NULs mid-file when it copies a page before its last line is written and the next
+/// page after, and everything before the first NUL is whole), a partial last line dropped.
 fn file_lines(path: &std::path::Path) -> Vec<String> {
     let mut bytes = std::fs::read(path).unwrap();
-    while bytes.last() == Some(&0) {
-        bytes.pop();
+    if let Some(end) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(end);
     }
     if bytes.last().is_some_and(|&b| b != b'\n') {
         let cut = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -375,16 +384,16 @@ fn trace_path() -> &'static std::path::Path {
 fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // Not the production 10 ms: these tests share one trace and must not lose a record to a slow machine.
+        LOCK_WAIT_MS.store(10_000, Ordering::Relaxed);
         open(trace_path(), 4096 << 20, true).unwrap();
         let (base, size) = exe_range();
         add_module("game", base, size);
     });
 }
 
-/// The process-wide trace as it is now. Read with the writer's lock held: a read that races a writer can copy
-/// a page before its last line is written and the next page after, which shows as a gap of NULs mid-file.
+/// The process-wide trace as it is now. Not read with the writer's lock held: a record waits only 10 ms for it.
 fn global_lines() -> Vec<String> {
-    let _writers_wait = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     file_lines(trace_path())
 }
 
@@ -1310,6 +1319,111 @@ fn an_unusable_rules_text_is_an_error() {
     assert!(build_rules("CT_HR_MOD(\"a\")").is_err());
     assert!(build_rules("CT_NOPE(\"a\")").is_err());
     assert!(build_rules(RULES).is_ok());
+}
+
+/// The unwinder does not take the entry stub's final `jmp [r10]` for an epilogue: the function range ends before
+/// it, so a walk of a thread stopped there uses the leaf rule (the return address is at RSP).
+#[test]
+fn the_entry_stub_s_unwind_range_ends_before_its_jump() {
+    init();
+    let stub = COMMON.load(Ordering::SeqCst);
+    let lookup = |at: usize| {
+        let mut image = 0u64;
+        // SAFETY: a lookup of an address of ours; no history table.
+        unsafe { RtlLookupFunctionEntry(at as u64, &mut image, std::ptr::null_mut()) }
+    };
+    assert!(
+        lookup(stub + 0x7F).is_null(),
+        "the jump is outside the range"
+    );
+    let entry = lookup(stub + 0x7E);
+    assert!(
+        !entry.is_null(),
+        "the instruction before it is the entry function"
+    );
+    // SAFETY: a non-null entry points at the table written by `install_common`.
+    let (begin, end) = unsafe { ((*entry).BeginAddress, (*entry).EndAddress) };
+    assert_eq!((begin, end), (0, 0x7F));
+    // The wrap stub is unchanged.
+    assert!(!lookup(stub + WRAP_AT).is_null());
+}
+
+/// A thread of the title may be suspended inside a record function with the writer lock held. In a process of its
+/// own, the lock is held from the test: the record of another thread is given up within a few milliseconds, and
+/// the next record that gets the lock says so.
+#[test]
+fn child_drop() {
+    if !in_child("drop") {
+        return;
+    }
+    assert!(open_from_env().unwrap());
+    let (base, size) = exe_range();
+    add_module("game", base, size);
+    let f = wrap(
+        addr(bump as extern "system" fn(u64) -> u64),
+        "ct_drop.dll",
+        "bump",
+        Bind::Hle,
+    );
+    seal().unwrap();
+    let call = move |x: u64| {
+        // SAFETY: a thunk of `bump`.
+        let g: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(f) };
+        g(x)
+    };
+    let held = WRITER.lock().unwrap();
+    let started = Instant::now();
+    let other = std::thread::spawn(move || call(5)).join().unwrap();
+    let waited = started.elapsed();
+    assert_eq!(other, 6, "the call itself goes on");
+    assert!(
+        waited < Duration::from_millis(500),
+        "gave up after {waited:?}"
+    );
+    assert!(
+        waited >= Duration::from_millis(5),
+        "tried for a while: {waited:?}"
+    );
+    assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    drop(held);
+    assert_eq!(call(7), 8);
+    println!("child_drop-reached-the-end");
+}
+
+#[test]
+fn a_held_writer_lock_costs_a_record_not_a_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drop.trace");
+    let out = child("drop", &[(ENV_PATH, &path)], None);
+    ran(&out, "drop");
+    let lines = file_lines(&path);
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with('#'))
+            .all(|l| is_comment(l))
+    );
+    let dropped = lines
+        .iter()
+        .position(|l| l == "# dropped 1")
+        .expect("the drop is reported");
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("# dropped")).count(),
+        1
+    );
+    let recs = records_of(&lines);
+    let calls = calls_in(&recs, "ct_drop.dll!bump");
+    assert_eq!(
+        calls.len(),
+        1,
+        "the dropped call has no record, the later one does"
+    );
+    // The report comes before the record that took the lock.
+    let first_record = lines.iter().position(|l| !l.starts_with('#')).unwrap();
+    assert!(dropped < first_record);
+    assert!(calls[0].r.is_some());
+    // That thread had no T line yet (its first record was dropped): the line comes with the next one.
+    assert_eq!(recs.iter().filter(|r| r.kind == 'T').count(), 1);
 }
 
 #[test]
