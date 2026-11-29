@@ -250,12 +250,15 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
     shims/xapu_queue.cpp
     shims/xapu_chad.cpp
     shims/dstorage.cpp
+    shims/appnotify.cpp
   )
   # These sources use __try to handle access violations. MSVC always catches them; clang-cl needs asynchronous
   # exceptions (as for tiny_dll below). A source file property also applies to dstorage_test.
   set_source_files_properties(shims/dstorage.cpp src/thread_stacks.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
   add_dependencies(gta6rt gta6rt_tls_host bcpack_history_train)
+  add_executable(gta6rt_crash_monitor ../scripts/windows-boot/crash_monitor.cpp)
+  target_link_libraries(gta6rt_crash_monitor PRIVATE dbghelp)
   target_compile_definitions(gta6rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
   target_compile_options(gta6rt PRIVATE /W4 /permissive- /utf-8)
   # Static shim tables register themselves at startup; keep the linker from dropping their objects.
@@ -653,6 +656,17 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(console_registry_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(console_registry_test PRIVATE /OPT:NOREF)
 
+  # PSM app-notification and WER file registration shims, driven through rt::shims::find.
+  add_executable(appnotify_test
+    test/appnotify_test.cpp
+    shims/appnotify.cpp
+    shims/registry.cpp
+  )
+  target_include_directories(appnotify_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_compile_definitions(appnotify_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(appnotify_test PRIVATE /W4 /permissive- /utf-8)
+  target_link_options(appnotify_test PRIVATE /OPT:NOREF)
+
   # Synthetic tests for the atomic API reference lifecycle.
   add_executable(api_ref_state_test test/api_ref_state_test.cpp)
   target_include_directories(api_ref_state_test PRIVATE
@@ -845,6 +859,13 @@ include(CTest)
 # LEONIDA_TRANSLATOR_DEPS: what the rules that run test/shaders/build.py depend on besides their .asm files.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator_deps.cmake")
 if(BUILD_TESTING)
+  if(TARGET gta6rt_crash_monitor AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(windows_crash_fixture test/windows_crash_fixture.cpp)
+    target_compile_options(windows_crash_fixture PRIVATE /Od /EHa)
+    add_test(NAME windows_crash_monitor COMMAND "${Python3_EXECUTABLE}" -I
+      "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/windows-boot/test_crash_monitor.py"
+      $<TARGET_FILE:gta6rt_crash_monitor> $<TARGET_FILE:windows_crash_fixture>)
+  endif()
   add_executable(gfx10_tiling_test test/gfx10_tiling_test.cpp)
   add_test(NAME gfx10_tiling COMMAND gfx10_tiling_test)
 
@@ -1613,6 +1634,11 @@ if(BUILD_TESTING)
   endif()
   add_executable(command_list_test test/command_list_test.cpp)
   add_test(NAME command_list COMMAND command_list_test)
+  add_executable(gpu_label_memory_test test/gpu_label_memory_test.cpp)
+  if(WIN32 AND MSVC)
+    target_compile_options(gpu_label_memory_test PRIVATE /W4 /permissive- /utf-8)
+  endif()
+  add_test(NAME gpu_label_memory COMMAND gpu_label_memory_test)
   # Which SPIR-V modules declare a storage image or buffer they may write (src/spirv_stores.h), on hand-built words.
   add_executable(spirv_stores_test test/spirv_stores_test.cpp)
   add_test(NAME spirv_stores COMMAND spirv_stores_test)
@@ -1848,6 +1874,9 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET console_registry_test)
     add_test(NAME console_registry COMMAND console_registry_test)
+  endif()
+  if(WIN32 AND TARGET appnotify_test)
+    add_test(NAME appnotify COMMAND appnotify_test)
   endif()
   if(WIN32 AND TARGET api_ref_state_test)
     add_test(NAME api_ref_state COMMAND api_ref_state_test)
