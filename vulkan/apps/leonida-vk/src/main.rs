@@ -1,4 +1,4 @@
-//! `leonida-vk`: Leonida Rust Vulkan Runtime CLI (`probe`, `warm`, `self-test`, `run`).
+//! `leonida-vk`: Leonida Rust Vulkan Runtime CLI (`probe`, `warm`, `self-test`, `run`, `diag`).
 //!
 //! Zero PCI vendor IDs or vendor names appear here; hardware selection follows
 //! `LEONIDA_VK_DEVICE` / `MESA_VK_DEVICE_SELECT` and probed Vulkan 1.3/1.4 capabilities.
@@ -8,24 +8,39 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod cli;
+mod diag_support;
+mod runner;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use vk_backend::{DeviceSelection, ValidationMode};
+use vk_backend::{DeviceSelection, QueueRole, ValidationMode};
+use vk_diag::{
+    ApiEventKind, ApiTraceRing, CrashReason, DiagConfig, DiagConfigWarning, TelemetryRecorder,
+    TelemetrySnapshot,
+};
 use vk_hle_bridge::{
-    AotPipelineWarmer, AotWarmConfig, ProbeReport, probe_system, run_headless_self_test,
+    AotPipelineWarmer, AotWarmConfig, SelfTestReport, probe_system, run_headless_self_test,
 };
 
-use cli::{CliCommand, HELP_TEXT, PeValidationSummary, VERSION, parse_args, validate_pe_file};
+use cli::{CliCommand, HELP_TEXT, VERSION, parse_args};
+use diag_support::{
+    WrittenCrashBundle, attach_crash_bundle_on_error, load_diag_report, render_diag_text,
+    resolve_crash_dir, validate_crash_dir, write_and_verify_crash_bundle,
+};
+use runner::{RunOptions, execute_run, print_run_text};
 
 #[derive(Serialize)]
-struct RunReadinessReport {
-    status: &'static str,
-    headless: bool,
-    loader_stage: &'static str,
-    pe: PeValidationSummary,
-    host_probe: ProbeReport,
+struct SelfTestCliReport {
+    #[serde(flatten)]
+    report: SelfTestReport,
+    diag_config: DiagConfig,
+    diag_warnings: Vec<DiagConfigWarning>,
+    telemetry: TelemetrySnapshot,
+    api_events_recorded: u64,
+    crash_bundle: Option<WrittenCrashBundle>,
 }
 
 fn main() -> ExitCode {
@@ -57,13 +72,35 @@ fn run_cli() -> Result<ExitCode, String> {
             enable_gpl,
             workers,
         } => cmd_warm(spirv_dir, cache_dir, json, enable_gpl, workers),
-        CliCommand::SelfTest { json } => cmd_self_test(json),
+        CliCommand::SelfTest { crash_dir, json } => cmd_self_test(crash_dir, json),
         CliCommand::Run {
             pe_path,
             headless,
+            execute,
+            vfs_root,
+            crash_dir,
             json,
-        } => cmd_run(&pe_path, headless, json),
+        } => cmd_run(RunOptions {
+            pe_path,
+            headless,
+            execute,
+            vfs_root,
+            crash_dir,
+            json,
+        }),
+        CliCommand::Diag { json } => cmd_diag(json),
     }
+}
+
+fn cmd_diag(json: bool) -> Result<ExitCode, String> {
+    let report = load_diag_report();
+    if json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{}", render_diag_text(&report));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_probe(json: bool) -> Result<ExitCode, String> {
@@ -85,7 +122,10 @@ fn cmd_probe(json: bool) -> Result<ExitCode, String> {
             v.is_unified_memory,
             v.rebar_heap_bytes / (1024 * 1024)
         );
-        println!("Pipeline Layout: {} (maxPushConstants={} B)", v.pipeline_layout_tier, v.max_push_constants_size);
+        println!(
+            "Pipeline Layout: {} (maxPushConstants={} B)",
+            v.pipeline_layout_tier, v.max_push_constants_size
+        );
         println!(
             "Capabilities   : GPL={} (fast_link={}), EDS3={}, maint7={} (sep_ds={}), mesh={}, bary={}, hic={}",
             v.gpl,
@@ -132,8 +172,8 @@ fn cmd_probe(json: bool) -> Result<ExitCode, String> {
 }
 
 fn cmd_warm(
-    spirv_dir: std::path::PathBuf,
-    cache_dir: std::path::PathBuf,
+    spirv_dir: PathBuf,
+    cache_dir: PathBuf,
     json: bool,
     enable_gpl: bool,
     workers: Option<usize>,
@@ -174,61 +214,145 @@ fn cmd_warm(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_self_test(json: bool) -> Result<ExitCode, String> {
-    let report = run_headless_self_test(DeviceSelection::from_env(), ValidationMode::Auto)
-        .map_err(|e| e.to_string())?;
+fn cmd_self_test(crash_dir: Option<PathBuf>, json: bool) -> Result<ExitCode, String> {
+    // Validate explicit `--crash-dir` before booting the GPU self-test so bad paths fail fast.
+    if let Some(dir) = crash_dir.as_deref() {
+        validate_crash_dir(dir)?;
+    }
+
+    let diag = load_diag_report();
+    let effective_crash_dir = resolve_crash_dir(crash_dir.as_deref(), &diag.config);
+    let api_ring = ApiTraceRing::with_capacity(64);
+    let telemetry = TelemetryRecorder::new();
+    let start = Instant::now();
+
+    api_ring.push(
+        ApiEventKind::ExecuteCommandLists,
+        Some(QueueRole::Direct),
+        1,
+        [0, 0],
+    );
+
+    let report = match run_headless_self_test(DeviceSelection::from_env(), ValidationMode::Auto) {
+        Ok(r) => r,
+        Err(e) => {
+            let err_msg = e.to_string();
+            telemetry.record_frame_duration(start.elapsed());
+            return Err(attach_crash_bundle_on_error(
+                err_msg.clone(),
+                effective_crash_dir,
+                format!("leonida-vk self-test failed before completion: {err_msg}"),
+                None,
+                &api_ring,
+                telemetry.snapshot(),
+            ));
+        }
+    };
+
+    telemetry.inc_submits(1);
+    if report.compute_shader_ok {
+        telemetry.inc_dispatches(1);
+    }
+    telemetry.record_present(Duration::from_millis(report.elapsed_ms));
+    api_ring.push(
+        ApiEventKind::SignalFence,
+        Some(QueueRole::Direct),
+        2,
+        [u64::from(report.passed), report.validation_errors],
+    );
+    api_ring.push(
+        ApiEventKind::Present,
+        Some(QueueRole::Present),
+        3,
+        [report.elapsed_ms, 0],
+    );
+
+    let telemetry_snapshot = telemetry.snapshot();
+    let succeeded = report.passed && report.validation_errors == 0;
+
+    // Always write and verify a Manual crash bundle when `--crash-dir` is supplied on CLI;
+    // also capture automatically when self-test fails or reports VVL errors and
+    // `LEONIDA_VK_CRASH_DIR` is set.
+    let bundle_target = crash_dir
+        .as_deref()
+        .or_else(|| (!succeeded).then_some(diag.config.crash_dir.as_deref()).flatten());
+    let crash_bundle = match bundle_target {
+        Some(dir) => Some(write_and_verify_crash_bundle(
+            dir,
+            CrashReason::Manual,
+            format!(
+                "leonida-vk self-test {} (elapsed={}ms, vvl_errors={})",
+                if succeeded { "PASS" } else { "FAIL" },
+                report.elapsed_ms,
+                report.validation_errors
+            ),
+            Some(report.device_name.clone()),
+            &api_ring,
+            telemetry_snapshot.clone(),
+        )?),
+        None => None,
+    };
+
+    let cli_report = SelfTestCliReport {
+        report,
+        diag_config: diag.config,
+        diag_warnings: diag.warnings,
+        telemetry: telemetry_snapshot,
+        api_events_recorded: api_ring.latest_seq(),
+        crash_bundle,
+    };
+
     if json {
-        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&cli_report).map_err(|e| e.to_string())?;
         println!("{text}");
     } else {
-        let verdict = if report.passed { "PASS" } else { "FAIL" };
-        println!("Self-Test      : {verdict} ({} ms)", report.elapsed_ms);
-        println!("Device         : {} ({})", report.device_name, report.memory_strategy);
-        println!("  compute      : {}", report.compute_shader_ok);
-        println!("  clear/copy   : {}", report.clear_copy_ok);
-        println!("  timeline     : {}", report.timeline_fence_ok);
-        println!("  mailbox      : {}", report.mailbox_compose_ok);
-        println!("  vvl_errors   : {}", report.validation_errors);
-        for d in &report.details {
+        let r = &cli_report.report;
+        let verdict = if succeeded { "PASS" } else { "FAIL" };
+        println!("Self-Test      : {verdict} ({} ms)", r.elapsed_ms);
+        println!("Device         : {} ({})", r.device_name, r.memory_strategy);
+        println!("  compute      : {}", r.compute_shader_ok);
+        println!("  clear/copy   : {}", r.clear_copy_ok);
+        println!("  timeline     : {}", r.timeline_fence_ok);
+        println!("  mailbox      : {}", r.mailbox_compose_ok);
+        println!("  vvl_errors   : {}", r.validation_errors);
+        for d in &r.details {
             println!("  detail       : {d}");
         }
+        println!(
+            "Diagnostics    : any_enabled={} warnings={} api_events={}",
+            cli_report.diag_config.is_any_enabled(),
+            cli_report.diag_warnings.len(),
+            cli_report.api_events_recorded
+        );
+        println!("Telemetry      : {}", cli_report.telemetry.format_hud_line());
+        if let Some(ref b) = cli_report.crash_bundle {
+            println!(
+                "Crash Bundle   : {} (verified={}, json={})",
+                b.bundle_dir, b.verified, b.json_path
+            );
+        }
     }
-    if report.passed {
+
+    if succeeded {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)
     }
 }
 
-fn cmd_run(pe_path: &std::path::Path, headless: bool, json: bool) -> Result<ExitCode, String> {
-    let pe = validate_pe_file(pe_path).map_err(|e| e.to_string())?;
-    let host_probe = probe_system(DeviceSelection::from_env(), ValidationMode::Auto)
-        .map_err(|e| e.to_string())?;
-    let report = RunReadinessReport {
-        status: "ready_for_wave3_5_loader_hle",
-        headless,
-        loader_stage: "vk-linux-loader/vk-linux-hle wiring pending Wave 3.5",
-        pe,
-        host_probe,
-    };
+fn cmd_run(opts: RunOptions) -> Result<ExitCode, String> {
+    let json = opts.json;
+    let report = execute_run(&opts)?;
     if json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{text}");
     } else {
-        println!(
-            "Launch Host Ready: {} (x86_64={}, sections={}, headless={})",
-            report.pe.path, report.pe.is_x86_64, report.pe.section_count, report.headless
-        );
-        println!(
-            "Vulkan Host      : {} ({})",
-            report.host_probe.vulkan.device_name, report.host_probe.vulkan.memory_strategy
-        );
-        println!("Loader Status    : {}", report.loader_stage);
+        print_run_text(&report);
     }
-    if report.host_probe.vulkan.validation_errors > 0 {
+    if report.validation_errors > 0 {
         return Err(format!(
-            "Vulkan validation reported {} errors during run host probe",
-            report.host_probe.vulkan.validation_errors
+            "Vulkan validation reported {} errors during run",
+            report.validation_errors
         ));
     }
     Ok(ExitCode::SUCCESS)
