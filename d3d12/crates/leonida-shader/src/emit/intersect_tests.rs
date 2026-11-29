@@ -701,3 +701,240 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[derive(Clone, Copy)]
+enum PickedAddress {
+    HeapDwordx4,
+    HeapDwordx8,
+    TableDwordx4,
+    HeapGlobalDwordx4,
+}
+
+fn picked_address_program(kind: PickedAddress) -> NativeProgram {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xE030_1030,
+        0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:48
+    ];
+    for k in 0..4u32 {
+        w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k)); // v_mov_b32 v13+k, 1+k
+    }
+    match kind {
+        PickedAddress::HeapDwordx4 | PickedAddress::HeapDwordx8 | PickedAddress::TableDwordx4 => {
+            w.push(0x8F12_8500); // s_lshl_b32 s18, s0, 5
+            let load = match kind {
+                PickedAddress::HeapDwordx4 => 0xF408_0703,  // s_load_dwordx4 s[28:31], s[6:7], s18
+                PickedAddress::HeapDwordx8 => 0xF40C_0703,  // s_load_dwordx8 s[28:35], s[6:7], s18
+                PickedAddress::TableDwordx4 => 0xF408_0702, // s_load_dwordx4 s[28:31], s[4:5], s18
+                PickedAddress::HeapGlobalDwordx4 => unreachable!(),
+            };
+            w.extend([
+                load,
+                0x2400_0000,
+                0x871D_FF1D,
+                0x0000_FFFF, // s_and_b32 s29, s29, 0xffff
+                0x901E_831C, // s_lshr_b32 s30, s28, 3
+                0x8F1F_9D1D, // s_lshl_b32 s31, s29, 29
+                0x881E_1F1E, // s_or_b32 s30, s30, s31
+                0x901F_831D, // s_lshr_b32 s31, s29, 3
+                0x4A02_021E, // v_add_nc_u32 v1, s30, v1
+                0x7E04_021F, // v_mov_b32 v2, s31
+            ]);
+        }
+        PickedAddress::HeapGlobalDwordx4 => {
+            w.extend([
+                0x362C_0081, // v_and_b32 v22, 1, v0
+                0x4A2C_2C00, // v_add_nc_u32 v22, s0, v22
+                0x342C_2C85, // v_lshlrev_b32 v22, 5, v22
+                0xDC38_8000,
+                0x1206_0016, // global_load_dwordx4 v[18:21], v22, s[6:7]
+                0x3626_26FF,
+                0x0000_FFFF, // v_and_b32 v19, 0xffff, v19
+                0x2C2C_2483, // v_lshrrev_b32 v22, 3, v18
+                0x342E_269D, // v_lshlrev_b32 v23, 29, v19
+                0x382C_2F16, // v_or_b32 v22, v22, v23
+                0x4A02_0316, // v_add_nc_u32 v1, v22, v1
+                0x2C04_2683, // v_lshrrev_b32 v2, 3, v19
+            ]);
+        }
+    }
+    w.extend([
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        0xBE94_037E, // s_mov_b32 s20, exec_lo
+        0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+        0xF19C_9F07,
+        0x0000_0D01 | (24 >> 2) << 16,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], [v1..v12], s[24:27]
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    let table = |kind, at| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: at,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            },
+        ],
+        used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 7 << 1,
+            threads: [THREADS, 1, 1],
+        }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn a_structure_address_picked_by_computed_index_translates_and_runs_on_the_card() {
+    const BASE_41BIT: u64 = 0x312_3400_0000;
+    const PICKED_SLOT: u32 = 19;
+    let structure = BASE_41BIT + u64::from(NODES);
+
+    for kind in [
+        PickedAddress::HeapDwordx4,
+        PickedAddress::HeapDwordx8,
+        PickedAddress::TableDwordx4,
+        PickedAddress::HeapGlobalDwordx4,
+    ] {
+        // Without the stand-in: lowers through both `SLOT_ADDRESSES` and `SLOT_MEMORY`,
+        // and does not request the full bindless `SLOT_STRIDES` buffer sweep.
+        let (full, _) = build_compute_shader(&picked_address_program(kind))
+            .expect("computed-index structure address lowers");
+        assert!(full.root_srvs.contains(&super::SLOT_ADDRESSES));
+        assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!full.root_srvs.contains(&super::SLOT_STRIDES));
+    }
+
+    let _memory = Memory::at(BASE_41BIT);
+    let (scene, batches) = scene();
+    let mut address_table = vec![0u32; 64 * 2];
+    // Populate slots 19 and 20 with high-bit stride noise in bits 16..31 of the
+    // high dword (matching console V# descriptors) alongside the 42-bit address.
+    for s in [PICKED_SLOT as usize, (PICKED_SLOT + 1) as usize] {
+        address_table[2 * s] = structure as u32;
+        address_table[2 * s + 1] = ((structure >> 32) as u32) | 0xABCD_0000;
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        for kind in [
+            PickedAddress::HeapDwordx4,
+            PickedAddress::HeapDwordx8,
+            PickedAddress::TableDwordx4,
+            PickedAddress::HeapGlobalDwordx4,
+        ] {
+            let (shader, _) = build_compute_shader(&picked_address_program(kind))
+                .expect("lowers with TEST_MEMORY");
+            assert_eq!(shader.root_srvs, vec![super::SLOT_ADDRESSES]);
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let mut user = vec![0u32; shader.user_data.len().max(5)];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants && u.slot == 0 && u.dword == 0 {
+                    user[u.index as usize] = PICKED_SLOT;
+                }
+            }
+            for (b, batch) in batches.iter().enumerate() {
+                let data = buffer(&scene, batch, 0);
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(user.clone())),
+                                (
+                                    1,
+                                    Root::View {
+                                        srv: true,
+                                        data: address_table.clone(),
+                                    },
+                                ),
+                            ],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let want = match batch.get(t) {
+                        Some(c) => expected(&scene, c, true),
+                        None => BEFORE,
+                    };
+                    let got = &out[0][4 * t..4 * t + 4];
+                    assert_eq!(got, want, "{label} batch {b} thread {t}");
+                }
+            }
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}

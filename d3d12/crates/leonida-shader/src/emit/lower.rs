@@ -2718,6 +2718,42 @@ impl<'a> Lower<'a> {
         let h = if a.param == CODE {
             None
         } else {
+            if sub.is_none()
+                && n <= 4
+                && matches!(a.offset % 32, 0 | 4)
+                && self
+                    .x
+                    .native
+                    .layout
+                    .get(a.param)
+                    .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table))
+                && !self.x.res.descriptors.iter().any(|d| {
+                    d.source.leaves().into_iter().any(
+                        |l| matches!(*l, Source::Fetched { load, .. } if load == (b, i)),
+                    )
+                })
+            {
+                let start_word = (a.offset % 32) / 4;
+                let slot = self.fetched_index((b, i), 0, false)?;
+                let (lo, hi) = self.slot_address(slot);
+                for k in 0..n {
+                    let dst_reg = Reg::V(reg + k as u8);
+                    match start_word + k {
+                        0 => self.write(inst, dst_reg, lo, guard),
+                        1 => self.write(inst, dst_reg, hi, guard),
+                        _ => {
+                            if let Some(v) = inst.write(dst_reg) {
+                                self.vals.insert(
+                                    v,
+                                    Val::Missing("a descriptor's address or format read as data"),
+                                );
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let src = Source::Built {
                 address: a,
                 bits: 0,
@@ -4156,21 +4192,60 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The title address (low dword, bits from 32 up) of the buffer view
-    /// whose descriptor the scalar load at `site` reads from the start of
-    /// a table entry, as the host tells it when it binds (`shader.rs`
-    /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
+    /// The 64-bit title address (`low`, `high`) of the view at heap slot `slot`,
+    /// read from [`super::shader::SLOT_ADDRESSES`] in the current block.
+    fn slot_address(&mut self, slot: V) -> (V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+        let h = self.s.root_srv_handle(super::shader::SLOT_ADDRESSES);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i32(4));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let lo = self.s.m.extract(c, r, 0);
+        let hi = self.s.m.extract(c, r, 1);
+        (self.as_int(lo), self.as_int(hi))
+    }
+
+    /// The title address (low dword, bits from 32 up) of the buffer or
+    /// ray-tracing structure view whose descriptor the scalar load at `site`
+    /// reads from a table entry (`shader.rs` `USER_VIEW_ADDRESS` where the
+    /// offset is fixed) or from the view heap or a table at a computed index
+    /// (`SLOT_ADDRESSES`); `Ok(None)` for anything else. (The console's
     /// descriptor holds more in the second dword, the stride from bit 16
     /// up; code that takes the address masks those away.)
-    fn view_address(&mut self, site: Site) -> Option<(V, V)> {
+    fn view_address(&mut self, site: Site) -> Result<Option<(V, V)>, Why> {
         use super::shader::USER_VIEW_ADDRESS;
-        let a = self.scalar.get(&site).copied()?;
-        let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
-            return None;
+        let Some(a) = self.scalar.get(&site).copied() else {
+            return Ok(None);
+        };
+        let Some(&rp) = self.x.native.layout.get(a.param) else {
+            return Ok(None);
+        };
+        if !matches!(a.offset % 32, 0 | 4) {
+            return Ok(None);
         }
-        let dword = a.offset / 4;
-        let used = self
+        if rp.root == RootType::ResourceHeap
+            || (rp.root == RootType::Table && a.dynamic.is_some())
+        {
+            let slot = self.heap_index(site, 0, false)?;
+            return Ok(Some(self.slot_address(slot)));
+        }
+        if rp.root != RootType::Table {
+            return Ok(None);
+        }
+        let dword = (a.offset & !31) / 4;
+        let Some(used) = self
             .x
             .native
             .used
@@ -4180,13 +4255,16 @@ impl<'a> Lower<'a> {
                     && u.user_data == rp.user_data
                     && u.table_offset_dwords <= dword
             })
-            .max_by_key(|u| u.table_offset_dwords)?;
+            .max_by_key(|u| u.table_offset_dwords)
+        else {
+            return Ok(None);
+        };
         if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
-            return None;
+            return Ok(None);
         }
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
+        Ok(Some((lo, hi)))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -7861,15 +7939,21 @@ impl<'a> Lower<'a> {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
-            // A buffer view the code only takes the address of, to walk
-            // the memory behind it (a ray-tracing structure): the address
-            // from the host, the other dwords have no value.
-            if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
+            // A buffer or structure view the code only takes the address of,
+            // to walk the memory behind it (a ray-tracing structure): the
+            // address from the host, the other dwords have no value.
+            let address_only_x8 = count == 8
+                && !(2..8u8).any(|k| {
+                    inst.write(Reg::S(code + k))
+                        .is_some_and(|v| self.read_as_number(v))
+                });
+            if (count <= 4 || address_only_x8)
+                && let Some((lo, hi)) = self.view_address(site)?
             {
+                let start_word = self.scalar.get(&site).map_or(0, |a| (a.offset % 32) / 4);
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
-                    match k {
+                    match start_word + k {
                         0 => self.write(inst, reg, lo, None),
                         1 => self.write(inst, reg, hi, None),
                         _ => {
@@ -8064,8 +8148,9 @@ impl<'a> Lower<'a> {
                 // (A descriptor nothing uses as one gets it whenever the host can tell it, as
                 // a buffer whose address alone is read does.)
                 if first == 0
+                    && self.scalar.get(&site).is_some_and(|a| a.offset % 32 == 0)
                     && (computed || unused.is_some())
-                    && let Some((lo, hi)) = self.view_address(site)
+                    && let Some((lo, hi)) = self.view_address(site)?
                 {
                     words.extend([(0, lo), (1, hi)]);
                 }
@@ -8136,8 +8221,10 @@ impl<'a> Lower<'a> {
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
         match count {
-            // width (dwords 1-2), height (2), levels (3), depth (4)
-            8 if (1..5).any(read) && used.is_none_or(|u| u.dwords == 8) => {
+            // width (dwords 1-2), height (2), levels (3), depth (4); an image's
+            // dword 0 (base address) has no host value, so a load reading dword 0
+            // without dwords 2..8 is an address-only view read, not an image query.
+            8 if !(read(0) && !(2..8).any(read)) && (1..5).any(read) && used.is_none_or(|u| u.dwords == 8) => {
                 Some((0, (2 | u, 0x409), Some(2), uav, used))
             }
             // the record count

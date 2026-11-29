@@ -2421,6 +2421,9 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_ADDRESSES) {
+            addresses.extend(heap.structure_addresses());
+        }
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
@@ -2757,6 +2760,16 @@ impl State {
                             // heap the list holds.
                             Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == leonida_shader::emit::SLOT_ADDRESSES {
+                        // Ours: 64-bit title addresses by view-heap slot, for
+                        // shaders that read a structure's or buffer's address
+                        // out of a descriptor picked by a computed index.
+                        match self.heap_addresses(list) {
+                            Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
+                            None => once!("a shader reads view addresses by heap slot without a view heap set"),
                         }
                         continue;
                     }
@@ -3144,6 +3157,25 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's 64-bit title-address table
+    /// (`leonida_shader::emit::SLOT_ADDRESSES`).
+    fn heap_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.addresses_gpu()?;
+        if list.first_use(gpu as usize | 3)
+            && let Some(buffer) = host.addresses_buffer()
         {
             list.keep(buffer);
         }
