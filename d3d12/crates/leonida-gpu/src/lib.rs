@@ -23,10 +23,14 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(all(windows, test))]
+mod ambient_readback;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod census;
+#[cfg(windows)]
+mod compiler;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -130,6 +134,10 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+#[doc(hidden)]
+pub use compiler::compile_runtime_hlsl;
 
 #[cfg(windows)]
 pub use host::on_failure;

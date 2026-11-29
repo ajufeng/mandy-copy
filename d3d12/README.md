@@ -4,6 +4,16 @@ This is Leonida's Direct3D 12 runtime: it builds as `leonida.exe`, takes `LEONID
 still work) and is launched by Leonida's `scripts/play-d3d12.ps1` on Windows and `scripts/play-linux.sh` on Linux
 (with VKD3D-Proton bundled, `docs/linux.md`).
 
+**Runtime shaders on Wine.** Put the matching x64 `dxcompiler.dll` and `dxil.dll` from one
+[Microsoft DirectX Shader Compiler release](https://github.com/microsoft/DirectXShaderCompiler/releases)
+next to the Windows executable actually launched (`leonida.exe`, or the file selected by `LEONIDA_RUNTIME`;
+for Rust tests, next to their `.exe` in `target/.../deps/`). The Linux launcher installs VKD3D-Proton into
+its prefix separately; do not put the DXC pair in the prefix's System32 directory. If the prefix overrides
+either DLL to builtin-only, prefer the native pair (`WINEDLLOVERRIDES='dxcompiler,dxil=n'`).
+Wine's built-in FXC can compile a shader without preserving its embedded root signature. When the app-local
+DXC pair is missing or cannot load, the runtime warns once and uses FXC; affected passes may still fail.
+Native Windows continues to use the system FXC and does not require either DLL.
+
 It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIctory-NVIDIA (merged into Leonida at
 `bafb0e25b`) and the forks credited below. Like them it is GPL-3.0-or-later (`LICENSE`). Leonida renamed it and adds
 its own work on top; everything below this section is trustno1-coder/VIctory-NVIDIA's README as it came, with the
