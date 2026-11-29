@@ -1,8 +1,80 @@
 # D3D12 engineering run, 29 November 2026
 
-Heads rendered in the prologue. The outdoor defect remains unverified. Series X measured 17.24 → 16.68 rendered fps on the same unmodified renderer. No renderer fix is ready to push.
+Heads rendered during the inspected rooftop police escape. At the same Chapter I bridge view, Series X improved from 17.52 to 17.85 rendered fps on the RX 6800. The Series X launcher default for submission buffer reuse is ready for an upstream claim. Two additional renderer optimizations are built for offline testing and await in-game measurement.
 
-## Storage recovery
+## Outdoor gameplay and Series X performance
+
+The original prison autosave progressed through the cashier encounter and the two-star rooftop pursuit into Chapter I. Private frame 10650 shows a complete face on the officer beside the player during the playable pursuit. The protagonist's face is visible in profile in frame 10578. The two officers in the earlier doorway cutscene also had visible faces. Independent inspection confirmed these observations. Other characters, distances and locations could still reproduce the reported symptom. With no failing draw to diagnose, skinning and material behavior remain unmodified.
+
+On the Chapter I Gone Fishing mission, the boat remained at its starting position, throttle released, facing the bridge. Waves, clouds and boat heading continued to move. The same two geometry landmarks stayed aligned in the before and after captures. The stock Series X dynamic-resolution profile, warmed cache, RX 6800 driver 32.0.21030.2001, and disabled frame generation and Smooth Motion applied to both modes. The game runtime alternated the existing LEONIDA_BATCH_KEPT path every 65 seconds without restarting. The guarded launch recipe used -Game <local package> -Data <attempt>/profile -Log -NoFrameGen, with LEONIDA_AB=65,LEONIDA_BATCH_KEPT, classic keyboard input, frame debug logging, and capture and input paths within the attempt. The normal-launch default change has four independent launcher tests covering saved settings and explicit overrides.
+
+| Series X mode | Rendered intervals | Elapsed | Rendered FPS | Median frame | 95th percentile |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 4,339 | 247.654 s | 17.520 | 53.28 ms | 71.44 ms |
+| Submission buffer reuse | 4,423 | 247.819 s | 17.848 | 52.29 ms | 71.51 ms |
+
+Four matched pairs improved by 0.384, 0.268, 0.526 and 0.132 fps. Each pair comprised two 62-second windows after transition and screenshot overhead. Phases 20 and 21 were excluded because a log analysis ran during phase 20. The retained phases had no compiler overlap. Average draws differed by less than 0.5% within each pair. The small mean improvement repeated at this spot. The slow-frame tail remained effectively unchanged. Confidence is high in the recorded timings and limited for extrapolation to a different scene or machine.
+
+Commit d2192cdc2 changes the effective Series X launcher default and preserves the existing setting precedence, including an explicit zero. The submission algorithm already existed in host.rs and credits trustno1-coder/VIctory-NVIDIA commit 19720fe. No new shader behavior or lower resolution was introduced. The initial and final frames and timing evidence stay in the private world-ab-02 run directory. The game was stopped before the offline-only work below.
+
+## Offline renderer experiments
+
+The opt-in streaming planner in 0980d5fe3 on codex/d3d12-stream-front processes refreshes and writes in list order and avoids storing and reading them a second time. Its optimized native build passed. All 31 guarded-launcher tests and both targeted planner tests passed. The workspace reported 1,404 passes, three pre-existing failures and 57 ignored. The failing descriptor, shader emitter and repository-size assertions are identified below.
+
+A standalone optimized CPU harness exercised the production reducers on three generated workloads. It checked identical ordered spans and buffer ownership across 252 submissions and rechecked all nine checksums after timing. At 22,714 touches and 6,354 output spans, median planning time was 0.360 ms before and 0.306 ms after. The median paired saving was 0.053 ms over 31 pairs. This covers the serial list walk and span materialization. The fixture omits deferred-list locking, textures and the game allocator. It establishes a small CPU-stage saving. Live FPS remains unmeasured for this branch.
+
+The write-index branch, codex/d3d12-journal-index at 00ef5a370, uses a bounded 64 KiB per-process index for recent writes. Individual synthetic lookups with dispersed writes measured 77.2 → 35.6 ns and with nearby writes 82.3 → 74.7 ns. The two differential tests, 57 write-watch tests and the partial-page refresh test passed. An independent review confirmed that an address collision forces a full lookup.
+
+A broader experiment used the existing CPU-only frame_of_refreshes workload. It refreshes 4,400 synthetic views while another thread writes, with a large grouped submission and 29 smaller submissions. Five interleaved runs for each mode exercised the exact same workload and stock refresh semantics. Entries are medians of per-process mean refresh time per synthetic frame.
+
+| Build and setting | Refresh workload |
+| --- | ---: |
+| Original build with three helper threads | 18.81 ms |
+| Candidate, index off, three helper threads | 18.58 ms |
+| Candidate, index on, three helper threads | 18.91 ms |
+| Candidate, index off, six helper threads | 18.96 ms |
+| Candidate, index on, six helper threads | 19.47 ms |
+
+The isolated query win did not extend to grouped refreshes. The journal index and higher worker count remain experimental. The release build, samples and compiled test programs were generated and run without starting the title. These CPU times do not measure rendered FPS. The only game FPS change demonstrated here is submission buffer reuse at the bridge.
+
+The descriptor mirror examined a median 468,561 slots and mirrored about 16,894 in 626 archived boat-scene samples. The descriptor worker spent 14.85 ms per sample and the submitter waited 4.10 ms for it. The work and the wait overlap. The worker spent 8.76 ms making descriptors. This identified a target for the next experiment, but the counters do not say how many slots need a physical null reset.
+
+The opt-in change in cf50d77de and cce35ce72 retains one CPU-only null texture descriptor on the same D3D12 device. Where a slot needs this exact descriptor, a driver copy replaces the repeated staging creation and copy. Staging-disabled devices use the existing path. The optimized build's offscreen compute test sampled a live magenta texel and then a zero value after the reset. It checked resource ownership, stride cleanup and a neighboring staging slot. It passed both with staging enabled and with it disabled. The adapter LUID matched the RX 6800 in Windows. A second test at d1d10b7fd then used the public reset entry point and inspected its staging slot to distinguish the selected implementation. It passed in separate processes with fixed zero, fixed one, and both phases of A/B overriding each fixed setting.
+
+| RX 6800 descriptor benchmark | Staged creation | Cached source | Median paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Normal resource retirement | 1.390 ms | 1.170 ms | 0.199 ms (14.9%) | 35 of 40 |
+| Immediate retirement in the benchmark | 1.324 ms | 1.110 ms | 0.214 ms (16.3%) | 38 of 40 |
+
+Each measurement records the CPU time to issue 6,656 real-to-null resets and retire their previous resource references on one thread using the RX 6800 driver. Five separate processes each ran eight alternating pairs after warm-up. Both mode orders favored the cached source. The second experiment tested whether growth of the retired-resource queue explained the difference. Neither benchmark measures contention between descriptor workers, the rest of the frame, or game FPS. LEONIDA_NULL_VIEW_SOURCE defaults to off and is independently measurable with the diagnostic A/B switch. The experimental guarded runner also accepts LEONIDA_AB=65,LEONIDA_STREAM_FRONT,LEONIDA_NULL_VIEW_SOURCE for a four-phase same-scene comparison. Its -Source must be the experimental worktree to select the corresponding binary. That game comparison is pending.
+
+The fourth experiment grouped consecutive full descriptor pages into one memory read while preserving the original per-page comparisons. Across 697 samples covering the stationary boat interval, the median was 228.6 changed watch pages and 468,237 examined slots per frame. The typical page contained 2,048 32-byte slots. Roughly 23% of records changed when table updates, deferred records, empty slots and objects were counted. The timing fixture used 229 full 64 KiB pages with 23% changed, and assumed six contiguous pages then one gap because the logs do not identify the actual adjacency.
+
+The first test-only prototype suggested a speedup on full pages (3.452 to 2.524 ms across 40 stock-reader pairs). Two of the five process medians nevertheless regressed. On the mixed, sparse workload all 40 pairs regressed (2.312 to 3.915 ms). A second implementation restricted grouping to ordinary jobs of full aligned pages, used an aligned allocation in the benchmark, and exercised the actual renderer helper with nine independent processes pinned to one logical CPU.
+
+| Production helper with stock reader | Individual reads | Grouping selected | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Full pages, 23% changed | 2.130 ms, 229 reads | 3.817 ms, 77 reads | 4 of 72 |
+| Full pages, 4% changed | 2.034 ms, 229 reads | 1.997 ms, 77 reads | 38 of 72 |
+| Mixed parts, 4% changed | 425 reads | 425 reads | 32 of 72 |
+
+The production helper took longer on the representative shape in eight of nine processes. The mixed workload correctly kept the original individual reads. Three differential tests passed, including a partial grouped read with two readable neighbors. The timings cover a serial synthetic scan and comparison. Fewer calls did not justify including this implementation. Commit c244163f3 and its benchmark remain on codex/d3d12-pagegroups, outside both the normal launcher and the FPS candidate. The journal index and higher refresh worker count also remain outside the enabled configuration.
+
+Astra reviewed range ordering, write-epoch monotonicity, concurrent updates and the timing scope. The final Astra review inspected the stable launcher, the combined candidate, and its test through the public descriptor entry point. It cleared the measured launcher rollout and the two opt-in experiments. Different Sol agents wrote and reviewed each candidate. The outdoor captures were assessed independently from their phase labels. All files with game media remain outside the worktrees.
+
+### Final candidate and storage
+
+The offline build is codex/d3d12-fps-offline at c4b13ddb6, compiled with the optimized diag profile, diagnostics and mimalloc, without DLSS. The binary is at C:/Users/Dean/leonida-d3d12-fps-offline/d3d12/target/diag/leonida.exe. Its SHA-256 is 44fb038c5939d7c429f19afc3dda21c97671959153898f67ba4b717c9ddab293. The normal Series X launcher change lives separately on d3d12-run at d2192cdc2. The default launcher applies the measured buffer reuse. Both experimental switches require an explicit setting.
+
+The final unfiltered Rust workspace suite recorded 1,405 passed, three failed and 59 ignored. The same three failures were already present before this work. Counts exclude targeted and nested filtered invocations. Both focused planner tests, all 31 guarded launcher tests and all four normal-launcher dry-run tests passed. The targeted offscreen runs additionally exercised modes and ignored timing tests that the normal suite omits. All measurements after the user reclaimed the desktop used synthetic data and test processes. The game stayed closed.
+
+The earlier disk cleanup recovered about 22.5 GiB on C:. Another 387 compiled products from two superseded experiment targets recovered 0.83 GiB on D:. The offline jobs checked their working volumes before startup and polled the 4 GiB stop threshold twice per second. Recorded minima in the sampled build and benchmark runs were 21.41 GiB on C:, 15.88 GiB on D: and 15.74 GiB on E:. At completion these volumes had 21.63, 16.70 and 15.82 GiB free, respectively. The active candidate, the original working build, source and reproducibility records were retained.
+
+## Earlier dorm and storage work
+
+At 11:59 EST, the unmodified renderer measured 17.24 → 16.68 fps in two separate Series X dorm runs. These figures predate the outdoor comparison.
+
+### Storage recovery
 
 Between 04:02 and 11:37 EST the unattended run was interrupted. The user reported an exhausted disk. At one inspection C: had about 0.18 GiB available. The system uses a dynamically growing page file on C: and had only about 1.18 GB of commit headroom. The title reported allocation failures before exiting with 0x80000003. Confidence is high that the machine was under storage and memory pressure. The breakpoint alone does not establish the cause of the exit.
 
@@ -16,7 +88,7 @@ The system startup threshold is the larger of 20 GiB and 8 GiB plus the gap betw
 
 On Windows, the ten original guard tests passed, including a real directory junction, a mismatched PID creation time and a killed parent/child alongside an independent sentinel. A live replay preflight on D: refused to start with 18.25 GiB available against a 20 GiB requirement. Raising the runtime reserve for a disposable worker stopped its parent and child on the next check. Neither test required filling a real disk. Launch attempts and raw diagnostics are private under C:/Users/Dean/leonida-runs/d3d12.
 
-## Measurement
+### Measurement
 
 Windows 11 build 26200, Radeon RX 6800, driver 32.0.21030.2001, 12 logical CPUs, 31.2 GiB RAM. Base 54b2a81e9, diagnostic release build with mimalloc and without DLSS. Each attempt used a copy of the same ordinary save and a warmed shader and pipeline cache. That save opens in the prologue dorm. The user's approximate 10 fps came from a different, unspecified outdoor spot.
 
@@ -44,13 +116,13 @@ The Rust test processes were suspended from 11:48:37 EST until the end of the Se
 
 The separate Series X common-room sample averaged 15.05 fps over 61.928 s. The mission changed scenes near its end, so it cannot serve as a stationary comparison.
 
-## Faces and frame time
+### Faces and frame time
 
 Full face surfaces were visible on the player, guard and multiple other characters, both in gameplay and in a cinematic. The head silhouette alone in the rear-view benchmark is inconclusive. Independent inspection confirmed eyes, nose, cheeks and jaw on the separate face-visible images. Confidence is high for the sampled prologue characters. The available save and remaining time did not reproduce the outdoor missing-head draw. No change was made to skinning, morph dispatch, texture formats, culling or shader translation. Each remains an unconfirmed hypothesis for the outdoor symptom. Next, capture one affected outdoor character beside a working draw. Establish whether the head produces primitives before investigating shading or texture uploads.
 
 Across the dorm and crowd samples, median 3D utilization was about 64% and 68% and the process used about 7.1 and 7.7 CPU cores. The queue was empty roughly 17 ms/frame in both samples, around 14 ms while the submitter was working. Submission preparation took about 35 and 41 ms, of which copies accounted for 14 and 16 ms. Copy-back took about 15 and 18 ms and overlapped preparation. These overlapping counters must not be added. Confidence is moderate that host preparation starves the queue for part of the frame. Confidence is low that any one copy path is the limiting operation. Next, measure whether the longest copy batches precede queue starvation, then A/B a change on Series X at this same camera. No change demonstrated a rendering performance gain.
 
-## Prior art and claims
+### Prior art and claims
 
 The current coordination thread is [ProjectLeonida/mandy #2570](https://github.com/ProjectLeonida/mandy/issues/2570). The search found related frame-time work and no matching confirmed outdoor head fix. Issue #2578 used a different GPU and 540p. Issues #2585 and #1702 concern the Vulkan stack. No claims or comments were posted.
 
@@ -59,7 +131,7 @@ The current coordination thread is [ProjectLeonida/mandy #2570](https://github.c
 - Eikkapine reduced waits for private buffers. Paradoxo321's v2.7.1 notes concern tiled resources and copy-back. Thevynex investigated allocator trims and eviction. GamePanderDC coalesced mapped waits in ae34ff2. No controlled local result establishes a gain from those changes. [Eikkapine](https://github.com/eikkapine/victory-amd) · [Paradoxo321](https://github.com/Paradoxo321/rodrion-vi) · [Thevynex](https://github.com/Thevynex/VIctory-AMD-Optimized) · [GamePanderDC](https://github.com/GamePanderDC/VIctory-Belobug-AMD)
 - Dxhiio's 5d6bd84 upload-order change is already represented locally. Singlag's 02c889ff fixed tree flicker. NootNoot's DLSS numbers were on an RTX 5070. Related upstream reports #923 and #1031 discuss skin and resident mip ranges. No fork code, codec tables or binaries were copied or executed. [Dxhiio](https://github.com/Dxhiio/VIctory-Belobug-AMD) · [Singlag](https://github.com/singlag/VIctory-Belobug-AMD) · [NootNoot](https://github.com/NootNoot1234/VIctory-AMD-PL)
 
-## Review and tests
+### Review and tests
 
 Sol agents covered the claims and fork searches, implemented the disk guard and independently reviewed it. Terra judged the face captures and compared the Series X and S dorm views. One Astra max agent interpreted overlapping CPU/GPU counters. A second performed final code review against the live launcher, including destinations, startup races, pagefile budgeting and process-tree ownership. No renderer or translator code changed.
 
@@ -67,10 +139,10 @@ The Rust workspace built all tests with cargo test --locked --workspace --no-run
 
 The complete no-fail-fast workspace run finished with 1,403 passed, 3 failed and 57 ignored. This excludes the separate one-test descriptor rerun. The other two failures were the shader emitter's legacy multiply-add comparison at valu_tests.rs:2126 and the repository file-size policy test at xtask/src/policy.rs:231. The latter rejects the 676,599-byte lower.rs against a 655,360-byte limit. Its committed base blob and working copy are both 676,599 bytes. All three failing tests exercise files unchanged from the base commit.
 
-## Launch and verification
+### Launch and verification
 
 The guarded entry point is scratchpad/d3d12-run/start.ps1 on the local d3d12-run branch. An identical copy is installed at C:/Users/Dean/leonida-runs/d3d12/setup/start.ps1. Give each game attempt a new name. Add -PreflightOnly to inspect the required space without starting the game. Guarded attempts can use the logged profile, capture, record, cache and data destinations. Unrecognized output overrides are refused. The worker also checks saved menu settings, serializes game starts, pins the Cargo output paths and opens its gate only after the monitor owns the process tree and has checked capacity.
 
-A complete synthetic worker launch with spaces in its script, source, temp and run paths exited normally. It verified the synthetic input path and the cache junction, and verified an inherited memory-dump destination was discarded. The two real game runs and the Rust suite ended. The last Series X game was stopped immediately after the fixed-camera sample, before noon.
+A complete synthetic worker launch with spaces in its script, source, temp and run paths exited normally. It verified the synthetic input path and the cache junction, and verified an inherited memory-dump destination was discarded. The two real game runs and the Rust suite ended. The final pre-noon Series X run was stopped immediately after its fixed-camera sample.
 
 Final guard commits are 03758cde0, cb2e2acc6, 006fe92da, 1605aadeb and b3f87c30e. All 23 focused Windows tests passed on the integrated branch. All seven installed launcher files matched their committed counterparts. The installed final version admitted a normal preflight with 23.16 GiB free on C: against 20.00 GiB required. It refused a full replay with 18.21 GiB free on D: against 20.00 GiB required, leaving no worker PID. The end-to-end dummy worker also passed on the final installed version. The game-data checker and Git whitespace check passed. No repository content was published.
