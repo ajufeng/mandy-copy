@@ -157,6 +157,12 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
+            // apart (the plain key stays as it was).
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
@@ -363,6 +369,37 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
     p
 }
 
+/// The pipeline with a pixel shader for the console's sample mask (`super::host_pipeline_masked`)
+/// for a draw into views of the formats `bound`, as [`for_formats`] picks one; if it is not made,
+/// queued and `None` at once ([`made_or_start`]).
+pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    match p.graphics.as_deref() {
+        Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
+            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound)))
+        }
+        _ => made_or_start(p),
+    }
+}
+
+/// The host pipeline if it is made; otherwise queued (on first use) and `None` at once, for a draw
+/// that has another pipeline to go out with meanwhile. From trustno1-coder/VIctory-NVIDIA 0938dd9
+/// (GPL-3.0-or-later).
+fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -432,6 +469,27 @@ fn wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
+fn reserve_frame_wait(
+    spent: &mut (u64, Duration),
+    frame: u64,
+    budget: Duration,
+    own: Duration,
+    shared: bool,
+) -> Duration {
+    // Recording threads sample the frame before taking the budget lock.
+    if frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1).min(own);
+    if shared {
+        spent.1 += left;
+    }
+    left
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -451,19 +509,12 @@ fn wait(p: &Pending, frame: u64) {
     };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((0, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1).min(own);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        reserve_frame_wait(&mut spent, frame, budget, own, shared)
     };
     if left.is_zero() {
         return;
@@ -738,6 +789,26 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_frames_cannot_reopen_a_pipeline_wait_budget() {
+        let budget = Duration::from_millis(500);
+        for shared in [true, false] {
+            let mut spent = (0, Duration::ZERO);
+            let reserve = |spent: &mut _, frame| reserve_frame_wait(spent, frame, budget, budget, shared);
+            assert_eq!(reserve(&mut spent, 0), budget);
+            assert_eq!(reserve(&mut spent, 42), budget);
+            if !shared {
+                // Without a reservation, the wait is charged when it finishes.
+                spent.1 += budget;
+            }
+
+            let delayed = reserve(&mut spent, 41);
+            let same_frame = reserve(&mut spent, 42);
+            assert_eq!((delayed, same_frame), (Duration::ZERO, Duration::ZERO));
+            assert_eq!(reserve(&mut spent, 43), budget);
+        }
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

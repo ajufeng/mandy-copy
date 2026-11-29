@@ -21,6 +21,13 @@
 #                  unless a mode is given; with -Resolution, from the G-buffer pass, and it is then on (2) by
 #                  default on RTX 40 and 50 cards when its files are here.
 # -NoFrameGen      no DLSS frame generation (Smooth Motion instead, if the NVIDIA App has it on for leonida_sm.exe)
+# -MotionBlur      the title's own motion blur, left out by default: it blurs by the movement of one frame, so at
+#                  this port's frame rate its smears are twice as long as at 30 and break into blocks on camera turns
+# -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
+#                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
+#                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
+#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+# -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -28,6 +35,11 @@
 #                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
+# -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
+#                  this one (1440, 1080, 720, 540 or 480) up to its output's (Series X at 1440 or fewer: 1440 of a
+#                  2560x1440 output), by how long its frames take (LEONIDA_RENDER_SCALE_MIN, the loader's hooks.rs).
+#                  Series X, same save, RTX 4060 Ti, frame generation off (2026-11-29): -Lowest 1080 57.0 and 59.6 ms
+#                  a frame (median, two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
 #                  (-Adapter '#1'). Default: Windows' default card.
 # -Build           target\diag (the default, the build all measurements are of) or target\release
@@ -53,9 +65,13 @@ param(
     [switch]$Quality,
     [switch]$RayTracing,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
+    [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
     [ValidateRange(2, 6)][int]$FrameGen,
     [switch]$NoFrameGen,
+    [switch]$MotionBlur,
+    [switch]$FsrFrameGen,
+    [string]$FidelityFxDir,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -71,7 +87,8 @@ param(
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
-if ($Dlss -and $Resolution) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution out with it.'; return }
+if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
+if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
 $Exe = (Resolve-Path $Exe).Path
 
@@ -82,7 +99,7 @@ $sdkDlss = Join-Path $root 'nvidia-sdk\DLSS'
 $sdkDlssLib = Join-Path $sdkDlss 'lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
 $sdkStreamline = Join-Path $root 'nvidia-sdk\Streamline\bin\x64'
 # DLSS by default on Series S; on Series X when -Dlss or -FrameGen asks for it.
-$wantDlss = -not $NoDlss -and -not $Resolution -and (-not $SeriesX -or $Dlss -or $FrameGen)
+$wantDlss = -not $NoDlss -and -not $Resolution -and -not $Lowest -and (-not $SeriesX -or $Dlss -or $FrameGen)
 if (-not $DlssDir -and (Test-Path (Join-Path $sdkDlss 'lib\Windows_x86_64\rel\nvngx_dlss.dll'))) { $DlssDir = Join-Path $sdkDlss 'lib\Windows_x86_64\rel' }
 if (-not $StreamlineDir -and (Test-Path (Join-Path $sdkStreamline 'sl.interposer.dll'))) { $StreamlineDir = $sdkStreamline }
 if ($wantDlss -and -not $DlssDir) {
@@ -102,6 +119,17 @@ if (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or ($ca
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 }
 if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; return }
+# Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses every translated pipeline (6.6): there the
+# exe needs Microsoft's newer runtime beside it, which it asks Windows for (apps\leonida\src\agility.rs).
+# Nothing is downloaded here: Get-D3D12.cmd fetches it once.
+$windowsBuild = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+$agility = Join-Path (Split-Path $leonida) 'D3D12\D3D12Core.dll'
+if ($windowsBuild -lt 22000 -and -not (Test-Path $agility)) {
+    Write-Host "Windows 10 (build $windowsBuild): its own Direct3D 12 refuses the game's shaders (shader model 6.6)."
+    Write-Host "Get-D3D12.cmd in the d3d12 folder fetches Microsoft's newer runtime (about 22 MB, from nuget.org) into"
+    Write-Host "$(Split-Path $agility); then start this again."
+    if (-not $DryRun) { return }
+}
 # A build nobody noted the making of (cargo by hand) is taken at its word: with DLSS if the files are there.
 # $dlssCan: DLSS can run (its files and a build with it), whoever asks for it: this start, or the F1 menu later.
 $dlssCan = -not $NoDlss -and $DlssDir -and ($hasDlss -or -not (Test-Path $built))
@@ -114,10 +142,18 @@ $settings = @{
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
-    # Leonida: indirect batches end at every dispatch (INDIRECT_BATCH=1, not 2). With 2 a batch opened before the
-    # title's culling and tessellation dispatches clamped their arguments before they were written: the sea's surface
-    # and its tiled resolve went missing for a frame (sand or black blocks), 6 times in 271 frames; with 1, none in 441.
-    LEONIDA_INDIRECT_BATCH = '1'; LEONIDA_MAP_THREADS = '1'; LEONIDA_TITLE_PRIORITIES = '0'
+    # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
+    # declares, and a record one was bound to since the batch's pass is clamped again behind it (INDIRECT_BATCH=4;
+    # 1 ended a batch at every storing program; 2, ending only at waits and draws, clamped the culling passes'
+    # arguments before they were written: the sea's surface missing for a frame). Waterside save, 1440p, RTX 4060 Ti
+    # (2026-11-28), in turns of 4 s against 1: standing -2.15 ms a frame (+-0.39, of 60 to 82; 2: -3.77), walking
+    # -1.6 (+-1.6); 900 to 1,000 batch passes a frame against 1,150. No sea fault found in 1,116 recorded frames.
+    LEONIDA_INDIRECT_BATCH = '4'; LEONIDA_MAP_THREADS = '1'; LEONIDA_TITLE_PRIORITIES = '0'
+    # Leonida: renderer port #6, the guards' lock shared by the title's write faults, a block's claim for what
+    # changes it (watch.rs). The title's threads waited 76 ms a frame in all for that lock, 337 times, the submitting
+    # thread and the heap sync holding it (run d43, timeline d46). In turns of 4 s standing (runs d50, 147 phases):
+    # the frame's median -0.47 +-0.18 ms, the submitting thread -0.58 +-0.11; the card 0.52 busier, as it is fed sooner.
+    LEONIDA_PORT_GUARD = '1'
     # Leonida: the card is not kept awake between submissions (it was '1': a small compute loop that keeps the
     # card's clocks up while it stands idle between submissions, host\awake.rs). Switched in turns of 4 s (LEONIDA_AB)
     # from one save, Series X, RTX 4060 Ti, Ryzen 5 7600X (2026-11-28), the frame with the loop against without:
@@ -150,17 +186,57 @@ $settings = @{
     # timing run 2.5 -> 1.2 to 1.6 ms together (two runs each way); left out in turns of 3.5 s they are 2.9 ms of
     # the frame as they were (+-0.6) and 1.3 ms paired (+-0.5); the shadows on the deck, the fence and the player
     # look the same in every frame of the standard moves (526 frames, in daylight). Only those two programs are
-    # translated again. Not here, until a frame with projected decals has been compared: the decals' tile
-    # classification 1f1fbd86759b3da2, which the paired form takes from 2.9 ms to 0.03 (timing runs; 2.3 ms of the
-    # frame to nothing when left out in turns).
-    LEONIDA_PAIRED_FOR = 'be6ce5d849d51127,922e1d0ee1e19a85'
+    # translated again. The decals' tile classification 1f1fbd86759b3da2 too since 2026-11-28: the paired form takes
+    # it from 2.9 ms to 0.03 (timing runs; 2.3 ms of the frame to nothing when left out in turns). Compared with
+    # projected decals: at the waterside save the decals in view are the player's (grime on arms and shirt; left out
+    # by turns in one view, run ds, they go); in a start with the paired form they are there as without it, nothing
+    # blocky, and the standard moves of a start each way show the same 6 one-frame blips (runs pf0, pf1).
+    # Since 2026-11-29 also the programs the chain gave an approximate form (each half-wave its own results, what the
+    # console computes once for its whole wave; docs/findings.md): the four opaque temporal resolves
+    # (CS_TemporalResolve*Opaque*: 0ffd3b911e35e7d0, 71883e40620a567a, 3c9d23fa83d63d43, 4031c6c05fa7ec48), the sun's
+    # shadow masks (CS_GenerateShadowMasks bc76c37f9fa3672b and _HairOnly 0a5ecfee6b79e13b) and the lights' clusters
+    # (CS_ClusterLightsWorldSpace d3e5b737ea7cc150 and ...IntensityBased 55d2bce91ec9abcc, each half of a cell given
+    # half of the lights). Two recorded tours of one build from the same save, these approximate against paired
+    # (runs d33, d34): in sunlight the player's cap, light grey with a dark brim, came out black as if in shadow in
+    # the approximate form, and lit in the paired one; indoors both were alike.
+    # And the other 22 the chain gave an approximate form (docs/findings.md, "Forms of ..."): what shades where no ray
+    # hit and the irradiance cache, the shader bins, the shadow tiles' classification and screen-space rays, the
+    # volumetrics' resolve, the gathers and mip scans, the projected decals' vectorized resolve and the fire's. Timing
+    # runs of one build, these 11 against all 33 (run d39): the frames alike, the named programs' card time 2.31 ms a
+    # frame against 1.98 (CS_ProjDecalResolve_Vectorized c4183d3cbee28e8e 0.46 against 0.07); no removed device; and a
+    # recorded tour each way (runs d37, d38) with nothing broken in either.
+    # And the decal heap's relocations with the five programs that move its blocks (voidopcode/vilocity add4873):
+    # CS_DefragHeap_ComputeRelocations 02384a60fda6f2d0, dropped every frame before (two console waves that meet only
+    # at barriers each passes once), and CS_RelocateVfxStartIndexLocation 339d476c267c03c7, its Alt 39998898c90889b2,
+    # CS_DefragHeap_Defrag c042a10ed3428758, _RelocateAllocations c85cb6bc1cd8e2ad and _PostDefrag c80d02ddc38ef279,
+    # which copy overlapping blocks of 1 KB a pass: in 32-lane halves one half stored over what the other had not read
+    # yet (white blotches there). Named, they take the paired form before their own translation.
+    # And two particle programs dropped in every run since the first (5e3dd99e0f067aee, 57f1b81de55c2842: one console
+    # wave whose lane branches hold LDS reads and writes, which no other form takes): the paired form takes them since
+    # it lowers ds_write2st64_b32 and the atomics with the old value back (60 and 71 branches taken wave-wide).
+    LEONIDA_PAIRED_FOR = '5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
     # Leonida: the light stand-in stays on while the rays are off (below). Off, with every ray missing, shade went
     # black and the sky white (run n1, 453 frames); on, the same view is lit as on the console. What the title left
     # is kept up to 2 times the estimate (ambient.rs).
-    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'light'
+    # Device-removed data: the faulting address only. The breadcrumbs of 'light' kept the card 89% busy against 83%
+    # for 'faults' at the same frame time (runs d35, two pairs standing, frame generation on); 'light' is for a
+    # removed device that needs the command it stopped at.
+    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'faults'
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
+    # Leonida: reflections no brighter than half the room's light (ambient.rs, after CS_UpdateHistory). Without rays
+    # every glossy texel holds the sky of its missed ray: eyes glowed white and wooden floors indoors had an oily white
+    # sheen with dark streaks. With 0.5 they are wood and eyes again, and outdoors the water and sky look the same
+    # (Jason's house, guard on and off by turns of 3 s in one run, rf2-rab1/rab2, 2026-11-28). It only ran since the
+    # guard follows the indirect dispatch the title uses for that program (draw.rs).
+    LEONIDA_REFLECT_MOST = '0.5'
+    # Leonida: the light of glass, particles and the dust in a room's air no more than 4 times the light around
+    # (ambient.rs, after CS_SpatialFilterAlpha; KyleS98/VIctory-Neo a6e85c6). Without rays the title's volume for it
+    # holds the open sky everywhere: white specks all over every room. Inside Jason's house, on and off by turns of 3 s
+    # while standing (run lv1-live, 2026-11-28): specks everywhere without it, none with it, nothing else changed; on
+    # the balcony the same either way (al1-aab1..3).
+    LEONIDA_AMBIENT_ALPHA = '4'
     # Leonida: the samplers the tonemap's programs (PS_Composite*) carry in their code filter linearly where they
     # would point-sample. Without it the colour grading came out in bands (a 2000s camera look): the tonemap reads
     # its 33^3 identity grading tables at a log-encoded colour, and read unfiltered they hand back 33 steps over 14
@@ -217,23 +293,45 @@ $settings = @{
     # 20.7. Sections of 2 MiB measured the same (91.7, 91.8, 111.4). '0' in -More: one section, as before.
     LEONIDA_SECTION_MB = '16'
 }
+# The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
+# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
+$vram = 0
+try {
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
+        ForEach-Object {
+            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+            if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
+        }
+} catch { }
+# Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
+# buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out
+# (GTX 1050 Ti, 2026-11-28). There the runtime sizes the copies to its budget (`shadow.rs` default_card_limits_mb:
+# 512 MiB) and no windows go to the card: frames steadier, more textures drawn (eyes on the same scenes, not a capture).
+$smallCard = $vram -gt 0 -and $vram -lt 6GB
+if ($smallCard) {
+    $settings.Remove('LEONIDA_CARD_BUFFERS_MB')
+    Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory: buffer copies sized by the runtime, no title memory windows in it"
+}
 $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 # The render scale of each DLSS mode (rendered lines over output lines; the layer picks DLSS's own mode by it).
 $dlssScale = @{ quality = '0.6667'; balanced = '0.6'; performance = '0.5'; ultra = '0.3333' }
 if ($DlssDir) { $settings.LEONIDA_DLSS_DIR = $DlssDir }
-if ($Resolution) {
-    # The older path: a render scale and the title's own upscaler (rendered height over output height).
+if ($Resolution -or $Lowest) {
+    # The older path: a render scale and the title's own upscaler (rendered height over output height). -Lowest sets
+    # the lowest scale of the title's own dynamic resolution instead, which picks the scale above it by itself.
+    $height = if ($Resolution) { $Resolution } else { $Lowest }
     $outHeight = if ($SeriesX) { 2160 } else { 1080 }
     # Series X at 1440 lines or fewer: the title's own output is 2560x1440 (LEONIDA_OUTPUT, the loader's hooks.rs),
     # not 3840x2160 shrunk into the window afterwards. The frame takes as long (it is not the pixels': 2026-11-27),
     # the picture was the same in the runs of that day, and the card and the PC hold about 1.5 GB less.
     # -More @{LEONIDA_OUTPUT='3840x2160'} is the 4K output as before.
-    if ($SeriesX -and [int]$Resolution -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
+    if ($SeriesX -and [int]$height -le 1440 -and -not $More.ContainsKey('LEONIDA_OUTPUT')) {
         $settings.LEONIDA_OUTPUT = '2560x1440'
         $outHeight = 1440
     }
-    if ([int]$Resolution -gt $outHeight) { Write-Host "That console outputs ${outHeight}p: ${Resolution}p is above it."; return }
-    $settings.LEONIDA_RENDER_SCALE = ([int]$Resolution / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    if ([int]$height -gt $outHeight) { Write-Host "That console outputs ${outHeight}p: ${height}p is above it."; return }
+    $scale = ([int]$height / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    if ($Resolution) { $settings.LEONIDA_RENDER_SCALE = $scale } else { $settings.LEONIDA_RENDER_SCALE_MIN = $scale }
     $settings.LEONIDA_OWN_UPSCALER = '1'
 } elseif ($dlssOn) {
     $settings.LEONIDA_UPSCALE = 'dlss'
@@ -246,18 +344,24 @@ if ($Resolution) {
 }
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
+if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
-if (-not $FrameGen -and -not $NoFrameGen -and $Resolution -and -not $RayTracing -and $StreamlineDir) {
+if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
     $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
         # evenly between the rendered ones (fg.rs, limit_us). Same save, 1080 lines, RTX 4060 Ti (2026-11-28): rendered
         # frames 70.6 ms mean, 68.8 median, 76.6 p90 without it; 72.5, 71.4, 76.7 with 28 (the spread of a phase's
-        # p90 over its median 7.8 -> 5.3 ms); 26 cost two shown frames a second for no more evenness.
+        # p90 over its median 7.8 -> 5.3 ms); 26 cost two shown frames a second for no more evenness. Again at the
+        # launcher's default of 2026-11-29 (the title's dynamic resolution, one start each, standing): rendered
+        # frames 72 to 76 ms median whatever the limit (28: 73.8, 30: 72.3 and 76.4, 32: 66.8 and 71.6, none: 74.4;
+        # the start's view, 10,700 to 11,900 draws, decides it), the card 90 to 96 % busy; the p90 3.2 ms over the
+        # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
+        # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
         $settings.LEONIDA_FG_LIMIT_FPS = '28'
     }
@@ -311,6 +415,18 @@ if ($env:LEONIDA_WATER_TRANSMISSION -ne '1') {
     if ($settings.LEONIDA_SKIP_PIPELINES) { $skip = @($settings.LEONIDA_SKIP_PIPELINES) + $skip }
     $settings.LEONIDA_SKIP_PIPELINES = $skip -join ','
 }
+# Leonida: the title's motion blur is left out unless -MotionBlur: its first pass, the downsample
+# (CS_MotionBlurDownSample*, four variants), so the later passes find no movement and blur nothing. The blur is
+# by the movement of one frame: at 12-14 frames a second its smears are twice as long as at the console's 30, and
+# its tiles show as blocks of an older picture on camera turns (the user's "ghosting" and "blocky glitches").
+# Waterside save, camera turns recorded (2026-11-28): with it, smears at the end of every turn (framescan) and
+# blocky streaks on trees (runs mb, hz1); without it, mbo1/mbo2, no smear in any turn and no stale blocks. Leaving
+# out a later pass instead pastes stale tiles (PS_MotionBlurLowRes) or keeps old movement (ProcessNeighborhood).
+# As voidopcode/vilocity a0aa988 (GPL-3.0) found: clean in 670 frames.
+if (-not $MotionBlur) {
+    $mb = '51e19585b4753814,aaabcd7a8ec90db8,9f3ecb8d133084bf,2a00e6082220d9a5'
+    $settings.LEONIDA_SKIP_PIPELINES = if ($settings.LEONIDA_SKIP_PIPELINES) { "$($settings.LEONIDA_SKIP_PIPELINES),$mb" } else { $mb }
+}
 if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -322,7 +438,7 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # free and read 100-200 pages a second from the page file; with the windows in the card's memory it held 24.7
     # GB and the PC had 3 GB free. The frame took as long either way.
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
-    if ($ram -gt 0 -and $ram -lt 48GB) {
+    if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
         Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB (-WindowsBarMB 0 turns this off)"
     }
@@ -358,6 +474,30 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
+    if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
+    if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $FidelityFxDir $_ }
+    if ($fsrFiles | Where-Object { -not (Test-Path $_) }) {
+        Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
+        Write-Host "in $FidelityFxDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } elseif ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
+        Write-Host 'Ray tracing is on: FSR 3 frame generation is left off (as DLSS frame generation is).'
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } else {
+        $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
+        if ($settings.LEONIDA_FRAME_GEN) {
+            Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
+            $settings.Remove('LEONIDA_FRAME_GEN')
+        }
+        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
+        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
+        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
+    }
+}
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
 # loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
@@ -381,16 +521,17 @@ if ($console -eq 'series-x') {
 }
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'NoPrecompile', 'Log', 'Capture') {
+foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -400,6 +541,7 @@ $scaled = if ($settings.LEONIDA_RENDER_SCALE) { " from render scale $($settings.
 # With the title's own upscaler forced, DLSS and the stretch are never asked: the title upscales by itself.
 $own = $settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0'
 $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($settings.LEONIDA_RENDER_SCALE), the title's upscaler" }
+    elseif ($own -and $settings.LEONIDA_RENDER_SCALE_MIN) { "the title's dynamic resolution from render scale $($settings.LEONIDA_RENDER_SCALE_MIN) up, its upscaler" }
     elseif ($own) { "the title's upscaler" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'dlss') { "DLSS$scaled" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'stretch') { "stretched$scaled (no DLSS)" }
@@ -408,6 +550,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
 $extras = ''
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {

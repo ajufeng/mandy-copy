@@ -86,7 +86,8 @@ like a scripted one. The file is read again at most every 250 ms. It is for loca
 
 `scripts/build_runtime.ps1` (what `make_game.py` runs) builds the shim only on its CMake path, when Visual Studio's
 C++ CMake tools are installed. Its direct-`cl.exe` fallback compiles a fixed file list without the shim and warns
-about it.
+about it. `make_game.py`'s runtime stage on Windows runs it with `-FetchSdl3`, so a build made the usual way has
+controller, keyboard and mouse input; `--no-sdl3` leaves the download out (an installed SDL3 is still used).
 
 ## Mapping
 
@@ -119,11 +120,13 @@ controller-button array (`GetControllerButtonState`, indexed in SDL's `SDL_Gamep
 
 ## Keyboard pad
 
-The title reads gamepads only, so keyboard input has to arrive as a gamepad. With `LEONIDA_KEYBOARD_PAD` set, the
-shim attaches one SDL virtual gamepad named `Keyboard pad (Leonida)` and presses its buttons from the keyboard on
-every poll. It then goes through the same path as a real pad: a device object, the next free player slot, readings,
-reading and device callbacks, and UI navigation derived from its buttons. It reports no rumble motors. It is off by
-default. If SDL fails to attach or open the keyboard pad, the shim retries after one second while the pad is
+The title reads gamepads only, so keyboard input has to arrive as a gamepad. The shim attaches one SDL virtual
+gamepad named `Keyboard pad (Leonida)` and presses its buttons from the keyboard on every poll. It then goes
+through the same path as a real pad: a device object, the next free player slot, readings, reading and device
+callbacks, and UI navigation derived from its buttons. It reports no rumble motors. It is on by default in the
+focused mode, so a player without a pad can still play; `LEONIDA_KEYBOARD_PAD=off` removes it.
+
+If SDL fails to attach or open the keyboard pad, the shim retries after one second while the pad is
 enabled. Only the first failure in a continuous series is logged; turning the pad off and back on retries immediately.
 
 | key | button |
@@ -169,9 +172,10 @@ the window can still be dragged; it comes back once the button is released. The 
 owns the game's window, which is the title's, not the shim's.
 
 Keys are read with `GetAsyncKeyState`, which needs no window or message loop (SDL's keyboard is part of its video
-subsystem, which this build leaves out) and works under Wine. With `LEONIDA_KEYBOARD_PAD=1` keys count only while a
-window of this process is in the foreground. Losing focus releases keyboard and mouse input. The cursor is read
-afresh on return so the right stick does not jump. Scripted presses run with or without focus for unattended runs.
+subsystem, which this build leaves out) and works under Wine. By default (or with `LEONIDA_KEYBOARD_PAD=1`), keys
+count only while a window of this process is in the foreground. Losing focus releases keyboard and mouse input.
+The cursor is read afresh on return so the right stick does not jump. Scripted presses run with or without focus
+for unattended runs.
 `LEONIDA_KEYBOARD_PAD=always` reads physical input whatever has focus; a console tool such as
   `gameinput_probe` needs it, because its console window belongs to the terminal, not to the tool.
 - Force feedback and haptics run through a fake haptic backend (`rt::gameinput::set_haptic_source`), because SDL's
@@ -529,8 +533,8 @@ line is logged when it takes effect); tracking goes on underneath, so clearing i
 | `LEONIDA_PROMPTS` | `auto` | forces the [active input](#active-input) family: `xbox`, `playstation` (or `ps5`), `ps4`, `ps3`, `nintendo` or `keyboard`; `auto` follows the devices |
 | `LEONIDA_PROMPTS_SWITCH_MS` | `300` | shortest time between two changes of the active input family, 0..2000 ms |
 | `LEONIDA_GAMEINPUT_THREAD` | `1` | `0` stops the background poll thread; only `rt::gameinput::poll()` then reads the pads (tests) |
-| `LEONIDA_KEYBOARD_PAD` | `off` | `1` adds the [keyboard pad](#keyboard-pad), read while this process has focus; `always` reads keys whatever has focus |
-| `LEONIDA_INPUT_SCRIPT` | unset | Comma-separated `button@seconds` entries, e.g. `a@2,a@4,start@6`. With SDL3 they drive the keyboard pad, which has to be enabled; without SDL3 they drive [one scripted pad](#scripted-input-without-sdl3), the only device. The first pad update (without SDL3, the first `GameInputCreate`) reads the script once at startup and starts the clock. `reload_config()` does not reread it. Each press lasts 300 ms, or `hold` seconds when the entry is `button@seconds:hold` (more than 0, at most 600). With SDL3 a press then stays down until the title has read the pads six times since it began, but never past 5 s from its start (or its hold, if longer). A title reads its pad once a frame, so at a few seconds a frame a 300 ms press can fall between two reads and never arrive: on the retail title's "Couldn't autosave" prompt, three 300 ms `b` presses did nothing, while 120 presses 0.5 s apart got through; one `b@1100:3` replaces them. Buttons are `a b x y start back lb rb up down left right`. Spaces around entries are allowed. Empty entries, unknown buttons, invalid times (including negative or non-finite values) and invalid holds (0 or less, more than 600, not a number) are counted and ignored. |
+| `LEONIDA_KEYBOARD_PAD` | `1` | the [keyboard pad](#keyboard-pad), read while this process has focus; `always` reads keys whatever has focus; `off` removes it |
+| `LEONIDA_INPUT_SCRIPT` | unset | Comma-separated `button@seconds` entries, e.g. `a@2,a@4,start@6`. With SDL3 they drive the keyboard pad (on unless `LEONIDA_KEYBOARD_PAD=off`); without SDL3 they drive [one scripted pad](#scripted-input-without-sdl3), the only device. The first pad update (without SDL3, the first `GameInputCreate`) reads the script once at startup and starts the clock. `reload_config()` does not reread it. Each press lasts 300 ms, or `hold` seconds when the entry is `button@seconds:hold` (more than 0, at most 600). With SDL3 a press then stays down until the title has read the pads six times since it began, but never past 5 s from its start (or its hold, if longer). A title reads its pad once a frame, so at a few seconds a frame a 300 ms press can fall between two reads and never arrive: on the retail title's "Couldn't autosave" prompt, three 300 ms `b` presses did nothing, while 120 presses 0.5 s apart got through; one `b@1100:3` replaces them. Buttons are `a b x y start back lb rb up down left right`. Spaces around entries are allowed. Empty entries, unknown buttons, invalid times (including negative or non-finite values) and invalid holds (0 or less, more than 600, not a number) are counted and ignored. |
 | `LEONIDA_MOUSE_SENSITIVITY` | `1` | scales how far the mouse moves the keyboard pad's right stick, 0.1..10 |
 
 SDL's own hints (`SDL_JOYSTICK_*`, see SDL's `SDL_hints.h`) also apply, for example `SDL_JOYSTICK_HIDAPI_PS5=0` to
@@ -639,8 +643,10 @@ holds stays valid after it leaves the history.
 | nothing newer, or nothing older after the horizon | `GAMEINPUT_E_READING_NOT_FOUND` |
 
 After a pad is plugged back in, its last reading before the unplug leads to the reconnect snapshot, older ones are
-`REFERENCE_READING_TOO_OLD`, and sequence numbers carry on. Timestamps are poll times, so a change shorter than one poll
-(2 ms with the thread) is not seen.
+`REFERENCE_READING_TOO_OLD`, and sequence numbers carry on. Each poll drains SDL's gamepad button and axis events.
+For each connected pad, events with the same SDL timestamp form one sample. Intermediate samples reach the history
+and reading or Guide callbacks, while the final reading uses the current pad snapshot. GameInput timestamps still
+record when the shim polled. A short press is recoverable when the SDL backend reports its two edges with distinct timestamps.
 
 ### Device identity
 
@@ -700,8 +706,8 @@ rests on a transcription rather than on a side-by-side compile.
 - `gameinput_test` (CTest, no controller): turns SDL's real backends off and drives the shim through
   `rt::shims::find` with SDL virtual joysticks, an Xbox-style pad with trigger motors, a DualSense (Sony
   `054c:0ce6`) and a pad without trigger motors. It checks enumeration and device callbacks, the button, stick,
-  trigger and UI-navigation mapping, reading callbacks and sequence numbers, the reading history (a tap read after
-  the fact, both directions, two pads interleaved and filtered by device, ageing out, held readings, unplug and
+  trigger and UI-navigation mapping, reading callbacks and sequence numbers, the reading history (a button and trigger
+  tapped between two shim polls, both directions, two pads interleaved and filtered by device, ageing out, held readings, unplug and
   replug), the guide button, motor and trigger
   rumble as SDL receives them, the DualSense effect bytes in each `LEONIDA_DS_TRIGGERS` mode, the lightbar, a
   dispatcher and its quota, async and blocking enumeration, unregistering, unplugging and replugging, and three identical pads
@@ -751,7 +757,7 @@ These need the game executable or a test on hardware:
   built against one of those, the vtables need a second set.
 - **IIDs.** `QueryInterface` answers the v0 IIDs from the public header.
 - **Reading history.** Microsoft's [next reading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getnextreading)
-  and [previous reading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getpreviousreading) pages describe half a second of readings per device and failure when old readings leave the stream. The table above records the shim's HRESULT choices. Changes faster than the poll are not seen.
+  and [previous reading](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/interfaces/igameinput/methods/igameinput_getpreviousreading) pages describe half a second of readings per device and failure when old readings leave the stream. The table above records the shim's HRESULT choices.
   `GetTemporalReading` returns `E_NOTIMPL` with a null reading on purpose: Microsoft's
   [reference page](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/input/gameinput/deprecated/interfaces/igameinput/methods/igameinput_gettemporalreading)
   says it "was never implemented in v0" and returns `E_NOTIMPL`, and v1 removed it. The v0 header (NuGet

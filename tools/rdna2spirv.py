@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -85,6 +86,9 @@ W64G_COUNTS = Counter()   # tiers of the wave64 VS/PS/GS translated so far, for 
 # barycentrics, so .y/.z are AMD's i/j as with BaryCoordKHR.
 BARY_FALLBACK = False
 SHADER_CLOCK = False
+# --int64-addresses: keep 64-bit integer address arithmetic (Int64) instead of lowering it to 32-bit pairs; see
+# lower_addr64.
+ADDR_PAIR = True
 FMA_KHR = False          # --fma khr: fused multiply-adds are OpFmaKHR (SPV_KHR_fma, VK_KHR_shader_fma), not GLSL Fma
 FMA_EXACT = False        # --fma exact: fused multiply-adds are emulated from single-rounded f32 ops (Gen.fma_exact)
 # --texel-offset-fallback: image_sample*_o without VK_KHR_maintenance8. The run-time texel offset is folded into the
@@ -455,6 +459,7 @@ class Gen:
         self.param_max = -1         # VS/MS: the highest exp paramN (--f16-interp-fallback keeps halves above it)
         self.f16_half_outs = {}     # VS/MS, --f16-interp-fallback: param n -> its two decoded-half output names
         self.ij_capture = {}        # computed-I/J pairs: pair key -> the I float id the p1 loaded (SHADER-177)
+        self.ij_deriv = {}          # PS without PerVertexKHR: (input_name, comp) -> tag for quad-derivative IJ
         self.uses_psb = False
         self.uses_active = False
         self.vm_latch = False      # PS: EXEC can change after a `vm` or color export, so EXEC at those is kept
@@ -1115,6 +1120,17 @@ class Gen:
     def unless_rtz(self, is_z, v):
         r = self.tmp()
         self.emit(f"{r} = OpSelect %uint {is_z} {self.cu(0)} {v}")
+        return r
+
+    def f16_round(self, f):
+        """f32 ``f`` -> the f32 nearest f16 value (round to nearest even), i.e. the value an f16 word holds.
+
+        Used for the interpolation's P10/P20 deltas, which the SPI rounds to f16 (SHADER-468). The bits come from
+        f16_bits, so no driver can fold the round trip away (#512, #513), and UnpackHalf2x16 of integer-built bits
+        is exact for every f16 including the denormals and inf."""
+        v2, r = self.tmp(), self.tmp()
+        self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {self.f16_bits(f)}")
+        self.emit(f"{r} = OpCompositeExtract %float {v2} 0")
         return r
 
     def f16_omod(self, h, mods):
@@ -2090,7 +2106,10 @@ class Gen:
             self.emit(f"OpStore %vcc_hi {self.load_reg('sgpr', s['r'] + 1)}")
             return
         if d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
-            self.emit(f"OpStore %vcc {self.mask_src(s)}")
+            m = self.mask_src(s)
+            self.emit(f"OpStore %vcc {m}")
+            if self.wave64 and d["t"] == "vcc":
+                self.emit(f"OpStore %vcc_hi {m}")
             return
         if d["k"] != "sgpr" or d.get("n") != 2:
             raise Unsupported("s_mov_b64 destination")
@@ -6459,7 +6478,7 @@ class Gen:
     @staticmethod
     def _maskable_b32(x):
         return x["k"] in ("sgpr", "imm") or (
-            x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") == "null")
+            x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") in ("null", "m0", "scc", "src_scc"))
         )
 
     def _mask_b32_dst_half(self, d, srcs):
@@ -6550,7 +6569,7 @@ class Gen:
         # lane_masks merges a mask on one path with plain data on another by dropping the register,
         # so "not in cur_masks" does not prove it is data on every path. Keep a conservative set.
         self.ever_mask = {r for m in self.lane_masks.values() for r in m if isinstance(r, int)}
-        slots = lane_masks.parked(blocks[0], self.lane_masks)
+        slots = lane_masks.parked(blocks[0], self.lane_masks, wave64=self.wave64)
         self.parked = {slot: self.SGPRS + i for i, slot in enumerate(slots)}
 
     def mask_half(self, a):
@@ -6763,6 +6782,8 @@ class Gen:
                 self.emit(f"{cur} = OpLoad %uint %vcc")
                 self.emit(f"{new} = OpSelect %uint {inh} {v} {cur}")
                 self.emit(f"OpStore %vcc {new}")
+                if h:
+                    self.emit(f"OpStore %vcc_hi {new}")
             return
         self.mask_dst(d, v)
 
@@ -6784,6 +6805,25 @@ class Gen:
         self.emit(f"{z} = OpSelect %uint {any_} {self.cu(1)} {self.cu(0)}")
         self.emit(f"OpStore %scc {z}")
 
+    def _wqm_dst_is_lane_mask(self, d):
+        """True when a plain-data s_wqm write to `d` produces a register tracked as a lane mask."""
+        if d["k"] != "special":
+            return False
+        t = d.get("t", "")
+        if t.startswith("exec"):
+            return True
+        if t not in ("vcc", "vcc_lo", "vcc_hi") or self.cur_ins is None:
+            return False
+        st = dict(self.cur_masks)
+        for x in self.cur_ins["args"][1:]:
+            if x.get("k") == "sgpr" and x.get("n", 1) == 1:
+                r = x["r"]
+                if r not in st and self.sgpr_imm.get(r) in (0, 0xFFFFFFFF):
+                    st[r] = lane_masks.EITHER
+        lane_masks.step(st, self.cur_ins, self.wave64)
+        key = "vcc_hi" if (not self.wave64 and t == "vcc_hi") else "vcc"
+        return st.get(key) in lane_masks.MASK_KINDS
+
     def wqm(self, op, a):
         """s_wqm_b32 / s_wqm_b64: D = every quad (4 consecutive bits) of S0 that has a bit set becomes 1111;
         SCC = D != 0. A lane mask is one bit per lane here (this lane's), so the quad's bits are gathered with
@@ -6803,6 +6843,13 @@ class Gen:
             words = [self.load_reg("sgpr", src["r"]), self.load_reg("sgpr", src["r"] + 1)]
         elif op.endswith("b64") and src["k"] == "imm":
             words = [self.cu(src["v"] & 0xFFFFFFFF), self.cu((src["v"] >> 32) & 0xFFFFFFFF)]
+        elif op.endswith("b64") and src["k"] == "special" and src.get("t") == "vcc":
+            lo, hi = self.tmp(), self.tmp()
+            self.emit(f"{lo} = OpLoad %uint %vcc")
+            self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            words = [lo, hi]
+        elif op.endswith("b64") and src["k"] == "special" and src.get("t") == "null":
+            words = [self.cu(0), self.cu(0)]
         else:
             words = [self.src_u(src)] + ([self.cu(0)] if op.endswith("b64") else [])
         res = [self.wqm_word(w) for w in words]
@@ -6811,21 +6858,29 @@ class Gen:
             self.store_reg("sgpr", d["r"], res[0])
             if len(res) == 2:
                 self.store_reg("sgpr", d["r"] + 1, res[1])
-        elif not self.wave64 and d["k"] == "special" and d.get("t") == "vcc_hi":
-            self.emit(f"OpStore %vcc_hi {res[0]}")
+        elif d["k"] == "special" and d.get("t") == "null":
+            pass
+        elif d["k"] == "special" and d.get("t") == "m0":
+            self.emit(f"OpStore %m0 {res[0]}")
+        elif d["k"] == "special" and d.get("t") in ("vcc", "vcc_lo", "vcc_hi") and not self._wqm_dst_is_lane_mask(d):
+            if d["t"] == "vcc_hi":
+                self.emit(f"OpStore %vcc_hi {res[0]}")
+            else:
+                self.emit(f"OpStore %vcc {res[0]}")
+                if len(res) == 2:
+                    self.emit(f"OpStore %vcc_hi {res[1]}")
         else:
-            # EXEC / VCC filled from data: this lane takes its own bit of the result.
+            # EXEC / mask-valued VCC filled from data: this lane takes its own bit of the result.
             lane = self.wave_lane()
-            sh, b, pick = self.tmp(), self.tmp(), self.tmp()
-            self.emit(f"{sh} = OpBitwiseAnd %uint {lane} {self.cu(31)}")
             word = res[0]
             if len(res) == 2:
                 hi, word = self.tmp(), self.tmp()
                 self.emit(f"{hi} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
                 self.emit(f"{word} = OpSelect %uint {hi} {res[1]} {res[0]}")
-            self.emit(f"{b} = OpBitFieldUExtract %uint {word} {sh} {self.cu(1)}")
-            self.emit(f"{pick} = OpSelect %uint {self.tmp_bool_nz(b)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
+            pick = self._scalar_word_lane_bit(word, lane)
             self.put_mask(d, pick, half)
+            if self.wave64 and d["k"] == "special" and d.get("t") == "vcc_hi":
+                self.emit(f"OpStore %vcc_hi {res[0]}")
         nz = res[0]
         if len(res) == 2:
             nz = self.tmp()
@@ -6890,9 +6945,27 @@ class Gen:
             self.emit(f"{v} = OpLoad %uint %vcc_hi")
             return v if self.holds_lane_mask(a) else self._scalar_word_lane_bit(v)
         if a["k"] == "special" and a["t"] in ("vcc", "vcc_lo", "vcc_hi"):
-            v = self.tmp()
-            self.emit(f"{v} = OpLoad %uint %vcc")
-            return v if not self.wave32_vcc_pointer or self.holds_lane_mask(a) else self._scalar_word_lane_bit(v)
+            if self.holds_lane_mask(a):
+                v = self.tmp()
+                self.emit(f"{v} = OpLoad %uint %vcc")
+                return v
+            lane = self.wave_lane()
+            if a["t"] == "vcc_hi":
+                # Wave64 32-bit vcc_hi holding plain data: lane L takes bit (L & 31) of %vcc_hi.
+                v = self.tmp()
+                self.emit(f"{v} = OpLoad %uint %vcc_hi")
+                return self._scalar_word_lane_bit(v, lane)
+            word = self.tmp()
+            self.emit(f"{word} = OpLoad %uint %vcc")
+            if a["t"] == "vcc" and wide and self.wave64:
+                # Wave64 64-bit VCC holding plain data: lanes 0..31 read %vcc and 32..63 read %vcc_hi,
+                # matching the SGPR-pair fallback above. A missed lane mask keeps 0 / ~0 in both halves.
+                hi, up, sel = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+                self.emit(f"{up} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
+                self.emit(f"{sel} = OpSelect %uint {up} {hi} {word}")
+                word = sel
+            return self._scalar_word_lane_bit(word, lane)
         if a["k"] == "special" and a["t"] in ("exec", "exec_lo", "exec_hi"):
             return self.exec_value()
         if a["k"] == "imm":
@@ -6916,6 +6989,17 @@ class Gen:
             self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
             self.emit(f"{r} = OpSelect %uint {self.tmp_bool_nz(bit)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
             return r
+        if a["k"] == "special" and a.get("t") in ("m0", "scc", "src_scc"):
+            v = self.src_u(a)
+            if wide and self.wave64:
+                lane = self.wave_lane()
+                hi = self.tmp()
+                self.emit(f"{hi} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
+                bit = self._scalar_word_lane_bit(v, lane)
+                r = self.tmp()
+                self.emit(f"{r} = OpSelect %uint {hi} {self.cu(0)} {bit}")
+                return r
+            return self._scalar_word_lane_bit(v)
         raise Unsupported("mask operand")
 
     def is_mask_op(self, x):
@@ -7040,6 +7124,8 @@ class Gen:
                 self.store_reg("sgpr", d["r"] + 1, v)
         elif d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {v}")
+            if self.wave64 and d["t"] == "vcc":
+                self.emit(f"OpStore %vcc_hi {v}")
         elif d["k"] == "special" and d["t"] == "vcc_hi" and not self.wave64:
             self.emit(f"OpStore %vcc_hi {v}")
         else:
@@ -8828,6 +8914,13 @@ class Gen:
                 lo, hi = self.load_reg("sgpr", a[1]["r"]), self.load_reg("sgpr", a[1]["r"] + 1)
             elif op.endswith("b64") and a[1]["k"] == "imm":
                 lo, hi = self.src64_data(a[1], op)      # a constant's own 64 bits, as s_ff1_i32_b64 reads them
+            elif op.endswith("b64") and a[1]["k"] == "special" and a[1].get("t") == "vcc":
+                # Plain 64-bit scalar data in VCC (not a lane mask): read both %vcc and %vcc_hi, as bitcmp does.
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif op.endswith("b64") and a[1]["k"] == "special" and a[1].get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             else:
                 lo, hi = (self.mask_src(a[1]), self.cu(0)) if op.endswith("b64") else (self.src_u(a[1]), self.cu(0))
             if "bcnt0" in op:
@@ -8904,6 +8997,12 @@ class Gen:
                 if op != "s_flbit_i32_b64" or not self.wave64:
                     raise Unsupported(op + " of a lane mask")
                 lo, hi = self.wave_mask(x)
+            elif x["k"] == "special" and x.get("t") == "vcc":
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif x["k"] == "special" and x.get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             elif x["k"] == "sgpr" and x.get("n") == 2:
                 lo, hi = self.load_reg("sgpr", x["r"]), self.load_reg("sgpr", x["r"] + 1)
             elif x["k"] == "imm":
@@ -8946,6 +9045,12 @@ class Gen:
                 # A 64-bit constant's own 64 bits (inline negative constants sign-extend, literals zero-extend),
                 # matching s_bcnt0/1_i32_b64 and src64_data.
                 lo, hi = self.src64_data(a[1], op)
+            elif a[1]["k"] == "special" and a[1].get("t") == "vcc":
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif a[1]["k"] == "special" and a[1].get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             elif a[1]["k"] != "sgpr" or a[1].get("n") != 2:
                 lo, hi = self.mask_src(a[1]), self.cu(0)
             else:
@@ -9251,7 +9356,7 @@ class Gen:
                 # shuffle would index a lane the 32-lane subgroup of a VS/PS/GS may not have (lane >= 32).
                 self.dst(a[0], self.src_u(a[1]))
                 return
-            slot = lane_masks.lane_slot(a[1], a[2])
+            slot = lane_masks.lane_slot(a[1], a[2], wave64=self.wave64)
             if slot in self.cur_masks:
                 # A lane mask parked there by v_writelane (a saved EXEC, when the shader ran out of SGPRs): this
                 # lane's bit comes back, from the slot the write kept it in. The shuffle would hand every lane
@@ -9274,7 +9379,7 @@ class Gen:
             self.dst(a[0], r)
         elif op == "v_writelane_b32":
             # vD[lane] = sS: only the named lane changes (independent of EXEC, as on hardware).
-            slot = lane_masks.lane_slot(a[0], a[2])
+            slot = lane_masks.lane_slot(a[0], a[2], wave64=self.wave64)
             if slot and slot[1:] in self.w64_scalar_spills:
                 self.store_reg("sgpr", self.parked[slot[1:]], self.src_u(a[1]))
                 return
@@ -11273,7 +11378,7 @@ class Gen:
             # 16-bit <-> f16 conversions of the low half (op_sel:[src,dst] picks the high half of the source / of the
             # destination); the other half of the destination is kept, as for the other 16-bit-result ops. f16 -> int
             # truncates toward zero, saturates to the 16-bit range (an f16 infinity too) and gives 0 for NaN, as the
-            # 32-bit conversions do (docs/design.md, "Float-to-int saturation"); output modifiers stay rejected on it.
+            # 32-bit conversions do (docs/design.md, "Float-to-int saturation"); clamp and omod are accepted as no-ops (below).
             # int -> f16 applies clamp_mods (mul:/div: then [0, 1] clamp) and rounds like every f16 result (f16_out).
             sel, dhi = self.opsel_bits(mods, 1)
             if op in ("v_cvt_f16_u16", "v_cvt_f16_i16"):
@@ -11936,8 +12041,13 @@ class Gen:
                 # VOP3 clamp applies to the f16 result (ACO: dst(F16); llvm-mc takes clamp but no omod on this op).
                 # Until 2026-11-22 it was dropped. A partial write like the other f16 results: the high half of vdst is
                 # kept (SHADER-430, measured on gfx1036 with tools/hw_oracle: a preset 0xdead high half survived every
-                # case). It used to be zeroed.
-                self.write_lo16(a[0], self.f16_res(self.clamp_f16(f, mods)))
+                # case). It used to be zeroed. The narrow is always toward zero: MODE.FP_ROUND decides the rounding
+                # of an f16 VALU result, and every AMD compiler sets that field to toward zero around this pair
+                # (LLVM's SIModeRegister: "f16 interpolation instructions need double precision round to zero"; the
+                # Windows driver's ISA shows s_round_mode 0x000c around v_interp_p1ll_f16 / v_interp_p2_f16 on
+                # gfx1036), so f16_res's MODE read is bypassed. Measured: toward zero explains 65,536 of 65,536
+                # samples, nearest even 39,607 (SHADER-468).
+                self.write_lo16(a[0], self.f16_bits(self.clamp_f16(f, mods), rtz=True))
             else:   # p1ll/p1lv produce the f32 intermediate consumed by p2_f16
                 self.dst(a[0], self.tou(f))
         elif op in SOPC_CMP32_OPS:
@@ -15346,6 +15456,38 @@ class Gen:
         self.emit(f"{t} = OpBitcast %float {u}")
         return t
 
+    # shortcut: --f16-interp-fallback has no PerVertexKHR inputs, so computed (i, j) reconstructs P(i, j) from the
+    # smooth input P_c and 1-pixel OpDPdxFine / OpDPdyFine differences of (%bary.y, %bary.z, P). Binary32 rasterizer
+    # quantization on (%bary, P) (~0.5*ulp(P_c) + |P10|*0.5*ulp(I_c) + |P20|*0.5*ulp(J_c)) is amplified by the pixel
+    # step (1 + 2*|alpha| + 2*|beta|, ~|i - I_c| / |dI/dx| up to the primitive's pixel span), and det == 0 (including
+    # line primitives where J is constant across the quad) returns P_c instead of extrapolating along one axis.
+    def ij_quad_eval(self, name, comp, ij):
+        """Approximate P(i, j) = P0 + i*(P1 - P0) + j*(P2 - P0) without PerVertexKHR inputs (--f16-interp-fallback).
+        In real arithmetic perspective-correct BaryCoordKHR (%bary) makes smooth P affine in (I, J) across a 2x2 quad,
+        but binary32 quad finite differences scale input rounding by (|alpha| + |beta|) pixels and fall back to P_c on
+        a zero/subnormal/non-finite determinant. %entry precomputes the uniform 2x2 Jacobian and (P_c, dPdxFine,
+        dPdyFine) so sites inside non-uniform branches or loops execute pure scalar ALU with no derivative ops."""
+        key = (name, comp)
+        tag = self.ij_deriv.setdefault(key, len(self.ij_deriv))
+        i, j = ij
+        di, dj, na0, na1, na, alp, nb0, nb1, nb, bet, mx, s, my, r0, r = (self.tmp() for _ in range(15))
+        self.emit(f"{di} = OpFSub %float {i} %ij_ic")
+        self.emit(f"{dj} = OpFSub %float {j} %ij_jc")
+        self.emit(f"{na0} = OpFMul %float {di} %ij_djy")
+        self.emit(f"{na1} = OpFMul %float {dj} %ij_diy")
+        self.emit(f"{na} = OpFSub %float {na0} {na1}")
+        self.emit(f"{alp} = OpFMul %float {na} %ij_idet")
+        self.emit(f"{nb0} = OpFMul %float %ij_dix {dj}")
+        self.emit(f"{nb1} = OpFMul %float %ij_djx {di}")
+        self.emit(f"{nb} = OpFSub %float {nb0} {nb1}")
+        self.emit(f"{bet} = OpFMul %float {nb} %ij_idet")
+        self.emit(f"{mx} = OpFMul %float {alp} %ijx_{tag}")
+        self.emit(f"{s} = OpFAdd %float %ijc_{tag} {mx}")
+        self.emit(f"{my} = OpFMul %float {bet} %ijy_{tag}")
+        self.emit(f"{r0} = OpFAdd %float {s} {my}")
+        self.emit(f"{r} = OpSelect %float %ij_nz {r0} %ijc_{tag}")
+        return r
+
     def attribute(self, n, comp, flat=False, half=None, ij=None, vertex_delta=None):
         """Component `comp` of fragment input attribute n (declared as a vec4 Input at Location n).
 
@@ -15358,11 +15500,15 @@ class Gen:
 
         --f16-interp-fallback: an f16 read (`half` 0/1) of an attribute in f16_halves is component `comp` of the smooth
         input at f16_half_location(n, half), which the producer fills with that half decoded to f32 (F16_HALVES).
-        Other reads of such an attribute take the raw word as on any location (smooth, or flat = provoking vertex)."""
+        Other reads of such an attribute take the raw word as on any location (smooth, or flat = provoking vertex).
+        Without per_vertex (--f16-interp-fallback), a computed-I/J read (`ij` not None) evaluates
+        P(i, j) from the smooth input's %entry quad derivatives through `ij_quad_eval`."""
         if half is not None and n in self.f16_halves:
             name = f"%in_f16h{n}_{half}"
             self.inputs.setdefault(name, None)  # resolved in assemble() once every raw attribute is known
             self.interpolated.add(name)
+            if ij is not None:
+                return self.ij_quad_eval(name, comp, ij)
             p, v = self.tmp(), self.tmp()
             self.emit(f"{p} = OpAccessChain %_ptr_Input_float {name} {self.cu(comp)}")
             self.emit(f"{v} = OpLoad %float {p}")
@@ -15372,6 +15518,8 @@ class Gen:
         if not flat:
             self.interpolated.add(name)
         if n not in self.per_vertex:
+            if ij is not None:
+                return self.ij_quad_eval(name, comp, ij)
             p, v = self.tmp(), self.tmp()
             self.emit(f"{p} = OpAccessChain %_ptr_Input_float {name} {self.cu(comp)}")
             self.emit(f"{v} = OpLoad %float {p}")
@@ -15405,6 +15553,12 @@ class Gen:
         d1, d2, m1, m2, s, r = (self.tmp() for _ in range(6))
         self.emit(f"{d1} = OpFSub %float {pv[1]} {pv[0]}")
         self.emit(f"{d2} = OpFSub %float {pv[2]} {pv[0]}")
+        if half is not None:
+            # The SPI writes P10/P20 for a 16-bit channel as per-half f16 differences (SHADER-468: measured on
+            # gfx1036, an f16 delta overflows to inf where the f32 difference does not), so each delta is rounded
+            # to f16 before it is weighted. The weights and the sum stay f32 (measured: an exact f32 sum explains
+            # 65,536 of 65,536 samples, an f16 sum 57,583).
+            d1, d2 = self.f16_round(d1), self.f16_round(d2)
         self.emit(f"{m1} = OpFMul %float {d1} {i}")
         self.emit(f"{s} = OpFAdd %float {pv[0]} {m1}")
         self.emit(f"{m2} = OpFMul %float {d2} {j}")
@@ -16270,7 +16424,8 @@ def ms_prim_count(c, maxp):
 
 
 def mesh_compute_epilogue(gen):
-    """--mesh-compute: the mesh epilogue as buffer stores. Same barrier and counts as the mesh path; then lane 0
+    """--mesh-compute: the mesh epilogue as buffer stores, as lines (assemble indents them; ms_serial_epilogue
+    repeats the writes per pass). Same barrier and counts as the mesh path; then lane 0
     writes the header, lane i < vertex count its vertex and lane i < primitive count its primitive, at the offsets
     of gen.msc_layout in this workgroup's slot (linear workgroup index x + y*nx + z*nx*ny)."""
     c, lay = gen.cu, gen.msc_layout
@@ -16364,7 +16519,7 @@ def mesh_compute_epilogue(gen):
     for i, w in enumerate(("%mi0", "%mi1", "%mi2", "%mnb")):
         store(at("%mpb", 4 * i), w)
     L += ["OpBranch %msc_pend", "%msc_pend = OpLabel"]
-    return "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L)
+    return L
 
 
 def float_literal(bits):
@@ -16446,8 +16601,8 @@ def ms_serial_passes(gen, fn, lists):
 
 def ms_serial_epilogue(gen, lines, exports):
     """--mesh-serial-waves: the mesh epilogue for passes. `lines` is the epilogue of one invocation: the barrier,
-    the counts and OpSetMeshOutputsEXT, then (from the load of `%local_index` on) the writes of what the invocation
-    exported. The first part stays as it is, once; the writes are repeated per pass w with the pass's twins of the
+    the counts and OpSetMeshOutputsEXT (or, with --mesh-compute, mesh_compute_epilogue's barrier and counts), then
+    (from the load of `%local_index` on) the writes of what the invocation exported. The first part stays as it is, once; the writes are repeated per pass w with the pass's twins of the
     export variables and the output index real index + 64 * w, every id of the block renamed per pass."""
     cut = lines.index("%mli = OpLoad %uint %local_index")
     once, writes = lines[:cut], lines[cut + 1:]
@@ -16480,6 +16635,7 @@ def assemble(gen):
         gen.msc_layout = mesh_compute_layout(gen.ms["maxv"], gen.ms["maxp"], gen.clip_count if gen.uses_clip else 0,
                                              gen.cull_count if gen.uses_cull else 0, gen.ms_params)
         # Built here, before any constant is emitted, so every constant it asks for gets declared.
+        # --mesh-serial-waves: the constants of each pass's output index too (_translate asked for them).
         gen.msc_epilogue = mesh_compute_epilogue(gen)
     # --pc-tail-ubo: the uniform block exists only when the shader reads the tail (after the epilogue, which reads it).
     gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or msc)
@@ -16551,7 +16707,7 @@ def assemble(gen):
         if gen.uses_viewport:
             iface += ["%out_viewport"]
     iface += [f"%vin{reg}" for reg, _ in gen.vertex_inputs] + ["%user_data"] + (["%pc_tail"] if gen.uses_pc_tail else [])
-    bary = any(str(c).startswith("bary") for c in gen.frag_inputs.values()) or bool(gen.per_vertex)
+    bary = any(str(c).startswith("bary") for c in gen.frag_inputs.values()) or bool(gen.per_vertex) or bool(gen.ij_deriv)
     # --bary-fallback: %bary is a plain input at the lowest location no attribute uses, so no capability or
     # extension. Lowest free, not one past the highest: a PS whose only input is attr30 would otherwise put it at 31,
     # past what drivers with 128 input components accept (#804 review).
@@ -16583,6 +16739,8 @@ def assemble(gen):
         (["ImageQuery"] if gen.uses_query else []) + (["Sampled1D"] if gen.uses_tex_1d else []) + \
         (["MinLod"] if gen.uses_minlod else []) + (["ImageGatherExtended"] if gen.uses_img_offset else []) + \
         (["FragmentBarycentricKHR"] if bary_builtin else [])
+    if gen.ij_deriv:
+        caps.append("DerivativeControl")
     if gen.uses_vote:
         caps += [c for c in ("GroupNonUniform", "GroupNonUniformVote") if c not in caps]
     if gen.uses_ballot or gen.uses_bcast_first:
@@ -16653,7 +16811,7 @@ def assemble(gen):
         hdr += ["OpExecutionMode %main Triangles", "OpExecutionMode %main Invocations 1",
                 "OpExecutionMode %main OutputTriangleStrip", f"OpExecutionMode %main OutputVertices {gen.gs['maxv']}"]
     if msc:
-        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*gen.ms["size"]))
+        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])))
     elif ms:
         hdr += ["OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])),
                 f"OpExecutionMode %main OutputVertices {gen.ms['maxv']}",
@@ -17278,6 +17436,34 @@ def assemble(gen):
                 continue
             fn += [f"%fc{c} = OpCompositeExtract %float %fc {c}", f"%fcu{c} = OpBitcast %uint %fc{c}",
                    f"%fcp{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", f"OpStore %fcp{c} %fcu{c}"]
+    elif gen.ij_deriv:
+        fn += ["%bc = OpLoad %v3float %bary"]
+    if gen.ij_deriv:
+        # Uniform %entry screen-quad barycentric Jacobian for computed-I/J pairs without PerVertexKHR (shortcut: see
+        # Gen.ij_quad_eval for finite-difference error amplification proportional to pixel step and det == 0 -> P_c).
+        # Test IEEE-754 normal range (0x00800000 <= |det|_bits < 0x7F800000) on integer bits so +-0, subnormals,
+        # +-inf and NaNs fall back cleanly to P_c without OpFDiv-by-zero or MoltenVK OpFOrdNotEqual NaN hazards.
+        fn += ["%ij_ic = OpCompositeExtract %float %bc 1",
+               "%ij_jc = OpCompositeExtract %float %bc 2",
+               "%ij_dix = OpDPdxFine %float %ij_ic",
+               "%ij_diy = OpDPdyFine %float %ij_ic",
+               "%ij_djx = OpDPdxFine %float %ij_jc",
+               "%ij_djy = OpDPdyFine %float %ij_jc",
+               "%ij_ad = OpFMul %float %ij_dix %ij_djy",
+               "%ij_bc_m = OpFMul %float %ij_diy %ij_djx",
+               "%ij_det = OpFSub %float %ij_ad %ij_bc_m",
+               "%ij_du = OpBitcast %uint %ij_det",
+               f"%ij_dabs = OpBitwiseAnd %uint %ij_du {gen.cu(0x7FFFFFFF)}",
+               f"%ij_dlo = OpUGreaterThanEqual %bool %ij_dabs {gen.cu(0x00800000)}",
+               f"%ij_dhi = OpULessThan %bool %ij_dabs {gen.cu(0x7F800000)}",
+               "%ij_nz = OpLogicalAnd %bool %ij_dlo %ij_dhi",
+               "%ij_sdet = OpSelect %float %ij_nz %ij_det %f1",
+               "%ij_idet = OpFDiv %float %f1 %ij_sdet"]
+        for (iname, icomp), tag in sorted(gen.ij_deriv.items(), key=lambda kv: kv[1]):
+            fn += [f"%ijp_{tag} = OpAccessChain %_ptr_Input_float {iname} {gen.cu(icomp)}",
+                   f"%ijc_{tag} = OpLoad %float %ijp_{tag}",
+                   f"%ijx_{tag} = OpDPdxFine %float %ijc_{tag}",
+                   f"%ijy_{tag} = OpDPdyFine %float %ijc_{tag}"]
     for reg, ctype in gen.vertex_inputs:
         vt = {1: "%v4uint_in", 2: "%v4int_in"}.get(ctype, "%v4float")
         st = {1: "%uint", 2: "%int"}.get(ctype, "%float")
@@ -17444,12 +17630,15 @@ def assemble(gen):
     if pops:
         fn.append("OpBeginInvocationInterlockEXT")   # end of the entry block: uniform, executed once
     serial_close, serial_exports = [], []
-    if ms and not msc and gen.ms_serial:
+    if ms and gen.ms_serial:
         fn, serial_close, serial_exports = ms_serial_passes(gen, fn, (hdr, dec, gvars))
     out = hdr + dec + types + gvars + helpers + fn
     end_lock = "         OpEndInvocationInterlockEXT\n" if pops else ""
     if msc:
-        end_lock = gen.msc_epilogue + end_lock
+        # The slot writes of one invocation; with passes, once per pass from its twins (ms_serial_epilogue). Lane 0
+        # of pass 0 is then the only one that writes the header: a later pass's index starts at 64.
+        L = ms_serial_epilogue(gen, gen.msc_epilogue, serial_exports) if gen.ms_serial else gen.msc_epilogue
+        end_lock = "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L) + end_lock
     elif ms:
         # All invocations reach the end: wait for the ALLOC_REQ write, declare the counts once (uniform), then each
         # thread writes the vertex and primitive it exported (index = LocalInvocationIndex).
@@ -17559,9 +17748,241 @@ def assemble(gen):
     if serial_close:
         gen.body = list(gen.body) + [("         " + l if " = OpLabel" not in l else l) for l in serial_close]
     insert_late_constants(gen, out, written)
-    return split_big_switch(no_contraction(dedupe_types(
-        "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) +
-        "\n" + "\n".join(gen.body) + "\n" + tail)))
+    text = "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) + \
+        "\n" + "\n".join(gen.body) + "\n" + tail
+    if ADDR_PAIR:
+        text = lower_addr64(text)
+    return split_big_switch(no_contraction(dedupe_types(text)))
+
+
+# ---- 64-bit addresses without Int64 ----
+# Every PhysicalStorageBuffer address the generator builds is one idiom: widen a 32-bit word (OpUConvert), shift a
+# high word left by 32, OR, add or subtract (64-bit constants included), AND a mask, take a word back (narrow to
+# 32 bits, or shift right by 32), sign-extend a dword (the signed offset of a global_* access) and shift it right
+# arithmetically by 32, shift by 1..31 either way (host_addr's 48-bit sign extension: left and then arithmetically
+# right by 16), compare two such values (the NUM_RECORDS bound), convert to a pointer. A shader
+# whose only 64-bit integers are that idiom doesn't need the Int64 capability (Vulkan shaderInt64, which Intel's
+# drivers lack, #313): lower_addr64 rewrites it to (low, high) pairs of 32-bit words, OpIAddCarry / OpISubBorrow
+# carrying into the high word, compares high word first, and bitcasts the pair (a uvec2) to the pointer, as
+# GL_EXT_buffer_reference_uvec2 does. A 64-bit multiply (the swizzled buffer offset's index * stride) and a left
+# shift by a 32-bit value (its element-size log) are lowered too. A shader with any other 64-bit integer use (a right
+# shift by a variable amount, a 64-bit OpPhi or variable) is left exactly as it was and keeps Int64.
+# --int64-addresses turns the lowering off.
+_A64_PRODUCERS = ("OpUConvert", "OpShiftLeftLogical", "OpShiftRightLogical", "OpBitwiseOr", "OpBitwiseAnd", "OpIAdd",
+                  "OpISub", "OpSConvert", "OpBitcast", "OpShiftRightArithmetic", "OpIMul")
+# 64-bit compares of two addresses: high words first, then the low words.
+_A64_CMP = {"OpULessThan": ("OpULessThan", False), "OpULessThanEqual": ("OpULessThanEqual", False),
+            "OpUGreaterThan": ("OpULessThan", True), "OpUGreaterThanEqual": ("OpULessThanEqual", True),
+            "OpIEqual": None, "OpINotEqual": None}
+_A64_ID = re.compile(r"%[\w.]+")
+
+
+def lower_addr64(text):
+    lines = text.split("\n")
+    t64, c64, c32, prod, conv, cmp, narrow, rtype = set(), {}, {}, {}, {}, {}, {}, {}
+    for line in lines:
+        w = line.split()
+        if len(w) < 3 or w[1] != "=":
+            continue
+        res, op, args = w[0], w[2], w[3:]
+        if args:
+            rtype[res] = args[0]                        # the result type of every typed instruction
+        if op == "OpTypeInt" and args[:1] == ["64"]:
+            t64.add(res)
+        elif op == "OpConstant" and args and args[0] in t64:
+            c64[res] = int(args[1]) & 0xFFFFFFFFFFFFFFFF
+        elif op == "OpConstant" and args[:1] == ["%uint"] and len(args) == 2:
+            c32[res] = int(args[1]) & 0xFFFFFFFF        # a shift amount may be a 32-bit constant
+        elif op in _A64_PRODUCERS and args and args[0] in t64:
+            prod[res] = (op, args[1:])
+        elif op == "OpUConvert" and args[:1] == ["%uint"] and len(args) == 2:
+            narrow[res] = args[1]                       # a 64-bit value's low word (kept only if it is one)
+        elif op == "OpConvertUToPtr":
+            conv[res] = args
+        elif op in _A64_CMP and args[:1] == ["%bool"] and len(args) == 3:
+            cmp[res] = (op, args[1:])
+    if not t64:
+        return text
+    v64 = set(c64) | set(prod)
+    # a shift's amount: a 64-bit or 32-bit constant of 1..32 (the 48-bit sign extension of host_addr shifts by 16), or
+    # for a left shift any 32-bit value (the swizzled buffer offset shifts by the element size's log, a V# field)
+    shift = {r: v for r, v in {**c32, **c64}.items() if 1 <= v <= 32}
+    narrow = {r: v for r, v in narrow.items() if v in v64}
+    for res, (op, a) in list(cmp.items()):       # a compare of two 64-bit values; any other compare is left alone
+        if a[0] not in v64 and a[1] not in v64:
+            del cmp[res]
+        elif a[0] not in v64 or a[1] not in v64:
+            return text
+    for res, (op, a) in prod.items():            # the idiom, exactly
+        ok = (op in ("OpUConvert", "OpSConvert") and len(a) == 1 and a[0] not in v64 and
+              rtype.get(a[0]) in ("%uint", "%int")) or \
+             (op == "OpBitcast" and len(a) == 1 and a[0] in v64) or \
+             (op in ("OpShiftLeftLogical", "OpShiftRightLogical", "OpShiftRightArithmetic") and len(a) == 2 and
+              a[0] in v64 and a[1] in shift) or \
+             (op == "OpShiftLeftLogical" and len(a) == 2 and a[0] in v64 and a[1] not in v64 and
+              rtype.get(a[1]) == "%uint") or \
+             (op in ("OpBitwiseOr", "OpBitwiseAnd", "OpIAdd", "OpISub", "OpIMul") and len(a) == 2 and a[0] in v64 and
+              a[1] in v64)
+        if not ok:
+            return text
+    for line in lines:                           # any other mention of a 64-bit type or value: keep Int64
+        w = line.split()
+        res = w[0] if len(w) >= 3 and w[1] == "=" else None
+        if res in t64 or res in c64 or res in prod or res in conv or res in cmp or res in narrow:
+            continue
+        if any(tok in t64 or tok in v64 for tok in _A64_ID.findall(line)):
+            return text
+    uc, pair, out, n = {}, {}, [], 0
+
+    def const(v):
+        if v not in uc:
+            uc[v] = f"%a64c_{v:x}"
+        return uc[v]
+    for cid, v in c64.items():
+        pair[cid] = (const(v & 0xFFFFFFFF), const(v >> 32))
+    for line in lines:
+        w = line.split()
+        res = w[0] if len(w) >= 3 and w[1] == "=" else None
+        if res in t64 or res in c64 or line.strip() == "OpCapability Int64":
+            continue
+        if res in prod:
+            op, a = prod[res]
+            if op == "OpUConvert":
+                pair[res] = (a[0], const(0))
+            elif op == "OpBitcast":                      # between the 64-bit integer types: the same words
+                pair[res] = pair[a[0]]
+            elif op == "OpShiftLeftLogical" and a[1] not in shift:
+                # A left shift by a 32-bit value k (0..63 matter; SPIR-V leaves a shift by 32 or more undefined, so
+                # each word's shift stays under 32): k & 31 on both words with the bits that cross, then the words
+                # move up one if k >= 32.
+                n += 1
+                (xl, xh), k, p = pair[a[0]], a[1], f"%a64_{n}"
+                out += [f"         {p}k = OpBitwiseAnd %uint {k} {const(31)}",
+                        f"         {p}r = OpISub %uint {const(31)} {p}k",
+                        f"         {p}l = OpShiftLeftLogical %uint {xl} {p}k",
+                        f"         {p}a = OpShiftLeftLogical %uint {xh} {p}k",
+                        f"         {p}b = OpShiftRightLogical %uint {xl} {p}r",     # lo >> (31 - k) >> 1: 0 when k = 0
+                        f"         {p}c = OpShiftRightLogical %uint {p}b {const(1)}",
+                        f"         {p}h = OpBitwiseOr %uint {p}a {p}c",
+                        f"         {p}g = OpUGreaterThanEqual %bool {k} {const(32)}",
+                        f"         {p}L = OpSelect %uint {p}g {const(0)} {p}l",
+                        f"         {p}H = OpSelect %uint {p}g {p}l {p}h"]
+                pair[res] = (p + "L", p + "H")
+            elif op == "OpIMul":
+                # The low 64 bits of the product: the low words' full product (its high word from the four 16-bit
+                # half products, with plain 32-bit multiplies, so the test interpreters can run it too), plus each
+                # low word times the other's high word into the high word (the rest lies above 64 bits).
+                n += 1
+                (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+                h16, c16 = const(0xFFFF), const(16)
+                out += [f"         {p}l = OpIMul %uint {xl} {yl}",
+                        f"         {p}x0 = OpBitwiseAnd %uint {xl} {h16}", f"         {p}x1 = OpShiftRightLogical %uint {xl} {c16}",
+                        f"         {p}y0 = OpBitwiseAnd %uint {yl} {h16}", f"         {p}y1 = OpShiftRightLogical %uint {yl} {c16}",
+                        f"         {p}p00 = OpIMul %uint {p}x0 {p}y0", f"         {p}p01 = OpIMul %uint {p}x0 {p}y1",
+                        f"         {p}p10 = OpIMul %uint {p}x1 {p}y0", f"         {p}p11 = OpIMul %uint {p}x1 {p}y1",
+                        f"         {p}m0 = OpShiftRightLogical %uint {p}p00 {c16}",
+                        f"         {p}m1 = OpBitwiseAnd %uint {p}p01 {h16}", f"         {p}m2 = OpBitwiseAnd %uint {p}p10 {h16}",
+                        f"         {p}m3 = OpIAdd %uint {p}m0 {p}m1", f"         {p}m = OpIAdd %uint {p}m3 {p}m2",
+                        f"         {p}c0 = OpShiftRightLogical %uint {p}p01 {c16}", f"         {p}c1 = OpShiftRightLogical %uint {p}p10 {c16}",
+                        f"         {p}c2 = OpShiftRightLogical %uint {p}m {c16}",
+                        f"         {p}c3 = OpIAdd %uint {p}p11 {p}c0", f"         {p}c4 = OpIAdd %uint {p}c3 {p}c1",
+                        f"         {p}c = OpIAdd %uint {p}c4 {p}c2",
+                        f"         {p}a = OpIMul %uint {xl} {yh}",
+                        f"         {p}b = OpIMul %uint {xh} {yl}",
+                        f"         {p}d = OpIAdd %uint {p}c {p}a",
+                        f"         {p}h = OpIAdd %uint {p}d {p}b"]
+                pair[res] = (p + "l", p + "h")
+            elif op == "OpShiftLeftLogical" and shift[a[1]] == 32:
+                pair[res] = (const(0), pair[a[0]][0])
+            elif op == "OpShiftRightLogical" and shift[a[1]] == 32:
+                pair[res] = (pair[a[0]][1], const(0))
+            elif op == "OpSConvert" or (op == "OpShiftRightArithmetic" and shift[a[1]] == 32):
+                # A sign-extended dword (a 32-bit value widened, or the arithmetic shift by 32, which keeps the high
+                # word and sign-extends it): the high word is the sign, the value shifted right arithmetically by 31.
+                n += 1
+                p = f"%a64_{n}"
+                if op == "OpSConvert":
+                    low = a[0]
+                    if rtype.get(low) == "%int":
+                        out.append(f"         {p}l = OpBitcast %uint {low}")
+                        low, signed = p + "l", a[0]
+                    else:
+                        out.append(f"         {p}i = OpBitcast %int {low}")
+                        signed = p + "i"
+                else:
+                    low = pair[a[0]][1]
+                    out.append(f"         {p}i = OpBitcast %int {low}")
+                    signed = p + "i"
+                out += [f"         {p}s = OpShiftRightArithmetic %int {signed} {const(31)}",
+                        f"         {p}h = OpBitcast %uint {p}s"]
+                pair[res] = (low, p + "h")
+            elif op in ("OpShiftLeftLogical", "OpShiftRightLogical", "OpShiftRightArithmetic"):
+                # A shift by k of 1..31: each word takes the bits the other word shifts across (32 - k of them).
+                n += 1
+                (xl, xh), k, p = pair[a[0]], shift[a[1]], f"%a64_{n}"
+                if op == "OpShiftLeftLogical":
+                    out += [f"         {p}l = OpShiftLeftLogical %uint {xl} {const(k)}",
+                            f"         {p}a = OpShiftLeftLogical %uint {xh} {const(k)}",
+                            f"         {p}b = OpShiftRightLogical %uint {xl} {const(32 - k)}",
+                            f"         {p}h = OpBitwiseOr %uint {p}a {p}b"]
+                else:
+                    out += [f"         {p}a = OpShiftRightLogical %uint {xl} {const(k)}",
+                            f"         {p}b = OpShiftLeftLogical %uint {xh} {const(32 - k)}",
+                            f"         {p}l = OpBitwiseOr %uint {p}a {p}b"]
+                    if op == "OpShiftRightLogical":
+                        out.append(f"         {p}h = OpShiftRightLogical %uint {xh} {const(k)}")
+                    else:
+                        out += [f"         {p}i = OpBitcast %int {xh}",
+                                f"         {p}s = OpShiftRightArithmetic %int {p}i {const(k)}",
+                                f"         {p}h = OpBitcast %uint {p}s"]
+                pair[res] = (p + "l", p + "h")
+            else:
+                n += 1
+                (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+                if op in ("OpBitwiseOr", "OpBitwiseAnd"):
+                    out += [f"         {p}l = {op} %uint {xl} {yl}", f"         {p}h = {op} %uint {xh} {yh}"]
+                else:       # the low words with the carry / borrow out, then the high words with it
+                    wide, high = ("OpIAddCarry", "OpIAdd") if op == "OpIAdd" else ("OpISubBorrow", "OpISub")
+                    out += [f"         {p}s = {wide} %umul {xl} {yl}",
+                            f"         {p}l = OpCompositeExtract %uint {p}s 0",
+                            f"         {p}c = OpCompositeExtract %uint {p}s 1",
+                            f"         {p}g = {high} %uint {xh} {yh}",
+                            f"         {p}h = {high} %uint {p}g {p}c"]
+                pair[res] = (p + "l", p + "h")
+            continue
+        if res in narrow:
+            out.append(f"         {res} = OpCopyObject %uint {pair[narrow[res]][0]}")
+            continue
+        if res in cmp:
+            n += 1
+            op, a = cmp[res]
+            (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+            if _A64_CMP[op] is None:
+                out += [f"         {p}h = OpIEqual %bool {xh} {yh}", f"         {p}l = OpIEqual %bool {xl} {yl}",
+                        f"         {p}e = OpLogicalAnd %bool {p}h {p}l"]
+                out.append(f"         {res} = OpLogicalNot %bool {p}e" if op == "OpINotEqual" else
+                           f"         {res} = OpCopyObject %bool {p}e")
+            else:
+                lo_op, swap = _A64_CMP[op]
+                if swap:
+                    (xl, xh), (yl, yh) = (yl, yh), (xl, xh)
+                out += [f"         {p}h = OpULessThan %bool {xh} {yh}", f"         {p}e = OpIEqual %bool {xh} {yh}",
+                        f"         {p}l = {lo_op} %bool {xl} {yl}", f"         {p}a = OpLogicalAnd %bool {p}e {p}l",
+                        f"         {res} = OpLogicalOr %bool {p}h {p}a"]
+            continue
+        if res in conv and conv[res][1] in pair:
+            n += 1
+            (xl, xh), p = pair[conv[res][1]], f"%a64_{n}"
+            out += [f"         {p}v = OpCompositeConstruct %v2uint_a {xl} {xh}",
+                    f"         {res} = OpBitcast {conv[res][0]} {p}v"]
+            continue
+        out.append(line)
+    # The pair type and the 32-bit constants the rewrite used, declared right after %uint (constants are made as the
+    # body is rewritten, so they go in once it is done).
+    at = next(i for i, l in enumerate(out) if l.strip() == "%uint = OpTypeInt 32 0") + 1
+    out[at:at] = ["%v2uint_a = OpTypeVector %uint 2"] + \
+        [f"{name} = OpConstant %uint {v}" for v, name in sorted(uc.items())]
+    return "\n".join(out)
 
 
 # SPIR-V caps an instruction at 65,535 words. The dispatch loop's OpSwitch has one (literal, label) pair per block,
@@ -17641,17 +18062,25 @@ _STAGES = None
 
 
 def stage_of(name, path):
-    """Shader stage from the carve index (the DXIL program header in each container), not the name."""
+    """Shader stage from the carve index (the DXIL program header in each container), not the name.
+
+    A successful index read is cached for the process lifetime; the index is assumed immutable once read.
+    """
     global _STAGES
     if _STAGES is None:
-        import json
-        idx = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(path))), "index.json")
         _STAGES = {}
+    idx = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(path))), "index.json")
+    key = os.path.normcase(os.path.realpath(idx))
+    stages = _STAGES.get(key)
+    if stages is None:
+        import json
+        stages = {}
         if os.path.isfile(idx):
             with open(idx, encoding="utf-8") as f:
                 for e in json.load(f):
-                    _STAGES[e["file"][:-5]] = e["stage"]
-    return _STAGES.get(name) or (name[:2].lower() if name[2:3] == "_" else "?")
+                    stages[e["file"][:-5]] = e["stage"]
+            _STAGES[key] = stages
+    return stages.get(name) or (name[:2].lower() if name[2:3] == "_" else "?")
 
 
 # Wave64 markers in the instruction text. Besides EXEC/VCC forms, 64-bit lane-mask SOP1/SOP2 ops
@@ -17899,11 +18328,13 @@ def interp_ij_analysis(insns, g):
     keeping its bit-identical .spv. Refused here (Unsupported, naming the pattern): a computed pair
     whose ops are not in one basic block (the captured I would not dominate the p2), whose shared
     partial register -- the f32 vdst, or the f16 p2's fourth operand naming the p1's vdst -- is written
-    between the ops, or read between them by anything but a p2's partial operand, any computed site
-    under --bary-fallback or --f16-interp-fallback (neither has PerVertexKHR inputs), and a computed v_interp_*_f32 on a 16-bit-flagged
-    interpolant (which half the 32-bit op reads is not established). Over the corpus all of these are
-    empty: 213 PS hold computed pairs, every pair sits in one block, and no partial is touched
-    between the ops.
+    between the ops, or read between them by anything but a p2's partial operand, any computed pair under
+    --bary-fallback (no PerVertexKHR inputs), and a computed v_interp_*_f32 on a 16-bit-flagged interpolant
+    (which half the 32-bit op reads is not established). Under --f16-interp-fallback (without --bary-fallback),
+    Gen.ij_quad_eval approximates P(i, j) from the smooth input via its %entry 2x2 screen-quad barycentric Jacobian
+    instead of refusing (shortcut: see Gen.ij_quad_eval). Over the corpus all refused classes are empty under
+    --f16-interp-fallback: 213 PS hold candidate pairs (207 reaching), every pair sits in one block, and no partial
+    is touched between the ops.
 
     Returns the set of attribute numbers the computed pairs need in g.per_vertex."""
     P1 = ("v_interp_p1_f32", "v_interp_p1ll_f16", "v_interp_p1lv_f16")
@@ -18102,9 +18533,6 @@ def interp_ij_analysis(insns, g):
         attrs.add(s["attr"])
     if attrs and BARY_FALLBACK:
         raise Unsupported("computed I/J pair under --bary-fallback: no PerVertexKHR inputs")
-    if attrs and F16_HALVES:
-        # --f16-interp-fallback reads decoded halves from the producer: no per-vertex inputs either
-        raise Unsupported("computed I/J pair under --f16-interp-fallback: no PerVertexKHR inputs")
     return attrs
 
 
@@ -19180,7 +19608,7 @@ def _translate(path):
         size = (g.cs or g.ms)["size"]
         g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
         threads = size[0] * size[1] * size[2]
-        if (MESH_SERIAL_WAVES and stage == "ms" and not MESH_COMPUTE and threads > 64 and threads % 64 == 0
+        if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
                 and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
             # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
             # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
@@ -19196,8 +19624,11 @@ def _translate(path):
     if stage == "ps":
         g.v_interp_copy = interp_copy_sources(insns)   # before v_interp runs: I/J guards (SHADER-177)
         # SHADER-177: annotate v_interp sites whose I/J operand is a computed pair, and let those
-        # attributes be read per-vertex (attribute() weights them with the operand values).
-        g.per_vertex |= interp_ij_analysis(insns, g)
+        # attributes be read per-vertex when PerVertexKHR is available; under --f16-interp-fallback
+        # (without --bary-fallback), Gen.ij_quad_eval evaluates them from smooth inputs + %entry fine derivatives.
+        ij_attrs = interp_ij_analysis(insns, g)
+        if not F16_HALVES:
+            g.per_vertex |= ij_attrs
         if any("ij" in i for i in insns):
             # Computed v_interp sites load their I/J VGPRs at runtime; no_bary above stripped all
             # v_interp sources, so an untouched (or conditionally/EXEC-masked written) v0/v1 still
@@ -20407,6 +20838,22 @@ def _run_spirv_tool(cmd, **kwargs):
         raise
 
 
+def _clean_stale_spirv_temps(out):
+    """Remove leftover .spirv-*.tmp staging files in `out` when no shard is running."""
+    if not os.path.isdir(out):
+        return
+    try:
+        with os.scandir(out) as entries:
+            for entry in entries:
+                if entry.name.startswith(".spirv-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 # Keep resource bindings, specialization constants and stage interfaces used by the runtime linker.
 # Avoid the generic -O/-Os pipelines: they inline the shared typed-buffer and descriptor helpers.
 COMPACT_PASSES = ("--preserve-interface", "--preserve-bindings", "--preserve-spec-constants",
@@ -20549,6 +20996,8 @@ def main():
                     help="wave64 vertex, pixel and geometry shaders that are not exact on 32-wide subgroups (tier C of "
                          "tools/wave64_halves.py): warn = count them in the summary and mark them in the index, "
                          "error = refuse them (Unsupported), off = skip the analysis")
+    ap.add_argument("--int64-addresses", action="store_true",
+                    help="keep 64-bit integer address arithmetic (Int64 / shaderInt64) instead of lowering it to 32-bit pairs")
     ap.add_argument("--bary-fallback", action="store_true",
                     help="pixel shaders that read raw barycentrics take them from an ordinary interpolated input "
                          "(metadata: bary_fallback_input) instead of BaryCoordKHR, for devices without "
@@ -20608,6 +21057,13 @@ def main():
     ap.add_argument("--opt", action="store_true",
                     help="run basic-block SPIR-V peephole optimization (tools/spirv_opt.py: register store-to-load "
                          "forwarding, OpAccessChain CSE, dead-store elimination, OpSelect/CopyObject folding, DCE)")
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(128 + signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except ValueError:
+            pass
     a = ap.parse_args()
     # A file at --out (or one above it) can never become a folder. Refuse it here, before
     # --merge publishes an index or os.makedirs raises a traceback. Same check as #1607's
@@ -20631,7 +21087,7 @@ def main():
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global MESH_SERIAL_WAVES
-    global PC_TAIL_UBO, ADDRESS_GUARD
+    global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
     ADDRESS_GUARD = a.address_guard
     global FMA_EXACT
@@ -20644,6 +21100,7 @@ def main():
     WAVE64_EMULATE = a.wave64_emulate
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback
+    ADDR_PAIR = not a.int64_addresses
     TEXEL_OFFSET_FALLBACK = a.texel_offset_fallback
     MESH_COMPUTE = a.mesh_compute
     MESH_SERIAL_WAVES = a.mesh_serial_waves
@@ -20668,6 +21125,7 @@ def main():
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, merged)
         write_index(os.path.join(a.out, "index.json"), merged)
+        _clean_stale_spirv_temps(a.out)
         print(f"merged {len(merged)} entries")
         return 0
     single_file = os.path.isfile(a.src) and a.src.endswith(".s")
@@ -20802,6 +21260,7 @@ def main():
     if shard is None or not missing_inputs:
         write_index(idx_path, old)
     if shard is None:
+        _clean_stale_spirv_temps(a.out)
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, old)
     status_label = "assembled (spirv-val skipped)" if a.no_validate else "pass spirv-val"

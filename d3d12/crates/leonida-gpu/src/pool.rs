@@ -61,7 +61,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    small::room(
+        tick,
+        if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            small::KEPT
+        },
+    );
 }
+
+pub(crate) mod small;
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -299,7 +311,14 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_at(piece, now + REST);
+    }
+
+    /// Gives `piece` back to be used again from `ready` (ms) on (a pool of
+    /// pieces that waited for their submissions elsewhere, [`small`]: at
+    /// once).
+    fn give_at(&mut self, piece: Piece, ready: u64) {
+        self.resting.push_back((ready, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty

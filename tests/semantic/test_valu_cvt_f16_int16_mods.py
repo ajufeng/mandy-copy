@@ -70,10 +70,30 @@ class CvtF16Int16OutputMods(unittest.TestCase):
         self.assertEqual(words[0], 0x0000FFFE)  # -2 clamped to +0.0 in WORD_1, WORD_0 preserved
         self.assertEqual(words[1], 0x00003C00)  # 2 clamped to 1.0 in WORD_0, WORD_1 padded with 0
 
-    def test_f16_to_int16_output_modifiers_still_rejected(self):
+    def test_f16_to_int16_output_modifiers_are_hardware_noops(self):
+        # Measured on RDNA2: clamp and mul:/div: change nothing on an integer destination (rdna2spirv.py, v_cvt_*_f16).
+        words = run_ps([
+            "v_mov_b32 v0, 0xdead4500",
+            "v_cvt_u16_f16 v0, v0 clamp",
+            "v_mov_b32 v1, 0xbeefc000",
+            "v_cvt_i16_f16 v1, v1 mul:4",
+            "v_mov_b32 v2, 0xcafe4200",
+            "v_cvt_u16_f16 v2, v2 div:2",
+            "v_mov_b32 v3, 0x0000c000",
+            "v_cvt_i16_f16_sdwa v3, v3 clamp dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:WORD_0",
+            "exp mrt0 v0, v1, v2, v3 done vm",
+            "s_endpgm",
+        ])
+        self.assertEqual(words[0], 0xDEAD0005)  # 5.0, not clamped to 1
+        self.assertEqual(words[1], 0xBEEFFFFE)  # -2.0, not scaled
+        self.assertEqual(words[2], 0xCAFE0003)  # 3.0, not halved
+        self.assertEqual(words[3], 0x0000FFFE)  # SDWA clamp ignored too
+
+    def test_f16_to_int16_unknown_modifiers_still_rejected(self):
         for op in ("v_cvt_u16_f16", "v_cvt_i16_f16"):
-            with self.subTest(op=op), self.assertRaises(rdna2spirv.Unsupported):
-                translate_lines("ps_cvt_f16_reject", [f"{op} v0, v0 clamp", "exp mrt0 v0, v0, v0, v0 done vm", "s_endpgm"])
+            for form, mod in ((op, "mul:8"), (op + "_e32", "clamp")):
+                with self.subTest(form=form, mod=mod), self.assertRaises(rdna2spirv.Unsupported):
+                    translate_lines("ps_cvt_f16_reject", [f"{form} v0, v0 {mod}", "exp mrt0 v0, v0, v0, v0 done vm", "s_endpgm"])
 
 
 if __name__ == "__main__":

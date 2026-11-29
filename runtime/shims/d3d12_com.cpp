@@ -414,6 +414,7 @@ public:
         if (list_.closed()) return;
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
         if (!list_.closed()) check(list_.set_predication({0, 0, 0}));
+        if (custom_samples_) check(list_.set_sample_positions({}));
         reset_state(state);
     }
 
@@ -556,26 +557,8 @@ public:
         if (x > 65535 || y > 65535 || z > 65535 || std::uint64_t(x) * y * z > (1u << 22)) return check(false);
         if (stub_kind_ == StubPipelineKind::mesh) return;  // a mesh stub's draw: nothing to run
         if (!graphics_pipeline_ || !graphics_.layout) return check(false);
-        // A mesh shader reads the root arguments from s16 through a 16-dword window (RootArgumentLayout::mesh_ok).
-        if (!graphics_.layout->mesh_ok) {
-            stub("DispatchMesh(root signature larger than a mesh shader's root window)");
+        if (!mesh_root_window_ok("DispatchMesh(root signature larger than a mesh shader's root window)"))
             return check(false);
-        }
-        // The directly indexed heaps follow the arguments (graphics_user_data). The window shows a mesh shader push
-        // dwords 8..23 only (s16..s31), so a signature that fills it leaves a heap where the mesh stage cannot read.
-        {
-            constexpr std::uint32_t window_end = rt::rootsig::stage_base(rt::rootsig::Stage::Pixel) +
-                                                 rt::rootsig::kMaxUserSgprs -
-                                                 rt::rootsig::stage_base(rt::rootsig::Stage::Mesh);
-            const auto flags = graphics_.layout->flags;
-            const bool resource = flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
-            const bool sampler = flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
-            const std::uint32_t end = graphics_.layout->graphics_arguments_end;
-            if (resource && end >= window_end)
-                note_once("mesh direct heaps: no SGPR left in the mesh window (s16..s31) for the resource heap");
-            if (sampler && end + (resource ? 1u : 0u) >= window_end)
-                note_once("mesh direct heaps: no SGPR left in the mesh window (s16..s31) for the sampler heap");
-        }
         if (!any_nonempty_viewport()) return;  // as record_draw: nothing is rasterized
         leonida::Draw draw{graphics_pipeline_, graphics_user_data(), draw_views(), depth_, {}, 0, viewport_,
                            scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, false, x, y, z, 0, 0};
@@ -590,6 +573,7 @@ public:
     void STDMETHODCALLTYPE ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER* barriers) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::ResourceBarrier");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
+        if (count && !barriers) return check(false);  // as WriteBufferImmediate: the list fails, nothing is read
         for (UINT i = 0; i < count; ++i) {
             const auto& b = barriers[i];
             switch (b.Type) {
@@ -626,7 +610,14 @@ public:
     void STDMETHODCALLTYPE Barrier(UINT32 groups, const D3D12_BARRIER_GROUP* group) override {
         d3d12_trace::record("ID3D12GraphicsCommandList7::Barrier");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
+        if (groups && !group) return check(false);
         for (UINT32 g = 0; g < groups; ++g) {
+            // A group with barriers and no array fails the list; nothing is read. The three array pointers are one
+            // union, so any of them says whether there is an array.
+            if (group[g].NumBarriers && !group[g].pGlobalBarriers) {
+                check(false);
+                continue;
+            }
             for (UINT32 i = 0; i < group[g].NumBarriers; ++i) {
                 switch (group[g].Type) {
                 case D3D12_BARRIER_TYPE_GLOBAL: {
@@ -702,6 +693,7 @@ public:
                                      const D3D12_TILE_REGION_SIZE* size, ID3D12Resource* linear,
                                      UINT64 linear_offset, D3D12_TILE_COPY_FLAGS flags) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::CopyTiles");
+        if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);  // no copy is allowed in a bundle
         const auto direction = flags & ~D3D12_TILE_COPY_FLAG_NO_HAZARD;
         const bool to_linear = direction == D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER;
         const auto grid = tile_grid(tiled);
@@ -715,7 +707,7 @@ public:
             const auto buffer = linear->GetDesc();
             const auto desc = tiled->GetDesc();
             const auto count = size->UseBox ? std::uint64_t(size->Width) * size->Height : size->NumTiles;
-            if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE || buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            if (buffer.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
                 linear_offset > buffer.Width || count > (buffer.Width - linear_offset) / leonida::tile_size_in_bytes)
                 return check(false);
             constexpr auto shape = leonida::element_tile_shape(false, 4);
@@ -803,6 +795,24 @@ public:
             return check(false);
         }
         check(list_.resolve_subresource({resource_id(dst), dst_subresource, resource_id(src), src_subresource}));
+    }
+
+    void STDMETHODCALLTYPE SetSamplePositions(UINT samples, UINT pixels, D3D12_SAMPLE_POSITION* positions) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList1::SetSamplePositions");
+        if (list_.closed() || type_ != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        leonida::SamplePositions pattern{};
+        if (samples || pixels || positions) {
+            if (!positions || !leonida::SamplePositions::valid_grid(samples, pixels)) return;
+            pattern.samples = samples;
+            pattern.pixels = pixels;
+            for (UINT i = 0; i < samples * pixels; ++i) {
+                const auto p = positions[i];
+                if (p.X < -8 || p.X > 7 || p.Y < -8 || p.Y > 7) return;
+                pattern.positions[i] = {p.X, p.Y};
+            }
+        }
+        check(list_.set_sample_positions(pattern));
+        custom_samples_ = samples != 0;
     }
 
     void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource* dst, UINT dst_subresource, UINT x, UINT y,
@@ -1578,6 +1588,7 @@ private:
     leonida::CommandList list_;
     bool invalid_ = false;
     UINT front_stencil_ref_ = 0;
+    bool custom_samples_ = false;
     UINT back_stencil_ref_ = 0;
     RootState compute_;
     RootState graphics_;
@@ -1799,6 +1810,7 @@ private:
 
     void reset_state(ID3D12PipelineState* state) {
         front_stencil_ref_ = back_stencil_ref_ = 0;
+        custom_samples_ = false;
         compute_ = {};
         graphics_ = {};
         cbv_srv_uav_heap_ = nullptr;
@@ -2042,6 +2054,30 @@ private:
         return draw_viewports_;
     }
 
+    // A mesh shader reads the root arguments from s16 through a 16-dword window (RootArgumentLayout::mesh_ok): a
+    // larger signature is a recording error for DispatchMesh and for ExecuteIndirect with DISPATCH_MESH alike
+    // (`refused` is logged once). The directly indexed heaps follow the arguments (graphics_user_data). The window
+    // shows a mesh shader push dwords 8..23 only (s16..s31), so a signature that fills it leaves a heap where the mesh
+    // stage cannot read: noted once, the draw still records.
+    bool mesh_root_window_ok(const char* refused) const {
+        if (!graphics_.layout->mesh_ok) {
+            stub(refused);
+            return false;
+        }
+        constexpr std::uint32_t window_end = rt::rootsig::stage_base(rt::rootsig::Stage::Pixel) +
+                                             rt::rootsig::kMaxUserSgprs -
+                                             rt::rootsig::stage_base(rt::rootsig::Stage::Mesh);
+        const auto flags = graphics_.layout->flags;
+        const bool resource = flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+        const bool sampler = flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        const std::uint32_t end = graphics_.layout->graphics_arguments_end;
+        if (resource && end >= window_end)
+            note_once("mesh direct heaps: no SGPR left in the mesh window (s16..s31) for the resource heap");
+        if (sampler && end + (resource ? 1u : 0u) >= window_end)
+            note_once("mesh direct heaps: no SGPR left in the mesh window (s16..s31) for the sampler heap");
+        return true;
+    }
+
     // LEONIDA_ASYNC_PIPELINES=1: the variant this draw needs (by the targets it binds) starts building on the compile
     // worker now, before the list is submitted (request_pipeline_build).
     void request_draw_pipeline() const {
@@ -2066,11 +2102,17 @@ private:
             if (!terminal_only) return skip(stats::compound);
             if (!graphics_pipeline_) return skip(stats::pipeline);
             if (!graphics_.layout) return skip(stats::root_layout);
-            if (!(viewport_.width > 0) || !(viewport_.height > 0)) return skip(stats::viewport);
+            // RT-INDIRECT-DISPATCH-MESH-PARITY: the same root-window check, viewport test and viewport/scissor arrays
+            // as DispatchMesh and the indirect DRAW/DRAW_INDEXED path (found by @kevincommits on #1608).
+            if (!mesh_root_window_ok("ExecuteIndirect(DISPATCH_MESH, root signature larger than a mesh shader's root "
+                                     "window)"))
+                return check(false);
+            if (!any_nonempty_viewport()) return skip(stats::viewport);
             leonida::Draw draw{graphics_pipeline_, graphics_user_data(), draw_views(), depth_, {}, 0, viewport_,
                                scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, false, 0, 0, 0, 0, 0};
             note_direct_heap_indexing(graphics_.layout);
             draw.mesh = true;
+            draw.viewports = draw_viewports();
             draw.depth_bounds = depth_bounds_;
             request_draw_pipeline();
             const bool recorded = list_.draw_indirect(std::move(draw), args);
@@ -2705,7 +2747,7 @@ private:
         std::uint64_t stamp = 0;
         if (context_.observe_result(stamp_.get_query_pool_results(context_.device(), stamp_.queries, 0, 1,
                                                                 sizeof(stamp), &stamp, sizeof(stamp),
-                                                                VK_QUERY_RESULT_64_BIT),
+                                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
                                     "vkGetQueryPoolResults (calibration)") != VK_SUCCESS)
             return E_FAIL;
         if (clock_.timestamp_valid_bits < 64) stamp &= (std::uint64_t(1) << clock_.timestamp_valid_bits) - 1;

@@ -20,8 +20,10 @@
 #include "../shims/shims.h"
 #include "../shims/startup_trace.h"
 #include "base_reservation.h"
+#include "bmi_emulation.h"
 #include "clzero_patch.h"
 #include "cpu_emulation.h"
+#include "isa_jit_patch.h"
 
 namespace rt {
 
@@ -186,6 +188,15 @@ std::filesystem::path tls_host_base_path() {
 }
 
 std::filesystem::path tls_host_clone_dir() {
+    if (const char* dir = std::getenv("LEONIDA_TEST_DIR"); dir && *dir) return std::filesystem::path(dir);
+    const char* tmp = std::getenv("TMP");
+    const char* temp = std::getenv("TEMP");
+    const char* profile = std::getenv("USERPROFILE");
+    if ((!tmp || !*tmp) && (!temp || !*temp) && (!profile || !*profile)) {
+        std::error_code ec;
+        auto cwd = std::filesystem::current_path(ec);
+        if (!ec) return cwd;
+    }
     wchar_t buf[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, buf);
     if (n > 0 && n < MAX_PATH) return std::filesystem::path(buf);
@@ -2336,6 +2347,47 @@ void Loader::protect_sections(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: %s: %zu CLZERO loops run from stubs at %p (%zu bytes), not as a #UD per line\n",
                          m.name.c_str(), patched.sites, static_cast<void*>(patched.stubs), patched.stub_bytes);
+    }
+    {
+        const auto isa = rt::isa_jit_patch::patch_image(m.base, m.size);
+        if (isa.stubs && isa.stub_bytes) {
+            std::unique_lock lock(ranges_mutex_);
+            ranges_.push_back({reinterpret_cast<uint64_t>(isa.stubs),
+                               static_cast<uint32_t>(isa.stub_bytes), m.name + "[isa-stubs]"});
+        }
+        if (isa.inplace_sites || isa.bmi_stubs || isa.avx2_stubs || isa.fma3_stubs) {
+            std::fprintf(stderr,
+                         "[rt] loader: %s: native AVX1/x64 acceleration: %zu in-place, %zu BMI, %zu AVX2 (%zu fused 4B), "
+                         "%zu FMA3 stubs at %p (%zu KiB)\n",
+                         m.name.c_str(), isa.inplace_sites, isa.bmi_stubs, isa.avx2_stubs, isa.avx2_fused_4b,
+                         isa.fma3_stubs, static_cast<void*>(isa.stubs), (isa.stub_bytes + 1023u) / 1024u);
+        }
+    }
+    static const auto bmi_host = rt::bmi_emulation::detect_host();
+    if ((!bmi_host.bmi1 || !bmi_host.lzcnt) && rt::bmi_emulation::lzcnt_patch_enabled()) {
+        std::vector<std::pair<uint32_t, uint32_t>> exec_ranges;
+        const IMAGE_SECTION_HEADER* cs = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++cs) {
+            if (!(cs->Characteristics & IMAGE_SCN_MEM_EXECUTE) || cs->VirtualAddress >= m.size) continue;
+            const uint64_t size = std::min<uint64_t>(std::min(cs->Misc.VirtualSize, cs->SizeOfRawData),
+                                                     m.size - cs->VirtualAddress);
+            if (size) exec_ranges.push_back({cs->VirtualAddress, static_cast<uint32_t>(size)});
+        }
+        const auto exc = directory(nt, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+        const RUNTIME_FUNCTION* pdata = nullptr;
+        uint32_t pdata_count = 0;
+        if (exc.VirtualAddress && exc.Size >= sizeof(RUNTIME_FUNCTION) && exc.VirtualAddress < m.size) {
+            const uint64_t max_bytes = std::min<uint64_t>(exc.Size, m.size - exc.VirtualAddress);
+            pdata_count = static_cast<uint32_t>(max_bytes / sizeof(RUNTIME_FUNCTION));
+            pdata = at<RUNTIME_FUNCTION>(m.base, exc.VirtualAddress);
+        }
+        const auto patched = rt::bmi_emulation::patch_image(
+            m.base, m.size, exec_ranges, pdata, pdata_count, !bmi_host.bmi1, !bmi_host.lzcnt);
+        if (patched.tzcnt_sites || patched.lzcnt_sites)
+            std::fprintf(stderr,
+                         "[rt] loader: %s: patched %zu TZCNT and %zu LZCNT sites (%zu stubs at %p, %zu #UD)\n",
+                         m.name.c_str(), patched.tzcnt_sites, patched.lzcnt_sites, patched.stub_sites,
+                         static_cast<void*>(patched.stubs), patched.ud2_sites);
     }
     VirtualProtect(m.base, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY, &old);
     auto* sec = IMAGE_FIRST_SECTION(nt);

@@ -185,6 +185,62 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// The thread that prepares submissions stood with it in the line
+    /// ([`Recording::hurry`]).
+    hurried: AtomicBool,
+}
+
+/// Whether a recording was ever hurried: from then on the threads that
+/// translate look through [`READY`] for a hurried one first.
+static EVER_HURRIED: AtomicBool = AtomicBool::new(false);
+/// Since the last line of the log: recordings hurried, and the times a thread
+/// that translates was raised above normal for one ([`hurry_on`]).
+static HURRIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether what the thread that prepares submissions stands at is translated
+/// first, and above normal priority while it is (`LEONIDA_HURRY`, on unless
+/// `0`: in turn, as before; `LEONIDA_AB` can flip it while the title runs).
+///
+/// That thread (`crate::queue::behind`, above normal) stands when nothing in
+/// the line is free to run, and what it stands at is mostly a list of ours not
+/// translated yet, or a value that one of them writes: in VIctory-lap's
+/// timeline n6 its stands ended with a list of ours closed for 1.5 of 2.25 ms
+/// a frame on a quiet PC, 7.9 of 9.4 on a busy one. The threads that translate
+/// run at normal priority, in line for a processor with the title's threads,
+/// and take [`READY`] in turn. Now what is in the line when it stands is
+/// marked hurried ([`Recording::hurry`]): its streams are taken before other
+/// recordings' ([`take_ready`]), and the thread translating one runs above
+/// normal until it leaves it. All of them above normal all the time had made
+/// the frame 1.4 ms longer there (they take the title's processors all the
+/// time); this raises the ones waited for, while they are.
+///
+/// Ported from ReZOnGithub/VIctory-lap ac97e48 (GPL-3.0-or-later, as this).
+/// Measured there in A/B run ab_g21, a PC busy with other work (frames 39 to
+/// 45 ms, resid sd 1.2): frame median -0.68 +-0.42 ms, mean -0.61 +-0.45; the
+/// preparing thread stood at value waits 1.90 ms a frame against 3.43, at
+/// lists being translated 0.64 against 0.95, 0.67 looks of a millisecond ran
+/// out against 1.40, and it worked the same (38.0, 37.9). There the helpers
+/// of the pass over the heap's views and of the heaps' records were raised
+/// with it, which `LEONIDA_HELPER_PRIORITY` does here already; run ab_g20,
+/// with the two parts apart, did not resolve them (+0.01 and -0.26, +-0.48),
+/// the standing lowest with both. Here (Series X, RTX 4060 Ti, Ryzen 5 7600X,
+/// 2026-11-29) it never fired in two minutes of walking and turning: the line
+/// never stood at a recording not translated yet (the threads that translate
+/// wait for work 35 % of their time), so it is on, as there, for scenes where
+/// it does.
+pub(crate) fn hurry_on() -> bool {
+    crate::toggled!("LEONIDA_HURRY")
+}
+
+/// The calling thread, one that translates, runs above normal (`on`) or at
+/// normal priority again, as these threads otherwise do ([`hurry_on`]).
+fn above_normal(on: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: the calling thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
 #[derive(Default)]
@@ -208,7 +264,21 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            hurried: AtomicBool::new(false),
         }
+    }
+
+    /// The thread that prepares submissions stands with this in the line:
+    /// what is ready of it is translated before other recordings', and the
+    /// thread that translates it runs above normal until it leaves it
+    /// ([`hurry_on`]). Only that thread calls this.
+    pub(crate) fn hurry(&self) {
+        if self.done() || self.hurried.load(Relaxed) {
+            return;
+        }
+        self.hurried.store(true, Release);
+        EVER_HURRIED.store(true, Release);
+        HURRIED[0].fetch_add(1, Relaxed);
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -228,9 +298,17 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is. `raised`: the calling thread runs above
+    /// normal for a hurried recording ([`hurry_on`]); it is raised here once
+    /// this one is hurried, also while it is at it, and set back by the caller
+    /// when this returns.
+    fn run(&self, raised: &mut bool) {
         loop {
+            if !*raised && self.hurried.load(Relaxed) {
+                *raised = true;
+                above_normal(true);
+                HURRIED[1].fetch_add(1, Relaxed);
+            }
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -299,6 +377,29 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The next recording for a thread that translates: the first hurried one
+/// in [`READY`], once there was one ([`hurry_on`]); else the oldest.
+fn take_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    let hurried = if EVER_HURRIED.load(Relaxed) {
+        ready.iter().position(|r| r.hurried.load(Relaxed))
+    } else {
+        None
+    };
+    hurried.and_then(|i| ready.remove(i)).or_else(|| ready.pop_front())
+}
+
+/// Whether thread `i` of the `threads` that translate takes no work now: with `LEONIDA_THIN_PARK` (off unless asked
+/// for; by turns under A/B) the last `LEONIDA_THIN_PARK_N` (2) of them sleep, so that one run measures fewer threads
+/// against all of them. They leave the cores to the title's threads, which wait for a core on the frame's chain (a
+/// timeline standing, run d59: 3.2 ms a frame "woken, not running yet"), while the eight stand idle 39 % of the time
+/// (profile `list-d58`). A parked thread polls the switch and never waits for work, so no wake-up is taken by one that
+/// would not work.
+fn parked(i: usize, threads: usize) -> bool {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("LEONIDA_THIN_PARK_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize));
+    n > 0 && n < threads && i + n >= threads && crate::asked!("LEONIDA_THIN_PARK")
+}
+
 fn start() {
     let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
@@ -306,17 +407,26 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("leonida-list");
             crate::queue::no_drain_here();
             loop {
+                if parked(i, threads) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match take_ready(&mut ready) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                // (In this thread's own frame: no thread-local for it.)
+                let mut raised = false;
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(&mut raised))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
+                }
+                if raised {
+                    above_normal(false);
                 }
             }
         };
@@ -349,13 +459,16 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let [hurried, raised] = [0, 1].map(|i| HURRIED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "list calls translated by threads of ours per frame (LEONIDA_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (LEONIDA_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
+         hurried {hurried:.1}, a thread raised for them {raised:.1} times (LEONIDA_HURRY={})",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        u8::from(hurry_on())
     );
 }
 
@@ -447,6 +560,7 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -816,6 +930,8 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        // (`OMSetSampleMaskX`: in order with the draws it is for.)
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
@@ -928,5 +1044,35 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A recording the line stands with is hurried, once; one translated to
+    /// its end is not.
+    #[test]
+    fn a_recording_is_hurried_once_and_not_when_done() {
+        let waited = Recording::new(0);
+        let before = HURRIED[0].load(Relaxed);
+        waited.hurry();
+        waited.hurry();
+        assert_eq!(HURRIED[0].load(Relaxed) - before, 1);
+        assert!(waited.hurried.load(Relaxed) && EVER_HURRIED.load(Relaxed));
+        let done = Recording::new(0);
+        done.done.store(true, Release);
+        done.hurry();
+        assert!(!done.hurried.load(Relaxed));
+    }
+
+    /// Once a recording was hurried, a thread that translates takes the first
+    /// hurried one before those ahead of it, and the others in their order.
+    #[test]
+    fn a_hurried_recording_is_taken_first() {
+        let [first, second, waited] = [0; 3].map(|_| Arc::new(Recording::new(0)));
+        // (As `Recording::hurry` marks it, without its count.)
+        waited.hurried.store(true, Release);
+        EVER_HURRIED.store(true, Release);
+        let mut ready = VecDeque::from([first.clone(), second.clone(), waited.clone()]);
+        let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
+        let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
+        assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
     }
 }

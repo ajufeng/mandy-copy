@@ -34,6 +34,7 @@
 #include "../src/command_list_epochs.h"
 #include "../src/value_write_sink.h"
 #include "../src/address_guard.h"
+#include "../src/address_guard_buffer.h"
 #include "../src/arena_blocks.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
@@ -407,9 +408,10 @@ public:
     ShadowPages(const ShadowPages&) = delete;
     ShadowPages& operator=(const ShadowPages&) = delete;
 
-    // What the GPU writes into the copies of [from, to) goes back to the title's pages. Returns the bytes written.
-    // Called before the next refresh, so a page the title writes again is copied forward over the result, as on a GPU
-    // that shares the memory.
+    // What the GPU writes into the copies of the ranges [first, second) goes back to the title's pages: `count` of
+    // them, sorted by start. Returns the bytes written, and in `reached` (when given) how many of the ranges wrote
+    // any. Called before the next refresh, so a page the title writes again is copied forward over the result, as on
+    // a GPU that shares the memory.
     //
     // Only the bytes a copy holds differently from the title's page go back, and only on a page known unchanged since
     // it was copied: guarded (read-only since that copy), or write-watched and found unwritten by an asking made here.
@@ -419,11 +421,29 @@ public:
     // where opening them for a whole copy lost a write made between the opening and the copy; and of two copies of
     // the same bytes only the one that differs is written, where the last one won.
     //
+    // All the finished ranges over this tracker come in one call, and which pages are held is decided once for all of
+    // them, before the first copy. One call per range made the first range that differed reopen its page (kProtected
+    // gone), and every later range on that page then read as written by the title and was dropped, though only this
+    // write-back had written there (73N1X, #1608: of 130 four-byte ranges 256 bytes apart, 9 went back). A page
+    // opened here is open to the title until the next refresh guards it again, as it was for the pieces of one range
+    // after the first.
+    //
     // `only` (a retired window's copy, when it is freed): that copy alone goes back, where no live copy changed the
     // bytes; the live copies' own results wait for their submissions' batches.
-    std::size_t write_back(std::uintptr_t from, std::uintptr_t to, const std::uint8_t* only = nullptr) {
-        from = std::max(from, first_), to = std::min(to, last_);
-        if (from >= to) return 0;
+    std::size_t write_back(const std::pair<std::uintptr_t, std::uintptr_t>* ranges, std::size_t count,
+                           std::size_t* reached = nullptr, const std::uint8_t* only = nullptr) {
+        if (reached) *reached = 0;
+        std::uintptr_t lo = last_, hi = first_;  // the pages the ranges cover
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
+            if (from >= to) continue;
+            lo = std::min(lo, from & ~(kPage - 1));
+            hi = std::max(hi, (to + kPage - 1) & ~(kPage - 1));
+        }
+        if (lo >= hi) return 0;
+        // Sized before lock_ is taken: a thread that faults on a guarded page waits on lock_ in reopen(), and may hold
+        // the heap's lock while it does. Only write_back uses it, and one write_back runs at a time (shadow_mutex).
+        held_pages_.resize((hi - lo) / kPage);
         AcquireSRWLockExclusive(&lock_);
         // The copies below can fault on a page another guard (the geometry watch, another view's shadow) keeps
         // read-only. The fault handler asks this tracker too (reopen), and must not take lock_ again on this thread:
@@ -445,101 +465,122 @@ public:
             ReleaseSRWLockExclusive(&lock_);
             return 0;
         }
-        leonida::kernel_writes::for_each_pin(from, to, [&](std::uintptr_t a, std::uintptr_t b) {
-            for (std::uintptr_t p = std::max(a, from) & ~(kPage - 1); p < std::min(b, to); p += kPage)
-                state_[(p - first_) / kPage] |= kPinned;
-            pinned_ = true;
-        });
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
+            if (from >= to) continue;
+            leonida::kernel_writes::for_each_pin(from, to, [&](std::uintptr_t a, std::uintptr_t b) {
+                for (std::uintptr_t p = std::max(a, from) & ~(kPage - 1); p < std::min(b, to); p += kPage)
+                    state_[(p - first_) / kPage] |= kPinned;
+                pinned_ = true;
+            });
+        }
         ask_written_locked();
         // A page the title wrote since it was last copied holds the newer bytes already: its GPU result is dropped and
         // the refresh's own copy carries the title's. So is a page whose mapping changed, one a kernel write may be
         // filling, and one xmem maps at another address too (a write there is seen by no guard and no watch here).
-        // Decided for every page before the first copy: a copy below can fault on another guard, and the handler then
-        // reopens the whole 64 KiB tile here on this thread (reopen_range), which clears kClean and kProtected there.
-        // Read live, that made the later runs in the tile count as written by the title, and their GPU results were
-        // dropped from a batch already taken off the queue. A page the title wrote before this point is held still.
-        const std::size_t p0 = (from - first_) / kPage, p1 = (to - first_ + kPage - 1) / kPage;
-        held_pages_.resize(p1 - p0);
-        for (std::size_t i = p0; i < p1; ++i) {
-            const std::uint8_t s = state_[i];
-            held_pages_[i - p0] = (s & (kZero | kRequery | kPinned | kAliased)) || (!(s & kProtected) && !(s & kClean));
+        // Decided for every page of every range before the first copy (#2468, RT-WRITEBACK-TILE-REOPEN, and this
+        // call's other ranges): a copy below can fault on another guard, and the handler then reopens the whole 64 KiB
+        // tile here on this thread (reopen_range), which clears kClean and kProtected there; and a range that differs
+        // reopens its pages itself. Read live, either made the later runs on those pages count as written by the
+        // title, and their GPU results were dropped from a batch already taken off the queue. A page the title wrote
+        // before this point is held still.
+        const std::size_t p0 = (lo - first_) / kPage;
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
+            if (from >= to) continue;
+            for (std::size_t i = (from - first_) / kPage, i1 = (to - first_ + kPage - 1) / kPage; i < i1; ++i) {
+                const std::uint8_t s = state_[i];
+                held_pages_[i - p0] =
+                    (s & (kZero | kRequery | kPinned | kAliased)) || (!(s & kProtected) && !(s & kClean));
+            }
         }
         const auto held = [&](std::size_t i) { return held_pages_[i - p0] != 0; };
         constexpr std::uintptr_t kPiece = 256;  // compared and copied in pieces this size
         std::size_t written = 0;
-        for (std::uintptr_t at = from & ~(kPage - 1); at < ((to + kPage - 1) & ~(kPage - 1));) {
-            std::size_t pages = 0;
-            while (at + (pages + 1) * kPage <= ((to + kPage - 1) & ~(kPage - 1)) &&
-                   held((at - first_) / kPage + pages) == held((at - first_) / kPage))
-                ++pages;
-            if (!held((at - first_) / kPage)) {
-                const std::uintptr_t a = std::max(at, from), b = std::min(at + pages * kPage, to);
-                bool opened = false;
-                Vector<const Target*> over;    // the targets with bytes in [a, b)
-                for (const Target& t : targets_)
-                    if (t.shadow && std::max(a, t.begin) < std::min(b, t.end)) over.push_back(&t);
-                // Piece by piece, against the title's bytes as they were before any copy went back here: a copy goes
-                // back on the bytes it holds differently from those, so one that still holds them is not written over
-                // another's result. A retired window's copy (retire_target) goes back only on bytes no live copy
-                // changed: what a submission wrote in it is older than what a live copy holds (the range that
-                // replaced it serves every submission recorded since). Byte by byte, as two copies can share a piece
-                // with disjoint bytes each.
-                for (std::uintptr_t c = a; c < b && !over.empty();) {
-                    const std::uintptr_t e = std::min(b, (c + kPiece) & ~(kPiece - 1));
-                    std::uint8_t before[kPiece];
-                    bool live[kPiece];  // the bytes a live copy changed, once `saved`
-                    bool saved = false;
-                    for (int pass = 0; pass < 2; ++pass)
-                        for (const Target* t : over) {
-                            if (t->retired != (pass == 1) || (only && pass == 1 && t->shadow != only)) continue;
-                            const std::uintptr_t x = std::max(c, t->begin), y = std::min(e, t->end);
-                            if (x >= y) continue;
-                            const std::uint8_t* copy = t->shadow + (x - t->begin);
-                            const void* now = saved ? static_cast<const void*>(before + (x - c))
-                                                    : reinterpret_cast<const void*>(x);
-                            if (std::memcmp(now, copy, y - x) == 0) continue;
-                            if (!saved) {
-                                std::memcpy(before, reinterpret_cast<const void*>(c), e - c);
-                                std::fill_n(live, e - c, false);
-                                saved = true;
-                            }
-                            const auto goes = [&](std::uintptr_t v) {
-                                return copy[v - x] != before[v - c] && !(pass == 1 && live[v - c]);
-                            };
-                            for (std::uintptr_t i = x; i < y;) {
-                                if (!goes(i)) {
-                                    ++i;
-                                    continue;
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
+            if (from >= to) continue;
+            const std::size_t range_written = written;
+            const std::uintptr_t end = (to + kPage - 1) & ~(kPage - 1);
+            for (std::uintptr_t at = from & ~(kPage - 1); at < end;) {
+                std::size_t pages = 0;
+                while (at + (pages + 1) * kPage <= end &&
+                       held((at - first_) / kPage + pages) == held((at - first_) / kPage))
+                    ++pages;
+                if (!held((at - first_) / kPage)) {
+                    const std::uintptr_t a = std::max(at, from), b = std::min(at + pages * kPage, to);
+                    bool opened = false;
+                    Vector<const Target*> over;    // the targets with bytes in [a, b)
+                    for (const Target& t : targets_)
+                        if (t.shadow && std::max(a, t.begin) < std::min(b, t.end)) over.push_back(&t);
+                    // Piece by piece, against the title's bytes as they were before any copy went back here: a copy goes
+                    // back on the bytes it holds differently from those, so one that still holds them is not written over
+                    // another's result. A retired window's copy (retire_target) goes back only on bytes no live copy
+                    // changed: what a submission wrote in it is older than what a live copy holds (the range that
+                    // replaced it serves every submission recorded since). Byte by byte, as two copies can share a piece
+                    // with disjoint bytes each.
+                    for (std::uintptr_t c = a; c < b && !over.empty();) {
+                        const std::uintptr_t e = std::min(b, (c + kPiece) & ~(kPiece - 1));
+                        std::uint8_t before[kPiece];
+                        bool live[kPiece];  // the bytes a live copy changed, once `saved`
+                        bool saved = false;
+                        for (int pass = 0; pass < 2; ++pass)
+                            for (const Target* t : over) {
+                                if (t->retired != (pass == 1) || (only && pass == 1 && t->shadow != only)) continue;
+                                const std::uintptr_t x = std::max(c, t->begin), y = std::min(e, t->end);
+                                if (x >= y) continue;
+                                const std::uint8_t* copy = t->shadow + (x - t->begin);
+                                const void* now = saved ? static_cast<const void*>(before + (x - c))
+                                                        : reinterpret_cast<const void*>(x);
+                                if (std::memcmp(now, copy, y - x) == 0) continue;
+                                if (!saved) {
+                                    std::memcpy(before, reinterpret_cast<const void*>(c), e - c);
+                                    std::fill_n(live, e - c, false);
+                                    saved = true;
                                 }
-                                std::uintptr_t j = i + 1;
-                                while (j < y && goes(j)) ++j;
-                                if (pass == 0) std::fill(live + (i - c), live + (j - c), true);
-                                if (pass == 1 || !only) {  // `only`: the live copies' results wait for their batches
-                                    if (!opened) {
-                                        reopen_locked(at, at + pages * kPage);
-                                        opened = true;
+                                const auto goes = [&](std::uintptr_t v) {
+                                    return copy[v - x] != before[v - c] && !(pass == 1 && live[v - c]);
+                                };
+                                for (std::uintptr_t i = x; i < y;) {
+                                    if (!goes(i)) {
+                                        ++i;
+                                        continue;
                                     }
-                                    std::memcpy(reinterpret_cast<void*>(i), copy + (i - x), j - i);
-                                    written += j - i;
+                                    std::uintptr_t j = i + 1;
+                                    while (j < y && goes(j)) ++j;
+                                    if (pass == 0) std::fill(live + (i - c), live + (j - c), true);
+                                    if (pass == 1 || !only) {  // `only`: the live copies' results wait for their batches
+                                        if (!opened) {
+                                            // An earlier range on these pages may have reopened them already.
+                                            const std::size_t i0 = (at - first_) / kPage;
+                                            if (std::any_of(state_.begin() + i0, state_.begin() + i0 + pages,
+                                                            [](std::uint8_t page) { return page & kProtected; }))
+                                                reopen_locked(at, at + pages * kPage);
+                                            opened = true;
+                                        }
+                                        std::memcpy(reinterpret_cast<void*>(i), copy + (i - x), j - i);
+                                        written += j - i;
+                                    }
+                                    // A retired copy's bytes are the title's now: the copies that held the older ones
+                                    // take them too, as the next refresh would, so one read before it (the range that
+                                    // replaced the window, when the window is freed after this submission's refresh)
+                                    // is not behind the title. A copy that changed a byte keeps its own.
+                                    if (pass == 1)
+                                        for (const Target* o : over) {
+                                            if (o == t) continue;
+                                            for (std::uintptr_t v = std::max(i, o->begin); v < std::min(j, o->end); ++v)
+                                                if (o->shadow[v - o->begin] == before[v - c])
+                                                    o->shadow[v - o->begin] = copy[v - x];
+                                        }
+                                    i = j;
                                 }
-                                // A retired copy's bytes are the title's now: the copies that held the older ones
-                                // take them too, as the next refresh would, so one read before it (the range that
-                                // replaced the window, when the window is freed after this submission's refresh)
-                                // is not behind the title. A copy that changed a byte keeps its own.
-                                if (pass == 1)
-                                    for (const Target* o : over) {
-                                        if (o == t) continue;
-                                        for (std::uintptr_t v = std::max(i, o->begin); v < std::min(j, o->end); ++v)
-                                            if (o->shadow[v - o->begin] == before[v - c])
-                                                o->shadow[v - o->begin] = copy[v - x];
-                                    }
-                                i = j;
                             }
-                        }
-                    c = e;
+                        c = e;
+                    }
                 }
+                at += pages * kPage;
             }
-            at += pages * kPage;
+            if (reached && written != range_written) ++*reached;
         }
         writer_.store(0, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&lock_);
@@ -1493,7 +1534,7 @@ private:
     std::uintptr_t first_ = 0, last_ = 0;  // the pages covered
     SRWLOCK lock_ = SRWLOCK_INIT;          // state_, cover_, the targets, and the protection of the pages
     std::atomic<DWORD> writer_{0};         // the thread in write_back, which holds lock_ while it copies into the title
-    Vector<std::uint8_t> held_pages_;      // write_back's per-page decision, taken before its copies (under lock_)
+    Vector<std::uint8_t> held_pages_;      // write_back's per-page decision, taken before its copies
     Vector<std::uint8_t> state_;           // per 4 KiB page
     Vector<std::uint32_t> cover_;          // per 4 KiB page: the targets that read it
     Vector<Target> targets_;               // by start
@@ -2588,7 +2629,8 @@ struct TextureCreateInfo {
     VkImageFormatListCreateInfo format_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     std::array<VkFormat, 2> view_formats{};
 
-    TextureCreateInfo(const D3D12_RESOURCE_DESC& desc, const Format& format, bool attachment_usable) {
+    TextureCreateInfo(const D3D12_RESOURCE_DESC& desc, const Format& format, bool attachment_usable,
+                      VkSampleCountFlags programmable_samples) {
         const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         const bool one_d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
         info.flags = format.typeless ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
@@ -2601,6 +2643,9 @@ struct TextureCreateInfo {
         info.mipLevels = desc.MipLevels;
         info.arrayLayers = volume ? 1 : desc.DepthOrArraySize;
         info.samples = VkSampleCountFlagBits(std::max(1u, desc.SampleDesc.Count));
+        if ((programmable_samples & info.samples) && (format.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            info.flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
         info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -3080,6 +3125,8 @@ struct DeviceState {
     std::uint32_t f16_half_top_location = 29;
     float max_sampler_lod_bias = 0;
     D3D12_CONSERVATIVE_RASTERIZATION_TIER conservative_raster_tier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+    VkSampleCountFlags sample_grid_1 = 0, sample_grid_4 = 0;
+    D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER sample_positions_tier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
     bool conservative_post_depth_coverage = false;
     // VkPhysicalDeviceDepthStencilResolveProperties: the modes a depth or stencil ResolveSubresourceRegion can use.
     VkResolveModeFlags depth_resolve_modes = 0;
@@ -3168,8 +3215,9 @@ struct DeviceState {
         for (auto it = shadows.begin(); it != shadows.end(); ++it) {
             ShadowPages& s = **it;
             if (!s.has_target(mapped)) continue;
-            title_write_back_total += s.write_back(static_cast<std::uintptr_t>(start),
-                                                   static_cast<std::uintptr_t>(start + size), mapped);
+            const std::pair<std::uintptr_t, std::uintptr_t> range{static_cast<std::uintptr_t>(start),
+                                                                  static_cast<std::uintptr_t>(start + size)};
+            title_write_back_total += s.write_back(&range, 1, nullptr, mapped);
             s.remove_target(mapped);
             if (!s.targets()) shadows.erase(it);
             return;
@@ -3801,14 +3849,21 @@ struct DeviceState {
                          1);
         }
         if (finished.empty()) return;
+        // Each shadow takes all the ranges over it in one call, in address order (batches can overlap), and decides
+        // which of its pages are held once for all of them (ShadowPages::write_back).
+        std::sort(finished.begin(), finished.end());
         std::uint64_t written = 0, ranges = 0;
-        for (const auto& [begin, end] : finished)
-            for (const ShadowPagesPtr& s : shadows)
-                if (end > s->first() && begin < s->last()) {
-                    const std::uint64_t bytes = s->write_back(begin, end);
-                    written += bytes;
-                    ranges += bytes != 0;
-                }
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> over;
+        for (const ShadowPagesPtr& s : shadows) {
+            over.clear();
+            for (const auto& [begin, end] : finished)
+                if (end > s->first() && begin < s->last())
+                    over.push_back({static_cast<std::uintptr_t>(begin), static_cast<std::uintptr_t>(end)});
+            if (over.empty()) continue;
+            std::size_t reached = 0;
+            written += s->write_back(over.data(), over.size(), &reached);
+            ranges += reached;
+        }
         title_write_back_total += written;
         if (!written) return;
         if (++title_write_back_calls <= 4 || !(title_write_back_calls & (title_write_back_calls - 1)))
@@ -6564,10 +6619,8 @@ struct DeviceState {
         if (!context || !arena.mapped || arena.size < ag::kGuardEnd) return false;
         auto& vk = context->vk;
         guard.table = std::make_unique<ag::AddressGuardTable>();
-        VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        create.size = guard.table->bytes();
-        create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        // Read by guarded shaders on every queue: shared by the device's queue families.
+        const VkBufferCreateInfo create = ag::table_buffer_info(guard.table->bytes(), families);
         if (vk.vkCreateBuffer(info.device, &create, nullptr, &guard.buffer) != VK_SUCCESS) {
             guard.buffer = VK_NULL_HANDLE;
             return false;
@@ -9518,7 +9571,7 @@ public:
     HRESULT create_sparse_image() {
         auto& vk = device_.context->vk;
         const auto format = device_.texture_format(desc_);
-        TextureCreateInfo create(desc_, format, false);
+        TextureCreateInfo create(desc_, format, false, device_.sample_grid_1);
         create.info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                              VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
         HRESULT support = device_.check_image_support(create.info);
@@ -9624,7 +9677,7 @@ public:
                 !desc_.DepthOrArraySize || desc_.DepthOrArraySize > slice_limit || desc_.MipLevels > mips)
                 return E_INVALIDARG;
         }
-        TextureCreateInfo create(desc_, format, device_.color_attachment_usable(format.format));
+        TextureCreateInfo create(desc_, format, device_.color_attachment_usable(format.format), device_.sample_grid_1);
         VkImageCreateInfo& info = create.info;
         if (!castable.empty()) {
             // D3D12 always allows a view in the resource's own format, whether or not the castable list names
@@ -9652,8 +9705,8 @@ public:
         // Textures the CPU reads and writes (WriteToSubresource/ReadFromSubresource) copy on the host when they can.
         // (A D24 texture stored as D32 goes through the staged copy: the host copy would not convert. Nor would it
         // repack a 96-bit texture's 12-byte texels.)
-        host_transfer_ = cpu_visible() && samples == 1 && !format.d24_as_float && !format.rgb96 &&
-                         device_.host_transfer_format(format.format);
+        const bool cpu_copyable = cpu_visible() && samples == 1 && !format.d24_as_float && !format.rgb96;
+        host_transfer_ = cpu_copyable && device_.host_transfer_format(format.format);
         rgb96_ = format.rgb96;
         if (host_transfer_) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
         HRESULT support = device_.check_image_support(info);
@@ -9680,6 +9733,17 @@ public:
             const char* value = std::getenv("LEONIDA_TITLE_IMAGE_STAGING");
             return !value || std::strcmp(value, "0");
         }();
+        const bool can_stage_title = stage_title && allow_staged_title && cpu_copyable &&
+                                     origin != TitleImageOrigin::ordinary && format.aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+        VkMemoryRequirements with_host{};
+        const bool have_host_requirements = can_stage_title && host_transfer_ && device_.memory_requirements(info, with_host);
+        // A driver can accept HOST_TRANSFER for the image yet give it no bindable memory type.
+        if (have_host_requirements && !with_host.memoryTypeBits) {
+            info.usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+            host_transfer_ = false;
+            if (HRESULT hr = device_.check_image_support(info); FAILED(hr)) return hr;
+            log_once("title image has no host-transfer memory type, using staging for Vulkan format", int(info.format));
+        }
         // Keep placed movie planes with a known linear CPU layout on the host-copy path, where there is one.
         // Map on a staged placement still returns the title's pages and participates in the refresh.
         std::uint32_t xg_layout = 0;
@@ -9693,8 +9757,7 @@ public:
         }();
         // A device without host copies has no other way to fill a title image: a refresh before a submission may not
         // use a staged copy through the queue (host_copy_now). Its linear movie planes are staged too.
-        const bool no_host_copy = !device_.copy_memory_to_image && cpu_visible() && samples == 1 &&
-                                  !format.d24_as_float && !format.rgb96;
+        const bool no_host_copy = !device_.copy_memory_to_image && cpu_copyable;
         // Private BC copies start with the exact same zero blocks as the shared image. The host
         // transition and clear complete before a private view is published, including during command prepare.
         // Without host copies the staged upload fills the private image, and the first shader submission clears what
@@ -9705,31 +9768,33 @@ public:
             desc_.Flags == D3D12_RESOURCE_FLAG_NONE && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             desc_.SampleDesc.Count == 1 && asked_castable.empty() && !format.typeless &&
             leonida::block_format(format.format, format.aspects).block > 1) {
-            VkMemoryRequirements footprint{};
-            if (device_.memory_requirements(info, footprint))
-                shared_zero_ = device_.zero_sampled_image(desc_, format, footprint.size);
+            if (have_host_requirements || device_.memory_requirements(info, with_host))
+                shared_zero_ = device_.zero_sampled_image(desc_, format, with_host.size);
         }
         std::uint32_t plain_bits = 0;
-        if (stage_title && (!shared_zero_ || no_host_copy) && allow_staged_title && origin != TitleImageOrigin::ordinary &&
-            (no_host_copy || (!linear_placement && host_transfer_)) && format.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-            device_.image_requirements) {
+        const bool can_stage = can_stage_title && (!shared_zero_ || no_host_copy);
+        // A refresh must queue an upload when this image cannot take host copies, including linear movie planes.
+        const bool needs_staging = can_stage && !host_transfer_;
+        if (needs_staging) {
+            staged_title_ = true;
+            plain_bits = UINT32_MAX;  // the image already lacks HOST_TRANSFER; any compatible memory type will do
+        } else if (can_stage && !linear_placement && device_.image_requirements) {
             for (std::uint32_t i = 0; i < device_.memory.memoryTypeCount; ++i) {
                 const auto flags = device_.memory.memoryTypes[i].propertyFlags;
                 if ((flags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) plain_bits |= 1u << i;
             }
-            if (no_host_copy) plain_bits = UINT32_MAX;  // nothing to compare with: any memory type will do
-            VkMemoryRequirements with{}, without{};
+            VkMemoryRequirements without{};
             auto staged = info;
             staged.usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
-            if (plain_bits && (no_host_copy || (device_.memory_requirements(info, with) &&
-                                                !(with.memoryTypeBits & plain_bits))) &&
+            if (plain_bits && have_host_requirements && !(with_host.memoryTypeBits & plain_bits) &&
                 device_.memory_requirements(staged, without) && (without.memoryTypeBits & plain_bits)) {
                 staged_title_ = true;
                 host_transfer_ = false;
                 info.usage = staged.usage;
             }
         }
+        const bool can_retry_host = staged_title_ && !needs_staging;
         auto retry_host = [&] {
             if (image_) vk.vkDestroyImage(device_.info.device, image_, nullptr);
             if (memory_) vk.vkFreeMemory(device_.info.device, memory_, nullptr);
@@ -9755,7 +9820,7 @@ public:
             }
             return E_OUTOFMEMORY;
         };
-        if (HRESULT hr = create_image(); FAILED(hr)) return staged_title_ ? retry_host() : hr;
+        if (HRESULT hr = create_image(); FAILED(hr)) return can_retry_host ? retry_host() : hr;
         VkMemoryRequirements requirements{};
         std::uint32_t type = UINT32_MAX;
         const bool stream = origin == TitleImageOrigin::streamed || origin == TitleImageOrigin::pending_stream;
@@ -9792,7 +9857,7 @@ public:
             // A title image (placed or streamed) takes the title image pool or an allocation of its own, of the memory
             // types its placement allows; the shared texture blocks below are for the layer's ordinary textures.
             if (!bind_texture_memory(stream, allowed, requirements, type)) {
-                if (staged_title_) return retry_host();
+                if (can_retry_host) return retry_host();
                 std::fprintf(stderr,
                              "[rt] d3d12: texture memory unavailable: %llu bytes, alignment %llu, type bits 0x%x (vk "
                              "format %d %ux%u)\n",
@@ -9897,6 +9962,7 @@ public:
         binding.volume = volume;
         binding.line = one_d;
         binding.samples = samples;
+        binding.sample_locations_depth = (info.flags & VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) != 0;
         binding.color_attachment = (info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         binding.sampled = (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         binding.simultaneous_access = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
@@ -11078,7 +11144,9 @@ public:
             if (!image) memory_types = device_.sparse_buffer_memory_types;
             const VkMemoryRequirements requirements{desc_.SizeInBytes, leonida::tile_size_in_bytes,
                                                     memory_types};
-            const auto memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
+            // VRAM preferred, not required: with VRAM full a tile heap the title asked for has to come from system
+            // memory rather than not at all. memory_types is the sparse resource's own memoryTypeBits.
+            const auto memory = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                                   nullptr, !image, &memory_type);
             if (!memory) return {};
             image_tiles_ = image;
@@ -12482,6 +12550,13 @@ public:
                 log_once("shader bytecode holds no FSSM or FSPX program; bytes", int(stage.code.BytecodeLength));
                 return E_INVALIDARG;
             }
+            if (stage.entry->needs_maintenance8 && !device_.info.maintenance8) {
+                // A texel offset outside a gather is invalid SPIR-V for Vulkan without VK_KHR_maintenance8; refuse
+                // it here, with the reason, instead of handing the driver a module it may reject or miscompile.
+                std::fprintf(stderr, "[rt] d3d12: %s samples with a texel offset; the device has no VK_KHR_maintenance8\n",
+                             stage.entry->name.c_str());
+                return E_NOTIMPL;
+            }
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
                     std::fprintf(stderr, "[rt] d3d12: %s uses set-0 bindings; the device has no bindless set 0\n",
@@ -13023,6 +13098,8 @@ public:
         recipe_.conservative = r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
         recipe_.multisample = multisample;
         graphics_.samples = samples;
+        graphics_.sample_grid_1 = device_.sample_grid_1;
+        graphics_.sample_grid_4 = device_.sample_grid_4;
         recipe_.sample_mask = sample_mask;
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
@@ -13148,6 +13225,11 @@ public:
             return stream_unsupported("compute shader requires a bindless descriptor set");
         }
         if (entry->binding_count) register_literal_samplers(device_, *entry);
+        if (entry->needs_maintenance8 && !device_.info.maintenance8) {
+            std::fprintf(stderr, "[rt] d3d12: %s samples with a texel offset; the device has no VK_KHR_maintenance8\n",
+                         entry->name.c_str());
+            return E_NOTIMPL;
+        }
         // SHADER-309: a module over the device's maxComputeSharedMemorySize is invalid usage that spirv-val accepts
         // and RADV dies on (#1721); some drivers report 32768. Refuse it here instead of creating the pipeline.
         if (entry->lds_bytes) {
@@ -13594,7 +13676,7 @@ private:
         // A mesh pipeline takes neither the topology nor the strides as dynamic state
         // (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065 and -07066).
         // With multiViewport enabled, VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT allow 1..16 dynamic viewports/scissors.
-        VkDynamicState dyn_list[8]{};
+        VkDynamicState dyn_list[9]{};
         std::uint32_t dyn_count = 0;
         dyn_list[dyn_count++] =
             graphics_.viewport_with_count ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT : VK_DYNAMIC_STATE_VIEWPORT;
@@ -13612,6 +13694,15 @@ private:
         dynamic.dynamicStateCount = dyn_count;
         dynamic.pDynamicStates = dyn_list;
 
+        VkPipelineSampleLocationsStateCreateInfoEXT custom{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
+        if (unbound & leonida::GraphicsPipeline::custom_samples) {
+            dyn_list[dyn_count++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
+            dynamic.dynamicStateCount = dyn_count;
+            custom.sampleLocationsEnable = VK_TRUE;
+            custom.sampleLocationsInfo.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+            custom.pNext = multisample.pNext;
+            multisample.pNext = &custom;
+        }
         // A lazy pipeline's stages get their modules here, for this one call (Vulkan lets a module go once the
         // pipeline exists), so the driver holds no SPIR-V for pipelines that are not drawn.
         auto bytes = stage_bytes_;
@@ -15268,6 +15359,38 @@ public:
                 if (info.conservative_rasterization) resolve.pNext = &conservative;
                 VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &resolve};
                 get_props2(info.physical, &props);
+                if (info.sample_locations) {
+                    VkPhysicalDeviceSampleLocationsPropertiesEXT locations{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
+                    VkPhysicalDeviceProperties2 sample_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &locations};
+                    get_props2(info.physical, &sample_props);
+                    const auto get_grid = reinterpret_cast<PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT>(
+                        info.get_instance_proc(info.instance, "vkGetPhysicalDeviceMultisamplePropertiesEXT"));
+                    if (get_grid && props.properties.limits.standardSampleLocations && locations.variableSampleLocations && locations.sampleLocationSubPixelBits >= 4 &&
+                        locations.sampleLocationCoordinateRange[0] <= 0 && locations.sampleLocationCoordinateRange[1] >= 15.f / 16) {
+                        for (unsigned samples = 1; samples <= 16; samples *= 2) {
+                            if (!(locations.sampleLocationSampleCounts & samples)) continue;
+                            VkMultisamplePropertiesEXT grid{VK_STRUCTURE_TYPE_MULTISAMPLE_PROPERTIES_EXT};
+                            get_grid(info.physical, VkSampleCountFlagBits(samples), &grid);
+                            const auto extent = grid.maxSampleLocationGridSize;
+                            if (extent.width && extent.height) state_.sample_grid_1 |= samples;
+                            if (samples <= 4 && extent.width >= 2 && extent.height >= 2 &&
+                                extent.width % 2 == 0 && extent.height % 2 == 0) state_.sample_grid_4 |= samples;
+                        }
+                        const auto counts = (props.properties.limits.framebufferColorSampleCounts |
+                                             props.properties.limits.framebufferDepthSampleCounts |
+                                             props.properties.limits.framebufferStencilSampleCounts |
+                                             props.properties.limits.framebufferNoAttachmentsSampleCounts) & 31u;
+                        // Four repeating pixels can name at most sixteen sample locations altogether.
+                        const auto grid_counts = counts & (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT);
+                        const auto tier1_counts = counts & (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT);
+                        if (counts && (state_.sample_grid_1 & counts) == counts &&
+                            (state_.sample_grid_4 & grid_counts) == grid_counts)
+                            state_.sample_positions_tier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_2;
+                        else if (tier1_counts && (state_.sample_grid_1 & tier1_counts) == tier1_counts)
+                            state_.sample_positions_tier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+                    }
+                }
                 state_.conservative_raster_tier = D3D12_CONSERVATIVE_RASTERIZATION_TIER(leonida::conservative_raster::tier(
                     info.conservative_rasterization, props.properties.limits.subPixelPrecisionBits,
                     conservative.primitiveOverestimationSize, conservative.degenerateTrianglesRasterized == VK_TRUE,
@@ -15658,8 +15781,8 @@ public:
                 std::fprintf(stderr, "[rt] d3d12: VK_EXT_debug_utils entry points missing; debug markers are off\n");
         }
 
-        const bool sparse_aliasing = state_.context->vk.vkQueueBindSparse && info.features.sparseBinding &&
-            info.features.sparseResidencyAliased && properties.sparseProperties.residencyNonResidentStrict &&
+        const bool sparse_aliasing = state_.context->vk.vkQueueBindSparse &&
+            leonida::supports_sparse_tile_aliasing(info.features, properties.sparseProperties) &&
             info.queue_family < family_count && (families[info.queue_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         state_.sparse_image_tiles = sparse_aliasing && info.features.sparseResidencyImage2D &&
                                     state_.context->vk.vkGetImageSparseMemoryRequirements;
@@ -16188,7 +16311,10 @@ public:
         state_.context.reset();
         state_.image_memory.reset();  // the context's deferred queue gave its ranges back
         if (owned_.device) owned_.destroy_device(owned_.device, nullptr);
-        if (owned_.instance) owned_.destroy_instance(owned_.instance, nullptr);
+        if (owned_.instance) {
+            leonida::address_binding::uninstall_messenger(owned_.instance);
+            owned_.destroy_instance(owned_.instance, nullptr);
+        }
     }
 
     bool ok() const { return state_.context && state_.context->loaded(); }
@@ -20393,7 +20519,7 @@ public:
             auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS2*>(data);
             *opts = {};
             opts->DepthBoundsTestSupported = state_.info.features.depthBounds ? TRUE : FALSE;
-            opts->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+            opts->ProgrammableSamplePositionsTier = state_.sample_positions_tier;
             return d3d12_trace::result(method, S_OK);
         }
         case D3D12_FEATURE_D3D12_OPTIONS3: {
@@ -21174,7 +21300,7 @@ private:
             return kInvalidAllocation;
         }
         VkMemoryRequirements need{};
-        const TextureCreateInfo create(resolved, format, state_.color_attachment_usable(format.format));
+        const TextureCreateInfo create(resolved, format, state_.color_attachment_usable(format.format), state_.sample_grid_1);
         if (!state_.memory_requirements(create.info, need)) return kInvalidAllocation;
         if (tiled) {
             leonida::ResourceTiling tiling;
@@ -22625,8 +22751,11 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         return E_FAIL;
     }
     owned.destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get(owned.instance, "vkDestroyInstance"));
+    // LEONIDA_ADDRESS_BINDINGS: the device's bindings reach this messenger from vkCreateDevice on (address_binding.h).
+    if (has_debug_utils) leonida::address_binding::install_messenger(owned.instance, get);
     const auto fail = [&](const char* why) {
         std::fprintf(stderr, "[rt] d3d12: %s\n", why);
+        leonida::address_binding::uninstall_messenger(owned.instance);
         owned.destroy_instance(owned.instance, nullptr);
         return E_FAIL;
     };
@@ -22904,14 +23033,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         queue_infos.push_back(q);
     }
     const auto preferred = leonida::pick_queue_families(families, info.queue_family);
-    // D3D12 permits UpdateTileMappings on DIRECT, COMPUTE and COPY queues. Vulkan requires
-    // VK_QUEUE_SPARSE_BINDING_BIT on the VkQueue passed to vkQueueBindSparse. A dedicated
-    // async family without that capability cannot implement all D3D12 queue operations;
-    // fall back to the graphics family when sparse buffers are supported. QueueKind still
-    // enforces the D3D12 COPY/COMPUTE stage restrictions on the more capable family.
-    const bool sparse_buffers = chosen_features.sparseBinding && chosen_features.sparseResidencyBuffer &&
-                                chosen_features.sparseResidencyAliased;
-    auto picked = leonida::sparse_capable_queue_families(families, preferred, sparse_buffers);
+    auto picked = leonida::sparse_capable_queue_families(families, preferred, chosen_features,
+                                                        chosen.sparseProperties);
     if (graphics_family_only(queue_test_settings)) picked = {info.queue_family, info.queue_family, info.queue_family};
     std::uint32_t compute_count = 0, copy_count = 0;
     if (picked.compute != info.queue_family) {
@@ -22965,6 +23088,9 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     vkEnumerateDeviceExtensionProperties(info.physical, nullptr, &extension_count, extensions.data());
     info.conservative_rasterization = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
         return std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0;
+    });
+    info.sample_locations = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
+        return std::strcmp(e.extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME) == 0;
     });
     const bool has_host_image_copy = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
         return std::strcmp(e.extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0;
@@ -23300,6 +23426,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (trace_pipeline_compile() && !v13.core && info.pipeline_creation_feedback)
         device_extensions.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
     if (info.conservative_rasterization) device_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    if (info.sample_locations) device_extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     if (info.vertex_attribute_divisor) device_extensions.push_back(divisor_extension);
     if (info.conditional_rendering) device_extensions.push_back(conditional_extension);
@@ -23375,6 +23502,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (aftermath && !info.device_diagnostics_config)
         std::fprintf(stderr, "[rt] aftermath: VK_NV_device_diagnostics_config unavailable; the dump has no shader "
                              "debug info, resource tracking or checkpoints\n");
+    leonida::address_binding::enable_device(owned.instance, info.physical, vkGetPhysicalDeviceFeatures2, extensions,
+                                            device_extensions, device_info);
     device_info.enabledExtensionCount = std::uint32_t(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)

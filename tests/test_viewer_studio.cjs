@@ -16,7 +16,8 @@ function fakeElement() {
             return {
                 add: name => { if (!this.className.split(' ').includes(name)) this.className += ` ${name}`; },
                 remove: name => { this.className = this.className.split(' ').filter(token => token !== name).join(' '); },
-                toggle() {},
+                toggle: (name, force = !this.className.split(' ').includes(name)) =>
+                    this.classList[force ? 'add' : 'remove'](name),
             };
         },
         setAttribute() {},
@@ -28,7 +29,11 @@ function fakeElement() {
     };
 }
 
-class Vector3 { set() { return this; } sub() { return this; } }
+class Vector3 {
+    set(x, y, z) { Object.assign(this, { x, y, z }); return this; }
+    toArray() { return [this.x, this.y, this.z]; }
+    sub() { return this; }
+}
 class Disposable { disposed = false; dispose() { this.disposed = true; } }
 
 function loadStudio() {
@@ -36,31 +41,47 @@ function loadStudio() {
     const document = {
         getElementById: id => elements.get(id) ?? elements.set(id, fakeElement()).get(id),
         createElement: fakeElement,
-        querySelectorAll: () => [],
+        querySelectorAll: selector => {
+            const found = [], visit = element => {
+                if (element.className.split(' ').includes(selector.slice(1))) found.push(element);
+                element.children.forEach(visit);
+            };
+            elements.forEach(visit);
+            return found;
+        },
     };
     const context = vm.createContext({
         document, URLSearchParams, localStorage: { getItem: () => null, setItem() {} }, window: {}, setTimeout() {},
         alert: message => alerts.push(message), console: { error() {} },
         THREE: {
             MeshStandardMaterial: Disposable, MeshNormalMaterial: Disposable, Vector3,
-            Box3: class { setFromObject() { return this; } getCenter(v) { return v; } getSize(v) { return v; } },
+            Box3: class {
+                setFromObject(model) { this.side = model.side; return this; }
+                getCenter(v) { return v.set(0, 0, 0); }
+                getSize(v) { return v.set(this.side, this.side, this.side); }
+            },
             GLTFLoader: class { load(url, onLoad, onProgress, onError) { loads.push({ url, onLoad, onError }); } },
         },
     });
     vm.runInContext(script, context);
     vm.runInContext(`
         scene = { objects: new Set(), add(o) { this.objects.add(o); }, remove(o) { this.objects.delete(o); } };
-        camera = { position: new THREE.Vector3() };
-        controls = { target: new THREE.Vector3(), update() {} };`, context);
+        camera = { position: new THREE.Vector3().set(0, 2, 5) };
+        controls = {
+            target: new THREE.Vector3().set(0, 0, 0), update() {},
+            saveState() { this.eye = camera.position.toArray(); this.center = this.target.toArray(); },
+            reset() { camera.position.set(...this.eye); this.target.set(...this.center); },
+        };
+        controls.saveState();`, context);
     return { context, elements, loads, alerts, run: code => vm.runInContext(code, context) };
 }
 
-function fakeModel() {
+function fakeModel(side = 1) {
     const geometry = Object.assign(new Disposable(), { attributes: { position: { count: 3 } }, index: null });
     const texture = Object.assign(new Disposable(), { isTexture: true });
     const material = Object.assign(new Disposable(), { map: texture });
     const mesh = { isMesh: true, geometry, material, userData: {} };
-    return { position: new Vector3(), userData: {}, parts: [geometry, material, texture],
+    return { side, position: new Vector3(), userData: {}, parts: [geometry, material, texture],
         traverse(visit) { visit(this); visit(mesh); } };
 }
 
@@ -136,6 +157,26 @@ test('a download that finishes or fails after a later click does not replace the
     assert.deepEqual(studio.alerts, []);
 });
 
+test('a completed model timer leaves the next model loading bar visible', () => {
+    const studio = loadStudio();
+    const timers = [];
+    studio.context.setTimeout = callback => timers.push(callback);
+
+    studio.run("loadModel('/models/a.glb', 'a.glb', '', 1);");
+    studio.loads[0].onLoad({ scene: fakeModel() });
+    studio.run("loadModel('/models/b.glb', 'b.glb', '', 1);");
+
+    const bar = studio.elements.get('loading-bar');
+    assert.equal(bar.style.transform, 'scaleX(0.4)');
+    timers[0]();
+    assert.equal(bar.style.transform, 'scaleX(0.4)');
+
+    studio.loads[1].onLoad({ scene: fakeModel() });
+    assert.equal(bar.style.transform, 'scaleX(1)');
+    timers[1]();
+    assert.equal(bar.style.transform, 'scaleX(0)');
+});
+
 test('switching models in clay mode disposes the old model\'s geometry, material and texture, not the clay', () => {
     const studio = loadStudio();
     const [modelA, modelB] = [fakeModel(), fakeModel()];
@@ -146,6 +187,22 @@ test('switching models in clay mode disposes the old model\'s geometry, material
     assert.deepEqual(modelA.parts.map(part => part.disposed), [true, true, true]);
     assert.deepEqual(modelB.parts.map(part => part.disposed), [false, false, false]);
     assert.equal(studio.run('clayMaterial.disposed'), false);
+});
+
+test('Reset Camera returns to the fitted view of the currently loaded model', () => {
+    const studio = loadStudio();
+    let previousEye = studio.run('camera.position.toArray()');
+    for (const side of [20, 4]) {
+        studio.run(`loadModel('/models/box.glb', 'box.glb', '', 1)`);
+        studio.loads.at(-1).onLoad({ scene: fakeModel(side) });
+        const eye = studio.run('camera.position.toArray()');
+        const target = studio.run('controls.target.toArray()');
+        assert.notDeepEqual(eye, previousEye);
+        studio.run('camera.position.set(30, 5, 25); controls.target.set(1, 1, 1); resetCamera()');
+        assert.deepEqual(studio.run('camera.position.toArray()'), eye);
+        assert.deepEqual(studio.run('controls.target.toArray()'), target);
+        previousEye = eye;
+    }
 });
 
 test('paging a large model category keeps one page and restores the selected row when returning', () => {
@@ -230,6 +287,45 @@ test('language and equivalent search text preserve model pages and the selected 
     assert.equal(groups()[0].children[0].children[1].innerText, '1–100 / 201');
 });
 
+test('a failed download selects the row of the model still shown, also after the list is redrawn', () => {
+    const studio = loadStudio();
+    studio.context.models = ['a', 'b', 'c'].map(name => ({
+        name: `${name}.glb`, category: 'Props', folder: 'Synthetic', size: 4, url: `/models/${name}.glb`,
+    }));
+    const rows = () => studio.elements.get('model-list').children[0].children[1].children.at(-1).children;
+    const active = () => rows().flatMap((row, i) => row.className.split(' ').includes('active') ? ['abc'[i]] : []);
+    studio.run('allModels = models; renderAccordionList();');
+
+    rows()[0].onclick();
+    studio.loads[0].onError(new Error('first download failed'));
+    assert.deepEqual(active(), [], 'nothing is shown yet');
+
+    rows()[0].onclick();
+    studio.loads[1].onLoad({ scene: fakeModel() });
+    const list = rows();
+    rows()[1].onclick();
+    assert.deepEqual(active(), ['b']);
+    studio.loads[2].onError(new Error('failed'));
+    assert.equal(studio.elements.get('stat-name').innerText, 'a.glb');
+    assert.deepEqual(active(), ['a']);
+    assert.equal(rows(), list, 'the list is not rebuilt, so its scroll and collapsed groups stay');
+    studio.run('renderAccordionList();');
+    assert.deepEqual(active(), ['a']);
+
+    // A download that a later click replaced leaves the later selection alone, and the last failure goes back to a.
+    rows()[1].onclick();
+    rows()[2].onclick();
+    studio.loads[3].onError(new Error('late failure'));
+    assert.deepEqual(active(), ['c']);
+    studio.loads[4].onError(new Error('failed'));
+    assert.deepEqual(active(), ['a']);
+
+    rows()[1].onclick();
+    studio.loads[5].onLoad({ scene: fakeModel() });
+    assert.deepEqual(active(), ['b']);
+    assert.equal(studio.alerts.length, 3);
+});
+
 test('DDS inspector selects a mip and layer and clears controls for ordinary images', async () => {
     const { context, elements, run } = loadStudio();
     context.fetch = async () => ({ ok: true, json: async () => ({ width: 5, height: 3, mip_count: 3, array_size: 2 }) });
@@ -248,6 +344,24 @@ test('DDS inspector selects a mip and layer and clears controls for ordinary ima
     await run("openModal({name:'b', preview:'/b.png'})");
     assert.equal(image.src, '/b.png');
     assert.equal(controls.children.length, 0);
+});
+
+test('cube inspector requests the selected face for both preview and texel', async () => {
+    const { context, elements, run } = loadStudio();
+    const info = {format: 'R16_FLOAT', width: 1, height: 1, mip_count: 1, array_size: 1, faces: ['ny', 'nz']};
+    const requests = [];
+    context.fetch = async url => {
+        requests.push(url);
+        return {ok: true, json: async () => url.endsWith('?info') ? info : {R: '0.5'}};
+    };
+    await run("openModal({name:'cube', preview:'/c.png', ddsPreview:'/api/dds/c.dds'})");
+    const select = elements.get('dds-controls').children[0].children[0];
+    assert.deepEqual(select.children.map(option => option.value), ['ny', 'nz']);
+    assert.match(elements.get('modal-img').src, /face=ny$/);
+    select.value = 'nz';
+    select.onchange();
+    assert.match(elements.get('modal-img').src, /face=nz$/);
+    assert.match(requests.at(-1), /face=nz&x=0&y=0$/);
 });
 
 test('volume slices shrink with the selected mip', async () => {

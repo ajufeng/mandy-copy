@@ -15,15 +15,17 @@ and the usual mount points elsewhere (/mnt, /media, /run/media, /Volumes, and th
 /run/media/<user> where Linux desktops mount drives), two folder levels down. A share path
 (\\server\share\...) can't be listed, so give it to --game. This script never decrypts or works around anything:
 it reads plain files and writes
-everything it makes under --out. The only thing it downloads is the third_party/rpf9-explorer submodule, when
-it is missing. Never share what it makes.
+everything it makes under --out. The only things it downloads are the third_party/rpf9-explorer submodule, when
+it is missing, and, for the Windows runtime stage, the pinned SDL3 release CMake checks by SHA-256 (controller,
+keyboard and mouse input; --no-sdl3 skips it). Never share what it makes.
 
 Stages (each skips work that is already done, so a stopped build continues where it left off):
     check     always first: file names and sizes against game/<version>.json (add --full-check for SHA-256, slow)
     shaders   carve shaders.rpf, unpack the native RDNA2 code, disassemble, translate to SPIR-V; then the same for the
               programs inside amd_fidelityfx_upscaler_xbox.dll, XboxBvhBuilder.dll and game_scarlett_master.exe
     assets    models (OBJ), texture dictionaries and texture pools (DDS), audio banks (AWC; --wav adds PCM WAV)
-              BCPack uses strict decoding by default. For local calibration use <work>/bcpack-calibration.json.
+              BCPack uses strict decoding by default and reads confirmed history from <work>/bcpack-history.json.
+              For local calibration use <work>/bcpack-calibration.json.
     runtime   build the loader (needs the game's executable to run, not to build). On Linux it is cross-built with
               clang-cl and an xwin SDK (docs/testing.md) and gta6rt.sh starts it with Wine; --runtime-build DIR
               takes a Windows build of runtime/ instead (the runtime-windows artifact of the Runtime workflow)
@@ -41,14 +43,16 @@ Long steps log percent and a rough ETA (shader translation shards, asset exports
 weighted by module size, and overall weighted stage completion while they overlap).
 
 On an interactive terminal, a LEONIDA setup screen asks for --jobs and whether to overlap stages, then a
-key-switchable per-stage log view (1-4 / Tab) keeps parallel output demuxed; full logs land in <work>/logs/.
-Pass --no-tui (or redirect stdout) for the plain interleaved console.
+key-switchable per-stage log view (1-4 / Tab) keeps parallel output demuxed. Pass --no-tui (or redirect stdout)
+for the plain interleaved console. Either way each build stage's full log lands in <work>/logs/<stage>.log.
 """
 import argparse
+import codecs
 import functools
 import glob
 import hashlib
 import json
+import locale
 import ntpath
 import os
 import re
@@ -62,7 +66,7 @@ import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 if __name__ == "__main__" and sys.version_info < (3, 12):   # before code an older Python can't run
     sys.exit("ERROR: Python 3.12 or newer is needed: https://www.python.org/downloads/")
@@ -93,6 +97,114 @@ MODEL_ARCHIVES = [
 ]
 
 
+class PlainStageLogs:
+    """The stage logs of a build without the LEONIDA board (--no-tui, or stdout redirected). The console keeps the
+    plain interleaved output, and each stage's lines also go to <work>/logs/<stage>.log, the files the board writes:
+    log() and fail() lines, and the output of the commands run() starts, one line per \\r- or \\n-ended piece as the
+    board splits it. Active (module-level _plain_logs) while run_build_stages runs. A stage's file is opened with its
+    first line; when the folder can't be written, one note goes to stderr and the build goes on without the logs.
+    A command's output is decoded once, and the console and the log both get that text."""
+
+    def __init__(self, stages: list, log_dir: str):
+        self.log_dir = log_dir
+        self.stages = tuple(stages)
+        self.consoles: dict = {}
+        self._lock = threading.Lock()
+        self._unwritable = False
+        # What a text-mode pipe decodes with, so a line reads the same as in the board's log.
+        self.encoding = locale.getpreferredencoding(False)
+
+    def _console(self, stage: "str | None"):
+        if stage not in self.stages:
+            return None
+        with self._lock:
+            console = self.consoles.get(stage)
+            if console is None and not self._unwritable:
+                try:
+                    console = self.consoles[stage] = leonida_tui.StageConsole(
+                        stage, os.path.join(self.log_dir, f"{stage}.log"))
+                except OSError as e:
+                    self._unwritable = True
+                    print(f"cannot write the stage logs in {self.log_dir} ({e.strerror or e}); the build goes on "
+                          "without them", file=sys.stderr, flush=True)
+            return console
+
+    def __enter__(self) -> "PlainStageLogs":
+        global _plain_logs
+        _plain_logs = self
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        global _plain_logs
+        if _plain_logs is self:
+            _plain_logs = None
+        for console in self.consoles.values():
+            console.close()
+        if self.consoles:
+            print(f"stage logs in {self.log_dir}", flush=True)
+        return False
+
+    def write(self, stage: "str | None", line: str) -> None:
+        console = self._console(stage)
+        if console is not None:
+            console.write_line(line)
+
+    def _write_pieces(self, stage: str, data: str) -> str:
+        """Log each \\r- or \\n-ended piece of data (stripped, empty ones dropped); return the unended rest."""
+        *ended, rest = re.split(r"[\r\n]", data)
+        for piece in ended:
+            text = piece.strip()
+            if text:
+                self.write(stage, text)
+        return rest
+
+    @staticmethod
+    def _echo(text: str) -> None:
+        """Show a command's text on the console as it wrote it (\\r and \\r\\n kept), in the console's encoding: a
+        Windows console's sys.stdout.buffer takes UTF-8, so the command's own OEM or ANSI bytes would show wrong."""
+        sys.stdout.flush()   # a log() line printed by another stage's thread goes out first
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return
+        buffer.write(text.encode(sys.stdout.encoding or "utf-8", errors="replace"))
+        buffer.flush()
+
+    def run(self, cmd: list, stage: str, encoding: "str | None" = None, **kw) -> int:
+        """Run cmd with its stdout and stderr through one pipe. Its output is decoded as it comes, with encoding (the
+        one the command writes in; by default what a text-mode pipe decodes with, as on the board), then goes on to
+        the console (so a \\r progress line still redraws in place) and piece by piece to the stage's log. The child
+        keeps the console, so Ctrl+C reaches it as before. Returns the exit code."""
+        decoder = codecs.getincrementaldecoder(encoding or self.encoding)(errors="replace")
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw) as proc:
+            try:
+                rest = ""
+                while True:
+                    chunk = proc.stdout.read1(65536)   # what has arrived, not a full buffer: progress shows at once
+                    text = decoder.decode(chunk, final=not chunk)   # a character split between reads waits for the rest
+                    if text:
+                        self._echo(text)
+                        rest = self._write_pieces(stage, rest + text)
+                    if not chunk:
+                        break
+                self._write_pieces(stage, rest + "\n")
+            except KeyboardInterrupt:   # the child got the Ctrl+C too: a moment to stop on its own, as subprocess.run
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
+                proc.kill()
+                raise
+            except BaseException:   # a failed write: do not leave the child running
+                proc.kill()
+                raise
+            return proc.wait()
+
+
+_plain_logs: "PlainStageLogs | None" = None
+
+
 def log(msg: str) -> None:
     line = f"{time.strftime('%H:%M:%S')}  {msg}"
     board = leonida_tui.current_board()
@@ -100,6 +212,8 @@ def log(msg: str) -> None:
         board.write(leonida_tui.current_stage(), line)
         return
     print(line, flush=True)
+    if _plain_logs is not None:
+        _plain_logs.write(leonida_tui.current_stage(), line)
 
 
 def fail(msg: str) -> "None":
@@ -111,6 +225,8 @@ def fail(msg: str) -> "None":
             board.set_status(stage, "failed")
         # Do not print through the board's stderr proxy (would duplicate into the pane).
         sys.exit(1)
+    if _plain_logs is not None:
+        _plain_logs.write(leonida_tui.current_stage(), f"ERROR: {msg}")
     print(f"\nERROR: {msg}", file=sys.stderr)
     sys.exit(1)
 
@@ -259,6 +375,18 @@ def run(args: list, hint: str = "", check: bool = True, **kw) -> int:
             capture["creationflags"] = capture.get("creationflags", 0) | int(kw["creationflags"])
         proc = subprocess.Popen(cmd, **capture, **extra)
         code = leonida_tui.pump_process(proc, leonida_tui.current_stage(), board)
+        if check and code != 0:
+            fail(f"{os.path.basename(str(args[0]))} exited with {code}" + (f". {hint}" if hint else ""))
+        return code
+    # Without the board, a build stage's commands also go to its log (PlainStageLogs), with the same rule for pipes.
+    stage = leonida_tui.current_stage()
+    if (_plain_logs is not None and stage in _plain_logs.stages and kw.get("stdout") is None
+            and kw.get("stderr") is None and not kw.get("capture_output")):
+        extra = {k: v for k, v in kw.items()
+                 if k not in ("stdout", "stderr", "capture_output", "text", "universal_newlines", "encoding",
+                              "errors")}
+        # A caller's encoding= names what the command writes in; the log and the console get the decoded text.
+        code = _plain_logs.run([str(a) for a in args], stage, encoding=kw.get("encoding"), **extra)
         if check and code != 0:
             fail(f"{os.path.basename(str(args[0]))} exited with {code}" + (f". {hint}" if hint else ""))
         return code
@@ -660,18 +788,31 @@ def native_ask(tool: str, exe: str, start: str) -> str:
     else:
         cmd = [exe, "--file-selection", "--directory", "--title=" + PICK_TITLE,
                "--filename=" + os.path.join(start, "")]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    # The folder's own bytes: a name the locale's encoding can't read decodes with surrogateescape, and
+    # os.fsencode turns it back to what the dialog printed. subprocess.run(text=True) would raise instead.
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if r.returncode == 1:       # both tools: the dialog was cancelled or closed
         return ""
     if r.returncode != 0:
         raise OSError(f"{tool} exited with {r.returncode}")
-    return r.stdout.strip("\r\n")
+    return os.fsdecode(r.stdout).strip("\r\n")
 
 
 def native_warn(tool: str, exe: str, msg: str) -> None:
     cmd = ([exe, "--title", "Leonida", "--sorry", msg] if tool == "kdialog"
            else [exe, "--warning", "--title=Leonida", "--text=" + msg])
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def show_path(p: str) -> str:
+    """A chosen folder as text for a log or fail line only: a name whose bytes the locale's encoding can't decode
+    keeps them in the str as surrogates, which print() raises on a UTF-8 terminal, so they show up escaped,
+    byte by byte. The folder itself still reaches the build unchanged."""
+    try:
+        p.encode("utf-8")
+        return p
+    except UnicodeEncodeError:   # os.fsdecode left a byte of the name in as a surrogate
+        return os.fsencode(p).decode("utf-8", "backslashreplace")
 
 
 def pick_game() -> str:
@@ -688,7 +829,7 @@ def pick_game() -> str:
                 d = os.path.normpath(d)
                 v = match_version(d)
                 if v:
-                    log(f"chose {v['title']} {v['version']} in {d}")
+                    log(f"chose {v['title']} {v['version']} in {show_path(d)}")
                     return d
                 notes = "".join(f"\n\n{container_message(p, h)}" for p, h in containers_in(d))
                 native_warn(*native, PICK_UNSUPPORTED + notes)
@@ -711,7 +852,7 @@ def pick_game() -> str:
             d = os.path.normpath(d)
             v = match_version(d)
             if v:
-                log(f"chose {v['title']} {v['version']} in {d}")
+                log(f"chose {v['title']} {v['version']} in {show_path(d)}")
                 return d
             notes = "".join(f"\n\n{container_message(p, h)}" for p, h in containers_in(d))
             messagebox.showwarning("Leonida", PICK_UNSUPPORTED + notes, parent=root)
@@ -1138,7 +1279,7 @@ def ensure_submodule() -> None:
     core = os.path.join(ROOT, "third_party", "rpf9-explorer", "Core")
     if submodule_ready():
         return
-    clone = "git clone --recursive https://github.com/ubiquitarianism/leonida"
+    clone = "git clone --recursive https://github.com/ProjectLeonida/mandy"
     git = shutil.which("git")
     if not git:
         fail("third_party/rpf9-explorer is missing (a \"Download ZIP\" from GitHub leaves it out). Install Git "
@@ -1310,7 +1451,7 @@ def read_translation_index(index: str) -> dict:
     with open(index, encoding="utf-8-sig") as f:
         shaders = json.load(f)
     if not isinstance(shaders, dict):
-        raise ValueError("expected a JSON object keyed by shader name")
+        raise ValueError("must contain a JSON object keyed by shader name")
     return shaders
 
 
@@ -1506,7 +1647,16 @@ def fspx_cache_complete(spirv: str) -> bool:
         and isinstance(meta.get("fspx_code_sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["fspx_code_sha256"])
         for meta in index.values()
     )
-    return has_compute_key and all(os.path.isfile(os.path.join(spirv, name + ".spv")) for name in index)
+    if not has_compute_key:
+        return False
+    try:
+        for name in index:
+            module = os.stat(os.path.join(spirv, name + ".spv"))
+            if not stat.S_ISREG(module.st_mode) or module.st_size == 0:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
@@ -1979,7 +2129,8 @@ def wave64_settings(mode: str, *, mesh_compute: bool = False) -> tuple[bool, boo
     if exe:
         try:
             r = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=120)
-            size, decider, left_out = max_subgroup_decider(r.stdout)
+            if r.returncode == 0:
+                size, decider, left_out = max_subgroup_decider(r.stdout)
         except (OSError, subprocess.SubprocessError):
             size = None
     if left_out:
@@ -2158,6 +2309,22 @@ def _stop_procs(procs: list) -> None:
             pass
 
 
+def _clean_stale_spirv_temps(spirv: str) -> None:
+    """Remove leftover .spirv-*.tmp staging files after all shard processes have stopped."""
+    if not os.path.isdir(spirv):
+        return
+    try:
+        with os.scandir(spirv) as entries:
+            for entry in entries:
+                if entry.name.startswith(".spirv-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def translation_plan(jobs: int, emulate: bool, fallbacks: tuple[str, ...]) -> dict:
     return {"jobs": jobs, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks),
             "translator": translator_digest()}
@@ -2240,6 +2407,7 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
                 time.sleep(1.0)
     except BaseException:
         _stop_procs(list(procs.values()))
+        _clean_stale_spirv_temps(spirv)
         raise
     if bad:
         # An older index describes the corpus from the run before: keeping it would make the next run take the
@@ -2339,12 +2507,10 @@ def rpf9dump(work: str) -> str:
 
 
 def ttpf_manifest(pool_dir: str) -> dict | None:
-    """An older exporter could publish the manifest after a failed DDS write. Check its promised files on resume."""
+    """Accept the resume manifest only when every listed DDS is a non-empty regular file."""
     try:
         with open(os.path.join(pool_dir, "manifest.json"), encoding="utf-8") as f:
             doc = json.load(f)
-        with os.scandir(pool_dir) as it:
-            have = {e.name for e in it if e.is_file()}
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(doc, dict):
@@ -2352,19 +2518,105 @@ def ttpf_manifest(pool_dir: str) -> dict | None:
     rows, count = doc.get("Textures"), doc.get("Count")
     if not isinstance(rows, list) or type(count) is not int or count != len(rows):
         return None
+    wanted: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or "File" not in row:
             return None
         name = row["File"]
         if name is None:  # The catalog marked this texture unsupported.
             continue
-        if not isinstance(name, str):
+        if not isinstance(name, str) or name != os.path.basename(name):
             return None
-        if name not in have:
-            # An existing file may use another spelling on a case-insensitive volume.
-            if name != os.path.basename(name) or not os.path.isfile(os.path.join(pool_dir, name)):
-                return None
+        wanted.add(name)
+    if not wanted:
+        return doc
+    try:
+        with os.scandir(pool_dir) as it:
+            for entry in it:
+                if entry.name not in wanted:
+                    continue
+                try:
+                    # On Windows, DirEntry.stat() reuses FindFirstFile data for ordinary files and follows symlinks.
+                    output = entry.stat()
+                except OSError:
+                    return None
+                if not stat.S_ISREG(output.st_mode) or output.st_size == 0:
+                    return None
+                wanted.remove(entry.name)
+    except OSError:
+        return None
+    for name in wanted:
+        # An existing file may use another spelling on a case-insensitive volume.
+        try:
+            output = os.stat(os.path.join(pool_dir, name))
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(output.st_mode) or output.st_size == 0:
+            return None
     return doc
+
+
+class ExportFailed(Exception):
+    """A texture pool reached its follow-up pass without a complete export manifest; assets() turns it into the one
+    build error."""
+
+
+def follow_pool(complete, source: str, pool_dir: str, settings) -> tuple[int, int]:
+    """One pool's BCPack follow-up, run in a worker process. The worker reads the pool's manifest itself, so the build
+    neither holds every pool's catalog at once nor sends one to each worker."""
+    manifest = ttpf_manifest(pool_dir)
+    if manifest is None:
+        raise ExportFailed(f"Texture exporter did not publish a complete manifest in {pool_dir}")
+    return complete(source, pool_dir, manifest, settings)
+
+
+def follow_cost(manifest: dict, settings, candidate) -> int:
+    """How long a pool's BCPack follow-up takes, as the pixels of the rows it decodes (candidate is
+    ttpf_assets.candidate); 0 for a pool the pass already stamped. The source pool's size is a poor guide: on the
+    retail pools a 0.8 GiB pool of 1,038 candidate rows took longer than any 2.5 GiB terrain pool of ~250."""
+    stamp, profile = settings
+    if manifest.get("BCPackPass") == stamp:
+        return 0
+    total = 0
+    for row in manifest["Textures"]:
+        if candidate(row, profile):
+            pixels = 1
+            for key in ("Width", "Height", "Depth"):
+                n = row.get(key)
+                pixels *= n if type(n) is int and n > 0 else 1
+            total += pixels
+    return total
+
+
+def parallel_map(fn, items: list, workers: int, *, on_done=None) -> list:
+    """Run fn(*item) for every item in up to `workers` worker processes and return the results in item order.
+
+    on_done runs once per item, as each one finishes. After a failure the items not started yet are dropped and the
+    running ones finish; the failure of the earliest item in list order is raised. One worker, or one item, runs
+    inline: no processes, the same calls in the same order."""
+    if workers <= 1 or len(items) <= 1:
+        out = []
+        for item in items:
+            out.append(fn(*item))
+            if on_done:
+                on_done()
+        return out
+    workers = min(workers, len(items))
+    if os.name == "nt":
+        workers = min(workers, 61)   # ProcessPoolExecutor's limit on Windows
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futures = [ex.submit(fn, *item) for item in items]
+        for fut in as_completed(futures):
+            if fut.exception() is not None:
+                for pending in futures:
+                    pending.cancel()
+                break
+            if on_done:
+                on_done()
+    for fut in futures:
+        if not fut.cancelled() and fut.exception() is not None:
+            raise fut.exception()
+    return [fut.result() for fut in futures]
 
 
 def assets(game: str, work: str, wav: bool, jobs: int, dump_jobs: int | None = None) -> None:
@@ -2444,8 +2696,16 @@ def assets(game: str, work: str, wav: bool, jobs: int, dump_jobs: int | None = N
             shutil.rmtree(pool_dir)
         pool_jobs.append((p, name, root, pool_dir, record))
 
-    pool_todo = [(p, name, root, pool_dir, record) for p, name, root, pool_dir, record in pool_jobs
-                 if ttpf_manifest(pool_dir) is None]
+    # Each pool's follow-up cost comes from the manifest these checks read anyway (after the export, for a pool
+    # exported below); only the cost is kept, the worker reads the manifest again.
+    cost = {}
+    pool_todo = []
+    for job in pool_jobs:
+        manifest = ttpf_manifest(job[3])
+        if manifest is None:
+            pool_todo.append(job)
+        else:
+            cost[job[3]] = follow_cost(manifest, settings, ttpf_assets.candidate)
     pool_follow = pool_jobs
     need_audio = not os.path.isfile(os.path.join(out, "audio", "audio_manifest.json"))
     ogg = os.path.join(out, "audio", "ogg")
@@ -2461,6 +2721,7 @@ def assets(game: str, work: str, wav: bool, jobs: int, dump_jobs: int | None = N
              + int(need_wav) + int(need_xma) + int(need_xma_decode))
     progress = Progress("assets", total, every_s=2.0)
 
+    # The exports run one at a time: rpf9dump already spreads each one over the cores.
     for rel, mode, folder, record, src in archive_todo:
         log(f"assets: {mode} from {rel}")
         os.makedirs(folder, exist_ok=True)
@@ -2474,17 +2735,26 @@ def assets(game: str, work: str, wav: bool, jobs: int, dump_jobs: int | None = N
         with open(record, "w", encoding="utf-8", newline="\n") as f:
             f.write(decoder + "\n")
         dump("ttpf", p, root)
-        if ttpf_manifest(pool_dir) is None:
-            fail(f"Texture exporter did not publish a complete manifest in {pool_dir}")
-        progress.tick(force=True)
-    for p, name, root, pool_dir, record in pool_follow:
         manifest = ttpf_manifest(pool_dir)
         if manifest is None:
             fail(f"Texture exporter did not publish a complete manifest in {pool_dir}")
-        written, blocked = ttpf_assets.complete_pool(p, pool_dir, manifest, settings)
+        cost[pool_dir] = follow_cost(manifest, settings, ttpf_assets.candidate)
+        progress.tick(force=True)
+    # The follow-up pass decodes BCPack in pure Python, which keeps one core busy per pool, so each pool runs in its
+    # own worker process, within the stage's CPU budget. The costliest pools start first, so the longest one doesn't
+    # run alone at the end. The log lines come in pool order once the pass is done, as from a serial run.
+    follow = sorted(pool_follow, key=lambda job: cost[job[3]], reverse=True)
+    try:
+        done = parallel_map(follow_pool, [(ttpf_assets.complete_pool, p, pool_dir, settings)
+                                          for p, _, _, pool_dir, _ in follow],
+                            dump_jobs or jobs, on_done=lambda: progress.tick(force=True))
+    except ExportFailed as exc:
+        fail(str(exc))
+    results = {job[3]: result for job, result in zip(follow, done)}
+    for p, name, root, pool_dir, record in pool_follow:
+        written, blocked = results[pool_dir]
         if written or blocked:
             log(f"assets: {name}: {written} full BCPack DDS written, {blocked} limited (see manifest.json)")
-        progress.tick(force=True)
     if need_audio:
         log("assets: audio banks")
         dump("audio", os.path.join(game, "audio.rpf"), out)
@@ -2597,6 +2867,11 @@ if [ -n "${{LEONIDA_CX_BOTTLE:-}}" ]; then
 fi
 if [ "$#" -eq 1 ] && {{ [ "$1" = --dry-run ] || [ "$1" = --init ] || [ "$1" = --run ]; }}; then
     game=$(cat "$here/game_path.txt" && printf .) || exit 1
+    # A relative WINE (a Proton build's files/bin/wine) names a file from the caller's folder, not the game's.
+    case ${{WINE-}} in
+        /*) ;;
+        */*) WINE=$PWD/$WINE ;;
+    esac
     cd "${{game%.}}" || exit 1
     image={shlex.quote(image)}
     if [ ! -f "./$image" ]; then
@@ -2766,7 +3041,7 @@ def publish(stage: str, out: str, names: list) -> None:
 
 
 def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, jobs: int = 1,
-            *, work: str | None = None) -> None:
+            *, work: str | None = None, sdl3: bool = True) -> None:
     destinations = [*RUNTIME_FILES, "game_path.txt"]
     if work is not None:
         destinations.append("shader_path.txt")
@@ -2786,8 +3061,11 @@ def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, jobs
         build = cross_build_runtime(jobs)
     else:
         log("runtime: building")
+        # -FetchSdl3 builds the GameInput shim (docs/gameinput.md): without it and without an installed SDL3, no
+        # controller, keyboard or mouse reaches the title. CMake downloads the pinned, hash-checked SDL3 release
+        # once; --no-sdl3 leaves it out.
         run([windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             os.path.join(ROOT, "scripts", "build_runtime.ps1"), "-Jobs", str(jobs)])
+             os.path.join(ROOT, "scripts", "build_runtime.ps1"), "-Jobs", str(jobs), *(["-FetchSdl3"] if sdl3 else [])])
         build = os.path.join(ROOT, "runtime", "build")
     artifacts = [os.path.join(build, name) for name in RUNTIME_FILES]
     for built in artifacts:
@@ -2877,8 +3155,6 @@ def require_translated_shaders(work: str) -> str:
     except (OSError, ValueError) as e:
         fail(f"The translated shader index {index} is unreadable ({getattr(e, 'strerror', None) or e}): "
              "run the shaders stage again.")
-    if not isinstance(translated, dict):
-        fail(f"The translated shader index {index} must contain a JSON object. Run the shaders stage again.")
     if not translated:
         # A build from before the shaders stage refused an empty merge can carry this marker.
         fail(f"The translated shader index {index} is empty, so there is nothing to check. Run the shaders stage again.")
@@ -2948,6 +3224,8 @@ def pipelines(work: str, out: str, jobs: "int | None" = None, *, runtime_build: 
             # Native setup failures also return 1. A finished pass writes/clears this report even when shaders
             # fail validation; setup failures return before writing it. Do not repeat setup for every batch.
             if code == 1 and not os.path.isfile(inflight):
+                if crashed:
+                    record_crashes(out, spirv, crashed)
                 fail("vk_pipeline_check exited with 1 before writing its work report; check Vulkan initialization "
                      "and report-file access in the output above")
             if code in (0, 1, 2) or interrupted(code):
@@ -3147,9 +3425,23 @@ def crashes_alone(exe: str, spirv: str, cache: str, name: str, inflight: str | N
 
 def path_is_within(path: str, directory: str) -> bool:
     try:
-        return os.path.commonpath([path, directory]) == directory
+        if os.path.commonpath([path, directory]) == directory:
+            return True
     except ValueError:  # Different Windows drives or UNC shares have no common path.
         return False
+    # On case-insensitive volumes where normcase does not fold case (e.g. APFS),
+    # compare existing ancestors by identity. The destination itself may not exist yet.
+    ancestor = path
+    while True:
+        try:
+            if os.path.samefile(ancestor, directory):
+                return True
+        except OSError:
+            pass  # A not-yet-created destination has no identity to compare.
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return False
+        ancestor = parent
 
 
 def _invoke_stage(name: str, fn) -> None:
@@ -3166,7 +3458,7 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     fallbacks: tuple[str, ...], overlap: bool = True) -> None:
+                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True) -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     split = shader_asset_jobs(stages, jobs, overlap)
@@ -3180,7 +3472,7 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
 
     def fn_runtime():
-        runtime(game, out, v, runtime_build, jobs, work=work)
+        runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3)
 
     def fn_pipelines():
         pipelines(work, out, jobs, runtime_build=runtime_build)
@@ -3291,7 +3583,8 @@ def main() -> int:
     ap.add_argument("--out", type=nonempty_path, help="folder for the finished port (default Documents/Leonida; ~/Leonida on a Mac "
                                   "whose Documents iCloud syncs)")
     ap.add_argument("--work", type=nonempty_path, help="folder for intermediate files (hundreds of GB; default <out>/work)")
-    ap.add_argument("--stages", help="comma list from: " + ",".join(STAGES))
+    ap.add_argument("--stages", help=f"comma list from: {','.join(STAGES)}. The assets stage reads "
+                    "<work>/bcpack-history.json for strict BCPack and <work>/bcpack-calibration.json for calibration")
     ap.add_argument("--check", action="store_true", help="only check the game files")
     ap.add_argument("--full-check", action="store_true",
                     help="also verify each manifest file's SHA-256 using --jobs workers (slow)")
@@ -3299,6 +3592,9 @@ def main() -> int:
                     help="also decode the Ogg Opus audio to 16-bit PCM WAV (much larger; needs ffmpeg)")
     ap.add_argument("--jobs", type=positive_int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--find", action="store_true", help="only list the game copies found on this PC")
+    ap.add_argument("--no-sdl3", action="store_true",
+                    help="on Windows, build the runtime without downloading SDL3: no GameInput shim, so no controller, "
+                         "keyboard or mouse input unless SDL3 is installed (docs/gameinput.md)")
     ap.add_argument("--runtime-build", metavar="DIR", type=nonempty_path,
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
                          "instead of building it (off Windows: instead of the clang-cl + xwin cross-build); "
@@ -3345,7 +3641,7 @@ def main() -> int:
                          "the shaders need (144, or 152 with --mesh-compute)")
     ap.add_argument("--no-tui", action="store_true",
                     help="plain console logs (default when stdout is not a TTY); skip the LEONIDA setup screen "
-                         "and per-stage log view")
+                         "and per-stage log view (the stage logs still go to <work>/logs)")
     a = ap.parse_args()
     if a.loop_limit is not None and not 0 <= a.loop_limit <= 0xffffffff:
         ap.error("--loop-limit must be in 0..4294967295")
@@ -3477,12 +3773,13 @@ def main() -> int:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap)
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
-        run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
-                         runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                         fallbacks=fallbacks, overlap=overlap)
+        with PlainStageLogs(build_stages, os.path.join(work, "logs")):
+            run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
+                             runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

@@ -337,7 +337,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     }
     // LOCAL (11/26): DLSS Frame Generation's inputs (`LEONIDA_FRAME_GEN`), in the state the
     // upscale read them in.
-    if crate::fg::active() {
+    if crate::fg::collecting() {
         crate::fg::tag(
             [render[0].min(in_w), render[1].min(in_h)],
             [jit * inputs.jitter[0], jit * inputs.jitter[1]],

@@ -23,10 +23,11 @@ FLAG = re.compile(r"(?<![\w-])(--[a-z][\w-]*)")
 SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", ".txt", ".cs", ".cjs", ".js", ".html",
                    ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs")
 # Flags of other programs the docs quote: gh (AGENTS.md), pip (docs/shader_validation.md), argparse itself,
-# cargo test / git-filter-repo (d3d12/docs/), and the spirv-opt passes docs/embedded_shaders.md tried on one module.
+# cargo test / git-filter-repo (d3d12/docs/, launcher/native/README.md), and the spirv-opt passes
+# docs/embedded_shaders.md tried on one module.
 FOREIGN = {"--search", "--state", "--index-url", "--help",
            "--strip-components", "--override-channels",
-           "--invert-paths", "--test-threads", "--ignored", "--nocapture",
+           "--invert-paths", "--test-threads", "--ignored", "--nocapture", "--all-targets",
            "--ssa-rewrite", "--eliminate-dead-code-aggressive", "--eliminate-dead-branches", "--merge-blocks",
            "--cfg-cleanup", "--merge-return", "--scalar-replacement"}
 # Pages that quote another project's tree (SCARAB, americas-recomp, VIctory).
@@ -104,7 +105,9 @@ def extract_ps1_params(content):
         i += 1
     param_body = cleaned[start:i - 1 if depth == 0 else i]
 
-    parts, cur, nest = [], [], 0
+    # Each part is cut at its default, the first "=" outside brackets and quotes: [Parameter(Mandatory = $true)]
+    # has one inside, and [ValidatePattern('^[(]$')] a quoted bracket.
+    parts, cur, nest, cut = [], [], 0, None
     in_sgl = in_dbl = False
     for ch in param_body:
         if ch == "'" and not in_dbl:
@@ -118,16 +121,17 @@ def extract_ps1_params(content):
                 if nest > 0:
                     nest -= 1
             elif ch == "," and nest == 0:
-                parts.append("".join(cur).strip())
-                cur = []
+                parts.append("".join(cur[:cut]).strip())
+                cur, cut = [], None
                 continue
+            elif ch == "=" and nest == 0 and cut is None:
+                cut = len(cur)
         cur.append(ch)
     if cur:
-        parts.append("".join(cur).strip())
+        parts.append("".join(cur[:cut]).strip())
 
     params = set()
-    for part in parts:
-        decl = part.split("=", 1)[0]
+    for decl in parts:
         vars_found = re.findall(r"\$([a-zA-Z_][a-zA-Z0-9_]*)", decl)
         if vars_found:
             params.add(vars_found[-1].lower())
@@ -251,8 +255,10 @@ class DocsCliFlags(unittest.TestCase):
         self.assertEqual(tool_flag_mismatches(pages, sources), [])
 
         ps1_pages = {"docs/b.md": "```\n.\\scripts\\test.ps1 -ValidParam -BadParam\n```\n"}
-        ps1_sources = {"scripts/test.ps1": "param([string]$ValidParam)"}
+        ps1_sources = {"scripts/test.ps1": "param([Parameter(Mandatory = $true)][string]$ValidParam)"}
         self.assertEqual(ps1_flag_mismatches(ps1_pages, ps1_sources), [("docs/b.md:2", "scripts/test.ps1", "-BadParam")])
+        self.assertEqual(extract_ps1_params("param([ValidatePattern('^[(]$')][string]$Name = $Fallback, $Other)"),
+                         {"name", "other"})
         rust = '#[arg(long)]\n/// doc\npub one_submit: bool,\n#[arg(short, long)]\nno_merge: bool,\n'
         self.assertEqual(clap_long_flags(rust), ["--one-submit", "--no-merge"])
 

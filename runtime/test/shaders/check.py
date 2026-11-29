@@ -49,9 +49,34 @@ def barycentric_fallback():
     try:
         tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
         r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
+                           capture_output=True, text=True, errors="backslashreplace", timeout=60)
+        answer = json.loads(r.stdout.strip().splitlines()[-1])
+        return isinstance(answer, dict) and answer.get("barycentric_fallback") is True
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+def f16_interp_fallback_override():
+    v = (os.environ.get("LEONIDA_F16_INTERP_FALLBACK") or "").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def f16_interp_fallback():
+    """As build.py decides it, so that both look at shaders translated the same way: LEONIDA_F16_INTERP_FALLBACK=1 (or
+    0), else on where tools/vk_subgroup_info.py reports per_vertex_inputs false (MoltenVK). No answer leaves it off."""
+    override = f16_interp_fallback_override()
+    if override is not None:
+        return override
+    try:
+        tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
+        r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
                            capture_output=True, text=True, timeout=60)
         answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("barycentric_fallback") is True
+        return answer.get("per_vertex_inputs") is False
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
 
@@ -763,9 +788,9 @@ PK_MUL_LO_ENV = {"VKC_OUT_WORDS": "128"}
 W64_EMULATED = os.environ.get("LEONIDA_W64_EMULATE") == "1"
 # LEONIDA_BARY_FALLBACK=1/0 overrides the device probe for raw barycentrics. Unset, Mesa ANV selects the fallback.
 BARY_FALLBACK = barycentric_fallback()
-# LEONIDA_F16_INTERP_FALLBACK=1 (as build.py reads it): *_f16 interps were translated from decoded-half inputs, with no
-# PerVertexKHR inputs at all, so the translator refuses a computed I/J pair (ps_ij_computed) there.
-F16_HALVES = os.environ.get("LEONIDA_F16_INTERP_FALLBACK") == "1"
+# LEONIDA_F16_INTERP_FALLBACK=1/0, or the device probe when it is unset (as build.py reads it): *_f16 interps were
+# translated from decoded-half inputs, with no PerVertexKHR inputs (computed I/J pairs use DerivativeControl instead).
+F16_HALVES = f16_interp_fallback()
 W64X_DUMPS = [("cs_dpp_w64", [1, 0, 3, 2, 5, 4, 7, 6]),
               ("cs_w64x_readlane", [121, 121, 16, 97, 16, 100, 100, 121]),
               ("cs_w64x_writelane", [4660, 77, 99, 2748, 0, 0, 4660, 99]),
@@ -1053,7 +1078,8 @@ def timed_out(name, limit):
 def run(*cmd, env=None, cwd=None):
     limit = gpu_test_timeout()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit, cwd=cwd)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace",
+                           env=env, timeout=limit, cwd=cwd)
     except subprocess.TimeoutExpired:
         return 1, timed_out(cmd[0], limit)
     except OSError as e:
@@ -1235,6 +1261,8 @@ def partial_wave_test(tools, spirv, name, expected_words):
             os.environ.pop("VKC_SUBGROUP_SIZE", None)
         else:
             os.environ["VKC_SUBGROUP_SIZE"] = old
+    if skip := compute_unsupported(code, out):   # the module needs a feature the device lacks (e.g. shaderInt64)
+        return skip
     if code != 0:
         return failure(code, out, 2)
     if not W64_EMULATED and not any(int(x) >= 64 for x in re.findall(r"subgroup \d+\.\.(\d+)", out)):
@@ -1488,7 +1516,8 @@ def mesh_w64x_test(tools, spirv, name):
         harness = os.path.join(tools, "vk_harness" + EXE)
         limit = gpu_test_timeout()
         try:
-            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True, env=env, timeout=limit)
+            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True,
+                               errors="backslashreplace", env=env, timeout=limit)
         except subprocess.TimeoutExpired:
             return timed_out(harness, limit)
         except OSError as e:
@@ -1553,8 +1582,9 @@ def table_fetch_test(tools, spirv):
         for mode in ("fetch-sint", "fetch-uint", "fetch-miss"):
             raw = os.path.join(tmp, mode + ".raw")
             code, output = run_readback(raw, run, tool, mode, raw, cwd=spirv)
-            if code == UNSUPPORTED:
-                return Skip(output.strip())
+            if code == UNSUPPORTED:   # vk_texture_test: the device lacks a feature this test needs
+                m = re.search(r"unsupported: .*", output)
+                return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
             if code or f"{mode}: 4096 exact pixels" not in output:
                 return failure(code, output, 3)
     return ""
@@ -1775,6 +1805,9 @@ def texture_constant_test(tools, spirv, name):
         code, out = run(os.path.join(tools, "vk_texture_test" + EXE), os.path.join(spirv, "vs_ids.spv"), shader, raw,
                         "0", "92", "c00000", "14500000", "0")
         data = raw.read_bytes() if code == 0 and raw.is_file() else b""
+    if code == UNSUPPORTED:   # vk_texture_test: the device lacks a feature this test needs (e.g. shaderInt64)
+        m = re.search(r"unsupported: .*", out)
+        return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
     if len(data) != 64 * 64 * 16:
         return failure(code, out, 3)
     wrong = sum(p != expected for p in struct.iter_unpack("<4f", data))
@@ -2116,9 +2149,10 @@ def nan_payload_problem(px, out):
 
 def pixel_test(tools, spirv, name):
     path = os.path.join(spirv, name + ".spv")
-    if name == "ps_ij_computed" and (BARY_FALLBACK or F16_HALVES):
-        # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair (no .spv).
-        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs: no --bary-fallback / --f16-interp-fallback)")
+    if name == "ps_ij_computed" and BARY_FALLBACK:
+        # Before the .spv check: under --bary-fallback the translator refuses a computed I/J pair (no .spv).
+        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                    "unsupported under --bary-fallback)")
     if not os.path.isfile(path):
         return f"missing {name}.spv"
     if name == "ps_cbv_modulate":

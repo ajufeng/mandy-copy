@@ -42,6 +42,34 @@ macro_rules! toggled {
     }};
 }
 
+/// A switch that is off unless its variable is set and not `0`, read once
+/// ([`on`]); with `LEONIDA_AB` naming it (diagnostics builds, `crate::ab`), on
+/// and off while the title runs. As [`toggled!`], for a path taken thousands
+/// of times a frame: the name is looked up once.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! asked {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok($crate::switch::on($name)),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::switch::on($name))
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

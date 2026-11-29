@@ -74,7 +74,8 @@ class CliErrorTest(unittest.TestCase):
     def test_spirv_as_that_fails(self):
         lines = self.assert_failed(self.run_tool(sys.executable, sys.executable))
         # spirv-as writes to the terminal itself; the tool's own line comes last.
-        self.assertEqual(lines[-1], f"ERROR: {sys.executable} failed with exit status 2")
+        # The first line spirv-as printed to stderr follows the exit status.
+        self.assertTrue(lines[-1].startswith(f"ERROR: {sys.executable} failed with exit status 2: "), lines)
         self.assertEqual([line for line in lines if line.startswith("ERROR: ")], lines[-1:])
 
     def test_usage_and_layout_still_work_through_cli(self):

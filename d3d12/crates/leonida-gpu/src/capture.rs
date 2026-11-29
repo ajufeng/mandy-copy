@@ -436,9 +436,32 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("LEONIDA_DUMP_TARGETS"))
 }
 
+/// The sizes of the targets saved (`LEONIDA_DUMP_SIZE=<w>x<h>[,<w>x<h>..]`; unset: every size): a frame
+/// renders some 380 targets, 61 of them at the screen's size, and saving all of them took 11 s a frame, so a
+/// run of frames around a fault lasting one frame could not be caught while the camera moved.
+fn dump_sizes() -> &'static [(u64, u32)] {
+    static SIZES: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    SIZES.get_or_init(|| {
+        std::env::var("LEONIDA_DUMP_SIZE")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| {
+                let (w, h) = s.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+            })
+            .collect()
+    })
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+        return;
+    }
+    let sizes = dump_sizes();
+    if !sizes.is_empty()
+        && !crate::resource::texture_kind(resource).is_some_and(|(w, h, _)| sizes.contains(&(w, h)))
+    {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());

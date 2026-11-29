@@ -60,6 +60,9 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_RENDER_SCALE", label: "RENDER SCALE (DLSS MODE)", values: &[("", "GAME"), ("0.6667", "0.667 QUALITY"), ("0.6", "0.6 BALANCED"), ("0.5", "0.5 PERFORMANCE"), ("0.3333", "0.333 ULTRA PERF."), ("0.75", "0.75")], live: false },
     // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
     Item { var: "LEONIDA_FRAME_GEN", label: "FRAME GEN (NOT WITH RAY TR.)", values: &[("", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
+    // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
+    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR 3 FRAME GEN 2X (RTX 20/30)", values: UNSET_ON, live: false },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
     Item { var: "LEONIDA_ASPECT", label: "WINDOW SHAPE", values: &[("", "16:9 (GAME)"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "AS THE SCREEN")], live: false },
     Item { var: "LEONIDA_PRESENT_SCALE", label: "PICTURE IN ANOTHER SHAPE", values: &[("", "BY WINDOW SHAPE"), ("fit", "BARS"), ("stretch", "STRETCH")], live: true },
@@ -149,7 +152,9 @@ fn fps_line() -> Option<String> {
 
 /// Whether a change of `item` shows at once.
 fn live(item: &Item) -> bool {
-    item.live || (item.var == "LEONIDA_FRAME_GEN" && crate::fg::active())
+    item.live
+        || (item.var == "LEONIDA_FRAME_GEN" && crate::fg::active())
+        || (item.var == "LEONIDA_FSR_FRAMEGEN" && crate::fsr::live_swap_chain())
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as

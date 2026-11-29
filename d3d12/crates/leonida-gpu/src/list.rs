@@ -155,7 +155,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    state.tick();
+    f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -247,6 +250,55 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Host lists that have run, reset and closed again by the thread that recycles them ([`recycle`]), for
+/// [`detach`] and [`detach_parts`]: the title's list gets a new host list there, closed, as the title's next call on
+/// it is a reset. Taken from [`IDLE`] they were closed by the line's thread, which sends every submission (its
+/// `Close` calls 3.6 % of its samples, profile `submit-d61`, 2026-11-29). `LEONIDA_CLOSED_AHEAD=0`: closed there, as
+/// before.
+#[cfg(windows)]
+static IDLE_CLOSED: std::sync::Mutex<Vec<Closed>> = std::sync::Mutex::new(Vec::new());
+
+/// A list of [`IDLE_CLOSED`].
+#[cfg(windows)]
+struct Closed(crate::host::HostList);
+
+// SAFETY: as [`Idle`]'s: D3D12 objects are free-threaded, and a closed idle list is touched by nobody until it is
+// taken out again.
+#[cfg(windows)]
+unsafe impl Send for Closed {}
+
+/// The most lists [`IDLE_CLOSED`] keeps (a frame detaches some 250, the recycling thread gives back as many).
+#[cfg(windows)]
+const CLOSED_MOST: usize = 96;
+
+#[cfg(windows)]
+fn closed_ahead() -> bool {
+    crate::toggled!("LEONIDA_CLOSED_AHEAD")
+}
+
+/// Since the start: lists [`detach`] and [`detach_parts`] took closed from [`IDLE_CLOSED`], and those they closed
+/// themselves.
+#[cfg(windows)]
+pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A host list for the title's list after its submission: closed, for the reset that comes next.
+#[cfg(windows)]
+fn fresh_closed() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if closed_ahead()
+        && let Some(Closed(list)) = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        CLOSED_TAKEN[0].fetch_add(1, Relaxed);
+        return Some(list);
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which wants it closed.
+    fresh.close();
+    CLOSED_TAKEN[1].fetch_add(1, Relaxed);
+    Some(fresh)
+}
+
 /// How many of the first of `put_by` (when each idle list was put by, the
 /// oldest first) are more than `max_age` old at `now`.
 #[cfg(any(windows, test))]
@@ -293,6 +345,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
+        if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
+            host.reset();
+            host.close_empty();
+            IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Closed(host));
+            continue;
+        }
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -433,12 +492,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -525,12 +581,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -1029,7 +1082,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
             done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
             // Frame generation's inputs from a stretched upscale as well (a DLSS one notes them itself): the
             // title's depth, motion vectors and jitter are the same whoever makes the output.
-            if done && crate::fg::active() {
+            if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
                 let colour = unsafe { from.GetDesc() };
                 crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);
@@ -1281,6 +1334,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst, to);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1299,6 +1353,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Into title memory too, as the console's copy (`crate::texback`).
+            if crate::texture::title_written(to) {
+                list.texture_copied(dst, None);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1490,6 +1548,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource, to);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1603,6 +1662,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Into title memory too, as the console's copy (`crate::texback`): the
+        // level it wrote.
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst.resource, Some(dst.footprint.offset as u32));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1720,6 +1784,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst, to);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
@@ -1749,6 +1814,10 @@ extern "system" fn resolve(
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
+        }
+        // Into title memory too, as the console's resolve (`crate::texback`).
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst, Some(dst_sub));
         }
     }
     #[cfg(not(windows))]
@@ -2059,6 +2128,58 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     at
+}
+
+/// Newer lists' 0x470 `OMSetSampleMaskX(mask)`, from the title's state flush: which samples of
+/// each pixel of a 2x2 quad the draws after it may write, 16 bits a pixel (the console's
+/// `PA_SC_AA_MASK_X0Y0_X1Y0` and `_X0Y1_X1Y1`). The title fades between an object's levels of
+/// detail with it: the two levels are drawn with complementary masks, a pixel of each quad more
+/// every few frames. Ignored, both levels drew every pixel and the object flickered between them
+/// while it faded (expected to be the plants and trees that flicker; not confirmed in a run yet).
+///
+/// The host's targets have one sample, so a pixel is kept by its sample 0 bit
+/// (`leonida_shader::emit::quad_pixels`). A host pipeline's sample mask is per sample and the
+/// same for every pixel, so a draw under a mask that leaves pixels out takes its pipeline's
+/// masked twin, whose pixel shader discards them by a dword of its root constants
+/// (`leonida_shader::emit::USER_PIXEL_MASK`, `State::graphics_pipeline`); the twin is made on the
+/// first such draw, and the title's pipeline draws every pixel until it is there. Draws without a
+/// pixel shader (depth only) are not masked. The first mask that leaves samples out is logged.
+///
+/// `LEONIDA_SAMPLE_MASK=0`: ignored, as before.
+///
+/// From trustno1-coder/VIctory-NVIDIA 0938dd9 ("Sample mask: masked draws discard the pixels
+/// OMSetSampleMaskX leaves out", GPL-3.0-or-later). Here the masked pixel shader reads the
+/// position from the row the vertex or mesh shader writes it in (there: after its other inputs,
+/// which the host refuses to link where the vertex shader writes it first), and the twin follows
+/// the formats of the bound targets as the title's pipeline does.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if leonida_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "a sample mask that leaves pixels out: draws under it discard those pixels (LEONIDA_SAMPLE_MASK=0: ignored)"
+        );
+    }
+}
+
+/// Whether the title's sample mask is followed ([`sample_mask_x`]); on unless
+/// `LEONIDA_SAMPLE_MASK=0`.
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sample_mask_switch(std::env::var_os("LEONIDA_SAMPLE_MASK").as_deref()))
+}
+
+/// [`sample_mask_on`]'s value for the switch's value. Pure, for testing.
+fn sample_mask_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
@@ -2769,12 +2890,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(u64)`, called from the title's state flush
+/// ([`sample_mask_x`]). 0x4a0: [`allocate_upload`].
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2859,6 +2979,28 @@ mod tests {
         assert_eq!(clip_to_destination(flat(71, 4, 1), 0, [0; 3], small, 0, None), Some(Some([0, 0, 0, 4, 4, 1])));
         // A format the element table does not know is left as given.
         assert_eq!(clip_to_destination(flat(0, 4, 1), 0, [0; 3], flat(17, 32, 1), 0, None), Some(None));
+    }
+
+    /// Newer lists' 0x470 is `OMSetSampleMaskX` ([`sample_mask_x`]); older lists have nothing
+    /// there of it. `LEONIDA_SAMPLE_MASK=0` alone turns it off.
+    #[test]
+    fn the_sample_mask_is_slot_142_of_newer_lists_and_has_a_switch() {
+        let ours = sample_mask_x as *const ();
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[142], ours);
+        assert_eq!(0x470 / 8, 142);
+        assert!(LIST_FUNCTIONS.0.iter().all(|&f| f != ours));
+        #[cfg(windows)]
+        {
+            // (A written-down list records it in order with its draws.)
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[142], thin::table(true)[142]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[142], ours);
+            assert!(THIN_FUNCTIONS.0.iter().all(|&f| f != ours));
+        }
+        assert!(sample_mask_switch(None));
+        for on in ["1", "", "yes"] {
+            assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
+        }
+        assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
     }
 
     #[test]

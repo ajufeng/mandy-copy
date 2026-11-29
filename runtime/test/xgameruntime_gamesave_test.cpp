@@ -2,6 +2,7 @@
 // the class id (or a later interface id), one vtable slot with `this` first. Slots follow xgameruntime-docs' layout;
 // arguments, limits and error codes follow the public GDK reference. Saves go to a temporary LEONIDA_SAVE_DIR; no
 // game data, nothing online.
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <cstdint>
@@ -72,6 +73,56 @@ Fn slot(void* obj, int index) { return (*static_cast<Fn* const*>(obj))[index]; }
 template <class F> F at(void* obj, int index) { return reinterpret_cast<F>(slot(obj, index)); }
 
 bool finished(XAsyncBlock* async) { return XAsyncGetStatus(async, true) != E_PENDING; }
+
+// Makes this process's CopyFile2 fail and count its calls, as Wine 9 has none (its stub aborts the process): a commit
+// that backs up or restores a blob must not reach it (kevincommits' finding in #1608, batch 18 item 1). The entry is
+// overwritten with a jump to the counter and put back afterwards.
+LONG g_copy_file2_calls = 0;
+HRESULT WINAPI counting_copy_file2(PCWSTR, PCWSTR, void*) {
+    InterlockedIncrement(&g_copy_file2_calls);
+    return HRESULT_FROM_WIN32(ERROR_CALL_NOT_IMPLEMENTED);
+}
+
+class CopyFile2Trap {
+public:
+    CopyFile2Trap() {
+        if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll"))
+            target_ = reinterpret_cast<uint8_t*>(GetProcAddress(k32, "CopyFile2"));
+        if (!target_) {
+            absent_ = true;  // Wine 9: no export at all, so nothing can call it and there is nothing to trap
+            return;
+        }
+        DWORD old = 0;
+        if (!VirtualProtect(target_, sizeof(saved_), PAGE_EXECUTE_READWRITE, &old)) {
+            target_ = nullptr;
+            return;
+        }
+        std::memcpy(saved_, target_, sizeof(saved_));
+        uint8_t jump[sizeof(saved_)] = {0xFF, 0x25, 0, 0, 0, 0};  // jmp [rip+0], then the address
+        const auto to = reinterpret_cast<uint64_t>(&counting_copy_file2);
+        std::memcpy(jump + 6, &to, sizeof(to));
+        std::memcpy(target_, jump, sizeof(jump));
+        VirtualProtect(target_, sizeof(saved_), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), target_, sizeof(saved_));
+    }
+    ~CopyFile2Trap() {
+        if (!target_) return;
+        DWORD old = 0;
+        VirtualProtect(target_, sizeof(saved_), PAGE_EXECUTE_READWRITE, &old);
+        std::memcpy(target_, saved_, sizeof(saved_));
+        VirtualProtect(target_, sizeof(saved_), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), target_, sizeof(saved_));
+    }
+    bool armed() const { return target_ != nullptr; }
+    bool absent() const { return absent_; }  // the host exports no CopyFile2
+    CopyFile2Trap(const CopyFile2Trap&) = delete;
+    CopyFile2Trap& operator=(const CopyFile2Trap&) = delete;
+
+private:
+    uint8_t* target_ = nullptr;
+    bool absent_ = false;
+    uint8_t saved_[14] = {};
+};
 
 using Init = HRESULT(STDMETHODCALLTYPE*)(void*, Handle, const char*, bool, Handle*);
 using InitAsync = HRESULT(STDMETHODCALLTYPE*)(void*, Handle, const char*, bool, XAsyncBlock*);
@@ -145,7 +196,7 @@ int trace_index(const std::vector<std::string>& lines, const char* a, const char
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash still shows the checks before it
     std::printf("xgameruntime_gamesave_test: XGameSaveImpl through QueryApiImpl\n");
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / L"leonida_gamesave_test";
+    const std::filesystem::path root = testfiles::temp_dir() / L"leonida_gamesave_test";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     SetEnvironmentVariableW(L"LEONIDA_SAVE_DIR", root.c_str());
@@ -483,6 +534,27 @@ int main() {
         check(submit(rc, {{"a", "X"}, {"b", "Y"}}) == out_of_local, "an update that fails at a, before b is reached");
         CloseHandle(hold);
         check(read_blob(rollback_dir, L"b~b~") == "KEPT_B", "the failed update keeps the backup it did not write");
+
+        // Case E: with CopyFile2 failing as on Wine 9, an overwrite (a backup copy) and a rolled-back update (a copy
+        // back from the backup) still work, and neither calls it.
+        std::filesystem::remove(rollback_dir / L"b~b~", ec);
+        check(submit(rc, {{"a", "WINE_OLD_A"}, {"b", "WINE_OLD_B"}}) == S_OK, "seed a and b for the CopyFile2 checks");
+        {
+            CopyFile2Trap trap;
+            // Where the host has no CopyFile2 (Wine 9), the copies below are checked against the real thing; a
+            // CopyFile2 that exists but could not be patched is a failure.
+            if (trap.absent()) std::puts("note: the host exports no CopyFile2; checking the copies without a trap");
+            check(trap.armed() || trap.absent(), "CopyFile2 is trapped, or the host has none");
+            check(submit(rc, {{"a", "WINE_NEW_A"}}) == S_OK && read_blob(rollback_dir, L"a") == "WINE_NEW_A",
+                  "an update that overwrites a blob succeeds without CopyFile2");
+            hold = CreateFileW((rollback_dir / L"b").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+            check(submit(rc, {{"a", "WINE_X"}, {"b", "WINE_Y"}}) == out_of_local &&
+                      read_blob(rollback_dir, L"a") == "WINE_NEW_A",
+                  "a failed update copies a back from its backup without CopyFile2");
+            CloseHandle(hold);
+            check(g_copy_file2_calls == 0, "no commit or rollback calls CopyFile2 (Wine 9 has none)");
+        }
 
         at<Close>(save, 17)(save, rc);
     }

@@ -171,6 +171,34 @@ def animated_gltf():
     return gltf
 
 
+def morph_fixture(interpolation, output_count):
+    """A point with two morph targets and two keyframes; all floats live in the BIN chunk."""
+    accessors, views = [], []
+    data = bytearray()
+
+    def add(values, kind, count, **fields):
+        packed = struct.pack(f"<{len(values)}f", *values)
+        index = len(views)
+        views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(packed)})
+        accessors.append({"bufferView": index, "componentType": 5126, "type": kind,
+                          "count": count, **fields})
+        data.extend(packed)
+        return index
+
+    base, left, right = (add(point, "VEC3", 1, min=point, max=point)
+                         for point in ([0, 0, 0], [-1, 0, 0], [1, 0, 0]))
+    times = add([0, 1], "SCALAR", 2, min=[0], max=[1])
+    weights = add([0.5] * output_count, "SCALAR", output_count)
+    return {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"mode": 0, "attributes": {"POSITION": base},
+                                    "targets": [{"POSITION": left}, {"POSITION": right}]}]}],
+        "animations": [{"channels": [{"sampler": 0, "target": {"path": "weights", "node": 0}}],
+                        "samplers": [{"input": times, "output": weights, "interpolation": interpolation}]}],
+        "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(data)}],
+    }, data
+
+
 
 class GlbInspectTests(unittest.TestCase):
     def run_tool(self, *args):
@@ -227,6 +255,34 @@ class GlbInspectTests(unittest.TestCase):
                 result = self.run_bytes(glb(doc, triangle_bin()))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('baseColorTexture="tile.png"', result.stdout)
+
+    def test_scene_inventory_preserves_root_order_and_default(self):
+        doc = {"nodes": [{"name": "Rig"}, {"name": "Body"}],
+               "scenes": [{}, {"name": "Preview", "nodes": [1, 0]}]}
+        for default in (None, 1):
+            if default is not None:
+                doc["scene"] = default
+            data = glb(doc)
+            report = glb_inspect.build_report(glb_inspect.parse_glb(data), len(data))
+            self.assertEqual(report["default_scene"], default)
+            self.assertNotIn("scene_issue", report)
+            self.assertEqual(report["scenes"][0]["issues"], [])
+            self.assertEqual(report["scenes"][1]["roots"], [{"node": 1, "name": "Body"},
+                                                           {"node": 0, "name": "Rig"}])
+            self.assertIn('root node=1 name="Body"', glb_inspect.format_report(report))
+
+    def test_scene_inventory_identifies_invalid_references(self):
+        doc = {"scene": 1, "nodes": [{}],
+               "scenes": [{"nodes": [0, 0, False, {}, 9]}, None, {"nodes": []}]}
+        data = glb(doc)
+        report = glb_inspect.build_report(glb_inspect.parse_glb(data), len(data))
+        self.assertEqual(report["scene_issue"], "default scene does not reference a scene")
+        self.assertEqual(report["invalid_counts"], {"scenes": 1})
+        self.assertEqual(report["scenes"][0]["issues"], ["nodes[1] repeats root node 0",
+            "nodes[2] does not reference a node", "nodes[3] does not reference a node",
+            "nodes[4] does not reference a node"])
+        self.assertEqual(report["scenes"][1]["index"], 2)
+        self.assertIn("non-empty array", report["scenes"][1]["issues"][0])
 
     def test_minimal_triangle_mesh_and_material(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -981,6 +1037,46 @@ class GlbInspectTests(unittest.TestCase):
             self.assertEqual(animation["channel_count"], 0)
             self.assertIn("animation channels is not an array", animation["issues"])
 
+    def animation_issues(self, doc, data):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "morph.glb")
+            out = os.path.join(folder, "report.json")
+            with open(path, "wb") as handle:
+                handle.write(glb(doc, data))
+            result = self.run_tool(path, "--json", out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out, encoding="utf-8") as handle:
+                return json.load(handle)["animations"][0]["issues"]
+
+    def test_morph_weight_output_count(self):
+        for mode, valid_count in (("LINEAR", 4), ("STEP", 4), ("CUBICSPLINE", 12)):
+            for count in (valid_count, valid_count // 2):
+                with self.subTest(mode=mode, count=count):
+                    issues = self.animation_issues(*morph_fixture(mode, count))
+                    if count == valid_count:
+                        self.assertEqual(issues, [])
+                    else:
+                        self.assertEqual(len(issues), 1, issues)
+                        self.assertIn(f"{count} output values", issues[0])
+
+    def test_morph_weight_sampler_shared_by_meshes_of_different_widths(self):
+        doc, data = morph_fixture("LINEAR", 4)
+        doc["nodes"].append({"mesh": 1})
+        doc["scenes"][0]["nodes"].append(1)
+        two_target = doc["meshes"][0]["primitives"][0]
+        doc["meshes"].append({"primitives": [{**two_target, "targets": two_target["targets"][:1]}]})
+        doc["animations"][0]["channels"].append({"sampler": 0, "target": {"path": "weights", "node": 1}})
+        issues = self.animation_issues(doc, data)
+        self.assertEqual(len(issues), 1, issues)
+        self.assertIn("channel[1]", issues[0])
+        self.assertIn("4 output values", issues[0])
+
+    def test_morph_weight_count_when_first_primitive_has_no_targets(self):
+        doc, data = morph_fixture("LINEAR", 2)
+        primitives = doc["meshes"][0]["primitives"]
+        primitives.insert(0, {"mode": 0, "attributes": primitives[0]["attributes"]})
+        self.assertTrue(any("2 output values" in issue for issue in self.animation_issues(doc, data)))
+
     def test_cubic_spline_output_count_is_validated(self):
         gltf = animated_gltf()
         gltf["animations"][0]["samplers"][0]["interpolation"] = "CUBICSPLINE"
@@ -1008,6 +1104,12 @@ class GlbInspectTests(unittest.TestCase):
             self.assertTrue(any("has 5 output values for 2 keys with CUBICSPLINE interpolation" in issue
                                 for issue in issues))
 
+
+    def test_scene_root_rejects_child_node(self):
+        doc = {"nodes": [{"children": [1]}, {"name": "child"}], "scenes": [{"nodes": [1]}]}
+        data = glb(doc)
+        report = glb_inspect.build_report(glb_inspect.parse_glb(data), len(data))
+        self.assertEqual(report["scenes"][0]["issues"], ["nodes[0] references child node 1 as a scene root"])
 
     def test_skin_inverse_bind_matrices_require_float_component_type(self):
         doc = skinned_gltf()

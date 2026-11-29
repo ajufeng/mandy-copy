@@ -810,7 +810,12 @@ fn log_memory() {
     );
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        tracing::info!(
+            "memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
+             small buffers (LEONIDA_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared \
+             buffers ({shared_held} MB held)"
+        );
     }
     // Textures the card had no room for are asked for again instead of
     // staying without a host copy for the run.
@@ -1194,6 +1199,9 @@ pub(crate) fn log(frames: f64) {
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
+    if let Some(line) = crate::host::send_beside_line() {
+        tracing::info!("{line}");
+    }
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
@@ -1284,6 +1292,9 @@ pub(crate) fn log(frames: f64) {
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames as f64)
     );
+    if let Some(line) = crate::host::fronts_line() {
+        tracing::info!("{line}");
+    }
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

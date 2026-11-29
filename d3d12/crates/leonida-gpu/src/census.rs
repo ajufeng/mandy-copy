@@ -218,8 +218,15 @@ pub(crate) fn made_at(resource: &ID3D12Resource, what: &'static str, at: &'stati
 /// what has memory of its own.
 #[track_caller]
 pub(crate) fn placed(resource: &ID3D12Resource, what: &'static str) {
+    placed_at(resource, what, Location::caller());
+}
+
+/// [`placed`] for a place given by the caller (a buffer placed in a block,
+/// [`crate::pool::small`]: the line that asked `Host::upload_buffer` and its
+/// like for it).
+pub(crate) fn placed_at(resource: &ID3D12Resource, what: &'static str, at: &'static Location<'static>) {
     let Ok(object) = resource.cast::<ID3D12Object>() else { return };
-    count(&object, tally(what, Location::caller(), INSIDE), allocation(resource));
+    count(&object, tally(what, at, INSIDE), allocation(resource));
 }
 
 /// A block of memory (a heap) was made, for what is placed in it.

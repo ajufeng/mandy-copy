@@ -12,6 +12,7 @@
 //                  --env-child    prints the results for whatever LEONIDA_UNIMPLEMENTED the parent set, which pins
 //                                 the default (unset = log), case-insensitivity and the response to a bad value.
 // LEONIDA_TEST_DIR names the folder for the image, as for loader_test; the default is the temp directory.
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <cstddef>
@@ -117,7 +118,7 @@ std::vector<uint8_t> make_image() {
 
 fs::path test_dir() {
     const char* env = std::getenv("LEONIDA_TEST_DIR");
-    fs::path dir = (env && *env ? fs::path(env) : fs::temp_directory_path()) /
+    fs::path dir = (env && *env ? fs::path(env) : testfiles::temp_dir()) /
                    ("leonida_unimplemented_policy_" + std::to_string(GetCurrentProcessId()));
     fs::create_directories(dir);
     return dir;
@@ -243,6 +244,17 @@ void test_classification() {
     check(cls("acphal.dll", "ApuFree") == ReturnClass::Other, "ApuFree is void");
     check(cls("acphal.dll", "ApuMapVirtualAddress") == ReturnClass::Other,
           "ApuMapVirtualAddress returns a 32-bit APU address");
+    check(cls("libHttpClient.GDK.dll", "HCInitialize") == ReturnClass::HResult, "HCInitialize is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCCleanupAsync") == ReturnClass::HResult, "HCCleanupAsync is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCHttpCallCreate") == ReturnClass::HResult, "HCHttpCallCreate is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCHttpCallPerformAsync") == ReturnClass::HResult, "HCHttpCallPerformAsync is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCHttpCallRequestSetUrl") == ReturnClass::HResult, "HCHttpCallRequest* is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCHttpCallResponseGetStatusCode") == ReturnClass::HResult,
+          "HCHttpCallResponse* is hresult");
+    check(cls("libhttpclient.gdk.dll", "HCHttpCallDuplicateHandle") == ReturnClass::Other,
+          "HCHttpCallDuplicateHandle returns HCCallHandle, not hresult");
+    check(cls("libhttpclient.gdk.dll", "HCTraceImplMessage") == ReturnClass::Other,
+          "HCTraceImplMessage returns void");
     check(cls("xgameruntime.dll", "XGameRuntimeInitialize") == ReturnClass::HResult, "XGameRuntimeInitialize");
     check(cls("xgameruntime.dll", "XUserAddAsync") == ReturnClass::HResult, "XUser* is hresult");
     check(cls("xgameruntime.dll", "XTaskQueueCreate") == ReturnClass::HResult, "XTaskQueueCreate is hresult");

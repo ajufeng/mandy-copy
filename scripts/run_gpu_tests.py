@@ -170,7 +170,7 @@ def spirv_as(asm_text: str, out_spv: str, assembler: str = "spirv-as") -> None:
         return
     try:
         p = subprocess.run(["spirv-as", "--target-env", "vulkan1.2", "-o", out_spv, "-"],
-                           input=asm_text, capture_output=True, text=True)
+                           input=asm_text, capture_output=True, encoding="utf-8", errors="backslashreplace")
     except FileNotFoundError:
         raise RuntimeError("spirv-as not found on PATH (use --assembler python to assemble with tools/spirv_asm.py)") from None
     except OSError as exc:
@@ -949,9 +949,18 @@ def run_suite(a, work: str) -> int:
         Path(spirv_dir, f"{name}.spv").unlink(missing_ok=True)
 
     # 2. Translate this run's inputs only. The translator looks for metadata one level above the input directory.
-    with tempfile.TemporaryDirectory(prefix="disasm-", dir=work) as selected_disasm:
-        for path in disasm_files:
-            shutil.copyfile(path, os.path.join(selected_disasm, os.path.basename(path)))
+    try:
+        staging = tempfile.TemporaryDirectory(prefix="disasm-", dir=work)
+    except OSError as exc:
+        print(f"error: cannot create a disassembly staging directory in {work}: {exc}", file=sys.stderr)
+        return 2
+    with staging as selected_disasm:
+        try:
+            for path in disasm_files:
+                shutil.copyfile(path, os.path.join(selected_disasm, os.path.basename(path)))
+        except OSError as exc:
+            print(f"error: cannot stage disassembly for translation: {exc}", file=sys.stderr)
+            return 2
         cmd = [sys.executable, "-I", TRANSLATOR, selected_disasm, "--out", spirv_dir]
         if assembler == "python":
             cmd += ["--assembler", "python"]
@@ -1014,11 +1023,11 @@ def run_suite(a, work: str) -> int:
     for fname in asm_files:
         name = os.path.splitext(fname)[0]
         spv = os.path.join(spirv_dir, f"{name}.spv")
-        if name == "ps_ij_computed" and (bary_fallback() or f16_interp_fallback()):
-            # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair, so there
-            # is no .spv (the f16 fallback is on by default where PerVertexKHR doesn't compile: MoltenVK).
-            results.append((name, None, "SKIP (computed I/J pairs need PerVertexKHR inputs: "
-                                        "no --bary-fallback / --f16-interp-fallback)"))
+        if name == "ps_ij_computed" and bary_fallback():
+            # Before the .spv check: under --bary-fallback the translator refuses a computed I/J pair, so there
+            # is no .spv (--f16-interp-fallback alone lowers it via DerivativeControl + BaryCoordKHR).
+            results.append((name, None, "SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                                        "unsupported under --bary-fallback)"))
             continue
         if not os.path.isfile(spv):
             results.append((name, False, "missing .spv (translation failed)"))

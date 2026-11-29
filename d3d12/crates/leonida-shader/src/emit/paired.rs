@@ -28,12 +28,22 @@ pub(in super::super) fn accesses_lds(inst: &Inst) -> bool {
         && !name.contains("permute")
 }
 
-/// The LDS operations the paired form lowers ([`Lower::paired_lds`]).
+/// The LDS operations the paired form lowers ([`Lower::paired_lds`]): dword reads and writes
+/// (in pairs too, the `st64` ones 64 dwords apart), the atomics of [`paired_rmw`], and those and
+/// the compare-and-store with the old value back (`_rtn`): each lane's is a host atomic of its
+/// own, in an order among the lanes the console may take too (the decal heap's relocations: a
+/// slot counter and a compare-and-store loop; after voidopcode/vilocity add4873).
 pub(in super::super) fn supports_paired_lds(name: &str) -> bool {
     matches!(
         name,
-        "ds_read_b32" | "ds_write_b32" | "ds_read2_b32" | "ds_write2_b32"
-    ) || paired_rmw(name).is_some()
+        "ds_read_b32"
+            | "ds_write_b32"
+            | "ds_read2_b32"
+            | "ds_write2_b32"
+            | "ds_read2st64_b32"
+            | "ds_write2st64_b32"
+            | "ds_cmpst_rtn_b32"
+    ) || paired_rmw(&name.replace("_rtn", "")).is_some()
 }
 
 /// The LDS atomics without a returned value the paired form takes: each lane's is a host
@@ -112,15 +122,20 @@ impl<'a> Lower<'a> {
         if !supports_paired_lds(name) {
             return Err("an LDS operation the paired form does not take");
         }
-        let pair = matches!(name, "ds_read2_b32" | "ds_write2_b32");
+        let pair = matches!(name, "ds_read2_b32" | "ds_write2_b32" | "ds_read2st64_b32" | "ds_write2st64_b32");
+        // (the `st64` pairs: offsets in steps of 64 dwords)
+        let step = if name.contains("2st64") { 256 } else { 4 };
         let offsets = if pair {
-            [u32::from(*offset0) * 4, u32::from(*offset1) * 4]
+            [u32::from(*offset0) * step, u32::from(*offset1) * step]
         } else {
             [u32::from(*offset0) | u32::from(*offset1) << 8, 0]
         };
         let read = name.starts_with("ds_read");
-        let rmw = paired_rmw(name);
-        let dst = if read {
+        let rmw = paired_rmw(&name.replace("_rtn", ""));
+        let cmpst = name == "ds_cmpst_rtn_b32";
+        // (the old value back: a read, or an atomic with `_rtn`)
+        let back = read || name.contains("_rtn");
+        let dst = if back {
             let Some(Operand::Vector { reg, .. }) = dst else {
                 return Err("an LDS result");
             };
@@ -138,6 +153,12 @@ impl<'a> Lower<'a> {
             } else {
                 Some(self.vgprs(inst, data.get(n).ok_or("an LDS write")?, 1)?[0])
             };
+            // (the compare-and-store: compared with data0, data1 stored)
+            let new = if cmpst {
+                Some(self.vgprs(inst, data.get(1).ok_or("an LDS compare-and-store")?, 1)?[0])
+            } else {
+                None
+            };
             let c = self.cur;
             let off = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, address, off);
@@ -150,12 +171,28 @@ impl<'a> Lower<'a> {
             let lds = self.s.lds();
             let ptr = self.s.m.element(self.cur, lds, index);
             if let Some(value) = value {
-                if let Some(op) = rmw {
-                    self.s.m.atomic(self.cur, op, ptr, value);
-                } else {
-                    self.s.m.store(self.cur, ptr, value);
+                let old = match (new, rmw) {
+                    (Some(new), _) => Some(self.s.m.cmpxchg(self.cur, ptr, value, new)),
+                    // (a subtract is a compare-exchange loop: `Lower::lds_subtrahend`)
+                    (None, Some(op)) => Some(match self.lds_subtrahend(op, value) {
+                        Some(x) => self.lds_int_sub(ptr, x),
+                        None => self.s.m.atomic(self.cur, op, ptr, value),
+                    }),
+                    (None, None) => {
+                        self.s.m.store(self.cur, ptr, value);
+                        None
+                    }
+                };
+                match old {
+                    Some(old) if back => {
+                        let zero = self.s.m.i32(0);
+                        let result = self.end_guarded(join, &[(old, zero)])[0];
+                        self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u8), result, guard);
+                    }
+                    _ => {
+                        self.end_guarded(join, &[]);
+                    }
                 }
-                self.end_guarded(join, &[]);
             } else {
                 let result = self.s.m.load(self.cur, ptr);
                 let zero = self.s.m.i32(0);
@@ -265,7 +302,18 @@ impl<'a> Lower<'a> {
         if accesses_lds(inst) {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                self.group_sync(self.cur);
+                if self.halves.is_some() {
+                    // A group of several host waves (`emit::barriers_on_every_way`): a group
+                    // barrier here would meet another wave's at another place (the decal heap's
+                    // relocations walk the heap each wave in its own loop), and the host wave is
+                    // the whole console wave, every branch the wave's. A fence of the group's
+                    // memory alone keeps the host compiler from moving the access past another
+                    // lane's, or keeping an LDS dword in a register (after vilocity add4873).
+                    let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                } else {
+                    self.group_sync(self.cur);
+                }
             }
             self.lds_last = Some(write);
         }

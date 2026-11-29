@@ -62,7 +62,7 @@ FLAG_WRITERS = {
     "shl": "NZCP", "shr": "NZCP", "sar": "NZCP", "sal": "NZCP",
     "rol": "C", "ror": "C", "rcl": "C", "rcr": "C",
     "imul": "CV", "mul": "CV",
-    "bsf": "Z", "bsr": "Z",
+    "bsf": "Z", "bsr": "Z", "tzcnt": "CZ", "lzcnt": "CZ",
     "bt": "C", "bts": "C", "btr": "C", "btc": "C",
     "popcnt": "Z",
     "cmps": "NZCVPA", "scas": "NZCVPA",
@@ -485,13 +485,22 @@ def _classify(ins, mnem, cc_index, state):
         ins.kind = "conv"
     elif mnem == "bswap":
         ins.kind = "misc"
-    elif mnem in ("bsf", "bsr", "popcnt"):
+    elif mnem in ("bsf", "bsr", "popcnt", "popcnt_jmpe"):
+        if mnem == "popcnt_jmpe":
+            if ins.rep == "f3":
+                ins.mnem = mnem = "popcnt"
+            else:
+                ins.kind = "sys"
+                return
+        elif mnem == "bsf" and ins.rep == "f3":
+            ins.mnem = mnem = "tzcnt"
+        elif mnem == "bsr" and ins.rep == "f3":
+            ins.mnem = mnem = "lzcnt"
         ins.kind = "alu"
         ins.flags_w = FLAG_WRITERS.get(mnem, "")
     elif mnem in ("bt", "bts", "btr", "btc"):
         ins.kind = "bt"
         ins.flags_w = "C"
-        ins.flags_r = "C" if mnem != "bt" else ""
     elif mnem in ("nop", "endbr", "fwait", "emms"):
         ins.kind = "nop"
         if mnem == "nop" and ins.rep == "f3":
@@ -1280,6 +1289,13 @@ class Asm:
     def csetm(self, rd, cond, sf=1):
         self.csinv(rd, 31, 31, INV[cond], sf)
 
+    # bit manipulation
+    def rbit(self, rd, rn, sf=1):
+        self.emit((0xDAC00000 if sf else 0x5AC00000) | rn << 5 | rd)
+
+    def clz(self, rd, rn, sf=1):
+        self.emit((0xDAC01000 if sf else 0x5AC01000) | rn << 5 | rd)
+
     # system
     def nop(self):
         self.emit(0xD503201F)
@@ -1317,6 +1333,7 @@ CTX_EFLAGS = 0x00
 CTX_RES = 0x08
 CTX_A = 0x10
 CTX_B = 0x18
+CTX_DF = 0x20
 
 EF_CF, EF_PF, EF_AF, EF_ZF, EF_SF, EF_OF = 0x1, 0x4, 0x10, 0x40, 0x80, 0x800
 
@@ -2159,6 +2176,9 @@ class FunctionTranslator:
         if m in ("cmp", "test"):
             self._emit_cmp(ins)
             return
+        if m in ("bsf", "bsr", "tzcnt", "lzcnt", "popcnt"):
+            self._emit_bitscan(ins)
+            return
         if m in ("inc", "dec"):
             self._emit_incdec(ins)
             return
@@ -2491,6 +2511,8 @@ class FunctionTranslator:
             self._mkflags(0)
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
             a.orr_i(T0, T0, 2, sf=0)
+            a.ldr(T1, CTX_REG, CTX_DF, size=4)
+            a.orr_r(T0, T0, T1, sf=0, shift=0, imm6=10)
             a.str_pre(T0, rsp, -8)
         elif m == "popf":
             a.ldr_post(T0, rsp, 8)
@@ -2508,6 +2530,8 @@ class FunctionTranslator:
             a.orr_r(T1, T1, T2, sf=0)                 # V
             a.lsl(T1, T1, 28)
             a.msr_nzcv(T1)
+            a.ubfx(T2, T0, 10, 1)
+            a.str(T2, CTX_REG, CTX_DF, size=4)
         else:
             raise UnhandledInsn(ins, m)
 
@@ -2551,7 +2575,8 @@ class FunctionTranslator:
         sf = 1 if sz == 8 else 0
         width = sz * 8
         if m in ("rcl", "rcr"):
-            raise UnhandledInsn(ins, m)
+            self._emit_rcl_rcr(ins)
+            return
         need = self.needed.get(ins.addr, set())
         flaggy = bool(need) or ins.addr in self.mat
         need_c = "C" in need or ins.addr in self.mat
@@ -2725,6 +2750,126 @@ class FunctionTranslator:
             a.lsr(T3, T0, width - 1, sf)
         a.and_i(T3, T3, 1, sf=0)
         self._set_cf(T3)
+
+    def _set_rc_of(self, m, res_reg, new_cf_reg, width):
+        """Set arm V (x86 OF) for count-1 rcl/rcr, keeping N/Z/C intact."""
+        a = self.asm
+        a.ubfx(T2, res_reg, width - 1, 1, sf=1)
+        if m == "rcl":
+            a.eor_r(T2, T2, new_cf_reg, sf=0)
+        else:
+            a.ubfx(T3, res_reg, width - 2, 1, sf=1)
+            a.eor_r(T2, T2, T3, sf=0)
+        a.mrs_nzcv(GTMP)
+        a.bfi(GTMP, T2, 28, 1)
+        a.msr_nzcv(GTMP)
+
+    def _emit_rcl_rcr(self, ins):
+        a = self.asm
+        m = ins.mnem
+        dst, cnt = ins.ops
+        sz = self._op_size(dst)
+        width = sz * 8
+        # Extract incoming x86 CF (0 or 1) into T3 without touching NZCV.
+        prod = self.arm_path.get(ins.addr)
+        if prod is not None and "C" in FLAG_WRITERS.get(prod.mnem, ""):
+            if prod.mnem in ("ucomiss", "ucomisd", "comiss", "comisd"):
+                x86c = "lt"
+            else:
+                x86c = "cc" if prod.mnem in SUB_KIND else "cs"
+            a.cset(T3, x86c, sf=0)
+        else:
+            a.ldur(T3, CTX_REG, CTX_EFLAGS, size=8)
+            a.and_i(T3, T3, EF_CF, sf=0)
+
+        if cnt[0] == "i":
+            raw = (cnt[1] & 0x3F) if width == 64 else (cnt[1] & 0x1F)
+            cval = raw % (width + 1)
+            if cval == 0:
+                return
+            self._load(ins, dst, T2)
+            if m == "rcl":
+                a.ubfx(4, T2, width - cval, 1, sf=1)       # x4 = new CF
+                if cval == width:
+                    a.movz(T0, 0, 0)
+                else:
+                    a.lsl(T0, T2, cval, sf=1)
+                if cval == 1:
+                    a.orr_r(T0, T0, T3, sf=1)
+                else:
+                    a.orr_r(T0, T0, T3, sf=1, shift=0, imm6=cval - 1)
+                    a.lsr(T1, T2, width + 1 - cval, sf=1)
+                    a.orr_r(T0, T0, T1, sf=1)
+            else:
+                a.ubfx(4, T2, cval - 1, 1, sf=1)           # x4 = new CF
+                a.lsr(T0, T2, cval, sf=1)
+                if width - cval == 0:
+                    a.orr_r(T0, T0, T3, sf=1)
+                else:
+                    a.orr_r(T0, T0, T3, sf=1, shift=0, imm6=width - cval)
+                if cval >= 2:
+                    a.lsl(T1, T2, width + 1 - cval, sf=1)
+                    a.orr_r(T0, T0, T1, sf=1)
+            if width == 8:
+                a.uxtb(T0, T0)
+            elif width == 16:
+                a.uxth(T0, T0)
+            elif width == 32:
+                a.mov(T0, T0, sf=0)
+            self._store(ins, dst, T0)
+            self._set_cf(4)
+            if cval == 1:
+                self._set_rc_of(m, T0, 4, width)
+            self._maybe_mkflags(ins)
+            return
+
+        # Variable count in CL: reduce modulo (width + 1) without touching NZCV so count==0 is a true no-op.
+        a.mov(T1, GMAP[1], sf=0)
+        a.and_i(T1, T1, 0x3F if width == 64 else 0x1F, sf=0)
+        if width < 32:
+            a.movz(T2, width + 1, 0, sf=0)
+            a.udiv(4, T1, T2, sf=0)
+            a.msub(T1, 4, T2, T1, sf=0)
+        skip = self._skip_lbl()
+        a.cbz(T1, skip, sf=0)
+        self._load(ins, dst, T2)
+        a.movz(GTMP, width, 0)
+        a.sub_r(GTMP, GTMP, T1)                            # GTMP = width - c (in 0..width-1)
+        if m == "rcl":
+            a.lsrv(4, T2, GTMP, sf=1)
+            a.and_i(4, 4, 1, sf=0)                         # x4 = new CF
+            a.lslv(T0, T2, T1, sf=1)
+            a.sub(ADDR_T, T1, 1)
+            a.lslv(ADDR_T, T3, ADDR_T, sf=1)
+            a.orr_r(T0, T0, ADDR_T, sf=1)
+            a.lsr(ADDR_T, T2, 1, sf=1)
+            a.lsrv(ADDR_T, ADDR_T, GTMP, sf=1)
+            a.orr_r(T0, T0, ADDR_T, sf=1)
+        else:
+            a.sub(4, T1, 1)
+            a.lsrv(4, T2, 4, sf=1)
+            a.and_i(4, 4, 1, sf=0)                         # x4 = new CF
+            a.lsrv(T0, T2, T1, sf=1)
+            a.lslv(ADDR_T, T3, GTMP, sf=1)
+            a.orr_r(T0, T0, ADDR_T, sf=1)
+            a.lsl(ADDR_T, T2, 1, sf=1)
+            a.lslv(ADDR_T, ADDR_T, GTMP, sf=1)
+            a.orr_r(T0, T0, ADDR_T, sf=1)
+        if width == 8:
+            a.uxtb(T0, T0)
+        elif width == 16:
+            a.uxth(T0, T0)
+        elif width == 32:
+            a.mov(T0, T0, sf=0)
+        self._store(ins, dst, T0)
+        self._set_cf(4)
+        a.sub(T1, T1, 1, sf=0)
+        skip_of = self._skip_lbl()
+        a.cbnz(T1, skip_of, sf=0)
+        self._set_rc_of(m, T0, 4, width)
+        a.label(skip_of)
+        self._maybe_mkflags(ins)
+        a.label(skip)
 
     def _emit_mul(self, ins):
         a = self.asm
@@ -3048,6 +3193,150 @@ class FunctionTranslator:
             return
         raise UnhandledInsn(ins, f"{m} form")
 
+    # -- bit test / scan / popcnt ------------------------------------------------
+    def _emit_bt(self, ins):
+        a = self.asm
+        m = ins.mnem
+        dst, idx = ins.ops
+        sz = self._op_size(dst)
+        width = sz * 8
+        if dst[0] == "r":
+            self._load(ins, dst, T0)
+            if idx[0] == "i":
+                a.movz(T1, (idx[1] & 0xFF) & (width - 1), 0)
+            else:
+                self._load(ins, idx, T1)
+                a.and_i(T1, T1, width - 1)
+            a.lsrv(T3, T0, T1, sf=1)
+            a.and_i(T3, T3, 1, sf=0)
+            self._set_cf(T3)
+            if m != "bt":
+                a.movz(T2, 1, 0)
+                a.lslv(T2, T2, T1, sf=1)
+                if m == "bts":
+                    a.orr_r(T0, T0, T2, sf=1)
+                elif m == "btr":
+                    a.bic_r(T0, T0, T2, sf=1)
+                else:
+                    a.eor_r(T0, T0, T2, sf=1)
+                self._store(ins, dst, T0)
+            self._maybe_mkflags(ins)
+            return
+        if dst[0] != "m":
+            raise UnhandledInsn(ins, f"{m} dst")
+        if idx[0] == "i":
+            bit = (idx[1] & 0xFF) & (width - 1)
+            byte_off, bit_in_byte = bit >> 3, bit & 7
+            self._mem_addr(dst[1], ADDR_T)
+            if byte_off:
+                a.add(ADDR_T, ADDR_T, byte_off)
+            a.ldr(T0, ADDR_T, 0, size=1)
+            a.ubfx(T3, T0, bit_in_byte, 1, sf=0)
+            self._set_cf(T3)
+            if m != "bt":
+                mask = 1 << bit_in_byte
+                if m == "bts":
+                    a.orr_i(T0, T0, mask, sf=0)
+                elif m == "btr":
+                    a.and_i(T0, T0, (~mask) & 0xFFFFFFFF, sf=0)
+                else:
+                    a.eor_i(T0, T0, mask, sf=0)
+                a.str(T0, ADDR_T, 0, size=1)
+            self._maybe_mkflags(ins)
+            return
+        # Register bit index into memory is signed of operand width `sz`.
+        self._load(ins, idx, T1)
+        if sz == 2:
+            a.sxth(T1, T1, sf=1)
+        elif sz == 4:
+            a.sxtw(T1, T1)
+        self._mem_addr(dst[1], ADDR_T)
+        a.asr(T2, T1, 3, sf=1)
+        a.add_r(ADDR_T, ADDR_T, T2, sf=1)
+        a.and_i(T1, T1, 7, sf=0)
+        a.ldr(T0, ADDR_T, 0, size=1)
+        a.lsrv(T3, T0, T1, sf=0)
+        a.and_i(T3, T3, 1, sf=0)
+        self._set_cf(T3)
+        if m != "bt":
+            a.movz(T2, 1, 0, sf=0)
+            a.lslv(T2, T2, T1, sf=0)
+            if m == "bts":
+                a.orr_r(T0, T0, T2, sf=0)
+            elif m == "btr":
+                a.bic_r(T0, T0, T2, sf=0)
+            else:
+                a.eor_r(T0, T0, T2, sf=0)
+            a.str(T0, ADDR_T, 0, size=1)
+        self._maybe_mkflags(ins)
+
+    def _emit_bitscan(self, ins):
+        a = self.asm
+        m = ins.mnem
+        dst, src = ins.ops
+        sz = self._op_size(dst)
+        self._load(ins, src, T0)
+        if m in ("bsf", "bsr"):
+            a.cmp(T0, 0)                      # Z = (src == 0)
+            done = self._skip_lbl()
+            a.cbz(T0, done)                   # preserve dst when src == 0
+            if m == "bsf":
+                a.rbit(T1, T0, sf=1)
+                a.clz(T1, T1, sf=1)
+            else:
+                a.clz(T1, T0, sf=1)
+                a.movz(T2, 63, 0)
+                a.sub_r(T1, T2, T1)
+            self._store(ins, dst, T1)
+            a.label(done)
+            self._maybe_mkflags(ins)
+            return
+        if m in ("tzcnt", "lzcnt"):
+            if m == "tzcnt":
+                if sz == 8:
+                    a.rbit(T1, T0, sf=1)
+                    a.clz(T1, T1, sf=1)
+                elif sz == 4:
+                    a.rbit(T1, T0, sf=0)
+                    a.clz(T1, T1, sf=0)
+                else:
+                    a.orr_i(T1, T0, 0x10000)
+                    a.rbit(T1, T1, sf=1)
+                    a.clz(T1, T1, sf=1)
+            else:
+                if sz == 8:
+                    a.clz(T1, T0, sf=1)
+                elif sz == 4:
+                    a.clz(T1, T0, sf=0)
+                else:
+                    a.lsl(T1, T0, 16, sf=0)
+                    a.orr_i(T1, T1, 0xFFFF, sf=0)
+                    a.clz(T1, T1, sf=0)
+            self._store(ins, dst, T1)
+            a.cmp(T0, 0)
+            a.cset(T2, "eq", sf=0)            # CF = (src == 0)
+            a.cmp(T1, 0)                      # ZF = (result == 0)
+            self._set_cf(T2)
+            self._maybe_mkflags(ins)
+            return
+        # popcnt: pure-GPR 64-bit SWAR Hamming weight (T0 is zero-extended from sz)
+        a.lsr(T1, T0, 1)
+        a.and_i(T1, T1, 0x5555555555555555)
+        a.sub_r(T0, T0, T1)
+        a.and_i(T1, T0, 0x3333333333333333)
+        a.lsr(T2, T0, 2)
+        a.and_i(T2, T2, 0x3333333333333333)
+        a.add_r(T0, T1, T2)
+        a.lsr(T1, T0, 4)
+        a.add_r(T0, T0, T1)
+        a.and_i(T0, T0, 0x0F0F0F0F0F0F0F0F)
+        a.li(T2, 0x0101010101010101)
+        a.mul(T0, T0, T2)
+        a.lsr(T0, T0, 56)
+        self._store(ins, dst, T0)
+        a.tst_r(T0, T0)                       # ZF = (src == 0), N=C=V=0
+        self._maybe_mkflags(ins)
+
     # -- string ops --------------------------------------------------------------
     def _emit_str(self, ins):
         a = self.asm
@@ -3055,34 +3344,44 @@ class FunctionTranslator:
         sz = ins.strsize or 8
         if ins.rep == "f2" and m not in ("scas", "cmps"):
             raise UnhandledInsn(ins, "repne on non-compare string op")
-        if m in ("movs", "stos"):
+        if m in ("movs", "stos", "lods"):
             self._emit_movs_stos(ins, sz)
         elif m in ("scas", "cmps"):
             self._emit_scas_cmps(ins, sz)
         else:
             raise UnhandledInsn(ins, m)
 
+    def _str_step(self, sz, dst_reg):
+        """Compute signed pointer step (+sz when DF=0, -sz when DF=1) without touching NZCV."""
+        a = self.asm
+        a.ldr(T3, CTX_REG, CTX_DF, size=4)
+        a.movz(dst_reg, sz, 0)
+        a.sub_r(dst_reg, dst_reg, T3, sf=1, shift=0, imm6=sz.bit_length())
+
     def _emit_movs_stos(self, ins, sz):
         a = self.asm
         rsi, rdi, rcx = GMAP[6], GMAP[7], GMAP[1]
-        if ins.mnem == "movs":
-            load_src, store_dst = rsi, rdi
-        else:
-            load_src, store_dst = None, rdi
+        m = ins.mnem
         rep = ins.rep == "f3"
         top = self._skip_lbl()
         done = self._skip_lbl()
         if rep:
             a.cbz(rcx, done)
+        self._str_step(sz, T2)
         a.label(top)
-        if ins.mnem == "movs":
-            a.ldr(T0, load_src, 0, size=sz)
-            a.add(load_src, load_src, sz)
+        if m == "movs":
+            a.ldr(T0, rsi, 0, size=sz)
+            a.add_r(rsi, rsi, T2)
+            a.str(T0, rdi, 0, size=sz)
+            a.add_r(rdi, rdi, T2)
+        elif m == "stos":
+            self._load(ins, ("r", 0, sz), T0)
+            a.str(T0, rdi, 0, size=sz)
+            a.add_r(rdi, rdi, T2)
         else:
-            op = ("r", 0, sz)
-            self._load(ins, op, T0)
-        a.str(T0, store_dst, 0, size=sz)
-        a.add(store_dst, store_dst, sz)
+            a.ldr(T0, rsi, 0, size=sz)
+            a.add_r(rsi, rsi, T2)
+            self._store(ins, ("r", 0, sz), T0)
         if rep:
             a.sub(rcx, rcx, 1)
             a.cbnz(rcx, top)
@@ -3096,31 +3395,44 @@ class FunctionTranslator:
         done = self._skip_lbl()
         if rep:
             a.cbz(rcx, done)
+        self._str_step(sz, T2)
+        if rep:
             a.label(top)
         if ins.mnem == "scas":
             a.ldr(T0, rdi, 0, size=sz)
-            a.add(rdi, rdi, sz)
+            a.add_r(rdi, rdi, T2)
             a.mov(T1, GMAP[0], sf=0 if sz < 8 else 1)
-            if sz < 8:
+            if sz < 4:
                 sh = 32 - sz * 8
                 a.lsl(T0, T0, sh, sf=0)
                 a.lsl(T1, T1, sh, sf=0)
-            a.subs_r(31, T1, T0, 0 if sz < 8 else 1)
+            a.subs_r(T3, T1, T0, 0 if sz < 8 else 1)
         else:
             a.ldr(T0, rsi, 0, size=sz)
-            a.add(rsi, rsi, sz)
+            a.add_r(rsi, rsi, T2)
             a.ldr(T1, rdi, 0, size=sz)
-            a.add(rdi, rdi, sz)
-            if sz < 8:
+            a.add_r(rdi, rdi, T2)
+            if sz < 4:
                 sh = 32 - sz * 8
                 a.lsl(T0, T0, sh, sf=0)
                 a.lsl(T1, T1, sh, sf=0)
-            a.subs_r(31, T0, T1, 0 if sz < 8 else 1)
+            a.subs_r(T3, T0, T1, 0 if sz < 8 else 1)
         if rep:
+            done_flags = self._skip_lbl()
             a.sub(rcx, rcx, 1)
-            a.cbz(rcx, done)
+            a.cbz(rcx, done_flags)
             a.bcond("eq" if rep == "f3" else "ne", top)
+            a.label(done_flags)
+            if sz < 4:
+                a.lsr(T3, T3, 32 - sz * 8, sf=0)
+            self._stash_res(ins, T3)
+            self._maybe_mkflags(ins)
             a.label(done)
+        else:
+            if sz < 4:
+                a.lsr(T3, T3, 32 - sz * 8, sf=0)
+            self._stash_res(ins, T3)
+            self._maybe_mkflags(ins)
 
     # -- control flow ------------------------------------------------------------
     def _emit_branch(self, ins):
@@ -3209,6 +3521,8 @@ class FunctionTranslator:
             self._emit_shift(ins)
         elif k == "mul":
             self._emit_mul(ins)
+        elif k == "bt":
+            self._emit_bt(ins)
         elif k == "str":
             self._emit_str(ins)
         elif k == "cc":
@@ -3228,9 +3542,10 @@ class FunctionTranslator:
             g = GMAP[ins.ops[0][1]]
             self.asm.rev(g, g, 1 if sz == 8 else 0)
         elif m == "cld":
-            pass
+            self.asm.str(31, CTX_REG, CTX_DF, size=4)
         elif m == "std":
-            raise UnhandledInsn(ins, "std/DF=1")
+            self.asm.movz(T0, 1, 0, sf=0)
+            self.asm.str(T0, CTX_REG, CTX_DF, size=4)
         elif k == "nop":
             pass
         elif m == "xlat":
@@ -3533,6 +3848,31 @@ def build_test_elf(code, guest_va, rw_base=0x700000, rx_base=0x400000):
 
 KERNEL_BASE = 0x40080000          # qemu-system virt -kernel load address
 KERNEL_RW = 0x47000000            # scratch RAM: ctx @ +0, guest stack @ +0x8000
+KERNEL_TTB = 0x10000              # offset in the RW window of the level-1 translation table (one 4 KiB page)
+
+
+def _emit_identity_mmu(s, rw_base, rx_base):
+    """Turn the EL1 MMU on with an identity map of the 1 GiB blocks holding the image and the RW window.
+
+    With the MMU off every data access is Device memory, where an unaligned access is an alignment
+    fault. x86 code reads and writes unaligned everywhere, so the guest needs Normal memory. The table
+    page sits in RAM qemu zeroes at reset; only the block entries in use are written.
+    """
+    ttb = rw_base + KERNEL_TTB
+    s.li(0, ttb)
+    for gib in sorted({rx_base >> 30, rw_base >> 30}):
+        # 1 GiB block: AF, inner shareable, EL1 read/write, executable, MAIR attribute 0
+        s.li(1, (gib << 30) | 0x701)
+        s.str(1, 0, gib * 8, size=8)
+    s.li(1, 0xFF)                          # MAIR attribute 0: Normal, write-back cacheable
+    s.emit(0xD518A201)                     # msr mair_el1, x1
+    s.li(1, 0x200803519)                   # T0SZ=25 (39-bit VA, level-1 start), 4 KiB granule, 40-bit PA, EPD1
+    s.emit(0xD5182041)                     # msr tcr_el1, x1
+    s.emit(0xD5182000)                     # msr ttbr0_el1, x0
+    s.emit(0xD5033FDF)                     # isb
+    s.li(1, 0x30D01805)                    # RES1 bits | I | C | M; A (alignment check) stays clear
+    s.emit(0xD5181001)                     # msr sctlr_el1, x1
+    s.emit(0xD5033FDF)                     # isb
 
 
 def build_test_kernel(code, guest_va, rw_base=KERNEL_RW, rx_base=KERNEL_BASE):
@@ -3550,6 +3890,7 @@ def build_test_kernel(code, guest_va, rw_base=KERNEL_RW, rx_base=KERNEL_BASE):
 
     def stub_bytes(entry_va):
         s = Asm()
+        _emit_identity_mmu(s, rw_base, rx_base)
         s.li(CTX_REG, rw_base)
         s.li(GMAP[4], rw_base + 0x8000)
         s.str(31, GMAP[4], 0)              # guest stack top: sentinel ret -> pc 0

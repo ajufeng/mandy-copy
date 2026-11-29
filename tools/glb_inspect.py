@@ -108,6 +108,33 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _scene_report(gltf: dict, index: int, scene: dict) -> dict:
+    roots = []
+    issues = []
+    seen = set()
+    child_nodes = {
+        child
+        for parent in _array(gltf.get("nodes"))
+        if isinstance(parent, dict)
+        for child in _array(parent.get("children"))
+        if _entry(gltf, "nodes", child) is not None
+    }
+    if "nodes" in scene and not _array(scene["nodes"]):
+        issues.append("nodes must be a non-empty array when present")
+    for slot, ref in enumerate(_array(scene.get("nodes"))):
+        node = _entry(gltf, "nodes", ref)
+        roots.append({"node": _index(ref), "name": _text(node.get("name")) if node is not None else None})
+        if node is None:
+            issues.append(f"nodes[{slot}] does not reference a node")
+        elif ref in seen:
+            issues.append(f"nodes[{slot}] repeats root node {ref}")
+        else:
+            seen.add(ref)
+            if ref in child_nodes:
+                issues.append(f"nodes[{slot}] references child node {ref} as a scene root")
+    return {"index": index, "name": _text(scene.get("name")), "roots": roots, "issues": issues}
+
+
 def _reject_json_constant(value: str) -> None:
     raise GlbError(f"malformed JSON chunk: {value} is not a JSON number")
 
@@ -247,6 +274,32 @@ def _accessor_type(gltf: dict, index: object) -> str | None:
     return _text(accessor.get("type")) if accessor is not None else None
 
 
+def _morph_target_count(gltf: dict, node: dict) -> int:
+    mesh = _object(_entry(gltf, "meshes", node.get("mesh")))
+    for primitive in _array(mesh.get("primitives")):
+        targets = _array(_object(primitive).get("targets"))
+        if targets:
+            return len(targets)
+    return 0
+
+
+def _check_output_count(sampler: dict, issues: list[str], *, target_count: int = 1,
+                        channel_index: int | None = None) -> None:
+    keys, values = sampler["input_count"], sampler["output_count"]
+    if keys is None or values is None:
+        return
+    interpolation = sampler["interpolation"]
+    expected = keys * target_count * (3 if interpolation == "CUBICSPLINE" else 1)
+    if values != expected:
+        label = f"sampler[{sampler['index']}]"
+        detail = ""
+        if channel_index is not None:
+            label = f"channel[{channel_index}] {label}"
+            detail = f" (expected {expected} for {target_count} morph targets)"
+        issues.append(f"{label} has {values} output values for {keys} keys "
+                      f"with {interpolation} interpolation{detail}")
+
+
 def _animation_report(gltf: dict, index: int, animation: dict) -> dict:
     """Summarize an animation and flag references that cannot be resolved."""
     issues: list[str] = []
@@ -289,13 +342,6 @@ def _animation_report(gltf: dict, index: int, animation: dict) -> dict:
             issues.append(f"sampler[{sampler_index}] input accessor type is {input_type}, expected SCALAR")
         if output_accessor is None:
             issues.append(f"sampler[{sampler_index}] output accessor is missing")
-        if input_count is not None and output_count is not None:
-            expected = input_count * 3 if interpolation == "CUBICSPLINE" else input_count
-            if output_count != expected:
-                issues.append(
-                    f"sampler[{sampler_index}] has {output_count} output values for {input_count} "
-                    f"keys with {interpolation} interpolation"
-                )
         if interpolation is not None and interpolation not in ("LINEAR", "STEP", "CUBICSPLINE"):
             issues.append(f"sampler[{sampler_index}] has unknown interpolation {interpolation!r}")
         samplers.append({
@@ -309,6 +355,9 @@ def _animation_report(gltf: dict, index: int, animation: dict) -> dict:
             "interpolation": interpolation,
             "duration": duration,
         })
+        # Packed scalar weights get their width from the channel's target mesh.
+        if output_type != "SCALAR":
+            _check_output_count(samplers[-1], issues)
 
     channels: list[dict] = []
     paths: dict[str, int] = {}
@@ -347,6 +396,12 @@ def _animation_report(gltf: dict, index: int, animation: dict) -> dict:
                     f"channel[{channel_index}] path {path!r} expects {expected_type} output, "
                     f"got {output_type}"
                 )
+            elif path == "weights" and node is not None and output_type == "SCALAR":
+                target_count = _morph_target_count(gltf, node)
+                if target_count:
+                    _check_output_count(sampler, issues, target_count=target_count, channel_index=channel_index)
+                else:
+                    issues.append(f"channel[{channel_index}] path 'weights' has no morph targets on node {node_index}")
         channels.append({
             "index": channel_index,
             "sampler": sampler_index,
@@ -572,7 +627,7 @@ def build_report(glb: dict, file_bytes: int) -> dict:
     position_primitives = sum(1 for mesh in meshes for primitive in mesh["primitives"]
                               if primitive["position_accessor"] is not None)
     invalid_counts = {}
-    for key in ("meshes", "materials", "skins", "animations"):
+    for key in ("scenes", "meshes", "materials", "skins", "animations"):
         count = sum(1 for entry in _array(gltf.get(key)) if not isinstance(entry, dict))
         if count:
             invalid_counts[key] = count
@@ -593,6 +648,9 @@ def build_report(glb: dict, file_bytes: int) -> dict:
             "animations": _count(gltf, "animations"),
         },
         "chunks": glb["chunks"],
+        "default_scene": _index(gltf.get("scene")),
+        "scenes": [_scene_report(gltf, i, scene) for i, scene in enumerate(_array(gltf.get("scenes")))
+                   if isinstance(scene, dict)],
         "position_bbox": _merge_bbox(boxes),
         "position_bbox_complete": bool(boxes) and len(boxes) == position_primitives,
         "meshes": meshes,
@@ -600,6 +658,8 @@ def build_report(glb: dict, file_bytes: int) -> dict:
         "skins": skins,
         "animations": animations,
     }
+    if "scene" in gltf and _entry(gltf, "scenes", gltf["scene"]) is None:
+        report["scene_issue"] = "default scene does not reference a scene"
     if any(invalid_counts.values()):
         report["invalid_counts"] = invalid_counts
     if invalid_types:
@@ -650,6 +710,16 @@ def format_report(report: dict) -> str:
     suffix = (" (partial: some POSITION accessors have missing or invalid bounds)"
               if bbox is not None and not report["position_bbox_complete"] else "")
     lines.append(f"POSITION bbox: {_bbox_text(bbox)}{suffix}")
+
+    lines.append(f"scenes: default={_show(report['default_scene'])}")
+    if "scene_issue" in report:
+        lines.append(f"  issue: {report['scene_issue']}")
+    for scene in report["scenes"]:
+        lines.append(f"  [{scene['index']}] name={_show(scene['name'])}")
+        for root in scene["roots"]:
+            lines.append(f"    root node={_show(root['node'])} name={_show(root['name'])}")
+        for issue in scene["issues"]:
+            lines.append(f"    issue: {issue}")
 
     lines.append("meshes:")
     if not report["meshes"]:

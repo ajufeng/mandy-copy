@@ -1002,7 +1002,7 @@ class BcSimpleCalibrator:
             out.append(tuple(v / 4.0 for v in aq))
         return tuple(out)
 
-    def add_pool_chunk(self, lanes, nblocks, inv_lookup, chunk_rel_start, get_quads):
+    def add_pool_chunk(self, lanes, nblocks, inv_lookup, chunk_rel_start, get_quads, signed=False):
         """Accumulate sibling-mip observations for built-in history chains."""
         self.pool_chunks += 1
         eb = bcpack.BLOCK_BYTES[self.codec]
@@ -1275,7 +1275,7 @@ class Bc6hCalibrator:
                             self.ref_ix[ki][p][0] = nb2
                             self.ref_ix[ki][p][1] = nv2
 
-    def add_pool_chunk(self, lanes, nblocks, inv_lookup=None, chunk_rel_start=0, get_quads=None):
+    def add_pool_chunk(self, lanes, nblocks, inv_lookup=None, chunk_rel_start=0, get_quads=None, signed=False):
         """Accumulate algebraic constraints and optional sibling-mip HDR endpoint targets."""
         self.pool_chunks += 1
         l0, l1, l15 = lanes[0], lanes[1], lanes[15]
@@ -1398,14 +1398,15 @@ class Bc6hCalibrator:
             spread = max(max(p[c] for p in qpts) - min(p[c] for p in qpts) for c in range(3))
             wt = 4.0 if spread <= 512.0 else (2.0 if spread <= 2048.0 else 0.75)
             mean_rgb = tuple(sum(p[c] for p in qpts) / 4.0 for c in range(3))
+            lo_bound, hi_bound = (-32768.0, 32767.0) if signed else (0.0, 65535.0)
             for c in range(3):
                 if cur_w[c] is not None:
                     lst = self.w_obs.setdefault((ke, c), [])
                     if len(lst) < 64:
-                        lst.append((cur_w[c], mode, max(0.0, min(65535.0, mean_rgb[c])), wt))
+                        lst.append((cur_w[c], mode, max(lo_bound, min(hi_bound, mean_rgb[c])), wt, signed))
 
     @staticmethod
-    def _eval_w_ops(ops, mode, r0):
+    def _eval_w_ops(ops, mode, r0, signed=False):
         v = r0
         last_base = 16
         for base, dz in ops:
@@ -1414,7 +1415,9 @@ class Bc6hCalibrator:
             v = (((v >> sh) + dz) & m) << sh
             last_base = base
         d3d_w = bcpack._bc6h_stream_w(mode, v >> (16 - last_base))
-        return _bc6h_unquantize(d3d_w, last_base, signed=False)
+        if signed:
+            d3d_w = _sign_extend(d3d_w, last_base)
+        return _bc6h_unquantize(d3d_w, last_base, signed=signed)
 
     @classmethod
     def _fit_w(cls, obs_list):
@@ -1422,8 +1425,10 @@ class Bc6hCalibrator:
         cands = []
         for h in range(0, 65536, 1024):
             err = 0.0
-            for ops, mode, tgt, wt in obs_list:
-                d = abs(cls._eval_w_ops(ops, mode, h | 512) - tgt)
+            for obs in obs_list:
+                ops, mode, tgt, wt = obs[:4]
+                obs_signed = obs[4] if len(obs) > 4 else False
+                d = abs(cls._eval_w_ops(ops, mode, h | 512, signed=obs_signed) - tgt)
                 err += wt * (d if d < cap else cap)
             cands.append((err, h))
         cands.sort()
@@ -1437,8 +1442,10 @@ class Bc6hCalibrator:
                     if h in nxt:
                         continue
                     err = 0.0
-                    for ops, mode, tgt, wt in obs_list:
-                        d = abs(cls._eval_w_ops(ops, mode, h | mid) - tgt)
+                    for obs in obs_list:
+                        ops, mode, tgt, wt = obs[:4]
+                        obs_signed = obs[4] if len(obs) > 4 else False
+                        d = abs(cls._eval_w_ops(ops, mode, h | mid, signed=obs_signed) - tgt)
                         err += wt * (d if d < cap else cap)
                     nxt[h] = err
             top = sorted((e, h) for h, e in nxt.items())[:4]
@@ -1691,7 +1698,7 @@ class Bc7Calibrator:
                                 self.ref_ix[ki][16 + p][0] = nb2
                                 self.ref_ix[ki][16 + p][1] = nv2
 
-    def add_pool_chunk(self, lanes, nblocks, inv_lookup=None, chunk_rel_start=0, get_quads=None):
+    def add_pool_chunk(self, lanes, nblocks, inv_lookup=None, chunk_rel_start=0, get_quads=None, signed=False):
         """Accumulate BC7 anchor/p-bit constraints and optional sibling-mip RGBA endpoint fits."""
         self.pool_chunks += 1
         cfg = self.tab["config"]
@@ -2400,7 +2407,7 @@ def calibrate_from_pools(pools, calibrators, *, limit=0, max_blocks=256):
                             continue
                         raw = pool.data[src:src + packed]
                         lanes = decode_lanes_prefix(raw, cid, csize, nb * sym_per_blk)
-                        cal.add_pool_chunk(lanes, nb, inv_lookup, virt - mip_virt, get_quads)
+                        cal.add_pool_chunk(lanes, nb, inv_lookup, virt - mip_virt, get_quads, signed=signed)
                         seen_alg.add((src, packed, cid))
                         used_mixed = True
 
@@ -2441,11 +2448,26 @@ def validate_history_schema(history_path, codecs):
     """Validate history JSON schema for `codecs` and return aggregate coverage counts."""
     if not os.path.exists(history_path):
         raise CliError(f"history path not found: {history_path}")
+    return check_history_tables(history_path, codecs)
+
+
+def _value_rows(history, codec_key, marker_key, table):
+    """The entry indices that `table` of the `codec_key` section lists (a sparse table can leave entries out)."""
+    sec = _bptc._read_history_section(history, codec_key, marker_key)
+    return {i for i, _ in _bptc._iter_entries((sec or {}).get(table))}
+
+
+def check_history_tables(history, codecs):
+    """Check the `codecs` tables of `history` (a combined history dict, a JSON file or a directory) and return
+    aggregate coverage counts; raise ValueError on a table out of range. An entry with confirmed bits must also
+    list its values: the decoder would otherwise take the zeros it fills in as confirmed values."""
     summary = {}
     for cid in codecs:
         ckey = CODEC_KEYS[cid]
         if cid == 6:
-            eh, ih, ec, ic = _bptc.load_bc6h(history_path)
+            eh, ih, ec, ic, ep_cb, ix_cb = _bptc.load_bc6h(history, with_confirmed_bits=True)
+            ep_rows = _value_rows(history, "bc6h", "endpointHistory", "endpointHistory")
+            ix_rows = _value_rows(history, "bc6h", "endpointHistory", "indexHistory")
             for i in range(256):
                 if not 0 <= ec[i] <= 3:
                     raise ValueError(f"BC6H endpointClass[{i}]={ec[i]} outside 0..3")
@@ -2457,6 +2479,10 @@ def validate_history_schema(history_path, codecs):
                         raise ValueError(f"BC6H endpointHistory[{i}][{c}] out of bounds")
                 if any(not 0 <= p <= 15 for p in ih[i]):
                     raise ValueError(f"BC6H indexHistory[{i}] pixel out of 0..15")
+                if i not in ep_rows and any(v for ch in ep_cb[i] for v in ch):
+                    raise ValueError(f"BC6H endpointHistory[{i}] missing for confirmed bits")
+                if i not in ix_rows and any(ix_cb[i]):
+                    raise ValueError(f"BC6H indexHistory[{i}] missing for confirmed bits")
             summary[ckey] = {
                 "endpoint_confirmed": sum(1 for v in ec if v == 3),
                 "endpoint_provisional": sum(1 for v in ec if v == 1),
@@ -2468,7 +2494,9 @@ def validate_history_schema(history_path, codecs):
                 "index_unknown": sum(1 for v in ic if v == 0),
             }
         elif cid == 7:
-            tab = _bptc.load_bc7(history_path)
+            tab = _bptc.load_bc7(history)
+            ep_rows = _value_rows(history, "bc7", "historyEndpoints", "historyEndpoints")
+            ix_rows = _value_rows(history, "bc7", "historyEndpoints", "historyIndices")
             ep = tab["history_endpoints"]
             ep_b = tab["history_endpoint_bits"]
             ep_cb = tab["history_endpoint_confirmed_bits"]
@@ -2486,6 +2514,10 @@ def validate_history_schema(history_path, codecs):
                         raise ValueError(f"BC7 historyIndices[{i}][{j}] out of 0..15")
                     if not 0 <= ix_cb[i][j] <= ix_b[i][j] <= 4:
                         raise ValueError(f"BC7 index bit depth invalid at [{i}][{j}]")
+                if i not in ep_rows and any(ep_cb[i]):
+                    raise ValueError(f"BC7 historyEndpoints[{i}] missing for confirmed bits")
+                if i not in ix_rows and any(ix_cb[i]):
+                    raise ValueError(f"BC7 historyIndices[{i}] missing for confirmed bits")
             summary[ckey] = {
                 "endpoint_confirmed_slots": sum(1 for row in ep_cb for v in row if v > 0),
                 "endpoint_known_slots": sum(1 for row in ep_b for v in row if v > 0),
@@ -2494,7 +2526,7 @@ def validate_history_schema(history_path, codecs):
                 "index_known_slots": sum(1 for row in ix_b for v in row if v > 0),
             }
         else:
-            loaded = _bptc.load_bc_history(cid, history_path)
+            loaded = _bptc.load_bc_history(cid, history)
             if loaded is None:
                 summary[ckey] = {"present": False}
             else:

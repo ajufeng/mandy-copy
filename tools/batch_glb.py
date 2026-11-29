@@ -7,7 +7,7 @@ that cannot be read or decoded is left out of that model and reported (one
 line each, counted in the summary), never dropped silently; a model that
 fails to convert is named with its error. Exit status is 1 only when a
 model failed. A missing input folder or an output path that cannot be created
-exits 2.
+exits 2. If two OBJ names map to the same GLB, the batch exits 2 before writing any model.
 
 Usage:
     python -I tools/batch_glb.py <in_dir> <out_dir> [--jobs N] [--up z|y] [--textures <dir>]
@@ -24,8 +24,10 @@ import concurrent.futures
 import os
 import struct
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -123,19 +125,30 @@ def _load_png_bytes(tex_path: str, max_size: int = 0) -> tuple[bytes | None, str
     return None, "not a .png or .dds"
 
 
+class _TextureEntry:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.result: tuple[bytes | None, str] | None = None
+
+
 class TextureCache:
     """Thread-safe (bytes, reason) per texture path, so the batch decodes a broken DDS once even when two
     worker threads reach the same file at the same time (the pool runs one model per thread)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._entries: dict[str, tuple[bytes | None, str]] = {}
+        self._entries: dict[tuple[str, int], _TextureEntry] = {}
 
     def get_or_load(self, path: str, max_size: int = 0) -> tuple[bytes | None, str]:
+        key = (path, max_size)
         with self._lock:
-            if path not in self._entries:
-                self._entries[path] = _load_png_bytes(path, max_size=max_size)
-            return self._entries[path]
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = self._entries[key] = _TextureEntry()
+        with entry.lock:
+            if entry.result is None:
+                entry.result = _load_png_bytes(path, max_size=max_size)
+            return entry.result
 
 
 def convert_single(
@@ -194,6 +207,30 @@ def convert_single(
         return False, in_path, str(exc), dropped
 
 
+def _check_output_names(names: list[str], out_dir: str) -> None:
+    # os.replace publishes a directory entry. Probe similar stems on the destination
+    # volume so case-sensitive sources and case-insensitive outputs work together.
+    by_stem: dict[str, list[str]] = {}
+    for name in names:
+        stem = os.path.splitext(name)[0]
+        key = unicodedata.normalize("NFD", unicodedata.normalize("NFD", stem).upper().casefold())
+        by_stem.setdefault(key, []).append(name)
+    for group in by_stem.values():
+        if len(group) < 2:
+            continue
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".glb-name-") as probe:
+            written = []
+            for name in group:
+                path = os.path.join(probe, os.path.splitext(name)[0] + ".glb")
+                try:
+                    with open(path, "xb"):
+                        pass
+                except FileExistsError:
+                    previous = next(src for src, entry in written if os.path.samefile(entry, path))
+                    raise ValueError(f"{previous!r} and {name!r} map to the same GLB in {out_dir}") from None
+                written.append((name, path))
+
+
 def batch_convert(
     in_dir: str,
     out_dir: str,
@@ -210,10 +247,12 @@ def batch_convert(
         f for f in os.listdir(in_dir) if f.lower().endswith(".obj") and os.path.isfile(os.path.join(in_dir, f))
     ]
 
+    _check_output_names(obj_files, out_dir)
+
     tex_index = _build_texture_index(texture_dir)
     tex_cache = TextureCache()
 
-    tasks = [
+    tasks = (
         (
             os.path.join(in_dir, f),
             os.path.join(out_dir, os.path.splitext(f)[0] + ".glb"),
@@ -223,29 +262,43 @@ def batch_convert(
             tex_cache,
         )
         for f in obj_files
-    ]
+    )
 
-    total = len(tasks)
-    succeeded = 0
-    failed = 0
-    failures: list[tuple[str, str]] = []          # (model, error): counted and named
-    dropped_textures: list[tuple[str, str, str]] = []
-
+    total = len(obj_files)
+    failures = []
+    dropped_textures = []
+    reports = {}
     max_workers = jobs if jobs and jobs > 0 else (os.cpu_count() or 4)
-
+    remaining = enumerate(tasks)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for ok, path, err, dropped in executor.map(convert_single, tasks):
-            if ok:
-                succeeded += 1
-            else:
-                failed += 1
-                failures.append((path, err))
-            dropped_textures.extend((path, tex, why) for tex, why in dropped)
+        pending = {}
+        while True:
+            for _ in range(2 * max_workers - len(pending)):
+                item = next(remaining, None)
+                if item is None:
+                    break
+                index, task = item
+                pending[executor.submit(convert_single, task)] = index
+            if not pending:
+                break
+            ready, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in ready:
+                index = pending.pop(future)
+                ok, path, err, dropped = future.result()
+                if not ok or dropped:
+                    reports[index] = (ok, path, err, dropped)
+
+    # Workers finish out of order. Keep CLI diagnostics in input order.
+    for index in sorted(reports):
+        ok, path, err, dropped = reports[index]
+        if not ok:
+            failures.append((path, err))
+        dropped_textures.extend((path, tex, why) for tex, why in dropped)
 
     return {
         "total": total,
-        "succeeded": succeeded,
-        "failed": failed,
+        "succeeded": total - len(failures),
+        "failed": len(failures),
         "failures": failures,
         "dropped_textures": dropped_textures,
     }

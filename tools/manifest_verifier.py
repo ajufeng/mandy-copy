@@ -27,15 +27,18 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from typing import Callable, Optional, TextIO
 
+# -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_mode import published_mode  # noqa: E402
-from report_paths import same_report_path  # noqa: E402
+from report_paths import case_insensitive_volume, path_key, same_report_path  # noqa: E402
 
 CHUNK = 8 * 1024 * 1024
 DEFAULT_MANIFEST = os.path.join(os.path.dirname(__file__), "..", "reports", "manifest.json")
 CACHE_VERSION = 1
+SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
 # don't cache files written this recently, a write in the same timestamp tick wouldn't change the stamp
 # (FAT and some network shares only keep 2s times)
 RACY_WINDOW_NS = 3_000_000_000
@@ -159,11 +162,14 @@ def save_cache(path: str, entries: dict[str, dict]) -> None:
         ) as f:
             tmp = f.name
             json.dump({"version": CACHE_VERSION, "files": dict(sorted(entries.items()))}, f, indent=1)
-        if os.name != "nt":
-            os.chmod(tmp, published_mode(path))  # do not publish NamedTemporaryFile's private 0600 mode
+        os.chmod(tmp, published_mode(path))
         os.replace(tmp, path)
     except BaseException:
         if tmp is not None:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp)
             except OSError:
@@ -176,20 +182,26 @@ def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
     def scan_failed(error: OSError) -> None:
         raise error
 
+    def name_key(name: str, folding: bool) -> str:
+        name = os.path.normcase(name)
+        return unicodedata.normalize("NFD", name.casefold()) if folding else name
+
     excluded: dict[str, set[str]] = {}
     for path in (exclude,) if isinstance(exclude, str) else exclude or ():
         if path is None:
             continue
         directory, name = os.path.split(os.path.abspath(path))
-        excluded.setdefault(os.path.normcase(os.path.realpath(directory)), set()).add(os.path.normcase(name))
+        key = path_key(directory)
+        excluded.setdefault(key, set()).add(name_key(name, case_insensitive_volume(directory)))
 
     # os.walk otherwise treats missing or unreadable directories as empty.
     for root, _, files in os.walk(target_dir, onerror=scan_failed):
-        dir_exclusions = excluded.get(os.path.normcase(os.path.realpath(root)))
+        dir_exclusions = excluded.get(path_key(root))
+        folding = case_insensitive_volume(root) if dir_exclusions else False
         for name in sorted(files):
-            if dir_exclusions and os.path.normcase(name) in dir_exclusions:
-                continue
             abs_p = os.path.join(root, name)
+            if dir_exclusions and name_key(name, folding) in dir_exclusions:
+                continue
             rel_p = os.path.relpath(abs_p, target_dir).replace(os.sep, "/")
             yield rel_p, abs_p
 
@@ -203,6 +215,8 @@ def load_manifest(path: str) -> dict[str, dict]:
       {<rel_path>: {"size": <int>, "sha256": <str>}, ...}
     In a flat manifest, `created`, `title`, `version` and `note` are metadata unless
     their value is an explicit file object with a `sha256` field.
+    A flat entry named `files` needs a digest string or an object with an integer
+    `size` and a `sha256` string to distinguish it from the wrapper.
 
     Rejects repeated JSON keys and normalizes relative paths to forward
     slashes and hashes to lowercase hex.
@@ -235,9 +249,18 @@ def load_manifest(path: str) -> dict[str, dict]:
     if not isinstance(doc, dict):
         raise ManifestError(f"{path}: root must be a JSON object")
 
-    nested = "files" in doc
+    files_value = doc.get("files")
+    # A wrapped manifest can itself list files named `sha256` or `size`.
+    flat_files_entry = (
+        isinstance(files_value, str) and SHA256_HEX.fullmatch(files_value) is not None
+    ) or (
+        isinstance(files_value, dict)
+        and type(files_value.get("size")) is int
+        and isinstance(files_value.get("sha256"), str)
+    )
+    nested = "files" in doc and not flat_files_entry
     if nested:
-        raw_files = doc["files"]
+        raw_files = files_value
         if not isinstance(raw_files, dict):
             raise ManifestError(f"{path}: 'files' must be a JSON object")
     else:
@@ -262,7 +285,7 @@ def load_manifest(path: str) -> dict[str, dict]:
             size, digest = None, info
         else:
             raise ManifestError(f"{path}: entry {rel!r} must be an object or digest string")
-        if re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+        if SHA256_HEX.fullmatch(digest) is None:
             raise ManifestError(f"{path}: entry {rel!r} needs a SHA-256 digest of 64 hexadecimal characters")
         entries[rel] = {"size": size, "sha256": digest.lower()}
     return entries
