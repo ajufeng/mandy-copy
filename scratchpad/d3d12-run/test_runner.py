@@ -210,6 +210,40 @@ class RunnerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unattended option LEONIDA_AB", result.stderr)
 
+    def test_accepts_write_watch_guard_options(self):
+        cases = (
+            {"LEONIDA_LOG": "info"},
+            {"LEONIDA_PORT_GUARD": "1", "LEONIDA_PORT_GUARD_PLAN": "0"},
+            {"LEONIDA_PORT_GUARD": "0", "LEONIDA_PORT_GUARD_PLAN": "1"},
+        )
+        for options in cases:
+            with self.subTest(options=options):
+                self.options(options)
+                result = self.call_preflight()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.read("effective-options.json"), options)
+                self.assertEqual(self.read("space.json")["estimates"], [])
+
+    def test_rejects_invalid_write_watch_guard_options(self):
+        menu = self.source / "d3d12/leonida-settings.txt"
+        for option in ("LEONIDA_PORT_GUARD", "LEONIDA_PORT_GUARD_PLAN"):
+            cases = (
+                ({option: "2"}, "", f"Unattended option {option} needs 0 or 1"),
+                ({option: 1}, "", f"Unattended option {option} needs a nonempty string"),
+                ({}, f"{option}=2\n", f"Saved menu setting {option} needs 0 or 1"),
+                ({"LEONIDA_AB": f"30,{option}"}, "", "Unattended option LEONIDA_AB"),
+                ({"LEONIDA_AB": f"30,LEONIDA_STREAM_FRONT,{option}"}, "", "Unattended option LEONIDA_AB"),
+                ({}, f"LEONIDA_AB=30,{option}\n", "Saved menu setting LEONIDA_AB"),
+            )
+            for options, contents, error in cases:
+                with self.subTest(option=option, options=options, menu=contents):
+                    self.options(options)
+                    menu.write_text(contents, encoding="utf-8", newline="\n")
+                    result = self.call_preflight()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse((self.attempt / "space.json").exists())
+
     def test_validates_saved_renderer_experiment_options(self):
         self.options({"LEONIDA_LOG": "info"})
         menu = self.source / "d3d12/leonida-settings.txt"
