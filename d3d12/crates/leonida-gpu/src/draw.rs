@@ -1575,15 +1575,43 @@ impl<T> SweepState<T> {
     }
 }
 
-impl<T> Default for SweepState<T> {
-    fn default() -> Self {
-        static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::new(*INDEXED.get_or_init(|| crate::switch::on("LEONIDA_INDEX_HEAP_SPANS")))
+/// Choosing the heap backend is a one-time decision. A legacy A/B phase can
+/// change later, so the legacy path must own both phases of that experiment.
+fn indexed_sweep_allowed(
+    requested: bool,
+    legacy_in_ab: impl FnOnce() -> bool,
+    legacy_enabled: impl FnOnce() -> bool,
+) -> bool {
+    requested && !legacy_in_ab() && legacy_enabled()
+}
+
+fn sweep_spans_in_ab() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::ab::bit("LEONIDA_SWEEP_SPANS").is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
     }
 }
 
-/// Both paths emit the same span per live copy. Iteration order has never
-/// been part of this contract: the legacy snapshot is a hash table.
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::new(*INDEXED.get_or_init(|| {
+            indexed_sweep_allowed(
+                crate::switch::on("LEONIDA_INDEX_HEAP_SPANS"),
+                sweep_spans_in_ab,
+                sweep_spans,
+            )
+        }))
+    }
+}
+
+/// Both paths emit the same span per live copy at the same point in the
+/// deferred list. Ordering within this group is unspecified: the legacy
+/// snapshot is a hash table and a refresh reads source bytes into its own copy.
 enum SweepSnapshot<'a, T> {
     Legacy {
         spans: crate::host::ByCopy<Span<T>>,

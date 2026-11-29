@@ -48,6 +48,24 @@ fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
 }
 
 #[test]
+fn indexed_sweep_selector_preserves_legacy_overrides() {
+    use super::indexed_sweep_allowed;
+
+    let should_not_check = || panic!("disabled index must skip compatibility checks");
+    // An A/B script does not request the distinct fixed index scalar.
+    assert!(!indexed_sweep_allowed(
+        false,
+        should_not_check,
+        should_not_check
+    ));
+    assert!(indexed_sweep_allowed(true, || false, || true));
+    assert!(!indexed_sweep_allowed(true, || false, || false));
+
+    // Do not inspect the sampled phase of a legacy A/B experiment.
+    assert!(!indexed_sweep_allowed(true, || true, should_not_check));
+}
+
+#[test]
 fn indexed_sweep_matches_all_slots_during_rotations_and_recovery() {
     let copies: Vec<_> = (0..32).map(Arc::new).collect();
     let mut sweeps = [SweepState::new(false), SweepState::new(true)];
