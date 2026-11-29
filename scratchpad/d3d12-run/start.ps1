@@ -7,6 +7,7 @@ param(
     [string]$RunRoot = 'C:\Users\Dean\leonida-runs\d3d12',
     [string]$TempDir = 'D:\Leonida-d3d12-run\tmp',
     [string]$Python = 'C:\Python314\python.exe',
+    [ValidateRange(0, 2147483647)][int]$SystemCommitTargetGiB = 62,
     [switch]$PreflightOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +43,8 @@ try {
         cargo_target = Join-Path $runtime 'target'
         extra_paths = @($runtime, (Join-Path $RunRoot 'state\cache-2'))
         estimates = @()
+        # This host grew its C: pagefile by 15.5 GiB in one step to a 61.41 GiB commit limit.
+        system_commit_target_gib = $SystemCommitTargetGiB
     }
     foreach ($path in @($TempDir, $budget.cargo_target, "$dir\capture", "$dir\local", "$dir\profile\data")) {
         [IO.Directory]::CreateDirectory($path) | Out-Null

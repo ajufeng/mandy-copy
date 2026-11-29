@@ -28,6 +28,39 @@ class Volume:
     estimate: int = 0
 
 
+class _PerformanceInformation(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD),
+        ("commit_total", ctypes.c_size_t),
+        ("commit_limit", ctypes.c_size_t),
+        ("commit_peak", ctypes.c_size_t),
+        ("physical_total", ctypes.c_size_t),
+        ("physical_available", ctypes.c_size_t),
+        ("system_cache", ctypes.c_size_t),
+        ("kernel_total", ctypes.c_size_t),
+        ("kernel_paged", ctypes.c_size_t),
+        ("kernel_nonpaged", ctypes.c_size_t),
+        ("page_size", ctypes.c_size_t),
+        ("handle_count", wintypes.DWORD),
+        ("process_count", wintypes.DWORD),
+        ("thread_count", wintypes.DWORD),
+    ]
+
+
+def system_commit_limit_bytes():
+    if os.name != "nt":
+        raise CapacityError("The system commit target requires Windows.")
+    performance = _PerformanceInformation()
+    get_performance = ctypes.WinDLL("psapi", use_last_error=True).GetPerformanceInfo
+    get_performance.argtypes = (ctypes.POINTER(_PerformanceInformation), wintypes.DWORD)
+    get_performance.restype = wintypes.BOOL
+    if not get_performance(ctypes.byref(performance), ctypes.sizeof(performance)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not performance.commit_limit or not performance.page_size:
+        raise CapacityError("Windows reported an invalid system commit limit.")
+    return performance.commit_limit * performance.page_size
+
+
 def system_directory():
     if os.name != "nt":
         return Path("/")
@@ -97,11 +130,13 @@ def check_space(
     stop_system_gib=4,
     start_work_gib=8,
     stop_work_gib=4,
+    system_commit_target_gib=0,
 ):
     """Return a capacity message per volume, or raise CapacityError.
 
     Estimate bytes are additional space reserved at preflight. The same volume
     uses the highest applicable floor plus the sum of its startup estimates.
+    A system commit target reserves only the remaining gap on the system volume.
     """
     estimates = tuple(estimates)
     for label, count in (
@@ -109,6 +144,7 @@ def check_space(
         ("system runtime floor", stop_system_gib),
         ("work startup floor", start_work_gib),
         ("work runtime floor", stop_work_gib),
+        ("system commit target", system_commit_target_gib),
         ("output estimate", estimate_bytes),
         *((f"estimate for {path}", count) for path, count in estimates),
     ):
@@ -118,8 +154,18 @@ def check_space(
     system_floor = (stop_system_gib if runtime else start_system_gib) * GIB
     work_floor = (stop_work_gib if runtime else start_work_gib) * GIB
     replay_bytes = FULL_REPLAY_BYTES if full_replay else 0
+    system_role = "system/pagefile"
+    system_estimate = 0
+    if not runtime and system_commit_target_gib:
+        try:
+            commit_limit = system_commit_limit_bytes()
+        except (OSError, CapacityError) as error:
+            raise CapacityError(f"Cannot verify Windows system commit capacity: {error}") from error
+        system_estimate = max(0, system_commit_target_gib * GIB - commit_limit)
+        if system_estimate:
+            system_role += f" with {system_estimate / GIB:.2f} GiB pagefile growth reserve"
     locations = [
-        ("system/pagefile", system if system is not None else system_directory(), system_floor, 0),
+        (system_role, system if system is not None else system_directory(), system_floor, system_estimate),
         ("output", output, work_floor, estimate_bytes + replay_bytes),
         ("temporary files", temp, work_floor, 0),
         ("Cargo target", cargo_target, work_floor, 0),
@@ -179,6 +225,10 @@ def main(argv=None):
     parser.add_argument("--stop-system-gib", type=int, default=4)
     parser.add_argument("--start-work-gib", type=int, default=8)
     parser.add_argument("--stop-work-gib", type=int, default=4)
+    parser.add_argument(
+        "--system-commit-target-gib", type=int, default=0,
+        help="reserve unprovisioned Windows commit capacity on the system volume at preflight",
+    )
     options = vars(parser.parse_args(argv))
     try:
         options["estimates"] = [(path, int(count)) for path, count in options.pop("estimate")]

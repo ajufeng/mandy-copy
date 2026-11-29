@@ -87,6 +87,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(Path(budget["cargo_target"]), self.source / "d3d12/target")
         self.assertIn(str(output), budget["extra_paths"])
         self.assertEqual(budget["estimates"], [[str(output), 12 * 1024 ** 3]])
+        self.assertEqual(budget["system_commit_target_gib"], 62)
         self.assertFalse((self.attempt / "pid.txt").exists())
 
     def test_rejects_an_unbudgeted_saved_menu_path(self):

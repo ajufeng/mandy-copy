@@ -48,6 +48,41 @@ class CapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(space_guard.CapacityError, r"system volume .*requires 8.00 GiB"):
             space_guard.check_space(**self.options)
 
+    def test_unprovisioned_commit_blocks_startup_on_the_system_volume(self):
+        gib = space_guard.GIB
+        self.free["system"] = 23 * gib
+        with patch.object(space_guard, "system_commit_limit_bytes", return_value=46 * gib):
+            with self.assertRaisesRegex(space_guard.CapacityError, r"16.00 GiB pagefile growth reserve.*requires 24.00 GiB"):
+                space_guard.check_space(**self.options, system_commit_target_gib=62)
+
+    def test_provisioned_commit_is_not_charged_again(self):
+        gib = space_guard.GIB
+        self.free["system"] = 8 * gib
+        with patch.object(space_guard, "system_commit_limit_bytes", return_value=62 * gib):
+            statuses = space_guard.check_space(**self.options, system_commit_target_gib=62)
+        self.assertIn("requires 8.00 GiB", statuses[0])
+        self.assertNotIn("growth reserve", statuses[0])
+
+    def test_pagefile_growth_and_replay_estimates_add_on_a_shared_volume(self):
+        gib = space_guard.GIB
+        self.volumes["output"] = self.volumes["system"]
+        self.free["temp"] = 50 * gib
+        with patch.object(space_guard, "system_commit_limit_bytes", return_value=46 * gib):
+            statuses = space_guard.check_space(
+                **self.options, start_work_gib=10, full_replay=True, system_commit_target_gib=62,
+            )
+        self.assertIn("pagefile growth reserve, output, Cargo target", statuses[0])
+        self.assertIn("requires 38.00 GiB", statuses[0])
+        self.assertIn("requires 10.00 GiB", statuses[1])
+
+    def test_commit_measurement_is_required_only_for_opted_in_startup(self):
+        with patch.object(space_guard, "system_commit_limit_bytes", side_effect=OSError("fixture")) as limit:
+            space_guard.check_space(**self.options)
+            space_guard.check_space(**self.options, runtime=True, system_commit_target_gib=62)
+            limit.assert_not_called()
+            with self.assertRaisesRegex(space_guard.CapacityError, "Cannot verify Windows system commit capacity"):
+                space_guard.check_space(**self.options, system_commit_target_gib=62)
+
     def test_runtime_reserve_blocks_below_floor_and_allows_exact_floor(self):
         gib = space_guard.GIB
         self.free.update(system=5 * gib, output=4 * gib)
