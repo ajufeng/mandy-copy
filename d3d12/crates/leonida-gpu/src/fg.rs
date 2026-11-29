@@ -14,6 +14,12 @@
 //!   (leonida-loader's `hooks.rs`). The title's own temporal upscaler hands nothing over: with it
 //!   no frame is tagged and none is generated.
 //! - [`present_start`] / [`present_end`] around the proxy's `Present`.
+//! - [`before_target_draw`] (from `crate::draw`; `LEONIDA_FG_HUDLESS`, on, `0` off): the picture without the
+//!   interface. On Series X the title presents one plane with its interface drawn into it; just before the draw
+//!   that lays the interface on, the plane is copied into a texture of ours, and the present after the list's
+//!   submission tags that copy `kBufferTypeHUDLessColor`, so that the interface no longer ghosts and smears in
+//!   the generated frames ("The picture without the interface" below). Ported from trustno1-coder/VIctory-NVIDIA
+//!   (GPL-3.0-or-later; its `streamline.rs`: `INTERFACE_COMPOSITE`, `before_target_draw`, `hudless_for`).
 //! - With `LEONIDA_FG_MARKERS=1`, Reflex's frames at the title's own events ([`frame_begins`],
 //!   [`title_submits`], [`title_presents`]): its sleep where the title begins a frame, not after
 //!   our present on the submitting thread (see "Reflex frames" below).
@@ -24,7 +30,7 @@
 //! Reflex frame the title's present took): the upscale of a frame is recorded before its present.
 
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -845,8 +851,10 @@ fn constants(l: &Latest) -> sl::Constants {
 
 /// Right before the proxy's `Present` of the title's present number `frame`: generation on
 /// (once), and for a frame the upscale ran in, its constants and its depth and motion vectors
-/// (valid until this present: the next frame's lists come after it on the queue).
-pub(crate) fn present_start(frame: u64) {
+/// (valid until this present: the next frame's lists come after it on the queue), with the copy
+/// of the picture without the interface ([`before_target_draw`]) of `presented`, the host texture
+/// presented when it is one plane (`None`: two planes composed).
+pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     let Some(fg) = state() else { return };
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let count = FRAME.load(Ordering::Relaxed);
@@ -881,6 +889,9 @@ pub(crate) fn present_start(frame: u64) {
             }
         }
     }
+    // The picture without the interface: looked for in the draws from now on while frames are
+    // generated, and the copy that belongs to this present.
+    let hudless = hudless_at_present(s.set.is_some_and(|want| want > 0), presented);
     // With `LEONIDA_FG_MARKERS=1`: the Reflex frame the title's present took, whose simulation
     // and submission markers were sent on the title's threads; its token is made and read under
     // the token lock from here to its PresentStart. Before: the present count, and every marker here.
@@ -954,8 +965,29 @@ pub(crate) fn present_start(frame: u64) {
                 let place = PICTURE.lock().unwrap_or_else(|e| e.into_inner()).map(|[left, top, width, height]| sl::Extent { top, left, width, height });
                 tags.push(sl::ResourceTag::new(std::ptr::null_mut(), sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, place));
             }
-            // SAFETY: live resources (their host copies are held through the call), in the
-            // states they will be in at the present; no list needed for eValidUntilPresent.
+            // The picture without the interface where the title draws it into the one plane it
+            // presents: our copy of that plane, the presented picture's size and format, always a
+            // copy's destination. Without one (none was made for this present) an older one is not
+            // left standing for this frame.
+            const COPY_DEST: u32 = 0x400;
+            let mut hudless_res = hudless.as_ref().map(|h| sl::Resource::d3d12_tex2d(h.texture.as_raw(), COPY_DEST));
+            if let (Some(res), Some(h)) = (hudless_res.as_mut(), hudless.as_ref()) {
+                let [width, height] = h.size;
+                let whole = Some(sl::Extent { top: 0, left: 0, width, height });
+                tags.push(sl::ResourceTag::new(res, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, whole));
+                hud(H::Tagged);
+                if !HUD_EVER_TAGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(index, width, height, "frame generation: the picture without the interface is tagged (kBufferTypeHUDLessColor; first present)");
+                }
+            } else if hudless_wanted() {
+                hud(H::Missing);
+                if HUD_EVER_TAGGED.load(Ordering::Relaxed) {
+                    tags.push(sl::ResourceTag::null(sl::kBufferTypeHUDLessColor));
+                }
+            }
+            // SAFETY: live resources (their host copies are held through the call; our copy of the
+            // picture without the interface by `hudless`), in the states they will be in at the
+            // present; no list needed for eValidUntilPresent.
             let t = unsafe { fg.sl.set_tag_for_frame(token, &VIEWPORT, &tags, std::ptr::null_mut()) };
             if (!r.is_ok() || !t.is_ok()) && s.told < 5 {
                 s.told += 1;
@@ -989,6 +1021,9 @@ pub(crate) fn present_end(frame: u64) {
     }
     if index % 300 == 0 && reflex_on() {
         log_reflex_report(fg);
+    }
+    if index % 300 == 0 {
+        log_hudless(index);
     }
     let tagged = PRESENT_TAGGED.swap(false, Ordering::Relaxed);
     // For the frame-rate texts: frames shown per rendered one, as Streamline says of the last
@@ -1041,5 +1076,552 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// Whether Streamline is presenting (the presenter's swap chain is its proxy).
 pub(crate) fn active() -> bool {
     state().is_some()
+}
+
+// ---- The picture without the interface ----------------------------------------------------------
+//
+// Frame generation makes its frames from the picture the swap chain shows, interface and all. Given
+// the same picture without the interface as well (`kBufferTypeHUDLessColor`: the back buffer's size,
+// format and post-processing, no interface), it tells the interface apart and keeps it out of what it
+// moves, and the interface stops ghosting and smearing in the generated frames. On Series X the title
+// presents one plane (here 2560x1440, DXGI format 28: "presents: one plane") and lays its interface
+// onto it with one draw of its own, one triangle of [`INTERFACE_COMPOSITE`]. So:
+// - [`present_start`]: the host textures the title presents are noted ([`PRESENTED_TEXTURES`]; it has
+//   two, in turn), and whether frames are generated now ([`hudless_wanted`]).
+// - [`before_target_draw`], from `crate::draw` before a draw into one of those textures alone (no
+//   depth): if the draw is the interface composite, the texture as it is now is copied into one of two
+//   textures of ours (they take turns, [`slot`]), in the draw's list, in front of the draw; one copy a
+//   list, and the list is marked with the copy's number (`HostList::mark_hudless`).
+// - [`hudless_submitted`], from `crate::host` when that list is submitted.
+// - [`present_start`]: the first copy of the presented texture submitted since its last present is
+//   tagged, valid until the present, in the state it is always in (a copy's destination).
+// While frame generation is off nothing is looked at, copied or made: the draws ask one atomic. Ported
+// from trustno1-coder/VIctory-NVIDIA (GPL-3.0-or-later): its `streamline.rs` `INTERFACE_COMPOSITE`,
+// `before_target_draw`, `hudless_texture`, `hudless_submitted`, `hudless_for` and the bookkeeping
+// `HUD_PENDING` / `HUD_SUBMITTED`; its `draw.rs` `before_shown_target`.
+
+/// `LEONIDA_FG_HUDLESS` (on; `0` off): the picture without the interface is copied and tagged.
+fn hudless_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os("LEONIDA_FG_HUDLESS").as_deref()))
+}
+
+/// A switch that is on unless it says `0`.
+fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
+}
+
+/// Draws are looked at for the interface composite: Streamline started, frames are generated now and
+/// [`hudless_switch`] is on. Set at each present ([`present_start`]).
+static HUDLESS_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether draws into a presented texture are looked at ([`before_target_draw`]): one load.
+#[inline]
+pub(crate) fn hudless_wanted() -> bool {
+    HUDLESS_ON.load(Ordering::Relaxed)
+}
+
+/// The title's interface composite where the interface is no plane of the present (Series X): one
+/// triangle, one instance, that blends the interface over the frame, the frame's last draw into the
+/// texture it presents. Its vertex and pixel shaders (`crate::pipeline::Shader::hash`), bound from frame
+/// 3 on in Leonida's 1440p runs; the fork names the same pipeline in its frame listings of 2026-11-26.
+const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
+
+/// Whether a draw of a pipeline with shaders `hashes` is the interface composite: `triangle` (three
+/// vertices, one instance) and every shader of [`INTERFACE_COMPOSITE`] among them.
+fn is_interface_composite(triangle: bool, hashes: &[&str]) -> bool {
+    triangle && INTERFACE_COMPOSITE.iter().all(|hash| hashes.contains(hash))
+}
+
+/// The host textures of the last presents, by address (the title presents two in turn): only draws
+/// into one of them are looked at.
+struct PresentedTextures {
+    at: [AtomicUsize; 4],
+    next: AtomicUsize,
+}
+
+impl PresentedTextures {
+    const fn new() -> Self {
+        Self { at: [const { AtomicUsize::new(0) }; 4], next: AtomicUsize::new(0) }
+    }
+
+    fn note(&self, texture: usize) {
+        if texture != 0 && !self.has(texture) {
+            let at = self.next.fetch_add(1, Ordering::Relaxed) % self.at.len();
+            self.at[at].store(texture, Ordering::Relaxed);
+        }
+    }
+
+    fn has(&self, texture: usize) -> bool {
+        texture != 0 && self.at.iter().any(|t| t.load(Ordering::Relaxed) == texture)
+    }
+}
+
+static PRESENTED_TEXTURES: PresentedTextures = PresentedTextures::new();
+
+/// Which of our two textures copy `id` goes to: they take turns, so that the next frame's copy is not
+/// made into the one a present still reads.
+fn slot(id: u64) -> usize {
+    (id % 2) as usize
+}
+
+/// A copy of a presented texture taken in front of the interface composite: its number, the host
+/// texture copied (its address) and the copy.
+struct Copied<T> {
+    id: u64,
+    target: usize,
+    copy: T,
+}
+
+/// What a present finds of the copies of its texture ([`HudCopies::presented`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Taken<T> {
+    /// The first copy submitted since the texture's last present.
+    Copy(T),
+    /// There was one, but a copy submitted after it went into the same texture of ours.
+    Overwritten,
+    Nothing,
+}
+
+/// Pending copies this many numbers older than the newest are let go: their lists were not submitted.
+const PENDING_KEPT: u64 = 16;
+/// Submitted copies kept at most (copies of a texture that is not presented go first).
+const SUBMITTED_KEPT: usize = 8;
+
+/// The copies recorded into lists not submitted yet, and those submitted and not presented yet, in
+/// submission order.
+struct HudCopies<T> {
+    pending: Vec<Copied<T>>,
+    submitted: Vec<Copied<T>>,
+}
+
+impl<T> HudCopies<T> {
+    const fn new() -> Self {
+        Self { pending: Vec::new(), submitted: Vec::new() }
+    }
+
+    /// Copy `id` of host texture `target` was recorded into a list.
+    fn recorded(&mut self, id: u64, target: usize, copy: T) {
+        self.pending.retain(|c| id.saturating_sub(c.id) < PENDING_KEPT);
+        self.pending.push(Copied { id, target, copy });
+    }
+
+    /// The list that recorded copy `id` was submitted.
+    fn submitted(&mut self, id: u64) {
+        let Some(at) = self.pending.iter().position(|c| c.id == id) else { return };
+        let copied = self.pending.swap_remove(at);
+        if self.submitted.len() >= SUBMITTED_KEPT {
+            self.submitted.remove(0);
+        }
+        self.submitted.push(copied);
+    }
+
+    /// Host texture `target` is presented: the first copy of it submitted since its last present, unless
+    /// a copy submitted after that one (of any texture: all of them run before the present) went into
+    /// the same texture of ours. Every copy of `target` is let go.
+    fn presented(&mut self, target: usize) -> Taken<T> {
+        let taken = match self.submitted.iter().position(|c| c.target == target) {
+            None => Taken::Nothing,
+            Some(at) => {
+                let into = slot(self.submitted[at].id);
+                if self.submitted[at + 1..].iter().any(|c| slot(c.id) == into) {
+                    Taken::Overwritten
+                } else {
+                    Taken::Copy(self.submitted.remove(at).copy)
+                }
+            }
+        };
+        self.submitted.retain(|c| c.target != target);
+        taken
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.submitted.clear();
+    }
+}
+
+/// A copy of ours and its size.
+struct Held {
+    texture: ID3D12Resource,
+    size: [u32; 2],
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Held {}
+
+static COPIES: Mutex<HudCopies<Held>> = Mutex::new(HudCopies::new());
+static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The two textures the copies go to, with the size and format they were made for, and the two
+/// before them (another size or format): kept until the next change, as presents and lists not run
+/// yet may still read them.
+struct HudTextures {
+    size: [u32; 2],
+    format: i32,
+    textures: [ID3D12Resource; 2],
+    _before: Option<[ID3D12Resource; 2]>,
+}
+
+// SAFETY: as for `Held`.
+unsafe impl Send for HudTextures {}
+
+static HUD_TEXTURES: Mutex<Option<HudTextures>> = Mutex::new(None);
+
+/// A tag of the picture without the interface was set at some present: from then on a present without
+/// a copy removes it (a null tag), so that no older copy stands for its frame.
+static HUD_EVER_TAGGED: AtomicBool = AtomicBool::new(false);
+
+/// The counters of the line about the picture without the interface ([`log_hudless`]).
+#[derive(Clone, Copy)]
+enum H {
+    /// Copies recorded in front of the interface composite.
+    Copies,
+    /// Presents tagged with one.
+    Tagged,
+    /// Presents with frame generation's tags that had none.
+    Missing,
+    /// Presents whose copy was overwritten by a later one before it ([`Taken::Overwritten`]).
+    Overwritten,
+    /// Interface composite draws into a presented texture.
+    Composites,
+    /// Of them, those after a copy in their list (one copy a list).
+    Again,
+    /// Draws of other pipelines into a presented texture.
+    Others,
+}
+const HUD_COUNTERS: usize = H::Others as usize + 1;
+static HUD: [AtomicU64; HUD_COUNTERS] = [const { AtomicU64::new(0) }; HUD_COUNTERS];
+
+fn hud(h: H) {
+    HUD[h as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Before a draw of `pipeline` into title texture `target` alone (no depth), while frames are generated
+/// ([`hudless_wanted`]): if `target`'s host texture is one the title presents and the draw is the
+/// interface composite (`triangle`: one triangle, one instance), the texture as it is now, the frame
+/// without its interface, is copied into a texture of ours, recorded into `list` in front of the draw.
+/// The draw's own preparation makes the target a render target again. Other pipelines that draw into a
+/// presented texture are named in the log once each: one that drew an interface before the composite
+/// would leave it in the copy.
+pub(crate) fn before_target_draw(
+    list: &crate::host::HostList,
+    target: crate::object::This,
+    pipeline: &crate::pipeline::host::HostPipeline,
+    triangle: bool,
+) {
+    let Some(texture) = crate::resource::host_resource(target) else { return };
+    let shown = texture.as_raw() as usize;
+    if !PRESENTED_TEXTURES.has(shown) {
+        return;
+    }
+    let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+    if !is_interface_composite(triangle, &hashes) {
+        hud(H::Others);
+        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let key = std::ptr::from_ref(pipeline) as usize;
+        let mut seen = lock(&SEEN);
+        if !seen.contains(&key) && seen.len() < 24 {
+            seen.push(key);
+            tracing::info!(
+                pipeline = %pipeline.name,
+                state = %pipeline.state,
+                triangle,
+                after_the_copy_in_its_list = list.hudless() != 0,
+                "frame generation: this pipeline draws into a texture the title presents (an interface drawn by it before the interface composite would be in the picture without the interface)"
+            );
+        }
+        return;
+    }
+    hud(H::Composites);
+    if list.hudless() != 0 {
+        hud(H::Again);
+        return;
+    }
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some((copy, size)) = hudless_texture(texture, id) else { return };
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::ensure_state(list, target, COPY_SOURCE);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "frame generation: the picture without the interface copied".into());
+    // SAFETY: an open list; the source is a copy's source in it from here on, ours always a copy's
+    // destination; the same size, one level, formats of one family (`hudless_texture`).
+    unsafe { list.list.CopyResource(&copy, texture) };
+    list.keep(&copy);
+    lock(&COPIES).recorded(id, shown, Held { texture: copy, size });
+    list.mark_hudless(id);
+    hud(H::Copies);
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            ?size,
+            pipeline = %pipeline.name,
+            "frame generation: the picture without the interface is copied in front of the title's interface composite (first time)"
+        );
+    }
+}
+
+/// The texture of ours copy `id` goes to, made like `target` (in the swap chain's format of its family)
+/// the first time and when its size or format changes, with its size; `None` if `target` is no plain 2D
+/// texture of a format that is presented.
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, [u32; 2])> {
+    // SAFETY: a live texture.
+    let desc = unsafe { target.GetDesc() };
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1;
+    let Some(format) = crate::host::swap_format(desc.Format).filter(|_| plain) else {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                format = desc.Format.0,
+                levels = desc.MipLevels,
+                layers = desc.DepthOrArraySize,
+                samples = desc.SampleDesc.Count,
+                "frame generation: the presented texture cannot be copied for the picture without the interface; none is tagged"
+            );
+        }
+        return None;
+    };
+    let size = [desc.Width as u32, desc.Height];
+    let mut textures = lock(&HUD_TEXTURES);
+    if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        let device = &crate::host::host()?.device;
+        match (hud_texture(device, size, format), hud_texture(device, size, format)) {
+            (Ok(a), Ok(b)) => {
+                tracing::info!(
+                    ?size,
+                    format = format.0,
+                    "frame generation: two textures made for the picture without the interface (LEONIDA_FG_HUDLESS=0: none)"
+                );
+                let before = textures.take().map(|t| t.textures);
+                *textures = Some(HudTextures { size, format: format.0, textures: [a, b], _before: before });
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                static TOLD: AtomicBool = AtomicBool::new(false);
+                if !TOLD.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "frame generation: no texture for the picture without the interface; none is tagged");
+                }
+                return None;
+            }
+        }
+    }
+    textures.as_ref().map(|t| (t.textures[slot(id)].clone(), size))
+}
+
+/// A texture of `size` and `format` on the card, a copy's destination for good.
+fn hud_texture(device: &ID3D12Device, size: [u32; 2], format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)? };
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    #[cfg(feature = "diagnostics")]
+    crate::census::made(&made, "textures of the picture without the interface (frame generation)");
+    Ok(made)
+}
+
+/// A host list that recorded copy `id` of the picture without the interface is submitted (in
+/// submission order, before the present that follows it).
+pub(crate) fn hudless_submitted(id: u64) {
+    lock(&COPIES).submitted(id);
+}
+
+/// At each present, from [`present_start`] with `generating` (frames are generated now): whether draws
+/// are looked at from now on, the texture presented noted (`presented`: the one plane, `None` when two
+/// are composed), and the copy that belongs to this present, if any.
+fn hudless_at_present(generating: bool, presented: Option<&ID3D12Resource>) -> Option<Held> {
+    let on = generating && hudless_switch();
+    let was = HUDLESS_ON.swap(on, Ordering::Relaxed);
+    if on && !was {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "frame generation: the picture without the interface is copied where the title lays its interface on and tagged for the generated frames (LEONIDA_FG_HUDLESS=0: not)"
+            );
+        }
+    }
+    if !on {
+        if was {
+            // Generation went off: nothing older stands for a frame when it comes on again. (The
+            // textures stay: a present before may still be read on the card.)
+            lock(&COPIES).clear();
+        }
+        return None;
+    }
+    let texture = presented?.as_raw() as usize;
+    PRESENTED_TEXTURES.note(texture);
+    match lock(&COPIES).presented(texture) {
+        Taken::Copy(held) => Some(held),
+        Taken::Overwritten => {
+            hud(H::Overwritten);
+            None
+        }
+        Taken::Nothing => None,
+    }
+}
+
+/// Every 300 presents while the picture without the interface is wanted: what was copied and tagged.
+fn log_hudless(index: u32) {
+    if !hudless_switch() {
+        return;
+    }
+    let [copies, tagged, missing, overwritten, composites, again, others] = std::array::from_fn(|i| HUD[i].swap(0, Ordering::Relaxed));
+    if !hudless_wanted() && copies + tagged + missing + composites + others == 0 {
+        return;
+    }
+    tracing::info!(
+        index,
+        copies,
+        tagged,
+        missing,
+        overwritten,
+        composites,
+        again,
+        others,
+        "frame generation, the picture without the interface since the last line: copies in front of the interface composite, presents tagged with one, presents with tags that had none, copies overwritten before their present; interface composite draws into a presented texture (again: after a copy in their list), draws of other pipelines into one"
+    );
+}
+
+#[cfg(test)]
+mod hudless_tests {
+    use super::{HudCopies, INTERFACE_COMPOSITE, PresentedTextures, Taken, is_interface_composite, slot, switch_on};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn hudless_the_interface_composite_is_one_triangle_of_both_shaders() {
+        let [vertex, pixel] = INTERFACE_COMPOSITE;
+        assert!(is_interface_composite(true, &[vertex, pixel]));
+        assert!(is_interface_composite(true, &[pixel, vertex]));
+        // Not as three vertices and one instance (an indexed draw, instances, more vertices).
+        assert!(!is_interface_composite(false, &[vertex, pixel]));
+        // Not with one of the two shaders alone, nor with others.
+        assert!(!is_interface_composite(true, &[vertex]));
+        assert!(!is_interface_composite(true, &[pixel, "0123456789abcdef"]));
+        assert!(!is_interface_composite(true, &[]));
+    }
+
+    #[test]
+    fn hudless_switch_is_on_unless_zero() {
+        assert!(switch_on(None));
+        assert!(switch_on(Some(OsStr::new("1"))));
+        assert!(switch_on(Some(OsStr::new(""))));
+        assert!(!switch_on(Some(OsStr::new("0"))));
+        assert!(!switch_on(Some(OsStr::new(" 0 "))));
+    }
+
+    #[test]
+    fn hudless_presented_textures_are_the_last_four() {
+        let presented = PresentedTextures::new();
+        assert!(!presented.has(0));
+        assert!(!presented.has(0xa000));
+        // The title's two, in turn: noted once each.
+        for _ in 0..3 {
+            presented.note(0xa000);
+            presented.note(0xb000);
+        }
+        assert!(presented.has(0xa000) && presented.has(0xb000));
+        presented.note(0);
+        assert!(!presented.has(0));
+        // Four others (a resize): the first two are gone.
+        for t in [0xc000, 0xd000, 0xe000, 0xf000] {
+            presented.note(t);
+        }
+        assert!(!presented.has(0xa000) && !presented.has(0xb000));
+        assert!(presented.has(0xc000) && presented.has(0xf000));
+    }
+
+    #[test]
+    fn hudless_copies_take_turns() {
+        assert_eq!(slot(1), 1);
+        assert_eq!(slot(2), 0);
+        assert_eq!(slot(3), 1);
+        assert_ne!(slot(41), slot(42));
+    }
+
+    #[test]
+    fn hudless_a_present_takes_the_first_copy_submitted_since_its_last() {
+        let (a, b) = (0xa000, 0xb000);
+        let mut copies = HudCopies::new();
+        // Recorded, not submitted: nothing for the present.
+        copies.recorded(1, a, "frame 1");
+        assert_eq!(copies.presented(a), Taken::Nothing);
+        // Its list submitted after that present: the next present of the texture takes it.
+        copies.submitted(1);
+        assert_eq!(copies.presented(b), Taken::Nothing);
+        assert_eq!(copies.presented(a), Taken::Copy("frame 1"));
+        assert_eq!(copies.presented(a), Taken::Nothing);
+        // Lists submitted in another order than recorded; a number submitted twice or never recorded.
+        copies.recorded(2, b, "frame 2");
+        copies.recorded(3, a, "frame 3");
+        copies.submitted(3);
+        copies.submitted(2);
+        copies.submitted(2);
+        copies.submitted(99);
+        assert_eq!(copies.presented(b), Taken::Copy("frame 2"));
+        assert_eq!(copies.presented(a), Taken::Copy("frame 3"));
+        // Two copies of one texture before its present (two lists with the composite): the first,
+        // and the other is let go with it.
+        copies.recorded(4, a, "first");
+        copies.recorded(5, a, "second");
+        copies.submitted(4);
+        copies.submitted(5);
+        assert_eq!(copies.presented(a), Taken::Copy("first"));
+        assert_eq!(copies.presented(a), Taken::Nothing);
+    }
+
+    #[test]
+    fn hudless_a_copy_made_over_before_its_present_is_not_tagged() {
+        let a = 0xa000;
+        let mut copies = HudCopies::new();
+        // Three copies before the present: the third went into the first one's texture.
+        for id in [6, 7, 8] {
+            copies.recorded(id, a, id);
+            copies.submitted(id);
+        }
+        assert_eq!(slot(6), slot(8));
+        assert_eq!(copies.presented(a), Taken::Overwritten);
+        assert_eq!(copies.presented(a), Taken::Nothing);
+    }
+
+    #[test]
+    fn hudless_old_copies_are_let_go() {
+        let (a, b) = (0xa000, 0xb000);
+        let mut copies = HudCopies::new();
+        // A list never submitted: its copy is let go 16 numbers later.
+        copies.recorded(1, a, 1);
+        copies.recorded(17, b, 17);
+        copies.submitted(1);
+        assert_eq!(copies.presented(a), Taken::Nothing);
+        assert_eq!(copies.pending.len(), 1);
+        // Copies of a texture never presented: no more than eight are kept.
+        let mut copies = HudCopies::new();
+        for id in 1..=20u64 {
+            copies.recorded(id, b, id);
+            copies.submitted(id);
+        }
+        assert_eq!(copies.submitted.len(), 8);
+        assert!(copies.pending.is_empty());
+        copies.clear();
+        assert!(copies.submitted.is_empty());
+    }
 }
 

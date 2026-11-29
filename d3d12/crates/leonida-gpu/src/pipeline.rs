@@ -410,6 +410,12 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("LEONIDA_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the title's pipeline `this` is a graphics pipeline (it has a graphics state).
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.graphics.is_some()
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
