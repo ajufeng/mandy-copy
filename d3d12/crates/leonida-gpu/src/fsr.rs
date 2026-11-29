@@ -925,4 +925,82 @@ mod tests {
         assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM), FG_DEPTH_INVERTED);
         assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
     }
+
+    /// Exercises the signed native FSR swap chain without a title or frame-generation inputs.
+    #[test]
+    #[ignore = "requires an AMD GPU and signed AMD DLLs in LEONIDA_FIDELITYFX_DIR"]
+    fn signed_fsr_swap_chain_presents_on_amd() {
+        const CHILD: &str = "LEONIDA_TEST_FSR_SWAP_CHAIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture", "fsr::tests::signed_fsr_swap_chain_presents_on_amd"])
+                .env(CHILD, "1")
+                .env("LEONIDA_FSR_FRAMEGEN", "1")
+                .env_remove("LEONIDA_FRAME_GEN")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+            print!("{stdout}");
+            return;
+        }
+
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+
+        assert!(std::env::var_os("LEONIDA_FIDELITYFX_DIR").is_some_and(|folder| !folder.is_empty()));
+        assert!(!live_swap_chain());
+        let want = std::env::var("LEONIDA_TEST_FSR_ADAPTER").unwrap_or_else(|_| "AMD Radeon RX 6800".into());
+        // SAFETY: uses a device on the matched adapter and a hidden test window owned by this thread.
+        unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter = (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .find(|adapter| {
+                    let Ok(desc) = adapter.GetDesc1() else { return false };
+                    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    desc.VendorId == 0x1002 && String::from_utf16_lossy(&desc.Description[..len]).eq_ignore_ascii_case(&want)
+                })
+                .unwrap_or_else(|| panic!("no AMD DXGI adapter named {want:?}"));
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE, w!("STATIC"), w!("FSR swap chain test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 640, 360, None, None, None, None,
+            ).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 640,
+                Height: 360,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let chain = swap_chain(&factory, &queue, hwnd, &desc);
+            assert!(FFX.get().is_some(), "the production loader rejected the DLLs in {}", dir().display());
+            let chain = chain.expect("FidelityFX did not create a swap chain");
+            assert!(live_swap_chain());
+            for _ in 0..2 {
+                let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex()).unwrap();
+                let resource = back.GetDesc();
+                assert_eq!((resource.Width, resource.Height, resource.Format), (640, 360, desc.Format));
+                drop(back);
+                let status = chain.Present(0, DXGI_PRESENT(0));
+                status.ok().expect("Present on the FidelityFX swap chain");
+                println!("{want}: Present returned {status:?}");
+            }
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            drop(chain);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 }
