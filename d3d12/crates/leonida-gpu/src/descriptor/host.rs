@@ -3540,17 +3540,30 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
-        // SAFETY: a slot of our heap, and one of this thread's heap.
+        // SAFETY: the destination is in our heap and the source is CPU-only.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse = *REUSE.get_or_init(|| crate::switch::on("LEONIDA_NULL_VIEW_SOURCE"));
+        self.make_null_using(index, reuse);
+    }
+
+    fn make_null_using(&self, index: u32, reuse: bool) {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if reuse
+                && staged(false, 0).is_some()
+                && let Some(source) = canonical_null_source()
+            {
+                self.copy_from(index, source);
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
@@ -5911,6 +5924,10 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    create_null_view(&host.device, at);
+}
+
+fn create_null_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -5924,10 +5941,43 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
 }
+
+/// One immutable source for `LEONIDA_NULL_VIEW_SOURCE=1`, on the process's
+/// host device. No allocation until a staged canonical 2D null is requested.
+fn canonical_null_source() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct Source {
+        start: D3D12_CPU_DESCRIPTOR_HANDLE,
+        _heap: ID3D12DescriptorHeap,
+    }
+    static SOURCE: std::sync::OnceLock<Option<Source>> = std::sync::OnceLock::new();
+    SOURCE
+        .get_or_init(|| {
+            let device = &host()?.device;
+            // SAFETY: plain allocation and query of a CPU-only, single-slot heap.
+            let (heap, start) = unsafe {
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                    .ok()?;
+                let start = heap.GetCPUDescriptorHandleForHeapStart();
+                (heap, start)
+            };
+            create_null_view(device, start);
+            Some(Source { start, _heap: heap })
+        })
+        .as_ref()
+        .map(|source| source.start)
+}
+
+#[cfg(test)]
+mod null_source_tests;
 
 #[cfg(test)]
 mod tests {
