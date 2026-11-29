@@ -1,3 +1,50 @@
-//! Dedicated presentation worker, 3-slot timeline mailbox compose ring,
-//! Wayland-only (Linux) / Win32 (Windows) / headless surface hosts,
-//! clock-model frame pacer, and HDR10/SDR multi-plane composer.
+//! `vk-present`: Dedicated presentation worker, 3-slot timeline mailbox compose ring,
+//! Wayland-only (Linux) / Win32 (Windows) / headless surface hosts, clock-model frame
+//! pacer, and 1-2 plane HDR10/SDR composer (Plan v5 §3.8–§3.9 & v4.1 Triage §1.9).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(unused_must_use)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+pub mod compose_spv;
+pub mod composer;
+pub mod error;
+pub mod mailbox;
+pub mod pacer;
+pub mod surface;
+pub mod swapchain;
+pub mod worker;
+
+pub use compose_spv::COMPOSE_SHADER_SPV;
+pub use composer::{
+    COMPOSE_FLAG_GAMMA22_INPUT, COMPOSE_FLAG_HDR10_INPUT, COMPOSE_FLAG_LINEAR_INPUT,
+    COMPOSE_FLAG_OPAQUE, COMPOSE_FLAG_POINT, COMPOSE_FLAG_SRGB_VIEW, COMPOSE_FLAG_STRAIGHT_ALPHA,
+    ComposeParams, ComposePushConstants, PlaneDesc, PresentComposer, ReadbackBuffer, ScalingMode,
+    TexelRect, TransferFunction, build_compose_push_constants, compute_dest_rect, is_srgb_format,
+    nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
+};
+pub use error::PresentError;
+pub use mailbox::{
+    AcquireComposeOutcome, AcquiredComposeSlot, COMPOSE_SLOT_COUNT, COMPOSE_SLOT_FORMAT,
+    ComposeRing, ComposeSlotImage, DrainRecoveryReason, MailboxStateMachine, MailboxStats,
+    PoppedPresentSlot, SlotMeta, SlotState,
+};
+pub use pacer::{
+    Clock, FRAME_PACING_WINDOW, FrameEventKind, FramePacer, FramePacingSummary, FrameStatMask,
+    FrameStatistic, FrameTokenSource, FrameWaitFlags, FrameWaitOutcome, INFINITE_TIMEOUT_MS,
+    ManualClock, NO_DEADLINE_US, PacerInner, PacerStatus, PresentSync, PresentTiming,
+    PresentWaitStats, SteadyClock, TokenIssue, decide_present_sync, scan_percent,
+};
+#[cfg(target_os = "linux")]
+pub use surface::WaylandSurfaceHost;
+#[cfg(windows)]
+pub use surface::Win32SurfaceHost;
+pub use surface::{
+    CapturedFrame, HeadlessSurfaceHost, SurfaceColorSpace, SurfaceEvent, SurfaceExtent,
+    SurfaceHost,
+};
+pub use swapchain::{
+    AcquiredTarget, SimulatedWsiFault, SwapchainConfig, SwapchainManager, SwapchainState,
+    SwapchainStats, bytes_per_pixel,
+};
+pub use worker::{PresentHandle, PresentWorker, PresentWorkerConfig, PresentWorkerStats};
