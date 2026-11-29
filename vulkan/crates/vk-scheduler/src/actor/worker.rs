@@ -1,14 +1,19 @@
 //! Single-owner Level 0 scheduler actor event loop, adaptive gate pumping,
-//! device-loss & panic poisoning, and deadlock-free shutdown drain.
+//! non-blocking handoff to per-physical-`VkQueue` owner threads, device-loss & panic
+//! poisoning, and 4-stage graceful teardown.
+//!
+//! Invariant: this module makes **ZERO** `vkQueueSubmit2` / `vkQueueBindSparse` calls and
+//! NEVER blocks on `SubmitGate` or driver locks.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use ash::vk;
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use smallvec::SmallVec;
 use vk_backend::QueueRole;
-use vk_memory::{MAX_QUEUES, PhysFrameId, SubmitCreditPermit};
+use vk_memory::MAX_QUEUES;
 
 use crate::error::SchedulerError;
 use crate::gates::{FenceId, GateEngine, GateOpKind, GateResolution, ValueMemory, WriteValueSpec};
@@ -17,99 +22,19 @@ use crate::timeline::{
     ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, QueueTicket, WaitSet, queue_role_index,
 };
 
-use super::backend::ActorBackend;
+use super::backend::{ActorBackend, PlannedSparse};
+use super::msg::{QueuedInner, QueuedPayload, ReplyTx, SchedulerMsg, reply_error_for_msg};
+use super::queue_owner::{OwnerJob, OwnerJobDone, OwnerJobKind, OwnerJobResult, QueueOwnerPool};
 use super::{
     DeferredPageMappingOp, DispatchOutcome, LIFECYCLE_DEVICE_LOST, SchedulerStats, SharedState,
     SubmitWork,
 };
 
-pub(super) type ReplyTx<T> = Sender<Result<T, SchedulerError>>;
-
-pub(super) struct QueuedPayload {
-    pub(super) reply: ReplyTx<DispatchOutcome>,
-    pub(super) inner: QueuedInner,
-}
-
-pub(super) enum QueuedInner {
-    Work(Box<SubmitWork>),
-    DeferredMapping(DeferredPageMappingOp),
-    FenceOp,
-}
-
-pub(super) struct RecordedSegmentItem {
-    pub(super) work: Box<SubmitWork>,
-    pub(super) reply: ReplyTx<DispatchOutcome>,
-}
-
-pub(super) enum SchedulerMsg {
-    SubmitWork {
-        role: QueueRole,
-        work: Box<SubmitWork>,
-        permit: Option<SubmitCreditPermit>,
-        reply: ReplyTx<DispatchOutcome>,
-    },
-    SubmitRecordedList {
-        role: QueueRole,
-        segments: SmallVec<[RecordedSegmentItem; 2]>,
-        permit: Option<SubmitCreditPermit>,
-    },
-    SubmitSparse {
-        batch: Box<SparseBatch>,
-        permit: Option<SubmitCreditPermit>,
-        reply: ReplyTx<DispatchOutcome>,
-    },
-    DeferredPageMapping {
-        role: QueueRole,
-        op: DeferredPageMappingOp,
-        permit: Option<SubmitCreditPermit>,
-        reply: ReplyTx<DispatchOutcome>,
-    },
-    FenceWait {
-        role: QueueRole,
-        fence_id: FenceId,
-        value: u64,
-        permit: Option<SubmitCreditPermit>,
-        reply: ReplyTx<DispatchOutcome>,
-    },
-    FenceSignal {
-        role: QueueRole,
-        fence_id: FenceId,
-        value: u64,
-        reply: ReplyTx<DispatchOutcome>,
-    },
-    RegisterFence {
-        fence_id: FenceId,
-        initial_value: u64,
-    },
-    FenceCpuSignal {
-        fence_id: FenceId,
-        value: u64,
-    },
-    NotifyPresent {
-        queued: bool,
-    },
-    WakePump,
-    QueryStats {
-        reply: ReplyTx<SchedulerStats>,
-    },
-    BackingRecycleTicket {
-        frames: SmallVec<[PhysFrameId; 8]>,
-        reply: ReplyTx<QueueTicket>,
-    },
-    MockCompleteQueue {
-        role: QueueRole,
-        completed_val: u64,
-    },
-    InjectDeviceLost {
-        detail: String,
-    },
-    GenuineDeviceLost {
-        detail: String,
-    },
-    Shutdown,
-}
-
 pub(super) struct SchedulerActor {
+    /// Declared BEFORE `backend` so Rust drop order guarantees all physical queue-owner
+    /// threads join BEFORE `TimelinePool`, `ZeroPage`, and `VulkanDevice` drop even on
+    /// unexpected unwind.
+    pub(super) owners: QueueOwnerPool,
     pub(super) backend: ActorBackend,
     pub(super) gates: GateEngine<QueuedPayload>,
     pub(super) value_memory: Arc<dyn ValueMemory>,
@@ -119,6 +44,8 @@ pub(super) struct SchedulerActor {
     pub(super) total_work_submits: u64,
     pub(super) total_sparse_submits: u64,
     pub(super) last_known_completed: [u64; QUEUE_ROLE_COUNT],
+    pub(super) max_waited_by_other_queue: [u64; QUEUE_ROLE_COUNT],
+    pub(super) max_relayed_ticket: [u64; QUEUE_ROLE_COUNT],
     pub(super) genuine_device_lost: bool,
     pub(super) exiting: bool,
 }
@@ -134,9 +61,8 @@ impl SchedulerActor {
         let mut poll_interval = poll_min;
 
         while !self.exiting {
-            // Park cleanly in `rx.recv()` after `DeviceLost` (avoids 2 kHz spin).
             let should_poll = !self.is_device_lost()
-                && (self.gates.has_held_gates() || self.has_unretired_gpu_work());
+                && (self.gates.has_held_gates() || self.has_unretired_submitted_gpu_work());
             let msg = if should_poll {
                 match self.rx.recv_timeout(poll_interval) {
                     Ok(m) => {
@@ -180,6 +106,7 @@ impl SchedulerActor {
             }
 
             if !self.exiting && !self.is_device_lost() {
+                self.owners.flush_all_backlogs(&self.shared);
                 self.poll_completions_and_pump();
             }
         }
@@ -187,9 +114,7 @@ impl SchedulerActor {
         self.finish_teardown();
     }
 
-    /// Invoked by `catch_unwind` if `run()` panics unexpectedly (e.g. a panicking user callback).
-    /// Immediately poisons `SharedState`, `SubmitCredits`, and all Console Fence Slot 12 words
-    /// (`u64::MAX`), fails all pending waiters, and runs safe Vulkan teardown.
+    /// Invoked by `catch_unwind` if `run()` panics unexpectedly.
     pub(super) fn poison_on_panic(&mut self, panic_msg: String) {
         tracing::error!(%panic_msg, "vk-scheduler: actor thread panicked; poisoning device state");
         self.shared.mark_device_lost(panic_msg, None);
@@ -197,6 +122,11 @@ impl SchedulerActor {
         self.finish_teardown();
     }
 
+    /// 4-stage teardown order:
+    /// 1. Drain L0 actor (gates + owner backlogs + inbox).
+    /// 2. Flush & join all physical queue-owner threads (closing bounded handoff channels).
+    /// 3. Drain any final `OwnerJobDone` completions left in `self.rx`.
+    /// 4. Detach caller `TimelinePool` + `device.wait_idle()` before semaphores/`ZeroPage` drop.
     fn finish_teardown(&mut self) {
         let terminal_err = if self.is_device_lost() {
             self.shared.make_device_lost_error()
@@ -204,10 +134,74 @@ impl SchedulerActor {
             SchedulerError::Shutdown
         };
         self.fail_all_pending(&terminal_err);
-        // Detach caller-visible TimelinePool handle BEFORE waiting idle and destroying semaphores.
+        self.owners.shutdown_and_join(&terminal_err);
+
+        let post_join_err = if self.is_device_lost() {
+            self.shared.make_device_lost_error()
+        } else {
+            SchedulerError::Shutdown
+        };
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                SchedulerMsg::OwnerJobDone(done) => {
+                    self.deliver_final_owner_done(done, &post_join_err);
+                }
+                other => {
+                    reply_error_for_msg(other, self.clone_terminal_error(&post_join_err));
+                }
+            }
+        }
+
         self.shared.clear_timelines();
         self.backend
             .drain_for_drop(self.shutdown_wait_timeout, self.genuine_device_lost);
+    }
+
+    fn deliver_final_owner_done(&mut self, done: OwnerJobDone, err_template: &SchedulerError) {
+        match done.result {
+            OwnerJobResult::WorkOk {
+                ticket,
+                waited_on,
+                resolution,
+                ..
+            }
+            | OwnerJobResult::SparseOk {
+                ticket,
+                waited_on,
+                resolution,
+            } => {
+                let _ = done.reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on,
+                }));
+            }
+            OwnerJobResult::CallbackOk {
+                resolution,
+                waited_on,
+            } => {
+                let ticket = QueueTicket::new(
+                    QueueRole::SparseBind,
+                    self.backend.last_submitted_array()[queue_role_index(QueueRole::SparseBind)],
+                );
+                let _ = done.reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on,
+                }));
+            }
+            OwnerJobResult::Failed { err, .. } => {
+                if err.is_device_lost() {
+                    self.genuine_device_lost = true;
+                }
+                let out_err = if err.is_device_lost() || err_template.is_device_lost() {
+                    self.shared.make_device_lost_error()
+                } else {
+                    err
+                };
+                let _ = done.reply.send(Err(out_err));
+            }
+        }
     }
 
     #[inline]
@@ -215,9 +209,19 @@ impl SchedulerActor {
         self.shared.lifecycle.load(Ordering::Acquire) == LIFECYCLE_DEVICE_LOST
     }
 
-    fn has_unretired_gpu_work(&self) -> bool {
+    fn has_unretired_submitted_gpu_work(&self) -> bool {
         let submitted = self.backend.last_submitted_array();
         (0..QUEUE_ROLE_COUNT).any(|i| self.last_known_completed[i] < submitted[i])
+    }
+
+    fn record_cross_queue_waits(&mut self, consumer_role: QueueRole, waits: &WaitSet) {
+        for entry in waits.iter() {
+            if entry.ticket.role != consumer_role {
+                let idx = queue_role_index(entry.ticket.role);
+                self.max_waited_by_other_queue[idx] =
+                    self.max_waited_by_other_queue[idx].max(entry.ticket.value);
+            }
+        }
     }
 
     fn handle_message(&mut self, msg: SchedulerMsg) {
@@ -227,7 +231,6 @@ impl SchedulerActor {
                 return;
             }
             SchedulerMsg::InjectDeviceLost { detail } => {
-                // Simulated device loss: do NOT call vkGetDeviceFaultInfoEXT on a non-lost VkDevice!
                 self.trigger_device_lost(detail, false);
                 return;
             }
@@ -235,12 +238,20 @@ impl SchedulerActor {
                 self.trigger_device_lost(detail, true);
                 return;
             }
+            SchedulerMsg::OwnerPanicked { owner_idx, detail } => {
+                tracing::error!(owner_idx, %detail, "vk-scheduler: handling owner-thread panic");
+                self.trigger_device_lost(detail, false);
+                return;
+            }
+            SchedulerMsg::OwnerJobDone(done) => {
+                self.handle_owner_job_done(done);
+                return;
+            }
             _ => {}
         }
 
         if self.is_device_lost() {
-            let err = self.shared.make_device_lost_error();
-            Self::reply_error_for_msg(msg, err);
+            reply_error_for_msg(msg, self.shared.make_device_lost_error());
             return;
         }
 
@@ -251,8 +262,6 @@ impl SchedulerActor {
                 permit,
                 reply,
             } => {
-                // Release MPSC channel permit on dequeue into L0 GateEngine (plan §3.3 Step 5),
-                // preventing held gates on one queue from starving cross-queue unblocking writes.
                 drop(permit);
                 let gate = work.entry_gate;
                 let writes = work.writes.clone();
@@ -296,26 +305,12 @@ impl SchedulerActor {
                 reply,
             } => {
                 drop(permit);
-                // Drain any previously enqueued ungated SubmitWork in this batch BEFORE sparse bind
-                // so FrameQueueUseTable records prior readers/writers (4-step protocol Step 1).
                 self.poll_completions_and_pump();
                 if self.is_device_lost() {
                     let _ = reply.send(Err(self.shared.make_device_lost_error()));
                     return;
                 }
-                // SAFETY: Caller of `SchedulerHandle::submit_sparse` upheld raw handle validity.
-                let res = unsafe { self.backend.submit_sparse(&batch) };
-                match res {
-                    Ok((ticket, waited_on)) => {
-                        self.total_sparse_submits += 1;
-                        let _ = reply.send(Ok(DispatchOutcome {
-                            ticket,
-                            resolution: GateResolution::Ungated,
-                            waited_on,
-                        }));
-                    }
-                    Err(err) => self.reply_or_poison(reply, err),
-                }
+                self.dispatch_sparse_batch(&batch, GateResolution::Ungated, reply);
             }
             SchedulerMsg::DeferredPageMapping {
                 role,
@@ -384,8 +379,11 @@ impl SchedulerActor {
             SchedulerMsg::NotifyPresent { queued } => {
                 self.gates.set_present_queued(queued);
             }
-            SchedulerMsg::WakePump => {}
+            SchedulerMsg::WakePump => {
+                self.owners.flush_all_backlogs(&self.shared);
+            }
             SchedulerMsg::QueryStats { reply } => {
+                self.owners.flush_all_backlogs(&self.shared);
                 self.poll_completions_and_pump();
                 if self.is_device_lost() {
                     let _ = reply.send(Err(self.shared.make_device_lost_error()));
@@ -393,7 +391,7 @@ impl SchedulerActor {
                 }
                 let stats = SchedulerStats {
                     gates: self.gates.stats(),
-                    pending_ops: self.gates.pending_count(),
+                    pending_ops: self.gates.pending_count() + self.owners.total_backlog_len(),
                     total_work_submits: self.total_work_submits,
                     total_sparse_submits: self.total_sparse_submits,
                     last_submitted: self.backend.last_submitted_array(),
@@ -419,14 +417,151 @@ impl SchedulerActor {
                 completed_val,
             } => {
                 if let ActorBackend::Mock(m) = &mut self.backend {
-                    let idx = queue_role_index(role);
-                    m.completed[idx] = m.completed[idx].max(completed_val);
-                    m.sync.update(m.submitted, m.completed);
+                    m.sync.complete(role, completed_val);
                 }
             }
-            SchedulerMsg::InjectDeviceLost { .. }
+            SchedulerMsg::OwnerJobDone(_)
+            | SchedulerMsg::OwnerPanicked { .. }
+            | SchedulerMsg::InjectDeviceLost { .. }
             | SchedulerMsg::GenuineDeviceLost { .. }
             | SchedulerMsg::Shutdown => unreachable!(),
+        }
+    }
+
+    fn handle_owner_job_done(&mut self, done: OwnerJobDone) {
+        self.owners.note_completed(done.owner_idx);
+        if !self.is_device_lost() {
+            self.owners.flush_all_backlogs(&self.shared);
+        }
+
+        match done.result {
+            OwnerJobResult::WorkOk {
+                ticket,
+                waited_on,
+                resolution,
+                fence_signal,
+            } => {
+                self.total_work_submits += 1;
+                if let Some((fence_id, value)) = fence_signal
+                    && !self.is_device_lost()
+                {
+                    self.gates
+                        .on_fence_gpu_signal_submitted(fence_id, value, ticket);
+                    // If the GPU (or mock auto-retire) already retired `ticket.value` before L0
+                    // processed `OwnerJobDone`, immediately promote `fence_value_word(fence_id)`
+                    // so Console Fence Slot 12 can never stick!
+                    let idx = queue_role_index(ticket.role);
+                    let known = self.last_known_completed[idx];
+                    if ticket.value <= known {
+                        self.gates
+                            .on_queue_completed(ticket.role, known, &*self.value_memory);
+                    }
+                }
+                let _ = done.reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on,
+                }));
+            }
+            OwnerJobResult::SparseOk {
+                ticket,
+                waited_on,
+                resolution,
+            } => {
+                self.total_sparse_submits += 1;
+                let _ = done.reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on,
+                }));
+            }
+            OwnerJobResult::CallbackOk {
+                resolution,
+                waited_on,
+            } => {
+                self.total_sparse_submits += 1;
+                let ticket = QueueTicket::new(
+                    QueueRole::SparseBind,
+                    self.backend.last_submitted_array()[queue_role_index(QueueRole::SparseBind)],
+                );
+                let _ = done.reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on,
+                }));
+            }
+            OwnerJobResult::Failed {
+                role,
+                ticket,
+                had_touched_frames,
+                sparse_undo,
+                err,
+            } => {
+                if let Some(failed_ticket) = ticket {
+                    self.gates.rollback_failed_ticket_writes(failed_ticket);
+                    if let Some(undo) = sparse_undo {
+                        self.backend.sparse_mut().rollback_bind(
+                            undo.prev_latest_ticket,
+                            failed_ticket.value,
+                            &undo.prev_frame_binds,
+                        );
+                    }
+                }
+                let role_idx = queue_role_index(role);
+                let has_dependent_or_dirty_frame_use = ticket.is_some_and(|t| {
+                    had_touched_frames
+                        || self.max_waited_by_other_queue[role_idx] >= t.value
+                        || self.max_relayed_ticket[role_idx] >= t.value
+                });
+                if err.is_device_lost() {
+                    self.trigger_device_lost(err.to_string(), true);
+                    let _ = done.reply.send(Err(self.shared.make_device_lost_error()));
+                } else if has_dependent_or_dirty_frame_use {
+                    self.trigger_device_lost(
+                        format!(
+                            "queue {role:?} submit failed ({err}) with live dependents or speculative frame use"
+                        ),
+                        false,
+                    );
+                    let _ = done.reply.send(Err(self.shared.make_device_lost_error()));
+                } else {
+                    let _ = done.reply.send(Err(err));
+                }
+            }
+        }
+    }
+
+    fn dispatch_sparse_batch(
+        &mut self,
+        batch: &SparseBatch,
+        resolution: GateResolution,
+        reply: ReplyTx<DispatchOutcome>,
+    ) {
+        match self.backend.plan_sparse_submit(batch) {
+            Ok(PlannedSparse::NoOp(ticket)) => {
+                let _ = reply.send(Ok(DispatchOutcome {
+                    ticket,
+                    resolution,
+                    waited_on: WaitSet::new(),
+                }));
+            }
+            Ok(PlannedSparse::Submit { plan, t_bind, undo }) => {
+                self.record_cross_queue_waits(QueueRole::SparseBind, &plan.wait_set);
+                self.owners.dispatch(
+                    QueueRole::SparseBind,
+                    OwnerJob {
+                        kind: OwnerJobKind::SparseBind {
+                            plan,
+                            t_bind,
+                            resolution,
+                            undo,
+                        },
+                        reply,
+                    },
+                    &self.shared,
+                );
+            }
+            Err(err) => self.reply_or_poison(reply, err),
         }
     }
 
@@ -471,7 +606,8 @@ impl SchedulerActor {
             let Some(completed) = self.poll_completions_only() else {
                 return;
             };
-            let gpu_idle = self.backend.is_gpu_idle(&completed);
+            let gpu_idle =
+                self.owners.total_in_flight() == 0 && self.backend.is_gpu_idle(&completed);
             let ready = self
                 .gates
                 .pump(Instant::now(), &*self.value_memory, gpu_idle);
@@ -510,78 +646,93 @@ impl SchedulerActor {
     ) {
         let QueuedPayload { reply, inner } = payload;
 
+        if let GateResolution::SatisfiedByGpuRelay { writer_ticket } = resolution {
+            let idx = queue_role_index(writer_ticket.role);
+            self.max_relayed_ticket[idx] = self.max_relayed_ticket[idx].max(writer_ticket.value);
+        }
+
         match inner {
             QueuedInner::Work(mut work) => {
-                // SAFETY: Caller of `SchedulerHandle::submit*` upheld raw handle validity.
-                let res = unsafe { self.backend.submit_work(role, &work, &relay_waits) };
-                match res {
-                    Ok((ticket, waited_on)) => {
-                        self.total_work_submits += 1;
+                drop(work.snapshot.take());
+                let had_touched_frames = !work.touched_frames.is_empty();
+                match self.backend.plan_work_submit(role, &work, &relay_waits) {
+                    Ok((signal_val, waits)) => {
+                        let ticket = QueueTicket::new(role, signal_val);
+                        self.record_cross_queue_waits(role, &waits);
                         if !writes.is_empty() {
                             self.gates
                                 .on_gpu_writes_submitted(ticket, writes, &*self.value_memory);
                         }
-                        if let Some(cb) = work.on_dispatched.take() {
-                            cb(ticket, &waited_on, &resolution);
-                        }
-                        // Drop any attached SubmissionSnapshot immediately upon dispatch so its
-                        // SnapshotRing slice and pre-lock SubmitCreditPermit recycle promptly.
-                        drop(work.snapshot.take());
-                        let _ = reply.send(Ok(DispatchOutcome {
-                            ticket,
-                            resolution,
-                            waited_on,
-                        }));
+                        self.owners.dispatch(
+                            role,
+                            OwnerJob {
+                                kind: OwnerJobKind::SubmitWork {
+                                    role,
+                                    signal_val,
+                                    command_buffers: work.command_buffers,
+                                    waits,
+                                    signal_stage_mask: work.signal_stage_mask,
+                                    resolution,
+                                    fence_signal: None,
+                                    had_touched_frames,
+                                    _recorded_list: work.recorded_list,
+                                    on_dispatched: work.on_dispatched.take(),
+                                },
+                                reply,
+                            },
+                            &self.shared,
+                        );
                     }
                     Err(err) => self.reply_or_poison(reply, err),
                 }
             }
             QueuedInner::DeferredMapping(op) => match op {
                 DeferredPageMappingOp::Callback(cb) => {
-                    cb();
-                    self.total_sparse_submits += 1;
-                    let ticket = QueueTicket::new(
-                        QueueRole::SparseBind,
-                        self.backend.last_submitted_array()
-                            [queue_role_index(QueueRole::SparseBind)],
+                    self.owners.dispatch(
+                        role,
+                        OwnerJob {
+                            kind: OwnerJobKind::Callback {
+                                cb,
+                                resolution,
+                                waited_on: relay_waits,
+                            },
+                            reply,
+                        },
+                        &self.shared,
                     );
-                    let _ = reply.send(Ok(DispatchOutcome {
-                        ticket,
-                        resolution,
-                        waited_on: relay_waits,
-                    }));
                 }
                 DeferredPageMappingOp::Sparse(mut batch) => {
                     batch.extra_waits.merge(&relay_waits);
-                    // SAFETY: Caller of `enqueue_deferred_page_mapping` upheld raw handle validity.
-                    match unsafe { self.backend.submit_sparse(&batch) } {
-                        Ok((ticket, waited_on)) => {
-                            self.total_sparse_submits += 1;
-                            let _ = reply.send(Ok(DispatchOutcome {
-                                ticket,
-                                resolution,
-                                waited_on,
-                            }));
-                        }
-                        Err(err) => self.reply_or_poison(reply, err),
-                    }
+                    self.dispatch_sparse_batch(&batch, resolution, reply);
                 }
             },
             QueuedInner::FenceOp => {
                 let empty_work = SubmitWork::new();
-                // SAFETY: `empty_work` carries zero raw Vulkan command buffers.
-                match unsafe { self.backend.submit_work(role, &empty_work, &relay_waits) } {
-                    Ok((ticket, waited_on)) => {
-                        self.total_work_submits += 1;
-                        if let Some((fence_id, value)) = fence_signal {
-                            self.gates
-                                .on_fence_gpu_signal_submitted(fence_id, value, ticket);
-                        }
-                        let _ = reply.send(Ok(DispatchOutcome {
-                            ticket,
-                            resolution,
-                            waited_on,
-                        }));
+                match self
+                    .backend
+                    .plan_work_submit(role, &empty_work, &relay_waits)
+                {
+                    Ok((signal_val, waits)) => {
+                        self.record_cross_queue_waits(role, &waits);
+                        self.owners.dispatch(
+                            role,
+                            OwnerJob {
+                                kind: OwnerJobKind::SubmitWork {
+                                    role,
+                                    signal_val,
+                                    command_buffers: SmallVec::new(),
+                                    waits,
+                                    signal_stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS,
+                                    resolution,
+                                    fence_signal,
+                                    had_touched_frames: false,
+                                    _recorded_list: None,
+                                    on_dispatched: None,
+                                },
+                                reply,
+                            },
+                            &self.shared,
+                        );
                     }
                     Err(err) => self.reply_or_poison(reply, err),
                 }
@@ -623,13 +774,18 @@ impl SchedulerActor {
                 .reply
                 .send(Err(self.clone_terminal_error(err_template)));
         }
+        self.owners.fail_all_backlogs(err_template, &self.shared);
         while let Ok(msg) = self.rx.try_recv() {
-            // Preserve Shutdown so concurrent DeviceLost + Drop never swallows Shutdown!
             if matches!(msg, SchedulerMsg::Shutdown) {
                 self.exiting = true;
                 continue;
             }
-            Self::reply_error_for_msg(msg, self.clone_terminal_error(err_template));
+            if let SchedulerMsg::OwnerJobDone(done) = msg {
+                self.owners.note_completed(done.owner_idx);
+                self.deliver_final_owner_done(done, err_template);
+                continue;
+            }
+            reply_error_for_msg(msg, self.clone_terminal_error(err_template));
         }
     }
 
@@ -638,42 +794,6 @@ impl SchedulerActor {
             self.shared.make_device_lost_error()
         } else {
             SchedulerError::Shutdown
-        }
-    }
-
-    fn reply_error_for_msg(msg: SchedulerMsg, err: SchedulerError) {
-        match msg {
-            SchedulerMsg::SubmitWork { reply, .. }
-            | SchedulerMsg::SubmitSparse { reply, .. }
-            | SchedulerMsg::DeferredPageMapping { reply, .. }
-            | SchedulerMsg::FenceWait { reply, .. }
-            | SchedulerMsg::FenceSignal { reply, .. } => {
-                let _ = reply.send(Err(err));
-            }
-            SchedulerMsg::SubmitRecordedList { segments, .. } => {
-                for seg in segments {
-                    let e = if err.is_device_lost() {
-                        SchedulerError::device_lost(err.to_string(), None)
-                    } else {
-                        SchedulerError::Shutdown
-                    };
-                    let _ = seg.reply.send(Err(e));
-                }
-            }
-            SchedulerMsg::QueryStats { reply } => {
-                let _ = reply.send(Err(err));
-            }
-            SchedulerMsg::BackingRecycleTicket { reply, .. } => {
-                let _ = reply.send(Err(err));
-            }
-            SchedulerMsg::RegisterFence { .. }
-            | SchedulerMsg::FenceCpuSignal { .. }
-            | SchedulerMsg::NotifyPresent { .. }
-            | SchedulerMsg::WakePump
-            | SchedulerMsg::MockCompleteQueue { .. }
-            | SchedulerMsg::InjectDeviceLost { .. }
-            | SchedulerMsg::GenuineDeviceLost { .. }
-            | SchedulerMsg::Shutdown => {}
         }
     }
 }

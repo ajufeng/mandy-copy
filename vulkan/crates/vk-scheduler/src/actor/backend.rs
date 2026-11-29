@@ -1,25 +1,25 @@
-//! Vulkan 1.3 (`vkQueueSubmit2` / `vkQueueBindSparse`) and deterministic Mock
-//! execution backends owned exclusively by the single-threaded Level 0 actor.
+//! Pure Level 0 planning state for Vulkan and Mock backends (ZERO `vkQueueSubmit2` /
+//! `vkQueueBindSparse` calls — all queue execution lives in [`super::queue_owner`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 use vk_backend::{DeviceFaultReport, QueueRole, VulkanDevice};
-use vk_memory::MAX_QUEUES;
+use vk_memory::{MAX_QUEUES, PhysFrameId};
 
-use crate::error::{SchedulerError, VkResultExt};
-use crate::sparse::{SparseBatch, SparseCoordinator};
+use crate::error::SchedulerError;
+use crate::sparse::{SparseBatch, SparseBindPlan, SparseCoordinator};
 use crate::timeline::{
     ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, QueueTicket, TimelinePool, WaitSet, queue_role_index,
 };
 
 use super::SubmitWork;
+use super::queue_owner::SparseUndo;
 
-/// Shared synchronization state allowing caller threads to wait on Mock timelines
-/// without ever blocking the single-owner Level 0 scheduler actor thread.
+/// Shared synchronization state allowing caller threads and mock queue-owner threads to
+/// observe and advance Mock timelines without ever blocking the L0 scheduler actor.
 #[derive(Default)]
 pub(super) struct MockTimelineSync {
     state: Mutex<MockTimelineCounters>,
@@ -37,11 +37,29 @@ impl MockTimelineSync {
         Self::default()
     }
 
-    pub(super) fn update(&self, submitted: [u64; QUEUE_ROLE_COUNT], completed: [u64; QUEUE_ROLE_COUNT]) {
+    pub(super) fn record_submitted(&self, role: QueueRole, signal_val: u64, auto_retire: bool) {
+        let idx = queue_role_index(role);
         let mut s = self.state.lock();
-        s.submitted = submitted;
-        s.completed = completed;
+        s.submitted[idx] = s.submitted[idx].max(signal_val);
+        if auto_retire {
+            s.completed[idx] = s.completed[idx].max(signal_val);
+        }
         self.cv.notify_all();
+    }
+
+    pub(super) fn complete(&self, role: QueueRole, completed_val: u64) {
+        let idx = queue_role_index(role);
+        let mut s = self.state.lock();
+        s.completed[idx] = s.completed[idx].max(completed_val);
+        self.cv.notify_all();
+    }
+
+    pub(super) fn snapshot_submitted(&self) -> [u64; QUEUE_ROLE_COUNT] {
+        self.state.lock().submitted
+    }
+
+    pub(super) fn snapshot_completed(&self) -> [u64; QUEUE_ROLE_COUNT] {
+        self.state.lock().completed
     }
 
     pub(super) fn notify_all(&self) {
@@ -84,9 +102,6 @@ pub(super) struct VulkanActorState {
 pub(super) struct MockActorState {
     pub(super) sparse: SparseCoordinator,
     pub(super) next_values: [u64; QUEUE_ROLE_COUNT],
-    pub(super) submitted: [u64; QUEUE_ROLE_COUNT],
-    pub(super) completed: [u64; QUEUE_ROLE_COUNT],
-    pub(super) auto_retire: bool,
     pub(super) sync: Arc<MockTimelineSync>,
 }
 
@@ -95,13 +110,25 @@ pub(super) enum ActorBackend {
     Mock(MockActorState),
 }
 
+/// Result of L0 pure sparse planning (either a no-op or a reserved `t_bind` + plan for the
+/// `SparseBind` physical queue owner thread).
+pub(super) enum PlannedSparse {
+    NoOp(QueueTicket),
+    Submit {
+        plan: Box<SparseBindPlan>,
+        t_bind: u64,
+        undo: SparseUndo,
+    },
+}
+
 impl ActorBackend {
     pub(super) fn poll_completed_all(&mut self) -> Result<[u64; MAX_QUEUES], SchedulerError> {
         match self {
             Self::Vulkan(v) => v.timelines.poll_all_completed(),
             Self::Mock(m) => {
                 let mut out = [0u64; MAX_QUEUES];
-                out[..QUEUE_ROLE_COUNT].copy_from_slice(&m.completed);
+                let completed = m.sync.snapshot_completed();
+                out[..QUEUE_ROLE_COUNT].copy_from_slice(&completed);
                 Ok(out)
             }
         }
@@ -113,7 +140,10 @@ impl ActorBackend {
                 let idx = queue_role_index(r);
                 completed[idx] >= v.timelines.last_submitted(r)
             }),
-            Self::Mock(m) => (0..QUEUE_ROLE_COUNT).all(|i| m.completed[i] >= m.submitted[i]),
+            Self::Mock(m) => {
+                let submitted = m.sync.snapshot_submitted();
+                (0..QUEUE_ROLE_COUNT).all(|i| completed[i] >= submitted[i])
+            }
         }
     }
 
@@ -122,7 +152,7 @@ impl ActorBackend {
             Self::Vulkan(v) => {
                 core::array::from_fn(|i| v.timelines.last_submitted(ALL_QUEUE_ROLES[i]))
             }
-            Self::Mock(m) => m.submitted,
+            Self::Mock(m) => m.sync.snapshot_submitted(),
         }
     }
 
@@ -133,18 +163,28 @@ impl ActorBackend {
         }
     }
 
-    /// Submits `work` to `role` via `vkQueueSubmit2` (or mock backend).
+    fn reserve_next(&mut self, role: QueueRole) -> u64 {
+        match self {
+            Self::Vulkan(v) => v.timelines.reserve_next(role),
+            Self::Mock(m) => {
+                let idx = queue_role_index(role);
+                let val = m.next_values[idx];
+                m.next_values[idx] += 1;
+                val
+            }
+        }
+    }
+
+    /// Pure L0 planning for a work submission: validates frames, builds the deduplicated
+    /// `WaitSet`, reserves the monotonic `signal_val`, and updates L0 `FrameQueueUseTable`.
     ///
-    /// # Safety
-    /// Any `vk::CommandBuffer` in `work.command_buffers` must be a valid, executable primary
-    /// command buffer created from the scheduler's `VulkanDevice` on `role`'s queue family,
-    /// and all resources it references must remain alive until the returned ticket retires.
-    pub(super) unsafe fn submit_work(
+    /// Makes ZERO Vulkan queue calls and acquires ZERO driver/submit-gate locks.
+    pub(super) fn plan_work_submit(
         &mut self,
         role: QueueRole,
         work: &SubmitWork,
         relay_waits: &WaitSet,
-    ) -> Result<(QueueTicket, WaitSet), SchedulerError> {
+    ) -> Result<(u64, WaitSet), SchedulerError> {
         let completed = self.poll_completed_all()?;
         let mut waits = self.sparse_mut().collect_waits_for_submission(
             role,
@@ -152,107 +192,63 @@ impl ActorBackend {
             &completed,
             work.include_cross_queue_frame_waits,
         )?;
-        waits.merge(&work.extra_waits);
         waits.merge(relay_waits);
         waits.prune_completed(&completed);
+        // Preserve explicit caller-supplied `work.extra_waits` verbatim (never prune them on
+        // `vkGetSemaphoreCounterValue`): waiting on an already-signaled timeline semaphore is
+        // zero-stall and preserves cross-queue GPU memory-visibility edges under SyncVal.
+        waits.merge(&work.extra_waits);
 
-        match self {
-            Self::Vulkan(v) => {
-                let signal_val = v.timelines.reserve_next(role);
-                let wait_infos = waits.to_vk_submit_infos(&v.timelines);
-                let cmd_infos: SmallVec<[vk::CommandBufferSubmitInfo<'_>; 4]> = work
-                    .command_buffers
-                    .iter()
-                    .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))
-                    .collect();
-                let signal_stage = if work.signal_stage_mask.is_empty() {
-                    vk::PipelineStageFlags2::ALL_COMMANDS
-                } else {
-                    work.signal_stage_mask
-                };
-                let signal_infos = [vk::SemaphoreSubmitInfo::default()
-                    .semaphore(v.timelines.semaphore(role))
-                    .value(signal_val)
-                    .stage_mask(signal_stage)];
-
-                let submit_info = vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&wait_infos)
-                    .command_buffer_infos(&cmd_infos)
-                    .signal_semaphore_infos(&signal_infos);
-
-                let q = v.device.queues().by_role(role);
-                let submit_res = q.with_exec_lock(|vk_q| {
-                    // SAFETY: Queue access is serialized by the unified Level 1 `exec_lock`;
-                    // timeline semaphores belong to `v.device`; caller upholds command-buffer
-                    // validity and resource lifetime per `submit_work`'s `# Safety` contract.
-                    unsafe {
-                        v.device
-                            .raw()
-                            .queue_submit2(vk_q, &[submit_info], vk::Fence::null())
-                    }
-                });
-                submit_res.vk_ctx("vkQueueSubmit2")?;
-
-                v.timelines.record_submitted(role, signal_val);
-                v.sparse
-                    .record_submission_use(role, &work.touched_frames, signal_val);
-                Ok((QueueTicket::new(role, signal_val), waits))
-            }
-            Self::Mock(m) => {
-                let idx = queue_role_index(role);
-                let signal_val = m.next_values[idx];
-                m.next_values[idx] += 1;
-                m.submitted[idx] = signal_val;
-                if m.auto_retire {
-                    m.completed[idx] = signal_val;
-                }
-                m.sync.update(m.submitted, m.completed);
-                m.sparse
-                    .record_submission_use(role, &work.touched_frames, signal_val);
-                Ok((QueueTicket::new(role, signal_val), waits))
-            }
-        }
+        let signal_val = self.reserve_next(role);
+        self.sparse_mut()
+            .record_submission_use(role, &work.touched_frames, signal_val);
+        Ok((signal_val, waits))
     }
 
-    /// Executes a 4-step cross-queue sparse bind/unbind batch.
+    /// Pure L0 planning for a 4-step cross-queue sparse bind/unbind batch.
     ///
-    /// # Safety
-    /// Caller guarantees every `vk::Buffer` and non-null `vk::DeviceMemory` in `batch`
-    /// belongs to the scheduler's `VulkanDevice` and satisfies Vulkan sparse bind rules.
-    pub(super) unsafe fn submit_sparse(
+    /// Makes ZERO Vulkan queue calls; returns a [`PlannedSparse`] handed to `SparseBind`'s
+    /// physical queue owner thread along with an exact [`SparseUndo`] rollback record.
+    pub(super) fn plan_sparse_submit(
         &mut self,
         batch: &SparseBatch,
-    ) -> Result<(QueueTicket, WaitSet), SchedulerError> {
-        match self {
-            Self::Vulkan(v) => {
-                // SAFETY: Caller guarantees raw sparse handles in `batch` are valid on `v.device`.
-                unsafe { v.sparse.execute_batch(&v.device, &v.timelines, batch) }
-            }
-            Self::Mock(m) => {
-                let mut completed = [0u64; MAX_QUEUES];
-                completed[..QUEUE_ROLE_COUNT].copy_from_slice(&m.completed);
-                let plan = m.sparse.plan_batch(batch, &completed)?;
-                if plan.buffer_binds.is_empty() && plan.wait_set.is_empty() {
-                    return Ok((
-                        QueueTicket::new(
-                            QueueRole::SparseBind,
-                            m.submitted[queue_role_index(QueueRole::SparseBind)],
-                        ),
-                        WaitSet::new(),
-                    ));
-                }
-                let idx = queue_role_index(QueueRole::SparseBind);
-                let t_bind = m.next_values[idx];
-                m.next_values[idx] += 1;
-                m.submitted[idx] = t_bind;
-                if m.auto_retire {
-                    m.completed[idx] = t_bind;
-                }
-                m.sync.update(m.submitted, m.completed);
-                m.sparse.record_bind_committed(&plan.frames_touched, t_bind);
-                Ok((QueueTicket::new(QueueRole::SparseBind, t_bind), plan.wait_set))
-            }
+    ) -> Result<PlannedSparse, SchedulerError> {
+        if let Self::Vulkan(v) = self
+            && !v.device.queues().sparse_bind.supports_sparse
+        {
+            return Err(SchedulerError::InvalidQueue {
+                role: QueueRole::SparseBind,
+                reason: "queue family does not support VK_QUEUE_SPARSE_BINDING_BIT",
+            });
         }
+
+        let completed = self.poll_completed_all()?;
+        let plan = self.sparse_mut().plan_batch(batch, &completed)?;
+        if plan.buffer_binds.is_empty() && plan.wait_set.is_empty() {
+            let last = self.last_submitted_array()[queue_role_index(QueueRole::SparseBind)];
+            return Ok(PlannedSparse::NoOp(QueueTicket::new(
+                QueueRole::SparseBind,
+                last,
+            )));
+        }
+
+        let t_bind = self.reserve_next(QueueRole::SparseBind);
+        let sparse = self.sparse_mut();
+        let prev_latest_ticket = sparse.latest_sparse_ticket();
+        let mut prev_frame_binds: SmallVec<[(PhysFrameId, u64); 8]> = SmallVec::new();
+        for &fid in &plan.frames_touched {
+            prev_frame_binds.push((fid, sparse.frame_last_bind(fid)));
+        }
+        sparse.record_bind_committed(&plan.frames_touched, t_bind);
+
+        Ok(PlannedSparse::Submit {
+            plan: Box::new(plan),
+            t_bind,
+            undo: SparseUndo {
+                prev_latest_ticket,
+                prev_frame_binds,
+            },
+        })
     }
 
     pub(super) fn query_device_fault(&self) -> Option<DeviceFaultReport> {
@@ -268,7 +264,8 @@ impl ActorBackend {
         }
     }
 
-    /// Safely drains all GPU work before dropping `TimelinePool` and `ZeroPage`.
+    /// Safely drains all GPU work AFTER all physical queue-owner threads have been joined,
+    /// BEFORE dropping `TimelinePool` and `ZeroPage`.
     ///
     /// Always invokes `vkDeviceWaitIdle` (spec-legal even on genuine `VK_ERROR_DEVICE_LOST`
     /// and mandatory after simulated `inject_device_lost` so `vkDestroySemaphore` / `ZeroPage`

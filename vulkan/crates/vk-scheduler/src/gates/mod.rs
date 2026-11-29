@@ -1,6 +1,6 @@
 //! Non-blocking Xbox `WriteValue` / `WaitValue` gate engine, Wait-before-Signal
-//! fence table, deferred `CopyPageMappingsBatchX` ordering, and watchdog release
-//! (plan §3.5 & §4.1).
+//! fence table, deferred `CopyPageMappingsBatchX` ordering, watchdog & optional
+//! retail value-wait budget release (plan §3.5, §4.1 & v4.1 §1.9).
 
 mod memory;
 mod watchdog;
@@ -9,6 +9,10 @@ pub use memory::{
     AtomicValueMemory, CanonicalValueKey, FENCE_DEVICE_LOST_VALUE, FenceId, FenceRegistry,
     GateCompareOp, GatePredicate, NullValueMemory, ValueMemory, WriteValueSpec,
     extract_segment_writes,
+};
+pub use watchdog::{
+    DEFAULT_VALUE_WAIT_DEMOTED_BUDGET, DEFAULT_VALUE_WAIT_DEMOTE_THRESHOLD,
+    DEFAULT_VALUE_WAIT_IDLE_BUDGET, DEFAULT_VALUE_WAIT_PAUSE_CAP, ValueWaitBudgetConfig,
 };
 
 use std::collections::VecDeque;
@@ -21,6 +25,7 @@ use vk_backend::QueueRole;
 use vk_cmd_ir::{GpuVa, ValueSize, WriteValueFlags};
 
 use crate::timeline::{ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, QueueTicket, WaitSet, queue_role_index};
+use watchdog::AddressBudgetState;
 
 /// Default title stall watchdog timeout before an unmet gate is force-released (plan §3.5).
 pub const DEFAULT_STALL_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,6 +52,13 @@ pub enum UnmetReleaseReason {
         /// Elapsed time the gate remained held.
         waited: Duration,
     },
+    /// Gate exceeded its optional retail value-wait idle budget (v4.1 §1.9).
+    ValueWaitBudget {
+        /// Idle budget elapsed while waiting at queue head.
+        waited: Duration,
+        /// Whether this canonical value address is now demoted after repeated timeouts.
+        demoted: bool,
+    },
 }
 
 /// How a queued gate / operation became ready to dispatch.
@@ -63,11 +75,12 @@ pub enum GateResolution {
         /// Writer/signaler queue ticket attached to the consumer's `WaitSet`.
         writer_ticket: QueueTicket,
     },
-    /// Gate was force-released under one of the 3 exact unmet release conditions.
+    /// Gate was force-released under an unmet release policy.
     ReleasedUnmet(UnmetReleaseReason),
 }
 
-/// Configuration for [`GateEngine`]'s polling and unmet release watchdog.
+/// Configuration for [`GateEngine`]'s polling, stall watchdog, and optional retail
+/// value-wait budget policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateConfig {
     /// Watchdog timeout before an unmet gate is force-released (default: 2 s).
@@ -80,6 +93,9 @@ pub struct GateConfig {
     pub poll_interval_max: Duration,
     /// Whether retiring GPU `WriteValueFlags::Immediate` writes mirror into `ValueMemory`.
     pub mirror_retired_immediate_writes: bool,
+    /// Optional retail value-wait idle budget policy (v4.1 §1.9).
+    /// When `None` (default), uses the standard fixed [`Self::stall_timeout`] watchdog.
+    pub value_wait_budget: Option<ValueWaitBudgetConfig>,
 }
 
 impl Default for GateConfig {
@@ -90,7 +106,17 @@ impl Default for GateConfig {
             poll_interval_min: DEFAULT_POLL_INTERVAL_MIN,
             poll_interval_max: DEFAULT_POLL_INTERVAL_MAX,
             mirror_retired_immediate_writes: true,
+            value_wait_budget: None,
         }
+    }
+}
+
+impl GateConfig {
+    /// Enables the optional retail value-wait idle budget mode (v4.1 §1.9).
+    #[inline]
+    pub const fn with_value_wait_budget(mut self, budget: ValueWaitBudgetConfig) -> Self {
+        self.value_wait_budget = Some(budget);
+        self
     }
 }
 
@@ -109,7 +135,13 @@ pub struct GateStats {
     pub present_blocked_releases: u64,
     /// Unmet gates released by the title stall watchdog.
     pub watchdog_releases: u64,
-    /// Total heuristic unmet releases (`cycle + present_blocked + watchdog`).
+    /// Unmet `WaitValue` gates released by the optional retail value-wait idle budget.
+    pub value_wait_budget_releases: u64,
+    /// Number of canonical value addresses demoted after repeated budget timeouts.
+    pub budget_demotions: u64,
+    /// Number of demoted addresses restored upon a late predicate meet.
+    pub budget_restorations: u64,
+    /// Total heuristic unmet releases (`cycle + present_blocked + watchdog + value_wait_budget`).
     /// Non-zero values taint correctness/parity verdicts per plan §3.5.
     pub quiescence_heuristic_releases: u64,
 }
@@ -161,6 +193,9 @@ pub enum GateOpKind<T> {
 pub(super) struct QueuedGateEntry<T> {
     pub(super) kind: GateOpKind<T>,
     pub(super) held_since: Option<Instant>,
+    pub(super) last_sample_at: Option<Instant>,
+    pub(super) idle_elapsed: Duration,
+    pub(super) paused_elapsed: Duration,
 }
 
 /// Ready item popped from a queue's FIFO by [`GateEngine::pump`].
@@ -205,6 +240,7 @@ pub struct GateEngine<T> {
     pub(super) queues: [VecDeque<QueuedGateEntry<T>>; QUEUE_ROLE_COUNT],
     pub(super) in_flight_writes: FxHashMap<CanonicalValueKey, SmallVec<[InFlightWrite; 2]>>,
     pub(super) fences: FxHashMap<FenceId, FenceState>,
+    pub(in crate::gates) budget_states: FxHashMap<CanonicalValueKey, AddressBudgetState>,
     fence_registry: Arc<FenceRegistry>,
     next_write_seq: u64,
     pub(super) present_queued: bool,
@@ -225,6 +261,7 @@ impl<T> GateEngine<T> {
             queues: core::array::from_fn(|_| VecDeque::new()),
             in_flight_writes: FxHashMap::default(),
             fences: FxHashMap::default(),
+            budget_states: FxHashMap::default(),
             fence_registry,
             next_write_seq: 1,
             present_queued: false,
@@ -250,6 +287,12 @@ impl<T> GateEngine<T> {
         self.stats
     }
 
+    /// Returns `true` if `key` is currently demoted under [`ValueWaitBudgetConfig`].
+    #[inline]
+    pub fn is_address_demoted(&self, key: CanonicalValueKey) -> bool {
+        self.budget_states.get(&key).is_some_and(|s| s.demoted)
+    }
+
     /// Sets whether a `Present` operation is currently waiting for queued GPU work.
     #[inline]
     pub fn set_present_queued(&mut self, queued: bool) {
@@ -267,6 +310,9 @@ impl<T> GateEngine<T> {
         self.queues[queue_role_index(role)].push_back(QueuedGateEntry {
             kind,
             held_since: None,
+            last_sample_at: None,
+            idle_elapsed: Duration::ZERO,
+            paused_elapsed: Duration::ZERO,
         });
     }
 
@@ -314,6 +360,15 @@ impl<T> GateEngine<T> {
                     flags: w.flags,
                 });
         }
+    }
+
+    /// Removes any speculatively registered `in_flight_writes` belonging to a failed `ticket`
+    /// whose owner-thread `vkQueueSubmit2` returned an error.
+    pub fn rollback_failed_ticket_writes(&mut self, ticket: QueueTicket) {
+        self.in_flight_writes.retain(|_, list| {
+            list.retain(|w| w.ticket != ticket);
+            !list.is_empty()
+        });
     }
 
     /// Records a CPU-side D3D12 fence signal (`ID3D12Fence::Signal`).
@@ -367,8 +422,8 @@ impl<T> GateEngine<T> {
     /// Notifies the gate engine that all GPU work on `role` up to `completed_val` has retired.
     ///
     /// Mirrors retired `WriteValueFlags::Immediate` writes into `memory` (if enabled),
-    /// promotes retired GPU fence signals to `completed_value`, and updates Console Fence
-    /// Slot 12 `AtomicU64` words.
+    /// promotes retired GPU fence signals to `completed_value`, updates Console Fence
+    /// Slot 12 `AtomicU64` words, and checks for late budget meets.
     pub fn on_queue_completed(
         &mut self,
         role: QueueRole,
@@ -413,23 +468,28 @@ impl<T> GateEngine<T> {
                 self.fence_registry.store(fence_id, next_completed);
             }
         }
+
+        self.check_budget_late_meets(memory);
     }
 
     /// Pumps all currently runnable operations across all 5 queues without blocking.
     ///
-    /// If zero operations are runnable and at least one gate is held, evaluates the 3 exact
-    /// unmet release conditions via [`Self::try_release_unmet`].
+    /// If zero operations are runnable and at least one gate is held, evaluates the unmet
+    /// release conditions via [`Self::try_release_unmet`].
     pub fn pump(
         &mut self,
         now: Instant,
         memory: &dyn ValueMemory,
         gpu_idle: bool,
     ) -> Vec<ReadyGateItem<T>> {
+        self.check_budget_late_meets(memory);
+        let budget_cfg = self.config.value_wait_budget;
         let mut ready = Vec::new();
 
         for role in ALL_QUEUE_ROLES {
             let q_idx = queue_role_index(role);
             while let Some(front) = self.queues[q_idx].front_mut() {
+                let mut satisfied_wait_key: Option<CanonicalValueKey> = None;
                 let decision = match &front.kind {
                     GateOpKind::DeferredPageMapping { .. }
                     | GateOpKind::FenceSignal { .. }
@@ -437,10 +497,12 @@ impl<T> GateEngine<T> {
                     GateOpKind::FenceWait {
                         fence_id, value, ..
                     } => match evaluate_fence_wait(&self.fences, *fence_id, *value) {
-                        FenceEval::Satisfied => FrontDecision::ReadyMemory(front.held_since.is_some()),
+                        FenceEval::Satisfied => {
+                            FrontDecision::ReadyMemory(front.held_since.is_some())
+                        }
                         FenceEval::Relay(t) => FrontDecision::ReadyRelay(t),
                         FenceEval::Pending => {
-                            front.held_since.get_or_insert(now);
+                            advance_held_timers(front, now, gpu_idle, budget_cfg);
                             FrontDecision::Blocked
                         }
                     },
@@ -449,11 +511,15 @@ impl<T> GateEngine<T> {
                         ..
                     } => match evaluate_wait_gate(*predicate, &self.in_flight_writes, memory) {
                         GateEval::SatisfiedMemory => {
+                            satisfied_wait_key = Some(memory.canonical_key(predicate.va));
                             FrontDecision::ReadyMemory(front.held_since.is_some())
                         }
-                        GateEval::Relay(t) => FrontDecision::ReadyRelay(t),
+                        GateEval::Relay(t) => {
+                            satisfied_wait_key = Some(memory.canonical_key(predicate.va));
+                            FrontDecision::ReadyRelay(t)
+                        }
                         GateEval::Pending => {
-                            front.held_since.get_or_insert(now);
+                            advance_held_timers(front, now, gpu_idle, budget_cfg);
                             FrontDecision::Blocked
                         }
                     },
@@ -487,6 +553,10 @@ impl<T> GateEngine<T> {
                     }
                 };
 
+                if let Some(key) = satisfied_wait_key {
+                    self.note_budget_satisfied(key);
+                }
+
                 let entry = self.queues[q_idx].pop_front().expect("checked front");
                 ready.push(entry_into_ready(role, entry.kind, resolution, relay_waits));
             }
@@ -519,6 +589,32 @@ impl<T> GateEngine<T> {
         self.in_flight_writes.clear();
         self.present_queued = false;
         out
+    }
+}
+
+fn advance_held_timers<T>(
+    front: &mut QueuedGateEntry<T>,
+    now: Instant,
+    gpu_idle: bool,
+    budget_cfg: Option<ValueWaitBudgetConfig>,
+) {
+    if front.held_since.is_none() {
+        front.held_since = Some(now);
+        front.last_sample_at = Some(now);
+        return;
+    }
+    let dt = now.saturating_duration_since(front.last_sample_at.unwrap_or(now));
+    front.last_sample_at = Some(now);
+    if let Some(cfg) = budget_cfg {
+        if gpu_idle {
+            front.idle_elapsed = front.idle_elapsed.saturating_add(dt);
+        } else {
+            let rem_pause = cfg.max_pause_duration.saturating_sub(front.paused_elapsed);
+            let paused_dt = dt.min(rem_pause);
+            let overflow_dt = dt.saturating_sub(paused_dt);
+            front.paused_elapsed = front.paused_elapsed.saturating_add(paused_dt);
+            front.idle_elapsed = front.idle_elapsed.saturating_add(overflow_dt);
+        }
     }
 }
 

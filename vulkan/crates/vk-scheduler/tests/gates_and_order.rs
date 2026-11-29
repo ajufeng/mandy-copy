@@ -34,6 +34,7 @@ fn fast_gate_config(stall_timeout: Duration, present_grace: Duration) -> GateCon
         poll_interval_min: Duration::from_micros(100),
         poll_interval_max: Duration::from_micros(500),
         mirror_retired_immediate_writes: true,
+        ..GateConfig::default()
     }
 }
 

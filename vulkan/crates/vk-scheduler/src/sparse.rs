@@ -304,6 +304,26 @@ impl SparseCoordinator {
         }
     }
 
+    /// Restores `latest_sparse_ticket` and per-frame bind watermarks if a speculatively
+    /// planned sparse bind fails on the physical queue owner without losing the device.
+    pub(crate) fn rollback_bind(
+        &mut self,
+        prev_latest: u64,
+        failed_t_bind: u64,
+        prev_frame_binds: &[(PhysFrameId, u64)],
+    ) {
+        if self.latest_sparse_ticket == failed_t_bind {
+            self.latest_sparse_ticket = prev_latest;
+        }
+        for &(frame_id, prev_val) in prev_frame_binds {
+            if let Some(slot) = self.frame_last_bind.get_mut(frame_id.index())
+                && *slot == failed_t_bind
+            {
+                *slot = prev_val;
+            }
+        }
+    }
+
     /// Steps 1 & 2 of the 4-step protocol: collects active reader/writer queue waits from
     /// L0 [`FrameQueueUseTable`] and builds validated `VkSparseMemoryBind` arrays.
     ///
@@ -330,7 +350,7 @@ impl SparseCoordinator {
         self.validate_frames(&frames_touched)?;
 
         // Step 1: Collect every active reader/writer queue timeline ticket from FrameQueueUseTable.
-        let mut wait_set = batch.extra_waits.clone();
+        let mut wait_set = WaitSet::new();
         let sparse_idx = queue_role_index(QueueRole::SparseBind);
         for &fid in &frames_touched {
             for (q_idx, val) in self.frame_use.cross_queue_waits(fid, sparse_idx, completed) {
@@ -340,6 +360,9 @@ impl SparseCoordinator {
             }
         }
         wait_set.prune_completed(completed);
+        // Preserve explicit caller-supplied `batch.extra_waits` so cross-queue GPU memory
+        // dependencies are never stripped prematurely by `vkGetSemaphoreCounterValue`.
+        wait_set.merge(&batch.extra_waits);
 
         // Step 2: Build validated VkSparseMemoryBind payloads grouped per target VkBuffer.
         let effective_unbind_mode = batch

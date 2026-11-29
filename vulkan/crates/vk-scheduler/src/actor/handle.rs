@@ -16,7 +16,7 @@ use crate::gates::{FenceId, extract_segment_writes};
 use crate::sparse::SparseBatch;
 use crate::timeline::QueueTicket;
 
-use super::worker::{RecordedSegmentItem, SchedulerMsg};
+use super::msg::{RecordedSegmentItem, SchedulerMsg};
 use super::{
     CALLER_WAIT_SLICE, DeferredPageMappingOp, LIFECYCLE_DEVICE_LOST, LIFECYCLE_SHUTTING_DOWN,
     SchedulerStats, SharedState, SubmissionReceipt, SubmitWork,
@@ -88,7 +88,10 @@ impl SchedulerHandle {
             permit,
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Enqueues a work submission using a caller-supplied pre-lock [`SubmitCreditPermit`].
@@ -115,7 +118,10 @@ impl SchedulerHandle {
             permit: Some(permit),
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Enqueues a work submission paired with a [`SubmissionSnapshot`] (whose embedded
@@ -153,7 +159,10 @@ impl SchedulerHandle {
             work.writes = extract_segment_writes(&list, seg);
             work.recorded_list = Some(Arc::clone(&list));
             let (reply, rx) = crossbeam_channel::bounded(1);
-            receipts.push(SubmissionReceipt { rx });
+            receipts.push(SubmissionReceipt {
+                rx,
+                shared: Arc::clone(&self.shared),
+            });
             segments.push(RecordedSegmentItem {
                 work: Box::new(work),
                 reply,
@@ -184,7 +193,10 @@ impl SchedulerHandle {
             permit: Some(permit),
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Queues a deferred `CopyPageMappingsBatchX` operation strictly behind any held gates
@@ -206,7 +218,10 @@ impl SchedulerHandle {
             permit: Some(permit),
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Safe convenience wrapper queueing a host-only deferred callback behind held gates on `role`.
@@ -235,7 +250,10 @@ impl SchedulerHandle {
             permit: Some(permit),
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Enqueues a D3D12 GPU fence signal on `role` (bypasses `SubmitCredits` so a producer
@@ -256,7 +274,10 @@ impl SchedulerHandle {
             value,
             reply,
         })?;
-        Ok(SubmissionReceipt { rx })
+        Ok(SubmissionReceipt {
+            rx,
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// Registers a D3D12 fence and returns its permanently addressable Console Fence Slot 12
@@ -495,5 +516,32 @@ impl SchedulerHandle {
     #[inline]
     pub fn submit_credits(&self) -> &SubmitCredits {
         &self.shared.credits
+    }
+
+    /// Returns the number of deduplicated physical `VkQueue` owner threads spawned by this
+    /// scheduler (`1..=5`).
+    pub fn queue_owner_count(&self) -> usize {
+        self.shared
+            .owner_meta
+            .read()
+            .as_ref()
+            .map_or(0, |m| m.owner_thread_ids.len())
+    }
+
+    /// Returns the OS [`std::thread::ThreadId`] of the dedicated physical queue-owner thread
+    /// servicing `role`. Two logical roles sharing one physical `vk::Queue` return the exact
+    /// same `ThreadId`.
+    pub fn queue_owner_thread_id(&self, role: QueueRole) -> Option<std::thread::ThreadId> {
+        let guard = self.shared.owner_meta.read();
+        let meta = guard.as_ref()?;
+        let owner_idx = meta.role_to_owner[crate::timeline::queue_role_index(role)];
+        meta.owner_thread_ids.get(owner_idx).copied()
+    }
+
+    /// Returns the cumulative count of bounded depth-2 handoff backpressure events observed
+    /// when a physical queue owner's handoff channel was full and L0 staged work non-blockingly.
+    #[inline]
+    pub fn owner_backpressure_events(&self) -> u64 {
+        self.shared.owner_backpressure_events.load(Ordering::Relaxed)
     }
 }

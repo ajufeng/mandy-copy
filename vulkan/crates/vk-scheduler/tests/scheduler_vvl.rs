@@ -662,3 +662,284 @@ fn vvl_graceful_shutdown_and_drop_zero_leaked_handles() {
     drop(device);
     assert_zero_vvl_errors(&instance, "QueueScheduler Drop with ZeroPage & TimelinePool");
 }
+
+#[test]
+fn vvl_blocking_submit_gate_on_direct_never_blocks_l0_or_async_compute() {
+    use parking_lot::{Condvar, Mutex};
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::ThreadId;
+    use std::time::Instant;
+    use vk_scheduler::{ALL_QUEUE_ROLES, SubmitGate, SubmitGateGuard};
+
+    struct LiveTargetedGate {
+        target_tid: Mutex<Option<ThreadId>>,
+        entered: Mutex<bool>,
+        cv: Condvar,
+        sleep_duration: Duration,
+    }
+    impl SubmitGate for LiveTargetedGate {
+        fn enter_submit(&self) -> SubmitGateGuard<'_> {
+            if *self.target_tid.lock() == Some(std::thread::current().id()) {
+                {
+                    let mut g = self.entered.lock();
+                    *g = true;
+                    self.cv.notify_all();
+                }
+                std::thread::sleep(self.sleep_duration);
+            }
+            SubmitGateGuard::noop()
+        }
+    }
+
+    let Some((instance, device)) = try_create_vvl_device(QuirkOverrides::default()) else {
+        return;
+    };
+
+    let gate = Arc::new(LiveTargetedGate {
+        target_tid: Mutex::new(None),
+        entered: Mutex::new(false),
+        cv: Condvar::new(),
+        sleep_duration: Duration::from_millis(500),
+    });
+
+    let cfg = SchedulerConfig {
+        max_frames: 128,
+        ..SchedulerConfig::default()
+    }
+    .with_submit_gate(gate.clone());
+    let sched = QueueScheduler::spawn(device.clone(), cfg).expect("spawn QueueScheduler");
+    let handle = sched.handle();
+
+    // Verify exact physical VkQueue deduplication on live GPU!
+    let unique_vk_queues: HashSet<vk::Queue> = ALL_QUEUE_ROLES
+        .iter()
+        .map(|&r| device.queues().by_role(r).queue)
+        .collect();
+    assert_eq!(
+        handle.queue_owner_count(),
+        unique_vk_queues.len(),
+        "owner thread count must match distinct physical VkQueue count"
+    );
+    for &a in &ALL_QUEUE_ROLES {
+        for &b in &ALL_QUEUE_ROLES {
+            let same_vk = device.queues().by_role(a).queue == device.queues().by_role(b).queue;
+            let same_tid = handle.queue_owner_thread_id(a) == handle.queue_owner_thread_id(b);
+            assert_eq!(same_vk, same_tid, "owner deduplication mismatch for {a:?} vs {b:?}");
+        }
+    }
+
+    let direct_tid = handle.queue_owner_thread_id(QueueRole::Direct).unwrap();
+    let compute_tid = handle.queue_owner_thread_id(QueueRole::AsyncCompute).unwrap();
+    *gate.target_tid.lock() = Some(direct_tid);
+
+    let raw = device.raw();
+    let direct_fam = device.queues().direct.family_index;
+    let compute_fam = device.queues().async_compute.family_index;
+    const BYTE_LEN: u64 = 4096;
+
+    let (buf_a, mem_a) = create_host_buffer(
+        &device,
+        BYTE_LEN,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        &[direct_fam],
+    );
+    let (buf_b, mem_b) = create_host_buffer(
+        &device,
+        BYTE_LEN,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        &[compute_fam],
+    );
+    let (pool_a, cmds_a) = create_pool_and_cmds(&device, direct_fam, 1);
+    let (pool_b, cmds_b) = create_pool_and_cmds(&device, compute_fam, 1);
+
+    let record_fill = |cmd: vk::CommandBuffer, buf: vk::Buffer, pattern: u32| {
+        let begin_ci = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let barrier = [vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)
+            .buffer(buf)
+            .offset(0)
+            .size(BYTE_LEN)];
+        let dep = vk::DependencyInfo::default().buffer_memory_barriers(&barrier);
+        // SAFETY: `cmd` and `buf` are valid live Vulkan handles on `device`.
+        unsafe {
+            raw.begin_command_buffer(cmd, &begin_ci).expect("begin");
+            raw.cmd_fill_buffer(cmd, buf, 0, BYTE_LEN, pattern);
+            raw.cmd_pipeline_barrier2(cmd, &dep);
+            raw.end_command_buffer(cmd).expect("end");
+        }
+    };
+    record_fill(cmds_a[0], buf_a, 0x1111_2222);
+    record_fill(cmds_b[0], buf_b, 0x3333_4444);
+
+    let fid = FenceId(500);
+    let fence_word = handle.register_fence(fid, 0);
+
+    // 1. Submit real GPU fill on Direct -> Direct's owner blocks 500 ms inside SubmitGate!
+    // SAFETY: `cmds_a[0]` and `buf_a` remain live until after `wait_idle`.
+    let r_a = unsafe {
+        handle.submit(QueueRole::Direct, SubmitWork::from_command_buffer(cmds_a[0]))
+    }
+    .expect("submit Direct");
+
+    {
+        let mut g = gate.entered.lock();
+        if !*g {
+            let _ = gate.cv.wait_for(&mut g, Duration::from_secs(2));
+        }
+        assert!(*g, "Direct owner must enter SubmitGate");
+    }
+
+    // 2. While Direct's owner is blocked 500 ms in SubmitGate: L0 CPU fence signal, stats, and
+    //    (when AsyncCompute has its own physical VkQueue) real GPU submit on AsyncCompute run freely!
+    let t_check = Instant::now();
+    handle.signal_fence_cpu(fid, 999).expect("signal_fence_cpu");
+    assert_eq!(fence_word.load(Ordering::Acquire), 999);
+    let _ = handle.stats().expect("stats while Direct is blocked");
+
+    let ran_b_concurrently = AtomicBool::new(false);
+    if compute_tid != direct_tid {
+        // SAFETY: `cmds_b[0]` and `buf_b` remain live until after `wait_idle`.
+        let out_b = unsafe {
+            handle.submit(
+                QueueRole::AsyncCompute,
+                SubmitWork::from_command_buffer(cmds_b[0]),
+            )
+        }
+        .expect("submit AsyncCompute")
+        .wait_timeout(Duration::from_millis(250))
+        .expect("poll AsyncCompute")
+        .expect("AsyncCompute must submit while Direct is blocked 500 ms in SubmitGate");
+        assert!(
+            handle
+                .wait_ticket(out_b.ticket, Duration::from_secs(5))
+                .expect("wait AsyncCompute")
+        );
+        let words_b = read_u32_buffer(&device, mem_b, (BYTE_LEN / 4) as usize);
+        assert!(words_b.iter().all(|&w| w == 0x3333_4444));
+        ran_b_concurrently.store(true, Ordering::Release);
+    }
+    assert!(
+        t_check.elapsed() < Duration::from_millis(300),
+        "L0 & AsyncCompute took {:?} while Direct was blocked 500 ms",
+        t_check.elapsed()
+    );
+    if compute_tid != direct_tid {
+        assert!(ran_b_concurrently.load(Ordering::Acquire));
+    }
+
+    // 3. Direct finishes after its 500 ms SubmitGate hold and writes exact pattern.
+    let out_a = r_a
+        .wait_timeout(Duration::from_secs(2))
+        .expect("wait Direct")
+        .expect("Direct dispatched");
+    assert!(
+        handle
+            .wait_ticket(out_a.ticket, Duration::from_secs(5))
+            .expect("wait Direct ticket")
+    );
+    let words_a = read_u32_buffer(&device, mem_a, (BYTE_LEN / 4) as usize);
+    assert!(words_a.iter().all(|&w| w == 0x1111_2222));
+
+    assert!(handle.wait_idle(Duration::from_secs(5)).expect("wait_idle"));
+    // SAFETY: All GPU work has retired cleanly.
+    unsafe {
+        raw.destroy_command_pool(pool_b, None);
+        raw.destroy_command_pool(pool_a, None);
+        raw.destroy_buffer(buf_b, None);
+        raw.destroy_buffer(buf_a, None);
+        raw.free_memory(mem_b, None);
+        raw.free_memory(mem_a, None);
+    }
+    sched.shutdown();
+    drop(device);
+    assert_zero_vvl_errors(
+        &instance,
+        "live blocking SubmitGate on Direct + concurrent L0 & AsyncCompute",
+    );
+}
+
+#[test]
+fn vvl_owner_thread_panic_poisons_fences_and_drops_with_zero_vuid_errors() {
+    use std::sync::atomic::AtomicUsize;
+    use vk_scheduler::{SubmitGate, SubmitGateGuard};
+
+    struct PanicOnSecondSubmit(AtomicUsize);
+    impl SubmitGate for PanicOnSecondSubmit {
+        fn enter_submit(&self) -> SubmitGateGuard<'_> {
+            if self.0.fetch_add(1, Ordering::AcqRel) == 1 {
+                panic!("simulated live owner-thread panic inside SubmitGate");
+            }
+            SubmitGateGuard::noop()
+        }
+    }
+
+    let Some((instance, device)) = try_create_vvl_device(QuirkOverrides {
+        sparse_unbind_zero_page: QuirkOverride::ForceOn,
+        ..QuirkOverrides::default()
+    }) else {
+        return;
+    };
+
+    let cfg = SchedulerConfig {
+        max_frames: 64,
+        ..SchedulerConfig::default()
+    }
+    .with_submit_gate(Arc::new(PanicOnSecondSubmit(AtomicUsize::new(0))));
+    let sched = QueueScheduler::spawn(device.clone(), cfg).expect("spawn QueueScheduler");
+    let handle = sched.handle();
+
+    let raw = device.raw();
+    let direct_fam = device.queues().direct.family_index;
+    let (buf, mem) = create_host_buffer(
+        &device,
+        ZERO_PAGE_BYTES,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        &[direct_fam],
+    );
+    let (pool, cmds) = create_pool_and_cmds(&device, direct_fam, 1);
+    let begin_ci = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: `cmds[0]` and `buf` are valid on `device`.
+    unsafe {
+        raw.begin_command_buffer(cmds[0], &begin_ci).expect("begin");
+        raw.cmd_fill_buffer(cmds[0], buf, 0, ZERO_PAGE_BYTES, 0xABCD_1234);
+        raw.end_command_buffer(cmds[0]).expect("end");
+    }
+
+    let fence_word = handle.register_fence(FenceId(901), 7);
+
+    // 1st submit succeeds on live GPU.
+    // SAFETY: `cmds[0]` and `buf` stay alive until after `sched` drops.
+    let _ok = unsafe {
+        handle.submit(QueueRole::Direct, SubmitWork::from_command_buffer(cmds[0]))
+    }
+    .expect("submit 1")
+    .wait()
+    .expect("1st submit succeeds");
+
+    // 2nd submit panics inside SubmitGate on Direct's owner thread -> DeviceLost + u64::MAX!
+    // SAFETY: Empty SubmitWork carries zero raw Vulkan command buffers.
+    let err = unsafe { handle.submit(QueueRole::Direct, SubmitWork::new()) }
+        .expect("submit 2")
+        .wait()
+        .expect_err("owner panic must return DeviceLost");
+    assert!(err.is_device_lost());
+    assert!(handle.is_device_lost());
+    assert_eq!(fence_word.load(Ordering::Acquire), FENCE_DEVICE_LOST_VALUE);
+
+    // Drop must drain L0 -> join owners -> device.wait_idle() -> destroy semaphores/ZeroPage cleanly!
+    drop(sched);
+    // SAFETY: `QueueScheduler::drop` waited `device.wait_idle()`.
+    unsafe {
+        raw.destroy_command_pool(pool, None);
+        raw.destroy_buffer(buf, None);
+        raw.free_memory(mem, None);
+    }
+    drop(device);
+    assert_zero_vvl_errors(&instance, "live owner-thread panic + clean drop");
+}
