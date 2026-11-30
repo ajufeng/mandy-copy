@@ -31,6 +31,9 @@ pub(super) mod intersect;
 /// itself from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b).
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
+/// VIctory #559 / DexNom PR 62: a buffer size query gets its own handle (AMD RDNA 4 compiler crash).
+#[path = "amd_size.rs"]
+mod amd_size;
 
 /// Format loads that move 16-bit halves without the d16 form, a child
 /// module so it shares the emitter's state.
@@ -9050,7 +9053,7 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd_size.rs (VIctory #559)
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
