@@ -7,37 +7,33 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use vk_linux_loader::{LoadedModuleTable, PeImageSet, StaticTlsTemplate};
 use vk_memory::{PAGE_SIZE_USIZE, SectionView};
 use vk_os_pal::{
-    HostVirtualMemory, NtSyncDriver, NtSyncObject, PAGE_GRANULARITY, PageProt, SectionBacking,
-    VirtualMemoryPal, map_section_shadow_view,
+    HostVirtualMemory, NtSyncDriver, PAGE_GRANULARITY, PageProt, SectionBacking, VirtualMemoryPal,
+    map_section_shadow_view,
 };
 
 use crate::abi::{
-    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS,
+    ConsoleDeviceType, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
     HleError, MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, win32_prot_to_pal,
 };
+use crate::dstorage::DStorageStatusArrayShared;
+use crate::dstorage_queue::QueueShared;
+use crate::ntdll::{RegisteredFunctionTable, StaticPdataEntry};
+use crate::threads::GuestThreadRecord;
 use crate::vfs::SandboxedVfs;
+use crate::xgameruntime::TaskQueueTable;
 
-/// Default synthetic `HMODULE` returned by `GetModuleHandleW(NULL)` when no explicit main
-/// executable image has been registered yet.
-pub const DEFAULT_MAIN_MODULE_HANDLE: usize = 0x0000_0001_4000_0000;
-
-/// Callback used by `GetProcAddress` to resolve a `(module_name, proc_name)` pair.
-pub type ProcLookupFn = Arc<dyn Fn(&str, &str) -> Option<usize> + Send + Sync>;
-
-/// Kernel handle table entry owned by [`HleHostState`].
-pub enum HandleEntry {
-    /// NT event backed by `vk-os-pal::NtSyncObject` (`/dev/ntsync` or in-process fallback).
-    Event(Arc<NtSyncObject>),
-    /// Read-only sandboxed VFS file handle.
-    File(Arc<Mutex<File>>),
-}
+pub use crate::host_tables::{
+    DEFAULT_MAIN_MODULE_HANDLE, HandleEntry, HandleTable, ModuleTable, ProcLookupFn, TlsState,
+    normalize_dll_name,
+};
 
 /// Per-64 KiB granule bookkeeping for one `VirtualAlloc` reservation/commit region.
 #[derive(Clone, Debug)]
@@ -160,213 +156,6 @@ impl XMemPhysicalPool {
     }
 }
 
-/// Handle table state.
-pub struct HandleTable {
-    next_handle: usize,
-    entries: FxHashMap<usize, HandleEntry>,
-}
-
-impl HandleTable {
-    fn new() -> Self {
-        Self {
-            next_handle: 0x1000,
-            entries: FxHashMap::default(),
-        }
-    }
-
-    pub fn insert(&mut self, entry: HandleEntry) -> usize {
-        let handle = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(4);
-        if self.next_handle == 0 || self.next_handle == usize::MAX {
-            self.next_handle = 0x1000;
-        }
-        self.entries.insert(handle, entry);
-        handle
-    }
-
-    pub fn get_event(&self, handle: usize) -> Option<Arc<NtSyncObject>> {
-        match self.entries.get(&handle) {
-            Some(HandleEntry::Event(ev)) => Some(Arc::clone(ev)),
-            _ => None,
-        }
-    }
-
-    pub fn get_file(&self, handle: usize) -> Option<Arc<Mutex<File>>> {
-        match self.entries.get(&handle) {
-            Some(HandleEntry::File(f)) => Some(Arc::clone(f)),
-            _ => None,
-        }
-    }
-
-    pub fn remove(&mut self, handle: usize) -> Option<HandleEntry> {
-        self.entries.remove(&handle)
-    }
-}
-
-/// Per-host TLS index allocator and per-thread TLS values + Win32 `LastError`.
-pub struct TlsState {
-    allocated: Vec<bool>,
-    values: FxHashMap<(u32, u32), usize>,
-    last_errors: FxHashMap<u32, u32>,
-}
-
-impl TlsState {
-    /// Maximum per-process Win32 TLS slot count (`64` inline TEB slots + `1024` expansion slots).
-    pub const MAX_SLOTS: usize = 1088;
-
-    fn new() -> Self {
-        Self {
-            allocated: vec![false; Self::MAX_SLOTS],
-            values: FxHashMap::default(),
-            last_errors: FxHashMap::default(),
-        }
-    }
-
-    pub fn alloc(&mut self) -> Option<u32> {
-        let idx = self.allocated.iter().position(|&used| !used)?;
-        self.allocated[idx] = true;
-        Some(idx as u32)
-    }
-
-    pub fn free(&mut self, idx: u32) -> bool {
-        let Some(slot) = self.allocated.get_mut(idx as usize) else {
-            return false;
-        };
-        if !*slot {
-            return false;
-        }
-        *slot = false;
-        self.values.retain(|&(_, s), _| s != idx);
-        true
-    }
-
-    pub fn get(&self, tid: u32, idx: u32) -> Option<usize> {
-        if !self.allocated.get(idx as usize).copied().unwrap_or(false) {
-            return None;
-        }
-        Some(self.values.get(&(tid, idx)).copied().unwrap_or(0))
-    }
-
-    pub fn set(&mut self, tid: u32, idx: u32, val: usize) -> bool {
-        if !self.allocated.get(idx as usize).copied().unwrap_or(false) {
-            return false;
-        }
-        self.values.insert((tid, idx), val);
-        true
-    }
-
-    pub fn last_error(&self, tid: u32) -> u32 {
-        self.last_errors.get(&tid).copied().unwrap_or(ERROR_SUCCESS)
-    }
-
-    pub fn set_last_error(&mut self, tid: u32, err: u32) {
-        self.last_errors.insert(tid, err);
-    }
-}
-
-/// Synthetic loaded-module registry supporting `GetModuleHandleW` and `GetProcAddress`.
-pub struct ModuleTable {
-    by_name: FxHashMap<String, usize>,
-    by_handle: FxHashMap<usize, String>,
-    main_module_handle: usize,
-    next_handle: usize,
-    proc_lookup: Option<ProcLookupFn>,
-}
-
-impl ModuleTable {
-    fn new() -> Self {
-        let mut tbl = Self {
-            by_name: FxHashMap::default(),
-            by_handle: FxHashMap::default(),
-            main_module_handle: DEFAULT_MAIN_MODULE_HANDLE,
-            next_handle: 0x0000_7FF0_0001_0000,
-            proc_lookup: None,
-        };
-        for name in [
-            "kernelbase",
-            "kernel32",
-            "xmem",
-            "d3d12_x",
-            "d3d12_xs",
-            "xgameruntime",
-            "xboxbvhbuilder",
-        ] {
-            tbl.register(name, None);
-        }
-        tbl
-    }
-
-    /// Registers `name` with either an explicit module base or a fresh synthetic handle.
-    ///
-    /// Evicts stale reverse entries if `name` is re-registered at a new explicit base or if
-    /// `explicit_base` replaces a prior module at the same address.
-    pub fn register(&mut self, name: &str, explicit_base: Option<usize>) -> usize {
-        let norm = normalize_dll_name(name);
-        match explicit_base {
-            Some(base) => {
-                if let Some(old_handle) = self.by_name.remove(&norm) {
-                    self.by_handle.remove(&old_handle);
-                }
-                if let Some(old_name) = self.by_handle.remove(&base) {
-                    self.by_name.remove(&old_name);
-                }
-                self.by_name.insert(norm.clone(), base);
-                self.by_handle.insert(base, norm);
-                base
-            }
-            None => {
-                if let Some(&existing) = self.by_name.get(&norm) {
-                    return existing;
-                }
-                let handle = self.next_handle;
-                self.next_handle = self.next_handle.wrapping_add(0x1_0000);
-                self.by_name.insert(norm.clone(), handle);
-                self.by_handle.insert(handle, norm);
-                handle
-            }
-        }
-    }
-
-    /// Registers the main guest executable module returned by `GetModuleHandleW(NULL)`.
-    pub fn set_main_module(&mut self, name: &str, base: usize) -> usize {
-        let handle = self.register(name, Some(base));
-        self.main_module_handle = handle;
-        handle
-    }
-
-    /// Returns the `HMODULE` for `GetModuleHandleW(NULL)`.
-    #[inline]
-    pub const fn main_module_handle(&self) -> usize {
-        self.main_module_handle
-    }
-
-    pub fn lookup_handle(&self, name: &str) -> Option<usize> {
-        let norm = normalize_dll_name(name);
-        self.by_name.get(&norm).copied()
-    }
-
-    pub fn lookup_name(&self, handle: usize) -> Option<&str> {
-        self.by_handle.get(&handle).map(String::as_str)
-    }
-
-    pub fn set_proc_lookup(&mut self, f: ProcLookupFn) {
-        self.proc_lookup = Some(f);
-    }
-
-    pub fn resolve_proc(&self, handle: usize, proc_name: &str) -> Option<usize> {
-        let mod_name = self.lookup_name(handle)?;
-        let f = self.proc_lookup.as_ref()?;
-        f(mod_name, proc_name)
-    }
-}
-
-/// Normalizes a Win32 DLL name: strips directory prefixes, lowercases ASCII, strips `.dll`.
-pub fn normalize_dll_name(raw: &str) -> String {
-    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
-    let lower = base.to_ascii_lowercase();
-    lower.strip_suffix(".dll").unwrap_or(&lower).to_string()
-}
-
 /// Scoped native Linux x86-64 HLE host state.
 ///
 /// Activated per-thread for guest execution via [`HleHostState::activate`], returning an RAII
@@ -382,6 +171,17 @@ pub struct HleHostState {
     pub(crate) xmem_phys: Mutex<XMemPhysicalPool>,
     pub(crate) tls: Mutex<TlsState>,
     pub(crate) modules: Mutex<ModuleTable>,
+    pub(crate) loaded_modules: Mutex<Option<Arc<LoadedModuleTable>>>,
+    pub(crate) static_tls_templates: Mutex<Vec<StaticTlsTemplate>>,
+    pub(crate) threads: Mutex<Vec<Arc<GuestThreadRecord>>>,
+    pub(crate) thread_descriptions: Mutex<FxHashMap<u32, String>>,
+    pub(crate) unwind_tables: Mutex<Vec<RegisteredFunctionTable>>,
+    pub(crate) static_pdata: Mutex<Vec<StaticPdataEntry>>,
+    pub(crate) console_device_type: AtomicU32,
+    pub(crate) task_queues: Mutex<TaskQueueTable>,
+    pub(crate) dstorage_files: Mutex<FxHashMap<usize, Arc<Mutex<Option<File>>>>>,
+    pub(crate) dstorage_status_arrays: Mutex<FxHashMap<usize, Arc<DStorageStatusArrayShared>>>,
+    pub(crate) dstorage_queues: Mutex<Vec<Weak<QueueShared>>>,
     pub(crate) vfs: Option<SandboxedVfs>,
     pub(crate) process_id: u32,
 }
@@ -414,6 +214,17 @@ impl HleHostState {
             xmem_phys: Mutex::new(XMemPhysicalPool::new()),
             tls: Mutex::new(TlsState::new()),
             modules: Mutex::new(modules),
+            loaded_modules: Mutex::new(None),
+            static_tls_templates: Mutex::new(Vec::new()),
+            threads: Mutex::new(Vec::new()),
+            thread_descriptions: Mutex::new(FxHashMap::default()),
+            unwind_tables: Mutex::new(Vec::new()),
+            static_pdata: Mutex::new(Vec::new()),
+            console_device_type: AtomicU32::new(ConsoleDeviceType::XboxSeriesX as u32),
+            task_queues: Mutex::new(TaskQueueTable::new()),
+            dstorage_files: Mutex::new(FxHashMap::default()),
+            dstorage_status_arrays: Mutex::new(FxHashMap::default()),
+            dstorage_queues: Mutex::new(Vec::new()),
             vfs,
             process_id: std::process::id(),
         })
@@ -423,7 +234,24 @@ impl HleHostState {
     pub fn activate(self: &Arc<Self>) -> ActiveHleGuard {
         let guard_id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
         let _ = ACTIVE_HOST_STACK.try_with(|stack| {
-            stack.borrow_mut().push((guard_id, Arc::clone(self)));
+            stack
+                .borrow_mut()
+                .push((guard_id, ActiveHostRef::Strong(Arc::clone(self))));
+        });
+        ActiveHleGuard {
+            guard_id,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Activates a weak host reference on a spawned worker/guest thread so live background
+    /// threads never hold a strong `Arc<HleHostState>` that blocks or defers [`HleHostState::drop`].
+    pub(crate) fn activate_weak(weak: Weak<Self>) -> ActiveHleGuard {
+        let guard_id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        let _ = ACTIVE_HOST_STACK.try_with(|stack| {
+            stack
+                .borrow_mut()
+                .push((guard_id, ActiveHostRef::Weak(weak)));
         });
         ActiveHleGuard {
             guard_id,
@@ -445,6 +273,56 @@ impl HleHostState {
     /// Registers the main guest PE executable returned by `GetModuleHandleW(NULL)`.
     pub fn register_main_module(&self, name: &str, base: usize) -> usize {
         self.modules.lock().set_main_module(name, base)
+    }
+
+    /// Registers an entire [`PeImageSet`] so child threads spawned via `CreateThread` inherit
+    /// multi-DLL static TLS templates, `GetModuleHandleW` / `GetProcAddress` resolve sibling
+    /// modules, and `RtlLookupFunctionEntry` / `NtQueryVirtualMemory` observe every mapped image.
+    pub fn register_image_set(&self, image_set: &PeImageSet) {
+        *self.loaded_modules.lock() = Some(Arc::clone(image_set.module_table()));
+        *self.static_tls_templates.lock() = image_set.tls_templates().to_vec();
+        let mut pdata = self.static_pdata.lock();
+        pdata.clear();
+        let mut mods = self.modules.lock();
+        let main_base = image_set.main_module().map(|m| m.mapped_base());
+        for (name, module) in image_set.modules() {
+            if Some(module.mapped_base()) == main_base {
+                mods.set_main_module(&name, module.mapped_base());
+            } else {
+                mods.register(&name, Some(module.mapped_base()));
+            }
+            if !module.exception_functions().is_empty() {
+                pdata.push(StaticPdataEntry {
+                    base_address: module.mapped_base() as u64,
+                    mapped_len: module.mapped_len(),
+                    entries: module.exception_functions().to_vec().into_boxed_slice(),
+                });
+            }
+        }
+        let table = Arc::clone(image_set.module_table());
+        mods.set_proc_lookup(Arc::new(move |dll, name| {
+            let hle = crate::resolver::LinuxHleResolver::new();
+            table
+                .resolve_export_with_fallback(dll, name, Some(&hle))
+                .or_else(|| hle.resolve_export_by_name(dll, name))
+        }));
+    }
+
+    /// Configures the reported Xbox console model (`XboxSeriesX` or `XboxSeriesS`).
+    #[inline]
+    pub fn set_console_device_type(&self, dev: ConsoleDeviceType) {
+        self.console_device_type.store(dev as u32, Ordering::Release);
+    }
+
+    /// Returns the configured Xbox console model (`XboxSeriesX` by default).
+    #[inline]
+    pub fn console_device_type(&self) -> ConsoleDeviceType {
+        ConsoleDeviceType::from_u32(self.console_device_type.load(Ordering::Acquire))
+    }
+
+    /// Returns the recorded thread description for `tid`, if set via `SetThreadDescription`.
+    pub fn thread_description(&self, tid: u32) -> Option<String> {
+        self.thread_descriptions.lock().get(&tid).cloned()
     }
 
     /// Maps an allocated 64 KiB physical page ID into an always-readable [`vk_memory::SectionView`]
@@ -598,6 +476,20 @@ impl HleHostState {
 
 impl Drop for HleHostState {
     fn drop(&mut self) {
+        // 1. Terminate all XTaskQueue workers, DirectStorage queue workers, and join all guest
+        //    threads BEFORE releasing virtual memory, physical pages, or heap allocations.
+        self.task_queues.get_mut().shutdown_all();
+        let ds_queues = std::mem::take(self.dstorage_queues.get_mut());
+        for weak_q in ds_queues {
+            if let Some(q) = weak_q.upgrade() {
+                q.shutdown_and_join();
+            }
+        }
+        let threads = std::mem::take(self.threads.get_mut());
+        for th in threads {
+            th.cancel_and_join();
+        }
+
         let regions: Vec<VmemRegion> = self.vmem_regions.get_mut().drain().map(|(_, v)| v).collect();
         for reg in regions {
             // SAFETY: Every tracked region was allocated by `self.vmem` and is unmapped once on Drop.
@@ -671,8 +563,22 @@ impl Drop for ActiveHleGuard {
     }
 }
 
+enum ActiveHostRef {
+    Strong(Arc<HleHostState>),
+    Weak(Weak<HleHostState>),
+}
+
+impl ActiveHostRef {
+    fn upgrade(&self) -> Option<Arc<HleHostState>> {
+        match self {
+            Self::Strong(arc) => Some(Arc::clone(arc)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
 thread_local! {
-    static ACTIVE_HOST_STACK: RefCell<Vec<(u64, Arc<HleHostState>)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_HOST_STACK: RefCell<Vec<(u64, ActiveHostRef)>> = const { RefCell::new(Vec::new()) };
     static THREAD_ID_CACHE: u32 = alloc_thread_id();
 }
 
@@ -704,7 +610,7 @@ pub fn current_tid_u32() -> u32 {
 #[inline]
 pub fn with_active_host<R>(default: R, f: impl FnOnce(&Arc<HleHostState>) -> R) -> R {
     let host = ACTIVE_HOST_STACK
-        .try_with(|stack| stack.borrow().last().map(|(_, h)| Arc::clone(h)))
+        .try_with(|stack| stack.borrow().last().and_then(|(_, h)| h.upgrade()))
         .ok()
         .flatten();
     match host {

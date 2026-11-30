@@ -6,8 +6,10 @@ use parking_lot::RwLock;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::error::LoadError;
-use crate::mapper::MappedPeModule;
+use crate::mapper::{ImportResolver, MappedPeModule};
 use crate::pe::RuntimeFunction;
+
+const MAX_FORWARDER_DEPTH: usize = 16;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const PAGE_SIZE: usize = 4096;
@@ -17,10 +19,24 @@ pub(crate) const PERM_READ: u8 = 1;
 pub(crate) const PERM_WRITE: u8 = 2;
 pub(crate) const PERM_EXEC: u8 = 4;
 
-/// Thread-safe registry of live mapped PE modules supporting `.pdata` exception lookup by guest RIP.
+/// Entry in [`LoadedModuleTable`] pairing an optional normalized DLL name with its mapped module.
+struct RegisteredModule {
+    normalized_name: Option<String>,
+    module: Arc<MappedPeModule>,
+}
+
+/// Normalizes a DLL/module name for case-insensitive lookup (strips directory prefix and `.dll`).
+pub(crate) fn normalize_module_name(raw: &str) -> String {
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".dll").unwrap_or(&lower).to_string()
+}
+
+/// Thread-safe registry of live mapped PE modules supporting `.pdata` exception lookup by guest RIP,
+/// named module lookup, and cross-DLL export resolution.
 #[derive(Default)]
 pub struct LoadedModuleTable {
-    modules: RwLock<Vec<Arc<MappedPeModule>>>,
+    modules: RwLock<Vec<RegisteredModule>>,
 }
 
 impl LoadedModuleTable {
@@ -29,15 +45,173 @@ impl LoadedModuleTable {
         Self::default()
     }
 
-    /// Registers a mapped PE module for `.pdata` unwind lookup.
+    /// Registers an anonymous mapped PE module for `.pdata` unwind lookup.
     pub fn register(&self, module: Arc<MappedPeModule>) {
-        self.modules.write().push(module);
+        self.modules.write().push(RegisteredModule {
+            normalized_name: None,
+            module,
+        });
+    }
+
+    /// Registers a named mapped PE module for `.pdata` unwind lookup and cross-DLL export resolution.
+    pub fn register_named(&self, name: &str, module: Arc<MappedPeModule>) {
+        let norm = normalize_module_name(name);
+        let mut guard = self.modules.write();
+        guard.retain(|m| m.normalized_name.as_deref() != Some(norm.as_str()));
+        guard.push(RegisteredModule {
+            normalized_name: Some(norm),
+            module,
+        });
+    }
+
+    /// Returns a mapped PE module by name (case-insensitive, optional `.dll` suffix).
+    pub fn lookup_by_name(&self, name: &str) -> Option<Arc<MappedPeModule>> {
+        let norm = normalize_module_name(name);
+        let guard = self.modules.read();
+        guard
+            .iter()
+            .find(|m| m.normalized_name.as_deref() == Some(norm.as_str()))
+            .map(|m| Arc::clone(&m.module))
+    }
+
+    /// Returns the mapped PE module containing `addr` (if any).
+    pub fn lookup_by_addr(&self, addr: usize) -> Option<Arc<MappedPeModule>> {
+        let guard = self.modules.read();
+        guard
+            .iter()
+            .find(|m| {
+                addr >= m.module.mapped_base()
+                    && addr < m.module.mapped_base().saturating_add(m.module.mapped_len())
+            })
+            .map(|m| Arc::clone(&m.module))
+    }
+
+    /// Resolves an export by name from a registered named sibling DLL, following forwarded
+    /// export chains (`"TARGET.Symbol"` or `"TARGET.#Ordinal"`) up to `MAX_FORWARDER_DEPTH`.
+    pub fn resolve_export(&self, dll: &str, symbol: &str) -> Option<usize> {
+        self.resolve_export_with_fallback(dll, symbol, None)
+    }
+
+    /// Resolves an export by ordinal from a registered named sibling DLL, following forwarded
+    /// export chains up to `MAX_FORWARDER_DEPTH`.
+    pub fn resolve_export_by_ordinal(&self, dll: &str, ordinal: u16) -> Option<usize> {
+        self.resolve_export_by_ordinal_with_fallback(dll, ordinal, None)
+    }
+
+    /// Resolves an export by name, following sibling forwarders and optionally delegating
+    /// forwarder targets to `fallback`.
+    pub fn resolve_export_with_fallback(
+        &self,
+        dll: &str,
+        symbol: &str,
+        fallback: Option<&dyn ImportResolver>,
+    ) -> Option<usize> {
+        self.resolve_chain_name(dll, symbol, fallback, 0)
+    }
+
+    /// Resolves an export by ordinal, following sibling forwarders and optionally delegating
+    /// forwarder targets to `fallback`.
+    pub fn resolve_export_by_ordinal_with_fallback(
+        &self,
+        dll: &str,
+        ordinal: u16,
+        fallback: Option<&dyn ImportResolver>,
+    ) -> Option<usize> {
+        self.resolve_chain_ordinal(dll, ordinal, fallback, 0)
+    }
+
+    fn resolve_chain_name(
+        &self,
+        dll: &str,
+        symbol: &str,
+        fallback: Option<&dyn ImportResolver>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth >= MAX_FORWARDER_DEPTH {
+            return None;
+        }
+        if let Some(module) = self.lookup_by_name(dll) {
+            if let Some(addr) = module.resolve_export(symbol) {
+                return Some(addr);
+            }
+            if let Some(fwd) = module
+                .exports()
+                .iter()
+                .find(|e| e.name.as_deref() == Some(symbol) && e.forwarder.is_some())
+                .and_then(|e| e.forwarder.as_deref())
+            {
+                return self.follow_forwarder(fwd, fallback, depth + 1);
+            }
+        }
+        if depth > 0 {
+            fallback.and_then(|fb| fb.resolve_by_name(dll, symbol))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_chain_ordinal(
+        &self,
+        dll: &str,
+        ordinal: u16,
+        fallback: Option<&dyn ImportResolver>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth >= MAX_FORWARDER_DEPTH {
+            return None;
+        }
+        if let Some(module) = self.lookup_by_name(dll) {
+            if let Some(addr) = module.resolve_export_by_ordinal(ordinal) {
+                return Some(addr);
+            }
+            if let Some(fwd) = module
+                .exports()
+                .iter()
+                .find(|e| e.ordinal == u32::from(ordinal) && e.forwarder.is_some())
+                .and_then(|e| e.forwarder.as_deref())
+            {
+                return self.follow_forwarder(fwd, fallback, depth + 1);
+            }
+        }
+        if depth > 0 {
+            fallback.and_then(|fb| fb.resolve_by_ordinal(dll, ordinal))
+        } else {
+            None
+        }
+    }
+
+    fn follow_forwarder(
+        &self,
+        forwarder: &str,
+        fallback: Option<&dyn ImportResolver>,
+        next_depth: usize,
+    ) -> Option<usize> {
+        let (target_dll, target_sym) = forwarder.rsplit_once('.')?;
+        if target_dll.is_empty() || target_sym.is_empty() {
+            return None;
+        }
+        if let Some(ord_str) = target_sym.strip_prefix('#') {
+            let ord = ord_str.parse::<u16>().ok()?;
+            self.resolve_chain_ordinal(target_dll, ord, fallback, next_depth)
+        } else {
+            self.resolve_chain_name(target_dll, target_sym, fallback, next_depth)
+        }
+    }
+
+    /// Returns a snapshot of all currently registered mapped PE modules.
+    pub fn snapshot_modules(&self) -> Vec<Arc<MappedPeModule>> {
+        self.modules
+            .read()
+            .iter()
+            .map(|e| Arc::clone(&e.module))
+            .collect()
     }
 
     /// Looks up the owning module base and [`RuntimeFunction`] covering absolute guest `rip`.
     pub fn lookup_runtime_function(&self, rip: usize) -> Option<(usize, RuntimeFunction)> {
         let guard = self.modules.read();
-        for module in guard.iter() {
+        for entry in guard.iter() {
+            let module = &entry.module;
             if rip >= module.mapped_base()
                 && rip < module.mapped_base().saturating_add(module.mapped_len())
             {

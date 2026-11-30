@@ -11,7 +11,9 @@ use crate::mapper_sys::{
     PAGE_SIZE, PERM_READ, PERM_WRITE, RawMapping, align_up, perm_bits_to_linux,
 };
 use crate::pe::{ExportEntry, PeImage, RuntimeFunction};
-use crate::teb::GuestTeb;
+use crate::teb::{GuestTeb, StaticTlsTemplate};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::teb::{MIN_STATIC_TLS_ALIGN, decode_pe_tls_alignment};
 
 pub use crate::mapper_sys::LoadedModuleTable;
 
@@ -71,6 +73,8 @@ pub struct MappedPeModule {
     tls_callback_vas: Vec<u64>,
     tls_template: Vec<u8>,
     tls_zero_fill: usize,
+    tls_align: usize,
+    tls_index: Option<u32>,
     exception_functions: Vec<RuntimeFunction>,
     exports: Vec<ExportEntry>,
     section_protections: Vec<SectionProtection>,
@@ -84,12 +88,26 @@ const _: () = {
 };
 
 impl MappedPeModule {
-    /// Parses, maps, relocates, resolves imports, and W^X-protects a PE32+ image in memory.
+    /// Parses, maps, relocates, resolves imports, and W^X-protects a PE32+ image in memory
+    /// using static TLS slot index `0`.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn load(
         bytes: &[u8],
         resolver: &dyn ImportResolver,
         opts: MapOptions,
+    ) -> Result<Self, LoadError> {
+        Self::load_with_tls_index(bytes, resolver, opts, 0)
+    }
+
+    /// Parses, maps, relocates, resolves imports, and W^X-protects a PE32+ image in memory,
+    /// assigning `tls_index` to its `IMAGE_TLS_DIRECTORY64::AddressOfIndex` when a `.tls`
+    /// directory is present.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn load_with_tls_index(
+        bytes: &[u8],
+        resolver: &dyn ImportResolver,
+        opts: MapOptions,
+        tls_index: u32,
     ) -> Result<Self, LoadError> {
         let pe = PeImage::parse(bytes)?;
 
@@ -260,8 +278,12 @@ impl MappedPeModule {
         let mut tls_callback_vas = Vec::new();
         let mut tls_template = Vec::new();
         let mut tls_zero_fill = 0usize;
+        let mut tls_align = MIN_STATIC_TLS_ALIGN;
+        let mut assigned_tls_index = None;
         if let Some(ref tls) = pe.tls {
+            assigned_tls_index = Some(tls_index);
             tls_zero_fill = tls.size_of_zero_fill as usize;
+            tls_align = decode_pe_tls_alignment(tls.characteristics);
             if tls.raw_data_end_va > tls.raw_data_start_va {
                 let tpl_len = (tls.raw_data_end_va - tls.raw_data_start_va) as usize;
                 if let Some(rel_start) = tls.raw_data_start_va.checked_sub(pe.image_base) {
@@ -282,10 +304,10 @@ impl MappedPeModule {
             if let Some(idx_off) = tls.address_of_index_va.checked_sub(pe.image_base) {
                 let idx_off = idx_off as usize;
                 if idx_off.checked_add(4).is_some_and(|e| e <= mapped_len) {
-                    // Main executable gets TLS slot index 0 (`gs:[0x58][0]`).
+                    // Assign this module's static TLS slot index (`gs:[0x58][tls_index]`).
                     // SAFETY: `[idx_off, idx_off + 4)` is inside our owned RW mapping.
                     unsafe {
-                        ((mapped_base + idx_off) as *mut u32).write_unaligned(0);
+                        ((mapped_base + idx_off) as *mut u32).write_unaligned(tls_index);
                     }
                 }
             }
@@ -395,6 +417,8 @@ impl MappedPeModule {
             tls_callback_vas,
             tls_template,
             tls_zero_fill,
+            tls_align,
+            tls_index: assigned_tls_index,
             exception_functions: pe.exception_functions,
             exports: pe.exports,
             section_protections,
@@ -406,8 +430,19 @@ impl MappedPeModule {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     pub fn load(
         bytes: &[u8],
+        resolver: &dyn ImportResolver,
+        opts: MapOptions,
+    ) -> Result<Self, LoadError> {
+        Self::load_with_tls_index(bytes, resolver, opts, 0)
+    }
+
+    /// Portable non-Linux-x86_64 stub returning [`LoadError::UnsupportedPlatform`].
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub fn load_with_tls_index(
+        bytes: &[u8],
         _resolver: &dyn ImportResolver,
         _opts: MapOptions,
+        _tls_index: u32,
     ) -> Result<Self, LoadError> {
         let pe = PeImage::parse(bytes)?;
         tracing::debug!(
@@ -485,6 +520,24 @@ impl MappedPeModule {
         self.tls_zero_fill
     }
 
+    /// Returns the assigned static TLS index (`gs:[0x58][idx]`) if this module has a `.tls` dir.
+    #[inline]
+    pub const fn tls_index(&self) -> Option<u32> {
+        self.tls_index
+    }
+
+    /// Returns a cloned [`StaticTlsTemplate`] for this module's `.tls` section (honoring PE
+    /// `Characteristics` alignment, minimum 16 bytes).
+    pub fn tls_template_spec(&self) -> StaticTlsTemplate {
+        StaticTlsTemplate::with_align(self.tls_template.clone(), self.tls_zero_fill, self.tls_align)
+    }
+
+    /// Returns the decoded static TLS alignment in bytes (`>= 16`, up to `4096`).
+    #[inline]
+    pub const fn tls_align(&self) -> usize {
+        self.tls_align
+    }
+
     /// Returns parsed `.pdata` exception functions.
     #[inline]
     pub fn exception_functions(&self) -> &[RuntimeFunction] {
@@ -509,6 +562,19 @@ impl MappedPeModule {
             .iter()
             .find(|e| {
                 e.name.as_deref() == Some(name)
+                    && e.forwarder.is_none()
+                    && e.rva != 0
+                    && (e.rva as usize) < self.mapped_len
+            })
+            .and_then(|e| self.mapped_base.checked_add(e.rva as usize))
+    }
+
+    /// Resolves an exported function ordinal to its live virtual address strictly inside this image.
+    pub fn resolve_export_by_ordinal(&self, ordinal: u16) -> Option<usize> {
+        self.exports
+            .iter()
+            .find(|e| {
+                e.ordinal == u32::from(ordinal)
                     && e.forwarder.is_none()
                     && e.rva != 0
                     && (e.rva as usize) < self.mapped_len

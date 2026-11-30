@@ -31,6 +31,8 @@ pub struct BuiltPe {
     pub rdata_rva: u32,
     /// RVA of `.data` (`0` if absent).
     pub data_rva: u32,
+    /// RVA of `_tls_index` inside `.data` (`0` if no TLS directory was configured).
+    pub tls_index_rva: u32,
     /// Exact IAT slot RVAs keyed by `(dll_name, symbol_name)`.
     pub iat_rvas: FxHashMap<(String, String), u32>,
     /// Exact `.rdata` RVAs for named read-only blobs.
@@ -51,6 +53,8 @@ pub struct PeLayoutPlan {
     pub rdata_rva: u32,
     /// RVA of `.data` (`0` if empty).
     pub data_rva: u32,
+    /// RVA of `_tls_index` inside `.data` (`0` if no TLS directory was configured).
+    pub tls_index_rva: u32,
     /// Exact IAT slot RVAs keyed by `(dll_name, symbol_name)`.
     pub iat_rvas: FxHashMap<(String, String), u32>,
     /// Exact `.rdata` RVAs for named read-only blobs.
@@ -76,6 +80,7 @@ struct NamedBlob {
 struct PlannedExport {
     name: String,
     rva: u32,
+    forwarder: Option<String>,
 }
 
 struct RdataImage {
@@ -237,6 +242,17 @@ impl SyntheticPeBuilder {
         self.exports.push(PlannedExport {
             name: name.to_string(),
             rva,
+            forwarder: None,
+        });
+        self
+    }
+
+    /// Adds a forwarded export (`name` -> `"target_dll.Symbol"`).
+    pub fn add_forwarded_export(&mut self, name: &str, forwarder: &str) -> &mut Self {
+        self.exports.push(PlannedExport {
+            name: name.to_string(),
+            rva: 0,
+            forwarder: Some(forwarder.to_string()),
         });
         self
     }
@@ -269,6 +285,7 @@ impl SyntheticPeBuilder {
         let rdata_span = align_up_u32(rdata.bytes.len().max(1) as u32, SECTION_ALIGNMENT);
 
         let mut data_rvas = FxHashMap::default();
+        let mut tls_index_rva = 0u32;
         let data_rva = if !self.data_blobs.is_empty() || self.tls_template.is_some() {
             let base = rdata_rva + rdata_span;
             let mut cur = 0usize;
@@ -276,6 +293,10 @@ impl SyntheticPeBuilder {
                 cur = align_up_usize(cur, blob.align);
                 data_rvas.insert(blob.label.clone(), base + cur as u32);
                 cur += blob.bytes.len();
+            }
+            if self.tls_template.is_some() {
+                cur = align_up_usize(cur, 8);
+                tls_index_rva = base + cur as u32;
             }
             base
         } else {
@@ -287,6 +308,7 @@ impl SyntheticPeBuilder {
             text_rva,
             rdata_rva,
             data_rva,
+            tls_index_rva,
             iat_rvas: rdata.iat_rvas,
             rodata_rvas: rdata.rodata_rvas,
             data_rvas,
@@ -329,6 +351,7 @@ impl SyntheticPeBuilder {
 
         // Build optional `.data` (also holds `_tls_index` when TLS is configured).
         let mut data_bytes = Vec::new();
+        let mut tls_index_rva = 0u32;
         if !self.data_blobs.is_empty() || self.tls_template.is_some() {
             data_rva = next_rva;
             for blob in &self.data_blobs {
@@ -338,7 +361,7 @@ impl SyntheticPeBuilder {
             }
             if let Some(ref tls_tpl) = self.tls_template {
                 pad_vec(&mut data_bytes, 8);
-                let tls_index_rva = data_rva + data_bytes.len() as u32;
+                tls_index_rva = data_rva + data_bytes.len() as u32;
                 data_bytes.extend_from_slice(&0u32.to_le_bytes());
 
                 pad_vec(&mut rdata_bytes, 8);
@@ -450,6 +473,7 @@ impl SyntheticPeBuilder {
             text_rva,
             rdata_rva,
             data_rva,
+            tls_index_rva,
             iat_rvas,
             rodata_rvas,
             data_rvas,
@@ -542,16 +566,24 @@ impl SyntheticPeBuilder {
             buf.extend_from_slice(b"synthetic.dll\0");
 
             let mut name_rvas = Vec::with_capacity(self.exports.len());
+            let mut fwd_rvas = Vec::with_capacity(self.exports.len());
             for exp in &self.exports {
                 name_rvas.push(rdata_rva + buf.len() as u32);
                 buf.extend_from_slice(exp.name.as_bytes());
                 buf.push(0);
+                if let Some(ref fwd) = exp.forwarder {
+                    fwd_rvas.push(Some(rdata_rva + buf.len() as u32));
+                    buf.extend_from_slice(fwd.as_bytes());
+                    buf.push(0);
+                } else {
+                    fwd_rvas.push(None);
+                }
             }
 
             pad_vec(&mut buf, 4);
             let funcs_rva = rdata_rva + buf.len() as u32;
-            for exp in &self.exports {
-                buf.extend_from_slice(&exp.rva.to_le_bytes());
+            for (exp, fwd_rva) in self.exports.iter().zip(fwd_rvas) {
+                buf.extend_from_slice(&fwd_rva.unwrap_or(exp.rva).to_le_bytes());
             }
 
             let names_tbl_rva = rdata_rva + buf.len() as u32;

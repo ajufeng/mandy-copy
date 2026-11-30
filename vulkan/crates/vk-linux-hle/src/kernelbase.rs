@@ -19,10 +19,9 @@ use vk_os_pal::{
 
 use crate::abi::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE,
-    MEM_RESERVE, MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0, WAIT_FAILED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, checked_ref, checked_slice, checked_write, hle_ffi_guard,
-    win32_prot_to_pal,
+    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+    MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, checked_ref, checked_slice, checked_write, hle_ffi_guard, win32_prot_to_pal,
 };
 use crate::host_state::{HandleEntry, current_tid_u32, with_active_host};
 
@@ -31,6 +30,14 @@ pub use crate::kernelbase_sys::{
     CreateFileW, GetCurrentProcessId, GetCurrentThreadId, GetFileSizeEx, GetLastError,
     GetModuleHandleW, GetProcAddress, QueryPerformanceCounter, QueryPerformanceFrequency, ReadFile,
     SetLastError, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+};
+pub use crate::ntdll::{
+    GetSystemInfo, GlobalMemoryStatusEx, NtQueryVirtualMemory, RtlAddFunctionTable,
+    RtlDeleteFunctionTable, RtlLookupFunctionEntry,
+};
+pub use crate::threads::{
+    CreateThread, ExitThread, GetCurrentThread, GetExitCodeThread, ResumeThread,
+    SetThreadDescription, SuspendThread,
 };
 
 /// Static address-hashed sequence buckets backing arbitrary-width (`1/2/4/8`-byte) `WaitOnAddress`
@@ -259,49 +266,7 @@ pub unsafe extern "win64" fn VirtualQuery(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            let addr = lp_address as usize;
-            let query_base = addr & !(PAGE_GRANULARITY - 1);
-            let regions = host.vmem_regions.lock();
-            let info = if let Some(reg) = regions
-                .values()
-                .find(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
-            {
-                let start_idx = (query_base.saturating_sub(reg.base)) / PAGE_GRANULARITY;
-                let committed = reg.granule_committed[start_idx];
-                let prot = reg.granule_protect[start_idx];
-                let mut end_idx = start_idx + 1;
-                while end_idx < reg.granule_committed.len()
-                    && reg.granule_committed[end_idx] == committed
-                    && reg.granule_protect[end_idx] == prot
-                {
-                    end_idx += 1;
-                }
-                MemoryBasicInformation {
-                    base_address: reg.base + start_idx * PAGE_GRANULARITY,
-                    allocation_base: reg.base,
-                    allocation_protect: reg.allocation_protect,
-                    partition_id: 0,
-                    _pad0: 0,
-                    region_size: (end_idx - start_idx) * PAGE_GRANULARITY,
-                    state: if committed { MEM_COMMIT } else { MEM_RESERVE },
-                    protect: prot,
-                    mem_type: MEM_PRIVATE,
-                    _pad1: 0,
-                }
-            } else {
-                MemoryBasicInformation {
-                    base_address: query_base,
-                    allocation_base: 0,
-                    allocation_protect: 0,
-                    partition_id: 0,
-                    _pad0: 0,
-                    region_size: PAGE_GRANULARITY,
-                    state: MEM_FREE,
-                    protect: PAGE_NOACCESS,
-                    mem_type: 0,
-                    _pad1: 0,
-                }
-            };
+            let info = host.query_memory_basic_info(lp_address as usize);
             // SAFETY: `lp_buffer` verified non-null, aligned, and `dw_length >= size_of`.
             unsafe { checked_write(lp_buffer, info) };
             required
@@ -378,10 +343,12 @@ pub extern "win64" fn ResetEvent(h_event: usize) -> i32 {
 }
 
 /// `kernelbase!WaitForSingleObject` (`extern "win64"`).
+///
+/// Waits on either an NT event handle or a Win64 guest thread handle (`CreateThread`).
 pub extern "win64" fn WaitForSingleObject(h_handle: usize, dw_milliseconds: u32) -> u32 {
     hle_ffi_guard(WAIT_FAILED, || {
         with_active_host(WAIT_FAILED, |host| {
-            let Some(ev) = host.handles.lock().get_event(h_handle) else {
+            let Some(ev) = host.handles.lock().get_waitable(h_handle) else {
                 host.set_last_error(ERROR_INVALID_HANDLE);
                 return WAIT_FAILED;
             };
@@ -426,7 +393,7 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
             {
                 let table = host.handles.lock();
                 for &h in raw_handles {
-                    let Some(ev) = table.get_event(h) else {
+                    let Some(ev) = table.get_waitable(h) else {
                         host.set_last_error(ERROR_INVALID_HANDLE);
                         return WAIT_FAILED;
                     };

@@ -138,4 +138,19 @@ pub enum LoadError {
     /// Requested native loader operation is not supported on this host OS/architecture.
     #[error("unsupported host platform for native PE execution: {0}")]
     UnsupportedPlatform(&'static str),
+    /// A sibling DLL's `DllMain(DLL_PROCESS_ATTACH)` returned `FALSE` (`0`).
+    #[error("DLL '{name}' initialization (DllMain) returned FALSE")]
+    DllInitFailed {
+        /// DLL module name.
+        name: String,
+    },
+    /// Attempted to run a [`crate::PeImageSet`] before loading a main executable.
+    #[error("no main executable loaded in PeImageSet")]
+    NoMainModule,
+    /// Attempted to load a module whose normalized DLL name is already present in [`crate::PeImageSet`].
+    #[error("duplicate module '{name}' already loaded in PeImageSet")]
+    DuplicateModule {
+        /// Duplicate module name.
+        name: String,
+    },
 }

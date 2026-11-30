@@ -7,6 +7,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod image_set;
 pub mod mapper;
 mod mapper_sys;
 pub mod pe;
@@ -15,6 +16,9 @@ pub mod teb;
 
 pub use builder::{BuiltPe, PeLayoutPlan, SyntheticPeBuilder};
 pub use error::{LoadError, PeError};
+pub use image_set::{
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH, PeImageSet,
+};
 pub use mapper::{ImportResolver, LoadedModuleTable, MapOptions, MappedPeModule, SectionProtection};
 pub use pe::{
     BaseRelocation, DIR_BASERELOC, DIR_EXCEPTION, DIR_EXPORT, DIR_IMPORT, DIR_TLS, DOS_MAGIC,
@@ -26,7 +30,8 @@ pub use pe::{
     SectionHeader, TlsDirectory,
 };
 pub use teb::{
-    GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, GuestThreadContext, TEB_INLINE_TLS_SLOTS,
+    GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, GuestThreadContext, MIN_STATIC_TLS_ALIGN,
+    StaticTlsTemplate, TEB_INLINE_TLS_SLOTS, decode_pe_tls_alignment,
 };
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
 pub use teb::{ScopedGuestGs, active_gs_mechanism, read_gs_base};

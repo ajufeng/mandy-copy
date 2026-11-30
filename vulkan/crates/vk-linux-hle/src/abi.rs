@@ -52,7 +52,75 @@ pub const MEM_RESERVE: u32 = 0x0000_2000;
 pub const MEM_DECOMMIT: u32 = 0x0000_4000;
 pub const MEM_RELEASE: u32 = 0x0000_8000;
 pub const MEM_FREE: u32 = 0x0001_0000;
+/// Win32 `MEM_PRIVATE` memory type.
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
+/// Win32 `MEM_IMAGE` memory type.
+pub const MEM_IMAGE: u32 = 0x0100_0000;
+
+/// Win32 thread creation flag: start suspended (`CREATE_SUSPENDED`).
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// Win32 `STILL_ACTIVE` thread exit code (`259`).
+pub const STILL_ACTIVE: u32 = 259;
+/// Win32 maximum thread suspend count (`MAXIMUM_SUSPEND_COUNT = 127`).
+pub const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+/// Win32 `ERROR_SIGNAL_REFUSED` (`156`, returned when suspend count would exceed 127).
+pub const ERROR_SIGNAL_REFUSED: u32 = 156;
+/// Win32 `GetCurrentProcess()` pseudo-handle (`(HANDLE)-1`).
+pub const CURRENT_PROCESS_PSEUDO_HANDLE: usize = usize::MAX;
+/// Win32 `GetCurrentThread()` pseudo-handle (`(HANDLE)-2`).
+pub const CURRENT_THREAD_PSEUDO_HANDLE: usize = usize::MAX - 1;
+
+/// NTSTATUS success (`0x0000_0000`).
+pub const STATUS_SUCCESS: i32 = 0;
+/// NTSTATUS invalid information class (`0xC000_0003`).
+pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
+/// NTSTATUS buffer too small (`0xC000_0004`).
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+/// NTSTATUS invalid handle (`0xC000_0008`).
+pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+/// NTSTATUS invalid parameter (`0xC000_000D`).
+pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+/// Win32/COM `E_HANDLE` (`0x8007_0006`).
+pub const E_HANDLE: i32 = 0x8007_0006u32 as i32;
+
+/// Xbox console device type reported by `XSystemGetDeviceType` / `XSystemGetAnalyticsInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ConsoleDeviceType {
+    /// Xbox Series S (`XboxScarlettLockhart = 6`).
+    XboxSeriesS = 6,
+    /// Xbox Series X (`XboxScarlettAnaconda = 7`).
+    XboxSeriesX = 7,
+}
+
+impl ConsoleDeviceType {
+    /// Converts a raw `XSystemDeviceType` discriminant back to [`ConsoleDeviceType`].
+    #[inline]
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            6 => Self::XboxSeriesS,
+            _ => Self::XboxSeriesX,
+        }
+    }
+
+    /// Returns the analytics form factor string for this console model.
+    #[inline]
+    pub const fn form_name(self) -> &'static str {
+        match self {
+            Self::XboxSeriesS => "Xbox Series S",
+            Self::XboxSeriesX => "Xbox Series X",
+        }
+    }
+
+    /// Returns the nominal physical RAM size in bytes (16 GiB Series X / 10 GiB Series S).
+    #[inline]
+    pub const fn total_phys_bytes(self) -> u64 {
+        match self {
+            Self::XboxSeriesS => 10u64 * 1024 * 1024 * 1024,
+            Self::XboxSeriesX => 16u64 * 1024 * 1024 * 1024,
+        }
+    }
+}
 
 /// Win32 page protection constants.
 pub const PAGE_NOACCESS: u32 = 0x01;
@@ -128,6 +196,65 @@ const _: () = {
     assert!(offset_of!(MemoryBasicInformation, state) == 0x20);
     assert!(offset_of!(MemoryBasicInformation, protect) == 0x24);
     assert!(offset_of!(MemoryBasicInformation, mem_type) == 0x28);
+};
+
+/// Windows x86-64 `SYSTEM_INFO` (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemInfo {
+    pub processor_architecture: u16,
+    pub reserved: u16,
+    pub page_size: u32,
+    pub minimum_application_address: usize,
+    pub maximum_application_address: usize,
+    pub active_processor_mask: usize,
+    pub number_of_processors: u32,
+    pub processor_type: u32,
+    pub allocation_granularity: u32,
+    pub processor_level: u16,
+    pub processor_revision: u16,
+}
+
+const _: () = {
+    assert!(size_of::<SystemInfo>() == 48);
+    assert!(offset_of!(SystemInfo, processor_architecture) == 0x00);
+    assert!(offset_of!(SystemInfo, page_size) == 0x04);
+    assert!(offset_of!(SystemInfo, minimum_application_address) == 0x08);
+    assert!(offset_of!(SystemInfo, maximum_application_address) == 0x10);
+    assert!(offset_of!(SystemInfo, active_processor_mask) == 0x18);
+    assert!(offset_of!(SystemInfo, number_of_processors) == 0x20);
+    assert!(offset_of!(SystemInfo, processor_type) == 0x24);
+    assert!(offset_of!(SystemInfo, allocation_granularity) == 0x28);
+    assert!(offset_of!(SystemInfo, processor_level) == 0x2C);
+    assert!(offset_of!(SystemInfo, processor_revision) == 0x2E);
+};
+
+/// Windows x86-64 `MEMORYSTATUSEX` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStatusEx {
+    pub dw_length: u32,
+    pub dw_memory_load: u32,
+    pub ull_total_phys: u64,
+    pub ull_avail_phys: u64,
+    pub ull_total_page_file: u64,
+    pub ull_avail_page_file: u64,
+    pub ull_total_virtual: u64,
+    pub ull_avail_virtual: u64,
+    pub ull_avail_extended_virtual: u64,
+}
+
+const _: () = {
+    assert!(size_of::<MemoryStatusEx>() == 64);
+    assert!(offset_of!(MemoryStatusEx, dw_length) == 0x00);
+    assert!(offset_of!(MemoryStatusEx, dw_memory_load) == 0x04);
+    assert!(offset_of!(MemoryStatusEx, ull_total_phys) == 0x08);
+    assert!(offset_of!(MemoryStatusEx, ull_avail_phys) == 0x10);
+    assert!(offset_of!(MemoryStatusEx, ull_total_page_file) == 0x18);
+    assert!(offset_of!(MemoryStatusEx, ull_avail_page_file) == 0x20);
+    assert!(offset_of!(MemoryStatusEx, ull_total_virtual) == 0x28);
+    assert!(offset_of!(MemoryStatusEx, ull_avail_virtual) == 0x30);
+    assert!(offset_of!(MemoryStatusEx, ull_avail_extended_virtual) == 0x38);
 };
 
 /// Catches any Rust panic so an unwind can NEVER cross an `extern "win64"` FFI boundary.

@@ -1,31 +1,50 @@
-//! Native Linux x86-64 Win64-ABI HLE host (`kernelbase`, `xmem`, `d3d12_x` bridge,
-//! Wayland-only surface & PipeWire audio adapters) backed by `vk-os-pal`.
+//! Native Linux x86-64 Win64-ABI HLE host (`kernelbase`, `ntdll`, `xmem`, `d3d12_x` bridge,
+//! `dstorage`, `bcpack`, `xgameruntime`, Wayland-only surface & PipeWire audio adapters) backed
+//! by `vk-os-pal`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(unused_must_use)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod abi;
+#[forbid(unsafe_code)]
+pub mod bcpack;
+#[forbid(unsafe_code)]
+mod bcpack_blocks;
 pub mod d3d12_bridge;
+pub mod dstorage;
+pub mod dstorage_abi;
+mod dstorage_queue;
 pub mod host_state;
+mod host_tables;
 pub mod kernelbase;
 mod kernelbase_sys;
+pub mod ntdll;
 pub mod resolver;
+pub mod threads;
 pub mod vfs;
 pub mod wayland_pipewire;
+pub mod xgameruntime;
 pub mod xmem;
+mod xtaskqueue;
+#[forbid(unsafe_code)]
+pub mod zlib_inflate;
 
 pub use abi::{
-    DELETE, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_NOT_SUPPORTED, ERROR_PROC_NOT_FOUND, ERROR_SUCCESS, ERROR_TIMEOUT, FALSE,
-    FILE_APPEND_DATA, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_WRITE_DATA,
-    GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HleError, INFINITE, INVALID_HANDLE_VALUE,
-    MAXIMUM_ALLOWED, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
-    MemoryBasicInformation, OPEN_EXISTING, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
+    CREATE_SUSPENDED, CURRENT_PROCESS_PSEUDO_HANDLE, CURRENT_THREAD_PSEUDO_HANDLE,
+    ConsoleDeviceType, DELETE, E_HANDLE, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_PROC_NOT_FOUND, ERROR_SIGNAL_REFUSED,
+    ERROR_SUCCESS, ERROR_TIMEOUT, FALSE, FILE_APPEND_DATA, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_READ_EA, FILE_WRITE_DATA, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HleError, INFINITE,
+    INVALID_HANDLE_VALUE, MAXIMUM_ALLOWED, MAXIMUM_SUSPEND_COUNT, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemoryBasicInformation,
+    MemoryStatusEx, OPEN_EXISTING, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
     PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, READ_CONTROL, READ_ONLY_ACCESS_MASK,
-    SYNCHRONIZE, TLS_OUT_OF_INDEXES, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, hle_ffi_guard,
+    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STILL_ACTIVE, SYNCHRONIZE, SystemInfo,
+    TLS_OUT_OF_INDEXES, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    hle_ffi_guard,
 };
 pub use d3d12_bridge::{
     D3D12XBOX_CHECKED_VERSION, D3D12XboxCreateDevice, IID_ID3D12_DEVICE, IID_IUNKNOWN, S_OK,

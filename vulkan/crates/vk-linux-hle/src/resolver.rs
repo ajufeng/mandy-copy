@@ -1,30 +1,25 @@
 //! [`LinuxHleResolver`] implementing [`vk_linux_loader::ImportResolver`] to bind PE32+
-//! imports (`kernelbase`, `kernel32`, `xmem`, `d3d12_x`, `xgameruntime`, `xboxbvhbuilder`)
-//! directly to native `extern "win64"` Rust shims.
+//! imports (`kernelbase`, `kernel32`, `ntdll`, `xmem`, `d3d12_x`, `dstorage`, `dstorage_xs`,
+//! `xgameruntime`, `xboxbvhbuilder`) directly to native `extern "win64"` Rust shims.
 
 use rustc_hash::FxHashMap;
 use vk_linux_loader::ImportResolver;
 
-use crate::abi::hle_ffi_guard;
 use crate::d3d12_bridge;
+use crate::dstorage;
 use crate::host_state::normalize_dll_name;
 use crate::kernelbase;
+use crate::ntdll;
+use crate::threads;
+use crate::xgameruntime;
 use crate::xmem;
 
-/// `xgameruntime!XSystemGetDeviceType` (`extern "win64"`): reports console Series X (`6`).
-pub extern "win64" fn xsystem_get_device_type() -> u32 {
-    hle_ffi_guard(6, || 6)
-}
-
-/// `xgameruntime!XGameRuntimeInitialize` (`extern "win64"`): returns `S_OK` (`0`).
-pub extern "win64" fn xgame_runtime_initialize() -> i32 {
-    hle_ffi_guard(0, || 0)
-}
-
-/// `xgameruntime!XGameRuntimeUninitialize` (`extern "win64"`): no-op cleanup.
-pub extern "win64" fn xgame_runtime_uninitialize() {
-    hle_ffi_guard((), || {});
-}
+/// `xgameruntime!XSystemGetDeviceType` (`extern "win64"`).
+pub use crate::xgameruntime::XSystemGetDeviceType as xsystem_get_device_type;
+/// `xgameruntime!XGameRuntimeInitialize` (`extern "win64"`).
+pub use crate::xgameruntime::XGameRuntimeInitialize as xgame_runtime_initialize;
+/// `xgameruntime!XGameRuntimeUninitialize` (`extern "win64"`).
+pub use crate::xgameruntime::XGameRuntimeUninitialize as xgame_runtime_uninitialize;
 
 /// Native Linux x86-64 PE import resolver binding Win32/Xbox DLLs to `extern "win64"` HLE shims.
 #[derive(Default)]
@@ -66,9 +61,13 @@ impl LinuxHleResolver {
             | "api-ms-win-core-handle-l1-1-0"
             | "api-ms-win-core-libraryloader-l1-2-0"
             | "api-ms-win-core-libraryloader-l1-1-0"
-            | "api-ms-win-core-errorhandling-l1-1-0" => resolve_kernelbase(name),
+            | "api-ms-win-core-errorhandling-l1-1-0"
+            | "api-ms-win-core-sysinfo-l1-1-0"
+            | "api-ms-win-core-sysinfo-l1-2-0" => resolve_kernelbase(name),
+            "ntdll" => resolve_ntdll(name),
             "xmem" => resolve_xmem(name),
             "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
+            "dstorage" | "dstorage_xs" => resolve_dstorage(name),
             "xgameruntime" => resolve_xgameruntime(name),
             "xboxbvhbuilder" => resolve_bvh_builder(name),
             _ => None,
@@ -119,9 +118,39 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "CreateFileW" => kernelbase::CreateFileW as *const () as usize,
         "ReadFile" => kernelbase::ReadFile as *const () as usize,
         "GetFileSizeEx" => kernelbase::GetFileSizeEx as *const () as usize,
+        "CreateThread" => threads::CreateThread as *const () as usize,
+        "ExitThread" => threads::ExitThread as *const () as usize,
+        "GetExitCodeThread" => threads::GetExitCodeThread as *const () as usize,
+        "ResumeThread" => threads::ResumeThread as *const () as usize,
+        "SuspendThread" => threads::SuspendThread as *const () as usize,
+        "GetCurrentThread" => threads::GetCurrentThread as *const () as usize,
+        "SetThreadDescription" => threads::SetThreadDescription as *const () as usize,
+        "GetSystemInfo" => ntdll::GetSystemInfo as *const () as usize,
+        "GlobalMemoryStatusEx" => ntdll::GlobalMemoryStatusEx as *const () as usize,
+        "RtlAddFunctionTable" => ntdll::RtlAddFunctionTable as *const () as usize,
+        "RtlDeleteFunctionTable" => ntdll::RtlDeleteFunctionTable as *const () as usize,
+        "RtlLookupFunctionEntry" => ntdll::RtlLookupFunctionEntry as *const () as usize,
         _ => return None,
     };
     Some(addr)
+}
+
+fn resolve_ntdll(name: &str) -> Option<usize> {
+    let addr = match name {
+        "NtQueryVirtualMemory" => ntdll::NtQueryVirtualMemory as *const () as usize,
+        "RtlAddFunctionTable" => ntdll::RtlAddFunctionTable as *const () as usize,
+        "RtlDeleteFunctionTable" => ntdll::RtlDeleteFunctionTable as *const () as usize,
+        "RtlLookupFunctionEntry" => ntdll::RtlLookupFunctionEntry as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_dstorage(name: &str) -> Option<usize> {
+    match name {
+        "DStorageGetFactory" => Some(dstorage::DStorageGetFactory as *const () as usize),
+        _ => None,
+    }
 }
 
 fn resolve_xmem(name: &str) -> Option<usize> {
@@ -147,9 +176,26 @@ fn resolve_d3d12(name: &str) -> Option<usize> {
 
 fn resolve_xgameruntime(name: &str) -> Option<usize> {
     let addr = match name {
-        "XSystemGetDeviceType" => xsystem_get_device_type as *const () as usize,
-        "XGameRuntimeInitialize" => xgame_runtime_initialize as *const () as usize,
-        "XGameRuntimeUninitialize" => xgame_runtime_uninitialize as *const () as usize,
+        "XSystemGetDeviceType" => xgameruntime::XSystemGetDeviceType as *const () as usize,
+        "XSystemGetAnalyticsInfo" => xgameruntime::XSystemGetAnalyticsInfo as *const () as usize,
+        "XGameRuntimeInitialize" => xgameruntime::XGameRuntimeInitialize as *const () as usize,
+        "XGameRuntimeUninitialize" => xgameruntime::XGameRuntimeUninitialize as *const () as usize,
+        "XTaskQueueCreate" => xgameruntime::XTaskQueueCreate as *const () as usize,
+        "XTaskQueueDuplicateHandle" => {
+            xgameruntime::XTaskQueueDuplicateHandle as *const () as usize
+        }
+        "XTaskQueueCloseHandle" => xgameruntime::XTaskQueueCloseHandle as *const () as usize,
+        "XTaskQueueSubmitCallback" => xgameruntime::XTaskQueueSubmitCallback as *const () as usize,
+        "XTaskQueueSubmitDelayedCallback" => {
+            xgameruntime::XTaskQueueSubmitDelayedCallback as *const () as usize
+        }
+        "XTaskQueueDispatch" => xgameruntime::XTaskQueueDispatch as *const () as usize,
+        "XTaskQueueTerminate" => xgameruntime::XTaskQueueTerminate as *const () as usize,
+        "XUserAddAsync" => xgameruntime::XUserAddAsync as *const () as usize,
+        "XUserAddResult" => xgameruntime::XUserAddResult as *const () as usize,
+        "XUserGetGamertag" => xgameruntime::XUserGetGamertag as *const () as usize,
+        "XUserGetLocalId" => xgameruntime::XUserGetLocalId as *const () as usize,
+        "XUserCloseHandle" => xgameruntime::XUserCloseHandle as *const () as usize,
         "XMemAlloc" => xmem::XMemAlloc as *const () as usize,
         "XMemFree" => xmem::XMemFree as *const () as usize,
         _ => return None,
