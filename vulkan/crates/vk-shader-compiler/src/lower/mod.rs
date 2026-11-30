@@ -5,6 +5,7 @@ pub mod bvh;
 mod bvh_rtz;
 mod gs_io;
 pub mod mem;
+mod mem_bounds;
 mod mem_ds_exp;
 mod mem_ds_ext;
 mod mem_format;
@@ -16,7 +17,9 @@ mod mimg_atomic;
 mod mimg_coords;
 mod mimg_desc;
 mod mimg_sample;
+mod prologue;
 pub mod ps_io;
+mod ps_io_epilogue;
 mod regfile;
 mod rounds;
 pub mod scalar;
@@ -75,6 +78,16 @@ pub struct LowerCtx<'a> {
     pub dpp_write_en: Option<ValueId>,
     /// Tracks whether any `s_barrier` or workgroup barrier was emitted.
     pub has_barrier: bool,
+    /// Constant-propagated compile-time literal `S#` sampler descriptors seen during lowering.
+    pub literal_samplers: Vec<[u32; 4]>,
+    /// SGPRs written exactly once in the entire program by a constant `s_mov_b32`.
+    pub(crate) single_const_sgprs: [Option<u32>; NUM_SGPRS],
+    /// SGPRs written by any instruction in the program (for root user-SGPR write-slot tracing).
+    pub(crate) written_sgprs: [bool; NUM_SGPRS],
+    /// Statically traced root user-SGPR byte offsets of buffer writes.
+    pub buf_write_slots: Vec<u32>,
+    /// Set to `true` if any buffer/global/flat write cannot be statically traced to a root slot.
+    pub buf_write_dynamic: bool,
     /// Pre-lowering Fragment shader analysis (`PerVertexKHR`, `Flat`, `vm`/`col` latches).
     pub ps_analysis: ps_io::PsAnalysis,
     /// Runtime Fragment shader state (inputs, barycentrics, `vm`/`col` export latches).
@@ -128,6 +141,8 @@ impl<'a> LowerCtx<'a> {
         let (_, scc_var) = b.add_local_var(bool_ty, Some("scc"));
         let (_, m0_var) = b.add_local_var(u32_ty, Some("m0"));
 
+        let (single_const_sgprs, written_sgprs) = scan_sgpr_const_defs(program);
+
         let mut ctx = Self {
             program,
             cfg,
@@ -141,6 +156,11 @@ impl<'a> LowerCtx<'a> {
             has_mem_write: false,
             dpp_write_en: None,
             has_barrier: cfg.has_barrier,
+            literal_samplers: Vec::new(),
+            single_const_sgprs,
+            written_sgprs,
+            buf_write_slots: Vec::new(),
+            buf_write_dynamic: false,
             ps_analysis,
             ps_state: ps_io::PsRuntimeState::default(),
             gs_state: gs_io::GsRuntimeState::default(),
@@ -165,6 +185,55 @@ impl<'a> LowerCtx<'a> {
 
         ctx.emit_entry_prologue();
         Ok(ctx)
+    }
+
+    /// Records a buffer write target for `ShaderManifest::buffer_write_slots`, validating
+    /// against each stage's user-SGPR push-constant layout (Mesh `s3` / `s[8..15]` / `s[16..31]`
+    /// and Compute `COMPUTE_PGM_RSRC2` system SGPRs).
+    pub(crate) fn record_buffer_write_vsharp(&mut self, vsharp_op: vk_rdna_decode::Operand) {
+        if let vk_rdna_decode::OperandKind::Sgpr { reg, .. } = vsharp_op.kind() {
+            let r = usize::from(reg);
+            if r + 4 <= 32 && (r..r + 4).all(|i| !self.written_sgprs[i]) {
+                let pc_byte_off = match self.key.stage {
+                    ShaderStage::Mesh => {
+                        // Mesh prologue (`lower/prologue.rs`): `s0..s2` & `s4..s7` map to `pc[r]`
+                        // (`s3` is `MERGED_WAVE_INFO`), `s8..s15` are zero-initialized, and
+                        // `s16..s31` map to `pc[r - 8]`.
+                        if r + 4 <= 8 && !(r..r + 4).contains(&3) {
+                            Some(u32::from(reg) * 4)
+                        } else if (16..=28).contains(&r) {
+                            Some((u32::from(reg) - 8) * 4)
+                        } else {
+                            None
+                        }
+                    }
+                    ShaderStage::Compute => {
+                        let user_limit = if let Some(rsrc2) = self.abi.meta.compute_rsrc2 {
+                            let has_sys = (rsrc2 & 0x0780) != 0;
+                            let has_user = ((rsrc2 >> 1) & 0x1F) != 0;
+                            if has_sys || has_user {
+                                usize::from(self.abi.meta.user_sgprs).min(32)
+                            } else {
+                                32
+                            }
+                        } else {
+                            32
+                        };
+                        if r + 4 <= user_limit {
+                            Some(u32::from(reg) * 4)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => Some(u32::from(reg) * 4),
+                };
+                if let Some(byte_off) = pc_byte_off {
+                    self.buf_write_slots.push(byte_off);
+                    return;
+                }
+            }
+        }
+        self.buf_write_dynamic = true;
     }
 
     /// Lowers the entire structured CFG according to the pre-lowering [`ScheduleMode`] and
@@ -204,120 +273,6 @@ impl<'a> LowerCtx<'a> {
                 .set_memory_model(AddressingModel::PhysicalStorageBuffer64, mem_model);
         }
         Ok(())
-    }
-
-    fn emit_entry_prologue(&mut self) {
-        let c0 = self.b.const_u32(0);
-        let c_false = self.b.const_bool(false);
-        self.b.store(self.vcc_lo_var, c0, MemoryAccess::NONE);
-        self.b.store(self.vcc_hi_var, c0, MemoryAccess::NONE);
-        self.b.store(self.scc_var, c_false, MemoryAccess::NONE);
-        self.b.store(self.m0_var, c0, MemoryAccess::NONE);
-        self.vcc_lo_ssa = Some(c0);
-        self.vcc_hi_ssa = Some(c0);
-        self.scc_ssa = Some(c_false);
-        self.m0_ssa = Some(c0);
-
-        // Fragment OMSetSampleMaskX demote prologue (before active init so IsHelperInvocationEXT sees demote).
-        if self.key.stage == ShaderStage::Fragment && self.key.sample_mask_demote {
-            self.abi.emit_sample_mask_demote_prologue(&mut self.b);
-        }
-
-        // Initialize %active: Fragment with `s_wqm` uses `!is_helper`; otherwise `true`.
-        let init_active = if self.key.stage == ShaderStage::Fragment && self.cfg.has_wqm {
-            let is_helper = self.wave_state.load_is_helper(&mut self.b);
-            let bool_ty = self.b.ty_bool();
-            self.b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(is_helper))
-        } else {
-            self.b.const_bool(true)
-        };
-        self.write_active(init_active);
-
-        // Initialize user SGPRs from push constants (up to max_sgpr capped at 32).
-        let pc_init_count = usize::from(self.cfg.max_sgpr).min(32);
-        match self.key.stage {
-            ShaderStage::Mesh => {
-                self.abi.emit_mesh_prologue(&mut self.b);
-                // Mesh ABI: s0..s7 <- pc[0..7], s8..s15 <- 0, s16..s31 <- pc[8..23].
-                for r in 0..pc_init_count {
-                    let val = if r < 8 {
-                        self.abi.load_pc_dword(&mut self.b, r as u32)
-                    } else if r < 16 {
-                        c0
-                    } else {
-                        self.abi.load_pc_dword(&mut self.b, (r - 8) as u32)
-                    };
-                    self.write_sgpr(r as u8, val);
-                }
-                if let Some(lidx_var) = self.abi.local_invocation_index {
-                    let u32_ty = self.b.ty_u32();
-                    let lidx = self.b.load(u32_ty, lidx_var, MemoryAccess::NONE, InstFlags::NONE);
-                    self.write_vgpr_raw(0, lidx);
-                }
-            }
-            ShaderStage::Compute => {
-                for r in 0..pc_init_count {
-                    let val = self.abi.load_pc_dword(&mut self.b, r as u32);
-                    self.write_sgpr(r as u8, val);
-                }
-                if let Some(lid_var) = self.abi.local_invocation_id {
-                    let u32_ty = self.b.ty_u32();
-                    let v3u32_ty = self.b.ty_vec(u32_ty, 3);
-                    let lid = self.b.load(v3u32_ty, lid_var, MemoryAccess::NONE, InstFlags::NONE);
-                    let lx = self.b.composite_extract(u32_ty, lid, &[0]);
-                    let ly = self.b.composite_extract(u32_ty, lid, &[1]);
-                    let lz = self.b.composite_extract(u32_ty, lid, &[2]);
-                    self.write_vgpr_raw(0, lx);
-                    if self.cfg.max_vgpr > 1 {
-                        self.write_vgpr_raw(1, ly);
-                    }
-                    if self.cfg.max_vgpr > 2 {
-                        self.write_vgpr_raw(2, lz);
-                    }
-                }
-            }
-            ShaderStage::Fragment => {
-                for r in 0..pc_init_count {
-                    let val = self.abi.load_pc_dword(&mut self.b, r as u32);
-                    self.write_sgpr(r as u8, val);
-                }
-                ps_io::emit_ps_prologue(self);
-            }
-            ShaderStage::Vertex => {
-                for r in 0..pc_init_count {
-                    let val = self.abi.load_pc_dword(&mut self.b, r as u32);
-                    self.write_sgpr(r as u8, val);
-                }
-                if let (Some(vi), Some(bv)) = (self.abi.vertex_index, self.abi.base_vertex) {
-                    let i32_ty = self.b.ty_i32();
-                    let u32_ty = self.b.ty_u32();
-                    let v_idx = self.b.load(i32_ty, vi, MemoryAccess::NONE, InstFlags::NONE);
-                    let b_vtx = self.b.load(i32_ty, bv, MemoryAccess::NONE, InstFlags::NONE);
-                    let rel = self.b.isub(v_idx, b_vtx);
-                    let rel_u = self.b.bitcast(u32_ty, rel);
-                    self.write_vgpr_raw(0, rel_u);
-                }
-                if let (Some(ii), Some(bi)) = (self.abi.instance_index, self.abi.base_instance) {
-                    let i32_ty = self.b.ty_i32();
-                    let u32_ty = self.b.ty_u32();
-                    let i_idx = self.b.load(i32_ty, ii, MemoryAccess::NONE, InstFlags::NONE);
-                    let b_inst = self.b.load(i32_ty, bi, MemoryAccess::NONE, InstFlags::NONE);
-                    let rel = self.b.isub(i_idx, b_inst);
-                    let rel_u = self.b.bitcast(u32_ty, rel);
-                    if self.cfg.max_vgpr > 3 {
-                        self.write_vgpr_raw(3, rel_u);
-                    }
-                }
-            }
-            ShaderStage::Geometry => {
-                for r in 0..pc_init_count {
-                    let val = self.abi.load_pc_dword(&mut self.b, r as u32);
-                    self.write_sgpr(r as u8, val);
-                }
-                gs_io::emit_gs_prologue(self);
-            }
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -717,5 +672,74 @@ impl<'a> LowerCtx<'a> {
             .terminator
             .is_some()
     }
+}
 
+/// Scans `program.insts` once to find SGPRs written by any instruction (`written`) and SGPRs
+/// written exclusively by a single constant `s_mov_b32` (`single_const`, used to detect
+/// cross-block literal `S#` sampler descriptors).
+fn scan_sgpr_const_defs(program: &DecodedProgram) -> ([Option<u32>; NUM_SGPRS], [bool; NUM_SGPRS]) {
+    use vk_rdna_decode::{Encoding, Opcode, OperandKind};
+    let mut def_count = [0u32; NUM_SGPRS];
+    let mut const_val = [None::<u32>; NUM_SGPRS];
+    let mut written = [false; NUM_SGPRS];
+
+    for inst in &program.insts {
+        let dst2_is_write = !matches!(
+            inst.encoding,
+            Encoding::Mimg | Encoding::Mubuf | Encoding::Mtbuf | Encoding::Exp
+        );
+        let dsts = if dst2_is_write {
+            [inst.dst, inst.dst2]
+        } else {
+            [inst.dst, vk_rdna_decode::Operand::NONE]
+        };
+        for dst in dsts {
+            if let OperandKind::Sgpr { reg, dwords } = dst.kind() {
+                for off in 0..dwords.max(1) {
+                    let idx = usize::from(reg.wrapping_add(off));
+                    if idx < NUM_SGPRS {
+                        written[idx] = true;
+                        def_count[idx] = def_count[idx].saturating_add(1);
+                    }
+                }
+            }
+        }
+        if matches!(inst.opcode, Opcode::SMovB32 | Opcode::SMovkI32)
+            && let OperandKind::Sgpr { reg, .. } = inst.dst.kind()
+            && usize::from(reg) < NUM_SGPRS
+        {
+            let imm = match inst.src[0].kind() {
+                OperandKind::LiteralIdx { idx } => program.literals.get(idx as usize).copied(),
+                OperandKind::InlineConst { code } => match code {
+                    128..=192 => Some(u32::from(code - 128)),
+                    193..=208 => Some((-(i32::from(code - 192))) as u32),
+                    240 => Some(0.5f32.to_bits()),
+                    241 => Some((-0.5f32).to_bits()),
+                    242 => Some(1.0f32.to_bits()),
+                    243 => Some((-1.0f32).to_bits()),
+                    244 => Some(2.0f32.to_bits()),
+                    245 => Some((-2.0f32).to_bits()),
+                    246 => Some(4.0f32.to_bits()),
+                    247 => Some((-4.0f32).to_bits()),
+                    248 => Some(0x3E22_F983u32), // 1/(2*pi)
+                    _ => None,
+                },
+                OperandKind::Imm16 { val, signed } => Some(if signed {
+                    i32::from(val as i16) as u32
+                } else {
+                    u32::from(val)
+                }),
+                _ => None,
+            };
+            const_val[usize::from(reg)] = imm;
+        }
+    }
+
+    let mut single_const = [None; NUM_SGPRS];
+    for i in 0..NUM_SGPRS {
+        if def_count[i] == 1 {
+            single_const[i] = const_val[i];
+        }
+    }
+    (single_const, written)
 }

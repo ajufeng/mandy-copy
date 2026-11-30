@@ -395,7 +395,18 @@ pub(crate) fn lower_image_resinfo(
                 },
             );
             let shift = ctx.b.iadd(base, level_u);
-            let mini = ctx.b.shift_right_logical(ext_u, shift);
+            // Clamp shift to [0, 31] to prevent SPIR-V UB on OOB mip queries (`shift >= 32`).
+            let c31 = ctx.b.const_u32(31);
+            let c32 = ctx.b.const_u32(32);
+            let safe_shift = ctx
+                .b
+                .glsl(u32_ty, GlslOp::UMin, &[shift, c31], InstFlags::NONE);
+            let mini_raw = ctx.b.shift_right_logical(ext_u, safe_shift);
+            let bool_ty = ctx.b.ty_bool();
+            let over = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::UGreaterThanEqual(shift, c32));
+            let mini = ctx.b.select(over, c0_u, mini_raw);
             ext_u = ctx.b.glsl(u32_ty, GlslOp::UMax, &[mini, c1_u], InstFlags::NONE);
         }
         *slot = ctx.b.select(ok, ext_u, c0_u);

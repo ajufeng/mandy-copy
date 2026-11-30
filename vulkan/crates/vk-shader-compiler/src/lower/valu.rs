@@ -45,7 +45,6 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
     let i32_ty = ctx.b.ty_i32();
     let f32_ty = ctx.b.ty_f32();
     let f16_ty = ctx.b.ty_f16();
-    let v2f32_ty = ctx.b.ty_vec(f32_ty, 2);
 
     let read_s0_u32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 0) };
     let read_s1_u32 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 1) };
@@ -329,13 +328,60 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         }
         Opcode::VCvtI32F32 => {
             let a = read_s0_f32(ctx);
-            let r = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(a));
+            let bool_ty = ctx.b.ty_bool();
+            let f0 = ctx.b.const_f32(0.0);
+            let f_max = ctx.b.const_f32(2_147_483_648.0); // 2^31 (exact in f32)
+            let f_min = ctx.b.const_f32(-2_147_483_648.0); // -2^31 (exact in f32)
+            let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(a));
+            let ge_max = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::FOrdGreaterThanEqual(a, f_max));
+            let le_min = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThanEqual(a, f_min));
+            let oob_hi = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(is_nan, ge_max));
+            let oob = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(oob_hi, le_min));
+            let safe = ctx.b.select(oob, f0, a);
+            let raw = ctx
+                .b
+                .emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(safe));
+            let i_zero = ctx.b.const_i32(0);
+            let i_max = ctx.b.const_i32(i32::MAX);
+            let i_min = ctx.b.const_i32(i32::MIN);
+            let r0 = ctx.b.select(le_min, i_min, raw);
+            let r1 = ctx.b.select(ge_max, i_max, r0);
+            let r = ctx.b.select(is_nan, i_zero, r1);
             ctx.write_op_i32(inst.dst, r);
             Ok(())
         }
         Opcode::VCvtU32F32 => {
             let a = read_s0_f32(ctx);
-            let r = ctx.b.convert_f_to_u(u32_ty, a);
+            let bool_ty = ctx.b.ty_bool();
+            let f0 = ctx.b.const_f32(0.0);
+            let f_max = ctx.b.const_f32(4_294_967_296.0); // 2^32 (exact in f32)
+            let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(a));
+            let ge_max = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::FOrdGreaterThanEqual(a, f_max));
+            let le_zero = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThanEqual(a, f0));
+            let zero_case = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(is_nan, le_zero));
+            let oob = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(zero_case, ge_max));
+            let safe = ctx.b.select(oob, f0, a);
+            let raw = ctx.b.convert_f_to_u(u32_ty, safe);
+            let u_zero = ctx.b.const_u32(0);
+            let u_max = ctx.b.const_u32(u32::MAX);
+            let r0 = ctx.b.select(ge_max, u_max, raw);
+            let r = ctx.b.select(zero_case, u_zero, r0);
             ctx.write_op_u32(inst.dst, r);
             Ok(())
         }
@@ -345,11 +391,14 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
                 .b
                 .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FConvert(a));
             if mods.clamp {
+                let bool_ty = ctx.b.ty_bool();
                 let c0 = ctx.b.const_f16_bits(0x0000);
                 let c1 = ctx.b.const_f16_bits(0x3C00);
+                let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(h));
+                let safe = ctx.b.select(is_nan, c0, h);
                 h = ctx
                     .b
-                    .glsl(f16_ty, GlslOp::FClamp, &[h, c0, c1], InstFlags::NO_CONTRACTION);
+                    .glsl(f16_ty, GlslOp::NClamp, &[safe, c0, c1], InstFlags::NO_CONTRACTION);
             }
             let u16_ty = ctx.b.ty_u16();
             let h_u16 = ctx.b.bitcast(u16_ty, h);
@@ -394,12 +443,28 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             Ok(())
         }
         Opcode::VCvtPkrtzF16F32 => {
-            let a = read_s0_f32(ctx);
-            let b = read_s1_f32(ctx);
-            let v2 = ctx.b.composite_construct(v2f32_ty, &[a, b]);
-            let packed =
-                ctx.b
-                    .glsl(u32_ty, GlslOp::PackHalf2x16, &[v2], InstFlags::NO_CONTRACTION);
+            let mut a = read_s0_f32(ctx);
+            let mut b = read_s1_f32(ctx);
+            if mods.clamp {
+                let bool_ty = ctx.b.ty_bool();
+                let f0 = ctx.b.const_f32(0.0);
+                let f1 = ctx.b.const_f32(1.0);
+                let na = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(a));
+                let sa = ctx.b.select(na, f0, a);
+                a = ctx
+                    .b
+                    .glsl(f32_ty, GlslOp::NClamp, &[sa, f0, f1], InstFlags::NO_CONTRACTION);
+                let nb = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(b));
+                let sb = ctx.b.select(nb, f0, b);
+                b = ctx
+                    .b
+                    .glsl(f32_ty, GlslOp::NClamp, &[sb, f0, f1], InstFlags::NO_CONTRACTION);
+            }
+            let lo = super::mem_format_tables::f16_bits(ctx, a, true);
+            let hi = super::mem_format_tables::f16_bits(ctx, b, true);
+            let c16 = ctx.b.const_u32(16);
+            let hi_sh = ctx.b.shift_left(hi, c16);
+            let packed = ctx.b.bitwise_or(lo, hi_sh);
             ctx.write_op_u32(inst.dst, packed);
             Ok(())
         }

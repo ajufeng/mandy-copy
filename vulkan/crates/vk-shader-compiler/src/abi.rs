@@ -10,11 +10,12 @@ use vk_rdna_decode::{
     PsInputRecord,
 };
 use vk_spv_ir::{
-    BuiltIn, ExecutionMode, FuncId, InstFlags, IrBuilder, MemoryAccess,
-    PushConstantTier, SelectionControl, ShaderStage, SpecializationKey,
-    StorageClass, StructMember, TypeId, ValueId, VarDecorations, WaveSize,
+    BuiltIn, ExecutionMode, FuncId, InstFlags, IrBuilder, MemoryAccess, PushConstantTier,
+    ShaderStage, SpecializationKey, StorageClass, StructMember, TypeId, ValueId, VarDecorations,
+    WaveSize,
 };
 
+use crate::abi_mesh::{MsParamSlot, PosExportLayout};
 use crate::cfg::CfgAnalysis;
 use crate::error::CompileError;
 use crate::stage_link::StageLinkMap;
@@ -26,6 +27,8 @@ pub struct ProgramMeta {
     pub wave_size: WaveSize,
     pub lds_bytes: u32,
     pub num_threads: [u32; 3],
+    pub user_sgprs: u8,
+    pub compute_rsrc2: Option<u32>,
     pub db_shader_control: Option<u32>,
     pub spi_ps_input_addr: Option<u32>,
     pub max_vertices: u32,
@@ -36,6 +39,8 @@ pub struct ProgramMeta {
     pub vs_inputs: Vec<(u32, ComponentType)>,
     pub gs_inputs: Vec<(u8, u32)>,
     pub gs_outputs: Vec<(u8, u32)>,
+    pub pos_layout: PosExportLayout,
+    pub ms_per_prim_params: Vec<u8>,
     pub stage_link: Option<StageLinkMap>,
 }
 
@@ -54,6 +59,8 @@ impl ProgramMeta {
             wave_size: key.program_wave,
             lds_bytes,
             num_threads: [default_x, 1, 1],
+            user_sgprs: 32,
+            compute_rsrc2: None,
             db_shader_control: None,
             spi_ps_input_addr: None,
             max_vertices: 64,
@@ -64,6 +71,8 @@ impl ProgramMeta {
             vs_inputs: Vec::new(),
             gs_inputs: Vec::new(),
             gs_outputs: Vec::new(),
+            pos_layout: PosExportLayout::default(),
+            ms_per_prim_params: Vec::new(),
             stage_link: None,
         }
     }
@@ -78,6 +87,26 @@ impl ProgramMeta {
         if lds_bytes == 0 && cfg.uses_lds && key.stage.has_workgroup_memory() {
             lds_bytes = 512;
         }
+        let compute_rsrc2 = header.compute_rsrc2;
+        let user_sgprs = if let Some(rsrc2) = compute_rsrc2 {
+            let from_rsrc2 = ((rsrc2 >> 1) & 0x1F) as u8;
+            if from_rsrc2 != 0 {
+                // `COMPUTE_PGM_RSRC2[5:1]` is the authoritative hardware user-SGPR count.
+                from_rsrc2
+            } else if header.user_sgprs > 0 && header.user_sgprs < 32 {
+                header.user_sgprs
+            } else if rsrc2 != 0 {
+                0
+            } else if header.user_sgprs > 0 {
+                header.user_sgprs
+            } else {
+                32
+            }
+        } else if header.user_sgprs > 0 {
+            header.user_sgprs
+        } else {
+            32
+        };
         let mut osg1_targets = Vec::new();
         for elem in &header.osg1 {
             if elem.system_value == 64 && elem.semantic_index < 8 {
@@ -103,11 +132,32 @@ impl ProgramMeta {
             .iter()
             .map(|e| (e.register as u8, e.system_value))
             .collect();
+        // Derive `Pos(1..=3)` misc/clip/cull slots from both `OSG1` and `PSG1` (FSSM `clip_cntl`
+        // fallback when DXBC `OSG1`/`PSG1` are absent is intentionally deferred).
+        let pos_layout = PosExportLayout::from_signatures(&header.osg1, &header.psg1);
+        let mut ms_per_prim_params: Vec<u8> = header
+            .producer_outputs
+            .iter()
+            .filter(|o| o.is_per_primitive())
+            .map(|o| o.param_index())
+            .collect();
+        for el in &header.psg1 {
+            if el.system_value == 0 && !el.semantic.to_ascii_uppercase().starts_with("SV_") {
+                let p = (el.register as u8) & 31;
+                if !ms_per_prim_params.contains(&p) {
+                    ms_per_prim_params.push(p);
+                }
+            }
+        }
+        ms_per_prim_params.sort_unstable();
+        ms_per_prim_params.dedup();
         Self {
             stage: key.stage,
             wave_size: key.program_wave,
             lds_bytes,
             num_threads,
+            user_sgprs,
+            compute_rsrc2,
             db_shader_control: header.db_shader_control,
             spi_ps_input_addr: header.spi_ps_input_addr,
             max_vertices: header.max_vertices.max(1),
@@ -118,6 +168,8 @@ impl ProgramMeta {
             vs_inputs,
             gs_inputs,
             gs_outputs,
+            pos_layout,
+            ms_per_prim_params,
             stage_link: None,
         }
     }
@@ -152,6 +204,7 @@ pub struct ShaderAbi {
     pub psb_u32_elem_ptr_ty: TypeId,
     // Compute / Mesh builtins
     pub workgroup_id: Option<ValueId>,
+    pub num_workgroups: Option<ValueId>,
     pub local_invocation_id: Option<ValueId>,
     pub local_invocation_index: Option<ValueId>,
     // Fragment builtins & outputs
@@ -165,6 +218,10 @@ pub struct ShaderAbi {
     pub instance_index: Option<ValueId>,
     pub base_instance: Option<ValueId>,
     pub pos_out: Option<ValueId>,
+    pub vs_clip_out: Option<ValueId>,
+    pub vs_cull_out: Option<ValueId>,
+    pub vs_layer_out: Option<ValueId>,
+    pub vs_viewport_out: Option<ValueId>,
     pub param_outputs: [Option<ValueId>; 32],
     pub vs_input_vars: FxHashMap<u32, (ValueId, TypeId)>,
     // MeshEXT staging (`Workgroup`) & outputs (strictly `%ms_cull` before `%ms_out_vtx`)
@@ -175,6 +232,15 @@ pub struct ShaderAbi {
     pub ms_cull_out: Option<ValueId>,
     pub ms_prim_indices_out: Option<ValueId>,
     pub ms_vtx_pos_out: Option<ValueId>,
+    pub ms_clip_member: Option<u32>,
+    pub ms_cull_member: Option<u32>,
+    pub ms_layer_out: Option<ValueId>,
+    pub ms_viewport_out: Option<ValueId>,
+    pub ms_params: FxHashMap<u8, MsParamSlot>,
+    pub ms_clip_locals: Vec<ValueId>,
+    pub ms_cull_locals: Vec<ValueId>,
+    pub ms_layer_local: Option<ValueId>,
+    pub ms_viewport_local: Option<ValueId>,
     // Uniform BarrierRounds / Wave64EmulateRounds termination flag (`Workgroup u32`)
     pub wg_any_alive: Option<ValueId>,
     // Lazy Bindless Set 0 (`0..=29`) cache keyed by binding index
@@ -282,6 +348,7 @@ impl ShaderAbi {
             psb_u32_ptr_ty,
             psb_u32_elem_ptr_ty,
             workgroup_id: None,
+            num_workgroups: None,
             local_invocation_id: None,
             local_invocation_index: None,
             frag_coord: None,
@@ -293,6 +360,10 @@ impl ShaderAbi {
             instance_index: None,
             base_instance: None,
             pos_out: None,
+            vs_clip_out: None,
+            vs_cull_out: None,
+            vs_layer_out: None,
+            vs_viewport_out: None,
             param_outputs: [None; 32],
             vs_input_vars: FxHashMap::default(),
             ms_counts_wg: None,
@@ -302,6 +373,15 @@ impl ShaderAbi {
             ms_cull_out: None,
             ms_prim_indices_out: None,
             ms_vtx_pos_out: None,
+            ms_clip_member: None,
+            ms_cull_member: None,
+            ms_layer_out: None,
+            ms_viewport_out: None,
+            ms_params: FxHashMap::default(),
+            ms_clip_locals: Vec::new(),
+            ms_cull_locals: Vec::new(),
+            ms_layer_local: None,
+            ms_viewport_local: None,
             wg_any_alive: None,
             bindless_vars: FxHashMap::default(),
             bindless_typed_sampled: FxHashMap::default(),
@@ -453,6 +533,15 @@ impl ShaderAbi {
                     },
                     Some("gl_WorkGroupID"),
                 );
+                let (_, nwg) = b.add_global(
+                    StorageClass::Input,
+                    v3u32_ty,
+                    VarDecorations {
+                        builtin: Some(BuiltIn::NumWorkgroups),
+                        ..Default::default()
+                    },
+                    Some("gl_NumWorkGroups"),
+                );
                 let (_, lidx) = b.add_global(
                     StorageClass::Input,
                     u32_ty,
@@ -463,6 +552,7 @@ impl ShaderAbi {
                     Some("gl_LocalInvocationIndex"),
                 );
                 self.workgroup_id = Some(wg);
+                self.num_workgroups = Some(nwg);
                 self.local_invocation_index = Some(lidx);
 
                 // Workgroup mesh count, written-primitive, and staged vertex/primitive arrays
@@ -537,11 +627,21 @@ impl ShaderAbi {
                     },
                     Some("ms_prim_indices"),
                 );
-                let vtx_struct_ty = b.ty_struct(
-                    Some("MsVertexOut"),
-                    vec![StructMember::with_builtin(v4f32_ty, BuiltIn::Position)],
-                    true,
-                );
+                let mut vtx_members =
+                    vec![StructMember::with_builtin(v4f32_ty, BuiltIn::Position)];
+                if self.meta.pos_layout.clip_count > 0 {
+                    self.ms_clip_member = Some(vtx_members.len() as u32);
+                    let cn = b.const_u32(self.meta.pos_layout.clip_count);
+                    let clip_arr = b.ty_array(f32_ty, cn, None);
+                    vtx_members.push(StructMember::with_builtin(clip_arr, BuiltIn::ClipDistance));
+                }
+                if self.meta.pos_layout.cull_count > 0 {
+                    self.ms_cull_member = Some(vtx_members.len() as u32);
+                    let cn = b.const_u32(self.meta.pos_layout.cull_count);
+                    let cull_arr = b.ty_array(f32_ty, cn, None);
+                    vtx_members.push(StructMember::with_builtin(cull_arr, BuiltIn::CullDistance));
+                }
+                let vtx_struct_ty = b.ty_struct(Some("MsVertexOut"), vtx_members, true);
                 let vtx_arr_ty = b.ty_array(vtx_struct_ty, cv, None);
                 let (_, ms_vtx) = b.add_global(
                     StorageClass::Output,
@@ -627,47 +727,6 @@ impl ShaderAbi {
         self.load_tail_dword(b, 6)
     }
 
-    /// Emits the `OMSetSampleMaskX` entry prologue (`OpDemoteToHelperInvocation`) for fragment shaders.
-    pub fn emit_sample_mask_demote_prologue(&mut self, b: &mut IrBuilder) {
-        if self.meta.stage != ShaderStage::Fragment {
-            return;
-        }
-        let Some(fc_var) = self.frag_coord else {
-            return;
-        };
-        let f32_ty = b.ty_f32();
-        let v4f32_ty = b.ty_vec(f32_ty, 4);
-        let u32_ty = b.ty_u32();
-
-        let fc = b.load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE);
-        let fx = b.composite_extract(f32_ty, fc, &[0]);
-        let fy = b.composite_extract(f32_ty, fc, &[1]);
-        let ux = b.convert_f_to_u(u32_ty, fx);
-        let uy = b.convert_f_to_u(u32_ty, fy);
-        let c1 = b.const_u32(1);
-        let qx = b.bitwise_and(ux, c1);
-        let qy = b.bitwise_and(uy, c1);
-        let qy2 = b.shift_left(qy, c1);
-        let qidx = b.bitwise_or(qx, qy2);
-        let qbit = b.shift_left(c1, qidx);
-
-        let mask = self.load_user_pixel_mask(b);
-        let masked = b.bitwise_and(mask, qbit);
-        let c0 = b.const_u32(0);
-        let should_demote = b.iequal(masked, c0);
-
-        let demote_blk = b.create_block(Some("sample_mask_demote"));
-        let cont_blk = b.create_block(Some("sample_mask_cont"));
-        b.selection_merge(cont_blk, SelectionControl::None);
-        b.branch_cond(should_demote, demote_blk, cont_blk);
-
-        b.switch_to_block(demote_blk);
-        b.demote_to_helper();
-        b.branch(cont_blk);
-
-        b.switch_to_block(cont_blk);
-    }
-
     /// Emits an unconditional OOB LDS bounds predicate `dword_idx < lds_bound_dwords` for CS/MS.
     pub fn lds_in_bounds(&self, b: &mut IrBuilder, dword_idx: ValueId) -> Option<ValueId> {
         if !self.lds_bounds || self.lds_bound_dwords == 0 {
@@ -676,124 +735,4 @@ impl ShaderAbi {
         let bound = b.const_u32(self.lds_bound_dwords);
         Some(b.uless_than(dword_idx, bound))
     }
-
-    /// Returns (creating lazily if needed) the fragment MRT `Output` global variable and its `vec4` type.
-    pub fn ensure_mrt_output(&mut self, b: &mut IrBuilder, mrt: u8) -> (ValueId, TypeId) {
-        let idx = usize::from(mrt & 7);
-        if let Some(entry) = self.mrt_outputs[idx] {
-            return entry;
-        }
-        let ctype = self
-            .meta
-            .osg1_targets
-            .iter()
-            .find(|t| t.0 == u32::from(mrt & 7))
-            .map(|t| t.1)
-            .unwrap_or(ComponentType::Float);
-        let elem_ty = match ctype {
-            ComponentType::Uint => b.ty_u32(),
-            ComponentType::Sint => b.ty_i32(),
-            _ => b.ty_f32(),
-        };
-        let vec_ty = b.ty_vec(elem_ty, 4);
-        let name = format!("out_mrt{idx}");
-        let (_, var) = b.add_global(
-            StorageClass::Output,
-            vec_ty,
-            VarDecorations {
-                location: Some(idx as u32),
-                ..Default::default()
-            },
-            Some(&name),
-        );
-        self.mrt_outputs[idx] = Some((var, vec_ty));
-        (var, vec_ty)
-    }
-
-    /// Lazily declares `FragDepth` output and adds `ExecutionMode::DepthReplacing`.
-    pub fn ensure_frag_depth_output(&mut self, b: &mut IrBuilder) -> ValueId {
-        if let Some(v) = self.frag_depth_out {
-            return v;
-        }
-        b.add_execution_mode(ExecutionMode::DepthReplacing);
-        let f32_ty = b.ty_f32();
-        let (_, var) = b.add_global(
-            StorageClass::Output,
-            f32_ty,
-            VarDecorations {
-                builtin: Some(BuiltIn::FragDepth),
-                ..Default::default()
-            },
-            Some("gl_FragDepth"),
-        );
-        self.frag_depth_out = Some(var);
-        var
-    }
-
-    /// Lazily declares `BuiltIn::HelperInvocation` (used when `DemoteToHelperInvocation` is inactive).
-    pub fn ensure_helper_invocation(&mut self, b: &mut IrBuilder) -> ValueId {
-        if let Some(v) = self.helper_invocation {
-            return v;
-        }
-        let bool_ty = b.ty_bool();
-        let (_, var) = b.add_global(
-            StorageClass::Input,
-            bool_ty,
-            VarDecorations {
-                builtin: Some(BuiltIn::HelperInvocation),
-                ..Default::default()
-            },
-            Some("gl_HelperInvocation"),
-        );
-        self.helper_invocation = Some(var);
-        var
-    }
-
-    /// Lazily declares VS `BuiltIn::Position` output.
-    pub fn ensure_pos_output(&mut self, b: &mut IrBuilder) -> ValueId {
-        if let Some(v) = self.pos_out {
-            return v;
-        }
-        let f32_ty = b.ty_f32();
-        let v4f32_ty = b.ty_vec(f32_ty, 4);
-        let (_, var) = b.add_global(
-            StorageClass::Output,
-            v4f32_ty,
-            VarDecorations {
-                builtin: Some(BuiltIn::Position),
-                ..Default::default()
-            },
-            Some("gl_Position"),
-        );
-        self.pos_out = Some(var);
-        var
-    }
-
-    /// Lazily declares VS `Location param` `vec4<f32>` output (mapped via `StageLinkMap` if present).
-    pub fn ensure_param_output(&mut self, b: &mut IrBuilder, param: u8) -> ValueId {
-        let idx = usize::from(param & 31);
-        if let Some(v) = self.param_outputs[idx] {
-            return v;
-        }
-        let loc = self
-            .meta
-            .stage_link
-            .as_ref()
-            .map_or(idx as u32, |l| l.producer_location(param & 31));
-        let f32_ty = b.ty_f32();
-        let v4f32_ty = b.ty_vec(f32_ty, 4);
-        let name = format!("out_param{idx}");
-        let (_, var) = b.add_global(
-            StorageClass::Output,
-            v4f32_ty,
-            VarDecorations {
-                location: Some(loc),
-                ..Default::default()
-            },
-            Some(&name),
-        );
-        self.param_outputs[idx] = Some(var);
-        var
-    }
-
 }

@@ -6,11 +6,12 @@ use vk_rdna_decode::{
     DecodedProgram, Encoding, ExportTargetKind, Opcode, OperandKind, SpecialReg,
 };
 use vk_spv_ir::{
-    BuiltIn, ExecutionMode, InstFlags, MemoryAccess, Op, SelectionControl, ShaderStage,
-    SpecializationKey, StorageClass, TypeId, ValueId, VarDecorations,
+    BuiltIn, InstFlags, MemoryAccess, Op, ShaderStage, SpecializationKey, StorageClass, TypeId,
+    ValueId, VarDecorations,
 };
 
 use super::LowerCtx;
+pub use super::ps_io_epilogue::{emit_ps_epilogue, record_ps_mrt_export, record_ps_vm_export};
 use crate::abi::ProgramMeta;
 use crate::stage_link::F16_HALF_TOP;
 
@@ -225,7 +226,11 @@ pub const fn is_interp_opcode(op: Opcode) -> bool {
 #[derive(Default)]
 pub struct PsRuntimeState {
     pub bary_var: Option<ValueId>,
+    pub bary_nopersp_var: Option<ValueId>,
     pub front_facing_var: Option<ValueId>,
+    pub sample_id_var: Option<ValueId>,
+    pub layer_var: Option<ValueId>,
+    pub sample_mask_var: Option<ValueId>,
     /// Declared PS input variables: `attr -> (var_id, is_per_vertex)`.
     pub attr_inputs: FxHashMap<u8, (ValueId, bool)>,
     /// Declared `--f16-interp-fallback` smooth half input variables: `(attr, half) -> var_id`.
@@ -279,6 +284,52 @@ pub fn ensure_bary_input(ctx: &mut LowerCtx<'_>) -> ValueId {
     v
 }
 
+/// Lazily declares and returns the perspective or linear (`nopersp`) barycentric input,
+/// applying optional `Centroid` / `Sample` decorations (single BuiltIn var per kind to satisfy
+/// `VUID-StandaloneSpirv-OpEntryPoint-09658`).
+fn ensure_bary_input_qualified(
+    ctx: &mut LowerCtx<'_>,
+    nopersp: bool,
+    centroid: bool,
+    sample: bool,
+) -> ValueId {
+    if ctx.key.bary_fallback {
+        return ensure_bary_input(ctx);
+    }
+    let slot = if nopersp {
+        ctx.ps_state.bary_nopersp_var
+    } else {
+        ctx.ps_state.bary_var
+    };
+    if let Some(v) = slot {
+        return v;
+    }
+    let f32_ty = ctx.b.ty_f32();
+    let v3f32_ty = ctx.b.ty_vec(f32_ty, 3);
+    let (bi, name) = if nopersp {
+        (BuiltIn::BaryCoordNoPerspKHR, "gl_BaryCoordNoPerspEXT")
+    } else {
+        (BuiltIn::BaryCoordKHR, "gl_BaryCoordEXT")
+    };
+    let (_, v) = ctx.b.add_global(
+        StorageClass::Input,
+        v3f32_ty,
+        VarDecorations {
+            builtin: Some(bi),
+            centroid,
+            sample,
+            ..Default::default()
+        },
+        Some(name),
+    );
+    if nopersp {
+        ctx.ps_state.bary_nopersp_var = Some(v);
+    } else {
+        ctx.ps_state.bary_var = Some(v);
+    }
+    v
+}
+
 /// Lazily declares and returns `BuiltIn::FrontFacing`.
 fn ensure_front_facing_input(ctx: &mut LowerCtx<'_>) -> ValueId {
     if let Some(v) = ctx.ps_state.front_facing_var {
@@ -298,11 +349,73 @@ fn ensure_front_facing_input(ctx: &mut LowerCtx<'_>) -> ValueId {
     v
 }
 
+/// Lazily declares and returns `BuiltIn::SampleId` (`i32`, `Flat`).
+fn ensure_sample_id_input(ctx: &mut LowerCtx<'_>) -> ValueId {
+    if let Some(v) = ctx.ps_state.sample_id_var {
+        return v;
+    }
+    let i32_ty = ctx.b.ty_i32();
+    let (_, v) = ctx.b.add_global(
+        StorageClass::Input,
+        i32_ty,
+        VarDecorations {
+            builtin: Some(BuiltIn::SampleId),
+            flat: true,
+            ..Default::default()
+        },
+        Some("gl_SampleID"),
+    );
+    ctx.ps_state.sample_id_var = Some(v);
+    v
+}
+
+/// Lazily declares and returns `BuiltIn::Layer` (`i32`, `Flat`).
+fn ensure_layer_input(ctx: &mut LowerCtx<'_>) -> ValueId {
+    if let Some(v) = ctx.ps_state.layer_var {
+        return v;
+    }
+    let i32_ty = ctx.b.ty_i32();
+    let (_, v) = ctx.b.add_global(
+        StorageClass::Input,
+        i32_ty,
+        VarDecorations {
+            builtin: Some(BuiltIn::Layer),
+            flat: true,
+            ..Default::default()
+        },
+        Some("gl_Layer"),
+    );
+    ctx.ps_state.layer_var = Some(v);
+    v
+}
+
+/// Lazily declares and returns `BuiltIn::SampleMask` (`[u32; 1]`).
+fn ensure_sample_mask_input(ctx: &mut LowerCtx<'_>) -> ValueId {
+    if let Some(v) = ctx.ps_state.sample_mask_var {
+        return v;
+    }
+    let u32_ty = ctx.b.ty_u32();
+    let c1 = ctx.b.const_u32(1);
+    let arr_ty = ctx.b.ty_array(u32_ty, c1, None);
+    let (_, v) = ctx.b.add_global(
+        StorageClass::Input,
+        arr_ty,
+        VarDecorations {
+            builtin: Some(BuiltIn::SampleMask),
+            ..Default::default()
+        },
+        Some("gl_SampleMaskIn"),
+    );
+    ctx.ps_state.sample_mask_var = Some(v);
+    v
+}
+
 /// Emits the Fragment shader VGPR input prologue (`SPI_PS_INPUT_ADDR` / barycentrics / `FragCoord`)
 /// and initializes `vm`/`col` export latch locals when needed.
 pub fn emit_ps_prologue(ctx: &mut LowerCtx<'_>) {
     let f32_ty = ctx.b.ty_f32();
     let u32_ty = ctx.b.ty_u32();
+    let i32_ty = ctx.b.ty_i32();
     let bool_ty = ctx.b.ty_bool();
     let v3f32_ty = ctx.b.ty_vec(f32_ty, 3);
     let v4f32_ty = ctx.b.ty_vec(f32_ty, 4);
@@ -310,63 +423,218 @@ pub fn emit_ps_prologue(ctx: &mut LowerCtx<'_>) {
     if let Some(spi_addr) = ctx.abi.meta.spi_ps_input_addr {
         let mut vreg = 0u8;
         let max_v = ctx.cfg.max_vgpr;
-        let mut push_vgpr = |ctx: &mut LowerCtx<'_>, bits: ValueId| {
-            if u16::from(vreg) < max_v {
-                ctx.write_vgpr_raw(vreg, bits);
+        #[inline]
+        fn push_vgpr(ctx: &mut LowerCtx<'_>, vreg: &mut u8, max_v: u16, bits: ValueId) {
+            if u16::from(*vreg) < max_v {
+                ctx.write_vgpr_raw(*vreg, bits);
             }
-            vreg = vreg.saturating_add(1);
+            *vreg = vreg.saturating_add(1);
+        }
+
+        // GFX10 SPI_PS_INPUT_ADDR hardware order (bits 0..=15):
+        // 0: PERSP_SAMPLE (2), 1: PERSP_CENTER (2), 2: PERSP_CENTROID (2),
+        // 3: PERSP_PULL_MODEL (3: I/W, J/W, 1/W),
+        // 4: LINEAR_SAMPLE (2), 5: LINEAR_CENTER (2), 6: LINEAR_CENTROID (2),
+        // 7: LINE_STIPPLE_TEX (1),
+        // 8..11: POS_X/Y/Z/W_FLOAT (1 each), 12: FRONT_FACE (1),
+        // 13: ANCILLARY (1), 14: SAMPLE_COVERAGE (1), 15: POS_FIXED_PT (1).
+        let persp_sample = (spi_addr & 0x1) != 0 && (spi_addr & 0x2) == 0;
+        let persp_centroid = !persp_sample && (spi_addr & 0x4) != 0 && (spi_addr & 0x2) == 0;
+        let mut cached_persp: Option<(ValueId, ValueId, ValueId, ValueId)> = None;
+        let mut load_persp = |ctx: &mut LowerCtx<'_>| -> (ValueId, ValueId, ValueId, ValueId) {
+            if let Some(t) = cached_persp {
+                return t;
+            }
+            let bvar = ensure_bary_input_qualified(ctx, false, persp_centroid, persp_sample);
+            let bc = ctx
+                .b
+                .load(v3f32_ty, bvar, MemoryAccess::NONE, InstFlags::NONE);
+            let bi = ctx.b.composite_extract(f32_ty, bc, &[1]);
+            let bj = ctx.b.composite_extract(f32_ty, bc, &[2]);
+            let ib = ctx.b.bitcast(u32_ty, bi);
+            let jb = ctx.b.bitcast(u32_ty, bj);
+            let t = (bi, bj, ib, jb);
+            cached_persp = Some(t);
+            t
         };
 
-        // Barycentric (I, J) pairs: bits 0, 1, 2 (persp), 4, 5, 6 (linear).
-        let bary_bits = [0u32, 1, 2, 4, 5, 6];
-        let mut cached_ij: Option<(ValueId, ValueId)> = None;
-        for bit in bary_bits {
+        // Bits 0, 1, 2: PERSP_SAMPLE, PERSP_CENTER, PERSP_CENTROID (2 VGPRs each).
+        for bit in [0u32, 1, 2] {
             if ((spi_addr >> bit) & 1) != 0 {
-                let (ib, jb) = if let Some(pair) = cached_ij {
+                let (_, _, ib, jb) = load_persp(ctx);
+                push_vgpr(ctx, &mut vreg, max_v, ib);
+                push_vgpr(ctx, &mut vreg, max_v, jb);
+            }
+        }
+
+        // Bit 3: PERSP_PULL_MODEL_ENA (3 VGPRs: I/W, J/W, 1/W).
+        let mut cached_fc: Option<ValueId> = None;
+        if ((spi_addr >> 3) & 1) != 0 {
+            if u16::from(vreg) < max_v {
+                let (bi, bj, _, _) = load_persp(ctx);
+                let inv_w = if let Some(fc_var) = ctx.abi.frag_coord {
+                    let fc = ctx
+                        .b
+                        .load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE);
+                    cached_fc = Some(fc);
+                    ctx.b.composite_extract(f32_ty, fc, &[3])
+                } else {
+                    ctx.b.const_f32(1.0)
+                };
+                let iw = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FMul(bi, inv_w));
+                let jw = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FMul(bj, inv_w));
+                let iw_u = ctx.b.bitcast(u32_ty, iw);
+                let jw_u = ctx.b.bitcast(u32_ty, jw);
+                let w_u = ctx.b.bitcast(u32_ty, inv_w);
+                push_vgpr(ctx, &mut vreg, max_v, iw_u);
+                push_vgpr(ctx, &mut vreg, max_v, jw_u);
+                push_vgpr(ctx, &mut vreg, max_v, w_u);
+            } else {
+                vreg = vreg.saturating_add(3);
+            }
+        }
+
+        // Bits 4, 5, 6: LINEAR_SAMPLE, LINEAR_CENTER, LINEAR_CENTROID (BaryCoordNoPerspKHR, 2 VGPRs each).
+        let lin_sample = (spi_addr & (1 << 4)) != 0 && (spi_addr & (1 << 5)) == 0;
+        let lin_centroid = !lin_sample && (spi_addr & (1 << 6)) != 0 && (spi_addr & (1 << 5)) == 0;
+        let mut cached_lin: Option<(ValueId, ValueId)> = None;
+        for bit in [4u32, 5, 6] {
+            if ((spi_addr >> bit) & 1) != 0 {
+                let (ib, jb) = if let Some(pair) = cached_lin {
                     pair
                 } else {
-                    let bvar = ensure_bary_input(ctx);
+                    let bvar = ensure_bary_input_qualified(ctx, true, lin_centroid, lin_sample);
                     let bc = ctx
                         .b
                         .load(v3f32_ty, bvar, MemoryAccess::NONE, InstFlags::NONE);
                     let bi = ctx.b.composite_extract(f32_ty, bc, &[1]);
                     let bj = ctx.b.composite_extract(f32_ty, bc, &[2]);
                     let pair = (ctx.b.bitcast(u32_ty, bi), ctx.b.bitcast(u32_ty, bj));
-                    cached_ij = Some(pair);
+                    cached_lin = Some(pair);
                     pair
                 };
-                push_vgpr(ctx, ib);
-                push_vgpr(ctx, jb);
+                push_vgpr(ctx, &mut vreg, max_v, ib);
+                push_vgpr(ctx, &mut vreg, max_v, jb);
             }
         }
 
-        // FragCoord.{x,y,z,w}: bits 8..=11.
+        // Bit 7: LINE_STIPPLE_TEX_ENA (1 VGPR).
+        if ((spi_addr >> 7) & 1) != 0 {
+            let c0 = ctx.b.const_u32(0);
+            push_vgpr(ctx, &mut vreg, max_v, c0);
+        }
+
+        // Bits 8..=11: FragCoord.{x,y,z,w}.
         if (spi_addr & 0x0F00) != 0
             && let Some(fc_var) = ctx.abi.frag_coord
         {
-            let fc = ctx
-                .b
-                .load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE);
+            let fc = if let Some(v) = cached_fc {
+                v
+            } else {
+                let v = ctx
+                    .b
+                    .load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE);
+                cached_fc = Some(v);
+                v
+            };
             for c in 0..4u32 {
                 if ((spi_addr >> (8 + c)) & 1) != 0 {
                     let comp = ctx.b.composite_extract(f32_ty, fc, &[c]);
                     let bits = ctx.b.bitcast(u32_ty, comp);
-                    push_vgpr(ctx, bits);
+                    push_vgpr(ctx, &mut vreg, max_v, bits);
                 }
             }
         }
 
-        // FrontFacing: bit 12.
+        // Bit 12: FRONT_FACE_ENA (1 VGPR).
         if ((spi_addr >> 12) & 1) != 0 {
-            let ff_var = ensure_front_facing_input(ctx);
-            let ff = ctx
-                .b
-                .load(bool_ty, ff_var, MemoryAccess::NONE, InstFlags::NONE);
-            let c1 = ctx.b.const_u32(1);
-            let c0 = ctx.b.const_u32(0);
-            let bits = ctx.b.select(ff, c1, c0);
-            push_vgpr(ctx, bits);
+            if u16::from(vreg) < max_v {
+                let ff_var = ensure_front_facing_input(ctx);
+                let ff = ctx
+                    .b
+                    .load(bool_ty, ff_var, MemoryAccess::NONE, InstFlags::NONE);
+                let c1 = ctx.b.const_u32(1);
+                let c0 = ctx.b.const_u32(0);
+                let bits = ctx.b.select(ff, c1, c0);
+                push_vgpr(ctx, &mut vreg, max_v, bits);
+            } else {
+                vreg = vreg.saturating_add(1);
+            }
         }
+
+        // Bit 13: ANCILLARY_ENA (1 VGPR: [11:8]=SampleId, [26:16]=Layer).
+        if ((spi_addr >> 13) & 1) != 0 {
+            if u16::from(vreg) < max_v {
+                let sid_var = ensure_sample_id_input(ctx);
+                let lay_var = ensure_layer_input(ctx);
+                let sid_i = ctx
+                    .b
+                    .load(i32_ty, sid_var, MemoryAccess::NONE, InstFlags::NONE);
+                let lay_i = ctx
+                    .b
+                    .load(i32_ty, lay_var, MemoryAccess::NONE, InstFlags::NONE);
+                let sid_u = ctx.b.bitcast(u32_ty, sid_i);
+                let lay_u = ctx.b.bitcast(u32_ty, lay_i);
+                let m4 = ctx.b.const_u32(0xF);
+                let m11 = ctx.b.const_u32(0x7FF);
+                let c8 = ctx.b.const_u32(8);
+                let c16 = ctx.b.const_u32(16);
+                let sid_m = ctx.b.bitwise_and(sid_u, m4);
+                let sid_s = ctx.b.shift_left(sid_m, c8);
+                let lay_m = ctx.b.bitwise_and(lay_u, m11);
+                let lay_s = ctx.b.shift_left(lay_m, c16);
+                let anc = ctx.b.bitwise_or(sid_s, lay_s);
+                push_vgpr(ctx, &mut vreg, max_v, anc);
+            } else {
+                vreg = vreg.saturating_add(1);
+            }
+        }
+
+        // Bit 14: SAMPLE_COVERAGE_ENA (1 VGPR: SampleMask[0]).
+        if ((spi_addr >> 14) & 1) != 0 {
+            if u16::from(vreg) < max_v {
+                let sm_var = ensure_sample_mask_input(ctx);
+                let in_u32_ptr = ctx.b.ty_ptr(StorageClass::Input, u32_ty);
+                let c0 = ctx.b.const_u32(0);
+                let sm_ptr = ctx
+                    .b
+                    .access_chain(in_u32_ptr, sm_var, &[c0], InstFlags::NONE);
+                let cov = ctx
+                    .b
+                    .load(u32_ty, sm_ptr, MemoryAccess::NONE, InstFlags::NONE);
+                push_vgpr(ctx, &mut vreg, max_v, cov);
+            } else {
+                vreg = vreg.saturating_add(1);
+            }
+        }
+
+        // Bit 15: POS_FIXED_PT_ENA (1 VGPR: [15:0]=u16(FragCoord.x), [31:16]=u16(FragCoord.y)).
+        if ((spi_addr >> 15) & 1) != 0 {
+            if u16::from(vreg) < max_v
+                && let Some(fc_var) = ctx.abi.frag_coord
+            {
+                let fc = if let Some(v) = cached_fc {
+                    v
+                } else {
+                    ctx.b
+                        .load(v4f32_ty, fc_var, MemoryAccess::NONE, InstFlags::NONE)
+                };
+                let fx = ctx.b.composite_extract(f32_ty, fc, &[0]);
+                let fy = ctx.b.composite_extract(f32_ty, fc, &[1]);
+                let ux = ctx.b.convert_f_to_u(u32_ty, fx);
+                let uy = ctx.b.convert_f_to_u(u32_ty, fy);
+                let m16 = ctx.b.const_u32(0xFFFF);
+                let c16 = ctx.b.const_u32(16);
+                let x16 = ctx.b.bitwise_and(ux, m16);
+                let y16 = ctx.b.bitwise_and(uy, m16);
+                let y_hi = ctx.b.shift_left(y16, c16);
+                let pos_fp = ctx.b.bitwise_or(x16, y_hi);
+                push_vgpr(ctx, &mut vreg, max_v, pos_fp);
+            } else {
+                vreg = vreg.saturating_add(1);
+            }
+        }
+        let _ = vreg;
     } else if ctx.ps_analysis.uses_interp {
         // Synthetic PS with v_interp_* but no SPI_PS_INPUT_ADDR: v0 = I, v1 = J, v2..v5 = FragCoord.
         let bvar = ensure_bary_input(ctx);
@@ -441,139 +709,5 @@ pub fn emit_ps_prologue(ctx: &mut LowerCtx<'_>) {
             ctx.b.store(c_val, zero_v, MemoryAccess::NONE);
             ctx.ps_state.col_latches[usize::from(mrt)] = Some((c_set, c_mask, c_val, out_ty));
         }
-    }
-}
-
-/// Records an `exp mrtK` (with optional `vm`) into PS export latches when active.
-///
-/// Accumulates selectively (`col_mask |= active`, `col_val = select(active, val, old_val)`) so
-/// multi-branch MRT exports never clobber sibling lanes that already exported in another branch.
-pub fn record_ps_mrt_export(
-    ctx: &mut LowerCtx<'_>,
-    mrt: u8,
-    val: ValueId,
-    vm: bool,
-) -> bool {
-    let idx = usize::from(mrt & 7);
-    let Some((c_set, c_mask, c_val, out_ty)) = ctx.ps_state.col_latches[idx] else {
-        return false;
-    };
-    let bool_ty = ctx.b.ty_bool();
-    let active = ctx.read_active();
-    let c_true = ctx.b.const_bool(true);
-    let old_mask = ctx
-        .b
-        .load(bool_ty, c_mask, MemoryAccess::NONE, InstFlags::NONE);
-    let new_mask = ctx
-        .b
-        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(old_mask, active));
-    let old_val = ctx
-        .b
-        .load(out_ty, c_val, MemoryAccess::NONE, InstFlags::NONE);
-    let new_val = ctx.b.select(active, val, old_val);
-    ctx.b.store(c_set, c_true, MemoryAccess::NONE);
-    ctx.b.store(c_mask, new_mask, MemoryAccess::NONE);
-    ctx.b.store(c_val, new_val, MemoryAccess::NONE);
-    if vm {
-        record_ps_vm_export(ctx);
-    }
-    true
-}
-
-/// Records an `exp ... vm` latch (`vm_set = true; vm_mask |= active;`).
-///
-/// Defers `OpDemoteToHelperInvocation` to [`emit_ps_epilogue`] whenever `vm` latches are active so
-/// sibling branches reaching their own `exp ... vm` are not prematurely killed.
-pub fn record_ps_vm_export(ctx: &mut LowerCtx<'_>) {
-    let active = ctx.read_active();
-    let bool_ty = ctx.b.ty_bool();
-    if let (Some(vm_set), Some(vm_mask)) = (ctx.ps_state.vm_set_var, ctx.ps_state.vm_mask_var) {
-        let c_true = ctx.b.const_bool(true);
-        let old_mask = ctx
-            .b
-            .load(bool_ty, vm_mask, MemoryAccess::NONE, InstFlags::NONE);
-        let new_mask = ctx
-            .b
-            .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(old_mask, active));
-        ctx.b.store(vm_set, c_true, MemoryAccess::NONE);
-        ctx.b.store(vm_mask, new_mask, MemoryAccess::NONE);
-        return;
-    }
-    // Defensive fallback if `record_ps_vm_export` is ever called without latches allocated.
-    let inactive = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(active));
-    let dem_blk = ctx.b.create_block(Some("ps_vm_demote"));
-    let cont_blk = ctx.b.create_block(Some("ps_vm_cont"));
-    ctx.b.selection_merge(cont_blk, SelectionControl::None);
-    ctx.b.branch_cond(inactive, dem_blk, cont_blk);
-    ctx.b.switch_to_block(dem_blk);
-    ctx.b.demote_to_helper();
-    ctx.b.branch(cont_blk);
-    ctx.b.switch_to_block(cont_blk);
-    ctx.ps_state.emitted_demote = true;
-}
-
-/// Flushes latched PS `vm`/`col` exports before `OpReturn` and strips `EarlyFragmentTests`
-/// whenever `OpDemoteToHelperInvocation` or `ExecutionMode::DepthReplacing` was emitted.
-pub fn emit_ps_epilogue(ctx: &mut LowerCtx<'_>) {
-    if ctx.key.stage != ShaderStage::Fragment {
-        return;
-    }
-    let bool_ty = ctx.b.ty_bool();
-
-    if let (Some(vm_set), Some(vm_mask)) = (ctx.ps_state.vm_set_var, ctx.ps_state.vm_mask_var) {
-        let was_set = ctx
-            .b
-            .load(bool_ty, vm_set, MemoryAccess::NONE, InstFlags::NONE);
-        let mask_ok = ctx
-            .b
-            .load(bool_ty, vm_mask, MemoryAccess::NONE, InstFlags::NONE);
-        let not_ok = ctx
-            .b
-            .emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(mask_ok));
-        let kill = ctx
-            .b
-            .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(was_set, not_ok));
-        let d_blk = ctx.b.create_block(Some("ps_epi_demote"));
-        let c_blk = ctx.b.create_block(Some("ps_epi_cont"));
-        ctx.b.selection_merge(c_blk, SelectionControl::None);
-        ctx.b.branch_cond(kill, d_blk, c_blk);
-        ctx.b.switch_to_block(d_blk);
-        ctx.b.demote_to_helper();
-        ctx.b.branch(c_blk);
-        ctx.b.switch_to_block(c_blk);
-        ctx.ps_state.emitted_demote = true;
-    }
-
-    for mrt in 0..8usize {
-        if let Some((c_set, c_mask, c_val, out_ty)) = ctx.ps_state.col_latches[mrt] {
-            let (out_var, _) = ctx.abi.ensure_mrt_output(&mut ctx.b, mrt as u8);
-            let was_set = ctx
-                .b
-                .load(bool_ty, c_set, MemoryAccess::NONE, InstFlags::NONE);
-            let mask_ok = ctx
-                .b
-                .load(bool_ty, c_mask, MemoryAccess::NONE, InstFlags::NONE);
-            let do_wr = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(was_set, mask_ok));
-            let w_blk = ctx.b.create_block(Some("ps_epi_mrt_wr"));
-            let e_blk = ctx.b.create_block(Some("ps_epi_mrt_end"));
-            ctx.b.selection_merge(e_blk, SelectionControl::None);
-            ctx.b.branch_cond(do_wr, w_blk, e_blk);
-            ctx.b.switch_to_block(w_blk);
-            let v = ctx.b.load(out_ty, c_val, MemoryAccess::NONE, InstFlags::NONE);
-            ctx.b.store(out_var, v, MemoryAccess::NONE);
-            ctx.b.branch(e_blk);
-            ctx.b.switch_to_block(e_blk);
-        }
-    }
-
-    // Strip EarlyFragmentTests cleanly on Demote or DepthReplacing.
-    let has_depth = ctx.abi.frag_depth_out.is_some();
-    if ctx.ps_state.emitted_demote || ctx.key.sample_mask_demote || has_depth {
-        ctx.b
-            .module_mut()
-            .execution_modes
-            .retain(|m| *m != ExecutionMode::EarlyFragmentTests);
     }
 }

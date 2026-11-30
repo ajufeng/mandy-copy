@@ -121,12 +121,17 @@ impl WaveOps for GraphicsPartitionWave {
     fn readlane(
         &self,
         b: &mut IrBuilder,
-        _st: &mut WaveState,
+        st: &mut WaveState,
         val: ValueId,
         lane: ValueId,
     ) -> ValueId {
         let c31 = b.const_u32(31);
         let idx = b.bitwise_and(lane, c31);
+        let own = st.load_subgroup_local_id(b);
+        let present = super::helpers::subgroup_present_mask(b);
+        let is_pres = extract_lane_bit(b, idx, present);
+        let first_running = super::helpers::find_lsb_mask(b, present, own);
+        let safe_idx = b.select(is_pres, idx, first_running);
         let val_ty = b.module().value_ty(val);
         b.emit_val(
             val_ty,
@@ -134,7 +139,7 @@ impl WaveOps for GraphicsPartitionWave {
             Op::GroupNonUniformShuffle {
                 scope: Scope::Subgroup,
                 value: val,
-                id: idx,
+                id: safe_idx,
             },
         )
     }
@@ -175,17 +180,20 @@ impl WaveOps for GraphicsPartitionWave {
         mode: DsSwizzleMode,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
+        let src_val = b.select(active, val, c0);
         let lane = self.lane_id(b, st);
         if st.stage == ShaderStage::Fragment
-            && let Some(quad_res) = emit_quad_local_swizzle(b, val, mode, lane)
+            && let Some(quad_res) = emit_quad_local_swizzle(b, src_val, mode, lane)
         {
-            let c0 = b.const_u32(0);
-            return b.select(active, quad_res, c0);
+            return quad_res;
         }
         let src_lane = compute_swizzle_src_lane(b, lane, mode, false);
-        let shuf = self.readlane(b, st, val, src_lane);
-        let c0 = b.const_u32(0);
-        b.select(active, shuf, c0)
+        let c31 = b.const_u32(31);
+        let idx = b.bitwise_and(src_lane, c31);
+        let own = st.load_subgroup_local_id(b);
+        let (shuf, is_pres) = super::helpers::safe_subgroup_shuffle(b, src_val, idx, own);
+        b.select(is_pres, shuf, c0)
     }
 
     fn dpp16(
@@ -197,19 +205,36 @@ impl WaveOps for GraphicsPartitionWave {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId) {
         let bool_ty = b.ty_bool();
         let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
         let lane = self.lane_id(b, st);
+        let own = st.load_subgroup_local_id(b);
         let (src_lane, in_range, mask_ok) =
             compute_dpp16_src_lane(b, lane, ctrl, row_mask, bank_mask);
-        let act_u32 = b.select(active, c1, c0);
-        let src_act_u = self.readlane(b, st, act_u32, src_lane);
-        let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
-        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act));
-        let shuf = self.readlane(b, st, val, src_lane);
+        let c31 = b.const_u32(31);
+        let idx = b.bitwise_and(src_lane, c31);
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            extract_lane_bit(b, idx, present)
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            extract_lane_bit(b, idx, act_bal)
+        };
+        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_ok));
+        let safe_idx = b.select(src_valid, idx, own);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_idx,
+            },
+        );
         let src0_val = b.select(src_valid, shuf, c0);
         let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
         let write_en = if bound_ctrl {
@@ -226,12 +251,34 @@ impl WaveOps for GraphicsPartitionWave {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
         let lane = self.lane_id(b, st);
+        let own = st.load_subgroup_local_id(b);
         let src_lane = compute_dpp8_src_lane(b, lane, lanes);
-        let shuf = self.readlane(b, st, val, src_lane);
-        b.select(active, shuf, val)
+        let c31 = b.const_u32(31);
+        let idx = b.bitwise_and(src_lane, c31);
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            extract_lane_bit(b, idx, present)
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            extract_lane_bit(b, idx, act_bal)
+        };
+        let safe_idx = b.select(src_ok, idx, own);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_idx,
+            },
+        );
+        b.select(src_ok, shuf, c0)
     }
 
     fn cmp_to_mask(
@@ -256,7 +303,11 @@ impl WaveOps for GraphicsPartitionWave {
     ) -> (LaneMask, ValueId) {
         let old = self.active_exec_mask(b, st, active);
         let new_lo = combine_mask_word(b, old.lo, rhs.lo, op);
-        let new_hi = old.hi.map(|_| b.const_u32(0));
+        let new_hi = match (old.hi, rhs.hi) {
+            (Some(oh), Some(rh)) => Some(combine_mask_word(b, oh, rh, op)),
+            (Some(oh), None) => Some(oh),
+            _ => None,
+        };
         let new_mask = LaneMask {
             lo: new_lo,
             hi: new_hi,

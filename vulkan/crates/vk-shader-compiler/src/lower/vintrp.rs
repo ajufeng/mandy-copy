@@ -85,12 +85,20 @@ pub fn lower_vintrp(
             let ij = resolve_computed_ij(ctx, inst, inst_idx, attr, chan, high, is_p1);
             let val_f = eval_attribute(ctx, attr, chan, false, Some(half), ij, None)?;
             if inst.opcode == Opcode::VInterpP2F16 {
-                // Clamp [0, 1] when VOP3 clamp bit is set; narrow RTZ; preserve high 16 bits of vdst!
+                // DX10_CLAMP=1 (`IsNan -> +0.0`, `NClamp`) when VOP3 clamp bit is set; narrow RTZ;
+                // preserve high 16 bits of vdst!
                 let clamped = if mods.clamp {
+                    let bool_ty = ctx.b.ty_bool();
                     let f0 = ctx.b.const_f32(0.0);
                     let f1 = ctx.b.const_f32(1.0);
-                    ctx.b
-                        .glsl(f32_ty, GlslOp::FClamp, &[val_f, f0, f1], InstFlags::NONE)
+                    let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(val_f));
+                    let safe = ctx.b.select(is_nan, f0, val_f);
+                    ctx.b.glsl(
+                        f32_ty,
+                        GlslOp::NClamp,
+                        &[safe, f0, f1],
+                        InstFlags::NO_CONTRACTION,
+                    )
                 } else {
                     val_f
                 };
@@ -480,11 +488,14 @@ fn apply_f32_omod_clamp(ctx: &mut LowerCtx<'_>, mut val_f: ValueId, mods: ValuMo
         _ => {}
     }
     if mods.clamp {
+        let bool_ty = ctx.b.ty_bool();
         let f0 = ctx.b.const_f32(0.0);
         let f1 = ctx.b.const_f32(1.0);
+        let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(val_f));
+        let safe = ctx.b.select(is_nan, f0, val_f);
         val_f = ctx
             .b
-            .glsl(f32_ty, GlslOp::FClamp, &[val_f, f0, f1], InstFlags::NONE);
+            .glsl(f32_ty, GlslOp::NClamp, &[safe, f0, f1], InstFlags::NO_CONTRACTION);
     }
     val_f
 }

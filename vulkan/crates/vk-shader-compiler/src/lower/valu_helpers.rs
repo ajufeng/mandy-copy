@@ -29,7 +29,7 @@ pub(crate) fn apply_dpp_src0(
             row_mask,
             bank_mask,
             bound_ctrl,
-            ..
+            fi,
         }) => {
             let active = ctx.read_active();
             let (dpp_val, write_en) = ctx.wave.dpp16(
@@ -40,15 +40,16 @@ pub(crate) fn apply_dpp_src0(
                 row_mask,
                 bank_mask,
                 bound_ctrl,
+                fi,
                 active,
             );
             ctx.dpp_write_en = Some(write_en);
             dpp_val
         }
-        Some(ExtMod::Dpp8 { lanes, .. }) => {
+        Some(ExtMod::Dpp8 { lanes, fi }) => {
             let active = ctx.read_active();
             ctx.wave
-                .dpp8(&mut ctx.b, &mut ctx.wave_state, val, lanes, active)
+                .dpp8(&mut ctx.b, &mut ctx.wave_state, val, lanes, fi, active)
         }
         _ => val,
     }
@@ -167,6 +168,29 @@ pub(crate) fn apply_sdwa_dst(
         5 => (16, 16),
         _ => return val,
     };
+    if dst_unused == 1 {
+        // SDWA `UNUSED_SEXT`: sign-extend the selected byte/word into upper bits, zeroing lower bits.
+        let i32_ty = ctx.b.ty_i32();
+        let c0 = ctx.b.const_u32(0);
+        let c_w = ctx.b.const_u32(width);
+        let vi = ctx.b.bitcast(i32_ty, val);
+        let sext_i = ctx.b.emit_val(
+            i32_ty,
+            InstFlags::NONE,
+            Op::BitFieldSExtract {
+                base: vi,
+                offset: c0,
+                count: c_w,
+            },
+        );
+        let sext_u = ctx.b.bitcast(u32_ty, sext_i);
+        return if offset == 0 {
+            sext_u
+        } else {
+            let c_off = ctx.b.const_u32(offset);
+            ctx.b.shift_left(sext_u, c_off)
+        };
+    }
     let base = if dst_unused == 2 {
         old
     } else {

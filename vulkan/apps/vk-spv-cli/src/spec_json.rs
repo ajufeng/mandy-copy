@@ -89,10 +89,17 @@ pub struct ManifestJson {
     pub addr64_lowered: bool,
     pub uses_int64: bool,
     pub uses_tail_ubo: bool,
+    pub early_depth: bool,
+    pub literal_samplers: Vec<[u32; 4]>,
+    pub buffer_write_slots: serde_json::Value,
 }
 
 impl From<&ShaderManifest> for ManifestJson {
     fn from(m: &ShaderManifest) -> Self {
+        let buffer_write_slots = match &m.buffer_write_slots {
+            vk_shader_compiler::BufferWriteSlots::Static(slots) => serde_json::json!(slots),
+            vk_shader_compiler::BufferWriteSlots::Dynamic => serde_json::json!("dynamic"),
+        };
         Self {
             stage: format!("{:?}", m.stage),
             program_wave: m.program_wave.lanes(),
@@ -105,6 +112,9 @@ impl From<&ShaderManifest> for ManifestJson {
             addr64_lowered: m.addr64_lowered,
             uses_int64: m.uses_int64,
             uses_tail_ubo: m.uses_tail_ubo,
+            early_depth: m.early_depth,
+            literal_samplers: m.literal_samplers.clone(),
+            buffer_write_slots,
         }
     }
 }
@@ -257,7 +267,10 @@ pub fn build_header_from_listing<'a>(
         stage: to_decode_stage(key.stage),
         wave_size: to_decode_wave(key.program_wave),
         lds_bytes: listing.lds_bytes.unwrap_or(0),
-        user_sgprs: 32,
+        user_sgprs: listing.rsrc2.map_or(32, |v| {
+            let u = ((v >> 1) & 0x1F) as u8;
+            if u != 0 || (v & 0x0780) != 0 { u } else { 32 }
+        }),
         vgpr_count: 64,
         sgpr_count: 64,
         db_shader_control: listing.db_shader_control,

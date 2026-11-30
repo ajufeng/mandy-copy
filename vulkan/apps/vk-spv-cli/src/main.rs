@@ -17,7 +17,6 @@ use std::process::ExitCode;
 
 use vk_rdna_decode::{DecodeOptions, Mcpu, WaveSize as DecodeWave, decode_reachable, parse_programs};
 use vk_shader_compiler::compile_bytes;
-use vk_spv_emit::verify_spirv_words;
 use vk_spv_ir::{ShaderStage, StageSubgroupGuarantee, TargetCaps, WaveSize};
 
 use crate::asm::CachedAssembler;
@@ -277,8 +276,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         };
         let compiled =
             compile_bytes(&bytes, &caps, None, key_override.as_ref()).map_err(|e| e.to_string())?;
-        verify_spirv_words(&compiled.spirv)
-            .map_err(|e| format!("verify_spirv_words failed: {e}"))?;
         let mut d = Vec::new();
         if validate {
             run_external_spirv_val(&compiled.spirv, &mut d)?;

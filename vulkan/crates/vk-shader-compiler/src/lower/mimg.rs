@@ -243,6 +243,7 @@ fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
 
     let t_desc = lookup_tsharp(ctx, inst.src[1], flags.r128);
     let t1 = ctx.read_op_u32_offset(inst.src[1], 1, false);
+    let active = ctx.read_active();
 
     if flags.glc && !is_mip && !is_msaa
         && let Some(base_binding) = dim.storage_base_binding
@@ -259,6 +260,7 @@ fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             None,
             true,
             false,
+            active,
         );
         let pm = is_int.map_or(D16PackMode::Float, D16PackMode::Dynamic);
         store_mimg_result(ctx, inst, channels, flags.dmask, flags.d16, flags.tfe, pm);
@@ -305,6 +307,7 @@ fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         Some(operands),
         false,
         float_only,
+        active,
     );
     let pm = is_int.map_or(D16PackMode::Float, D16PackMode::Dynamic);
     store_mimg_result(ctx, inst, channels, flags.dmask, flags.d16, flags.tfe, pm);
@@ -322,6 +325,7 @@ fn emit_typed_image_read(
     fetch_ops: Option<ImageOperands>,
     is_storage: bool,
     float_only: bool,
+    active: ValueId,
 ) -> ([ValueId; 4], Option<ValueId>) {
     let f32_ty = ctx.b.ty_f32();
     let u32_ty = ctx.b.ty_u32();
@@ -329,6 +333,11 @@ fn emit_typed_image_read(
     let v4f32_ty = ctx.b.ty_vec(f32_ty, 4);
     let v4u32_ty = ctx.b.ty_vec(u32_ty, 4);
     let v4i32_ty = ctx.b.ty_vec(i32_ty, 4);
+    let c0 = ctx.b.const_u32(0);
+    // Clamp inactive descriptor index to 0 and skip OpImageRead/OpImageFetch when `!active`
+    // so inactive lanes (especially in EmulatedXbuf) cannot OOB-index the bindless array.
+    let safe_idx = ctx.b.select(active, idx, c0);
+    let zero_v4u = ctx.b.const_composite(v4u32_ty, &[c0, c0, c0, c0]);
 
     let read_class = |ctx: &mut LowerCtx<'_>, cls: u8| -> ValueId {
         let (binding, alias_cls, vec_ty) = if is_storage {
@@ -354,9 +363,9 @@ fn emit_typed_image_read(
             };
             (b, ac, vt)
         };
-        let (img, _) = ctx
-            .abi
-            .load_bindless_image(&mut ctx.b, binding, alias_cls, idx, non_uniform);
+        let (img, _) =
+            ctx.abi
+                .load_bindless_image(&mut ctx.b, binding, alias_cls, safe_idx, non_uniform);
         let raw = if is_storage {
             ctx.b.emit_val(
                 vec_ty,
@@ -386,20 +395,40 @@ fn emit_typed_image_read(
     };
 
     if float_only {
+        let hdr_blk = ctx.b.current_block();
+        let act_blk = ctx.b.create_block(Some("imgrd_act"));
+        let done_blk = ctx.b.create_block(Some("imgrd_done"));
+        ctx.b.set_lane_divergent_guard(act_blk, true);
+        ctx.b.selection_merge(done_blk, SelectionControl::None);
+        ctx.b.branch_cond(active, act_blk, done_blk);
+        ctx.b.switch_to_block(act_blk);
         let v = read_class(ctx, 0);
-        return (vec4_to_u32_channels(ctx, v), None);
+        let act_exit = ctx.b.current_block();
+        ctx.b.branch(done_blk);
+        ctx.b.switch_to_block(done_blk);
+        let merged = ctx.b.phi(v4u32_ty, &[(v, act_exit), (zero_v4u, hdr_blk)]);
+        return (vec4_to_u32_channels(ctx, merged), None);
     }
 
     let (is_u, is_s) = tsharp_int_flags(ctx, t1);
     let bool_ty = ctx.b.ty_bool();
     let is_int = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(is_u, is_s));
+
+    let hdr_blk = ctx.b.current_block();
+    let act_blk = ctx.b.create_block(Some("imgrd_act"));
+    let done_blk = ctx.b.create_block(Some("imgrd_done"));
+    ctx.b.set_lane_divergent_guard(act_blk, true);
+    ctx.b.selection_merge(done_blk, SelectionControl::None);
+    ctx.b.branch_cond(active, act_blk, done_blk);
+
+    ctx.b.switch_to_block(act_blk);
     let s_blk = ctx.b.create_block(Some("imgrd_s"));
     let rest_blk = ctx.b.create_block(Some("imgrd_rest"));
     let u_blk = ctx.b.create_block(Some("imgrd_u"));
     let f_blk = ctx.b.create_block(Some("imgrd_f"));
     let e2_blk = ctx.b.create_block(Some("imgrd_e2"));
     let end_blk = ctx.b.create_block(Some("imgrd_end"));
-    for b in [s_blk, rest_blk, u_blk, f_blk, e2_blk] {
+    for b in [s_blk, rest_blk, u_blk, f_blk, e2_blk, end_blk] {
         ctx.b.set_lane_divergent_guard(b, true);
     }
 
@@ -427,7 +456,13 @@ fn emit_typed_image_read(
     ctx.b.branch(end_blk);
 
     ctx.b.switch_to_block(end_blk);
-    let merged = ctx.b.phi(v4u32_ty, &[(vs, s_blk), (vuf, e2_blk)]);
+    let act_res = ctx.b.phi(v4u32_ty, &[(vs, s_blk), (vuf, e2_blk)]);
+    ctx.b.branch(done_blk);
+
+    ctx.b.switch_to_block(done_blk);
+    let merged = ctx
+        .b
+        .phi(v4u32_ty, &[(act_res, end_blk), (zero_v4u, hdr_blk)]);
     (vec4_to_u32_channels(ctx, merged), Some(is_int))
 }
 

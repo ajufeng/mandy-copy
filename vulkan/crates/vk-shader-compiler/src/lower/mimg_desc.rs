@@ -249,8 +249,27 @@ pub fn lookup_tsharp(ctx: &mut LowerCtx<'_>, srsrc: Operand, r128: bool) -> Reso
 pub fn lookup_sampler(ctx: &mut LowerCtx<'_>, ssamp: Operand) -> ResolvedDesc {
     let pad = ctx.b.const_u32(u32::MAX);
     let mut words = [pad; 8];
+    let mut lit_words = [None::<u32>; 4];
     for i in 0..4u8 {
-        words[usize::from(i)] = ctx.read_op_u32_offset(ssamp, i, false);
+        let w = ctx.read_op_u32_offset(ssamp, i, false);
+        words[usize::from(i)] = w;
+        lit_words[usize::from(i)] = match ctx.b.module().value(w).def {
+            vk_spv_ir::ValueDef::Const(vk_spv_ir::ConstValue::Int(k)) => Some(k as u32),
+            vk_spv_ir::ValueDef::Const(vk_spv_ir::ConstValue::Null) => Some(0),
+            _ => match ssamp.kind() {
+                vk_rdna_decode::OperandKind::Sgpr { reg, .. } => {
+                    let idx = usize::from(reg.wrapping_add(i));
+                    ctx.single_const_sgprs.get(idx).copied().flatten()
+                }
+                _ => None,
+            },
+        };
+    }
+    if let [Some(w0), Some(w1), Some(w2), Some(w3)] = lit_words {
+        let desc = [w0, w1, w2, w3];
+        if !ctx.literal_samplers.contains(&desc) {
+            ctx.literal_samplers.push(desc);
+        }
     }
     let (raw_idx, raw_kind) = call_desc_lookup(ctx, &words);
     finalize_uniform_desc(ctx, raw_idx, raw_kind)

@@ -663,7 +663,7 @@ pub(crate) fn try_lower_vcmp(
         CmpKind::ClassF64 => emit_cmp_class_f64(ctx, inst, mods),
     };
 
-    let active = ctx.read_active();
+    let active = ctx.effective_write_active();
     if is_cmpx {
         let new_act = ctx
             .b

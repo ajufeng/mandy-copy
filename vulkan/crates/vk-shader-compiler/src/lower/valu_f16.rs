@@ -94,12 +94,12 @@ pub(crate) fn write_valu_dst_f16(
         let bool_ty = ctx.b.ty_bool();
         let c0 = ctx.b.const_f16_bits(0x0000);
         let c1 = ctx.b.const_f16_bits(0x3C00);
-        // DX10_CLAMP=1: replace NaN with +0.0 before GLSL.std.450 FClamp (whose NaN result is UB).
+        // DX10_CLAMP=1: replace NaN with +0.0 before GLSL.std.450 NClamp.
         let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(val));
         let safe = ctx.b.select(is_nan, c0, val);
         val = ctx
             .b
-            .glsl(f16_ty, GlslOp::FClamp, &[safe, c0, c1], InstFlags::NO_CONTRACTION);
+            .glsl(f16_ty, GlslOp::NClamp, &[safe, c0, c1], InstFlags::NO_CONTRACTION);
     }
     let h_u16 = ctx.b.bitcast(u16_ty, val);
     let h_u32 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::UConvert(h_u16));

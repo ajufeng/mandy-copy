@@ -93,7 +93,7 @@ fn write_pk_f16_pair(
         let lo_safe = ctx.b.select(lo_nan, c0, lo);
         lo = ctx.b.glsl(
             f16_ty,
-            GlslOp::FClamp,
+            GlslOp::NClamp,
             &[lo_safe, c0, c1],
             InstFlags::NO_CONTRACTION,
         );
@@ -101,7 +101,7 @@ fn write_pk_f16_pair(
         let hi_safe = ctx.b.select(hi_nan, c0, hi);
         hi = ctx.b.glsl(
             f16_ty,
-            GlslOp::FClamp,
+            GlslOp::NClamp,
             &[hi_safe, c0, c1],
             InstFlags::NO_CONTRACTION,
         );
@@ -182,14 +182,14 @@ pub(crate) fn try_lower_valu_packed(
             let c = read_fma_mix_src(ctx, inst.src[2], mods, 2);
             let mut r = emit_fma_f32(ctx, a, b, c);
             if mods.clamp {
-                // DX10_CLAMP=1: map NaN -> +0.0 before GLSL.std.450 FClamp.
+                // DX10_CLAMP=1: map NaN -> +0.0 before GLSL.std.450 NClamp.
                 let f0 = ctx.b.const_f32(0.0);
                 let f1 = ctx.b.const_f32(1.0);
                 let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(r));
                 let safe = ctx.b.select(is_nan, f0, r);
                 r = ctx.b.glsl(
                     f32_ty,
-                    GlslOp::FClamp,
+                    GlslOp::NClamp,
                     &[safe, f0, f1],
                     InstFlags::NO_CONTRACTION,
                 );

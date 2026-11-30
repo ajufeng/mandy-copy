@@ -25,23 +25,47 @@ pub(crate) fn try_lower_valu_int(
     let read_s0 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 0) };
     let read_s1 = |ctx: &mut LowerCtx<'_>| -> ValueId { read_valu_src_u32(ctx, inst, 1) };
 
+    let mods = inst.valu_mods();
     match inst.opcode {
         Opcode::VAddNcU32 => {
             let a = read_s0(ctx);
             let b = read_s1(ctx);
-            let r = ctx.b.iadd(a, b);
+            let r = if mods.clamp {
+                let pair_ty = iadd_carry_ty(ctx);
+                let st = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(a, b));
+                let sum = ctx.b.composite_extract(u32_ty, st, &[0]);
+                let carry = ctx.b.composite_extract(u32_ty, st, &[1]);
+                let c0 = ctx.b.const_u32(0);
+                let cmax = ctx.b.const_u32(u32::MAX);
+                let ovf = ctx
+                    .b
+                    .emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(carry, c0));
+                ctx.b.select(ovf, cmax, sum)
+            } else {
+                ctx.b.iadd(a, b)
+            };
             write_valu_dst_u32(ctx, inst, r);
         }
-        Opcode::VSubNcU32 => {
-            let a = read_s0(ctx);
-            let b = read_s1(ctx);
-            let r = ctx.b.isub(a, b);
-            write_valu_dst_u32(ctx, inst, r);
-        }
-        Opcode::VSubrevNcU32 => {
-            let a = read_s0(ctx);
-            let b = read_s1(ctx);
-            let r = ctx.b.isub(b, a);
+        Opcode::VSubNcU32 | Opcode::VSubrevNcU32 => {
+            let s0 = read_s0(ctx);
+            let s1 = read_s1(ctx);
+            let (lhs, rhs) = if inst.opcode == Opcode::VSubrevNcU32 {
+                (s1, s0)
+            } else {
+                (s0, s1)
+            };
+            let r = if mods.clamp {
+                let c0 = ctx.b.const_u32(0);
+                if lhs == rhs {
+                    c0
+                } else {
+                    let under = ctx.b.uless_than(lhs, rhs);
+                    let diff = ctx.b.isub(lhs, rhs);
+                    ctx.b.select(under, c0, diff)
+                }
+            } else {
+                ctx.b.isub(lhs, rhs)
+            };
             write_valu_dst_u32(ctx, inst, r);
         }
         Opcode::VAddCoU32 | Opcode::VAddCoCiU32 => {
@@ -101,9 +125,17 @@ pub(crate) fn try_lower_valu_int(
                 (s0, s1)
             };
             let pair_ty = iadd_carry_ty(ctx);
-            let st1 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
-            let d1 = ctx.b.composite_extract(u32_ty, st1, &[0]);
-            let b1 = ctx.b.composite_extract(u32_ty, st1, &[1]);
+            // Guard AMD Windows LLPC crash on `OpISubBorrow %x %x` (docs/design.md:379).
+            let (d1, b1) = if a == b {
+                let c0 = ctx.b.const_u32(0);
+                (c0, c0)
+            } else {
+                let st1 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
+                (
+                    ctx.b.composite_extract(u32_ty, st1, &[0]),
+                    ctx.b.composite_extract(u32_ty, st1, &[1]),
+                )
+            };
             let has_ci = matches!(inst.opcode, Opcode::VSubCoCiU32 | Opcode::VSubrevCoCiU32);
             let (diff, borrow_u32) = if has_ci {
                 let bin_op = if !inst.src[2].is_none() {
@@ -118,11 +150,17 @@ pub(crate) fn try_lower_valu_int(
                 let c_one = ctx.b.const_u32(1);
                 let c_zero = ctx.b.const_u32(0);
                 let bin = ctx.b.select(bin_bool, c_one, c_zero);
-                let st2 = ctx
-                    .b
-                    .emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(d1, bin));
-                let d2 = ctx.b.composite_extract(u32_ty, st2, &[0]);
-                let b2 = ctx.b.composite_extract(u32_ty, st2, &[1]);
+                let (d2, b2) = if d1 == bin {
+                    (c_zero, c_zero)
+                } else {
+                    let st2 = ctx
+                        .b
+                        .emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(d1, bin));
+                    (
+                        ctx.b.composite_extract(u32_ty, st2, &[0]),
+                        ctx.b.composite_extract(u32_ty, st2, &[1]),
+                    )
+                };
                 (d2, ctx.b.bitwise_or(b1, b2))
             } else {
                 (d1, b1)

@@ -102,6 +102,8 @@ pub struct VarDecorations {
     pub component: Option<u32>,
     pub builtin: Option<BuiltIn>,
     pub flat: bool,
+    pub centroid: bool,
+    pub sample: bool,
     pub per_vertex_khr: bool,
     pub per_primitive_ext: bool,
     pub non_writable: bool,

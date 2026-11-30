@@ -267,7 +267,14 @@ pub(crate) fn try_lower_ds_ext(
             let first = crate::wave::find_lsb_mask(&mut ctx.b, exec_mask, c64);
             let lane = ctx.wave.lane_id(&mut ctx.b, &mut ctx.wave_state);
             let is_first = ctx.b.iequal(lane, first);
-            let dw = ctx.b.const_u32(u32::from(off16) >> 2);
+            // GFX10/RDNA2 ISA: `ds_append` / `ds_consume` address `byte_off = M0[15:0] + offset16`.
+            let m0 = ctx.read_m0();
+            let c_ffff = ctx.b.const_u32(0xFFFF);
+            let m0_lo = ctx.b.bitwise_and(m0, c_ffff);
+            let c_off = ctx.b.const_u32(u32::from(off16));
+            let byte_off = ctx.b.iadd(m0_lo, c_off);
+            let c2 = ctx.b.const_u32(2);
+            let dw = ctx.b.shift_right_logical(byte_off, c2);
             let base_do = ctx
                 .b
                 .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(is_first, active));

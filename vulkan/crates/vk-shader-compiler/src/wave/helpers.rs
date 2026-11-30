@@ -9,6 +9,49 @@ use super::{ExecMaskOp, LaneMask};
 // Shared pure-IR helpers used across wave strategies
 // ---------------------------------------------------------------------------
 
+/// Computes `OpGroupNonUniformBallot(Subgroup, true)` as a 64-bit `(lo, hi)` present-lane mask.
+pub(crate) fn subgroup_present_mask(b: &mut IrBuilder) -> LaneMask {
+    let u32_ty = b.ty_u32();
+    let v4u32_ty = b.ty_vec(u32_ty, 4);
+    let c_true = b.const_bool(true);
+    let present_bal = b.emit_val(
+        v4u32_ty,
+        InstFlags::NONE,
+        Op::GroupNonUniformBallot {
+            scope: Scope::Subgroup,
+            pred: c_true,
+        },
+    );
+    LaneMask {
+        lo: b.composite_extract(u32_ty, present_bal, &[0]),
+        hi: Some(b.composite_extract(u32_ty, present_bal, &[1])),
+    }
+}
+
+/// Performs an absent-lane-safe `OpGroupNonUniformShuffle`, redirecting unlaunched `target_phys`
+/// lanes to `fallback_phys` (which must be a running invocation). Returns `(shuffled_val, is_present)`.
+pub(crate) fn safe_subgroup_shuffle(
+    b: &mut IrBuilder,
+    val: ValueId,
+    target_phys: ValueId,
+    fallback_phys: ValueId,
+) -> (ValueId, ValueId) {
+    let present_mask = subgroup_present_mask(b);
+    let is_present = extract_lane_bit(b, target_phys, present_mask);
+    let safe_idx = b.select(is_present, target_phys, fallback_phys);
+    let val_ty = b.module().value_ty(val);
+    let shuf = b.emit_val(
+        val_ty,
+        InstFlags::NONE,
+        Op::GroupNonUniformShuffle {
+            scope: Scope::Subgroup,
+            value: val,
+            id: safe_idx,
+        },
+    );
+    (shuf, is_present)
+}
+
 /// Extracts lane `lane_id`'s boolean bit from a 32-bit or 64-bit [`LaneMask`].
 pub(crate) fn extract_lane_bit(b: &mut IrBuilder, lane: ValueId, mask: LaneMask) -> ValueId {
     let c0 = b.const_u32(0);

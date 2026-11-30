@@ -380,10 +380,23 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let (saved, new_active) =
                 ctx.wave
                     .exec_save_and_mask(&mut ctx.b, &mut ctx.wave_state, active, rhs, op);
-            ctx.write_op_mask(inst.dst, saved);
+            if is_b64 {
+                ctx.write_op_mask(inst.dst, saved);
+            } else {
+                // 32-bit `s_*_saveexec_b32` writes only the low 32-bit dword (`EXEC_LO`),
+                // never clobbering `s[dst + 1]` in Wave64.
+                ctx.write_op_u32(inst.dst, saved.lo);
+            }
             ctx.write_active(new_active);
-            let any_new = ctx.wave.any(&mut ctx.b, &mut ctx.wave_state, new_active);
-            ctx.write_scc(any_new);
+            if !is_b64 && ctx.key.program_wave == vk_spv_ir::WaveSize::Wave64 {
+                let new_mask =
+                    ctx.wave
+                        .active_exec_mask(&mut ctx.b, &mut ctx.wave_state, new_active);
+                ctx.set_scc_nz_u32(new_mask.lo);
+            } else {
+                let any_new = ctx.wave.any(&mut ctx.b, &mut ctx.wave_state, new_active);
+                ctx.write_scc(any_new);
+            }
             Ok(())
         }
 
@@ -411,10 +424,17 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         Opcode::SSubU32 | Opcode::SSubI32 => {
             let a = ctx.read_op_u32(inst.src[0]);
             let b = ctx.read_op_u32(inst.src[1]);
-            let pair_ty = iadd_carry_ty(ctx);
-            let st = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
-            let diff = ctx.b.composite_extract(u32_ty, st, &[0]);
-            let borrow = ctx.b.composite_extract(u32_ty, st, &[1]);
+            let (diff, borrow) = if a == b {
+                let c0 = ctx.b.const_u32(0);
+                (c0, c0)
+            } else {
+                let pair_ty = iadd_carry_ty(ctx);
+                let st = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
+                (
+                    ctx.b.composite_extract(u32_ty, st, &[0]),
+                    ctx.b.composite_extract(u32_ty, st, &[1]),
+                )
+            };
             ctx.write_op_u32(inst.dst, diff);
             if inst.opcode == Opcode::SSubU32 {
                 ctx.set_scc_nz_u32(borrow);
@@ -455,12 +475,24 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let c0 = ctx.b.const_u32(0);
             let bin = ctx.b.select(scc, c1, c0);
             let pair_ty = iadd_carry_ty(ctx);
-            let st1 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
-            let d1 = ctx.b.composite_extract(u32_ty, st1, &[0]);
-            let b1 = ctx.b.composite_extract(u32_ty, st1, &[1]);
-            let st2 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(d1, bin));
-            let diff = ctx.b.composite_extract(u32_ty, st2, &[0]);
-            let b2 = ctx.b.composite_extract(u32_ty, st2, &[1]);
+            let (d1, b1) = if a == b {
+                (c0, c0)
+            } else {
+                let st1 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(a, b));
+                (
+                    ctx.b.composite_extract(u32_ty, st1, &[0]),
+                    ctx.b.composite_extract(u32_ty, st1, &[1]),
+                )
+            };
+            let (diff, b2) = if d1 == bin {
+                (c0, c0)
+            } else {
+                let st2 = ctx.b.emit_val(pair_ty, InstFlags::NONE, Op::ISubBorrow(d1, bin));
+                (
+                    ctx.b.composite_extract(u32_ty, st2, &[0]),
+                    ctx.b.composite_extract(u32_ty, st2, &[1]),
+                )
+            };
             ctx.write_op_u32(inst.dst, diff);
             let borrow = ctx.b.bitwise_or(b1, b2);
             ctx.set_scc_nz_u32(borrow);

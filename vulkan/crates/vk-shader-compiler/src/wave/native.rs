@@ -158,6 +158,11 @@ impl WaveOps for NativeWave {
     ) -> ValueId {
         let mask = b.const_u32(st.program_wave.lanes() - 1);
         let idx = b.bitwise_and(lane, mask);
+        let own = st.load_subgroup_local_id(b);
+        let present = super::helpers::subgroup_present_mask(b);
+        let is_pres = extract_lane_bit(b, idx, present);
+        let first_running = super::helpers::find_lsb_mask(b, present, own);
+        let safe_idx = b.select(is_pres, idx, first_running);
         let val_ty = b.module().value_ty(val);
         b.emit_val(
             val_ty,
@@ -165,7 +170,7 @@ impl WaveOps for NativeWave {
             Op::GroupNonUniformShuffle {
                 scope: Scope::Subgroup,
                 value: val,
-                id: idx,
+                id: safe_idx,
             },
         )
     }
@@ -214,17 +219,21 @@ impl WaveOps for NativeWave {
         mode: DsSwizzleMode,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
+        // RDNA2 ISA: inactive *source* lanes contribute 0; inactive *destination* lanes preserve vdst
+        // (enforced by caller's `write_op_u32`).
+        let src_val = b.select(active, val, c0);
         let lane = st.load_subgroup_local_id(b);
         if st.stage == ShaderStage::Fragment
-            && let Some(quad_res) = emit_quad_local_swizzle(b, val, mode, lane)
+            && let Some(quad_res) = emit_quad_local_swizzle(b, src_val, mode, lane)
         {
-            let c0 = b.const_u32(0);
-            return b.select(active, quad_res, c0);
+            return quad_res;
         }
         let src_lane = compute_swizzle_src_lane(b, lane, mode, true);
-        let shuf = self.readlane(b, st, val, src_lane);
-        let c0 = b.const_u32(0);
-        b.select(active, shuf, c0)
+        let mask = b.const_u32(st.program_wave.lanes() - 1);
+        let idx = b.bitwise_and(src_lane, mask);
+        let (shuf, is_pres) = super::helpers::safe_subgroup_shuffle(b, src_val, idx, lane);
+        b.select(is_pres, shuf, c0)
     }
 
     fn dpp16(
@@ -236,19 +245,37 @@ impl WaveOps for NativeWave {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId) {
         let bool_ty = b.ty_bool();
         let c0 = b.const_u32(0);
-        let c1 = b.const_u32(1);
         let lane = st.load_subgroup_local_id(b);
         let (src_lane, in_range, mask_ok) =
             compute_dpp16_src_lane(b, lane, ctrl, row_mask, bank_mask);
-        let act_u32 = b.select(active, c1, c0);
-        let src_act_u = self.readlane(b, st, act_u32, src_lane);
-        let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
-        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act));
-        let shuf = self.readlane(b, st, val, src_lane);
+        let mask = b.const_u32(st.program_wave.lanes() - 1);
+        let idx = b.bitwise_and(src_lane, mask);
+        // Absent-lane safe: FI=1 checks present_bal (%true); FI=0 checks active ballot (which
+        // is already false for unlaunched lanes).
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            extract_lane_bit(b, idx, present)
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            extract_lane_bit(b, idx, act_bal)
+        };
+        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_ok));
+        let safe_idx = b.select(src_valid, idx, lane);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_idx,
+            },
+        );
         let src0_val = b.select(src_valid, shuf, c0);
         let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
         let write_en = if bound_ctrl {
@@ -265,12 +292,33 @@ impl WaveOps for NativeWave {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
         let lane = st.load_subgroup_local_id(b);
         let src_lane = compute_dpp8_src_lane(b, lane, lanes);
-        let shuf = self.readlane(b, st, val, src_lane);
-        b.select(active, shuf, val)
+        let mask = b.const_u32(st.program_wave.lanes() - 1);
+        let idx = b.bitwise_and(src_lane, mask);
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            extract_lane_bit(b, idx, present)
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            extract_lane_bit(b, idx, act_bal)
+        };
+        let safe_idx = b.select(src_ok, idx, lane);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_idx,
+            },
+        );
+        b.select(src_ok, shuf, c0)
     }
 
     fn cmp_to_mask(
@@ -297,10 +345,8 @@ impl WaveOps for NativeWave {
         let new_lo = combine_mask_word(b, old.lo, rhs.lo, op);
         let new_hi = match (old.hi, rhs.hi) {
             (Some(oh), Some(rh)) => Some(combine_mask_word(b, oh, rh, op)),
-            (Some(oh), None) => {
-                let c0 = b.const_u32(0);
-                Some(combine_mask_word(b, oh, c0, op))
-            }
+            // 32-bit `s_*_saveexec_b32` in Wave64 preserves `EXEC_HI` untouched.
+            (Some(oh), None) => Some(oh),
             _ => None,
         };
         let new_mask = LaneMask {

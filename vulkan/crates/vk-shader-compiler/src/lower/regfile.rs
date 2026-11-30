@@ -146,10 +146,16 @@ impl LowerCtx<'_> {
         self.vgpr_ssa.insert(reg, val);
     }
 
+    /// Returns the lane's effective destination write-enable predicate (`dpp_write_en` when set,
+    /// otherwise `%active` EXEC).
+    pub fn effective_write_active(&mut self) -> ValueId {
+        self.dpp_write_en.unwrap_or_else(|| self.read_active())
+    }
+
     /// Writes a VGPR masked by the lane's `%active` EXEC predicate (and any active DPP16
     /// `row_mask`/`bank_mask`/`bound_ctrl:0` write-enable override).
     pub fn write_vgpr(&mut self, reg: u8, val: ValueId) {
-        let active = self.dpp_write_en.unwrap_or_else(|| self.read_active());
+        let active = self.effective_write_active();
         let old = self.read_vgpr(reg);
         let merged = self.b.select(active, val, old);
         self.write_vgpr_raw(reg, merged);
@@ -516,11 +522,14 @@ impl LowerCtx<'_> {
             _ => {}
         }
         if mods.clamp {
+            let bool_ty = self.b.ty_bool();
             let c0 = self.b.const_f32(0.0);
             let c1 = self.b.const_f32(1.0);
+            let is_nan = self.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(val));
+            let safe = self.b.select(is_nan, c0, val);
             val = self
                 .b
-                .glsl(f32_ty, GlslOp::FClamp, &[val, c0, c1], InstFlags::NO_CONTRACTION);
+                .glsl(f32_ty, GlslOp::NClamp, &[safe, c0, c1], InstFlags::NO_CONTRACTION);
         }
         val
     }

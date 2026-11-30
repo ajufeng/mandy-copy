@@ -683,7 +683,7 @@ fn apply_mrt_scrub_and_clamp(module: &mut IrModule, nan_scrub: bool, hdr_clamp: 
                             f32_ty,
                             InstFlags::NONE,
                             Op::GlslExt {
-                                op: GlslOp::FClamp,
+                                op: GlslOp::NClamp,
                                 args: SmallVec::from_slice(&[comp, nhm, hm]),
                             },
                         );

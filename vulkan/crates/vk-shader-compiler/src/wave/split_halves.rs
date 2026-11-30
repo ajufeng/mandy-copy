@@ -259,6 +259,10 @@ impl WaveOps for SplitHalvesWave {
             let half_base = b.bitwise_and(sgl, c32);
             let lane32 = b.bitwise_and(lane, c31);
             let phys = b.bitwise_or(half_base, lane32);
+            let present = super::helpers::subgroup_present_mask(b);
+            let is_pres = extract_lane_bit(b, phys, present);
+            let first_running = find_lsb_mask(b, present, sgl);
+            let safe_phys = b.select(is_pres, phys, first_running);
             let val_ty = b.module().value_ty(val);
             b.emit_val(
                 val_ty,
@@ -266,7 +270,7 @@ impl WaveOps for SplitHalvesWave {
                 Op::GroupNonUniformShuffle {
                     scope: Scope::Subgroup,
                     value: val,
-                    id: phys,
+                    id: safe_phys,
                 },
             )
         }
@@ -317,17 +321,27 @@ impl WaveOps for SplitHalvesWave {
         mode: DsSwizzleMode,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
+        let src_val = b.select(active, val, c0);
         let lane = self.lane_id(b, st);
         if st.stage == ShaderStage::Fragment
-            && let Some(quad_res) = emit_quad_local_swizzle(b, val, mode, lane)
+            && let Some(quad_res) = emit_quad_local_swizzle(b, src_val, mode, lane)
         {
-            let c0 = b.const_u32(0);
-            return b.select(active, quad_res, c0);
+            return quad_res;
         }
         let src_lane = compute_swizzle_src_lane(b, lane, mode, true);
-        let shuf = self.readlane(b, st, val, src_lane);
-        let c0 = b.const_u32(0);
-        b.select(active, shuf, c0)
+        if Self::is_wave64_workgroup_halves(st) {
+            self.readlane(b, st, src_val, src_lane)
+        } else {
+            let sgl = st.load_subgroup_local_id(b);
+            let c32 = b.const_u32(32);
+            let c31 = b.const_u32(31);
+            let half_base = b.bitwise_and(sgl, c32);
+            let lane32 = b.bitwise_and(src_lane, c31);
+            let phys = b.bitwise_or(half_base, lane32);
+            let (shuf, is_pres) = super::helpers::safe_subgroup_shuffle(b, src_val, phys, sgl);
+            b.select(is_pres, shuf, c0)
+        }
     }
 
     fn dpp16(
@@ -339,6 +353,7 @@ impl WaveOps for SplitHalvesWave {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId) {
         let bool_ty = b.ty_bool();
@@ -347,17 +362,61 @@ impl WaveOps for SplitHalvesWave {
         let lane = self.lane_id(b, st);
         let (src_lane, in_range, mask_ok) =
             compute_dpp16_src_lane(b, lane, ctrl, row_mask, bank_mask);
-        let act_u32 = b.select(active, c1, c0);
-        let src_act_u = self.readlane(b, st, act_u32, src_lane);
-        let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
-        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act));
-        let shuf = self.readlane(b, st, val, src_lane);
-        let src0_val = b.select(src_valid, shuf, c0);
+        if Self::is_wave64_workgroup_halves(st) {
+            let src_valid = if fi {
+                in_range
+            } else {
+                let act_u32 = b.select(active, c1, c0);
+                let src_act_u = self.readlane(b, st, act_u32, src_lane);
+                let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
+                b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act))
+            };
+            let shuf = self.readlane(b, st, val, src_lane);
+            let src0_val = b.select(src_valid, shuf, c0);
+            let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
+            let write_en = if bound_ctrl {
+                base_en
+            } else {
+                b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_en, src_valid))
+            };
+            return (src0_val, write_en);
+        }
+
+        // Wave32 running inside a 64-lane subgroup: mirror `NativeWave::dpp16` using physical
+        // lane presence (`present_mask`) and half-local ballot so absent lanes never redirect to
+        // lane 0 or poison the shuffle!
+        let sgl = st.load_subgroup_local_id(b);
+        let c32 = b.const_u32(32);
+        let c31 = b.const_u32(31);
+        let half_base = b.bitwise_and(sgl, c32);
+        let lane32 = b.bitwise_and(src_lane, c31);
+        let phys = b.bitwise_or(half_base, lane32);
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            let is_pres = extract_lane_bit(b, phys, present);
+            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, is_pres))
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            let src_act = extract_lane_bit(b, lane32, act_bal);
+            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act))
+        };
+        let safe_phys = b.select(src_ok, phys, sgl);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_phys,
+            },
+        );
+        let src0_val = b.select(src_ok, shuf, c0);
         let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
         let write_en = if bound_ctrl {
             base_en
         } else {
-            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_en, src_valid))
+            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_en, src_ok))
         };
         (src0_val, write_en)
     }
@@ -368,12 +427,41 @@ impl WaveOps for SplitHalvesWave {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
         let lane = self.lane_id(b, st);
         let src_lane = compute_dpp8_src_lane(b, lane, lanes);
-        let shuf = self.readlane(b, st, val, src_lane);
-        b.select(active, shuf, val)
+        if Self::is_wave64_workgroup_halves(st) {
+            let src_val = if fi { val } else { b.select(active, val, c0) };
+            return self.readlane(b, st, src_val, src_lane);
+        }
+        let sgl = st.load_subgroup_local_id(b);
+        let c32 = b.const_u32(32);
+        let c31 = b.const_u32(31);
+        let half_base = b.bitwise_and(sgl, c32);
+        let lane32 = b.bitwise_and(src_lane, c31);
+        let phys = b.bitwise_or(half_base, lane32);
+        let src_ok = if fi {
+            let present = super::helpers::subgroup_present_mask(b);
+            extract_lane_bit(b, phys, present)
+        } else {
+            let act_bal = self.ballot(b, st, active);
+            extract_lane_bit(b, lane32, act_bal)
+        };
+        let safe_phys = b.select(src_ok, phys, sgl);
+        let val_ty = b.module().value_ty(val);
+        let shuf = b.emit_val(
+            val_ty,
+            InstFlags::NONE,
+            Op::GroupNonUniformShuffle {
+                scope: Scope::Subgroup,
+                value: val,
+                id: safe_phys,
+            },
+        );
+        b.select(src_ok, shuf, c0)
     }
 
     fn cmp_to_mask(
@@ -400,10 +488,7 @@ impl WaveOps for SplitHalvesWave {
         let new_lo = combine_mask_word(b, old.lo, rhs.lo, op);
         let new_hi = match (old.hi, rhs.hi) {
             (Some(oh), Some(rh)) => Some(combine_mask_word(b, oh, rh, op)),
-            (Some(oh), None) => {
-                let c0 = b.const_u32(0);
-                Some(combine_mask_word(b, oh, c0, op))
-            }
+            (Some(oh), None) => Some(oh),
             _ => None,
         };
         let new_mask = LaneMask {

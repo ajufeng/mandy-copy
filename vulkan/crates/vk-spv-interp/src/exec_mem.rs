@@ -379,19 +379,24 @@ pub fn eval_builtin_value(bi: u32, ctx: &InvMemContext<'_>) -> Value {
         spv::builtin::FRAG_COORD => Value::vec4(ctx.frag_coord),
         spv::builtin::HELPER_INVOCATION => Value::Bool(ctx.initial_is_helper),
         spv::builtin::FRONT_FACING => Value::Bool(true),
-        spv::builtin::SAMPLE_ID => Value::U32(0),
+        spv::builtin::SAMPLE_ID => Value::I32(0),
+        spv::builtin::LAYER => Value::I32(0),
+        spv::builtin::SAMPLE_MASK => Value::Composite(vec![Value::U32(1)]),
         spv::builtin::VERTEX_INDEX => Value::U32(ctx.index as u32 + ctx.base_vertex),
         spv::builtin::INSTANCE_INDEX => Value::U32(ctx.base_instance),
         spv::builtin::BASE_VERTEX => Value::U32(ctx.base_vertex),
         spv::builtin::BASE_INSTANCE => Value::U32(ctx.base_instance),
         spv::builtin::DRAW_INDEX => Value::U32(ctx.draw_index),
-        spv::builtin::BARY_COORD_KHR | spv::builtin::BARY_COORD_NO_PERSP_KHR => {
-            Value::Vec(smallvec::smallvec![
-                Scalar::F32(1.0),
-                Scalar::F32(0.0),
-                Scalar::F32(0.0)
-            ])
-        }
+        spv::builtin::BARY_COORD_KHR => Value::Vec(smallvec::smallvec![
+            Scalar::F32(1.0),
+            Scalar::F32(0.0),
+            Scalar::F32(0.0)
+        ]),
+        spv::builtin::BARY_COORD_NO_PERSP_KHR => Value::Vec(smallvec::smallvec![
+            Scalar::F32(0.5),
+            Scalar::F32(0.25),
+            Scalar::F32(0.25)
+        ]),
         _ => Value::U32(0),
     }
 }
@@ -603,6 +608,16 @@ fn record_stage_output(
                         mem.mesh_output.cull_primitive.insert(idx, b);
                     }
                 }
+                spv::builtin::LAYER => {
+                    if let Some(v) = val.as_u64() {
+                        mem.mesh_output.primitive_layers.insert(idx, v as i32);
+                    }
+                }
+                spv::builtin::VIEWPORT_INDEX => {
+                    if let Some(v) = val.as_u64() {
+                        mem.mesh_output.primitive_viewports.insert(idx, v as i32);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -632,6 +647,16 @@ fn record_stage_output(
                 spv::builtin::CULL_PRIMITIVE_EXT => {
                     if let Some(b) = val.as_bool() {
                         mem.mesh_output.cull_primitive.insert(idx, b);
+                    }
+                }
+                spv::builtin::LAYER => {
+                    if let Some(v) = val.as_u64() {
+                        mem.mesh_output.primitive_layers.insert(idx, v as i32);
+                    }
+                }
+                spv::builtin::VIEWPORT_INDEX => {
+                    if let Some(v) = val.as_u64() {
+                        mem.mesh_output.primitive_viewports.insert(idx, v as i32);
                     }
                 }
                 _ => {}

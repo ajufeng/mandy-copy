@@ -233,6 +233,7 @@ pub trait WaveOps {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId);
     fn dpp8(
@@ -241,6 +242,7 @@ pub trait WaveOps {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId;
     fn cmp_to_mask(
@@ -408,18 +410,21 @@ impl WaveOps for WaveLowering {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId) {
         match self {
-            Self::Native(w) => w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, active),
+            Self::Native(w) => {
+                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, fi, active)
+            }
             Self::SplitHalves(w) => {
-                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, active)
+                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, fi, active)
             }
             Self::EmulatedXbuf(w) => {
-                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, active)
+                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, fi, active)
             }
             Self::GraphicsPartition(w) => {
-                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, active)
+                w.dpp16(b, st, val, ctrl, row_mask, bank_mask, bound_ctrl, fi, active)
             }
         }
     }
@@ -429,13 +434,14 @@ impl WaveOps for WaveLowering {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId {
         match self {
-            Self::Native(w) => w.dpp8(b, st, val, lanes, active),
-            Self::SplitHalves(w) => w.dpp8(b, st, val, lanes, active),
-            Self::EmulatedXbuf(w) => w.dpp8(b, st, val, lanes, active),
-            Self::GraphicsPartition(w) => w.dpp8(b, st, val, lanes, active),
+            Self::Native(w) => w.dpp8(b, st, val, lanes, fi, active),
+            Self::SplitHalves(w) => w.dpp8(b, st, val, lanes, fi, active),
+            Self::EmulatedXbuf(w) => w.dpp8(b, st, val, lanes, fi, active),
+            Self::GraphicsPartition(w) => w.dpp8(b, st, val, lanes, fi, active),
         }
     }
     fn cmp_to_mask(

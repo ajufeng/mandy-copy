@@ -10,6 +10,7 @@ pub mod ir;
 pub mod op;
 pub mod types;
 pub mod verify;
+mod verify_cfg;
 mod verify_types;
 
 pub use builder::IrBuilder;

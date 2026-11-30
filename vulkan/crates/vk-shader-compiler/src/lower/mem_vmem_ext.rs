@@ -313,7 +313,7 @@ fn emit_psb_cas(
     ctx.has_mem_write = true;
     ctx.has_coherent_mem_op = true;
     let u32_ty = ctx.b.ty_u32();
-    let full_guard = combine_addr_guard(ctx, base_addr, Some(guard)).unwrap_or(guard);
+    let full_guard = super::mem_bounds::atomic_aligned_guard(ctx, base_addr, guard, 3);
     let hdr_blk = ctx.b.current_block();
     let body_blk = ctx.b.create_block(Some("psb_cas_ok"));
     let merge_blk = ctx.b.create_block(Some("psb_cas_end"));
@@ -366,17 +366,8 @@ fn emit_psb_fminmax(
     ctx.has_mem_write = true;
     ctx.has_coherent_mem_op = true;
     let u32_ty = ctx.b.ty_u32();
-    let u64_ty = ctx.b.ty_u64();
     let f32_ty = ctx.b.ty_f32();
-    let bool_ty = ctx.b.ty_bool();
-
-    // Natural 4-byte alignment required on GFX10.3 (`(addr & 3) == 0`).
-    let c3 = ctx.b.const_u64(3);
-    let c0_64 = ctx.b.const_u64(0);
-    let low2 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::BitwiseAnd(base_addr, c3));
-    let aligned = ctx.b.iequal(low2, c0_64);
-    let g_al = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(guard, aligned));
-    let full_guard = combine_addr_guard(ctx, base_addr, Some(g_al)).unwrap_or(g_al);
+    let full_guard = super::mem_bounds::atomic_aligned_guard(ctx, base_addr, guard, 3);
 
     let hdr_blk = ctx.b.current_block();
     let body_blk = ctx.b.create_block(Some("psb_fmm_ok"));
@@ -453,6 +444,13 @@ fn emit_psb_fminmax(
     }
 }
 
+/// Emits a 64-bit PSB atomic RMW (`AndX2`/`OrX2`/`XorX2`/`SwapX2`) as two 32-bit `OpAtomic*`
+/// operations with a natural 8-byte alignment guard (`(base_addr & 7) == 0`).
+///
+/// Tradeoff: avoids requiring Vulkan `shaderBufferInt64Atomics` (`Int64Atomics` capability) so
+/// shaders remain portable across GPUs without 64-bit buffer atomics. Bitwise `And/Or/XorX2`
+/// are lane-independent per 32-bit half, whereas `SwapX2` can tear between lo and hi dwords
+/// under concurrent 64-bit contention.
 fn emit_psb_bit_atomic_x2(
     ctx: &mut LowerCtx<'_>,
     base_addr: ValueId,
@@ -466,10 +464,12 @@ fn emit_psb_bit_atomic_x2(
     ctx.has_mem_write = true;
     ctx.has_coherent_mem_op = true;
     let u32_ty = ctx.b.ty_u32();
+    // Natural 8-byte alignment required on GFX10.3 for 64-bit `_x2` atomics (`(addr & 7) == 0`).
+    let base_guard = super::mem_bounds::atomic_aligned_guard(ctx, base_addr, guard, 7);
     let mut olds = [val_lo; 2];
     for (i, val) in [val_lo, val_hi].into_iter().enumerate() {
         let addr = addr_plus_u64(ctx, base_addr, (i as u64) * 4);
-        let full_guard = combine_addr_guard(ctx, addr, Some(guard)).unwrap_or(guard);
+        let full_guard = combine_addr_guard(ctx, addr, Some(base_guard)).unwrap_or(base_guard);
         let hdr_blk = ctx.b.current_block();
         let body_blk = ctx.b.create_block(Some("psb_a64_ok"));
         let merge_blk = ctx.b.create_block(Some("psb_a64_end"));
@@ -548,6 +548,7 @@ pub(crate) fn try_lower_flat_global_ext(
         | Opcode::FlatStoreByteD16Hi
         | Opcode::FlatStoreShort
         | Opcode::FlatStoreShortD16Hi => {
+            ctx.buf_write_dynamic = true;
             let mut val = ctx.read_op_u32(inst.src[1]);
             if matches!(
                 inst.opcode,
@@ -576,6 +577,7 @@ pub(crate) fn try_lower_flat_global_ext(
         | Opcode::GlobalAtomicFcmpswap
         | Opcode::FlatAtomicCmpswap
         | Opcode::FlatAtomicFcmpswap => {
+            ctx.buf_write_dynamic = true;
             let swap = ctx.read_op_u32_offset(inst.src[1], 0, false);
             let cmp = ctx.read_op_u32_offset(inst.src[1], 1, false);
             let is_f = matches!(
@@ -588,6 +590,7 @@ pub(crate) fn try_lower_flat_global_ext(
         | Opcode::GlobalAtomicFmax
         | Opcode::FlatAtomicFmin
         | Opcode::FlatAtomicFmax => {
+            ctx.buf_write_dynamic = true;
             let val = ctx.read_op_u32(inst.src[1]);
             let is_max = matches!(
                 inst.opcode,
@@ -598,14 +601,18 @@ pub(crate) fn try_lower_flat_global_ext(
         Opcode::GlobalAtomicAndX2
         | Opcode::GlobalAtomicOrX2
         | Opcode::GlobalAtomicXorX2
+        | Opcode::GlobalAtomicSwapX2
         | Opcode::FlatAtomicAndX2
         | Opcode::FlatAtomicOrX2
-        | Opcode::FlatAtomicXorX2 => {
+        | Opcode::FlatAtomicXorX2
+        | Opcode::FlatAtomicSwapX2 => {
+            ctx.buf_write_dynamic = true;
             let v_lo = ctx.read_op_u32_offset(inst.src[1], 0, false);
             let v_hi = ctx.read_op_u32_offset(inst.src[1], 1, false);
             let op32 = match inst.opcode {
                 Opcode::GlobalAtomicAndX2 | Opcode::FlatAtomicAndX2 => Opcode::GlobalAtomicAnd,
                 Opcode::GlobalAtomicOrX2 | Opcode::FlatAtomicOrX2 => Opcode::GlobalAtomicOr,
+                Opcode::GlobalAtomicSwapX2 | Opcode::FlatAtomicSwapX2 => Opcode::GlobalAtomicSwap,
                 _ => Opcode::GlobalAtomicXor,
             };
             emit_psb_bit_atomic_x2(ctx, base_addr, active, v_lo, v_hi, op32, inst.dst);
@@ -686,6 +693,7 @@ pub(crate) fn try_lower_buffer_ext(
         | Opcode::BufferStoreByteD16Hi
         | Opcode::BufferStoreShort
         | Opcode::BufferStoreShortD16Hi => {
+            ctx.record_buffer_write_vsharp(inst.src[1]);
             let mut val = ctx.read_op_u32(inst.dst2);
             if matches!(
                 inst.opcode,
@@ -716,7 +724,8 @@ pub(crate) fn try_lower_buffer_ext(
             psb_store_subdword(ctx, base_addr, val, width, ok0, ok1);
         }
         Opcode::BufferAtomicCmpswap | Opcode::BufferAtomicFcmpswap => {
-            let in_b = ctx.b.uless_than(off64, total_bytes64);
+            ctx.record_buffer_write_vsharp(inst.src[1]);
+            let in_b = super::mem_bounds::check_buf_bounds(ctx, off64, total_bytes64, 4);
             let ok = ctx
                 .b
                 .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
@@ -726,20 +735,8 @@ pub(crate) fn try_lower_buffer_ext(
             emit_psb_cas(ctx, base_addr, ok, swap, cmp, is_f, inst.dst);
         }
         Opcode::BufferAtomicFmin | Opcode::BufferAtomicFmax => {
-            // Overflow-proof 4-byte bounds check: `total_bytes64 >= 4 && off64 <= total_bytes64 - 4`.
-            let c4 = ctx.b.const_u64(4);
-            let ge4 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::UGreaterThanEqual(total_bytes64, c4));
-            let max_off = ctx
-                .b
-                .emit_val(u64_ty, InstFlags::NONE, Op::ISub(total_bytes64, c4));
-            let le_max = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::ULessThanEqual(off64, max_off));
-            let in_b = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ge4, le_max));
+            ctx.record_buffer_write_vsharp(inst.src[1]);
+            let in_b = super::mem_bounds::check_buf_bounds(ctx, off64, total_bytes64, 4);
             let ok = ctx
                 .b
                 .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
@@ -747,22 +744,12 @@ pub(crate) fn try_lower_buffer_ext(
             let is_max = inst.opcode == Opcode::BufferAtomicFmax;
             emit_psb_fminmax(ctx, base_addr, ok, val, is_max, inst.dst);
         }
-        Opcode::BufferAtomicAndX2 | Opcode::BufferAtomicOrX2 | Opcode::BufferAtomicXorX2 => {
-            // Overflow-proof bounds check covering both dwords `[off64, off64 + 8)`:
-            // `total_bytes64 >= 8 && off64 <= total_bytes64 - 8`.
-            let c8 = ctx.b.const_u64(8);
-            let ge8 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::UGreaterThanEqual(total_bytes64, c8));
-            let max_off = ctx
-                .b
-                .emit_val(u64_ty, InstFlags::NONE, Op::ISub(total_bytes64, c8));
-            let le_max = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::ULessThanEqual(off64, max_off));
-            let in_b = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ge8, le_max));
+        Opcode::BufferAtomicAndX2
+        | Opcode::BufferAtomicOrX2
+        | Opcode::BufferAtomicXorX2
+        | Opcode::BufferAtomicSwapX2 => {
+            ctx.record_buffer_write_vsharp(inst.src[1]);
+            let in_b = super::mem_bounds::check_buf_bounds(ctx, off64, total_bytes64, 8);
             let ok = ctx
                 .b
                 .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
@@ -771,6 +758,7 @@ pub(crate) fn try_lower_buffer_ext(
             let op32 = match inst.opcode {
                 Opcode::BufferAtomicAndX2 => Opcode::BufferAtomicAnd,
                 Opcode::BufferAtomicOrX2 => Opcode::BufferAtomicOr,
+                Opcode::BufferAtomicSwapX2 => Opcode::BufferAtomicSwap,
                 _ => Opcode::BufferAtomicXor,
             };
             emit_psb_bit_atomic_x2(ctx, base_addr, ok, v_lo, v_hi, op32, inst.dst);

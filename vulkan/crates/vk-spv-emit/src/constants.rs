@@ -302,6 +302,8 @@ pub mod dec {
     pub const ARRAY_STRIDE: u32 = 6;
     pub const BUILT_IN: u32 = 11;
     pub const FLAT: u32 = 14;
+    pub const CENTROID: u32 = 16;
+    pub const SAMPLE: u32 = 17;
     pub const COHERENT: u32 = 23;
     pub const NON_WRITABLE: u32 = 24;
     pub const LOCATION: u32 = 30;

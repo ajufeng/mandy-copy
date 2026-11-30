@@ -480,12 +480,17 @@ pub(crate) fn lower_scalar_ext(
             Ok(true)
         }
         Opcode::SAbsdiffI32 => {
+            // Overflow-safe signed absolute difference: `u32(smax(a, b)) - u32(smin(a, b))`
+            // returns `0xFFFF_FFFF` for `(i32::MAX, i32::MIN)` without 32-bit signed wrap.
             let a = ctx.read_op_u32(inst.src[0]);
             let b = ctx.read_op_u32(inst.src[1]);
-            let diff_u = ctx.b.isub(a, b);
-            let diff_i = ctx.b.bitcast(i32_ty, diff_u);
-            let ab_i = ctx.b.glsl(i32_ty, GlslOp::SAbs, &[diff_i], InstFlags::NONE);
-            let res = ctx.b.bitcast(u32_ty, ab_i);
+            let ai = ctx.b.bitcast(i32_ty, a);
+            let bi = ctx.b.bitcast(i32_ty, b);
+            let hi_i = ctx.b.glsl(i32_ty, GlslOp::SMax, &[ai, bi], InstFlags::NONE);
+            let lo_i = ctx.b.glsl(i32_ty, GlslOp::SMin, &[ai, bi], InstFlags::NONE);
+            let hi_u = ctx.b.bitcast(u32_ty, hi_i);
+            let lo_u = ctx.b.bitcast(u32_ty, lo_i);
+            let res = ctx.b.isub(hi_u, lo_u);
             ctx.write_op_u32(inst.dst, res);
             ctx.set_scc_nz_u32(res);
             Ok(true)

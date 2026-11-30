@@ -251,17 +251,19 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
         | Opcode::SDcacheDiscard
         | Opcode::SDcacheDiscardX2
         | Opcode::SGl1Inv
-        | Opcode::SMemtime
-        | Opcode::SMemrealtime
         | Opcode::SAtcProbe
         | Opcode::SAtcProbeBuffer => Ok(()),
+        Opcode::SMemtime | Opcode::SMemrealtime => {
+            super::mem_bounds::emit_read_clock(ctx, inst.dst);
+            Ok(())
+        }
 
         Opcode::SLoadDword
         | Opcode::SLoadDwordx2
         | Opcode::SLoadDwordx4
         | Opcode::SLoadDwordx8
         | Opcode::SLoadDwordx16 => {
-            let count = smem_dword_count(inst.opcode);
+            let count = super::mem_bounds::smem_dword_count(inst.opcode);
             let (base_lo, base_hi) = ctx.read_op_pair(inst.src[0]);
             let soff = if matches!(
                 inst.src[1].kind(),
@@ -292,7 +294,7 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
         | Opcode::SBufferLoadDwordx4
         | Opcode::SBufferLoadDwordx8
         | Opcode::SBufferLoadDwordx16 => {
-            let count = smem_dword_count(inst.opcode);
+            let count = super::mem_bounds::smem_dword_count(inst.opcode);
             let w0 = ctx.read_op_u32_offset(inst.src[0], 0, false);
             let w1 = ctx.read_op_u32_offset(inst.src[0], 1, false);
             let w2 = ctx.read_op_u32_offset(inst.src[0], 2, false);
@@ -324,7 +326,7 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
             for i in 0..count {
                 let ci64 = ctx.b.const_u64(u64::from(i) * 4);
                 let off_i64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64));
-                let in_rec = ctx.b.uless_than(off_i64, w2_64);
+                let in_rec = super::mem_bounds::check_buf_bounds(ctx, off_i64, w2_64, 4);
                 let ok = ctx
                     .b
                     .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(is_buf, in_rec));
@@ -340,17 +342,6 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
             encoding: inst.encoding,
             opcode: inst.opcode,
         }),
-    }
-}
-
-fn smem_dword_count(op: Opcode) -> u8 {
-    match op {
-        Opcode::SLoadDword | Opcode::SBufferLoadDword => 1,
-        Opcode::SLoadDwordx2 | Opcode::SBufferLoadDwordx2 => 2,
-        Opcode::SLoadDwordx4 | Opcode::SBufferLoadDwordx4 => 4,
-        Opcode::SLoadDwordx8 | Opcode::SBufferLoadDwordx8 => 8,
-        Opcode::SLoadDwordx16 | Opcode::SBufferLoadDwordx16 => 16,
-        _ => 1,
     }
 }
 
@@ -419,6 +410,7 @@ fn lower_flat_global(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), C
         | Opcode::FlatStoreDwordx2
         | Opcode::FlatStoreDwordx3
         | Opcode::FlatStoreDwordx4 => {
+            ctx.buf_write_dynamic = true;
             let count = match inst.opcode {
                 Opcode::GlobalStoreDword | Opcode::FlatStoreDword => 1u8,
                 Opcode::GlobalStoreDwordx2 | Opcode::FlatStoreDwordx2 => 2,
@@ -540,19 +532,30 @@ fn lower_flat_global(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), C
         | Opcode::GlobalAtomicUmax
         | Opcode::GlobalAtomicAnd
         | Opcode::GlobalAtomicOr
-        | Opcode::GlobalAtomicXor => {
+        | Opcode::GlobalAtomicXor
+        | Opcode::FlatAtomicAdd
+        | Opcode::FlatAtomicSub
+        | Opcode::FlatAtomicSwap
+        | Opcode::FlatAtomicSmin
+        | Opcode::FlatAtomicUmin
+        | Opcode::FlatAtomicSmax
+        | Opcode::FlatAtomicUmax
+        | Opcode::FlatAtomicAnd
+        | Opcode::FlatAtomicOr
+        | Opcode::FlatAtomicXor => {
             ctx.uses_psb = true;
             ctx.has_mem_write = true;
             ctx.has_coherent_mem_op = true;
+            ctx.buf_write_dynamic = true;
             let val = ctx.read_op_u32(inst.src[1]);
-            let guard = combine_addr_guard(ctx, base_addr, Some(active));
+            let guard = super::mem_bounds::atomic_aligned_guard(ctx, base_addr, active, 3);
             let u32_ty = ctx.b.ty_u32();
             let hdr_blk = ctx.b.current_block();
             let body_blk = ctx.b.create_block(Some("gatom_ok"));
             let merge_blk = ctx.b.create_block(Some("gatom_end"));
             ctx.b.set_lane_divergent_guard(body_blk, true);
             ctx.b.selection_merge(merge_blk, SelectionControl::None);
-            ctx.b.branch_cond(guard.unwrap_or(active), body_blk, merge_blk);
+            ctx.b.branch_cond(guard, body_blk, merge_blk);
 
             ctx.b.switch_to_block(body_blk);
             let ptr_st = ctx.b.emit_val(
@@ -693,7 +696,7 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
             for i in 0..count {
                 let ci64 = ctx.b.const_u64(u64::from(i) * 4);
                 let off_i64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64));
-                let in_b = ctx.b.uless_than(off_i64, total_bytes64);
+                let in_b = super::mem_bounds::check_buf_bounds(ctx, off_i64, total_bytes64, 4);
                 let ok = ctx
                     .b
                     .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
@@ -707,6 +710,7 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
         | Opcode::BufferStoreDwordx2
         | Opcode::BufferStoreDwordx3
         | Opcode::BufferStoreDwordx4 => {
+            ctx.record_buffer_write_vsharp(inst.src[1]);
             let count = match inst.opcode {
                 Opcode::BufferStoreDword => 1u8,
                 Opcode::BufferStoreDwordx2 => 2,
@@ -716,7 +720,7 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
             for i in 0..count {
                 let ci64 = ctx.b.const_u64(u64::from(i) * 4);
                 let off_i64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64));
-                let in_b = ctx.b.uless_than(off_i64, total_bytes64);
+                let in_b = super::mem_bounds::check_buf_bounds(ctx, off_i64, total_bytes64, 4);
                 let ok = ctx
                     .b
                     .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
@@ -739,11 +743,12 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
             ctx.uses_psb = true;
             ctx.has_mem_write = true;
             ctx.has_coherent_mem_op = true;
-            let in_b = ctx.b.uless_than(off64, total_bytes64);
+            ctx.record_buffer_write_vsharp(inst.src[1]);
+            let in_b = super::mem_bounds::check_buf_bounds(ctx, off64, total_bytes64, 4);
             let ok = ctx
                 .b
                 .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
-            let guard = combine_addr_guard(ctx, base_addr, Some(ok)).unwrap_or(ok);
+            let guard = super::mem_bounds::atomic_aligned_guard(ctx, base_addr, ok, 3);
             let val = ctx.read_op_u32(inst.dst2);
 
             let hdr_blk = ctx.b.current_block();

@@ -434,6 +434,71 @@ pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<()
             ctx.b.branch(end);
             ctx.b.switch_to_block(end);
         }
+        ExportTargetKind::Pos(p @ 1..=3) if ctx.key.stage == ShaderStage::Vertex => {
+            let layout = ctx.abi.meta.pos_layout.clone();
+            let has_slot = (0..4u8).any(|c| layout.slots.contains_key(&(p, c)));
+            let write_misc = p == 1 && (layout.has_layer || layout.has_viewport);
+            if has_slot || write_misc {
+                let u32_ty = ctx.b.ty_u32();
+                let i32_ty = ctx.b.ty_i32();
+                let ch = read_exp_f32s(ctx);
+                let z_bits = if write_misc {
+                    Some(ctx.read_op_u32(inst.src[2]))
+                } else {
+                    None
+                };
+                let active = ctx.read_active();
+                let wr = ctx.b.create_block(Some("exp_vpos_ext_wr"));
+                let end = ctx.b.create_block(Some("exp_vpos_ext_end"));
+                ctx.b.selection_merge(end, SelectionControl::None);
+                ctx.b.branch_cond(active, wr, end);
+                ctx.b.switch_to_block(wr);
+                if let Some(zb) = z_bits {
+                    if layout.has_layer {
+                        let m = ctx.b.const_u32(0x7FF);
+                        let lu = ctx.b.bitwise_and(zb, m);
+                        let li = ctx.b.bitcast(i32_ty, lu);
+                        let var = ctx.abi.ensure_vs_layer_output(&mut ctx.b);
+                        ctx.b.store(var, li, MemoryAccess::NONE);
+                    }
+                    if layout.has_viewport {
+                        let c16 = ctx.b.const_u32(16);
+                        let m = ctx.b.const_u32(0xF);
+                        let sh = ctx.b.shift_right_logical(zb, c16);
+                        let vu = ctx.b.bitwise_and(sh, m);
+                        let vi = ctx.b.bitcast(i32_ty, vu);
+                        let var = ctx.abi.ensure_vs_viewport_output(&mut ctx.b);
+                        ctx.b.store(var, vi, MemoryAccess::NONE);
+                    }
+                }
+                let out_f32_ptr = ctx.b.ty_ptr(StorageClass::Output, f32_ty);
+                let _ = u32_ty;
+                for c in 0..4u8 {
+                    if let Some(&target) = layout.slots.get(&(p, c)) {
+                        match target {
+                            crate::abi_mesh::PosSlotTarget::Clip(idx) => {
+                                if let Some(var) = ctx.abi.ensure_vs_clip_output(&mut ctx.b) {
+                                    let ci = ctx.b.const_u32(idx);
+                                    let ptr =
+                                        ctx.b.access_chain(out_f32_ptr, var, &[ci], InstFlags::NONE);
+                                    ctx.b.store(ptr, ch[usize::from(c)], MemoryAccess::NONE);
+                                }
+                            }
+                            crate::abi_mesh::PosSlotTarget::Cull(idx) => {
+                                if let Some(var) = ctx.abi.ensure_vs_cull_output(&mut ctx.b) {
+                                    let ci = ctx.b.const_u32(idx);
+                                    let ptr =
+                                        ctx.b.access_chain(out_f32_ptr, var, &[ci], InstFlags::NONE);
+                                    ctx.b.store(ptr, ch[usize::from(c)], MemoryAccess::NONE);
+                                }
+                            }
+                        }
+                    }
+                }
+                ctx.b.branch(end);
+                ctx.b.switch_to_block(end);
+            }
+        }
         ExportTargetKind::Param(p) if ctx.key.stage == ShaderStage::Vertex => {
             let param_var = ctx.abi.ensure_param_output(&mut ctx.b, p);
             let ch = read_exp_f32s(ctx);
@@ -445,6 +510,74 @@ pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<()
             ctx.b.branch_cond(active, wr, end);
             ctx.b.switch_to_block(wr);
             ctx.b.store(param_var, vec, MemoryAccess::NONE);
+            ctx.b.branch(end);
+            ctx.b.switch_to_block(end);
+        }
+        ExportTargetKind::Pos(p @ 1..=3) if ctx.key.stage == ShaderStage::Mesh => {
+            let layout = ctx.abi.meta.pos_layout.clone();
+            let has_slot = (0..4u8).any(|c| layout.slots.contains_key(&(p, c)));
+            let write_misc = p == 1 && (layout.has_layer || layout.has_viewport);
+            if has_slot || write_misc {
+                let i32_ty = ctx.b.ty_i32();
+                let ch = read_exp_f32s(ctx);
+                let z_bits = if write_misc {
+                    Some(ctx.read_op_u32(inst.src[2]))
+                } else {
+                    None
+                };
+                let active = ctx.read_active();
+                let wr = ctx.b.create_block(Some("ms_pos_ext_wr"));
+                let end = ctx.b.create_block(Some("ms_pos_ext_end"));
+                ctx.b.selection_merge(end, SelectionControl::None);
+                ctx.b.branch_cond(active, wr, end);
+                ctx.b.switch_to_block(wr);
+                if let Some(zb) = z_bits {
+                    if layout.has_layer {
+                        let m = ctx.b.const_u32(0x7FF);
+                        let lu = ctx.b.bitwise_and(zb, m);
+                        let li = ctx.b.bitcast(i32_ty, lu);
+                        let lv = ctx.abi.ensure_ms_layer_local(&mut ctx.b);
+                        ctx.b.store(lv, li, MemoryAccess::NONE);
+                    }
+                    if layout.has_viewport {
+                        let c16 = ctx.b.const_u32(16);
+                        let m = ctx.b.const_u32(0xF);
+                        let sh = ctx.b.shift_right_logical(zb, c16);
+                        let vu = ctx.b.bitwise_and(sh, m);
+                        let vi = ctx.b.bitcast(i32_ty, vu);
+                        let lv = ctx.abi.ensure_ms_viewport_local(&mut ctx.b);
+                        ctx.b.store(lv, vi, MemoryAccess::NONE);
+                    }
+                }
+                for c in 0..4u8 {
+                    if let Some(&target) = layout.slots.get(&(p, c)) {
+                        match target {
+                            crate::abi_mesh::PosSlotTarget::Clip(idx) => {
+                                let lv = ctx.abi.ensure_ms_clip_local(&mut ctx.b, idx);
+                                ctx.b.store(lv, ch[usize::from(c)], MemoryAccess::NONE);
+                            }
+                            crate::abi_mesh::PosSlotTarget::Cull(idx) => {
+                                let lv = ctx.abi.ensure_ms_cull_local(&mut ctx.b, idx);
+                                ctx.b.store(lv, ch[usize::from(c)], MemoryAccess::NONE);
+                            }
+                        }
+                    }
+                }
+                ctx.b.branch(end);
+                ctx.b.switch_to_block(end);
+            }
+        }
+        ExportTargetKind::Param(p) if ctx.key.stage == ShaderStage::Mesh => {
+            let slot = ctx.abi.ensure_ms_param_output(&mut ctx.b, p);
+            let ch = read_exp_f32s(ctx);
+            let vec = ctx.b.composite_construct(v4f32_ty, &ch);
+            let active = ctx.read_active();
+            let wr = ctx.b.create_block(Some("ms_param_wr"));
+            let end = ctx.b.create_block(Some("ms_param_end"));
+            ctx.b.selection_merge(end, SelectionControl::None);
+            ctx.b.branch_cond(active, wr, end);
+            ctx.b.switch_to_block(wr);
+            ctx.b.store(slot.local_var, vec, MemoryAccess::NONE);
             ctx.b.branch(end);
             ctx.b.switch_to_block(end);
         }
@@ -530,6 +663,7 @@ pub(crate) fn emit_atomic_u32(
     let sem = MemorySemantics::NONE;
     let op = match opcode {
         Opcode::GlobalAtomicAdd
+        | Opcode::FlatAtomicAdd
         | Opcode::BufferAtomicAdd
         | Opcode::DsAddU32
         | Opcode::DsAddRtnU32 => Op::AtomicIAdd {
@@ -539,6 +673,7 @@ pub(crate) fn emit_atomic_u32(
             value,
         },
         Opcode::GlobalAtomicSub
+        | Opcode::FlatAtomicSub
         | Opcode::BufferAtomicSub
         | Opcode::DsSubU32
         | Opcode::DsSubRtnU32 => Op::AtomicISub {
@@ -547,15 +682,17 @@ pub(crate) fn emit_atomic_u32(
             semantics: sem,
             value,
         },
-        Opcode::GlobalAtomicSwap | Opcode::BufferAtomicSwap | Opcode::DsWrxchgRtnB32 => {
-            Op::AtomicExchange {
-                ptr,
-                scope,
-                semantics: sem,
-                value,
-            }
-        }
+        Opcode::GlobalAtomicSwap
+        | Opcode::FlatAtomicSwap
+        | Opcode::BufferAtomicSwap
+        | Opcode::DsWrxchgRtnB32 => Op::AtomicExchange {
+            ptr,
+            scope,
+            semantics: sem,
+            value,
+        },
         Opcode::GlobalAtomicSmin
+        | Opcode::FlatAtomicSmin
         | Opcode::BufferAtomicSmin
         | Opcode::DsMinI32
         | Opcode::DsMinRtnI32 => Op::AtomicSMin {
@@ -565,6 +702,7 @@ pub(crate) fn emit_atomic_u32(
             value,
         },
         Opcode::GlobalAtomicUmin
+        | Opcode::FlatAtomicUmin
         | Opcode::BufferAtomicUmin
         | Opcode::DsMinU32
         | Opcode::DsMinRtnU32 => Op::AtomicUMin {
@@ -574,6 +712,7 @@ pub(crate) fn emit_atomic_u32(
             value,
         },
         Opcode::GlobalAtomicSmax
+        | Opcode::FlatAtomicSmax
         | Opcode::BufferAtomicSmax
         | Opcode::DsMaxI32
         | Opcode::DsMaxRtnI32 => Op::AtomicSMax {
@@ -583,6 +722,7 @@ pub(crate) fn emit_atomic_u32(
             value,
         },
         Opcode::GlobalAtomicUmax
+        | Opcode::FlatAtomicUmax
         | Opcode::BufferAtomicUmax
         | Opcode::DsMaxU32
         | Opcode::DsMaxRtnU32 => Op::AtomicUMax {
@@ -592,6 +732,7 @@ pub(crate) fn emit_atomic_u32(
             value,
         },
         Opcode::GlobalAtomicAnd
+        | Opcode::FlatAtomicAnd
         | Opcode::BufferAtomicAnd
         | Opcode::DsAndB32
         | Opcode::DsAndRtnB32 => Op::AtomicAnd {
@@ -600,14 +741,16 @@ pub(crate) fn emit_atomic_u32(
             semantics: sem,
             value,
         },
-        Opcode::GlobalAtomicOr | Opcode::BufferAtomicOr | Opcode::DsOrB32 | Opcode::DsOrRtnB32 => {
-            Op::AtomicOr {
-                ptr,
-                scope,
-                semantics: sem,
-                value,
-            }
-        }
+        Opcode::GlobalAtomicOr
+        | Opcode::FlatAtomicOr
+        | Opcode::BufferAtomicOr
+        | Opcode::DsOrB32
+        | Opcode::DsOrRtnB32 => Op::AtomicOr {
+            ptr,
+            scope,
+            semantics: sem,
+            value,
+        },
         _ => Op::AtomicXor {
             ptr,
             scope,

@@ -45,23 +45,25 @@ fn peephole_func(module: &mut IrModule, fid: FuncId) {
             let Some(res_val) = result else {
                 continue;
             };
+            // NEVER strip `InstFlags::NON_UNIFORM` by forwarding/folding through any op!
+            if inst_flags.contains(InstFlags::NON_UNIFORM) {
+                continue;
+            }
             let res_ty = module.value_ty(res_val);
 
-            // 1. Redundant bitcast & bitcast(bitcast(x)) elimination (preserve NonUniform!).
+            // 1. Redundant bitcast & bitcast(bitcast(x)) elimination.
             if let Op::Bitcast(src) = op {
-                if !inst_flags.contains(InstFlags::NON_UNIFORM) {
-                    if module.value_ty(src) == res_ty {
-                        subst.insert(res_val, src);
-                        continue;
-                    }
-                    if let Some(&orig) = bitcast_origin.get(&src)
-                        && module.value_ty(orig) == res_ty
-                    {
-                        subst.insert(res_val, orig);
-                        continue;
-                    }
-                    bitcast_origin.insert(res_val, src);
+                if module.value_ty(src) == res_ty {
+                    subst.insert(res_val, src);
+                    continue;
                 }
+                if let Some(&orig) = bitcast_origin.get(&src)
+                    && module.value_ty(orig) == res_ty
+                {
+                    subst.insert(res_val, orig);
+                    continue;
+                }
+                bitcast_origin.insert(res_val, src);
                 continue;
             }
 
@@ -124,27 +126,30 @@ fn compute_func_rpo(module: &IrModule, fid: FuncId) -> Vec<BlockId> {
     if f.blocks.is_empty() {
         return Vec::new();
     }
-    let mut visited = FxHashSet::default();
+    let mut visited = vec![false; f.blocks.len()];
     let mut postorder = Vec::with_capacity(f.blocks.len());
-    fn dfs(
-        f: &vk_spv_ir::IrFunction,
-        bid: BlockId,
-        visited: &mut FxHashSet<BlockId>,
-        post: &mut Vec<BlockId>,
-    ) {
-        if !visited.insert(bid) {
-            return;
+    let mut stack: Vec<(BlockId, bool)> = Vec::with_capacity(f.blocks.len());
+    stack.push((BlockId(0), false));
+    while let Some((bid, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(bid);
+            continue;
         }
+        if visited[bid.index()] {
+            continue;
+        }
+        visited[bid.index()] = true;
+        stack.push((bid, true));
         if let Some(term) = &f.block(bid).terminator {
-            let mut succs = Vec::new();
+            let mut succs = smallvec::SmallVec::<[BlockId; 4]>::new();
             term.for_each_successor(|s| succs.push(s));
-            for s in succs.into_iter().rev() {
-                dfs(f, s, visited, post);
+            for s in succs {
+                if !visited[s.index()] {
+                    stack.push((s, false));
+                }
             }
         }
-        post.push(bid);
     }
-    dfs(f, BlockId(0), &mut visited, &mut postorder);
     postorder.reverse();
     postorder
 }

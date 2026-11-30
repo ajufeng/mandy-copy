@@ -224,6 +224,11 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                 subst.get(&v).copied().unwrap_or(v)
             };
 
+            let Some(res_val) = inst.result else {
+                new_insts.push(inst_id);
+                continue;
+            };
+
             match inst.op {
                 Op::UConvert(src) => {
                     let src = remap(&subst, src);
@@ -234,10 +239,9 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                             emit(module, t.u32_ty, Op::Bitcast(src))
                         };
                         let hi = module.intern_const(t.u32_ty, ConstValue::Int(0));
-                        pairs.insert(inst.result.unwrap(), (lo, hi));
+                        pairs.insert(res_val, (lo, hi));
                     } else {
                         let (lo, _) = resolve_pair(module, &pairs, src);
-                        let res_val = inst.result.unwrap();
                         let res_ty = module.value_ty(res_val);
                         let out = if res_ty == t.u32_ty {
                             lo
@@ -258,11 +262,11 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     let sign_i32 = emit(module, t.i32_ty, Op::ShiftRightArithmetic(src_i32, c31));
                     let lo = emit(module, t.u32_ty, Op::Bitcast(src_i32));
                     let hi = emit(module, t.u32_ty, Op::Bitcast(sign_i32));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::Bitcast(src) => {
                     let p = resolve_pair(module, &pairs, src);
-                    pairs.insert(inst.result.unwrap(), p);
+                    pairs.insert(res_val, p);
                 }
                 Op::ShiftLeftLogical(a, sh_val) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
@@ -288,7 +292,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                         let nhi = emit(module, t.u32_ty, Op::ShiftLeftLogical(alo, cs));
                         (z, nhi)
                     };
-                    pairs.insert(inst.result.unwrap(), pair);
+                    pairs.insert(res_val, pair);
                 }
                 Op::ShiftRightLogical(a, sh_val) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
@@ -314,28 +318,28 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                         let nlo = emit(module, t.u32_ty, Op::ShiftRightLogical(ahi, cs));
                         (nlo, z)
                     };
-                    pairs.insert(inst.result.unwrap(), pair);
+                    pairs.insert(res_val, pair);
                 }
                 Op::BitwiseAnd(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
                     let lo = emit(module, t.u32_ty, Op::BitwiseAnd(alo, blo));
                     let hi = emit(module, t.u32_ty, Op::BitwiseAnd(ahi, bhi));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::BitwiseOr(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
                     let lo = emit(module, t.u32_ty, Op::BitwiseOr(alo, blo));
                     let hi = emit(module, t.u32_ty, Op::BitwiseOr(ahi, bhi));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::BitwiseXor(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
                     let lo = emit(module, t.u32_ty, Op::BitwiseXor(alo, blo));
                     let hi = emit(module, t.u32_ty, Op::BitwiseXor(ahi, bhi));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::IAdd(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
@@ -359,31 +363,37 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     );
                     let h1 = emit(module, t.u32_ty, Op::IAdd(ahi, bhi));
                     let hi = emit(module, t.u32_ty, Op::IAdd(h1, carry));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::ISub(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
-                    let st = emit(module, t.carry_struct_ty, Op::ISubBorrow(alo, blo));
-                    let lo = emit(
-                        module,
-                        t.u32_ty,
-                        Op::CompositeExtract {
-                            composite: st,
-                            indices: SmallVec::from_slice(&[0]),
-                        },
-                    );
-                    let borrow = emit(
-                        module,
-                        t.u32_ty,
-                        Op::CompositeExtract {
-                            composite: st,
-                            indices: SmallVec::from_slice(&[1]),
-                        },
-                    );
+                    let (lo, borrow) = if alo == blo {
+                        let z = module.intern_const(t.u32_ty, ConstValue::Int(0));
+                        (z, z)
+                    } else {
+                        let st = emit(module, t.carry_struct_ty, Op::ISubBorrow(alo, blo));
+                        let l = emit(
+                            module,
+                            t.u32_ty,
+                            Op::CompositeExtract {
+                                composite: st,
+                                indices: SmallVec::from_slice(&[0]),
+                            },
+                        );
+                        let br = emit(
+                            module,
+                            t.u32_ty,
+                            Op::CompositeExtract {
+                                composite: st,
+                                indices: SmallVec::from_slice(&[1]),
+                            },
+                        );
+                        (l, br)
+                    };
                     let h1 = emit(module, t.u32_ty, Op::ISub(ahi, bhi));
                     let hi = emit(module, t.u32_ty, Op::ISub(h1, borrow));
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::IEqual(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
@@ -391,7 +401,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     let elo = emit(module, t.bool_ty, Op::IEqual(alo, blo));
                     let ehi = emit(module, t.bool_ty, Op::IEqual(ahi, bhi));
                     let res = emit(module, t.bool_ty, Op::LogicalAnd(elo, ehi));
-                    subst.insert(inst.result.unwrap(), res);
+                    subst.insert(res_val, res);
                 }
                 Op::INotEqual(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
@@ -399,7 +409,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     let nlo = emit(module, t.bool_ty, Op::INotEqual(alo, blo));
                     let nhi = emit(module, t.bool_ty, Op::INotEqual(ahi, bhi));
                     let res = emit(module, t.bool_ty, Op::LogicalOr(nlo, nhi));
-                    subst.insert(inst.result.unwrap(), res);
+                    subst.insert(res_val, res);
                 }
                 Op::ULessThan(a, b)
                 | Op::ULessThanEqual(a, b)
@@ -422,7 +432,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     let l_c = emit(module, t.bool_ty, lo_cmp);
                     let eq_and_lo = emit(module, t.bool_ty, Op::LogicalAnd(h_e, l_c));
                     let res = emit(module, t.bool_ty, Op::LogicalOr(h_s, eq_and_lo));
-                    subst.insert(inst.result.unwrap(), res);
+                    subst.insert(res_val, res);
                 }
                 Op::Select {
                     cond,
@@ -450,7 +460,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                             false_val: fhi,
                         },
                     );
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 Op::ConvertUToPtr(a) => {
                     let (lo, hi) = resolve_pair(module, &pairs, a);
@@ -459,7 +469,6 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                         t.v2u32_ty,
                         Op::CompositeConstruct(SmallVec::from_slice(&[lo, hi])),
                     );
-                    let res_val = inst.result.unwrap();
                     let ptr_ty = module.value_ty(res_val);
                     let ptr = emit(module, ptr_ty, Op::Bitcast(v2));
                     subst.insert(res_val, ptr);
@@ -483,7 +492,7 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                             indices: SmallVec::from_slice(&[1]),
                         },
                     );
-                    pairs.insert(inst.result.unwrap(), (lo, hi));
+                    pairs.insert(res_val, (lo, hi));
                 }
                 _ => {
                     new_insts.push(inst_id);

@@ -380,6 +380,8 @@ pub struct MeshOutput {
     pub vertex_outputs: FxHashMap<(u32, u32), Value>,
     pub primitive_indices: FxHashMap<u32, Vec<u32>>,
     pub cull_primitive: FxHashMap<u32, bool>,
+    pub primitive_layers: FxHashMap<u32, i32>,
+    pub primitive_viewports: FxHashMap<u32, i32>,
     pub primitive_outputs: FxHashMap<(u32, u32), Value>,
 }
 

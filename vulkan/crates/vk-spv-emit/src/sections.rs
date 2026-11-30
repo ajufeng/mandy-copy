@@ -254,6 +254,9 @@ pub fn collect_module_meta(module: &IrModule) -> CollectedMeta {
         {
             meta.capabilities.insert(cap::RUNTIME_DESCRIPTOR_ARRAY);
         }
+        if g.decorations.sample {
+            meta.capabilities.insert(cap::SAMPLE_RATE_SHADING);
+        }
         if g.decorations.per_vertex_khr {
             meta.capabilities.insert(cap::FRAGMENT_BARYCENTRIC_KHR);
             meta.extensions

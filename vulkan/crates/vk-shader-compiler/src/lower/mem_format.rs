@@ -99,36 +99,21 @@ pub(crate) fn lower_formatted_buffer(
     };
 
     if is_store {
+        ctx.record_buffer_write_vsharp(inst.src[1]);
         lower_fmt_store(ctx, inst, buf, ncomp, is_d16, is_d16_hi, fixed_fmt)
     } else {
         lower_fmt_load(ctx, inst, buf, ncomp, is_d16, is_d16_hi, fixed_fmt)
     }
 }
 
-/// Checks element-level bounds: `off64 + elem_size <= total_bytes64` (wrapping-safe via
-/// `elem_size <= total_bytes64 && off64 <= total_bytes64 - elem_size`).
+/// Checks element-level bounds via shared overflow-proof helper.
 fn check_elem_bounds(
     ctx: &mut LowerCtx<'_>,
     off64: ValueId,
     total_bytes64: ValueId,
     elem_size_u32: ValueId,
 ) -> ValueId {
-    let u64_ty = ctx.b.ty_u64();
-    let bool_ty = ctx.b.ty_bool();
-    let sz64 = ctx.zext_u32_to_u64(elem_size_u32);
-    let fits = ctx.b.emit_val(
-        bool_ty,
-        InstFlags::NONE,
-        Op::ULessThanEqual(sz64, total_bytes64),
-    );
-    let lim = ctx
-        .b
-        .emit_val(u64_ty, InstFlags::NONE, Op::ISub(total_bytes64, sz64));
-    let in_lim = ctx
-        .b
-        .emit_val(bool_ty, InstFlags::NONE, Op::ULessThanEqual(off64, lim));
-    ctx.b
-        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(fits, in_lim))
+    super::mem_bounds::check_buf_bounds_dyn(ctx, off64, total_bytes64, elem_size_u32)
 }
 
 fn lower_fmt_load(

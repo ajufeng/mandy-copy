@@ -16,6 +16,7 @@
 
 pub mod abi;
 mod abi_bindless;
+mod abi_mesh;
 pub mod cfg;
 mod cfg_struct;
 pub mod error;
@@ -30,15 +31,24 @@ use vk_rdna_decode::{
     DecodeOptions, DecodedProgram, Mcpu, ProgramHeader, ShaderStage as DecodeStage,
     WaveSize as DecodeWaveSize, decode_reachable, parse_programs, unpatch_int_mrt_exports,
 };
-use vk_spv_emit::{collect_module_meta, constants::cap, emit_module, verify_spirv_words};
+use vk_spv_emit::{EmitOptions, constants::cap, emit_module_with_meta};
 use vk_spv_ir::{
-    ScheduleMode, ShaderStage, SpecKeyDigest, SpecializationKey, TargetCaps, WaveLoweringMode,
-    WaveSize, blake3_hash, verify_module,
+    ExecutionMode, ScheduleMode, ShaderStage, SpecKeyDigest, SpecializationKey, TargetCaps,
+    WaveLoweringMode, WaveSize, blake3_hash,
 };
 
 pub use abi::ProgramMeta;
 pub use error::CompileError;
 pub use stage_link::{F16_HALF_TOP, StageLinkEntry, StageLinkMap, compute_stage_link_map};
+
+/// Statically traced buffer write slots for runtime CPU write-back gating.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BufferWriteSlots {
+    /// No buffer writes (`empty`) or sorted root user-SGPR byte offsets.
+    Static(Vec<u32>),
+    /// Contains global/flat writes or dynamically constructed V# buffer writes.
+    Dynamic,
+}
 
 /// Metadata summary describing the compiled SPIR-V shader artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +64,9 @@ pub struct ShaderManifest {
     pub addr64_lowered: bool,
     pub uses_int64: bool,
     pub uses_tail_ubo: bool,
+    pub early_depth: bool,
+    pub literal_samplers: Vec<[u32; 4]>,
+    pub buffer_write_slots: BufferWriteSlots,
 }
 
 /// Verified, deterministic binary SPIR-V 1.5 shader artifact.
@@ -131,31 +144,7 @@ pub fn compile_bytes(
     if is_container && header.is_none() {
         let progs = parse_programs(bytes)?;
         let hdr = progs.first().ok_or(CompileError::EmptyProgram)?;
-        let stage = map_stage(hdr.stage).ok_or_else(|| {
-            CompileError::IncompatibleSpecialization(format!(
-                "unsupported hardware shader stage {:?}",
-                hdr.stage
-            ))
-        })?;
-        let wave = map_wave(hdr.wave_size);
-        let key = match key_override {
-            Some(k) => k.clone(),
-            None => caps.default_specialization_key(stage, wave),
-        };
-        key.validate(caps)?;
-
-        let mut decoded = decode_reachable(
-            hdr.code(),
-            DecodeOptions {
-                wave_size: hdr.wave_size,
-                mcpu: Mcpu::Gfx1013,
-                allow_partial_vopc_dpp: false,
-            },
-        )?;
-        if stage == ShaderStage::Fragment && !hdr.osg1.is_empty() {
-            unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)?;
-        }
-        return compile_program_with_header(&decoded, hdr, &key);
+        return compile_container_program(hdr, caps, key_override);
     }
 
     let (stage, wave, decode_wave) = if let Some(hdr) = header {
@@ -196,6 +185,59 @@ pub fn compile_bytes(
     }
 }
 
+/// Decodes and compiles ALL shader programs (`0..N`) inside a multi-program DXBC/FSSM/FSPX container.
+///
+/// Unlike [`compile_bytes`] (which returns only program 0 for single-shader call sites), this
+/// returns every program contained in the blob in container order.
+pub fn compile_container_all(
+    bytes: &[u8],
+    caps: &TargetCaps,
+    key_override: Option<&SpecializationKey>,
+) -> Result<Vec<CompiledShader>, CompileError> {
+    caps.validate()?;
+    let progs = parse_programs(bytes)?;
+    if progs.is_empty() {
+        return Err(CompileError::EmptyProgram);
+    }
+    let mut out = Vec::with_capacity(progs.len());
+    for hdr in &progs {
+        out.push(compile_container_program(hdr, caps, key_override)?);
+    }
+    Ok(out)
+}
+
+fn compile_container_program(
+    hdr: &ProgramHeader<'_>,
+    caps: &TargetCaps,
+    key_override: Option<&SpecializationKey>,
+) -> Result<CompiledShader, CompileError> {
+    let stage = map_stage(hdr.stage).ok_or_else(|| {
+        CompileError::IncompatibleSpecialization(format!(
+            "unsupported hardware shader stage {:?}",
+            hdr.stage
+        ))
+    })?;
+    let wave = map_wave(hdr.wave_size);
+    let key = match key_override {
+        Some(k) => k.clone(),
+        None => caps.default_specialization_key(stage, wave),
+    };
+    key.validate(caps)?;
+
+    let mut decoded = decode_reachable(
+        hdr.code(),
+        DecodeOptions {
+            wave_size: hdr.wave_size,
+            mcpu: Mcpu::Gfx1013,
+            allow_partial_vopc_dpp: false,
+        },
+    )?;
+    if stage == ShaderStage::Fragment && !hdr.osg1.is_empty() {
+        unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)?;
+    }
+    compile_program_with_header(&decoded, hdr, &key)
+}
+
 fn compile_internal(
     program: &DecodedProgram,
     cfg: &cfg::CfgAnalysis,
@@ -208,6 +250,11 @@ fn compile_internal(
     let mut ctx = lower::LowerCtx::new(program, cfg, key, meta)?;
     ctx.lower_program()?;
     let has_coherent_mem_op = ctx.has_coherent_mem_op;
+    let mut literal_samplers = std::mem::take(&mut ctx.literal_samplers);
+    literal_samplers.sort_unstable();
+    literal_samplers.dedup();
+    let mut buf_write_slots = std::mem::take(&mut ctx.buf_write_slots);
+    let buf_write_dynamic = ctx.buf_write_dynamic;
     let mut module = ctx.b.finish();
 
     // Stage 3.5: Native IR specializations (OMSetSampleMaskX, D24/D16 OpSpecConstant, --hdr-clamp, --nan-scrub).
@@ -220,17 +267,30 @@ fn compile_internal(
             && g.decorations.descriptor_set == Some(1)
             && g.decorations.binding == Some(0)
     });
+    let early_depth = module
+        .execution_modes
+        .contains(&ExecutionMode::EarlyFragmentTests);
+    let buffer_write_slots = if !pass_summary.vmm.writes_buffer {
+        BufferWriteSlots::Static(Vec::new())
+    } else if buf_write_dynamic || buf_write_slots.is_empty() {
+        BufferWriteSlots::Dynamic
+    } else {
+        buf_write_slots.sort_unstable();
+        buf_write_slots.dedup();
+        BufferWriteSlots::Static(buf_write_slots)
+    };
 
-    // Stage 5: Mandatory IR structural, dominance, uniform-CF, and type verification.
-    verify_module(&module)?;
-
-    // Collect emitted metadata (e.g. exact Int64 capability presence).
-    let emitted_meta = collect_module_meta(&module);
+    // Stage 5–6: Single-pass mandatory IR verification + metadata collection + binary SPIR-V 1.5
+    // emission + in-process §2.4 binary verification (zero redundant passes!).
+    let (spirv, emitted_meta) = emit_module_with_meta(
+        &module,
+        EmitOptions {
+            emit_debug_names: false,
+            verify_ir: true,
+            verify_binary: true,
+        },
+    )?;
     let uses_int64 = emitted_meta.capabilities.contains(&cap::INT64);
-
-    // Stage 6: Direct binary SPIR-V 1.5 emission + in-process binary §2.4 verification.
-    let spirv = emit_module(&module)?;
-    verify_spirv_words(&spirv)?;
 
     // Deterministic BLAKE3 digest of the emitted SPIR-V binary words.
     let mut raw_bytes = Vec::with_capacity(spirv.len() * 4);
@@ -266,6 +326,9 @@ fn compile_internal(
             addr64_lowered: pass_summary.addr64_lowered,
             uses_int64,
             uses_tail_ubo,
+            early_depth,
+            literal_samplers,
+            buffer_write_slots,
         },
     })
 }

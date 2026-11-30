@@ -144,12 +144,12 @@ pub(crate) fn write_valu_dst_f64(
         let bool_ty = ctx.b.ty_bool();
         let c0 = ctx.b.const_f64_bits(0.0f64.to_bits());
         let c1 = ctx.b.const_f64_bits(1.0f64.to_bits());
-        // DX10_CLAMP=1: replace NaN with +0.0 before GLSL.std.450 FClamp.
+        // DX10_CLAMP=1: replace NaN with +0.0 before GLSL.std.450 NClamp.
         let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(val));
         let safe = ctx.b.select(is_nan, c0, val);
         val = ctx.b.glsl(
             f64_ty,
-            GlslOp::FClamp,
+            GlslOp::NClamp,
             &[safe, c0, c1],
             InstFlags::NO_CONTRACTION,
         );

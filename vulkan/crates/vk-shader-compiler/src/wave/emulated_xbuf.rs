@@ -360,11 +360,11 @@ impl WaveOps for EmulatedXbufWave {
         mode: DsSwizzleMode,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
+        let src_val = b.select(active, val, c0);
         let lane = self.lane_id(b, st);
         let src_lane = compute_swizzle_src_lane(b, lane, mode, true);
-        let shuf = self.readlane(b, st, val, src_lane);
-        let c0 = b.const_u32(0);
-        b.select(active, shuf, c0)
+        self.readlane(b, st, src_val, src_lane)
     }
 
     fn dpp16(
@@ -376,6 +376,7 @@ impl WaveOps for EmulatedXbufWave {
         row_mask: u8,
         bank_mask: u8,
         bound_ctrl: bool,
+        fi: bool,
         active: ValueId,
     ) -> (ValueId, ValueId) {
         let bool_ty = b.ty_bool();
@@ -384,10 +385,14 @@ impl WaveOps for EmulatedXbufWave {
         let lane = self.lane_id(b, st);
         let (src_lane, in_range, mask_ok) =
             compute_dpp16_src_lane(b, lane, ctrl, row_mask, bank_mask);
-        let act_u32 = b.select(active, c1, c0);
-        let src_act_u = self.readlane(b, st, act_u32, src_lane);
-        let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
-        let src_valid = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act));
+        let src_valid = if fi {
+            in_range
+        } else {
+            let act_u32 = b.select(active, c1, c0);
+            let src_act_u = self.readlane(b, st, act_u32, src_lane);
+            let src_act = b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(src_act_u, c0));
+            b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_range, src_act))
+        };
         let shuf = self.readlane(b, st, val, src_lane);
         let src0_val = b.select(src_valid, shuf, c0);
         let base_en = b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, mask_ok));
@@ -405,12 +410,14 @@ impl WaveOps for EmulatedXbufWave {
         st: &mut WaveState,
         val: ValueId,
         lanes: [u8; 8],
+        fi: bool,
         active: ValueId,
     ) -> ValueId {
+        let c0 = b.const_u32(0);
         let lane = self.lane_id(b, st);
         let src_lane = compute_dpp8_src_lane(b, lane, lanes);
-        let shuf = self.readlane(b, st, val, src_lane);
-        b.select(active, shuf, val)
+        let src_val = if fi { val } else { b.select(active, val, c0) };
+        self.readlane(b, st, src_val, src_lane)
     }
 
     fn cmp_to_mask(
@@ -437,10 +444,7 @@ impl WaveOps for EmulatedXbufWave {
         let new_lo = combine_mask_word(b, old.lo, rhs.lo, op);
         let new_hi = match (old.hi, rhs.hi) {
             (Some(oh), Some(rh)) => Some(combine_mask_word(b, oh, rh, op)),
-            (Some(oh), None) => {
-                let c0 = b.const_u32(0);
-                Some(combine_mask_word(b, oh, c0, op))
-            }
+            (Some(oh), None) => Some(oh),
             _ => None,
         };
         let new_mask = LaneMask {
