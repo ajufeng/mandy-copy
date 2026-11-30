@@ -7,10 +7,12 @@ use vk_linux_loader::ImportResolver;
 
 use crate::d3d12_bridge;
 use crate::dstorage;
+use crate::gameinput_evdev;
 use crate::host_state::normalize_dll_name;
 use crate::kernelbase;
 use crate::ntdll;
 use crate::threads;
+use crate::xaudio2;
 use crate::xgameruntime;
 use crate::xmem;
 
@@ -70,6 +72,9 @@ impl LinuxHleResolver {
             "dstorage" | "dstorage_xs" => resolve_dstorage(name),
             "xgameruntime" => resolve_xgameruntime(name),
             "xboxbvhbuilder" => resolve_bvh_builder(name),
+            "xinput1_4" | "xinput9_1_0" | "xinput1_3" => resolve_xinput(name),
+            "gameinput" => resolve_gameinput(name),
+            "xaudio2_9" | "xaudio2_9redist" => resolve_xaudio2(name),
             _ => None,
         }
     }
@@ -80,8 +85,24 @@ impl ImportResolver for LinuxHleResolver {
         self.resolve_export_by_name(dll, name)
     }
 
-    fn resolve_by_ordinal(&self, _dll: &str, _ordinal: u16) -> Option<usize> {
-        None
+    fn resolve_by_ordinal(&self, dll: &str, ordinal: u16) -> Option<usize> {
+        let norm_dll = normalize_dll_name(dll);
+        match (norm_dll.as_str(), ordinal) {
+            ("gameinput", 1) => Some(gameinput_evdev::GameInputCreate as *const () as usize),
+            ("xaudio2_9" | "xaudio2_9redist", 1) => {
+                Some(xaudio2::XAudio2Create as *const () as usize)
+            }
+            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 2) => {
+                Some(gameinput_evdev::XInputGetState as *const () as usize)
+            }
+            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 3) => {
+                Some(gameinput_evdev::XInputSetState as *const () as usize)
+            }
+            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 4) => {
+                Some(gameinput_evdev::XInputGetCapabilities as *const () as usize)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -196,8 +217,37 @@ fn resolve_xgameruntime(name: &str) -> Option<usize> {
         "XUserGetGamertag" => xgameruntime::XUserGetGamertag as *const () as usize,
         "XUserGetLocalId" => xgameruntime::XUserGetLocalId as *const () as usize,
         "XUserCloseHandle" => xgameruntime::XUserCloseHandle as *const () as usize,
+        "GameInputCreate" => gameinput_evdev::GameInputCreate as *const () as usize,
         "XMemAlloc" => xmem::XMemAlloc as *const () as usize,
         "XMemFree" => xmem::XMemFree as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_xinput(name: &str) -> Option<usize> {
+    let addr = match name {
+        "XInputGetState" => gameinput_evdev::XInputGetState as *const () as usize,
+        "XInputSetState" => gameinput_evdev::XInputSetState as *const () as usize,
+        "XInputGetCapabilities" => gameinput_evdev::XInputGetCapabilities as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_gameinput(name: &str) -> Option<usize> {
+    match name {
+        "GameInputCreate" => Some(gameinput_evdev::GameInputCreate as *const () as usize),
+        _ => None,
+    }
+}
+
+fn resolve_xaudio2(name: &str) -> Option<usize> {
+    let addr = match name {
+        "XAudio2Create" => xaudio2::XAudio2Create as *const () as usize,
+        "XAudio2CreateWithVersionInfo" => {
+            xaudio2::XAudio2CreateWithVersionInfo as *const () as usize
+        }
         _ => return None,
     };
     Some(addr)

@@ -1,0 +1,382 @@
+//! Clean-room Win64 `XAudio2` 2.9 ABI structures, GUIDs, constants, and software PCM decoder /
+//! linear resampler / stereo mixer feeding [`crate::pipewire_audio::PipeWireAudioSink`].
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::{align_of, offset_of, size_of};
+use std::ptr;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use vk_d3d12x::{Guid, HResult};
+use vk_os_pal::AudioSink;
+
+use crate::pipewire_audio::PipeWireAudioSink;
+
+/// `IXAudio2` 2.9 COM interface GUID (`{2B02E3CF-2E0B-4EC3-BE45-1B2A3FE7210D}`).
+pub const IID_IXAUDIO2: Guid = Guid {
+    data1: 0x2B02_E3CF,
+    data2: 0x2E0B,
+    data3: 0x4EC3,
+    data4: [0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D],
+};
+
+/// `KSDATAFORMAT_SUBTYPE_PCM`.
+pub const KSDATAFORMAT_SUBTYPE_PCM: Guid = Guid {
+    data1: 0x0000_0001,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
+pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid {
+    data1: 0x0000_0003,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+
+pub const WAVE_FORMAT_PCM: u16 = 0x0001;
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+pub const XAUDIO2_E_INVALID_CALL: HResult = 0x8896_0001u32 as i32;
+pub const XAUDIO2_END_OF_STREAM: u32 = 0x0040;
+pub const XAUDIO2_LOOP_INFINITE: u32 = 255;
+pub const XAUDIO2_DEFAULT_CHANNELS: u32 = 0;
+pub const XAUDIO2_DEFAULT_SAMPLERATE: u32 = 0;
+pub const XAUDIO2_MAX_BUFFER_BYTES: u32 = 64 * 1024 * 1024;
+pub const XAUDIO2_MAX_QUEUED_BUFFERS: usize = 64;
+
+/// Win64 `WAVEFORMATEX` (18 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaveFormatEx {
+    pub w_format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub w_bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+/// Win64 `WAVEFORMATEXTENSIBLE` (40 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug)]
+pub struct WaveFormatExtensible {
+    pub format: WaveFormatEx,
+    pub w_valid_bits_per_sample: u16,
+    pub dw_channel_mask: u32,
+    pub sub_format: Guid,
+}
+
+/// Win64 `XAUDIO2_BUFFER` (44 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug)]
+pub struct XAudio2Buffer {
+    pub flags: u32,
+    pub audio_bytes: u32,
+    pub p_audio_data: *const u8,
+    pub play_begin: u32,
+    pub play_length: u32,
+    pub loop_begin: u32,
+    pub loop_length: u32,
+    pub loop_count: u32,
+    pub p_context: *mut c_void,
+}
+
+impl Default for XAudio2Buffer {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            audio_bytes: 0,
+            p_audio_data: ptr::null(),
+            play_begin: 0,
+            play_length: 0,
+            loop_begin: 0,
+            loop_length: 0,
+            loop_count: 0,
+            p_context: ptr::null_mut(),
+        }
+    }
+}
+
+/// Win64 `XAUDIO2_VOICE_STATE` (20 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug)]
+pub struct XAudio2VoiceState {
+    pub p_current_buffer_context: *mut c_void,
+    pub buffers_queued: u32,
+    pub samples_played: u64,
+}
+
+impl Default for XAudio2VoiceState {
+    fn default() -> Self {
+        Self {
+            p_current_buffer_context: ptr::null_mut(),
+            buffers_queued: 0,
+            samples_played: 0,
+        }
+    }
+}
+
+/// Win64 `XAUDIO2_VOICE_DETAILS` (16 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XAudio2VoiceDetails {
+    pub creation_flags: u32,
+    pub active_flags: u32,
+    pub input_channels: u32,
+    pub input_sample_rate: u32,
+}
+
+/// Win64 `XAUDIO2_PERFORMANCE_DATA` (64 bytes, packed(1)).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XAudio2PerformanceData {
+    pub audio_cycles_since_last_query: u64,
+    pub total_cycles_since_last_query: u64,
+    pub minimum_cycles_per_quantum: u32,
+    pub maximum_cycles_per_quantum: u32,
+    pub memory_usage_in_bytes: u32,
+    pub current_latency_in_samples: u32,
+    pub glitches_since_engine_started: u32,
+    pub active_source_voice_count: u32,
+    pub total_source_voice_count: u32,
+    pub active_submix_voice_count: u32,
+    pub active_resampler_count: u32,
+    pub active_matrix_mix_count: u32,
+    pub active_xma_source_voices: u32,
+    pub active_xma_streams: u32,
+}
+
+const _: () = {
+    assert!(size_of::<WaveFormatEx>() == 18);
+    assert!(offset_of!(WaveFormatEx, cb_size) == 16);
+    assert!(size_of::<WaveFormatExtensible>() == 40);
+    assert!(size_of::<XAudio2Buffer>() == 44);
+    assert!(offset_of!(XAudio2Buffer, p_audio_data) == 8);
+    assert!(offset_of!(XAudio2Buffer, play_begin) == 16);
+    assert!(offset_of!(XAudio2Buffer, loop_count) == 32);
+    assert!(offset_of!(XAudio2Buffer, p_context) == 36);
+    assert!(size_of::<XAudio2VoiceState>() == 20);
+    assert!(offset_of!(XAudio2VoiceState, buffers_queued) == 8);
+    assert!(offset_of!(XAudio2VoiceState, samples_played) == 12);
+    assert!(size_of::<XAudio2VoiceDetails>() == 16);
+    assert!(align_of::<XAudio2VoiceDetails>() == 1);
+    assert!(size_of::<XAudio2PerformanceData>() == 64);
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleEncoding {
+    PcmU8,
+    PcmI16,
+    PcmI32,
+    IeeeF32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceFormat {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub encoding: SampleEncoding,
+}
+
+pub(crate) fn parse_wave_format(p_fmt: *const WaveFormatEx) -> Option<SourceFormat> {
+    if p_fmt.is_null() {
+        return None;
+    }
+    // SAFETY: Caller provides a valid `WAVEFORMATEX`; unaligned read honors `packed(1)`.
+    let wfx = unsafe { ptr::read_unaligned(p_fmt) };
+    let (tag, channels, rate, bits) =
+        (wfx.w_format_tag, wfx.n_channels, wfx.n_samples_per_sec, wfx.w_bits_per_sample);
+    if channels == 0 || channels > 8 || !(8_000..=384_000).contains(&rate) {
+        return None;
+    }
+    let is_float = match tag {
+        WAVE_FORMAT_PCM => false,
+        WAVE_FORMAT_IEEE_FLOAT => true,
+        WAVE_FORMAT_EXTENSIBLE if wfx.cb_size >= 22 => {
+            // SAFETY: `cb_size >= 22` indicates a full `WAVEFORMATEXTENSIBLE` header.
+            let ext = unsafe { ptr::read_unaligned(p_fmt.cast::<WaveFormatExtensible>()) };
+            let sub = ext.sub_format;
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                true
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                false
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let encoding = match (is_float, bits) {
+        (false, 8) => SampleEncoding::PcmU8,
+        (false, 16) => SampleEncoding::PcmI16,
+        (false, 32) => SampleEncoding::PcmI32,
+        (true, 32) => SampleEncoding::IeeeF32,
+        _ => return None,
+    };
+    Some(SourceFormat {
+        channels,
+        sample_rate: rate,
+        bits_per_sample: bits,
+        encoding,
+    })
+}
+
+pub(crate) fn decode_buffer_to_stereo(bytes: &[u8], fmt: SourceFormat) -> Vec<[f32; 2]> {
+    let bps = usize::from(fmt.bits_per_sample / 8);
+    let ch = usize::from(fmt.channels);
+    let frame_bytes = bps * ch;
+    if frame_bytes == 0 {
+        return Vec::new();
+    }
+    let n_frames = bytes.len() / frame_bytes;
+    let mut out = Vec::with_capacity(n_frames);
+    let read_sample = |off: usize| -> f32 {
+        match fmt.encoding {
+            SampleEncoding::PcmU8 => (f32::from(bytes[off]) - 128.0) / 128.0,
+            SampleEncoding::PcmI16 => {
+                f32::from(i16::from_le_bytes([bytes[off], bytes[off + 1]])) / 32768.0
+            }
+            SampleEncoding::PcmI32 => {
+                let v = i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                (f64::from(v) / 2_147_483_648.0) as f32
+            }
+            SampleEncoding::IeeeF32 => {
+                let v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                if v.is_finite() { v } else { 0.0 }
+            }
+        }
+    };
+    for f in 0..n_frames {
+        let base = f * frame_bytes;
+        let l = read_sample(base);
+        let r = if ch >= 2 { read_sample(base + bps) } else { l };
+        out.push([l, r]);
+    }
+    out
+}
+
+pub(crate) struct QueuedBuffer {
+    pub frames: Vec<[f32; 2]>,
+    pub cursor: f64,
+    pub end_frame: usize,
+    pub loop_begin: usize,
+    pub loop_end: usize,
+    pub loops_remaining: u32,
+    pub context: usize,
+}
+
+pub(crate) struct SourceVoiceState {
+    pub fmt: SourceFormat,
+    pub playing: bool,
+    pub volume: f32,
+    pub frequency_ratio: f32,
+    pub max_frequency_ratio: f32,
+    pub samples_played: u64,
+    pub queue: VecDeque<QueuedBuffer>,
+    pub destroyed: bool,
+}
+
+impl SourceVoiceState {
+    pub(crate) fn mix_into(&mut self, accum: &mut [[f32; 2]], master_rate: u32, master_vol: f32) {
+        if !self.playing || self.destroyed || self.queue.is_empty() {
+            return;
+        }
+        let gain = self.volume * master_vol;
+        let step = (f64::from(self.fmt.sample_rate) * f64::from(self.frequency_ratio))
+            / f64::from(master_rate.max(1));
+
+        for dst in accum.iter_mut() {
+            let buf = loop {
+                match self.queue.front_mut() {
+                    Some(b) if !b.frames.is_empty() && b.cursor < b.end_frame as f64 => break b,
+                    Some(_) => {
+                        self.queue.pop_front();
+                    }
+                    None => return,
+                }
+            };
+            let idx0 = (buf.cursor as usize).min(buf.frames.len() - 1);
+            let idx1 = (idx0 + 1).min(buf.frames.len() - 1);
+            let frac = (buf.cursor - (idx0 as f64)) as f32;
+            let (s0, s1) = (buf.frames[idx0], buf.frames[idx1]);
+            dst[0] += (s0[0] + (s1[0] - s0[0]) * frac) * gain;
+            dst[1] += (s0[1] + (s1[1] - s0[1]) * frac) * gain;
+
+            let prev_int = buf.cursor as u64;
+            buf.cursor += step;
+            let new_int = buf.cursor as u64;
+            self.samples_played = self.samples_played.saturating_add(new_int.saturating_sub(prev_int));
+
+            if buf.loops_remaining > 0 && buf.cursor >= buf.loop_end as f64 {
+                buf.cursor = buf.loop_begin as f64;
+                if buf.loops_remaining != XAUDIO2_LOOP_INFINITE {
+                    buf.loops_remaining -= 1;
+                }
+            } else if buf.cursor >= buf.end_frame as f64 {
+                self.queue.pop_front();
+            }
+        }
+    }
+}
+
+pub(crate) struct EngineInner {
+    pub running: bool,
+    pub master_volume: f32,
+    pub master_channels: u32,
+    pub master_sample_rate: u32,
+    pub voices: Vec<Arc<Mutex<SourceVoiceState>>>,
+}
+
+/// Shared mixing engine backing one `IXAudio2` instance and its voices.
+pub struct XAudio2EngineShared {
+    pub(crate) sink: Arc<Mutex<PipeWireAudioSink>>,
+    pub(crate) inner: Mutex<EngineInner>,
+}
+
+impl XAudio2EngineShared {
+    pub(crate) fn new(sink: Arc<Mutex<PipeWireAudioSink>>) -> Arc<Self> {
+        let fmt = sink.lock().format();
+        Arc::new(Self {
+            sink,
+            inner: Mutex::new(EngineInner {
+                running: true,
+                master_volume: 1.0,
+                master_channels: u32::from(fmt.channels.max(2)),
+                master_sample_rate: fmt.sample_rate_hz.clamp(8_000, 384_000),
+                voices: Vec::new(),
+            }),
+        })
+    }
+
+    /// Software-mixes `frames` stereo `f32` frames from all active source voices and pushes the
+    /// result into the attached lock-free [`PipeWireAudioSink`] ring buffer.
+    pub fn mix_frames(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
+        let (running, master_vol, master_rate, voices) = {
+            let mut g = self.inner.lock();
+            g.voices.retain(|v| !v.lock().destroyed);
+            (g.running, g.master_volume, g.master_sample_rate, g.voices.clone())
+        };
+        if !running {
+            return 0;
+        }
+        let mut accum = vec![[0.0f32; 2]; frames];
+        for v in &voices {
+            v.lock().mix_into(&mut accum, master_rate, master_vol);
+        }
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        for pair in accum {
+            interleaved.push(pair[0].clamp(-1.0, 1.0));
+            interleaved.push(pair[1].clamp(-1.0, 1.0));
+        }
+        self.sink.lock().write_interleaved_f32(&interleaved).unwrap_or(0)
+    }
+}

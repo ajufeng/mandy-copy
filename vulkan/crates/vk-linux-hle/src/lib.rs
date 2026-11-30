@@ -15,15 +15,24 @@ pub mod d3d12_bridge;
 pub mod dstorage;
 pub mod dstorage_abi;
 mod dstorage_queue;
+pub mod gameinput_abi;
+mod gameinput_com;
+pub mod gameinput_evdev;
 pub mod host_state;
 mod host_tables;
 pub mod kernelbase;
 mod kernelbase_sys;
 pub mod ntdll;
+pub mod pipewire_audio;
 pub mod resolver;
 pub mod threads;
 pub mod vfs;
+#[cfg(target_os = "linux")]
+mod wayland_ffi;
 pub mod wayland_pipewire;
+pub mod wayland_window;
+pub mod xaudio2;
+pub mod xaudio2_abi;
 pub mod xgameruntime;
 pub mod xmem;
 mod xtaskqueue;
@@ -50,10 +59,14 @@ pub use d3d12_bridge::{
     D3D12XBOX_CHECKED_VERSION, D3D12XboxCreateDevice, IID_ID3D12_DEVICE, IID_IUNKNOWN, S_OK,
     d3d12_xbox_create_device, d3d12_xbox_create_device_addr,
 };
+pub use gameinput_evdev::{EvdevGamepadManager, EvdevInputEvent};
 pub use host_state::{ActiveHleGuard, HleHostState, normalize_dll_name};
+pub use pipewire_audio::{AudioRingBuffer, PipeWireAudioSink, PipeWireSinkMode};
 pub use resolver::LinuxHleResolver;
 pub use vfs::SandboxedVfs;
 pub use wayland_pipewire::{
     PipeWireAudioAdapter, PipeWireBackendKind, WaylandRuntimeProbe, WaylandSurfaceAdapter,
     WaylandSurfaceMode, probe_wayland_runtime,
 };
+pub use wayland_window::{WaylandWindow, WaylandWindowConfig};
+pub use xaudio2::mix_host_xaudio2_frames;

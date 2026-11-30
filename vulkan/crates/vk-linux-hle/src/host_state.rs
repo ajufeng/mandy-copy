@@ -15,8 +15,8 @@ use rustc_hash::FxHashMap;
 use vk_linux_loader::{LoadedModuleTable, PeImageSet, StaticTlsTemplate};
 use vk_memory::{PAGE_SIZE_USIZE, SectionView};
 use vk_os_pal::{
-    HostVirtualMemory, NtSyncDriver, PAGE_GRANULARITY, PageProt, SectionBacking, VirtualMemoryPal,
-    map_section_shadow_view,
+    AudioFormat, AudioSink, HostVirtualMemory, NtSyncDriver, PAGE_GRANULARITY, PageProt,
+    SectionBacking, VirtualMemoryPal, map_section_shadow_view,
 };
 
 use crate::abi::{
@@ -25,9 +25,12 @@ use crate::abi::{
 };
 use crate::dstorage::DStorageStatusArrayShared;
 use crate::dstorage_queue::QueueShared;
+use crate::gameinput_evdev::EvdevGamepadManager;
 use crate::ntdll::{RegisteredFunctionTable, StaticPdataEntry};
+use crate::pipewire_audio::PipeWireAudioSink;
 use crate::threads::GuestThreadRecord;
 use crate::vfs::SandboxedVfs;
+use crate::xaudio2::{XAudio2EngineShared, mix_host_xaudio2_frames};
 use crate::xgameruntime::TaskQueueTable;
 
 pub use crate::host_tables::{
@@ -182,6 +185,9 @@ pub struct HleHostState {
     pub(crate) dstorage_files: Mutex<FxHashMap<usize, Arc<Mutex<Option<File>>>>>,
     pub(crate) dstorage_status_arrays: Mutex<FxHashMap<usize, Arc<DStorageStatusArrayShared>>>,
     pub(crate) dstorage_queues: Mutex<Vec<Weak<QueueShared>>>,
+    pub(crate) input: Arc<Mutex<EvdevGamepadManager>>,
+    pub(crate) audio_sink: Arc<Mutex<PipeWireAudioSink>>,
+    pub(crate) xaudio2_engines: Mutex<Vec<Weak<XAudio2EngineShared>>>,
     pub(crate) vfs: Option<SandboxedVfs>,
     pub(crate) process_id: u32,
 }
@@ -225,6 +231,11 @@ impl HleHostState {
             dstorage_files: Mutex::new(FxHashMap::default()),
             dstorage_status_arrays: Mutex::new(FxHashMap::default()),
             dstorage_queues: Mutex::new(Vec::new()),
+            input: Arc::new(Mutex::new(EvdevGamepadManager::new())),
+            audio_sink: Arc::new(Mutex::new(PipeWireAudioSink::new_silent(
+                AudioFormat::stereo_48khz(),
+            ))),
+            xaudio2_engines: Mutex::new(Vec::new()),
             vfs,
             process_id: std::process::id(),
         })
@@ -323,6 +334,33 @@ impl HleHostState {
     /// Returns the recorded thread description for `tid`, if set via `SetThreadDescription`.
     pub fn thread_description(&self, tid: u32) -> Option<String> {
         self.thread_descriptions.lock().get(&tid).cloned()
+    }
+
+    /// Returns the host-scoped `evdev` / synthetic gamepad & keyboard manager backing `XInput`
+    /// and `GameInput`.
+    #[inline]
+    pub const fn input_manager(&self) -> &Arc<Mutex<EvdevGamepadManager>> {
+        &self.input
+    }
+
+    /// Returns the host-scoped PipeWire / silent-ring [`PipeWireAudioSink`] backing `XAudio2`.
+    #[inline]
+    pub const fn audio_sink(&self) -> &Arc<Mutex<PipeWireAudioSink>> {
+        &self.audio_sink
+    }
+
+    /// Reconfigures the host audio sink (live PipeWire when `audio_enabled` and a PipeWire
+    /// daemon is reachable, or silent ring fallback otherwise).
+    pub fn configure_audio_sink(&self, format: AudioFormat, audio_enabled: bool) {
+        let mut sink = self.audio_sink.lock();
+        let _ = sink.stop();
+        *sink = PipeWireAudioSink::open(format, audio_enabled);
+    }
+
+    /// Software-mixes `frames` stereo `f32` frames from every active `IXAudio2` engine on this
+    /// host into [`Self::audio_sink`], returning the total frames pushed to the SPSC ring.
+    pub fn mix_xaudio2_frames(&self, frames: usize) -> usize {
+        mix_host_xaudio2_frames(self, frames)
     }
 
     /// Maps an allocated 64 KiB physical page ID into an always-readable [`vk_memory::SectionView`]
@@ -489,6 +527,8 @@ impl Drop for HleHostState {
         for th in threads {
             th.cancel_and_join();
         }
+        self.xaudio2_engines.get_mut().clear();
+        let _ = self.audio_sink.lock().stop();
 
         let regions: Vec<VmemRegion> = self.vmem_regions.get_mut().drain().map(|(_, v)| v).collect();
         for reg in regions {
