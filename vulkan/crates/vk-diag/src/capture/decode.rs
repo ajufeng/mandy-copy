@@ -202,6 +202,12 @@ pub(crate) fn decode_command(
         }
         CapturedCommand::SetGraphicsPipeline { pso } => rec.set_graphics_pipeline(PipelineId(*pso))?,
         CapturedCommand::SetComputePipeline { pso } => rec.set_compute_pipeline(PipelineId(*pso))?,
+        CapturedCommand::SetGraphicsRootSignature { root_sig } => {
+            rec.set_graphics_root_signature(vk_cmd_ir::RootSignatureId(*root_sig))?;
+        }
+        CapturedCommand::SetComputeRootSignature { root_sig } => {
+            rec.set_compute_root_signature(vk_cmd_ir::RootSignatureId(*root_sig))?;
+        }
         CapturedCommand::SetSampleMask { quad_mask } => rec.set_sample_mask(*quad_mask)?,
         CapturedCommand::SetDepthBounds { min, max } => {
             rec.set_depth_bounds(min.to_f32(), max.to_f32())?;

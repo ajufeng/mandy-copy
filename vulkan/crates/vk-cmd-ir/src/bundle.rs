@@ -102,6 +102,8 @@ pub(crate) fn remap_bundle_command(
         | Command::DispatchMesh { .. }
         | Command::SetGraphicsPipeline { .. }
         | Command::SetComputePipeline { .. }
+        | Command::SetGraphicsRootSignature { .. }
+        | Command::SetComputeRootSignature { .. }
         | Command::SetSampleMask { .. }
         | Command::SetBlendFactor { .. }
         | Command::SetStencilRef { .. }

@@ -141,14 +141,11 @@ pub fn run_shader_wave_modes_and_sample_mask() {
                 .expect("wave output buffer");
             let mut rec = CommandRecorder::new(CommandListType::Direct);
             rec.set_compute_pipeline(pso_id).unwrap();
+            let out_va = host.submitter().shader_va_for_bda(out_b.device_address);
             rec.set_root_data(
                 PipelineBindPoint::Compute,
                 0,
-                &[
-                    out_b.device_address as u32,
-                    (out_b.device_address >> 32) as u32,
-                    magic,
-                ],
+                &[out_va as u32, (out_va >> 32) as u32, magic],
             )
             .unwrap();
             rec.dispatch(1, 1, 1).unwrap();

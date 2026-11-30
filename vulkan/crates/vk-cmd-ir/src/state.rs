@@ -15,7 +15,7 @@ use crate::cmd::{Command, FULL_QUAD_SAMPLE_MASK};
 use crate::types::{
     DepthStencilView, DescriptorHeapsBinding, GpuVa, IndexBufferView, PipelineBindPoint,
     PipelineId, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind, RenderTargetView,
-    ResourceId, ScissorRect, VertexBufferView, Viewport,
+    ResourceId, RootSignatureId, ScissorRect, VertexBufferView, Viewport,
 };
 
 /// Maximum simultaneous render target views (D3D12 hardware limit).
@@ -52,6 +52,8 @@ pub struct BoundVertexBuffer {
 pub struct TrackedState {
     graphics_pipeline: Option<PipelineId>,
     compute_pipeline: Option<PipelineId>,
+    graphics_root_signature: Option<RootSignatureId>,
+    compute_root_signature: Option<RootSignatureId>,
     sample_mask: u8,
     sample_mask_after_graphics_pso: bool,
     depth_bounds: Option<(f32, f32)>,
@@ -116,6 +118,8 @@ impl TrackedState {
         Self {
             graphics_pipeline: None,
             compute_pipeline: None,
+            graphics_root_signature: None,
+            compute_root_signature: None,
             sample_mask: FULL_QUAD_SAMPLE_MASK,
             sample_mask_after_graphics_pso: false,
             depth_bounds: None,
@@ -149,6 +153,8 @@ impl TrackedState {
     pub fn reset(&mut self) {
         self.graphics_pipeline = None;
         self.compute_pipeline = None;
+        self.graphics_root_signature = None;
+        self.compute_root_signature = None;
         self.sample_mask = FULL_QUAD_SAMPLE_MASK;
         self.sample_mask_after_graphics_pso = false;
         self.depth_bounds = None;
@@ -183,6 +189,18 @@ impl TrackedState {
     #[inline]
     pub fn compute_pipeline(&self) -> Option<PipelineId> {
         self.compute_pipeline
+    }
+
+    /// Currently bound graphics root signature, if any.
+    #[inline]
+    pub fn graphics_root_signature(&self) -> Option<RootSignatureId> {
+        self.graphics_root_signature
+    }
+
+    /// Currently bound compute root signature, if any.
+    #[inline]
+    pub fn compute_root_signature(&self) -> Option<RootSignatureId> {
+        self.compute_root_signature
     }
 
     /// Active 4-bit 2x2 quad pixel mask (`0x0F` = all pixels kept).
@@ -222,6 +240,12 @@ impl TrackedState {
             Command::SetComputePipeline { pso } => {
                 // Binding a compute PSO preserves the active graphics sample mask.
                 self.compute_pipeline = Some(pso);
+            }
+            Command::SetGraphicsRootSignature { root_sig } => {
+                self.graphics_root_signature = (root_sig.0 != 0).then_some(root_sig);
+            }
+            Command::SetComputeRootSignature { root_sig } => {
+                self.compute_root_signature = (root_sig.0 != 0).then_some(root_sig);
             }
             Command::SetSampleMask { quad_mask } => {
                 self.sample_mask = quad_mask & FULL_QUAD_SAMPLE_MASK;
@@ -379,6 +403,8 @@ impl TrackedState {
         StateSnapshot {
             graphics_pipeline: self.graphics_pipeline,
             compute_pipeline: self.compute_pipeline,
+            graphics_root_signature: self.graphics_root_signature,
+            compute_root_signature: self.compute_root_signature,
             sample_mask: self.sample_mask,
             sample_mask_after_graphics_pso: self.sample_mask_after_graphics_pso,
             depth_bounds: self.depth_bounds,
@@ -427,6 +453,8 @@ pub enum RestoreOp<'a> {
     /// sample mask is active.
     SetSampleMask(u8),
     SetComputePipeline(PipelineId),
+    SetGraphicsRootSignature(RootSignatureId),
+    SetComputeRootSignature(RootSignatureId),
     SetRootData {
         bind_point: PipelineBindPoint,
         offset_dwords: u32,
@@ -462,6 +490,8 @@ pub enum RestoreOp<'a> {
 pub struct StateSnapshot {
     pub graphics_pipeline: Option<PipelineId>,
     pub compute_pipeline: Option<PipelineId>,
+    pub graphics_root_signature: Option<RootSignatureId>,
+    pub compute_root_signature: Option<RootSignatureId>,
     pub sample_mask: u8,
     pub sample_mask_after_graphics_pso: bool,
     pub depth_bounds: Option<(f32, f32)>,
@@ -556,6 +586,12 @@ impl StateSnapshot {
         }
         if let Some(pso) = self.compute_pipeline {
             emit(RestoreOp::SetComputePipeline(pso));
+        }
+        if let Some(root_sig) = self.graphics_root_signature {
+            emit(RestoreOp::SetGraphicsRootSignature(root_sig));
+        }
+        if let Some(root_sig) = self.compute_root_signature {
+            emit(RestoreOp::SetComputeRootSignature(root_sig));
         }
 
         emit_root_runs(

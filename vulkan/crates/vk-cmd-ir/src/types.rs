@@ -32,6 +32,11 @@ pub struct ResourceId(pub u64);
 #[repr(transparent)]
 pub struct PipelineId(pub u64);
 
+/// Opaque root signature handle (`ID3D12RootSignature`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct RootSignatureId(pub u64);
+
 /// Opaque indirect command signature handle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]

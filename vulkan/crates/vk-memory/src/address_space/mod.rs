@@ -305,6 +305,12 @@ impl AddressSpace {
         self.veh_fault_count.load(Ordering::Relaxed)
     }
 
+    /// Returns the latest published address-space mapping epoch (`space_seq`).
+    #[inline]
+    pub fn published_space_seq(&self) -> u64 {
+        self.published_space_seq.load(Ordering::Acquire)
+    }
+
     /// Allocates a new physical 64 KiB frame with a fresh monotonic `frame_gen`.
     pub fn allocate_physical_frame(
         &self,

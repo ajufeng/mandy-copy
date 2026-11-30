@@ -542,6 +542,12 @@ impl ReplayRecorder {
             RestoreOp::SetGraphicsPipeline(pso) => self.state.set_graphics_pipeline(pso),
             RestoreOp::SetSampleMask(mask) => self.state.set_sample_mask(mask),
             RestoreOp::SetComputePipeline(pso) => self.state.set_compute_pipeline(pso),
+            RestoreOp::SetGraphicsRootSignature(root_sig) => {
+                self.state.set_graphics_root_signature(root_sig);
+            }
+            RestoreOp::SetComputeRootSignature(root_sig) => {
+                self.state.set_compute_root_signature(root_sig);
+            }
             RestoreOp::SetRootData {
                 bind_point,
                 offset_dwords,

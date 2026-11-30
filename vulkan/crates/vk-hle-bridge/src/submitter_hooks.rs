@@ -435,9 +435,23 @@ impl LiveVulkanSubmitter {
                     "direct chain signal callback did not execute".into(),
                 )),
             },
-            None => Err(BridgeError::InvalidArgument(
-                "direct queue dispatch timed out before PresentComposer".into(),
-            )),
+            None => {
+                let sched_stats = self.scheduler.stats().ok();
+                tracing::warn!(
+                    replayed_segments = self.total_replayed_segments(),
+                    direct_latest = self.latest_dispatched[queue_role_index(QueueRole::Direct)]
+                        .load(Ordering::Relaxed),
+                    compute_latest = self.latest_dispatched[queue_role_index(QueueRole::AsyncCompute)]
+                        .load(Ordering::Relaxed),
+                    copy_latest = self.latest_dispatched[queue_role_index(QueueRole::AsyncCopy)]
+                        .load(Ordering::Relaxed),
+                    ?sched_stats,
+                    "capture_direct_chain_wait timed out"
+                );
+                Err(BridgeError::InvalidArgument(
+                    "direct queue dispatch timed out before PresentComposer".into(),
+                ))
+            }
         }
     }
 }
@@ -450,10 +464,13 @@ impl CommandReplayHook for LiveVulkanSubmitter {
         snapshot: Option<SubmissionSnapshot>,
     ) -> Result<Vec<SubmissionReceipt>, SchedulerError> {
         self.enqueue_recorded_list(role, list, WaitSet::new(), &[], snapshot)
-            .map_err(|err| match err {
-                BridgeError::Scheduler(s) => s,
-                BridgeError::DeviceLost(msg) => SchedulerError::device_lost(msg, None),
-                other => SchedulerError::InvalidArgument(other.to_string()),
+            .map_err(|err| {
+                tracing::warn!(?role, error = %err, "LiveVulkanSubmitter::submit_recorded_list failed");
+                match err {
+                    BridgeError::Scheduler(s) => s,
+                    BridgeError::DeviceLost(msg) => SchedulerError::device_lost(msg, None),
+                    other => SchedulerError::InvalidArgument(other.to_string()),
+                }
             })
     }
 }
@@ -473,6 +490,11 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
             return None;
         }
         if desc.dimension == 1 {
+            // If this placed buffer lives on live `AddressSpace` XMem inside the sparse arena,
+            // let the unified `LiveSparseBridge` back `gpu_va` directly without shadow duplication.
+            if _placed_on_heap && self.is_live_sparse_xmem_va(gpu_va.0) {
+                return None;
+            }
             // Buffer resource: sub-allocate host-visible BDA buffer from `VulkanSubAllocator`.
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -505,12 +527,17 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
             };
             let bda = buf.device_address();
             let mapped_ptr = buf.mapped_ptr().map(|p| p as usize);
+            let shader_va = if _placed_on_heap && !gpu_va.is_null() {
+                gpu_va.0
+            } else {
+                self.shader_va_for_bda(bda)
+            };
             let binding = vk_replay::ReplayBufferBinding {
                 buffer: buf.raw(),
                 offset: 0,
                 size: buf.size(),
                 device_address: bda,
-                guest_va: gpu_va,
+                guest_va: GpuVa(shader_va),
             };
             let prev = {
                 let mut owned = self.owned_buffers.write();
@@ -528,7 +555,7 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
                 self.retired_buffers.lock().push_back((seq, prev));
             }
             return Some(LiveResourceResult {
-                device_address: Some(bda),
+                device_address: Some(shader_va),
                 mapped_ptr,
             });
         }
@@ -567,6 +594,9 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
             res.insert_view(view);
             self.global_submit_seq.load(Ordering::Acquire)
         };
+        if !gpu_va.is_null() {
+            self.texture_va_to_id.write().insert(gpu_va.0, id);
+        }
         if let Some(prev) = prev {
             self.retired_textures.lock().push_back((seq, pe, prev));
         }
@@ -577,6 +607,7 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
+        self.texture_va_to_id.write().retain(|_, v| *v != id);
         // Remove from `owned_*` BEFORE capturing `pe`, and purge from `ReplayResourceTable`
         // + snapshot `global_submit_seq` under the SAME `resources.write()` lock that
         // `enqueue_recorded_segment` holds across replay+bump so neither `PresentBridge` nor

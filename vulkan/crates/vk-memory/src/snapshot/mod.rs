@@ -14,6 +14,7 @@ use crate::address_space::{AddressSpace, PrivateRegion};
 use crate::error::MemoryError;
 use crate::lock::SubmitCreditPermit;
 use crate::piece_hash::PieceHashStore;
+use crate::simd_hash::ByteSubRange;
 use crate::radix::{FrameState, WATCH_FLAG_IS_HOT};
 use crate::section::SectionView;
 use crate::snapshot_ring::{
@@ -215,7 +216,26 @@ impl AddressSpace {
     /// Installs a synchronized 64 KiB baseline for a mixed GPU/CPU frame (`HAS_WRITE_VALUE` /
     /// `GpuPreferred`) under Level 3.
     pub fn install_mixed_page_baseline(&self, handle: FrameHandle) -> Result<(), MemoryError> {
+        self.install_mixed_page_baseline_impl(handle, true)?;
+        Ok(())
+    }
+
+    /// Ensures a 64 KiB baseline exists for `handle` under Level 3 without overwriting an
+    /// existing baseline (returning `Ok(true)` if freshly installed, `Ok(false)` if already
+    /// present so concurrent CPU writes since the last snapshot are never baked in).
+    pub fn ensure_mixed_page_baseline(&self, handle: FrameHandle) -> Result<bool, MemoryError> {
+        self.install_mixed_page_baseline_impl(handle, false)
+    }
+
+    fn install_mixed_page_baseline_impl(
+        &self,
+        handle: FrameHandle,
+        overwrite: bool,
+    ) -> Result<bool, MemoryError> {
         let mut snap = self.snapshot.lock();
+        if !overwrite && snap.piece_hashes.has_baseline(handle) {
+            return Ok(false);
+        }
         let section = {
             let meta = self.meta.read();
             let frame = meta
@@ -237,7 +257,7 @@ impl AddressSpace {
         snap_ref
             .piece_hashes
             .install_baseline(handle, &snap_ref.page_buf);
-        Ok(())
+        Ok(true)
     }
 
     /// Mirrors retired GPU `WriteValue` / readback bytes through the always-writable
@@ -288,6 +308,102 @@ impl AddressSpace {
             .piece_hashes
             .patch_baseline_from_gpu(handle, page_offset, gpu_bytes)?;
         Ok(true)
+    }
+
+    /// Merges retired GPU readback bytes into host `SectionView` RAM using CPU-wins conflict
+    /// resolution (§3.10 Quirk #8, L3 -> L5 lock order).
+    ///
+    /// For every byte in `[page_offset, page_offset + gpu_bytes.len())` where the GPU modified
+    /// memory relative to the installed baseline:
+    /// - If CPU did NOT concurrently modify that byte, writes the GPU byte into `SectionView`.
+    /// - If CPU DID concurrently modify that byte, CPU wins (host memory is untouched) and the
+    ///   frame is marked dirty so the next submission uploads CPU's winning value.
+    ///
+    /// Returns `Ok(None)` if `lease` is stale (remapped or physical page reused), otherwise
+    /// `Ok(Some(merged_ranges))` listing the exact page-relative byte ranges written to CPU RAM.
+    pub fn merge_gpu_readback_cpu_wins(
+        &self,
+        lease: MappingLease,
+        page_offset: usize,
+        gpu_bytes: &[u8],
+    ) -> Result<Option<Vec<ByteSubRange>>, MemoryError> {
+        let end = page_offset.checked_add(gpu_bytes.len()).ok_or(
+            MemoryError::RangeOutOfBounds {
+                offset: page_offset,
+                len: gpu_bytes.len(),
+                limit: PAGE_SIZE_USIZE,
+            },
+        )?;
+        if end > PAGE_SIZE_USIZE {
+            return Err(MemoryError::RangeOutOfBounds {
+                offset: page_offset,
+                len: gpu_bytes.len(),
+                limit: PAGE_SIZE_USIZE,
+            });
+        }
+        let mut snap = self.snapshot.lock();
+        let section = {
+            let meta = self.meta.read();
+            let Some(leaf) = self.radix.load(lease.va) else {
+                return Ok(None);
+            };
+            if leaf.frame_id != lease.frame_id.0 || leaf.mapping_gen != lease.mapping_gen {
+                return Ok(None);
+            }
+            let Some(frame) = meta
+                .frames
+                .get(lease.frame_id.index())
+                .and_then(|f| f.as_ref())
+            else {
+                return Ok(None);
+            };
+            if frame.frame_gen != lease.frame_gen {
+                return Ok(None);
+            }
+            frame.host_section.clone()
+        };
+
+        let Some(sec) = section else {
+            return Ok(Some(Vec::new()));
+        };
+        let handle = FrameHandle::new(lease.frame_id, lease.frame_gen);
+        let snap_ref = &mut *snap;
+        sec.read_page_snapshot(&mut snap_ref.page_buf);
+        let mut gpu_page = Box::new([0u8; PAGE_SIZE_USIZE]);
+        if let Some(base) = snap_ref.piece_hashes.baseline(handle) {
+            gpu_page.copy_from_slice(base);
+        } else {
+            gpu_page.copy_from_slice(&*snap_ref.page_buf);
+            snap_ref
+                .piece_hashes
+                .install_baseline(handle, &snap_ref.page_buf);
+        }
+        gpu_page[page_offset..end].copy_from_slice(gpu_bytes);
+
+        let mut cpu_won_conflict = false;
+        if let Some(base) = snap_ref.piece_hashes.baseline(handle) {
+            for i in page_offset..end {
+                if gpu_page[i] != base[i] && snap_ref.page_buf[i] != base[i] {
+                    cpu_won_conflict = true;
+                    break;
+                }
+            }
+        }
+
+        let merged = snap_ref.piece_hashes.merge_gpu_readback_cpu_wins(
+            handle,
+            &gpu_page,
+            &mut snap_ref.page_buf,
+        );
+        for r in &merged {
+            let s = r.offset as usize;
+            let e = s + r.len as usize;
+            sec.write_bytes(s, &snap_ref.page_buf[s..e])?;
+        }
+        if cpu_won_conflict {
+            let _ = self.dirty.set(lease.frame_id);
+        }
+        Ok(Some(merged))
     }
 
     /// Captures an immutable host-RAM [`SubmissionSnapshot`] synchronously at

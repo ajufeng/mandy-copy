@@ -7,7 +7,7 @@ use ash::vk;
 use vk_backend::PipelineLayoutTier;
 use vk_cmd_ir::{
     FULL_QUAD_SAMPLE_MASK, GpuVa, IndexBufferView, MAX_SCISSORS, MAX_VERTEX_BUFFERS,
-    MAX_VIEWPORTS, PipelineBindPoint, PipelineId, PrimitiveTopology, ScissorRect,
+    MAX_VIEWPORTS, PipelineBindPoint, PipelineId, PrimitiveTopology, RootSignatureId, ScissorRect,
     VertexBufferView, Viewport,
 };
 
@@ -53,6 +53,8 @@ pub struct ReplayStateCache {
     // --- Logical guest bindings ---
     pub(super) graphics_pso_id: Option<PipelineId>,
     pub(super) compute_pso_id: Option<PipelineId>,
+    pub(super) graphics_root_sig_id: Option<RootSignatureId>,
+    pub(super) compute_root_sig_id: Option<RootSignatureId>,
     pub(super) quad_mask: u8,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) viewports: [Viewport; MAX_VIEWPORTS],
@@ -117,6 +119,8 @@ impl ReplayStateCache {
             layout_tier,
             graphics_pso_id: None,
             compute_pso_id: None,
+            graphics_root_sig_id: None,
+            compute_root_sig_id: None,
             quad_mask: FULL_QUAD_SAMPLE_MASK,
             topology: None,
             viewports: [ZERO_VP; MAX_VIEWPORTS],
@@ -159,6 +163,8 @@ impl ReplayStateCache {
     pub fn reset(&mut self) {
         self.graphics_pso_id = None;
         self.compute_pso_id = None;
+        self.graphics_root_sig_id = None;
+        self.compute_root_sig_id = None;
         self.quad_mask = FULL_QUAD_SAMPLE_MASK;
         self.topology = None;
         self.viewport_count = 0;
@@ -248,6 +254,16 @@ impl ReplayStateCache {
     }
 
     #[inline]
+    pub fn graphics_root_sig_id(&self) -> Option<RootSignatureId> {
+        self.graphics_root_sig_id
+    }
+
+    #[inline]
+    pub fn compute_root_sig_id(&self) -> Option<RootSignatureId> {
+        self.compute_root_sig_id
+    }
+
+    #[inline]
     pub fn quad_mask(&self) -> u8 {
         self.quad_mask
     }
@@ -334,6 +350,18 @@ impl ReplayStateCache {
     #[inline]
     pub fn set_compute_pipeline(&mut self, pso: PipelineId) {
         self.compute_pso_id = Some(pso);
+    }
+
+    /// Tracks the active graphics root signature (`RootSignatureId(0)` clears it).
+    #[inline]
+    pub fn set_graphics_root_signature(&mut self, root_sig: RootSignatureId) {
+        self.graphics_root_sig_id = (root_sig.0 != 0).then_some(root_sig);
+    }
+
+    /// Tracks the active compute root signature (`RootSignatureId(0)` clears it).
+    #[inline]
+    pub fn set_compute_root_signature(&mut self, root_sig: RootSignatureId) {
+        self.compute_root_sig_id = (root_sig.0 != 0).then_some(root_sig);
     }
 
     /// Updates the 4-bit 2x2 quad pixel mask (`OMSetSampleMaskX`).

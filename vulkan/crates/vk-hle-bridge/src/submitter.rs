@@ -3,15 +3,15 @@
 //! sharded `RwLock` resource/ownership tables, and non-blocking [`vk_scheduler`] submission.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vk_backend::{QueueRole, UnifiedPipelineLayout, VulkanDevice};
 use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
-use vk_memory::{PhysFrameId, SubmissionSnapshot};
+use vk_memory::{AddressSpace, PhysFrameId, SubmissionSnapshot};
 use vk_pipelines::CompiledPipeline;
 use vk_present::SurfaceExtent;
 use vk_replay::{
@@ -20,12 +20,15 @@ use vk_replay::{
     VulkanSubAllocator,
 };
 use vk_scheduler::{
-    ALL_QUEUE_ROLES, DispatchOutcome, FenceId, QUEUE_ROLE_COUNT, SchedulerHandle,
-    SubmissionReceipt, SubmitWork, WaitSet, extract_segment_writes, queue_role_index,
+    ALL_QUEUE_ROLES, DispatchOutcome, QUEUE_ROLE_COUNT, SchedulerHandle, SubmissionReceipt,
+    SubmitWork, WaitSet, extract_segment_writes, queue_role_index,
 };
+use vk_textures::TextureRegistry;
 
+use crate::bindless_descriptors::BridgeDescriptorManager;
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::error::BridgeError;
+use crate::sparse_bridge::LiveSparseBridge;
 pub use crate::submitter_helpers::OwnedRenderTexture;
 use crate::submitter_helpers::{OwnedGpuImage, emit_initial_dynamic_state_defaults};
 use crate::submitter_hooks::{InFlightBatch, PresentRetireState, QueueCommandPool};
@@ -82,6 +85,11 @@ pub struct LiveVulkanSubmitter {
     pub(crate) owned_buffers: RwLock<FxHashMap<ResourceId, OwnedBdaBuffer>>,
     pub(crate) owned_textures: RwLock<FxHashMap<ResourceId, OwnedGpuImage>>,
     pub(crate) owned_pipelines: RwLock<FxHashMap<PipelineId, Arc<CompiledPipeline>>>,
+    pub(crate) texture_va_to_id: RwLock<FxHashMap<u64, ResourceId>>,
+    pub(crate) sparse_bridge: RwLock<Option<Arc<LiveSparseBridge>>>,
+    pub(crate) address_space: RwLock<Option<Arc<AddressSpace>>>,
+    pub(crate) descriptor_mgr: RwLock<Option<Weak<BridgeDescriptorManager>>>,
+    pub(crate) texture_registry: RwLock<Option<Arc<Mutex<TextureRegistry>>>>,
     pub(crate) retired_buffers: Mutex<VecDeque<(u64, OwnedBdaBuffer)>>,
     pub(crate) retired_textures: Mutex<VecDeque<(u64, u64, OwnedGpuImage)>>,
     pub(crate) present_retire: Mutex<PresentRetireState>,
@@ -153,6 +161,11 @@ impl LiveVulkanSubmitter {
             owned_buffers: RwLock::new(FxHashMap::default()),
             owned_textures: RwLock::new(FxHashMap::default()),
             owned_pipelines: RwLock::new(FxHashMap::default()),
+            texture_va_to_id: RwLock::new(FxHashMap::default()),
+            sparse_bridge: RwLock::new(None),
+            address_space: RwLock::new(None),
+            descriptor_mgr: RwLock::new(None),
+            texture_registry: RwLock::new(None),
             retired_buffers: Mutex::new(VecDeque::new()),
             retired_textures: Mutex::new(VecDeque::new()),
             present_retire: Mutex::new(PresentRetireState::default()),
@@ -488,6 +501,30 @@ impl LiveVulkanSubmitter {
                 .install_and_mark_ready(&resolved_psos, &mut resources, &self.layout);
         }
 
+        // 1.4 Collect writable ranges & ensure mixed-page baselines BEFORE snapshot capture so
+        //     `capture_submission_snapshot` advances baselines to exact `T_snap` bytes without
+        //     clobbering concurrent CPU edits (strictly outside `qpool`).
+        let writable_ranges = self.collect_sparse_writable_ranges(&list, seg);
+
+        // 1.5 Consume `SubmissionSnapshot` (or capture pending AddressSpace work) into live
+        //     `vkQueueBindSparse` + `SnapshotDelta` uploads & filtered descriptor patches OUTSIDE
+        //     any pool or resource locks. Arm RAII abort guard so any error before `scheduler.submit`
+        //     cleans up planned readbacks / overflow staging buffers cleanly.
+        let sparse_sync = self.prepare_sparse_sync(snapshot)?;
+        let bridge_timeline = sparse_sync.as_ref().map_or(0, |s| s.bridge_timeline);
+        let abort_guard = crate::submitter_sparse::SparseAbortGuard::arm(self, bridge_timeline);
+
+        // 1.6 Plan post-segment GPU-to-CPU `ReadbackRing` copies strictly OUTSIDE `qpool` so
+        //     recording inside `qpool` never locks `bridge.inner` or `AddressSpace` (eliminates
+        //     `bridge.inner <-> qpool` AB-BA deadlock).
+        let dispatched_ticket = Arc::new(AtomicU64::new(0));
+        let planned_readbacks = self.plan_sparse_post_readbacks(
+            role,
+            &writable_ranges,
+            &dispatched_ticket,
+            bridge_timeline,
+        )?;
+
         // 2. Record under per-queue `pool_slot` using shared immutable `Arc<ReplayPipelines>`
         //    and shared `self.resources.read()` (so Direct, AsyncCompute, and AsyncCopy record
         //    concurrently without serializing on each other!). Reserve `submit_seq` while still
@@ -504,7 +541,6 @@ impl LiveVulkanSubmitter {
             .ok_or_else(|| BridgeError::DeviceLost("ReplayPipelines already torn down".into()))?;
         let role_idx = queue_role_index(role);
         let pool_slot = &self.queue_pools[role_idx];
-        let dispatched_ticket = Arc::new(AtomicU64::new(0));
         let (cmd, submit_seq, replay_stats) = {
             let mut qpool = pool_slot.lock();
             if self.destroyed.load(Ordering::Acquire) {
@@ -530,6 +566,8 @@ impl LiveVulkanSubmitter {
                 // SAFETY: `cmd` is recording on the graphics-capable `Direct` queue family.
                 unsafe { emit_initial_dynamic_state_defaults(&self.device, cmd) };
             }
+            // SAFETY: `cmd` is recording on `role`'s family outside any render pass.
+            unsafe { self.record_sparse_pre_uploads(cmd, role, sparse_sync.as_ref()) };
 
             qpool.layout_overlay.clear();
             let qpool_ref = &mut *qpool;
@@ -562,6 +600,8 @@ impl LiveVulkanSubmitter {
                     return Err(BridgeError::Replay(err));
                 }
             };
+            // SAFETY: Replay closed all passes; lock-free recording of pre-planned readback copies.
+            let _ = unsafe { self.record_sparse_planned_readbacks(cmd, role, &planned_readbacks) };
             // SAFETY: Matching `begin_command_buffer` succeeded and replay closed all passes.
             if let Err(res) = unsafe { self.device.raw().end_command_buffer(cmd) } {
                 qpool.layout_overlay.clear();
@@ -592,13 +632,22 @@ impl LiveVulkanSubmitter {
         work.entry_gate = seg.entry_wait.map(Into::into);
         work.writes = extract_segment_writes(&list, seg);
         work.recorded_list = Some(Arc::clone(&list));
-        work.snapshot = snapshot;
         work.on_dispatched = Some(Box::new(move |ticket, _, _| {
             latest_all[role_idx].fetch_max(ticket.value, Ordering::Release);
             ticket_cell.store(ticket.value, Ordering::Release);
         }));
         for &fid in touched_frames {
             work.touched_frames.push(fid);
+        }
+        if let Some(ref sync) = sparse_sync
+            && !sync.touched_frames.is_empty()
+        {
+            let mut seen: FxHashSet<PhysFrameId> = work.touched_frames.iter().copied().collect();
+            for &fid in &sync.touched_frames {
+                if seen.insert(fid) {
+                    work.touched_frames.push(fid);
+                }
+            }
         }
 
         // SAFETY: `cmd` is executable on `role`'s family; `cmd`, `scratch_batch`, and `list` are
@@ -613,6 +662,12 @@ impl LiveVulkanSubmitter {
                 return Err(BridgeError::Scheduler(err));
             }
         };
+
+        // Submission accepted by `QueueScheduler`: disarm abort guard and register timeline ticket.
+        abort_guard.disarm();
+        if bridge_timeline > 0 {
+            self.track_sparse_ticket(bridge_timeline, role, dispatched_ticket);
+        }
 
         self.total_replayed_segments.fetch_add(1, Ordering::Relaxed);
         Ok((receipt, replay_stats))
@@ -629,14 +684,6 @@ impl LiveVulkanSubmitter {
         mut snapshot: Option<SubmissionSnapshot>,
     ) -> Result<Vec<SubmissionReceipt>, BridgeError> {
         let seg_count = list.segments().len();
-        // Multi-segment or `WaitValue`-gated lists MUST NOT pin `snapshot`'s `SubmitCreditPermit`
-        // inside a held gate (`vk-scheduler` drops per-message permits on actor dequeue, whereas
-        // `work.snapshot` is held until gate dispatch — pinning it on segment 0 would self-deadlock
-        // segment 1..N when `credit_capacity == 1`). Release `snapshot` up front so every segment
-        // acquires and immediately returns a dequeue-scoped credit without blocking on held gates.
-        if seg_count > 1 || list.segments().iter().any(|s| s.entry_wait.is_some()) {
-            drop(snapshot.take());
-        }
         let mut receipts = Vec::with_capacity(seg_count);
         for seg_idx in 0..seg_count {
             let waits = if seg_idx == 0 {
@@ -657,68 +704,10 @@ impl LiveVulkanSubmitter {
         Ok(receipts)
     }
 
-    /// Replays every segment of `list` into primary `VkCommandBuffer`s on `role`, gates any
-    /// compiling PSOs via [`PipelineSubmitGate`], and submits each segment to `vk-scheduler`.
-    pub fn submit_recorded_list(
-        &self,
-        role: QueueRole,
-        list: Arc<RecordedCommandList>,
-        extra_waits: WaitSet,
-        touched_frames: &[PhysFrameId],
-    ) -> Result<Vec<SubmitSegmentOutcome>, BridgeError> {
-        let seg_count = list.segments().len();
-        let mut outcomes = Vec::with_capacity(seg_count);
-        for seg_idx in 0..seg_count {
-            let waits = if seg_idx == 0 {
-                extra_waits.clone()
-            } else {
-                WaitSet::new()
-            };
-            outcomes.push(self.submit_recorded_segment(
-                role,
-                Arc::clone(&list),
-                seg_idx,
-                waits,
-                touched_frames,
-            )?);
-        }
-        Ok(outcomes)
-    }
-
-    /// Replays segment `seg_idx` of `list` into a recycled primary `VkCommandBuffer` for `role`,
-    /// submits it to `vk-scheduler`, and returns its [`SubmitSegmentOutcome`] once dispatched.
-    pub fn submit_recorded_segment(
-        &self,
-        role: QueueRole,
-        list: Arc<RecordedCommandList>,
-        seg_idx: usize,
-        extra_waits: WaitSet,
-        touched_frames: &[PhysFrameId],
-    ) -> Result<SubmitSegmentOutcome, BridgeError> {
-        let (receipt, replay_stats) =
-            self.enqueue_recorded_segment(role, list, seg_idx, extra_waits, touched_frames, None)?;
-        let dispatch = receipt.wait()?;
-        Ok(SubmitSegmentOutcome {
-            dispatch,
-            replay_stats,
-        })
-    }
-
-    /// Queues a GPU timeline fence signal on `role` so `FenceRegistry` / Console Fence Slot 12
-    /// advances to `value` once preceding work on `role` retires on the GPU.
-    pub fn signal_fence_on_queue(
-        &self,
-        role: QueueRole,
-        fence_id: FenceId,
-        value: u64,
-    ) -> Result<DispatchOutcome, BridgeError> {
-        let receipt = self.scheduler.enqueue_fence_signal(role, fence_id, value)?;
-        Ok(receipt.wait()?)
-    }
-
     /// Reclaims all retired command buffers, `ScratchBatch`es, and deferred-dropped resources
-    /// across all 5 queue roles.
+    /// across all 5 queue roles, and polls completed GPU-to-CPU sparse readbacks.
     pub fn reclaim_retired(&self) -> Result<usize, BridgeError> {
+        let _ = self.poll_sparse_readbacks();
         // Snapshot `global_submit_seq` BEFORE scanning `queue_pools` so a submission allocated
         // after a pool is scanned can never have its resources prematurely reclaimed.
         let ceiling = self.global_submit_seq.load(Ordering::Acquire);
@@ -776,6 +765,11 @@ impl LiveVulkanSubmitter {
         self.owned_textures.write().clear();
         self.owned_buffers.write().clear();
         self.owned_pipelines.write().clear();
+        self.texture_va_to_id.write().clear();
+        self.sparse_bridge.write().take();
+        self.address_space.write().take();
+        self.descriptor_mgr.write().take();
+        self.texture_registry.write().take();
         self.retired_textures.lock().clear();
         self.retired_buffers.lock().clear();
         let mut sem_guard = self.direct_chain_timeline.lock();

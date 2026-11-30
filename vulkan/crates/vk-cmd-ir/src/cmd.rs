@@ -8,7 +8,7 @@ use crate::types::{
     DiscardResourceDesc, ExecuteIndirectDesc, GpuVa, IndexBufferView, PipelineBindPoint,
     PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind,
     RenderTargetBinding, ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId,
-    ScissorRect, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
+    RootSignatureId, ScissorRect, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
 };
 
 /// Full 4-bit 2x2 quad pixel sample mask (`0x0F` = all four pixels of every 2x2 quad active).
@@ -75,6 +75,14 @@ pub enum Command {
     /// graphics quad sample mask.
     SetComputePipeline {
         pso: PipelineId,
+    },
+    /// Binds a graphics root signature (`RootSignatureId(0)` clears the binding).
+    SetGraphicsRootSignature {
+        root_sig: RootSignatureId,
+    },
+    /// Binds a compute root signature (`RootSignatureId(0)` clears the binding).
+    SetComputeRootSignature {
+        root_sig: RootSignatureId,
     },
     /// Xbox `OMSetSampleMaskX` (slot 142) reduced to the 4-bit 2x2 quad mask via [`quad_pixels`].
     SetSampleMask {
@@ -236,6 +244,8 @@ impl Command {
                 | Self::ExecuteIndirect(_)
                 | Self::SetGraphicsPipeline { .. }
                 | Self::SetComputePipeline { .. }
+                | Self::SetGraphicsRootSignature { .. }
+                | Self::SetComputeRootSignature { .. }
                 | Self::SetSampleMask { .. }
                 | Self::SetBlendFactor { .. }
                 | Self::SetStencilRef { .. }

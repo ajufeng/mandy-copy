@@ -11,6 +11,7 @@
 
 pub mod bindless;
 pub mod caps;
+pub mod descriptor_filter;
 pub mod device;
 pub mod error;
 pub mod instance;
@@ -35,6 +36,11 @@ pub use caps::{
     DeviceCapabilities, DeviceIdentity, DeviceTier, KHR_MAINTENANCE7_NAME,
     KHR_PIPELINE_BINARY_NAME, PNextChainPlan, REBAR_MIN_HEAP_BYTES, VulkanMemoryFacts,
     summarize_memory_heaps,
+};
+pub use descriptor_filter::{
+    DESCRIPTOR_FILTER_GUARD_TAIL_BYTES, DESCRIPTOR_SLOT_BYTES, DescriptorFilterEngine,
+    DescriptorFilterStats, FILTERED_HEAP_WINDOW_END, FILTERED_HEAP_WINDOW_START,
+    FilteredDescriptorPatch, FilteredHeapSpan, TSHARP_INDEX_TAG_NIBBLE, is_candidate_gfx10_tsharp,
 };
 pub use device::{
     DeviceConfig, DeviceExtensions, DeviceFaultReport, DeviceQueues, DeviceSelection,

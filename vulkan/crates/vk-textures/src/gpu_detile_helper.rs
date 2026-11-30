@@ -36,13 +36,50 @@ pub struct BdaStagingBuffer {
 unsafe impl Send for BdaStagingBuffer {}
 
 impl BdaStagingBuffer {
-    /// Allocates and maps a `HOST_VISIBLE | HOST_COHERENT` buffer with `SHADER_DEVICE_ADDRESS`
-    /// and `usage`. Uses `SHARING_MODE_CONCURRENT` when `Direct` and `AsyncCompute` reside on
-    /// distinct queue families.
+    /// Allocates and maps a `HOST_VISIBLE | HOST_COHERENT` staging buffer preferring cached
+    /// sysram (`HOST_CACHED`), suitable for GPU->CPU readback or general staging.
     pub fn new(
         device: Arc<VulkanDevice>,
         size: u64,
         usage: vk::BufferUsageFlags,
+    ) -> Result<Self, TextureError> {
+        Self::new_readback(device, size, usage)
+    }
+
+    /// Allocates and maps a CPU->GPU upload staging buffer preferring ReBAR
+    /// (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`), falling back to
+    /// `HOST_VISIBLE | HOST_COHERENT`.
+    pub fn new_upload(
+        device: Arc<VulkanDevice>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, TextureError> {
+        let required =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let preferred = required | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        Self::new_with_memory_preference(device, size, usage, required, preferred)
+    }
+
+    /// Allocates and maps a GPU->CPU readback staging buffer preferring cached coherent sysram
+    /// (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`), falling back to
+    /// `HOST_VISIBLE | HOST_COHERENT` (requiring `HOST_COHERENT` so no explicit invalidate is needed).
+    pub fn new_readback(
+        device: Arc<VulkanDevice>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, TextureError> {
+        let required =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let preferred = required | vk::MemoryPropertyFlags::HOST_CACHED;
+        Self::new_with_memory_preference(device, size, usage, required, preferred)
+    }
+
+    fn new_with_memory_preference(
+        device: Arc<VulkanDevice>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
     ) -> Result<Self, TextureError> {
         if !device.caps().buffer_device_address {
             return Err(TextureError::InvalidLayout(
@@ -77,9 +114,6 @@ impl BdaStagingBuffer {
         // SAFETY: `buffer` was created from `raw`.
         let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
 
-        let required =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let preferred = required | vk::MemoryPropertyFlags::HOST_CACHED;
         let Some(mem_type) = select_memory_type(
             device.vulkan_memory_facts(),
             req.memory_type_bits,
@@ -296,14 +330,14 @@ impl GpuDetileHelper {
             tiled_surface.len() as u64,
         )?;
 
-        let mut src_buf = BdaStagingBuffer::new(
+        let mut src_buf = BdaStagingBuffer::new_upload(
             Arc::clone(&self.device),
             tiled_surface.len() as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         src_buf.write_bytes(tiled_surface)?;
 
-        let dst_buf = BdaStagingBuffer::new(
+        let dst_buf = BdaStagingBuffer::new_readback(
             Arc::clone(&self.device),
             req_dst,
             vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -418,7 +452,7 @@ pub fn upload_tiled_subresource_gpu(
         });
     }
 
-    let mut src_buf = BdaStagingBuffer::new(
+    let mut src_buf = BdaStagingBuffer::new_upload(
         Arc::clone(device),
         tiled_surface.len() as u64,
         vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -495,7 +529,7 @@ pub fn upload_tiled_subresource_gpu_from_bda(
 
     let mip = subresource.mip;
     let array_layer = subresource.array_layer;
-    let dst_staging = BdaStagingBuffer::new(
+    let dst_staging = BdaStagingBuffer::new_upload(
         Arc::clone(device),
         req_dst,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,

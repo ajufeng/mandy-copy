@@ -368,7 +368,7 @@ impl GpuBcpackScratch {
         if needs_alloc {
             self.src_staging = None;
             let alloc = min_bytes.next_power_of_two().max(64 * 1024);
-            let buf = BdaStagingBuffer::new(
+            let buf = BdaStagingBuffer::new_upload(
                 Arc::clone(device),
                 alloc,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -390,7 +390,7 @@ impl GpuBcpackScratch {
         if needs_alloc {
             self.dst_staging = None;
             let alloc = min_bytes.next_power_of_two().max(64 * 1024);
-            let buf = BdaStagingBuffer::new(
+            let buf = BdaStagingBuffer::new_readback(
                 Arc::clone(device),
                 alloc,
                 vk::BufferUsageFlags::STORAGE_BUFFER,

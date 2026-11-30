@@ -9,6 +9,27 @@ use vk_linux_loader::UnresolvedImportPolicy;
 
 use crate::interactive::{InteractiveBackends, InteractiveSession};
 
+/// Default retail physical-frame capacity for live Xbox guest PE execution
+/// (`262,144` x 64 KiB = `16 GiB`, configurable via `LEONIDA_VK_MAX_FRAMES`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const DEFAULT_RETAIL_MAX_FRAMES: usize = 262_144;
+
+/// Resolves the physical-frame capacity for live retail execution from `LEONIDA_VK_MAX_FRAMES`,
+/// defaulting to [`DEFAULT_RETAIL_MAX_FRAMES`] (16 GiB) while preserving lean unit-test defaults
+/// in [`vk_hle_bridge::RuntimeConfig::default`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn retail_max_frames_from_env() -> usize {
+    const MIN_FRAMES: usize = 4_096;
+    const MAX_FRAMES: usize = 524_288; // 32 GiB ceiling
+    match std::env::var("LEONIDA_VK_MAX_FRAMES") {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(v) if v >= MIN_FRAMES => v.min(MAX_FRAMES),
+            _ => DEFAULT_RETAIL_MAX_FRAMES,
+        },
+        Err(_) => DEFAULT_RETAIL_MAX_FRAMES,
+    }
+}
+
 /// Parameters controlling native Linux x86-64 PE execution.
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
@@ -298,6 +319,7 @@ pub(crate) fn execute_native_pe(
         synchronization_validation: true,
         device_selection: DeviceSelection::from_env(),
         enable_capture_readback: interactive.is_headless(),
+        max_frames: retail_max_frames_from_env(),
         ..RuntimeConfig::default()
     };
     if let Some(dir) = std::env::var_os("LEONIDA_SHADERS") {
@@ -327,6 +349,14 @@ pub(crate) fn execute_native_pe(
     .map_err(|e| format!("failed to boot VulkanRuntimeHost: {e}"))?;
 
     // Unify `XMem` physical page tracking with `VulkanRuntimeHost`'s `AddressSpace`.
+    // Arm up to 4,096 cold pages per submit so multi-GiB retail XMem heaps settle rapidly into
+    // clean `< 25 us` submits instead of rescanning cold pages for thousands of submissions.
+    vk_host
+        .address_space()
+        .set_write_policy(vk_hle_bridge::TitleWritePolicy {
+            max_cold_arm_per_submit: 4_096,
+            ..vk_hle_bridge::TitleWritePolicy::default()
+        });
     host_state.attach_address_space(Arc::clone(vk_host.address_space()));
     // Install async-signal-safe `AddressSpace` write-watch `SIGSEGV` guard BEFORE guest code runs
     // so cold-armed XMem pages restore RW transparently on guest writes (composes cleanly with

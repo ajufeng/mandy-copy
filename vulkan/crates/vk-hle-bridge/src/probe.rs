@@ -321,7 +321,7 @@ pub fn run_headless_self_test(
         .submitter()
         .create_host_bda_buffer(cs_out_id, 256, GpuVa(0x10_0000))?;
     let base_magic: u32 = 0xCAFE_1000;
-    let bda = cs_out_binding.device_address;
+    let bda = host.submitter().shader_va_for_bda(cs_out_binding.device_address);
     let pc_words = [bda as u32, (bda >> 32) as u32, base_magic];
 
     let mut cs_rec = CommandRecorder::new(CommandListType::Direct);

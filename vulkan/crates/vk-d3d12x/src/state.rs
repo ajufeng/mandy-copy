@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashMap;
 use vk_cmd_ir::{
     CommandSignatureId, DepthStencilView, DescriptorHeapId, PipelineId, QueryHeapId,
-    RenderTargetView, ResourceId,
+    RenderTargetView, ResourceId, RootSignatureId,
 };
 use vk_memory::{
     AddressSpace, SYNTHETIC_TEX_KEY_ALIGN, VA_SYNTHETIC_TEX_END, VA_SYNTHETIC_TEX_START,
@@ -267,6 +267,7 @@ pub struct DeviceState {
     next_heap_id: AtomicU64,
     next_cmd_sig_id: AtomicU64,
     next_query_heap_id: AtomicU64,
+    next_root_sig_id: AtomicU64,
     next_page_pool_handle: AtomicUsize,
     next_synthetic_va: AtomicU64,
 }
@@ -317,6 +318,7 @@ impl DeviceState {
             next_heap_id: AtomicU64::new(1),
             next_cmd_sig_id: AtomicU64::new(1),
             next_query_heap_id: AtomicU64::new(1),
+            next_root_sig_id: AtomicU64::new(1),
             next_page_pool_handle: AtomicUsize::new(1),
             next_synthetic_va: AtomicU64::new(
                 VA_SYNTHETIC_TEX_START + u64::from(SYNTHETIC_TEX_KEY_ALIGN),
@@ -506,6 +508,12 @@ impl DeviceState {
     #[inline]
     pub fn alloc_query_heap_id(&self) -> QueryHeapId {
         QueryHeapId(self.next_query_heap_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next monotonic [`RootSignatureId`].
+    #[inline]
+    pub fn alloc_root_sig_id(&self) -> RootSignatureId {
+        RootSignatureId(self.next_root_sig_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Allocates the next non-zero monotonic page-pool registration handle (DeviceX slot 74).

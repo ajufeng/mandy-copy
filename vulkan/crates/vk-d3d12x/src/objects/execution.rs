@@ -9,7 +9,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use vk_cmd_ir::{
     CommandAllocator, CommandListType, CommandSignatureId, IndirectCommandKind, IndirectRootArg,
-    PipelineBindPoint, PipelineId, QueryHeapId,
+    PipelineBindPoint, PipelineId, QueryHeapId, RootSignatureId,
 };
 use vk_pipelines::BlobAPsoState;
 use vk_rdna_decode::{BlendRegisters, DepthRasterRegisters};
@@ -495,6 +495,7 @@ pub type RootSigXObject = ComObject<RootSigVtable, RootSigXInner>;
 /// Payload of an Xbox `ID3D12RootSignature`.
 pub struct RootSigXInner {
     pub device: Arc<DeviceState>,
+    pub id: RootSignatureId,
     pub blob: Vec<u8>,
 }
 

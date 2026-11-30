@@ -410,14 +410,11 @@ fn verify_quirk8_undeclared_bda_writeback_and_cpu_wins_merge(host: &VulkanRuntim
     let gpu_base: u32 = 0x5555_0000;
     let mut rec = CommandRecorder::new(CommandListType::Direct);
     rec.set_compute_pipeline(store_pso).unwrap();
+    let gpu_va = host.submitter().shader_va_for_bda(gpu_bind.device_address);
     rec.set_root_data(
         PipelineBindPoint::Compute,
         0,
-        &[
-            gpu_bind.device_address as u32,
-            (gpu_bind.device_address >> 32) as u32,
-            gpu_base,
-        ],
+        &[gpu_va as u32, (gpu_va >> 32) as u32, gpu_base],
     )
     .unwrap();
     rec.dispatch(1, 1, 1).unwrap();

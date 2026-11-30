@@ -399,12 +399,20 @@ pub(crate) unsafe extern "win64" fn list_set_descriptor_heaps(
     });
 }
 
-pub(crate) unsafe extern "win64" fn list_set_root_signature(
+pub(crate) unsafe extern "win64" fn list_set_root_signature<const IS_COMPUTE: bool>(
     this: *mut ListXObject,
     root_sig: *mut c_void,
 ) {
     ffi_guard((), || {
-        crate::d3d12_trace_v!("ListX({this:p})::SetRootSignature(rs={root_sig:p})");
+        // SAFETY: Validated for non-null and alignment.
+        if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!(
+                "ListX({this:p})::Set{}RootSignature(rs={root_sig:p})",
+                if IS_COMPUTE { "Compute" } else { "Graphics" }
+            );
+            obj.inner
+                .record_set_root_signature(IS_COMPUTE, root_sig.cast());
+        }
     });
 }
 

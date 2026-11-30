@@ -19,7 +19,7 @@ use vk_backend::{
 use vk_cmd_ir::ResourceId;
 use vk_d3d12x::{DescriptorHook, DescriptorUpdate};
 use vk_replay::{OwnedBdaBuffer, VulkanSubAllocator};
-use vk_textures::tsharp_index_word;
+use vk_textures::{DecodedTsharp, Gfx10ImageType, tsharp_index_word, tsharp_key};
 
 use crate::error::BridgeError;
 use crate::submitter::LiveVulkanSubmitter;
@@ -147,6 +147,42 @@ impl BridgeDescriptorManager {
         record[12..16].copy_from_slice(&kind_tag.to_le_bytes());
         record[16..24].copy_from_slice(&aux_va.to_le_bytes());
         let _ = buf.write_bytes(offset, &record);
+    }
+
+    /// Resolves a raw GFX10 `T#` descriptor (`words`) from either `CreatePlacedSRV`/`UAV` or
+    /// dual-home filtered descriptor-heap scanning into a live Bindless Set 0 `VkImageView` slot,
+    /// returning its encoded `dword 6` (`tsharp_index_word`) if a live texture matches.
+    pub fn resolve_tsharp_for_filter(
+        &self,
+        raw_slot_va: u64,
+        words: [u32; 8],
+        is_storage: bool,
+    ) -> Option<u32> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let clean_words = tsharp_key(words);
+        let decoded = DecodedTsharp::decode(&clean_words)?;
+        let submitter = self.submitter.upgrade()?;
+        let expected_shape = vk_memory::TextureShape {
+            width: decoded.width,
+            height: decoded.height,
+            samples: decoded.samples.clamp(1, u8::MAX as u32) as u8,
+            mip_levels: decoded.mip_count.clamp(1, u8::MAX as u32) as u8,
+            array_layers: decoded.layer_count.clamp(1, u16::MAX as u32) as u16,
+        };
+        let resource_id = submitter.lookup_texture_id_by_va(decoded.address, Some(expected_shape))?;
+        let view_dim = match decoded.image_type {
+            Gfx10ImageType::Image1d => 2,
+            Gfx10ImageType::Image1dArray => 3,
+            Gfx10ImageType::Image2d => 4,
+            Gfx10ImageType::Image2dArray => 5,
+            Gfx10ImageType::Image2dMsaa => 6,
+            Gfx10ImageType::Image2dMsaaArray => 7,
+            Gfx10ImageType::Image3d => 8,
+            Gfx10ImageType::Cube => 9,
+        };
+        self.bind_image_descriptor(resource_id, view_dim, is_storage, raw_slot_va)
     }
 
     fn bind_image_descriptor(
@@ -420,6 +456,7 @@ impl DescriptorHook for BridgeDescriptorManager {
                 resource_id,
                 view_dimension,
                 is_buffer,
+                words,
                 ..
             } => {
                 if is_buffer {
@@ -428,8 +465,10 @@ impl DescriptorHook for BridgeDescriptorManager {
                         .unwrap_or(0);
                     self.write_table_entry(dest_va, 0, 4, bda);
                     None
+                } else if let Some(id) = resource_id {
+                    self.bind_image_descriptor(id, view_dimension, false, dest_va)
                 } else {
-                    self.bind_image_descriptor(resource_id?, view_dimension, false, dest_va)
+                    self.resolve_tsharp_for_filter(dest_va, words, false)
                 }
             }
             DescriptorUpdate::Uav {
@@ -437,6 +476,7 @@ impl DescriptorHook for BridgeDescriptorManager {
                 resource_id,
                 view_dimension,
                 is_buffer,
+                words,
                 ..
             } => {
                 if is_buffer {
@@ -445,8 +485,10 @@ impl DescriptorHook for BridgeDescriptorManager {
                         .unwrap_or(0);
                     self.write_table_entry(dest_va, 0, 5, bda);
                     None
+                } else if let Some(id) = resource_id {
+                    self.bind_image_descriptor(id, view_dimension, true, dest_va)
                 } else {
-                    self.bind_image_descriptor(resource_id?, view_dimension, true, dest_va)
+                    self.resolve_tsharp_for_filter(dest_va, words, true)
                 }
             }
             DescriptorUpdate::Sampler {

@@ -569,7 +569,7 @@ fn e2e_rdna2_shader_compile_and_gpu_draw() {
         .create_host_bda_buffer(cs_buf_id, 256, GpuVa(0x100_0000))
         .expect("create compute output BDA buffer");
     let magic_base: u32 = 0xBEEF_2000;
-    let bda = cs_binding.device_address;
+    let bda = host.submitter().shader_va_for_bda(cs_binding.device_address);
     let cs_pc = [bda as u32, (bda >> 32) as u32, magic_base];
 
     let mut cs_rec = CommandRecorder::new(CommandListType::Direct);
@@ -894,7 +894,7 @@ fn e2e_adaptive_compile_gate_holds_queue_a_unblocks_queue_b() {
     let qa_done_t = Arc::clone(&qa_done);
     let submitter_a = Arc::clone(host.submitter());
     let qa_magic: u32 = 0x7777_0000;
-    let qa_bda = qa_binding.device_address;
+    let qa_bda = host.submitter().shader_va_for_bda(qa_binding.device_address);
     let qa_thread = thread::spawn(move || {
         let mut rec = CommandRecorder::new(CommandListType::Direct);
         rec.set_compute_pipeline(pso_a_id).unwrap();

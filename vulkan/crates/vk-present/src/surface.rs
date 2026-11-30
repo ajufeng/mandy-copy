@@ -323,6 +323,41 @@ impl SurfaceHost for HeadlessSurfaceHost {
     }
 
     fn on_frame_captured(&self, frame: CapturedFrame) {
+        static TRACE_PIXELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace_pixels = *TRACE_PIXELS.get_or_init(|| {
+            std::env::var("LEONIDA_VK_TRACE_PRESENT_PIXELS")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false)
+        });
+        if trace_pixels {
+            let mut nonzero_rgb = 0u64;
+            let mut max_rgb = 0u8;
+            let mut nonzero_alpha = 0u64;
+            let total_pixels = (frame.pixels.len() / 4) as u64;
+            for px in frame.pixels.as_chunks::<4>().0 {
+                let m = px[0].max(px[1]).max(px[2]);
+                if m != 0 {
+                    nonzero_rgb += 1;
+                    if m > max_rgb {
+                        max_rgb = m;
+                    }
+                }
+                if px[3] != 0 {
+                    nonzero_alpha += 1;
+                }
+            }
+            tracing::info!(
+                frame_index = frame.frame_index,
+                width = frame.extent.width,
+                height = frame.extent.height,
+                format = ?frame.format,
+                nonzero_rgb,
+                nonzero_alpha,
+                total_pixels,
+                max_rgb,
+                "headless present frame captured"
+            );
+        }
         let mut hist = self.capture_history.lock();
         if hist.len() >= self.capture_history_limit {
             hist.remove(0);

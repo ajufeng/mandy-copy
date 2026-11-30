@@ -1,13 +1,12 @@
 //! [`VulkanRuntimeHost`] & [`RuntimeConfig`]: Top-level owner and coordinator of all
 //! Rust Vulkan runtime crates with strict deterministic, leak-free `Drop` teardown:
 //! 1. `PresentWorker` -> 2. `QueueScheduler` -> 3. `DeviceX` & `FramePacer` ->
-//! 4. `LiveVulkanSubmitter`, `BridgeDescriptorManager`, `BridgePipelineHook`,
+//! 4. `LiveVulkanSubmitter`, `BridgeDescriptorManager`, `LiveSparseBridge`, `BridgePipelineHook`,
 //!    `BridgeDetileDispatcher`, `GpuBcpackHelper` -> 5. `PresentBridge` & `SurfaceHost` ->
 //! 6. `PipelineSubmitGate`, `PipelineLibrary`, shader providers ->
 //! 7. `BindlessDescriptorSet` & `UnifiedPipelineLayout` -> 8. `TextureRegistry` ->
 //! 9. `AddressSpace` -> 10. `VulkanDevice` -> `VulkanInstance`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,27 +14,22 @@ use std::time::Duration;
 use ash::vk;
 use parking_lot::Mutex;
 use vk_backend::{
-    BindlessConfig, BindlessDescriptorSet, DeviceConfig, DeviceSelection, InstanceConfig,
-    PipelineLayoutMode, PipelineLayoutTier, QueueRole, QuirkOverrides, SurfaceMode,
-    UnifiedPipelineLayout, ValidationMode, VulkanDevice, VulkanInstance,
+    BindlessConfig, BindlessDescriptorSet, DeviceConfig, InstanceConfig, PipelineLayoutTier,
+    QueueRole, QuirkOverrides, SurfaceMode, UnifiedPipelineLayout, VulkanDevice, VulkanInstance,
 };
 use vk_cmd_ir::PipelineId;
 use vk_d3d12x::{
-    ActiveDeviceRuntimeGuard, CommandReplayHook, ComPtr, ConsoleAbiEra, DescriptorHook,
-    DeviceRuntimeConfig, DeviceVtable, DeviceXInner, DeviceXObject, ListXObject,
-    PipelineCreationHook, ResourceCreationHook, ResourceXObject, create_device_x,
-    install_active_runtime_device,
+    ActiveDeviceRuntimeGuard, CommandReplayHook, ComPtr, DescriptorHook, DeviceRuntimeConfig,
+    DeviceVtable, DeviceXInner, DeviceXObject, ListXObject, PipelineCreationHook,
+    ResourceCreationHook, ResourceXObject, create_device_x, install_active_runtime_device,
 };
-use vk_memory::{
-    AddressSpace, AddressSpaceConfig, ArenaAddressingKind, MemoryBackingKind, select_arena_kind,
-    select_backing_kind,
-};
+use vk_memory::{AddressSpace, AddressSpaceConfig, ArenaAddressingKind, MemoryBackingKind};
 use vk_os_pal::HostPageProtectOps;
 use vk_pipelines::{
-    CompileGateConfig, CompilePriority, CompiledPipeline, CompilerPoolConfig, ComputePsoDesc,
-    LookupResult, ManifestCompatibility, OfflineSpirvProvider, OnlineRustSpirvProvider,
-    PipelineLibrary, PipelineLibraryConfig, PsoSideEffects, ShaderProvider, ShaderRequest,
-    ShaderStageInput, ShaderStageKind, ValidatedDigestTable, target_caps_from_device,
+    CompilePriority, CompiledPipeline, CompilerPoolConfig, ComputePsoDesc, LookupResult,
+    ManifestCompatibility, OfflineSpirvProvider, OnlineRustSpirvProvider, PipelineLibrary,
+    PipelineLibraryConfig, PsoSideEffects, ShaderProvider, ShaderRequest, ShaderStageInput,
+    ShaderStageKind, ValidatedDigestTable, target_caps_from_device,
 };
 use vk_present::{
     ComposeRing, FramePacer, HeadlessSurfaceHost, PresentComposer, PresentHandle, PresentWorker,
@@ -50,88 +44,15 @@ use vk_textures::{
 
 use crate::bindless_descriptors::BridgeDescriptorManager;
 use crate::compile_gate_adapter::PipelineSubmitGate;
-use crate::detile_bridge::{BridgeDetileDispatcher, DetileDispatchPolicy};
+use crate::detile_bridge::BridgeDetileDispatcher;
 use crate::error::BridgeError;
 use crate::present_bridge::{ComposeCommandPool, PresentBridge};
 use crate::pso_bridge::BridgePipelineHook;
+pub use crate::runtime_config::{
+    DEFAULT_RUNTIME_MAX_FRAMES, DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES, RuntimeConfig,
+};
+use crate::sparse_bridge::{LiveSparseBridge, SparseBridgeStats};
 use crate::submitter::{LiveVulkanSubmitter, SubmitSegmentOutcome};
-
-/// Default headless / bring-up physical frame capacity for `AddressSpace` (4,096 x 64 KiB = 256 MiB).
-pub const DEFAULT_RUNTIME_MAX_FRAMES: usize = 4_096;
-/// Default `SnapshotRing` size for `AddressSpace` (4 MiB).
-pub const DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES: usize = 4 * 1024 * 1024;
-
-/// Configuration for [`VulkanRuntimeHost`].
-#[derive(Clone, Debug)]
-pub struct RuntimeConfig {
-    /// Vulkan application name.
-    pub app_name: String,
-    /// Presentation surface mode (`Headless`, `Wayland` on Linux, `Win32` on Windows).
-    pub surface_mode: SurfaceMode,
-    /// Initial surface extent in physical pixels.
-    pub surface_extent: SurfaceExtent,
-    /// Validation layer activation policy.
-    pub validation: ValidationMode,
-    /// Enable Vulkan Synchronization Validation when validation is active.
-    pub synchronization_validation: bool,
-    /// Physical device selection rule (defaults to `LEONIDA_VK_DEVICE` or `Auto`).
-    pub device_selection: DeviceSelection,
-    /// Allow bring-up tier adapters (e.g. non-ReBAR or software bring-up).
-    pub allow_bring_up_tier: bool,
-    /// Optional explicit memory backing strategy override (`None` = capability-probed).
-    pub forced_memory_strategy: Option<MemoryBackingKind>,
-    /// Unified pipeline layout push-constant tier selection.
-    pub pipeline_layout_mode: PipelineLayoutMode,
-    /// Optional root directory for per-pipeline `.vkcache` files and `known_pipelines.journal`.
-    pub cache_root_dir: Option<PathBuf>,
-    /// Optional offline pre-translated SPIR-V directory (`index.json` + `.spv`).
-    pub offline_spirv_dir: Option<PathBuf>,
-    /// Enable `VK_EXT_graphics_pipeline_library` 4-part fast-linking when supported.
-    pub enable_gpl_fast_link: bool,
-    /// Enable headless offscreen readback capture in `PresentWorker`.
-    pub enable_capture_readback: bool,
-    /// Initial vsync preference (`FIFO` vs `MAILBOX`/`IMMEDIATE`).
-    pub vsync: bool,
-    /// Xbox D3D12-X console COM vtable era.
-    pub abi_era: ConsoleAbiEra,
-    /// Physical frame capacity for `AddressSpace` and L0 `FrameQueueUseTable`.
-    pub max_frames: usize,
-    /// Submission-point `SnapshotRing` capacity in bytes.
-    pub snapshot_ring_bytes: usize,
-    /// Adaptive compile gate configuration.
-    pub compile_gate: CompileGateConfig,
-    /// Optional pipeline compiler worker count override.
-    pub compiler_workers: Option<usize>,
-    /// GPU Async-Compute vs CPU Xbox texture detile policy (`LEONIDA_VK_FORCE_CPU_DETILE`).
-    pub detile_policy: DetileDispatchPolicy,
-}
-
-impl Default for RuntimeConfig {
-    fn default() -> Self {
-        Self {
-            app_name: "leonida-vk".to_owned(),
-            surface_mode: SurfaceMode::Headless,
-            surface_extent: SurfaceExtent::new(256, 256),
-            validation: ValidationMode::Auto,
-            synchronization_validation: true,
-            device_selection: DeviceSelection::from_env(),
-            allow_bring_up_tier: true,
-            forced_memory_strategy: None,
-            pipeline_layout_mode: PipelineLayoutMode::Auto,
-            cache_root_dir: None,
-            offline_spirv_dir: None,
-            enable_gpl_fast_link: true,
-            enable_capture_readback: true,
-            vsync: false,
-            abi_era: ConsoleAbiEra::Newer,
-            max_frames: DEFAULT_RUNTIME_MAX_FRAMES,
-            snapshot_ring_bytes: DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES,
-            compile_gate: CompileGateConfig::default(),
-            compiler_workers: None,
-            detile_policy: DetileDispatchPolicy::from_env(),
-        }
-    }
-}
 
 /// Complete live end-to-end Vulkan runtime host owning and coordinating all subsystems
 /// with deterministic, leak-free `Drop` teardown.
@@ -141,6 +62,7 @@ pub struct VulkanRuntimeHost {
     scheduler: Option<QueueScheduler>,
     submitter: Option<Arc<LiveVulkanSubmitter>>,
     descriptor_mgr: Option<Arc<BridgeDescriptorManager>>,
+    sparse_bridge: Option<Arc<LiveSparseBridge>>,
     pso_hook: Option<Arc<BridgePipelineHook>>,
     detile_dispatcher: Option<Arc<BridgeDetileDispatcher>>,
     pub(crate) bcpack_helper: Option<Arc<GpuBcpackHelper>>,
@@ -211,13 +133,13 @@ impl VulkanRuntimeHost {
         };
         let device = Arc::new(VulkanDevice::new(Arc::clone(&instance), &dev_cfg)?);
 
-        // Capability-driven memory & arena strategies (zero vendor IDs).
-        let memory_strategy =
-            select_backing_kind(device.vulkan_memory_facts(), config.forced_memory_strategy)?;
-        let arena_kind = select_arena_kind(&device.arena_capabilities(), None)?;
-
+        let max_frames = config.max_frames.max(64);
+        let piece_hash_lru_cap_bytes = max_frames
+            .saturating_mul(vk_memory::HASH_TABLE_BYTES_PER_FRAME)
+            .max(vk_memory::DEFAULT_PIECE_HASH_LRU_CAP_BYTES);
         let addr_cfg = AddressSpaceConfig {
-            max_frames: config.max_frames.max(64),
+            max_frames,
+            piece_hash_lru_cap_bytes,
             snapshot_ring_bytes: config.snapshot_ring_bytes.max(64 * 1024),
             ..AddressSpaceConfig::default()
         };
@@ -296,6 +218,17 @@ impl VulkanRuntimeHost {
         let scheduler = QueueScheduler::spawn(Arc::clone(&device), sched_cfg)?;
         let sched_handle = scheduler.handle();
 
+        // Live unified-memory `SparseArena` + `BackingPool` + `GpuWriteBackQueue` (`MEM-01`..`MEM-03`).
+        let sparse_bridge = Arc::new(LiveSparseBridge::new(
+            Arc::clone(&device),
+            Arc::clone(&address_space),
+            sched_handle.clone(),
+            config.forced_memory_strategy,
+            config.forced_arena_strategy,
+        )?);
+        let memory_strategy = sparse_bridge.backing_kind();
+        let arena_kind = sparse_bridge.arena_kind();
+
         // Live command-IR replay & submission engine + Bindless Set 0 descriptor manager + GPU detiler.
         let submitter = Arc::new(LiveVulkanSubmitter::new(
             Arc::clone(&device),
@@ -304,6 +237,7 @@ impl VulkanRuntimeHost {
             sched_handle.clone(),
             Arc::clone(&submit_gate),
         )?);
+        submitter.attach_sparse_bridge(Arc::clone(&sparse_bridge), Arc::clone(&address_space));
         let descriptor_mgr = Arc::new(BridgeDescriptorManager::new(
             Arc::clone(&device),
             submitter.suballocator(),
@@ -311,6 +245,10 @@ impl VulkanRuntimeHost {
             bindless_cfg,
             Arc::downgrade(&submitter),
         )?);
+        submitter.attach_descriptor_resolver(
+            Arc::downgrade(&descriptor_mgr),
+            Arc::clone(&texture_registry),
+        );
         let detile_dispatcher = Arc::new(BridgeDetileDispatcher::new(
             Arc::clone(&device),
             config.detile_policy,
@@ -416,6 +354,7 @@ impl VulkanRuntimeHost {
             scheduler: Some(scheduler),
             submitter: Some(submitter),
             descriptor_mgr: Some(descriptor_mgr),
+            sparse_bridge: Some(sparse_bridge),
             pso_hook: Some(pso_hook),
             detile_dispatcher: Some(detile_dispatcher),
             bcpack_helper,
@@ -506,6 +445,23 @@ impl VulkanRuntimeHost {
     /// Returns the [`LiveVulkanSubmitter`].
     pub fn submitter(&self) -> &Arc<LiveVulkanSubmitter> {
         self.submitter.as_ref().expect("host live")
+    }
+
+    /// Returns the live unified-memory [`LiveSparseBridge`].
+    pub fn sparse_bridge(&self) -> &Arc<LiveSparseBridge> {
+        self.sparse_bridge.as_ref().expect("host live")
+    }
+
+    /// Returns the live sparse arena `heap_base` GPU device address (`0` if `ChunkTable`).
+    #[inline]
+    pub fn sparse_heap_base(&self) -> u64 {
+        self.sparse_bridge().heap_base()
+    }
+
+    /// Returns a live telemetry snapshot of the sparse arena, uploads, descriptor filter, and
+    /// GPU-to-CPU writeback queue.
+    pub fn sparse_stats(&self) -> SparseBridgeStats {
+        self.sparse_bridge().stats()
     }
 
     /// Returns the GPU Async-Compute / CPU fallback [`BridgeDetileDispatcher`].
@@ -762,6 +718,13 @@ impl Drop for VulkanRuntimeHost {
         if let Some(sub) = self.submitter.take() {
             sub.drain_and_destroy_pools();
             drop(sub);
+        }
+        // Destroy live `SparseArena` chunks, 32 MiB backing units, and staging/readback rings
+        // strictly AFTER `QueueScheduler` and `LiveVulkanSubmitter` are idle/destroyed and BEFORE
+        // `AddressSpace` and `VulkanDevice` drop!
+        if let Some(sb) = self.sparse_bridge.take() {
+            sb.destroy_resources();
+            drop(sb);
         }
         drop(self.detile_dispatcher.take());
         drop(self.bcpack_helper.take());

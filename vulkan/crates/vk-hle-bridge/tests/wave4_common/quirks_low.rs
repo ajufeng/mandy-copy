@@ -105,27 +105,30 @@ fn verify_quirk1_gpu_authored_bda_pointer_chasing(host: &VulkanRuntimeHost) {
         .create_host_bda_buffer(chunk1_dst_id, 256, GpuVa(0x2103_0000))
         .expect("chunk1 dst");
 
+    let sva = |bda: u64| host.submitter().shader_va_for_bda(bda);
     // `rdna2_author_bda_table_kernel` uses 32-bit `v_add_nc_u32_e32` without carry into `v3`;
     // assert no low-32 wrap across the 256-byte target window!
     for dst in [&single_dst, &chunk0_dst, &chunk1_dst] {
+        let va = sva(dst.device_address);
         assert!(
-            ((dst.device_address & 0xFFFF_FFFF) + 256) <= 0x1_0000_0000,
-            "target BDA {:#x} straddles 4 GiB low-word boundary",
-            dst.device_address
+            ((va & 0xFFFF_FFFF) + 256) <= 0x1_0000_0000,
+            "target shader VA {va:#x} straddles 4 GiB low-word boundary"
         );
     }
 
     // 1A: Single-buffer GPU-authored BDA pointer chasing.
+    let ptr_tbl_va = sva(ptr_tbl.device_address);
+    let single_dst_va = sva(single_dst.device_address);
     let mut rec = CommandRecorder::new(CommandListType::Direct);
     rec.set_compute_pipeline(author_pso).unwrap();
     rec.set_root_data(
         PipelineBindPoint::Compute,
         0,
         &[
-            ptr_tbl.device_address as u32,
-            (ptr_tbl.device_address >> 32) as u32,
-            single_dst.device_address as u32,
-            (single_dst.device_address >> 32) as u32,
+            ptr_tbl_va as u32,
+            (ptr_tbl_va >> 32) as u32,
+            single_dst_va as u32,
+            (single_dst_va >> 32) as u32,
         ],
     )
     .unwrap();
@@ -137,8 +140,8 @@ fn verify_quirk1_gpu_authored_bda_pointer_chasing(host: &VulkanRuntimeHost) {
         PipelineBindPoint::Compute,
         0,
         &[
-            ptr_tbl.device_address as u32,
-            (ptr_tbl.device_address >> 32) as u32,
+            ptr_tbl_va as u32,
+            (ptr_tbl_va >> 32) as u32,
             magic_single,
         ],
     )
@@ -171,16 +174,20 @@ fn verify_quirk1_gpu_authored_bda_pointer_chasing(host: &VulkanRuntimeHost) {
         .create_host_bda_buffer(chunk1_ptrs_id, 512, GpuVa(0x2105_0000))
         .expect("c1 ptrs");
 
+    let c0_ptrs_va = sva(c0_ptrs.device_address);
+    let c1_ptrs_va = sva(c1_ptrs.device_address);
+    let chunk0_dst_va = sva(chunk0_dst.device_address);
+    let chunk1_dst_va = sva(chunk1_dst.device_address);
     let mut rec2 = CommandRecorder::new(CommandListType::Direct);
     rec2.set_compute_pipeline(author_pso).unwrap();
     rec2.set_root_data(
         PipelineBindPoint::Compute,
         0,
         &[
-            c0_ptrs.device_address as u32,
-            (c0_ptrs.device_address >> 32) as u32,
-            chunk0_dst.device_address as u32,
-            (chunk0_dst.device_address >> 32) as u32,
+            c0_ptrs_va as u32,
+            (c0_ptrs_va >> 32) as u32,
+            chunk0_dst_va as u32,
+            (chunk0_dst_va >> 32) as u32,
         ],
     )
     .unwrap();
@@ -189,10 +196,10 @@ fn verify_quirk1_gpu_authored_bda_pointer_chasing(host: &VulkanRuntimeHost) {
         PipelineBindPoint::Compute,
         0,
         &[
-            c1_ptrs.device_address as u32,
-            (c1_ptrs.device_address >> 32) as u32,
-            chunk1_dst.device_address as u32,
-            (chunk1_dst.device_address >> 32) as u32,
+            c1_ptrs_va as u32,
+            (c1_ptrs_va >> 32) as u32,
+            chunk1_dst_va as u32,
+            (chunk1_dst_va >> 32) as u32,
         ],
     )
     .unwrap();
@@ -213,8 +220,8 @@ fn verify_quirk1_gpu_authored_bda_pointer_chasing(host: &VulkanRuntimeHost) {
         PipelineBindPoint::Compute,
         0,
         &[
-            ptr_tbl.device_address as u32,
-            (ptr_tbl.device_address >> 32) as u32,
+            ptr_tbl_va as u32,
+            (ptr_tbl_va >> 32) as u32,
             magic_split,
         ],
     )
@@ -350,16 +357,21 @@ fn verify_quirk2_dual_home_plain_data_and_filtered_tsharp(host: &VulkanRuntimeHo
             CompilePriority::Foreground,
         )
         .expect("compile copy kernel");
+    let sva = |bda: u64| host.submitter().shader_va_for_bda(bda);
+    let raw_va = sva(raw_b.device_address);
+    let raw_rb_va = sva(raw_rb_b.device_address);
+    let filt_va = sva(filt_b.device_address);
+    let filt_rb_va = sva(filt_rb_b.device_address);
     let mut rec = CommandRecorder::new(CommandListType::Direct);
     rec.set_compute_pipeline(copy_pso).unwrap();
     rec.set_root_data(
         PipelineBindPoint::Compute,
         0,
         &[
-            raw_b.device_address as u32,
-            (raw_b.device_address >> 32) as u32,
-            raw_rb_b.device_address as u32,
-            (raw_rb_b.device_address >> 32) as u32,
+            raw_va as u32,
+            (raw_va >> 32) as u32,
+            raw_rb_va as u32,
+            (raw_rb_va >> 32) as u32,
         ],
     )
     .unwrap();
@@ -368,10 +380,10 @@ fn verify_quirk2_dual_home_plain_data_and_filtered_tsharp(host: &VulkanRuntimeHo
         PipelineBindPoint::Compute,
         0,
         &[
-            filt_b.device_address as u32,
-            (filt_b.device_address >> 32) as u32,
-            filt_rb_b.device_address as u32,
-            (filt_rb_b.device_address >> 32) as u32,
+            filt_va as u32,
+            (filt_va >> 32) as u32,
+            filt_rb_va as u32,
+            (filt_rb_va >> 32) as u32,
         ],
     )
     .unwrap();
@@ -554,14 +566,11 @@ fn verify_quirk4_freed_physical_page_reuse_aba(host: &VulkanRuntimeHost) {
         .expect("compile q4 store");
     let mut rec = CommandRecorder::new(CommandListType::Direct);
     rec.set_compute_pipeline(store_pso).unwrap();
+    let b_va = host.submitter().shader_va_for_bda(b_bind.device_address);
     rec.set_root_data(
         PipelineBindPoint::Compute,
         0,
-        &[
-            b_bind.device_address as u32,
-            (b_bind.device_address >> 32) as u32,
-            0x4444_0000u32,
-        ],
+        &[b_va as u32, (b_va >> 32) as u32, 0x4444_0000u32],
     )
     .unwrap();
     rec.dispatch(1, 1, 1).unwrap();

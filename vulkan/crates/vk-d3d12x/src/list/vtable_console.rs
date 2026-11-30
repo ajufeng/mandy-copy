@@ -1,9 +1,9 @@
 //! Console-extended `extern "win64"` `ListX` vtable entrypoints (shifted slots `59+` / `61+`
 //! and newer-only slots `142`, `146`, `148`) plus declarative `const` dual-era vtables.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use vk_cmd_ir::{GpuVa, ValueSize};
+use vk_cmd_ir::{
+    CommandSignatureId, ExecuteIndirectDesc, GpuVa, IndirectCommandKind, SliceRef, ValueSize,
+};
 
 use crate::abi::{ConsoleAbiEra, VtableBuilder, list_slots};
 use crate::com::VtableSlot;
@@ -220,11 +220,10 @@ unsafe extern "win64" fn list_dispatch_mesh(this: *mut ListXObject, x: u32, y: u
     });
 }
 
-/// Slot 100 (Older 98): Retail Xbox `DispatchMeshX(this, x, flags, indirect, payload)`
-/// (`leonida-gpu/src/list.rs:2285-2299`).
+/// Slot 100 (Older 98): Retail Xbox `DispatchMeshX(this, x, flags, indirect, payload)`.
 ///
-/// Direct calls (`indirect == 0`) dispatch `(x, 1, 1)`; indirect calls (`indirect != 0`) log
-/// once and return cleanly without reading a bogus `(y, z)`.
+/// Direct calls (`indirect == 0`) dispatch `(x, 1, 1)`; indirect calls (`indirect != 0`) lower to
+/// an `ExecuteIndirect` `DispatchMesh` command reading `(x, y, z)` (`12` bytes) from `GpuVa(indirect)`.
 unsafe extern "win64" fn list_dispatch_mesh_x(
     this: *mut ListXObject,
     x: u32,
@@ -238,13 +237,17 @@ unsafe extern "win64" fn list_dispatch_mesh_x(
             return;
         };
         if indirect != 0 {
-            static LOGGED_INDIRECT_MESH_X: AtomicBool = AtomicBool::new(false);
-            if !LOGGED_INDIRECT_MESH_X.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    indirect = format_args!("{indirect:#x}"),
-                    "DispatchMeshX indirect form is not yet implemented; skipping"
-                );
-            }
+            let desc = ExecuteIndirectDesc {
+                signature: CommandSignatureId(0),
+                kind: IndirectCommandKind::DispatchMesh,
+                max_command_count: 1,
+                arg_buffer_va: GpuVa(indirect),
+                arg_stride_bytes: 12,
+                draw_arg_offset_bytes: 0,
+                count_buffer_va: None,
+                root_args: SliceRef::EMPTY,
+            };
+            let _ = obj.inner.recorder.lock().execute_indirect(desc, &[]);
             return;
         }
         let _ = obj.inner.recorder.lock().dispatch_mesh(x, 1, 1);
@@ -351,8 +354,8 @@ const fn build_list_vtable(era: ConsoleAbiEra) -> ListVtable {
         .with_slot(list_slots::RESOLVE_QUERY_DATA, list_resolve_query_data as VtableSlot)
         .with_slot(list_slots::EXECUTE_BUNDLE, list_execute_bundle as VtableSlot)
         .with_slot(list_slots::SET_DESCRIPTOR_HEAPS, list_set_descriptor_heaps as VtableSlot)
-        .with_slot(list_slots::SET_COMPUTE_ROOT_SIGNATURE, list_set_root_signature as VtableSlot)
-        .with_slot(list_slots::SET_GRAPHICS_ROOT_SIGNATURE, list_set_root_signature as VtableSlot)
+        .with_slot(list_slots::SET_COMPUTE_ROOT_SIGNATURE, list_set_root_signature::<true> as VtableSlot)
+        .with_slot(list_slots::SET_GRAPHICS_ROOT_SIGNATURE, list_set_root_signature::<false> as VtableSlot)
         .with_slot(list_slots::SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, list_set_root_table::<true> as VtableSlot)
         .with_slot(list_slots::SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, list_set_root_table::<false> as VtableSlot)
         .with_slot(list_slots::SET_COMPUTE_ROOT_32BIT_CONSTANT, list_set_root_32bit_constant::<true> as VtableSlot)

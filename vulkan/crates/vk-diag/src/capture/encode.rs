@@ -181,6 +181,16 @@ pub(crate) fn encode_command(
         }
         Command::SetGraphicsPipeline { pso } => CapturedCommand::SetGraphicsPipeline { pso: pso.0 },
         Command::SetComputePipeline { pso } => CapturedCommand::SetComputePipeline { pso: pso.0 },
+        Command::SetGraphicsRootSignature { root_sig } => {
+            CapturedCommand::SetGraphicsRootSignature {
+                root_sig: root_sig.0,
+            }
+        }
+        Command::SetComputeRootSignature { root_sig } => {
+            CapturedCommand::SetComputeRootSignature {
+                root_sig: root_sig.0,
+            }
+        }
         Command::SetSampleMask { quad_mask } => CapturedCommand::SetSampleMask { quad_mask },
         Command::SetDepthBounds { min, max } => CapturedCommand::SetDepthBounds {
             min: F32Bits::from_f32(min),

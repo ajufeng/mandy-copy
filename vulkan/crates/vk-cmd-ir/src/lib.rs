@@ -25,6 +25,7 @@ pub mod arena;
 pub mod bundle;
 pub mod cmd;
 pub mod copy_clip;
+pub mod recorded;
 pub mod segment;
 pub mod state;
 pub mod stream;
@@ -57,7 +58,7 @@ pub use types::{
     PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology, QueryHeapId, QueryKind,
     RaytracingAsKind, RaytracingGeometryInput, RenderTargetBinding, RenderTargetView,
     ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId, ResourceStates,
-    ScissorRect, TextureBox,
+    RootSignatureId, ScissorRect, TextureBox,
     TextureCopyLocation, TextureSubresourceFootprint, ValueSize, VertexBufferView, Viewport,
     WriteValueFlags, XdxrBoxFormat,
 };

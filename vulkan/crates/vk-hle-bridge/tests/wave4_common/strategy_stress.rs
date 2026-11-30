@@ -245,9 +245,9 @@ pub fn run_forced_strategy_matrix() {
                 CompilePriority::Foreground,
             )
             .expect("compile store lanes");
-        let sparse_src_bda = fixture.device_address + 256;
-        let sparse_copy_dst_bda = fixture.device_address + 512;
-        let sparse_store_dst_bda = fixture.device_address + 768;
+        let sparse_src_bda = host.submitter().shader_va_for_bda(fixture.device_address + 256);
+        let sparse_copy_dst_bda = host.submitter().shader_va_for_bda(fixture.device_address + 512);
+        let sparse_store_dst_bda = host.submitter().shader_va_for_bda(fixture.device_address + 768);
         let magic_base: u32 = 0x5A5A_0000;
 
         let mut rec = CommandRecorder::new(CommandListType::Direct);

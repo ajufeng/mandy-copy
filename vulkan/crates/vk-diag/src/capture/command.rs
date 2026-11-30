@@ -47,6 +47,12 @@ pub enum CapturedCommand {
     SetComputePipeline {
         pso: u64,
     },
+    SetGraphicsRootSignature {
+        root_sig: u64,
+    },
+    SetComputeRootSignature {
+        root_sig: u64,
+    },
     SetSampleMask {
         quad_mask: u8,
     },

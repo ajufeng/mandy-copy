@@ -63,8 +63,9 @@ pub use device::descriptors::decode_console_sampler_desc;
 pub use device::descriptor_heap::XMEM_DESCRIPTOR_HEAP_ATTRIBUTES;
 pub use device::resources::XMEM_COMMITTED_RESOURCE_ATTRIBUTES;
 pub use device::{
-    ActiveDeviceRuntimeGuard, D3D12XboxCreateDevice, DEVICE_VTABLE, DeviceVtable, DeviceXInner,
-    DeviceXObject, create_device_x, install_active_runtime_device, install_active_runtime_state,
+    ActiveDeviceRuntimeGuard, D3D12XboxCreateDevice, DEVICE_VTABLE, DEVICE_VTABLE_NEWER,
+    DEVICE_VTABLE_OLDER, DeviceVtable, DeviceXInner, DeviceXObject, create_device_x,
+    device_vtable_for_era, install_active_runtime_device, install_active_runtime_state,
 };
 pub use hooks::{
     CommandReplayHook, DescriptorHook, DescriptorUpdate, GuestComputePsoRequest,

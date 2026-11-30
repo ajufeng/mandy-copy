@@ -4,22 +4,21 @@
 //! [`CommandRecorder::close`] produces an immutable `Arc<RecordedCommandList>` that can be
 //! executed multiple times concurrently, survives title release-after-enqueue, and is isolated from
 //! post-record caller mutations. Once all external `Arc` clones drop, [`CommandRecorder::reset`]
-//! reclaims the underlying `Arc<RecordedCommandList>` and its [`CommandArena`] slabs in place
+//! reclaims the underlying `Arc<RecordedCommandList>` and its [`crate::arena::CommandArena`] slabs in place
 //! with **zero** heap allocations in steady state.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::allocator::{AllocatorStats, CommandAllocator};
-use crate::arena::{ArenaStats, CommandArena, DEFAULT_SLAB_BYTES};
+use crate::arena::DEFAULT_SLAB_BYTES;
 use crate::bundle::{descriptor_heaps_compatible, remap_bundle_command};
 use crate::cmd::{Command, FULL_QUAD_SAMPLE_MASK, quad_pixels};
 use crate::copy_clip::{CopyClipResult, clip_texture_copy_to_dest};
-use crate::segment::{Segment, SegmentSplitter};
-use crate::state::{StateSnapshot, TrackedState};
+pub use crate::recorded::{CommandListSnapshot, RecordedCommandList};
+use crate::segment::SegmentSplitter;
+use crate::state::TrackedState;
 use crate::types::{
     BuildRaytracingAsDesc, ClearDepthStencilDesc, ClearDepthStencilFlags, ClearRenderTargetDesc,
     ClearUavFloatDesc, ClearUavUintDesc, CommandListType, CompareOp, CopyTextureRegionDesc,
@@ -27,15 +26,9 @@ use crate::types::{
     DiscardResourceDesc, ExecuteIndirectDesc, GpuVa, IndexBufferView, IndirectRootArg,
     PipelineBindPoint, PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology,
     QueryHeapId, QueryKind, RaytracingGeometryInput, RenderTargetBinding, RenderTargetView,
-    ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId, ScissorRect,
-    TextureCopyLocation, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
+    ResolveQueryDesc, ResolveSubresourceDesc, ResourceBarrier, ResourceId, RootSignatureId,
+    ScissorRect, TextureCopyLocation, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
 };
-
-static NEXT_RECORDING_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn next_recording_gen() -> u64 {
-    NEXT_RECORDING_GEN.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Errors returned by command list recording, closing, resetting, or bundle execution.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -60,105 +53,6 @@ pub enum IrError {
     InvalidBundlePayload,
     #[error("command allocator still has {in_flight} in-flight recorded command list(s)")]
     AllocatorBusy { in_flight: usize },
-}
-
-/// Immutable, thread-safe snapshot of a recorded Xbox D3D12-X command list.
-///
-/// Returned inside `Arc<RecordedCommandList>` from [`CommandRecorder::close`]. May be executed
-/// multiple times without re-recording and safely outlives its originating [`CommandRecorder`].
-#[derive(Debug)]
-pub struct RecordedCommandList {
-    list_type: CommandListType,
-    generation: u64,
-    arena: CommandArena,
-    commands: Vec<Command>,
-    segments: SmallVec<[Segment; 2]>,
-    final_state: Option<StateSnapshot>,
-}
-
-/// Alias emphasizing immutable snapshot semantics at submission boundaries.
-pub type CommandListSnapshot = RecordedCommandList;
-
-impl RecordedCommandList {
-    pub(crate) fn with_slab_bytes(list_type: CommandListType, slab_bytes: usize) -> Self {
-        Self {
-            list_type,
-            generation: next_recording_gen(),
-            arena: CommandArena::with_slab_bytes(slab_bytes),
-            commands: Vec::new(),
-            segments: SmallVec::new(),
-            final_state: None,
-        }
-    }
-
-    pub(crate) fn clear_retaining_capacity(&mut self, list_type: CommandListType) {
-        self.list_type = list_type;
-        self.generation = next_recording_gen();
-        self.arena.reset();
-        self.commands.clear();
-        self.segments.clear();
-        self.final_state = None;
-    }
-
-    /// Returns the D3D12-X command list type (`Direct`, `Bundle`, `Compute`, or `Copy`).
-    #[inline]
-    pub const fn list_type(&self) -> CommandListType {
-        self.list_type
-    }
-
-    /// Returns `true` if this snapshot was recorded as a `Bundle`.
-    #[inline]
-    pub const fn is_bundle(&self) -> bool {
-        matches!(self.list_type, CommandListType::Bundle)
-    }
-
-    /// Returns the monotonic generation ID assigned when this recording began.
-    #[inline]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Returns the arena storing all slice and out-of-line command payloads for this snapshot.
-    #[inline]
-    pub fn arena(&self) -> &CommandArena {
-        &self.arena
-    }
-
-    /// Returns the complete flat recorded command stream (including any `WaitValue` commands).
-    #[inline]
-    pub fn commands(&self) -> &[Command] {
-        &self.commands
-    }
-
-    /// Returns the executable segments partitioned at `WaitValue` boundaries.
-    #[inline]
-    pub fn segments(&self) -> &[Segment] {
-        &self.segments
-    }
-
-    /// Returns the command slice belonging to `segment`.
-    #[inline]
-    pub fn segment_commands(&self, segment: &Segment) -> &[Command] {
-        &self.commands[segment.command_range()]
-    }
-
-    /// Returns `true` if this list contains one or more `WaitValue` gates / mid-list splits.
-    #[inline]
-    pub fn has_wait_splits(&self) -> bool {
-        self.segments.len() > 1 || self.segments.first().is_some_and(|s| s.entry_wait.is_some())
-    }
-
-    /// Returns the state snapshot at the end of the recorded list.
-    #[inline]
-    pub fn final_state(&self) -> Option<&StateSnapshot> {
-        self.final_state.as_ref()
-    }
-
-    /// Returns payload arena capacity and slab-growth statistics.
-    #[inline]
-    pub fn arena_stats(&self) -> ArenaStats {
-        self.arena.stats()
-    }
 }
 
 /// Stateful Xbox D3D12-X command list recorder producing immutable `Arc<RecordedCommandList>`
@@ -389,6 +283,19 @@ impl CommandRecorder {
     /// Binds a compute PSO while preserving the tracked graphics quad sample mask.
     pub fn set_compute_pipeline(&mut self, pso: PipelineId) -> Result<(), IrError> {
         self.push_command(Command::SetComputePipeline { pso })
+    }
+
+    /// Binds a graphics root signature (`RootSignatureId(0)` clears the active binding).
+    pub fn set_graphics_root_signature(
+        &mut self,
+        root_sig: RootSignatureId,
+    ) -> Result<(), IrError> {
+        self.push_command(Command::SetGraphicsRootSignature { root_sig })
+    }
+
+    /// Binds a compute root signature (`RootSignatureId(0)` clears the active binding).
+    pub fn set_compute_root_signature(&mut self, root_sig: RootSignatureId) -> Result<(), IrError> {
+        self.push_command(Command::SetComputeRootSignature { root_sig })
     }
 
     /// Sets the 4-bit 2x2 quad pixel mask directly (masked to `0x0F`).

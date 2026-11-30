@@ -49,6 +49,12 @@ impl ReplayRecorder {
             // --- State-only commands ---
             Command::SetGraphicsPipeline { pso } => self.state.set_graphics_pipeline(pso),
             Command::SetComputePipeline { pso } => self.state.set_compute_pipeline(pso),
+            Command::SetGraphicsRootSignature { root_sig } => {
+                self.state.set_graphics_root_signature(root_sig);
+            }
+            Command::SetComputeRootSignature { root_sig } => {
+                self.state.set_compute_root_signature(root_sig);
+            }
             Command::SetSampleMask { quad_mask } => self.state.set_sample_mask(quad_mask),
             Command::SetDepthBounds { min, max } => self.state.set_depth_bounds(min, max),
             Command::SetBlendFactor { rgba } => self.state.set_blend_factor(rgba),

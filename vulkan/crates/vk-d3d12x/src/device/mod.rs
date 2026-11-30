@@ -184,8 +184,9 @@ impl Drop for DeviceXInner {
 /// Constructs a new standalone [`DeviceXObject`] wrapped in [`ComPtr`] for runtime or tests.
 pub fn create_device_x(config: DeviceRuntimeConfig) -> ComPtr<DeviceVtable, DeviceXInner> {
     let state = DeviceState::new(config);
+    let vtable = device_vtable_for_era(state.abi_era);
     let ptr = ComPtr::from_box(ComObject::new_boxed(
-        &DEVICE_VTABLE,
+        vtable,
         DeviceXInner::from_state(Arc::clone(&state), true),
     ));
     register_live_device_ptr(&ptr);
@@ -231,7 +232,8 @@ pub(crate) unsafe fn hand_out_device_from_state(
             }
         }
     }
-    let obj = ComObject::new_boxed(&DEVICE_VTABLE, DeviceXInner::from_state(state, false));
+    let vtable = device_vtable_for_era(state.abi_era);
+    let obj = ComObject::new_boxed(vtable, DeviceXInner::from_state(state, false));
     register_live_device_ptr(&obj);
     // SAFETY: Caller guarantees `riid` and `ppv_out` satisfy `hand_out_com`'s safety contract.
     unsafe { hand_out_com(obj, riid, ppv_out) }
@@ -464,8 +466,10 @@ unsafe extern "win64" fn dev_create_root_signature(
             return E_INVALIDARG;
         };
         let state = Arc::clone(&dev.inner.state);
+        let id = state.alloc_root_sig_id();
         let inner = RootSigXInner {
             device: state,
+            id,
             blob: blob_slice.to_vec(),
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
@@ -655,9 +659,21 @@ unsafe extern "win64" fn dev_create_command_signature(
     })
 }
 
-/// Static vtable for [`DeviceXObject`] (`ID3D12DeviceX`, 160 slots).
-pub static DEVICE_VTABLE: DeviceVtable =
-    VtableBuilder::<{ device_slots::TABLE_LEN }>::new_d3d12_object::<DeviceXInner>()
+/// Returns the static `DeviceX` vtable for `era`.
+#[inline]
+pub fn device_vtable_for_era(era: ConsoleAbiEra) -> &'static DeviceVtable {
+    match era {
+        ConsoleAbiEra::Newer => &DEVICE_VTABLE_NEWER,
+        ConsoleAbiEra::Older => &DEVICE_VTABLE_OLDER,
+    }
+}
+
+/// Declarative `const` builder generating both `Newer` and `Older` `DeviceX` vtables.
+///
+/// Slots `7..=108` are identical across `Older` and `Newer` console ABI eras; `Newer` adds
+/// `ID3D12Device10+` / 2022+ console tail slots (`127`, `132`, `133`).
+const fn build_device_vtable(era: ConsoleAbiEra) -> DeviceVtable {
+    let mut b = VtableBuilder::<{ device_slots::TABLE_LEN }>::new_d3d12_object::<DeviceXInner>()
         .with_slot(0, crate::dxgi::device_query_interface as VtableSlot)
         .with_slot(device_slots::GET_NODE_COUNT, dev_get_node_count as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_QUEUE, dev_create_command_queue as VtableSlot)
@@ -710,8 +726,19 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::GET_FRAME_STATISTICS_X, features::dev_get_frame_statistics_x as VtableSlot)
         .with_slot(device_slots::CREATE_PIPELINE_STATE_STREAM, pipelines::dev_create_pipeline_state_stream as VtableSlot)
         .with_slot(device_slots::CREATE_STATE_OBJECT, console_slots::dev_create_state_object as VtableSlot)
-        .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO_2, console_slots::dev_get_resource_allocation_info_2 as VtableSlot)
-        .with_slot(device_slots::CREATE_COMMITTED_RESOURCE_3, resources::dev_create_committed_resource_3 as VtableSlot)
-        .with_slot(device_slots::DEVICE_QUERY_X, console_slots::dev_query_x as VtableSlot)
-        .with_slot(device_slots::CREATE_PLACED_RESOURCE_AT_ADDRESS_X, resources::dev_create_placed_resource_at_address_x as VtableSlot)
-        .build();
+        .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO_2, console_slots::dev_get_resource_allocation_info_2 as VtableSlot);
+    if era.is_newer() {
+        b = b
+            .with_slot(device_slots::CREATE_COMMITTED_RESOURCE_3, resources::dev_create_committed_resource_3 as VtableSlot)
+            .with_slot(device_slots::DEVICE_QUERY_X, console_slots::dev_query_x as VtableSlot)
+            .with_slot(device_slots::CREATE_PLACED_RESOURCE_AT_ADDRESS_X, resources::dev_create_placed_resource_at_address_x as VtableSlot);
+    }
+    b.build()
+}
+
+/// Static `DeviceX` vtable for the newer Xbox Series ABI layout (`ID3D12DeviceX`, 160 slots).
+pub static DEVICE_VTABLE_NEWER: DeviceVtable = build_device_vtable(ConsoleAbiEra::Newer);
+/// Static `DeviceX` vtable for the older 2020-era Xbox ABI layout (omits newer-only tail slots).
+pub static DEVICE_VTABLE_OLDER: DeviceVtable = build_device_vtable(ConsoleAbiEra::Older);
+/// Default static vtable alias for [`DeviceXObject`] (`Newer` era).
+pub static DEVICE_VTABLE: DeviceVtable = build_device_vtable(ConsoleAbiEra::Newer);

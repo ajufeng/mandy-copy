@@ -151,6 +151,22 @@ impl WriteValueEngine {
                     let payload = &bytes8[..byte_len as usize];
                     // SAFETY: `buf` is live, `off` is 4-byte aligned, `payload.len()` is 4 or 8.
                     unsafe { raw.cmd_update_buffer(cmd, buf, off, payload) };
+                } else if resources.sparse_arena_contains(va)
+                    && !resources.is_sparse_range_bound(va, byte_len)
+                {
+                    // Per Vulkan §19.4.2 (`sparseResidencyBuffer`), writes touching any unbound
+                    // sparse page (including cross-page straddles) are discarded; skipping
+                    // `vkCmdUpdateBuffer` honors that contract without triggering driver CP-DMA faults.
+                    return Ok((
+                        RecordedWriteValue {
+                            va,
+                            value,
+                            size,
+                            flags,
+                            timestamp_slot: None,
+                        },
+                        false,
+                    ));
                 } else {
                     let bda = resources
                         .resolve_bda(va)
@@ -243,70 +259,76 @@ impl WriteValueEngine {
                 }
                 // Deliver timestamp into the target VA buffer when requested (`!va.is_null()`).
                 if !va.is_null() {
-                    let (buf, off, _, avail) = resources
-                        .resolve_va(va)
-                        .ok_or(ReplayError::UnresolvableVa(va))?;
-                    if avail < byte_len {
+                    if let Some((buf, off, _, avail)) = resources.resolve_va(va)
+                        && avail >= byte_len
+                    {
+                        let (q_flags, stride, align) = match size {
+                            ValueSize::U64 => (
+                                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                                8u64,
+                                8u64,
+                            ),
+                            ValueSize::U32 => (vk::QueryResultFlags::WAIT, 4u64, 4u64),
+                        };
+                        let pre = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                            )
+                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .dst_access_mask(
+                                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                            )];
+                        let post = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .dst_access_mask(
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                            )];
+                        let pre_dep = vk::DependencyInfo::default().memory_barriers(&pre);
+                        let post_dep = vk::DependencyInfo::default().memory_barriers(&post);
+                        // SAFETY: `cmd` is outside dynamic rendering and target buffer range is in-bounds.
+                        unsafe {
+                            raw.cmd_pipeline_barrier2(cmd, &pre_dep);
+                            if off.is_multiple_of(align) {
+                                raw.cmd_copy_query_pool_results(
+                                    cmd,
+                                    self.timestamp_pool,
+                                    slot,
+                                    1,
+                                    buf,
+                                    off,
+                                    stride,
+                                    q_flags,
+                                );
+                            } else {
+                                // Offset is not natively aligned for `vkCmdCopyQueryPoolResults`
+                                // (e.g. 4-byte aligned U64): copy from the host-visible readback ring.
+                                let region = [vk::BufferCopy {
+                                    src_offset: u64::from(slot) * 8,
+                                    dst_offset: off,
+                                    size: byte_len,
+                                }];
+                                raw.cmd_copy_buffer(
+                                    cmd,
+                                    self.timestamp_readback.raw(),
+                                    buf,
+                                    &region,
+                                );
+                            }
+                            raw.cmd_pipeline_barrier2(cmd, &post_dep);
+                        }
+                    } else if resources.sparse_arena_contains(va)
+                        && !resources.is_sparse_range_bound(va, byte_len)
+                    {
+                        // Unbound sparse page (or bound -> unbound page straddle): discard per §19.4.2.
+                    } else if let Some((_, _, _, avail)) = resources.resolve_va(va) {
                         return Err(ReplayError::InvalidArgument(format!(
                             "WriteValue GpuTimestamp VA {va:?} has only {avail} bytes, need {byte_len}"
                         )));
-                    }
-                    let (q_flags, stride, align) = match size {
-                        ValueSize::U64 => (
-                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                            8u64,
-                            8u64,
-                        ),
-                        ValueSize::U32 => (vk::QueryResultFlags::WAIT, 4u64, 4u64),
-                    };
-                    let pre = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        )
-                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .dst_access_mask(
-                            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
-                        )];
-                    let post = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .dst_access_mask(
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        )];
-                    let pre_dep = vk::DependencyInfo::default().memory_barriers(&pre);
-                    let post_dep = vk::DependencyInfo::default().memory_barriers(&post);
-                    // SAFETY: `cmd` is outside dynamic rendering and target buffer range is in-bounds.
-                    unsafe {
-                        raw.cmd_pipeline_barrier2(cmd, &pre_dep);
-                        if off.is_multiple_of(align) {
-                            raw.cmd_copy_query_pool_results(
-                                cmd,
-                                self.timestamp_pool,
-                                slot,
-                                1,
-                                buf,
-                                off,
-                                stride,
-                                q_flags,
-                            );
-                        } else {
-                            // Offset is not natively aligned for `vkCmdCopyQueryPoolResults`
-                            // (e.g. 4-byte aligned U64): copy from the host-visible readback ring.
-                            let region = [vk::BufferCopy {
-                                src_offset: u64::from(slot) * 8,
-                                dst_offset: off,
-                                size: byte_len,
-                            }];
-                            raw.cmd_copy_buffer(
-                                cmd,
-                                self.timestamp_readback.raw(),
-                                buf,
-                                &region,
-                            );
-                        }
-                        raw.cmd_pipeline_barrier2(cmd, &post_dep);
+                    } else {
+                        return Err(ReplayError::UnresolvableVa(va));
                     }
                 }
                 Ok((

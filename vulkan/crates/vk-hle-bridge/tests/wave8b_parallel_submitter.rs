@@ -107,8 +107,9 @@ fn concurrent_direct_async_compute_async_copy_recording_exact_readback_zero_vvl(
         let mut rec = CommandRecorder::new(CommandListType::Compute);
         rec.set_compute_pipeline(compute_pso_id)
             .expect("record set_compute_pipeline");
-        let lo = compute_out.device_address as u32;
-        let hi = (compute_out.device_address >> 32) as u32;
+        let va = submitter.shader_va_for_bda(compute_out.device_address);
+        let lo = va as u32;
+        let hi = (va >> 32) as u32;
         rec.set_root_data(PipelineBindPoint::Compute, 0, &[lo, hi, 0x1337])
             .expect("record set_root_data");
         rec.dispatch(1, 1, 1).expect("record dispatch");

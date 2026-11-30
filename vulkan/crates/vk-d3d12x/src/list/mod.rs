@@ -16,8 +16,8 @@ use vk_cmd_ir::{
     CommandListType, CommandRecorder, CompareOp, DepthStencilView, DescriptorHeapBinding,
     DescriptorHeapsBinding, ExecuteIndirectDesc, GpuVa, IndexBufferView, IndexFormat,
     PipelineBindPoint, PipelineId, PipelineSyncFlags, PredicationOp, PrimitiveTopology,
-    QueryHeapId, QueryKind, RecordedCommandList, RenderTargetView, ResolveQueryDesc, ScissorRect,
-    ValueSize, VertexBufferView, Viewport, WriteValueFlags,
+    QueryHeapId, QueryKind, RecordedCommandList, RenderTargetView, ResolveQueryDesc,
+    RootSignatureId, ScissorRect, ValueSize, VertexBufferView, Viewport, WriteValueFlags,
 };
 
 use crate::abi::list_slots;
@@ -25,7 +25,7 @@ use crate::com::{ComClass, ComObject, ComPtr, RawVtable};
 use crate::ffi::{checked_ref, checked_slice};
 use crate::objects::{
     AllocatorVtable, AllocatorXInner, AllocatorXObject, CmdSigXObject, HeapXObject, PsoXObject,
-    QueryHeapXObject, ResourceXObject, UploadSlabPool,
+    QueryHeapXObject, ResourceXObject, RootSigXObject, UploadSlabPool,
 };
 use crate::state::DeviceState;
 use crate::types::{
@@ -125,6 +125,10 @@ pub struct ListXInner {
     /// Bound compute PSO local workgroup size `[x, y, z]` used by `DispatchX` when
     /// [`DISPATCH_X_FLAG_THREAD_DIMENSIONS`] (`0x20`) is set (defaults to `[1, 1, 1]`).
     bound_compute_workgroup_size: Mutex<[u32; 3]>,
+    /// Currently bound graphics root signature (`SetGraphicsRootSignature`, slot 34).
+    bound_graphics_root_sig: Mutex<Option<RootSignatureId>>,
+    /// Currently bound compute root signature (`SetComputeRootSignature`, slot 33).
+    bound_compute_root_sig: Mutex<Option<RootSignatureId>>,
 }
 
 // Compile-time assertions verifying EVERY measured Xbox console inline header offset!
@@ -211,7 +215,21 @@ impl ListXInner {
             fallback_uploads: Mutex::new(UploadSlabPool::default()),
             retired_fallback_uploads: Mutex::new(Vec::new()),
             bound_compute_workgroup_size: Mutex::new([1, 1, 1]),
+            bound_graphics_root_sig: Mutex::new(None),
+            bound_compute_root_sig: Mutex::new(None),
         })
+    }
+
+    /// Returns the currently bound graphics root signature ID, if any.
+    #[inline]
+    pub fn bound_graphics_root_signature(&self) -> Option<RootSignatureId> {
+        *self.bound_graphics_root_sig.lock()
+    }
+
+    /// Returns the currently bound compute root signature ID, if any.
+    #[inline]
+    pub fn bound_compute_root_signature(&self) -> Option<RootSignatureId> {
+        *self.bound_compute_root_sig.lock()
     }
 
     /// Updates the tracked bound compute workgroup size (sanitizing zero lanes to `1`).
@@ -313,6 +331,8 @@ impl ListXInner {
         }
         *self.active_allocator.lock() = new_alloc;
         self.set_compute_workgroup_size(next_compute_wg);
+        *self.bound_graphics_root_sig.lock() = None;
+        *self.bound_compute_root_sig.lock() = None;
         S_OK
     }
 
@@ -329,6 +349,10 @@ impl ListXInner {
         let _ = rec.set_blend_factor([0.0; 4]);
         let _ = rec.set_stencil_ref(0);
         let _ = rec.set_depth_bounds(0.0, 1.0);
+        let _ = rec.set_graphics_root_signature(RootSignatureId(0));
+        let _ = rec.set_compute_root_signature(RootSignatureId(0));
+        *self.bound_graphics_root_sig.lock() = None;
+        *self.bound_compute_root_sig.lock() = None;
         self.set_compute_workgroup_size([1, 1, 1]);
         // SAFETY: Validated for non-null and alignment.
         if let Some(p) = unsafe { checked_ref(pso) } {
@@ -393,6 +417,31 @@ impl ListXInner {
             (x, y, z)
         };
         let _ = self.recorder.lock().dispatch(gx, gy, gz);
+    }
+
+    /// Records `SetComputeRootSignature` (slot 33) or `SetGraphicsRootSignature` (slot 34).
+    pub(crate) fn record_set_root_signature(&self, is_compute: bool, root_sig: *mut RootSigXObject) {
+        let id = if root_sig.is_null() {
+            None
+        } else {
+            // SAFETY: Validated for non-null and alignment.
+            let Some(rs) = (unsafe { checked_ref(root_sig) }) else {
+                return;
+            };
+            Some(rs.inner.id)
+        };
+        let raw_id = id.unwrap_or(RootSignatureId(0));
+        let mut rec = self.recorder.lock();
+        if !rec.is_open() {
+            return;
+        }
+        if is_compute {
+            *self.bound_compute_root_sig.lock() = id;
+            let _ = rec.set_compute_root_signature(raw_id);
+        } else {
+            *self.bound_graphics_root_sig.lock() = id;
+            let _ = rec.set_graphics_root_signature(raw_id);
+        }
     }
 
     /// Records `SetDescriptorHeaps` (slot 32).
@@ -720,12 +769,7 @@ impl ListXInner {
 /// Converts a `D3d12Rect` to `vk_cmd_ir::ScissorRect`.
 #[inline]
 pub fn convert_rect(r: &D3d12Rect) -> ScissorRect {
-    ScissorRect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    }
+    ScissorRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
 fn decode_query_kind(raw: u32) -> QueryKind {

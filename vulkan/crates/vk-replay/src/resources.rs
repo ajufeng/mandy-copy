@@ -3,8 +3,11 @@
 //! Decouples `vk-replay` cleanly from COM/Win32 types so both `vk-d3d12x` and headless VVL tests
 //! can register Vulkan buffers, images, views, pipelines, and query pools.
 
+use std::sync::Arc;
+
 use ash::vk;
-use rustc_hash::FxHashMap;
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vk_backend::UnifiedPipelineLayout;
 use vk_cmd_ir::{GpuVa, PipelineId, QueryHeapId, QueryKind, ResourceId};
 use vk_pipelines::CompiledPipeline;
@@ -529,6 +532,12 @@ pub struct ReplayResourceTable {
     va_buffers: Vec<(ResourceId, ReplayBufferBinding)>,
     /// Optional single sparse BDA arena (`heap_base` added to guest VA).
     sparse_arena: Option<ReplayBufferBinding>,
+    /// Multi-chunk sparse BDA arena buffers (for `ChunkedCaptureReplayArena` / `ChunkTableArena`).
+    sparse_arena_chunks: Vec<ReplayBufferBinding>,
+    /// Shared set of 64 KiB page-aligned guest VAs currently bound via `vkQueueBindSparse`.
+    /// When `Some`, transfer/query commands skip unbound sparse pages so drivers whose CP DMA
+    /// engine does not honor PRT discard on `vkCmdUpdateBuffer` cannot hang.
+    bound_sparse_pages: Option<Arc<RwLock<FxHashSet<u64>>>>,
     images: FxHashMap<ResourceId, ReplayImageBinding>,
     views: FxHashMap<AttachmentViewKey, ReplayImageView>,
     /// Default view fallback keyed only by `ResourceId` (for mip 0 / slice 0 convenience).
@@ -558,6 +567,48 @@ impl ReplayResourceTable {
     pub fn set_sparse_arena(&mut self, binding: ReplayBufferBinding) {
         self.heap_base = binding.device_address;
         self.sparse_arena = Some(binding);
+        self.sparse_arena_chunks.clear();
+    }
+
+    /// Registers a multi-chunk sparse BDA arena with contiguous `heap_base`.
+    pub fn set_sparse_arena_chunks(&mut self, heap_base: u64, chunks: Vec<ReplayBufferBinding>) {
+        self.heap_base = heap_base;
+        self.sparse_arena = None;
+        self.sparse_arena_chunks = chunks;
+    }
+
+    /// Installs the live bound-page set updated by `LiveSparseBridge` after `vkQueueBindSparse`.
+    pub fn set_bound_sparse_pages(&mut self, pages: Arc<RwLock<FxHashSet<u64>>>) {
+        self.bound_sparse_pages = Some(pages);
+    }
+
+    /// Returns `true` if `va` falls within the configured sparse arena aperture.
+    pub fn sparse_arena_contains(&self, va: GpuVa) -> bool {
+        !va.is_null()
+            && (self.sparse_arena.is_some_and(|a| va.0 < a.size)
+                || self.sparse_arena_chunks.iter().any(|c| match_buffer_binding(c, va, true).is_some()))
+    }
+
+    /// Returns `true` if `va`'s 64 KiB page is bound in the live sparse arena (or untracked).
+    #[inline]
+    pub fn is_sparse_va_bound(&self, va: GpuVa) -> bool {
+        self.is_sparse_range_bound(va, 1)
+    }
+
+    /// Returns `true` if every 64 KiB page touched by `[va, va + byte_len)` is bound in the live
+    /// sparse arena (or if no live bound-page tracker is installed).
+    pub fn is_sparse_range_bound(&self, va: GpuVa, byte_len: u64) -> bool {
+        let Some(pages) = &self.bound_sparse_pages else { return true };
+        if byte_len == 0 { return true; }
+        let Some(last) = va.0.checked_add(byte_len - 1) else { return false };
+        let mask = !(vk_memory::PAGE_SIZE - 1);
+        let guard = pages.read();
+        let (mut p, end_p) = (va.0 & mask, last & mask);
+        loop {
+            if !guard.contains(&p) { return false; }
+            if p == end_p { return true; }
+            p = p.saturating_add(vk_memory::PAGE_SIZE);
+        }
     }
 
     /// Registers a buffer resource and indexes its guest VA range (keyed by `ResourceId` so
@@ -678,105 +729,65 @@ impl ReplayResourceTable {
 
     /// Resolves a guest GPU VA to `(vk::Buffer, byte_offset, device_address, remaining_bytes)`.
     pub fn resolve_va(&self, va: GpuVa) -> Option<(vk::Buffer, u64, u64, u64)> {
-        if va.is_null() {
-            return None;
-        }
+        if va.is_null() { return None; }
         for (_, b) in &self.va_buffers {
-            let start = b.guest_va.0;
-            if !b.guest_va.is_null()
-                && let Some(end) = start.checked_add(b.size)
-                && va.0 >= start
-                && va.0 < end
-            {
-                let rel = va.0 - start;
-                return Some((
-                    b.buffer,
-                    b.offset + rel,
-                    b.device_address + rel,
-                    b.size - rel,
-                ));
-            }
-            // Also allow direct device-address matching (when caller passes live BDA as GpuVa).
-            if b.device_address != 0
-                && let Some(end) = b.device_address.checked_add(b.size)
-                && va.0 >= b.device_address
-                && va.0 < end
-            {
-                let rel = va.0 - b.device_address;
-                return Some((
-                    b.buffer,
-                    b.offset + rel,
-                    b.device_address + rel,
-                    b.size - rel,
-                ));
-            }
+            if let Some(hit) = match_buffer_binding(b, va, false) { return Some(hit); }
         }
-        if let Some(arena) = self.sparse_arena
-            && va.0 < arena.size
-        {
-            return Some((
-                arena.buffer,
-                arena.offset + va.0,
-                arena.device_address + va.0,
-                arena.size - va.0,
-            ));
+        if !self.is_sparse_va_bound(va) { return None; }
+        let hit = if let Some(arena) = self.sparse_arena && va.0 < arena.size {
+            Some((arena.buffer, arena.offset + va.0, arena.device_address + va.0, arena.size - va.0))
+        } else {
+            self.sparse_arena_chunks.iter().find_map(|c| match_buffer_binding(c, va, true))
+        };
+        let (buf, off, bda, mut avail) = hit?;
+        if let Some(pages) = &self.bound_sparse_pages {
+            let guard = pages.read();
+            let page_sz = vk_memory::PAGE_SIZE;
+            let mut next_p = (va.0 & !(page_sz - 1)).saturating_add(page_sz);
+            let mut bound_avail = next_p.saturating_sub(va.0);
+            while bound_avail < avail && guard.contains(&next_p) {
+                next_p = next_p.saturating_add(page_sz);
+                bound_avail = bound_avail.saturating_add(page_sz);
+            }
+            avail = avail.min(bound_avail);
         }
-        None
+        Some((buf, off, bda, avail))
     }
 
-    /// Resolves a guest GPU VA directly to its 64-bit Vulkan `VkDeviceAddress` (falling back to
-    /// `heap_base + va` if an arena base is configured).
+    /// Resolves a guest GPU VA directly to its 64-bit Vulkan `VkDeviceAddress`.
     pub fn resolve_bda(&self, va: GpuVa) -> Option<u64> {
-        if va.is_null() {
-            return None;
-        }
-        if let Some((_, _, bda, _)) = self.resolve_va(va) {
-            return Some(bda);
-        }
-        if self.heap_base != 0 {
-            return self.heap_base.checked_add(va.0);
-        }
-        None
+        if va.is_null() { return None; }
+        if let Some((_, _, bda, _)) = self.resolve_va(va) { return Some(bda); }
+        (self.heap_base != 0 && self.is_sparse_va_bound(va))
+            .then(|| self.heap_base.checked_add(va.0))
+            .flatten()
     }
+}
+
+#[inline]
+fn match_buffer_binding(
+    b: &ReplayBufferBinding,
+    va: GpuVa,
+    allow_zero_guest_va: bool,
+) -> Option<(vk::Buffer, u64, u64, u64)> {
+    let start = b.guest_va.0;
+    if (allow_zero_guest_va || !b.guest_va.is_null())
+        && let Some(end) = start.checked_add(b.size)
+        && va.0 >= start && va.0 < end
+    {
+        let rel = va.0 - start;
+        return Some((b.buffer, b.offset + rel, b.device_address + rel, b.size - rel));
+    }
+    if b.device_address != 0
+        && let Some(end) = b.device_address.checked_add(b.size)
+        && va.0 >= b.device_address && va.0 < end
+    {
+        let rel = va.0 - b.device_address;
+        return Some((b.buffer, b.offset + rel, b.device_address + rel, b.size - rel));
+    }
+    None
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ash::vk::Handle;
-
-    #[test]
-    fn layout_overlay_ignores_recreated_image_under_same_resource_id() {
-        let id = ResourceId(42);
-        let mk = |raw| ReplayImageBinding {
-            image: vk::Image::from_raw(raw),
-            format: vk::Format::R8G8B8A8_UNORM,
-            dxgi_format: 28,
-            aspects: vk::ImageAspectFlags::COLOR,
-            extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
-            mip_levels: 1,
-            array_layers: 1,
-            samples: vk::SampleCountFlags::TYPE_1,
-            is_volume: false,
-            simultaneous_access: false,
-            sampled_in_general: false,
-            presentable: false,
-        };
-        let mut table = ReplayResourceTable::new(false);
-        table.insert_image(id, mk(0x1001), vk::ImageLayout::UNDEFINED);
-        let mut overlay = ImageLayoutOverlay::new(false);
-        {
-            let mut acc = LayoutAccess::Overlay { base: &table, overlay: &mut overlay };
-            acc.set(id, 0, 0, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            assert_eq!(acc.get(id, 0, 0, vk::ImageAspectFlags::COLOR), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        }
-        table.remove_resource(id);
-        table.insert_image(id, mk(0x2002), vk::ImageLayout::UNDEFINED);
-        overlay.apply_to(&mut table);
-        assert_eq!(
-            table.layouts.get(id, 0, 0, vk::ImageAspectFlags::COLOR),
-            vk::ImageLayout::UNDEFINED,
-            "stale overlay from destroyed VkImage must not clobber recreated image layout"
-        );
-    }
-}
+#[path = "resources_tests.rs"]
+mod tests;
