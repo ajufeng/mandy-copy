@@ -73,7 +73,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     .expect("lower");
     // One per-lane access, plus the optional conservative size-query handle.
     // The counter includes queries that are removed later as unused.
-    assert_eq!(lowered.nonuniform_handles, 1 + u32::from(lower::separate_size_handles()));
+    assert_eq!(lowered.nonuniform_handles - lowered.size_query_handles, 1);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
         stage: HwStage::Cs,

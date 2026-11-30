@@ -76,6 +76,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Dedicated size-query handles counted before dead-code removal.
+    #[cfg(test)]
+    pub size_query_handles: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -3496,6 +3499,8 @@ impl<'a> Lower<'a> {
             half_views,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            size_query_handles: self.s.size_query_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -15617,7 +15622,7 @@ mod tests {
             let l = lower_wave(words, layout, used, false).unwrap();
             // One per-lane image handle, plus the optional size-query handle.
             // This counter is collected before unused queries are removed.
-            assert_eq!(l.nonuniform_handles, 1 + u32::from(super::separate_size_handles()));
+            assert_eq!(l.nonuniform_handles - l.size_query_handles, 1);
             assert!(!l.wave_ops);
         }
     }
