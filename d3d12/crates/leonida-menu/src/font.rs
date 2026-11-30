@@ -114,6 +114,12 @@ impl FontSource for Dots {
     }
 }
 
+/// Whether [`Dots`] has a picture of its own for `c`: a character of the
+/// atlas (` ` to `~`) not drawn as the box of a character it has no dots for.
+pub fn has_dots(c: char) -> bool {
+    u8::try_from(c).is_ok_and(|b| (32..=126).contains(&b) && dots(b) != dots(0x7f))
+}
+
 /// Seven rows of five dots, the leftmost the highest bit; small letters
 /// are drawn as capitals.
 #[rustfmt::skip]
@@ -170,6 +176,7 @@ fn dots(c: u8) -> [u8; 7] {
         b'!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
         b'?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0, 0b00100],
         b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        b'~' => [0, 0, 0b01000, 0b10101, 0b00010, 0, 0],
         b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
         b'"' => [0b01010, 0b01010, 0, 0, 0, 0, 0],
         b' ' => [0; 7],
@@ -194,5 +201,17 @@ mod tests {
         );
         // Bold is wider.
         assert!(Dots.atlas(Face::Bold, 20).measure("A") > a.measure("A"));
+    }
+
+    /// A tilde (an estimated size, `~1920X1080`) has a picture of its own:
+    /// not the box of a character without one, not the minus.
+    #[test]
+    fn a_tilde_has_its_own_dots() {
+        let missing = dots(0x7f);
+        assert_ne!(dots(b'~'), missing);
+        assert_ne!(dots(b'~'), dots(b'-'));
+        assert!(dots(b'~').iter().all(|row| row >> 5 == 0), "five dots wide");
+        assert!(has_dots('~') && has_dots('A') && has_dots(' '));
+        assert!(!has_dots('|') && !has_dots('\u{7f}') && !has_dots('\u{e9}'));
     }
 }
