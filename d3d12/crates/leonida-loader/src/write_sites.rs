@@ -369,10 +369,8 @@ fn parse_pe_identity(bytes: &[u8], mapped: bool) -> Option<PeIdentity> {
             continue;
         }
         let code_len = match (virtual_size, size_of_raw_data) {
-            (0, 0) => continue,
+            (0, 0) | (_, 0) => continue,
             (0, raw) => raw as usize,
-            (virt, 0) if mapped => virt as usize,
-            (_, 0) => continue,
             (virt, raw) => virt.min(raw) as usize,
         };
         if (virtual_address as usize).checked_add(code_len)? > size_of_image as usize {
@@ -727,7 +725,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     let mut done = 0;
     let mut seen = std::collections::BTreeSet::new();
     for offset in offsets {
-        if offset + 16 > size || !seen.insert(offset) {
+        if offset.checked_add(16).is_none_or(|end| end > size) || !seen.insert(offset) {
             continue;
         }
         let at = base + offset;
@@ -1112,9 +1110,9 @@ mod tests {
             );
             assert_eq!(std::ptr::read((raw + 3) as *const u8), 0x41);
 
-            // Exact matching PE identity succeeds and rewrites the instruction.
+            // Exact matching PE identity skips overflowing offsets cleanly and rewrites valid ones.
             std::ptr::copy_nonoverlapping(base_pe.as_ptr(), buf as *mut u8, base_pe.len());
-            let good_list = format!("{valid_header}\nt.dll {at:x}\n");
+            let good_list = format!("{valid_header}\nt.dll fffffffffffffff8\nt.dll {at:x}\n");
             assert_eq!(apply("t.dll", buf, base_pe.len(), &good_list), 1);
             assert_eq!(std::ptr::read((buf + at) as *const u8), 0xe9);
         }
