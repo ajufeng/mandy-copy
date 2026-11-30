@@ -5074,6 +5074,10 @@ fn late_line(frames: f64) {
             r[4] / 1000.0,
         );
         if send::own() {
+            let ranges = send::CHUNKED_RANGES.swap(0, Ordering::Relaxed);
+            if ranges != 0 {
+                tracing::info!("LEONIDA_SEND_CHUNK_LAYOUT: {:.0} dirty ranges laid out once per frame", ranges as f64 / frames);
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (LEONIDA_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \

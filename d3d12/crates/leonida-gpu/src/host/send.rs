@@ -213,6 +213,48 @@ pub(super) static PACK_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+fn chunk_layout() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SEND_CHUNK_LAYOUT") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_SEND_CHUNK_LAYOUT"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) static CHUNKED_RANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lay out a copy's long transfers and count each packer's words in the same
+/// walk. A job's destination starts relative to the scatter table. The table
+/// follows the last long transfer, so only job offsets need fixing up.
+fn plan_chunks<'a>(source: usize, ranges: &'a [(usize, usize)], at: &mut u64, work: &mut Vec<WordJob<'a>>) -> Copy {
+    let first_job = work.len();
+    let mut runs = Vec::new();
+    let mut words = 0usize;
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let before = words;
+        for &(a, b) in chunk {
+            let len = b - a;
+            if short(a, len) {
+                words += len / 4;
+            } else {
+                runs.push((a, *at, len));
+                *at += (len as u64).next_multiple_of(16);
+            }
+        }
+        if words != before {
+            work.push((source, chunk, before * 8));
+        }
+    }
+    let pairs = (*at, words as u32);
+    for (_, _, dst) in &mut work[first_job..] {
+        *dst += *at as usize;
+    }
+    *at += (words as u64 * 8).next_multiple_of(16);
+    Copy { runs, pairs }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own<'a>> {
     let began = std::time::Instant::now();
@@ -222,7 +264,13 @@ pub(super) fn take<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    let mut work = Vec::new();
+    let chunked = chunk_layout();
+    for (shadow, ranges) in dirty {
+        if chunked {
+            copies.push(plan_chunks(shadow.card_data() as usize, ranges, &mut at, &mut work));
+            continue;
+        }
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
@@ -237,10 +285,15 @@ pub(super) fn take<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    for (_, _, dst) in &mut work {
+        *dst += memory.data;
+    }
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if chunked {
+            continue;
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -252,6 +305,10 @@ pub(super) fn take<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(us
         }
     }
     let words = copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>();
+    #[cfg(feature = "diagnostics")]
+    if chunked {
+        CHUNKED_RANGES.fetch_add(dirty.iter().map(|(_, ranges)| ranges.len() as u64).sum(), Ordering::Relaxed);
+    }
     let pending = if work.len() >= 2 && words >= 4096 && crate::toggled!("LEONIDA_LINE_STAGES", default = false) && !upcheck::on() {
         #[cfg(feature = "diagnostics")]
         STAGED_WORDS.fetch_add(words, Ordering::Relaxed);
@@ -367,6 +424,70 @@ impl Own<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_layout_matches_serial_uploads_across_copies_and_worker_boundaries() {
+        // Payload, alignment padding and untouched sentinels are all compared.
+        // First and last chunks contain both kinds of transfers. The middle
+        // chunk contains only long transfers, so it must receive no word job.
+        let mut cursor = 0;
+        let ranges: Vec<_> = (0..(RUNS_AT_A_TIME * 2 + 19))
+            .map(|i| {
+                let len = if (RUNS_AT_A_TIME..2 * RUNS_AT_A_TIME).contains(&i) {
+                    260
+                } else {
+                    [0, 4, 8, 12, 252, 256, 257][i % 7]
+                };
+                let start = cursor + usize::from(i % 13 == 0);
+                cursor = (start + len + 4).next_multiple_of(4);
+                (start, start + len)
+            })
+            .collect();
+        let sources = [0x35, 0xba].map(|salt| (0..cursor).map(|i| (i as u8).wrapping_add(salt)).collect::<Vec<_>>());
+        let inputs = [&ranges[..], &[][..], &ranges[..37]];
+        let owners = [0, 0, 1];
+        let mut wanted = vec![0xcc; 16];
+        let mut jobs = Vec::new();
+        let mut at = wanted.len() as u64;
+        let mut copies = Vec::new();
+        for (&input, owner) in inputs.iter().zip(owners) {
+            let source = &sources[owner];
+            let copy = plan_chunks(source.as_ptr() as usize, input, &mut at, &mut jobs);
+            let mut runs = Vec::new();
+            for &(a, b) in input.iter().filter(|&&(a, b)| !short(a, b - a)) {
+                runs.push((a, wanted.len() as u64, b - a));
+                wanted.extend_from_slice(&source[a..b]);
+                wanted.resize(wanted.len().next_multiple_of(16), 0xcc);
+            }
+            let table = wanted.len();
+            for &(a, b) in input.iter().filter(|&&(a, b)| short(a, b - a)) {
+                for offset in (a..b).step_by(4) {
+                    wanted.extend_from_slice(&(offset as u32).to_ne_bytes());
+                    wanted.extend_from_slice(&source[offset..offset + 4]);
+                }
+            }
+            assert_eq!(copy.runs, runs);
+            assert_eq!(copy.pairs, (table as u64, ((wanted.len() - table) / 8) as u32));
+            wanted.resize(wanted.len().next_multiple_of(16), 0xcc);
+            assert_eq!(at, wanted.len() as u64);
+            copies.push(copy);
+        }
+        assert_eq!(jobs.len(), 3);
+        let mut upload = vec![0xccccccccu32; wanted.len() / 4 + 4];
+        let mapped = upload.as_mut_ptr() as usize;
+        for (copy, owner) in copies.iter().zip(owners) {
+            for &(a, dst, len) in &copy.runs {
+                // SAFETY: checked against the reference layout above.
+                unsafe { std::ptr::copy_nonoverlapping(sources[owner].as_ptr().add(a), (mapped + dst as usize) as *mut u8, len) };
+            }
+        }
+        // Execute in reverse to cover independent, out-of-order worker completion.
+        for (src, part, offset) in jobs.into_iter().rev() {
+            pack_words((src, part, mapped + offset));
+        }
+        wanted.extend_from_slice(&[0xcc; 16]);
+        assert!(upload.iter().flat_map(|word| word.to_ne_bytes()).eq(wanted));
+    }
 
     #[test]
     fn staged_word_jobs_write_exact_pairs_and_keep_their_boundaries() {
