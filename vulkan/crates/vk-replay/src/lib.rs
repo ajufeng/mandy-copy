@@ -37,6 +37,7 @@ pub mod recorder;
 pub mod rendering;
 pub mod resources;
 pub mod scratch;
+pub mod scratch_pool;
 pub mod shaders;
 pub mod state;
 pub mod suballoc;

@@ -279,6 +279,17 @@ pub struct LiveBackingPool {
     pub frame_to_vas: FxHashMap<FrameHandle, Vec<u64>>,
     /// Dedicated `< 4 GiB` filtered descriptor-heap page VA -> `BackingSlot`.
     pub filtered_page_slots: FxHashMap<u64, BackingSlot>,
+    /// Slots that have been assigned to at least one frame; any subsequent assignment of a slot
+    /// in this set is a recycled slot whose VRAM may contain stale non-zero bytes and must be
+    /// zero-initialized before lazy zero-page elision can rely on it.
+    pub ever_assigned_slots: FxHashSet<BackingSlot>,
+    /// Newly bound frames whose `BackingSlot` must be zero-filled (either via direct host zero
+    /// when host-mapped & GPU-idle, or via GPU `vkCmdFillBuffer` with 0 staging bytes) before any
+    /// shader or staged copy touches the page.
+    pub pending_gpu_zero_frames: FxHashSet<FrameHandle>,
+    /// Filtered descriptor-heap page VAs whose recycled or unmapped `BackingSlot` must be
+    /// zero-filled before first use.
+    pub pending_gpu_zero_filtered_vas: FxHashSet<u64>,
     pub staging_ring: Option<LiveRingBuffer>,
     pub readback_ring: Option<LiveRingBuffer>,
     /// Highest `bridge_timeline` at which `StagingRing` overflowed/wrapped; while strictly greater
@@ -334,6 +345,9 @@ impl LiveBackingPool {
             va_to_frame: FxHashMap::default(),
             frame_to_vas: FxHashMap::default(),
             filtered_page_slots: FxHashMap::default(),
+            ever_assigned_slots: FxHashSet::default(),
+            pending_gpu_zero_frames: FxHashSet::default(),
+            pending_gpu_zero_filtered_vas: FxHashSet::default(),
             staging_ring: None,
             readback_ring: None,
             staging_overflow_until_timeline: 0,
@@ -382,14 +396,30 @@ impl LiveBackingPool {
                     unsafe { self.device.raw().free_memory(memory, None) };
                     map_vk_err("vkMapMemory(sparse_unit)", r)
                 })?;
-                Some(NonNull::new(ptr as *mut u8).ok_or_else(|| {
+                let mapped = NonNull::new(ptr as *mut u8).ok_or_else(|| {
                     // SAFETY: Clean up `memory` on null pointer.
                     unsafe {
                         self.device.raw().unmap_memory(memory);
                         self.device.raw().free_memory(memory, None);
                     }
                     BridgeError::InvalidArgument("vkMapMemory(sparse unit) returned null".into())
-                })?)
+                })?;
+                // Guarantee freshly allocated host-mapped units start all-zero (portable across
+                // drivers that do not zero `vkAllocateMemory`) before any slot is bound on GPU.
+                // SAFETY: `mapped` points to `SPARSE_UNIT_BYTES` exclusively owned by this new unit.
+                unsafe {
+                    std::ptr::write_bytes(mapped.as_ptr(), 0, SPARSE_UNIT_BYTES as usize);
+                }
+                if !is_coherent {
+                    let range = [vk::MappedMemoryRange::default()
+                        .memory(memory)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE)];
+                    // SAFETY: `memory` is currently mapped.
+                    unsafe { self.device.raw().flush_mapped_memory_ranges(&range) }
+                        .map_err(|r| map_vk_err("vkFlushMappedMemoryRanges(zero_unit)", r))?;
+                }
+                Some(mapped)
             } else {
                 None
             };
@@ -456,6 +486,10 @@ impl LiveBackingPool {
             existing
         } else {
             let slot = self.strategy.allocate_slot(&mut self.budget)?;
+            let was_recycled = !self.ever_assigned_slots.insert(slot);
+            if was_recycled || !self.strategy.allows_host_map_sparse_units() {
+                self.pending_gpu_zero_frames.insert(frame);
+            }
             self.strategy
                 .set_slot_residency(slot, Some(frame), SlotResidencyState::CpuDirty, false);
             self.frame_slots.insert(frame, slot);
@@ -463,6 +497,33 @@ impl LiveBackingPool {
         };
         let memory = self.ensure_unit(slot.unit_id)?.memory;
         Ok((slot, memory))
+    }
+
+    /// Zero-fills an entire 64 KiB persistently mapped `RebarHostSparse` slot directly on CPU.
+    pub fn direct_zero_slot(&mut self, slot: BackingSlot) -> Result<(), BridgeError> {
+        let unit = self.ensure_unit(slot.unit_id)?;
+        let base_ptr = unit.mapped_ptr.ok_or_else(|| {
+            BridgeError::InvalidArgument(format!(
+                "direct host zero attempted on unmapped sparse unit {}",
+                slot.unit_id
+            ))
+        })?;
+        let byte_off = slot_byte_offset(slot) as usize;
+        // SAFETY: `slot_byte_offset(slot) + PAGE_SIZE <= SPARSE_UNIT_BYTES` and `base_ptr` is
+        // the live persistent mapping of this 32 MiB unit.
+        unsafe {
+            std::ptr::write_bytes(base_ptr.as_ptr().add(byte_off), 0, PAGE_SIZE as usize);
+        }
+        if !unit.is_coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(unit.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // SAFETY: `unit.memory` is currently mapped.
+            unsafe { self.device.raw().flush_mapped_memory_ranges(&range) }
+                .map_err(|r| map_vk_err("vkFlushMappedMemoryRanges(zero_slot)", r))?;
+        }
+        Ok(())
     }
 
     /// Writes `bytes` directly into a persistently mapped `RebarHostSparse` slot at `page_offset`.
@@ -522,6 +583,7 @@ impl LiveBackingPool {
         for evicted in self.strategy.drain_evicted_slots() {
             if let Some(frame) = evicted.frame {
                 self.frame_slots.remove(&frame);
+                self.pending_gpu_zero_frames.remove(&frame);
                 if let Some(vas) = self.frame_to_vas.remove(&frame) {
                     for va in vas {
                         self.va_to_frame.remove(&va);
@@ -637,6 +699,8 @@ impl LiveBackingPool {
         while page_va < span.mapped_end_va() {
             if !self.filtered_page_slots.contains_key(&page_va) {
                 let slot = self.strategy.allocate_slot(&mut self.budget)?;
+                let newly_assigned = self.ever_assigned_slots.insert(slot);
+                let needs_zero = !newly_assigned || !self.strategy.allows_host_map_sparse_units();
                 self.strategy
                     .set_slot_residency(slot, None, SlotResidencyState::SharedClean, true);
                 let memory = self.ensure_unit(slot.unit_id)?.memory;
@@ -653,6 +717,9 @@ impl LiveBackingPool {
                     self.sparse_binds_submitted += 1;
                 }
                 self.filtered_page_slots.insert(page_va, slot);
+                if needs_zero {
+                    self.pending_gpu_zero_filtered_vas.insert(page_va);
+                }
             }
             page_va = page_va.saturating_add(PAGE_SIZE);
         }
@@ -685,5 +752,22 @@ impl LiveBackingPool {
         self.va_to_frame.clear();
         self.frame_to_vas.clear();
         self.filtered_page_slots.clear();
+        self.ever_assigned_slots.clear();
+        self.pending_gpu_zero_frames.clear();
+        self.pending_gpu_zero_filtered_vas.clear();
+    }
+
+    /// Re-queues GPU zero-fills for still-bound `frames` and `filtered_vas` after an aborted submit.
+    pub fn restore_pending_zeros(&mut self, frames: Vec<FrameHandle>, filtered_vas: Vec<u64>) {
+        for frame in frames {
+            if self.frame_slots.contains_key(&frame) {
+                self.pending_gpu_zero_frames.insert(frame);
+            }
+        }
+        for va in filtered_vas {
+            if self.filtered_page_slots.contains_key(&va) {
+                self.pending_gpu_zero_filtered_vas.insert(va);
+            }
+        }
     }
 }

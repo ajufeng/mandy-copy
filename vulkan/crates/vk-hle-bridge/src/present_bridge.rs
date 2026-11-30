@@ -117,8 +117,17 @@ impl PresentBridge {
         // `reclaim_retired` cannot free `src.image`/`src.view` before compose submits.
         let compose_pin = submitter.begin_present_compose();
         let Some(src) = submitter.lookup_present_source(res_id) else {
+            tracing::debug!(res_id = res_id.0, "PresentBridge primary resource not registered");
             return Ok(false);
         };
+        tracing::debug!(
+            res_id = res_id.0,
+            extent = ?src.extent,
+            format = ?src.format,
+            layout = ?src.layout,
+            target_extent = ?target_extent,
+            "PresentBridge composing primary surface"
+        );
         let Some(slot) = self.compose_ring.try_acquire_compose_slot(target_extent)? else {
             return Ok(false);
         };

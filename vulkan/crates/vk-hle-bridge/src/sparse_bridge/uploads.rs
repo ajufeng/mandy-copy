@@ -14,7 +14,7 @@ use ash::vk;
 use rustc_hash::FxHashSet;
 use vk_backend::{DescriptorFilterEngine, QueueRole, VulkanDevice};
 use vk_memory::{
-    DescriptorPatchPlan, PAGE_SIZE, PhysFrameId, SnapshotDelta, UploadPlan,
+    DescriptorPatchPlan, FrameHandle, PAGE_SIZE, PhysFrameId, SnapshotDelta, UploadPlan,
 };
 
 use crate::error::BridgeError;
@@ -41,9 +41,23 @@ pub struct PreparedInlinePatch {
     pub bytes: Vec<u8>,
 }
 
+/// One GPU-side `vkCmdFillBuffer(0)` zero-initialization for a newly bound unmapped or recycled
+/// sparse `BackingSlot` (0 staging bytes; runs strictly before `staged_copies`).
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedZeroFill {
+    pub dst_buffer: vk::Buffer,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
 /// Pre-planned GPU upload batch ready to record at the start of a segment `VkCommandBuffer`.
 #[derive(Default)]
 pub struct PreparedUploadBatch {
+    pub zero_fills: Vec<PreparedZeroFill>,
+    /// Frames whose zero-fill was scheduled on GPU for this batch (restored on `abort_submission`).
+    pub gpu_zeroed_frames: Vec<FrameHandle>,
+    /// Filtered descriptor-heap page VAs whose zero-fill was scheduled on GPU (restored on abort).
+    pub gpu_zeroed_filtered_vas: Vec<u64>,
     pub staged_copies: Vec<PreparedStagedCopy>,
     pub inline_patches: Vec<PreparedInlinePatch>,
     /// Transient non-sparse staging buffers allocated when `StagingRing` wrap/overflow would
@@ -115,8 +129,110 @@ pub(crate) fn stage_slice_safe(
 impl PreparedUploadBatch {
     #[inline]
     pub fn has_gpu_commands(&self) -> bool {
-        !self.staged_copies.is_empty() || !self.inline_patches.is_empty()
+        !self.zero_fills.is_empty()
+            || !self.staged_copies.is_empty()
+            || !self.inline_patches.is_empty()
     }
+
+    /// Prepends GPU zero-fill commands and merges frame-hazard tracking from `prior` into `self`.
+    pub fn merge_zero_init_from(&mut self, mut prior: Self) {
+        if !prior.zero_fills.is_empty() {
+            prior.zero_fills.append(&mut self.zero_fills);
+            self.zero_fills = prior.zero_fills;
+        }
+        self.gpu_zeroed_frames.extend(prior.gpu_zeroed_frames);
+        self.gpu_zeroed_filtered_vas
+            .extend(prior.gpu_zeroed_filtered_vas);
+        if !prior.touched_frames.is_empty() {
+            let mut seen: FxHashSet<PhysFrameId> = self.touched_frames.iter().copied().collect();
+            for fid in prior.touched_frames {
+                if seen.insert(fid) {
+                    self.touched_frames.push(fid);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves all newly bound unmapped or recycled sparse `BackingSlot`s in
+/// `pool.pending_gpu_zero_frames`:
+/// - When host-mapped (`RebarHostSparse`/`HeadlessLavapipeSparse`) and no GPU work is in flight,
+///   zeroes the 64 KiB slot directly on CPU before any subsequent direct host writes.
+/// - Otherwise schedules a zero-staging-byte `vkCmdFillBuffer(0)` into `batch.zero_fills` which
+///   executes strictly before any `staged_copies` in this batch.
+pub fn resolve_pending_slot_zeros(
+    arena: &LiveSparseArena,
+    pool: &mut LiveBackingPool,
+    any_gpu_in_flight: bool,
+    batch: &mut PreparedUploadBatch,
+) -> Result<(), BridgeError> {
+    if pool.pending_gpu_zero_frames.is_empty() && pool.pending_gpu_zero_filtered_vas.is_empty() {
+        return Ok(());
+    }
+    let can_direct_zero = pool.strategy.allows_host_map_sparse_units() && !any_gpu_in_flight;
+    let mut touched_seen: FxHashSet<PhysFrameId> = batch.touched_frames.iter().copied().collect();
+
+    if !pool.pending_gpu_zero_frames.is_empty() {
+        let pending: Vec<FrameHandle> = pool.pending_gpu_zero_frames.iter().copied().collect();
+        for frame in pending {
+            let Some(&slot) = pool.frame_slots.get(&frame) else {
+                pool.pending_gpu_zero_frames.remove(&frame);
+                continue;
+            };
+            if can_direct_zero {
+                pool.direct_zero_slot(slot)?;
+                pool.pending_gpu_zero_frames.remove(&frame);
+                continue;
+            }
+            let Some(alias_va) = pool
+                .frame_to_vas
+                .get(&frame)
+                .and_then(|vas| vas.first().copied())
+            else {
+                // Keep pending until this frame is bound to an arena VA.
+                continue;
+            };
+            let Some((dst_buffer, tr, _)) = arena.translate(alias_va) else {
+                continue;
+            };
+            batch.zero_fills.push(PreparedZeroFill {
+                dst_buffer,
+                dst_offset: tr.buffer_offset,
+                size: PAGE_SIZE,
+            });
+            batch.gpu_zeroed_frames.push(frame);
+            if touched_seen.insert(frame.id) {
+                batch.touched_frames.push(frame.id);
+            }
+            pool.pending_gpu_zero_frames.remove(&frame);
+        }
+    }
+
+    if !pool.pending_gpu_zero_filtered_vas.is_empty() {
+        let pending_vas: Vec<u64> = pool.pending_gpu_zero_filtered_vas.iter().copied().collect();
+        for page_va in pending_vas {
+            let Some(&slot) = pool.filtered_page_slots.get(&page_va) else {
+                pool.pending_gpu_zero_filtered_vas.remove(&page_va);
+                continue;
+            };
+            if can_direct_zero {
+                pool.direct_zero_slot(slot)?;
+                pool.pending_gpu_zero_filtered_vas.remove(&page_va);
+                continue;
+            }
+            let Some((dst_buffer, tr, _)) = arena.translate(page_va) else {
+                continue;
+            };
+            batch.zero_fills.push(PreparedZeroFill {
+                dst_buffer,
+                dst_offset: tr.buffer_offset,
+                size: PAGE_SIZE,
+            });
+            batch.gpu_zeroed_filtered_vas.push(page_va);
+            pool.pending_gpu_zero_filtered_vas.remove(&page_va);
+        }
+    }
+    Ok(())
 }
 
 /// Plans all host-direct and GPU-staged uploads for `delta` (including dual-home filtered
@@ -386,6 +502,31 @@ pub unsafe fn record_upload_batch(
     let pre_dep = vk::DependencyInfo::default().memory_barriers(&pre_barrier);
     // SAFETY: Caller guarantees `cmd` is recording outside dynamic rendering.
     unsafe { device.raw().cmd_pipeline_barrier2(cmd, &pre_dep) };
+
+    for zf in &batch.zero_fills {
+        // SAFETY: `zf.dst_buffer` is a live sparse chunk `VkBuffer` and `zf.dst_offset`/`zf.size`
+        // are 64 KiB page-aligned (4-byte multiple).
+        unsafe {
+            device
+                .raw()
+                .cmd_fill_buffer(cmd, zf.dst_buffer, zf.dst_offset, zf.size, 0);
+        }
+    }
+
+    if !batch.zero_fills.is_empty()
+        && (!batch.staged_copies.is_empty() || !batch.inline_patches.is_empty())
+    {
+        // Order GPU-side slot zero-fills strictly before subsequent staged copies/inline patches
+        // targeting the same sparse buffer (0 SyncVal WAW hazards).
+        let mid_barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        let mid_dep = vk::DependencyInfo::default().memory_barriers(&mid_barrier);
+        // SAFETY: Caller guarantees `cmd` is recording outside dynamic rendering.
+        unsafe { device.raw().cmd_pipeline_barrier2(cmd, &mid_dep) };
+    }
 
     for copy in &batch.staged_copies {
         let region = [vk::BufferCopy::default()

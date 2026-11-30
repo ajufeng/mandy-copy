@@ -102,25 +102,44 @@ impl SectionView {
 
     /// Copies the current 64 KiB page image into `out` using relaxed atomic loads.
     pub fn read_page_snapshot(&self, out: &mut [u8; PAGE_SIZE_USIZE]) {
+        if self.read_page_snapshot_or_zero(out) {
+            out.fill(0);
+        }
+    }
+
+    /// Scans the 64 KiB page via relaxed atomic loads in a single pass.
+    ///
+    /// - Returns `true` if **every byte in the page is zero**, leaving `out` untouched (avoiding
+    ///   needless cache-line dirtying during initial zero-page scans).
+    /// - Returns `false` if at least one non-zero byte was observed, having written the complete
+    ///   64 KiB page snapshot into `out`.
+    pub fn read_page_snapshot_or_zero(&self, out: &mut [u8; PAGE_SIZE_USIZE]) -> bool {
         debug_assert_eq!(
             debug_held_l6_lock_count(),
             0,
-            "SectionView::read_page_snapshot must never dereference section memory under Level 6 stripes"
+            "SectionView::read_page_snapshot_or_zero must never dereference section memory under Level 6 stripes"
         );
         match &self.backing {
             SectionBacking::OwnedAtomic(words) => {
+                let mut found_nonzero = false;
                 for (i, w) in words.iter().enumerate() {
-                    let bytes = w.load(Ordering::Relaxed).to_le_bytes();
+                    let word = w.load(Ordering::Relaxed);
+                    if !found_nonzero {
+                        if word == 0 {
+                            continue;
+                        }
+                        out[..i * 8].fill(0);
+                        found_nonzero = true;
+                    }
                     let off = i * 8;
-                    out[off..off + 8].copy_from_slice(&bytes);
+                    out[off..off + 8].copy_from_slice(&word.to_le_bytes());
                 }
+                !found_nonzero
             }
             SectionBacking::External { ptr, byte_len, .. } => {
                 debug_assert!(*byte_len >= PAGE_SIZE_USIZE);
                 // SAFETY: `from_external` guarantees `[ptr, ptr + PAGE_SIZE_USIZE)` is live.
-                unsafe {
-                    atomic_read_external(ptr.as_ptr(), 0, out);
-                }
+                unsafe { atomic_read_external_or_zero(ptr.as_ptr(), out) }
             }
         }
     }
@@ -242,6 +261,39 @@ impl SectionView {
         }
         Ok(())
     }
+}
+
+/// Single-pass 64 KiB atomic read returning `true` if all 64 KiB are zero (without writing `out`),
+/// or `false` after populating `out` with the exact page snapshot.
+///
+/// # Safety
+/// `[base, base + PAGE_SIZE_USIZE)` must be valid readable memory.
+unsafe fn atomic_read_external_or_zero(base: *const u8, out: &mut [u8; PAGE_SIZE_USIZE]) -> bool {
+    let mut found_nonzero = false;
+    if (base as usize).is_multiple_of(8) {
+        let mut pos = 0usize;
+        while pos < PAGE_SIZE_USIZE {
+            // SAFETY: `base` is 8-byte aligned and `pos + 8 <= PAGE_SIZE_USIZE`.
+            let word = unsafe { (*(base.add(pos) as *const AtomicU64)).load(Ordering::Relaxed) };
+            if !found_nonzero {
+                if word == 0 {
+                    pos += 8;
+                    continue;
+                }
+                out[..pos].fill(0);
+                found_nonzero = true;
+            }
+            out[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
+            pos += 8;
+        }
+        return !found_nonzero;
+    }
+    // Unaligned fallback: populate `out` and check all bytes.
+    // SAFETY: Caller guarantees `[base, base + PAGE_SIZE_USIZE)` is valid readable memory.
+    unsafe {
+        atomic_read_external(base, 0, out);
+    }
+    crate::simd_hash::is_all_zero_64k(out)
 }
 
 /// Reads `dst.len()` bytes starting at `base + offset` using aligned `AtomicU64` loads

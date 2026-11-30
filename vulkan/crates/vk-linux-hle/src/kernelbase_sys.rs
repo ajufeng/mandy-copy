@@ -424,6 +424,17 @@ pub unsafe extern "win64" fn ReadFile(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             };
+            // Pin any guarded XMem pages in `dst` so kernel `read`/`pread64` never returns EFAULT.
+            let space_opt = host.address_space.lock().clone();
+            let kernel_pin = space_opt.as_ref().and_then(|space| {
+                let va = lp_buffer as u64;
+                let len = dst.len() as u64;
+                if len > 0 && va.checked_add(len).is_some_and(|end| end <= vk_memory::MAX_GUEST_VA) {
+                    space.begin_kernel_write(va, len).ok()
+                } else {
+                    None
+                }
+            });
 
             if !ov_ptr.is_null() {
                 // SAFETY: Validated non-null and 8-byte aligned above.
@@ -487,6 +498,9 @@ pub unsafe extern "win64" fn ReadFile(
                 };
                 match read_res {
                     Ok(()) => {
+                        if let Some(pin) = kernel_pin {
+                            pin.finish(total > 0);
+                        }
                         ov.internal = 0; // STATUS_SUCCESS
                         ov.internal_high = total;
                         if ov.h_event != 0 {
@@ -519,6 +533,9 @@ pub unsafe extern "win64" fn ReadFile(
                         return FALSE;
                     }
                 }
+            }
+            if let Some(pin) = kernel_pin {
+                pin.finish(total > 0);
             }
             // SAFETY: Verified null or 4-byte aligned up front.
             unsafe { checked_write(lp_number_of_bytes_read, total as u32) };

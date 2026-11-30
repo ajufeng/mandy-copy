@@ -404,6 +404,8 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                     let entry = phys
                         .get(page_id)
                         .expect("page_id pre-validated under xmem_phys lock");
+                    let (map_prot, initially_guarded) =
+                        crate::xmem_vmem::initial_xmem_map_prot(host, page_id, prot);
                     // SAFETY: `target_va` is a 64 KiB placeholder owned exclusively by `region`.
                     if unsafe {
                         host.vmem.map_section_view(
@@ -411,7 +413,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                             entry.offset,
                             target_va,
                             PAGE_GRANULARITY,
-                            prot,
+                            map_prot,
                         )
                     }
                     .is_err()
@@ -427,6 +429,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                         region.reservation_id,
                         slot_idx == 0,
                         region.write_policy,
+                        initially_guarded,
                     );
                     region.slots[slot_idx] = XMemSlotState::Mapped { page_id, prot };
                 }
@@ -470,6 +473,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                                     region.reservation_id,
                                     slot_idx == 0,
                                     region.write_policy,
+                                    false,
                                 );
                                 region.slots[slot_idx] = prior;
                             }

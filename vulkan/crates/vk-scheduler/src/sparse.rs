@@ -101,7 +101,8 @@ impl SparseBatch {
         Self::default()
     }
 
-    /// Appends a [`SparseBindOp::Bind`] entry.
+    /// Appends a [`SparseBindOp::Bind`] entry, coalescing contiguous binds targeting the same
+    /// chunk `VkBuffer` and backing `VkDeviceMemory` into a single `VkSparseMemoryBind`.
     pub fn push_bind(
         &mut self,
         buffer: vk::Buffer,
@@ -111,6 +112,26 @@ impl SparseBatch {
         memory_offset: u64,
         frame_id: Option<PhysFrameId>,
     ) -> &mut Self {
+        if let Some(SparseBindOp::Bind {
+            buffer: prev_buf,
+            resource_offset: prev_res_off,
+            size: prev_size,
+            memory: prev_mem,
+            memory_offset: prev_mem_off,
+            ..
+        }) = self.ops.last_mut()
+            && *prev_buf == buffer
+            && *prev_mem == memory
+            && prev_res_off.checked_add(*prev_size) == Some(resource_offset)
+            && prev_mem_off.checked_add(*prev_size) == Some(memory_offset)
+            && let Some(new_size) = prev_size.checked_add(size)
+        {
+            *prev_size = new_size;
+            if let Some(fid) = frame_id {
+                self.affected_frames.push(fid);
+            }
+            return self;
+        }
         self.ops.push(SparseBindOp::Bind {
             buffer,
             resource_offset,

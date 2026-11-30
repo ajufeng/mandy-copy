@@ -10,10 +10,14 @@ use crate::pso::GraphicsPsoDesc;
 pub(crate) fn vertex_input_dynamic_states(
     caps: &DeviceCapabilities,
     use_vertex_input_dynamic: bool,
+    has_vertex_bindings: bool,
 ) -> SmallVec<[vk::DynamicState; 4]> {
     let mut out = SmallVec::new();
     if caps.extended_dynamic_state {
         out.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+        if has_vertex_bindings && !(use_vertex_input_dynamic && caps.vertex_input_dynamic_state) {
+            out.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+        }
     }
     if caps.extended_dynamic_state2 {
         out.push(vk::DynamicState::PRIMITIVE_RESTART_ENABLE);

@@ -39,6 +39,7 @@ struct PendingWait {
     ticket: CompileTicket<Arc<CompiledPipeline>>,
     is_mesh: bool,
     dynamic_vertex_stride: bool,
+    inline_vb_table: bool,
 }
 
 struct PendingPsoEntry {
@@ -46,6 +47,7 @@ struct PendingPsoEntry {
     kind: PipelineKind,
     is_mesh: bool,
     dynamic_vertex_stride: bool,
+    inline_vb_table: bool,
     promoted: bool,
     promote_spec: Option<PromoteSpec>,
 }
@@ -58,6 +60,7 @@ pub struct ResolvedPipeline {
     pub compiled: Arc<CompiledPipeline>,
     pub is_mesh: bool,
     pub dynamic_vertex_stride: bool,
+    pub inline_vb_table: bool,
 }
 
 /// Telemetry counters exported by [`PipelineSubmitGate::stats`].
@@ -154,6 +157,7 @@ impl PipelineSubmitGate {
                 kind: PipelineKind::Compute,
                 is_mesh: false,
                 dynamic_vertex_stride: false,
+                inline_vb_table: false,
                 promoted: false,
                 promote_spec: desc.map(|d| PromoteSpec::Compute(Box::new(d))),
             },
@@ -161,12 +165,14 @@ impl PipelineSubmitGate {
     }
 
     /// Registers an in-flight asynchronous graphics/mesh PSO ticket under `id`.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_pending_graphics(
         &self,
         id: PipelineId,
         ticket: CompileTicket<Arc<CompiledPipeline>>,
         is_mesh: bool,
         dynamic_vertex_stride: bool,
+        inline_vb_table: bool,
         desc: Option<GraphicsPsoDesc>,
     ) {
         self.pending_psos.write().insert(
@@ -176,6 +182,7 @@ impl PipelineSubmitGate {
                 kind: PipelineKind::GraphicsOrMesh,
                 is_mesh,
                 dynamic_vertex_stride,
+                inline_vb_table,
                 promoted: false,
                 promote_spec: desc.map(|d| PromoteSpec::Graphics(Box::new(d))),
             },
@@ -201,6 +208,7 @@ impl PipelineSubmitGate {
                 kind,
                 is_mesh,
                 dynamic_vertex_stride,
+                inline_vb_table: false,
                 promoted: false,
                 promote_spec: Some(PromoteSpec::Custom(Box::new(promote_fn))),
             },
@@ -220,6 +228,7 @@ impl PipelineSubmitGate {
             kind: base.kind,
             is_mesh: base.is_mesh,
             dynamic_vertex_stride: base.dynamic_vertex_stride,
+            inline_vb_table: base.inline_vb_table,
             promoted: base.promoted,
             promote_spec: None,
         };
@@ -378,6 +387,7 @@ impl PipelineSubmitGate {
                         ticket: entry.ticket.clone(),
                         is_mesh: entry.is_mesh,
                         dynamic_vertex_stride: entry.dynamic_vertex_stride,
+                        inline_vb_table: entry.inline_vb_table,
                     });
                 }
             }
@@ -394,6 +404,7 @@ impl PipelineSubmitGate {
             ticket,
             is_mesh,
             dynamic_vertex_stride,
+            inline_vb_table,
         } in to_wait
         {
             self.pso_waits.fetch_add(1, Ordering::Relaxed);
@@ -416,6 +427,7 @@ impl PipelineSubmitGate {
                 compiled,
                 is_mesh,
                 dynamic_vertex_stride,
+                inline_vb_table,
             });
         }
 
@@ -455,6 +467,7 @@ impl PipelineSubmitGate {
                 layout,
             );
             entry.dynamic_vertex_stride = item.dynamic_vertex_stride;
+            entry.inline_vb_table = item.inline_vb_table;
             resources.insert_pipeline(item.id, entry);
         }
     }

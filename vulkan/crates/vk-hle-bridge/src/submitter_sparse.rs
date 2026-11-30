@@ -57,6 +57,12 @@ impl LiveVulkanSubmitter {
         let heap_base = bridge.heap_base();
         let chunks = bridge.replay_arena_bindings();
         let bound_pages = bridge.bound_pages_handle();
+        let arena_scratch = bridge.internal_scratch_slices();
+        if !arena_scratch.is_empty()
+            && let Some(pipelines) = self.replay_pipelines.read().as_ref()
+        {
+            pipelines.scratch_pool().register_arena_slices(arena_scratch);
+        }
         {
             let mut res = self.resources.write();
             res.set_sparse_arena_chunks(heap_base, chunks);

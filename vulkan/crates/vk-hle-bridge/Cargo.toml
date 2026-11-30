@@ -18,9 +18,11 @@ vk-memory = { workspace = true }
 vk-os-pal = { workspace = true }
 vk-pipelines = { workspace = true }
 vk-present = { workspace = true }
+vk-rdna-decode = { workspace = true }
 vk-replay = { workspace = true }
 vk-scheduler = { workspace = true }
 vk-shader-compiler = { workspace = true }
+vk-spv-ir = { workspace = true }
 vk-textures = { workspace = true }
 blake3 = { workspace = true }
 parking_lot = { workspace = true }
@@ -32,4 +34,3 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 vk-linux-hle = { workspace = true }
-vk-rdna-decode = { workspace = true }

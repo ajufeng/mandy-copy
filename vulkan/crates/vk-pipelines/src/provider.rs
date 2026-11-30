@@ -383,10 +383,14 @@ impl OnlineRustSpirvProvider {
             Err(reason)
         }
     }
-}
-
-impl ShaderProvider for OnlineRustSpirvProvider {
-    fn resolve(&self, req: &ShaderRequest) -> Result<ShaderArtifact, PipelineError> {
+    /// Compiles and verifies `req` with an optional pre-parsed [`vk_rdna_decode::ProgramHeader`]
+    /// (used for Xbox slot-67 split FSPX `(kind0, kind6)` compute shaders and slot-57 native
+    /// vertex shaders whose input signature comes from State Blob B).
+    pub fn resolve_with_header(
+        &self,
+        req: &ShaderRequest,
+        header: Option<&vk_rdna_decode::ProgramHeader<'_>>,
+    ) -> Result<ShaderArtifact, PipelineError> {
         let Some(raw_bytes) = req.raw_rdna_bytes.as_deref() else {
             return self.try_fallback(
                 req,
@@ -398,8 +402,35 @@ impl ShaderProvider for OnlineRustSpirvProvider {
         };
 
         let src_digest = *blake3::hash(raw_bytes).as_bytes();
+        let cache_digest = if let Some(hdr) = header {
+            let mut h = blake3::Hasher::new();
+            h.update(&src_digest);
+            h.update(&[
+                hdr.stage as u8,
+                hdr.wave_size.lanes(),
+                hdr.user_sgprs,
+                u8::from(hdr.inline_vb_table_abi),
+            ]);
+            h.update(&hdr.lds_bytes.to_le_bytes());
+            for t in hdr.num_threads {
+                h.update(&t.to_le_bytes());
+            }
+            for el in &hdr.isg1 {
+                h.update(&el.register.to_le_bytes());
+                let ct_tag: u8 = match el.component_type {
+                    vk_rdna_decode::ComponentType::Uint => 1,
+                    vk_rdna_decode::ComponentType::Sint => 2,
+                    vk_rdna_decode::ComponentType::Float => 3,
+                    vk_rdna_decode::ComponentType::Unknown(_) => 0,
+                };
+                h.update(&[ct_tag, el.mask]);
+            }
+            *h.finalize().as_bytes()
+        } else {
+            src_digest
+        };
         let spec_digest = req.spec_key.digest();
-        if let Some(hit) = self.cache.read().get(&(src_digest, spec_digest)).cloned() {
+        if let Some(hit) = self.cache.read().get(&(cache_digest, spec_digest)).cloned() {
             return Ok(hit);
         }
 
@@ -413,13 +444,13 @@ impl ShaderProvider for OnlineRustSpirvProvider {
             );
         }
 
-        let compiled = match compile_bytes(raw_bytes, &self.target_caps, None, Some(&req.spec_key))
-        {
-            Ok(c) => c,
-            Err(err) => {
-                return self.try_fallback(req, PipelineError::ShaderCompile(err.to_string()));
-            }
-        };
+        let compiled =
+            match compile_bytes(raw_bytes, &self.target_caps, header, Some(&req.spec_key)) {
+                Ok(c) => c,
+                Err(err) => {
+                    return self.try_fallback(req, PipelineError::ShaderCompile(err.to_string()));
+                }
+            };
 
         if let Err(err) = verify_spirv_words(&compiled.spirv) {
             return self.try_fallback(req, PipelineError::ShaderVerify(err.to_string()));
@@ -472,8 +503,14 @@ impl ShaderProvider for OnlineRustSpirvProvider {
         };
         self.cache
             .write()
-            .insert((src_digest, spec_digest), artifact.clone());
+            .insert((cache_digest, spec_digest), artifact.clone());
         Ok(artifact)
+    }
+}
+
+impl ShaderProvider for OnlineRustSpirvProvider {
+    fn resolve(&self, req: &ShaderRequest) -> Result<ShaderArtifact, PipelineError> {
+        self.resolve_with_header(req, None)
     }
 }
 

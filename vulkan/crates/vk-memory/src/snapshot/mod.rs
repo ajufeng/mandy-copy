@@ -548,6 +548,7 @@ impl AddressSpace {
             // Snapshot live `(id -> Some(frame_gen))` only when PieceHashStore needs cleanup.
             let gens = if snap.piece_hashes.hash_entry_count() > 0
                 || snap.piece_hashes.baseline_entry_count() > 0
+                || snap.piece_hashes.ever_nonzero_count() > 0
             {
                 let mut g = Vec::with_capacity(meta.frames.len());
                 for f in &meta.frames {
@@ -590,13 +591,20 @@ impl AddressSpace {
             let Some(sec) = cand.section.as_ref() else {
                 continue;
             };
-            sec.read_page_snapshot(&mut snap_ref.page_buf);
+            let is_zero = sec.read_page_snapshot_or_zero(&mut snap_ref.page_buf);
             snap_ref.telemetry.page_scans += 1;
 
             frame_ranges.clear();
-            snap_ref
-                .piece_hashes
-                .diff_frame_and_update(cand.handle, &snap_ref.page_buf, &mut frame_ranges);
+            if !(is_zero && !snap_ref.piece_hashes.was_ever_nonzero(cand.handle)) {
+                if is_zero {
+                    snap_ref.page_buf.fill(0);
+                }
+                snap_ref.piece_hashes.diff_frame_and_update(
+                    cand.handle,
+                    &snap_ref.page_buf,
+                    &mut frame_ranges,
+                );
+            }
 
             let had_actual_write = !frame_ranges.is_empty();
 

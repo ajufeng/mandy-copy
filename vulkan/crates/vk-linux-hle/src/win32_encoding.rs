@@ -192,9 +192,24 @@ pub unsafe extern "win64" fn BCryptGenRandom(
         #[cfg(target_os = "linux")]
         {
             use std::io::Read;
-            if let Ok(mut f) = fs::File::open("/dev/urandom")
-                && f.read_exact(dst).is_ok()
-            {
+            let space_opt =
+                crate::host_state::with_active_host(None, |host| host.address_space.lock().clone());
+            let pin = space_opt.as_ref().and_then(|space| {
+                let va = pb_buffer as u64;
+                let len = u64::from(cb_buffer);
+                if len > 0 && va.checked_add(len).is_some_and(|end| end <= vk_memory::MAX_GUEST_VA) {
+                    space.begin_kernel_write(va, len).ok()
+                } else {
+                    None
+                }
+            });
+            let ok = fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(dst))
+                .is_ok();
+            if let Some(p) = pin {
+                p.finish(ok);
+            }
+            if ok {
                 return STATUS_SUCCESS;
             }
         }

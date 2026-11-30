@@ -5,8 +5,12 @@ use smallvec::SmallVec;
 use vk_rdna_decode::blob_a::{
     BlendRegisters, DepthRasterRegisters, decode_blob_a_blend, decode_blob_a_depth_raster,
 };
+use vk_rdna_decode::{BlobBState, ComponentType};
 
-use crate::pso::{ColorBlendAttachment, DepthStencilState, RasterizerState, StencilOpState};
+use crate::pso::{
+    ColorBlendAttachment, DepthStencilState, PrimitiveTopologyKind, RasterizerState,
+    RenderingFormats, StencilOpState, VertexInputDesc,
+};
 
 /// Decoded Xbox native PSO State Blob A registers (`vk-rdna-decode::blob_a`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -311,4 +315,168 @@ fn decode_stencil_face(ops: u32, func: u32, compare_mask: u32, write_mask: u32) 
         write_mask,
         reference: 0,
     }
+}
+
+/// Maps standard DXGI render-target, depth-stencil, and vertex-attribute formats to `vk::Format`.
+pub fn dxgi_format_to_vk(dxgi: u32) -> vk::Format {
+    match dxgi {
+        0 => vk::Format::UNDEFINED,
+        2 => vk::Format::R32G32B32A32_SFLOAT,
+        3 => vk::Format::R32G32B32A32_UINT,
+        4 => vk::Format::R32G32B32A32_SINT,
+        6 => vk::Format::R32G32B32_SFLOAT,
+        7 => vk::Format::R32G32B32_UINT,
+        8 => vk::Format::R32G32B32_SINT,
+        10 => vk::Format::R16G16B16A16_SFLOAT,
+        11 => vk::Format::R16G16B16A16_UNORM,
+        12 => vk::Format::R16G16B16A16_UINT,
+        13 => vk::Format::R16G16B16A16_SNORM,
+        14 => vk::Format::R16G16B16A16_SINT,
+        16 => vk::Format::R32G32_SFLOAT,
+        17 => vk::Format::R32G32_UINT,
+        18 => vk::Format::R32G32_SINT,
+        20 => vk::Format::D32_SFLOAT_S8_UINT,
+        24 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        25 => vk::Format::A2B10G10R10_UINT_PACK32,
+        26 => vk::Format::B10G11R11_UFLOAT_PACK32,
+        28 => vk::Format::R8G8B8A8_UNORM,
+        29 => vk::Format::R8G8B8A8_SRGB,
+        30 => vk::Format::R8G8B8A8_UINT,
+        31 => vk::Format::R8G8B8A8_SNORM,
+        32 => vk::Format::R8G8B8A8_SINT,
+        34 => vk::Format::R16G16_SFLOAT,
+        35 => vk::Format::R16G16_UNORM,
+        36 => vk::Format::R16G16_UINT,
+        37 => vk::Format::R16G16_SNORM,
+        38 => vk::Format::R16G16_SINT,
+        40 => vk::Format::D32_SFLOAT,
+        41 => vk::Format::R32_SFLOAT,
+        42 => vk::Format::R32_UINT,
+        43 => vk::Format::R32_SINT,
+        45 => vk::Format::D24_UNORM_S8_UINT,
+        49 => vk::Format::R8G8_UNORM,
+        50 => vk::Format::R8G8_UINT,
+        51 => vk::Format::R8G8_SNORM,
+        52 => vk::Format::R8G8_SINT,
+        54 => vk::Format::R16_SFLOAT,
+        55 => vk::Format::D16_UNORM,
+        56 => vk::Format::R16_UNORM,
+        57 => vk::Format::R16_UINT,
+        58 => vk::Format::R16_SNORM,
+        59 => vk::Format::R16_SINT,
+        61 => vk::Format::R8_UNORM,
+        62 => vk::Format::R8_UINT,
+        63 => vk::Format::R8_SNORM,
+        64 => vk::Format::R8_SINT,
+        85 => vk::Format::R5G6B5_UNORM_PACK16,
+        86 => vk::Format::A1R5G5B5_UNORM_PACK16,
+        87 | 88 => vk::Format::B8G8R8A8_UNORM,
+        91 | 93 => vk::Format::B8G8R8A8_SRGB,
+        115 => vk::Format::A4R4G4B4_UNORM_PACK16,
+        _ => vk::Format::UNDEFINED,
+    }
+}
+
+/// Returns the byte width of a vertex attribute DXGI format (for `D3D12_APPEND_ALIGNED_ELEMENT`).
+fn dxgi_format_byte_size(dxgi: u32) -> u32 {
+    match dxgi {
+        2..=4 => 16,
+        6..=8 => 12,
+        10..=14 | 16..=18 => 8,
+        24..=32 | 34..=38 | 41..=43 | 87..=93 => 4,
+        49..=52 | 54..=59 | 85 | 86 | 115 => 2,
+        61..=64 => 1,
+        _ => 16,
+    }
+}
+
+/// Maps a DXGI vertex-attribute format to its SPIR-V / DXBC [`ComponentType`].
+pub fn dxgi_format_component_type(dxgi: u32) -> ComponentType {
+    match dxgi {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => ComponentType::Uint,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => ComponentType::Sint,
+        _ => ComponentType::Float,
+    }
+}
+
+/// Decodes State Blob B into Vulkan rendering formats, topology, sample count, and vertex input.
+pub fn decode_blob_b_to_vk(
+    blob_b: &BlobBState,
+) -> (
+    RenderingFormats,
+    PrimitiveTopologyKind,
+    vk::SampleCountFlags,
+    VertexInputDesc,
+) {
+    let mut rendering = RenderingFormats::default();
+    let rt_count = usize::from(blob_b.rt_count).min(8);
+    for &dxgi in &blob_b.rtv_formats[..rt_count] {
+        rendering.color_formats.push(dxgi_format_to_vk(u32::from(dxgi)));
+    }
+    let dsv = u32::from(blob_b.dsv_format);
+    let (depth_fmt, stencil_fmt) = match dsv {
+        20 => (vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT),
+        40 => (vk::Format::D32_SFLOAT, vk::Format::UNDEFINED),
+        45 => (vk::Format::D24_UNORM_S8_UINT, vk::Format::D24_UNORM_S8_UINT),
+        55 => (vk::Format::D16_UNORM, vk::Format::UNDEFINED),
+        _ => (vk::Format::UNDEFINED, vk::Format::UNDEFINED),
+    };
+    rendering.depth_format = depth_fmt;
+    rendering.stencil_format = stencil_fmt;
+
+    let topology = match blob_b.topology_type {
+        1 => PrimitiveTopologyKind::PointList,
+        2 => PrimitiveTopologyKind::LineList,
+        _ => PrimitiveTopologyKind::TriangleList,
+    };
+    let samples = match blob_b.sample_count {
+        2 => vk::SampleCountFlags::TYPE_2,
+        4 => vk::SampleCountFlags::TYPE_4,
+        8 => vk::SampleCountFlags::TYPE_8,
+        _ => vk::SampleCountFlags::TYPE_1,
+    };
+
+    let mut vertex_input = VertexInputDesc::default();
+    let mut slot_offsets = [0u32; 32];
+    let mut seen_slots = [false; 32];
+    for (idx, el) in blob_b.elements.iter().enumerate() {
+        let slot = el.input_slot as usize;
+        if slot >= 32 {
+            continue;
+        }
+        let fmt = dxgi_format_to_vk(el.dxgi_format);
+        let vk_fmt = if fmt == vk::Format::UNDEFINED {
+            vk::Format::R32G32B32A32_SFLOAT
+        } else {
+            fmt
+        };
+        let byte_size = dxgi_format_byte_size(el.dxgi_format);
+        let offset = if el.aligned_byte_offset == u32::MAX {
+            slot_offsets[slot]
+        } else {
+            el.aligned_byte_offset
+        };
+        slot_offsets[slot] = offset.saturating_add(byte_size);
+        if !seen_slots[slot] {
+            seen_slots[slot] = true;
+            vertex_input.bindings.push(vk::VertexInputBindingDescription {
+                binding: el.input_slot,
+                stride: 0, // Runtime stride supplied via `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`
+                input_rate: if el.classification == 1 {
+                    vk::VertexInputRate::INSTANCE
+                } else {
+                    vk::VertexInputRate::VERTEX
+                },
+            });
+        }
+        vertex_input.attributes.push(vk::VertexInputAttributeDescription {
+            location: idx as u32,
+            binding: el.input_slot,
+            format: vk_fmt,
+            offset,
+        });
+    }
+    vertex_input.bindings.sort_by_key(|b| b.binding);
+
+    (rendering, topology, samples, vertex_input)
 }

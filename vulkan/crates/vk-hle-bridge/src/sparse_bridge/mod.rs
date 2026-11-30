@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vk_backend::{DescriptorFilterEngine, FilteredHeapSpan, QueueRole, VulkanDevice};
 use vk_cmd_ir::{PipelineId, RecordedCommandList, Segment};
 use vk_memory::{
-    AddressSpace, ArenaAddressingKind, MemoryBackingKind, PAGE_SIZE, PhysFrameId,
+    AddressSpace, ArenaAddressingKind, FrameHandle, MemoryBackingKind, PAGE_SIZE, PhysFrameId,
     SubmissionSnapshot,
 };
 use vk_replay::ReplayBufferBinding;
@@ -32,6 +32,7 @@ use crate::sparse_bridge::readback::{
 };
 use crate::sparse_bridge::uploads::{
     PreparedUploadBatch, plan_delta_uploads, plan_filtered_descriptor_patch, record_upload_batch,
+    resolve_pending_slot_zeros,
 };
 
 /// Cumulative telemetry snapshot exported by [`LiveSparseBridge::stats`].
@@ -79,6 +80,9 @@ struct SparseBridgeInner {
     preparing_timelines: FxHashSet<u64>,
     in_flight_timelines: VecDeque<(u64, QueueRole, Arc<AtomicU64>)>,
     overflow_staging: VecDeque<(u64, LiveRingBuffer)>,
+    /// Frames & filtered-heap page VAs whose GPU zero-fills were scheduled in a preparing
+    /// submission; restored if the submission aborts before `scheduler.submit()`.
+    pending_zero_by_timeline: FxHashMap<u64, (Vec<FrameHandle>, Vec<u64>)>,
     direct_upload_bytes: u64,
     staged_upload_bytes: u64,
     descriptor_patches_applied: u64,
@@ -116,7 +120,10 @@ impl LiveSparseBridge {
         forced_backing: Option<MemoryBackingKind>,
         forced_arena: Option<ArenaAddressingKind>,
     ) -> Result<Self, BridgeError> {
-        let arena = LiveSparseArena::new(&device, forced_arena)?;
+        let mut arena = LiveSparseArena::new(&device, forced_arena)?;
+        if let Err(err) = arena.init_internal_scratch(&device, &scheduler) {
+            tracing::debug!(error = %err, "internal arena scratch region unavailable; using dedicated scratch pool");
+        }
         let heap_base = arena.heap_base();
         let aperture_bytes = arena.aperture_bytes();
         let arena_kind = arena.kind();
@@ -152,6 +159,7 @@ impl LiveSparseBridge {
                 preparing_timelines: FxHashSet::default(),
                 in_flight_timelines: VecDeque::new(),
                 overflow_staging: VecDeque::new(),
+                pending_zero_by_timeline: FxHashMap::default(),
                 direct_upload_bytes: 0,
                 staged_upload_bytes: 0,
                 descriptor_patches_applied: 0,
@@ -183,6 +191,11 @@ impl LiveSparseBridge {
     /// Returns all chunk bindings for [`vk_replay::ReplayResourceTable::set_sparse_arena_chunks`].
     pub fn replay_arena_bindings(&self) -> Vec<ReplayBufferBinding> {
         self.inner.lock().arena.replay_bindings()
+    }
+
+    /// Returns the arena-backed internal replay scratch slices (positive guest-relative VAs).
+    pub fn internal_scratch_slices(&self) -> Vec<vk_replay::ScratchSlice> {
+        self.inner.lock().arena.internal_scratch_slices().to_vec()
     }
 
     /// Returns a shared handle to the set of 64 KiB page-aligned guest VAs currently bound in the
@@ -382,6 +395,7 @@ impl LiveSparseBridge {
             return Err(BridgeError::DeviceLost("LiveSparseBridge shut down".into()));
         }
 
+        let t0 = std::time::Instant::now();
         let owned_snap = match snapshot {
             Some(s) => Some(s),
             None => {
@@ -392,12 +406,14 @@ impl LiveSparseBridge {
                 }
             }
         };
+        let capture_ms = t0.elapsed().as_millis();
 
         let target_seq = owned_snap
             .as_ref()
             .map_or_else(|| self.address_space.published_space_seq(), |s| s.submit_space_seq());
 
         // Step A+B: Serialized outer `sparse_bind_lock` preserves strict `drain -> bind -> bound_pages` order.
+        let t_bind = std::time::Instant::now();
         let mut touched_frames = {
             let _bind_guard = self.sparse_bind_lock.lock();
             let deltas = self.address_space.drain_mapping_deltas_up_to(target_seq);
@@ -413,10 +429,14 @@ impl LiveSparseBridge {
                         .build_sparse_batch_for_deltas(&g_ref.arena, &deltas)?
                 }
             };
+            let build_ms = t_bind.elapsed().as_millis();
             if !prepared.batch.ops.is_empty() {
                 tracing::debug!(
+                    capture_ms,
+                    build_ms,
                     deltas = deltas.len(),
                     sparse_ops = prepared.batch.ops.len(),
+                    spans = owned_snap.as_ref().map_or(0, |s| s.delta.spans.len()),
                     "LiveSparseBridge submitting vkQueueBindSparse batch"
                 );
                 // SAFETY: All sparse chunk `VkBuffer`s and 32 MiB `VkDeviceMemory` handles are owned by
@@ -474,10 +494,21 @@ impl LiveSparseBridge {
             g.next_bridge_timeline += 1;
             g.preparing_timelines.insert(timeline);
 
-            let mut upload_batch = if let Some(ref snap) = owned_snap
+            let mut upload_batch = PreparedUploadBatch::default();
+            let g_ref = &mut *g;
+            if let Err(err) = resolve_pending_slot_zeros(
+                &g_ref.arena,
+                &mut g_ref.pool,
+                any_gpu_in_flight,
+                &mut upload_batch,
+            ) {
+                g_ref.preparing_timelines.remove(&timeline);
+                self.reclaim_completed_locked(g_ref);
+                return Err(err);
+            }
+            if let Some(ref snap) = owned_snap
                 && !snap.delta.is_empty()
             {
-                let g_ref = &mut *g;
                 match plan_delta_uploads(
                     &self.device,
                     &g_ref.arena,
@@ -488,17 +519,33 @@ impl LiveSparseBridge {
                     |_| any_gpu_in_flight,
                     |slot_va, _| resolved_tsharps.get(&slot_va).copied(),
                 ) {
-                    Ok(b) => b,
+                    Ok(mut b) => {
+                        b.merge_zero_init_from(upload_batch);
+                        upload_batch = b;
+                    }
                     Err(err) => {
+                        g_ref.pool.restore_pending_zeros(
+                            upload_batch.gpu_zeroed_frames,
+                            upload_batch.gpu_zeroed_filtered_vas,
+                        );
                         g_ref.preparing_timelines.remove(&timeline);
                         self.reclaim_completed_locked(g_ref);
                         return Err(err);
                     }
                 }
-            } else {
-                PreparedUploadBatch::default()
-            };
+            }
 
+            if !upload_batch.gpu_zeroed_frames.is_empty()
+                || !upload_batch.gpu_zeroed_filtered_vas.is_empty()
+            {
+                g.pending_zero_by_timeline.insert(
+                    timeline,
+                    (
+                        std::mem::take(&mut upload_batch.gpu_zeroed_frames),
+                        std::mem::take(&mut upload_batch.gpu_zeroed_filtered_vas),
+                    ),
+                );
+            }
             g.direct_upload_bytes += upload_batch.direct_bytes;
             g.staged_upload_bytes += upload_batch.staged_bytes;
             g.descriptor_patches_applied += upload_batch.descriptor_patches;
@@ -604,6 +651,7 @@ impl LiveSparseBridge {
     ) {
         let mut g = self.inner.lock();
         g.preparing_timelines.remove(&bridge_timeline);
+        g.pending_zero_by_timeline.remove(&bridge_timeline);
         g.in_flight_timelines
             .push_back((bridge_timeline, role, dispatched_ticket));
     }
@@ -617,6 +665,9 @@ impl LiveSparseBridge {
         }
         let mut g = self.inner.lock();
         g.preparing_timelines.remove(&bridge_timeline);
+        if let Some((frames, filtered_vas)) = g.pending_zero_by_timeline.remove(&bridge_timeline) {
+            g.pool.restore_pending_zeros(frames, filtered_vas);
+        }
         g.writeback.abort_timeline(bridge_timeline);
         let mut keep = VecDeque::with_capacity(g.overflow_staging.len());
         while let Some((tl, buf)) = g.overflow_staging.pop_front() {
@@ -692,9 +743,7 @@ impl LiveSparseBridge {
                 .unwrap_or(false)
         });
 
-        // Single contiguous safe watermark strictly `<` ALL three active sets:
-        // (1) currently preparing submissions, (2) in-flight GPU submissions, and
-        // (3) un-drained `writeback.pending` entries!
+        // Single contiguous safe watermark strictly `<` preparing, in-flight, and pending writebacks.
         let min_active = g
             .preparing_timelines
             .iter()
@@ -702,19 +751,12 @@ impl LiveSparseBridge {
             .chain(g.in_flight_timelines.iter().map(|&(tl, _, _)| tl))
             .chain(g.writeback.min_pending_timeline())
             .min();
-        let safe_tl = match min_active {
-            Some(m) => m.saturating_sub(1),
-            None => g.next_bridge_timeline.saturating_sub(1),
-        };
+        let safe_tl = min_active.unwrap_or(g.next_bridge_timeline).saturating_sub(1);
 
         // Destroy ALL overflow staging buffers whose timeline `<= safe_tl` (order-independent).
         let mut keep = VecDeque::with_capacity(g.overflow_staging.len());
         while let Some((tl, buf)) = g.overflow_staging.pop_front() {
-            if tl <= safe_tl {
-                buf.destroy(&self.device);
-            } else {
-                keep.push_back((tl, buf));
-            }
+            if tl <= safe_tl { buf.destroy(&self.device); } else { keep.push_back((tl, buf)); }
         }
         g.overflow_staging = keep;
 
@@ -744,6 +786,7 @@ impl LiveSparseBridge {
         g.arena.destroy(&self.device);
         g.pool.destroy();
         g.preparing_timelines.clear();
+        g.pending_zero_by_timeline.clear();
         g.in_flight_timelines.clear();
         self.bound_pages.write().clear();
     }

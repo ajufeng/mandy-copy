@@ -24,10 +24,32 @@ use vk_textures::{DecodedTsharp, Gfx10ImageType, tsharp_index_word, tsharp_key};
 use crate::error::BridgeError;
 use crate::submitter::LiveVulkanSubmitter;
 
-/// Size of the Set 0 `BINDING_DESCRIPTOR_TABLE` open-addressed SSBO (2,048 x 32-byte slots = 64 KiB).
-const DESCRIPTOR_TABLE_SLOTS: usize = 2_048;
-const DESCRIPTOR_TABLE_ENTRY_BYTES: usize = 32;
-const DESCRIPTOR_TABLE_BYTES: u64 = (DESCRIPTOR_TABLE_SLOTS * DESCRIPTOR_TABLE_ENTRY_BYTES) as u64;
+/// Open-addressed Set 0 `BINDING_DESCRIPTOR_TABLE` SSBO layout matching
+/// `vk-shader-compiler/src/abi_bindless.rs` (`BindlessDescTable`) & `mimg_desc.rs`:
+/// - Offset `0..4`: `mask: u32 = DESCRIPTOR_TABLE_SLOTS - 1` (power of two minus 1).
+/// - Offset `4 + slot * 40`: 10 `u32`s (`key[0..8]`, `slot_index`, `kind`).
+const DESCRIPTOR_TABLE_SLOTS: usize = 8_192;
+const DESCRIPTOR_TABLE_MASK: u32 = (DESCRIPTOR_TABLE_SLOTS as u32) - 1;
+const DESCRIPTOR_TABLE_HEADER_BYTES: u64 = 4;
+const DESCRIPTOR_TABLE_ENTRY_BYTES: usize = 40;
+const DESCRIPTOR_TABLE_BYTES: u64 =
+    DESCRIPTOR_TABLE_HEADER_BYTES + (DESCRIPTOR_TABLE_SLOTS * DESCRIPTOR_TABLE_ENTRY_BYTES) as u64;
+const DESCRIPTOR_TABLE_MAX_PROBES: u32 = 8;
+
+/// FNV-1a 32-bit hash matching `vk-shader-compiler/src/lower/mimg_desc.rs` (`DescriptorHashMode::Fnv1a`).
+#[inline]
+fn fnv1a_desc_key(key: [u32; 8]) -> u32 {
+    let mut h = 2_166_136_261u32;
+    for w in key {
+        h = (h ^ w).wrapping_mul(16_777_619);
+    }
+    h
+}
+
+struct DescTableState {
+    buffer: Option<OwnedBdaBuffer>,
+    keys: Vec<[u32; 8]>,
+}
 
 /// Live Bindless Set 0 descriptor manager wired into `DeviceX` via [`DescriptorHook`].
 pub struct BridgeDescriptorManager {
@@ -36,10 +58,11 @@ pub struct BridgeDescriptorManager {
     config: BindlessConfig,
     max_sampler_anisotropy: f32,
     max_sampler_lod_bias: f32,
-    table_buffer: Mutex<Option<OwnedBdaBuffer>>,
+    table_buffer: Mutex<DescTableState>,
     allocator: Mutex<BindlessAllocator>,
     resource_views: Mutex<FxHashMap<ResourceId, Vec<ViewKey>>>,
     samplers: Mutex<FxHashMap<[u32; 4], (u32, vk::Sampler)>>,
+    fallback_sampler: Mutex<Option<vk::Sampler>>,
     submitter: Weak<LiveVulkanSubmitter>,
     updates_written: AtomicU64,
     destroyed: AtomicBool,
@@ -55,7 +78,7 @@ impl BridgeDescriptorManager {
         config: BindlessConfig,
         submitter: Weak<LiveVulkanSubmitter>,
     ) -> Result<Self, BridgeError> {
-        let table_buffer = OwnedBdaBuffer::new_suballocated(
+        let mut table_buffer = OwnedBdaBuffer::new_suballocated(
             Arc::clone(&device),
             suballoc,
             DESCRIPTOR_TABLE_BYTES,
@@ -64,6 +87,9 @@ impl BridgeDescriptorManager {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             true,
         )?;
+        let zero_init = vec![0u8; DESCRIPTOR_TABLE_BYTES as usize];
+        let _ = table_buffer.write_bytes(0, &zero_init);
+        let _ = table_buffer.write_bytes(0, &DESCRIPTOR_TABLE_MASK.to_le_bytes());
 
         if config.binding_enabled(BINDING_DESCRIPTOR_TABLE) {
             let buf_info = [vk::DescriptorBufferInfo::default()
@@ -93,6 +119,38 @@ impl BridgeDescriptorManager {
         };
         let max_sampler_anisotropy = limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = limits.max_sampler_lod_bias.max(0.0);
+        // Populate Set 0 `BINDING_SAMPLER` fallback slot 0 with a valid linear-clamp `VkSampler`
+        // so shaders using inline literal samplers or unregistered S# descriptors never sample
+        // through an uninitialized null descriptor.
+        let fallback_sampler = if config.binding_enabled(BINDING_SAMPLER) {
+            let sci = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .min_lod(0.0)
+                .max_lod(vk::LOD_CLAMP_NONE);
+            // SAFETY: `device` is valid and `sci` uses baseline Vulkan 1.0 sampler parameters.
+            match unsafe { device.raw().create_sampler(&sci, None) } {
+                Ok(s) => {
+                    let img_info = [vk::DescriptorImageInfo::default().sampler(s)];
+                    let write = [vk::WriteDescriptorSet::default()
+                        .dst_set(set0)
+                        .dst_binding(BINDING_SAMPLER)
+                        .dst_array_element(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(&img_info)];
+                    // SAFETY: `set0` is live and `BINDING_SAMPLER` slot 0 is reserved for fallback.
+                    unsafe { device.raw().update_descriptor_sets(&write, &[]) };
+                    Some(s)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let allocator = BindlessAllocator::new(&config);
         Ok(Self {
             device,
@@ -100,10 +158,14 @@ impl BridgeDescriptorManager {
             config,
             max_sampler_anisotropy,
             max_sampler_lod_bias,
-            table_buffer: Mutex::new(Some(table_buffer)),
+            table_buffer: Mutex::new(DescTableState {
+                buffer: Some(table_buffer),
+                keys: vec![[0u32; 8]; DESCRIPTOR_TABLE_SLOTS],
+            }),
             allocator: Mutex::new(allocator),
             resource_views: Mutex::new(FxHashMap::default()),
             samplers: Mutex::new(FxHashMap::default()),
+            fallback_sampler: Mutex::new(fallback_sampler),
             submitter,
             updates_written: AtomicU64::new(0),
             destroyed: AtomicBool::new(false),
@@ -130,23 +192,46 @@ impl BridgeDescriptorManager {
             }
         }
         drop(samplers);
+        if let Some(s) = self.fallback_sampler.lock().take() {
+            // SAFETY: Caller has waited for GPU idle before tearing down host resources.
+            unsafe { self.device.raw().destroy_sampler(s, None) };
+        }
         self.resource_views.lock().clear();
-        self.table_buffer.lock().take();
+        let mut tbl = self.table_buffer.lock();
+        tbl.buffer.take();
+        tbl.keys.clear();
     }
 
-    fn write_table_entry(&self, key: u64, slot_index: u32, kind_tag: u32, aux_va: u64) {
-        let mut guard = self.table_buffer.lock();
-        let Some(ref mut buf) = *guard else {
+    fn write_desc_table_entry(&self, key: [u32; 8], slot_index: u32, kind: u32) {
+        if key == [0u32; 8] {
             return;
-        };
-        let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) % DESCRIPTOR_TABLE_SLOTS;
-        let offset = (slot * DESCRIPTOR_TABLE_ENTRY_BYTES) as u64;
+        }
+        let mut guard = self.table_buffer.lock();
+        if guard.buffer.is_none() || guard.keys.len() != DESCRIPTOR_TABLE_SLOTS {
+            return;
+        }
+        let h = fnv1a_desc_key(key);
+        let mut chosen = ((h.wrapping_add(DESCRIPTOR_TABLE_MAX_PROBES - 1)) & DESCRIPTOR_TABLE_MASK)
+            as usize;
+        for k in 0..DESCRIPTOR_TABLE_MAX_PROBES {
+            let s = (h.wrapping_add(k) & DESCRIPTOR_TABLE_MASK) as usize;
+            if guard.keys[s] == key || guard.keys[s] == [0u32; 8] {
+                chosen = s;
+                break;
+            }
+        }
+        guard.keys[chosen] = key;
+        let offset =
+            DESCRIPTOR_TABLE_HEADER_BYTES + (chosen * DESCRIPTOR_TABLE_ENTRY_BYTES) as u64;
         let mut record = [0u8; DESCRIPTOR_TABLE_ENTRY_BYTES];
-        record[0..8].copy_from_slice(&key.to_le_bytes());
-        record[8..12].copy_from_slice(&slot_index.to_le_bytes());
-        record[12..16].copy_from_slice(&kind_tag.to_le_bytes());
-        record[16..24].copy_from_slice(&aux_va.to_le_bytes());
-        let _ = buf.write_bytes(offset, &record);
+        for (i, &w) in key.iter().enumerate() {
+            record[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        record[32..36].copy_from_slice(&slot_index.to_le_bytes());
+        record[36..40].copy_from_slice(&kind.to_le_bytes());
+        if let Some(ref mut buf) = guard.buffer {
+            let _ = buf.write_bytes(offset, &record);
+        }
     }
 
     /// Resolves a raw GFX10 `T#` descriptor (`words`) from either `CreatePlacedSRV`/`UAV` or
@@ -154,7 +239,7 @@ impl BridgeDescriptorManager {
     /// returning its encoded `dword 6` (`tsharp_index_word`) if a live texture matches.
     pub fn resolve_tsharp_for_filter(
         &self,
-        raw_slot_va: u64,
+        _raw_slot_va: u64,
         words: [u32; 8],
         is_storage: bool,
     ) -> Option<u32> {
@@ -182,7 +267,7 @@ impl BridgeDescriptorManager {
             Gfx10ImageType::Image3d => 8,
             Gfx10ImageType::Cube => 9,
         };
-        self.bind_image_descriptor(resource_id, view_dim, is_storage, raw_slot_va)
+        self.bind_image_descriptor(resource_id, view_dim, is_storage, clean_words)
     }
 
     fn bind_image_descriptor(
@@ -190,7 +275,7 @@ impl BridgeDescriptorManager {
         resource_id: ResourceId,
         view_dimension: u32,
         is_storage: bool,
-        dest_va: u64,
+        words: [u32; 8],
     ) -> Option<u32> {
         let submitter = self.submitter.upgrade()?;
         let info = submitter.lookup_image_descriptor_info(resource_id)?;
@@ -298,8 +383,25 @@ impl BridgeDescriptorManager {
             }
         }
 
-        let kind = if is_storage { 0x100 } else { 1 };
-        self.write_table_entry(dest_va, slot.index, kind, vk::Handle::as_raw(info.image));
+        let dim_tag_bit: u32 = match dim {
+            ImageDimension::Dim2d => 0,
+            ImageDimension::Dim2dArray => 1,
+            ImageDimension::Dim3d => 2,
+            ImageDimension::Dim1d => 3,
+            ImageDimension::Dim1dArray => 4,
+            ImageDimension::Dim2dMs => 5,
+            ImageDimension::Dim2dMsArray => 6,
+        };
+        let kind = 1u32 << (dim_tag_bit + if is_storage { 8 } else { 0 });
+        self.write_desc_table_entry(words, slot.index, kind);
+        tracing::trace!(
+            res_id = resource_id.0,
+            slot = slot.index,
+            binding,
+            kind,
+            is_storage,
+            "bind_image_descriptor bound Set 0 view"
+        );
         Some(tsharp_index_word(slot.index, kind))
     }
 
@@ -307,10 +409,20 @@ impl BridgeDescriptorManager {
         if !self.config.binding_enabled(BINDING_SAMPLER) {
             return None;
         }
+        let sampler_key = [
+            spec.words[0],
+            spec.words[1],
+            spec.words[2],
+            spec.words[3],
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+        ];
         let mut cache = self.samplers.lock();
         if let Some(&(slot, _)) = cache.get(&spec.words) {
-            self.write_table_entry(spec.dest_va, slot, 2, 0);
-            return Some(slot);
+            self.write_desc_table_entry(sampler_key, slot, 0);
+            return None;
         }
 
         let handle = {
@@ -425,8 +537,11 @@ impl BridgeDescriptorManager {
         }
 
         cache.insert(spec.words, (slot, sampler));
-        self.write_table_entry(spec.dest_va, slot, 2, 0);
-        Some(slot)
+        self.write_desc_table_entry(sampler_key, slot, 0);
+        tracing::trace!(slot, words = ?spec.words, "bind_sampler_descriptor bound Set 0 sampler");
+        // Never overwrite S# word 3 in guest memory: shaders resolve samplers via `%desc_lookup_fn`
+        // hashing `[w0, w1, w2, w3, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]`.
+        None
     }
 }
 
@@ -437,20 +552,7 @@ impl DescriptorHook for BridgeDescriptorManager {
         }
         self.updates_written.fetch_add(1, Ordering::Relaxed);
         match update {
-            DescriptorUpdate::Cbv {
-                dest_va,
-                buffer_va,
-                size_bytes,
-                ..
-            } => {
-                let resolved_bda = self
-                    .submitter
-                    .upgrade()
-                    .and_then(|s| s.resolve_guest_bda(buffer_va))
-                    .unwrap_or(buffer_va);
-                self.write_table_entry(dest_va, size_bytes, 3, resolved_bda);
-                None
-            }
+            DescriptorUpdate::Cbv { .. } => None,
             DescriptorUpdate::Srv {
                 dest_va,
                 resource_id,
@@ -460,13 +562,9 @@ impl DescriptorHook for BridgeDescriptorManager {
                 ..
             } => {
                 if is_buffer {
-                    let bda = resource_id
-                        .and_then(|id| self.submitter.upgrade()?.buffer_device_address(id))
-                        .unwrap_or(0);
-                    self.write_table_entry(dest_va, 0, 4, bda);
                     None
                 } else if let Some(id) = resource_id {
-                    self.bind_image_descriptor(id, view_dimension, false, dest_va)
+                    self.bind_image_descriptor(id, view_dimension, false, words)
                 } else {
                     self.resolve_tsharp_for_filter(dest_va, words, false)
                 }
@@ -480,19 +578,15 @@ impl DescriptorHook for BridgeDescriptorManager {
                 ..
             } => {
                 if is_buffer {
-                    let bda = resource_id
-                        .and_then(|id| self.submitter.upgrade()?.buffer_device_address(id))
-                        .unwrap_or(0);
-                    self.write_table_entry(dest_va, 0, 5, bda);
                     None
                 } else if let Some(id) = resource_id {
-                    self.bind_image_descriptor(id, view_dimension, true, dest_va)
+                    self.bind_image_descriptor(id, view_dimension, true, words)
                 } else {
                     self.resolve_tsharp_for_filter(dest_va, words, true)
                 }
             }
             DescriptorUpdate::Sampler {
-                dest_va,
+                dest_va: _,
                 filter,
                 address_u,
                 address_v,
@@ -514,7 +608,6 @@ impl DescriptorHook for BridgeDescriptorManager {
                 min_lod,
                 max_lod,
                 words,
-                dest_va,
             }),
         }
     }
@@ -580,7 +673,6 @@ struct SamplerSpec {
     min_lod: f32,
     max_lod: f32,
     words: [u32; 4],
-    dest_va: u64,
 }
 
 impl Drop for BridgeDescriptorManager {

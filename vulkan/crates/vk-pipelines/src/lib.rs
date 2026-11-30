@@ -67,7 +67,8 @@ pub use pso::{
     GraphicsPsoDesc, OwnedShaderModule, PipelineBuildMode, PrimitiveTopologyKind, PsoSideEffects,
     RasterizerState, RenderingFormats, ShaderStageInput, StencilOpState, VertexInputDesc,
     build_compute_pipeline, build_monolithic_graphics_pipeline, color_write_mask_from_nibble,
-    dynamic_states_for_caps, is_integer_vk_format, validate_graphics_pso_desc,
+    decode_blob_b_to_vk, dxgi_format_component_type, dxgi_format_to_vk, dynamic_states_for_caps,
+    is_integer_vk_format, validate_graphics_pso_desc,
 };
 pub use sample_mask::{
     FULL_QUAD_PIXEL_MASK, SampleMaskSource, SampleMaskTwinCache, patch_fragment_sample_mask,

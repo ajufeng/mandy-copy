@@ -372,8 +372,15 @@ pub fn build_monolithic_graphics_pipeline(
         .logic_op_enable(false)
         .attachments(&vk_blend_attachments);
 
-    let dyn_states =
+    let mut dyn_states =
         dynamic_states_for_caps(caps, desc.vertex_input.use_dynamic_vertex_input, is_mesh);
+    if !is_mesh
+        && !desc.vertex_input.bindings.is_empty()
+        && caps.extended_dynamic_state
+        && !(desc.vertex_input.use_dynamic_vertex_input && caps.vertex_input_dynamic_state)
+    {
+        dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    }
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
     let mut rendering_ci = vk::PipelineRenderingCreateInfo::default()

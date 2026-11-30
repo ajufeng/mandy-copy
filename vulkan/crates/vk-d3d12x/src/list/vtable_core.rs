@@ -9,7 +9,7 @@ use vk_cmd_ir::{
 };
 
 use crate::ffi::{checked_ref, checked_slice, ffi_guard};
-use crate::list::{ListXObject, ROOT_PARAM_STRIDE_DWORDS, convert_rect};
+use crate::list::{ListXObject, convert_rect};
 use crate::objects::{
     AllocatorXObject, HeapXObject, PsoXObject, QueryHeapXObject, ResourceXObject,
 };
@@ -431,11 +431,25 @@ pub(crate) unsafe extern "win64" fn list_set_root_table<const IS_COMPUTE: bool>(
         } else {
             PipelineBindPoint::Graphics
         };
-        let _ = obj.inner.recorder.lock().set_root_gpu_va(
-            bp,
-            root_parameter_index.saturating_mul(ROOT_PARAM_STRIDE_DWORDS),
-            GpuVa(base_descriptor.ptr),
-        );
+        let offset = obj
+            .inner
+            .resolve_root_param_offset(IS_COMPUTE, root_parameter_index);
+        if obj
+            .inner
+            .device
+            .console_extended_descriptor_heap
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // Xbox Series console ABI: root descriptor tables occupy 1 user SGPR (`ptr32_lo`).
+            let ptr32 = (base_descriptor.ptr & 0xFFFF_FFFF) as u32;
+            let _ = obj.inner.recorder.lock().set_root_data(bp, offset, &[ptr32]);
+        } else {
+            let _ = obj
+                .inner
+                .recorder
+                .lock()
+                .set_root_gpu_va(bp, offset, GpuVa(base_descriptor.ptr));
+        }
     });
 }
 
@@ -455,8 +469,9 @@ pub(crate) unsafe extern "win64" fn list_set_root_32bit_constant<const IS_COMPUT
         } else {
             PipelineBindPoint::Graphics
         };
-        let offset = root_parameter_index
-            .saturating_mul(ROOT_PARAM_STRIDE_DWORDS)
+        let offset = obj
+            .inner
+            .resolve_root_param_offset(IS_COMPUTE, root_parameter_index)
             .saturating_add(dest_offset_in_32bit_values);
         let _ = obj
             .inner
@@ -490,8 +505,9 @@ pub(crate) unsafe extern "win64" fn list_set_root_32bit_constants<const IS_COMPU
         } else {
             PipelineBindPoint::Graphics
         };
-        let offset = root_parameter_index
-            .saturating_mul(ROOT_PARAM_STRIDE_DWORDS)
+        let offset = obj
+            .inner
+            .resolve_root_param_offset(IS_COMPUTE, root_parameter_index)
             .saturating_add(dest_offset_in_32bit_values);
         let _ = obj.inner.recorder.lock().set_root_data(bp, offset, words);
     });
@@ -512,11 +528,14 @@ pub(crate) unsafe extern "win64" fn list_set_root_view<const IS_COMPUTE: bool>(
         } else {
             PipelineBindPoint::Graphics
         };
-        let _ = obj.inner.recorder.lock().set_root_gpu_va(
-            bp,
-            root_parameter_index.saturating_mul(ROOT_PARAM_STRIDE_DWORDS),
-            GpuVa(buffer_location),
-        );
+        let offset = obj
+            .inner
+            .resolve_root_param_offset(IS_COMPUTE, root_parameter_index);
+        let _ = obj
+            .inner
+            .recorder
+            .lock()
+            .set_root_gpu_va(bp, offset, GpuVa(buffer_location));
     });
 }
 

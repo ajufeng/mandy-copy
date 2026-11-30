@@ -307,6 +307,7 @@ pub fn build_header_from_listing<'a>(
         psv0: None,
         rdef: None,
         sfi0: None,
+        inline_vb_table_abi: false,
         code: Cow::Borrowed(code),
     }
 }

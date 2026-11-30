@@ -17,7 +17,7 @@ use vk_linux_loader::{
     StaticTlsTemplate, lookup_live_module_metadata,
 };
 use vk_memory::{
-    AddressSpace, GuestPageNumber, MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC,
+    AddressSpace, GuestPageNumber, MAP_FLAG_IS_GUARDED, MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC,
     MAP_FLAG_RESERVATION_HEAD, MAX_GUEST_VA, PAGE_SIZE_USIZE, SectionView, WritePolicy,
 };
 use vk_os_pal::{
@@ -399,6 +399,7 @@ impl HleHostState {
         reservation_id: u32,
         is_head: bool,
         write_policy: WritePolicy,
+        initially_guarded: bool,
     ) {
         let Some(space) = self.address_space.lock().clone() else {
             return;
@@ -426,6 +427,9 @@ impl HleHostState {
             }
         };
         let mut flags = MAP_FLAG_IS_MEM_MAPPED;
+        if initially_guarded {
+            flags |= MAP_FLAG_IS_GUARDED;
+        }
         if matches!(prot, PageProt::ExecuteRead | PageProt::ExecuteReadWrite) {
             flags |= MAP_FLAG_ORIG_EXEC;
         }

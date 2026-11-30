@@ -203,13 +203,50 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_vertex_entry(&mut self, pc_init_count: usize) {
-        for r in 0..pc_init_count {
-            let val = self.abi.load_pc_dword(&mut self.b, r as u32);
-            self.write_sgpr(r as u8, val);
+        let u32_ty = self.b.ty_u32();
+        let i32_ty = self.b.ty_i32();
+        if self.abi.meta.inline_vb_table_abi {
+            // Xbox native pipeline-library VS ABI:
+            //   s[0:1] = 64-bit guest-relative VA of vertex-buffer V# table (16 B/slot)
+            //   s2     = BaseVertex (first_vertex)
+            //   s3     = BaseInstance (first_instance)
+            //   s4..   = user root constants / descriptor pointers from push constants
+            let (vb_lo, vb_hi) = self.abi.load_mesh_out_va_pair(&mut self.b);
+            if pc_init_count > 0 {
+                self.write_sgpr(0, vb_lo);
+            }
+            if pc_init_count > 1 {
+                self.write_sgpr(1, vb_hi);
+            }
+            if pc_init_count > 2 {
+                let bv = if let Some(bv_var) = self.abi.base_vertex {
+                    let v = self.b.load(i32_ty, bv_var, MemoryAccess::NONE, InstFlags::NONE);
+                    self.b.bitcast(u32_ty, v)
+                } else {
+                    self.b.const_u32(0)
+                };
+                self.write_sgpr(2, bv);
+            }
+            if pc_init_count > 3 {
+                let bi = if let Some(bi_var) = self.abi.base_instance {
+                    let v = self.b.load(i32_ty, bi_var, MemoryAccess::NONE, InstFlags::NONE);
+                    self.b.bitcast(u32_ty, v)
+                } else {
+                    self.b.const_u32(0)
+                };
+                self.write_sgpr(3, bi);
+            }
+            for r in 4..pc_init_count {
+                let val = self.abi.load_pc_dword(&mut self.b, r as u32);
+                self.write_sgpr(r as u8, val);
+            }
+        } else {
+            for r in 0..pc_init_count {
+                let val = self.abi.load_pc_dword(&mut self.b, r as u32);
+                self.write_sgpr(r as u8, val);
+            }
         }
         if let (Some(vi), Some(bv)) = (self.abi.vertex_index, self.abi.base_vertex) {
-            let i32_ty = self.b.ty_i32();
-            let u32_ty = self.b.ty_u32();
             let v_idx = self.b.load(i32_ty, vi, MemoryAccess::NONE, InstFlags::NONE);
             let b_vtx = self.b.load(i32_ty, bv, MemoryAccess::NONE, InstFlags::NONE);
             let rel = self.b.isub(v_idx, b_vtx);
@@ -217,8 +254,6 @@ impl<'a> LowerCtx<'a> {
             self.write_vgpr_raw(0, rel_u);
         }
         if let (Some(ii), Some(bi)) = (self.abi.instance_index, self.abi.base_instance) {
-            let i32_ty = self.b.ty_i32();
-            let u32_ty = self.b.ty_u32();
             let i_idx = self.b.load(i32_ty, ii, MemoryAccess::NONE, InstFlags::NONE);
             let b_inst = self.b.load(i32_ty, bi, MemoryAccess::NONE, InstFlags::NONE);
             let rel = self.b.isub(i_idx, b_inst);

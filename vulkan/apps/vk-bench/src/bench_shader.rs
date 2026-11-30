@@ -112,6 +112,7 @@ fn synth_header<'a>(stage: DecodeStage, code: &'a [u8]) -> ProgramHeader<'a> {
         psv0: None,
         rdef: None,
         sfi0: None,
+        inline_vb_table_abi: false,
         code: Cow::Borrowed(code),
     }
 }

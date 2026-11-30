@@ -14,7 +14,10 @@ use vk_spv_ir::{
 
 use crate::provider::hash_spirv_words;
 
-pub use crate::blob_a_state::{BlobAPsoState, color_write_mask_from_nibble, is_integer_vk_format};
+pub use crate::blob_a_state::{
+    BlobAPsoState, color_write_mask_from_nibble, decode_blob_b_to_vk, dxgi_format_component_type,
+    dxgi_format_to_vk, is_integer_vk_format,
+};
 pub use crate::handles::{CompiledPipeline, OwnedShaderModule};
 pub use crate::pso_build::{
     build_compute_pipeline, build_monolithic_graphics_pipeline, validate_graphics_pso_desc,
@@ -366,6 +369,17 @@ impl Default for GraphicsPsoDesc {
 }
 
 impl GraphicsPsoDesc {
+    /// Applies decoded Xbox State Blob B (RTV/DSV formats, topology, MSAA sample count, and
+    /// vertex input layout) to this graphics PSO descriptor.
+    pub fn apply_blob_b(&mut self, blob_b: &vk_rdna_decode::BlobBState) {
+        let (rendering, topology, samples, vertex_input) = decode_blob_b_to_vk(blob_b);
+        self.rendering = rendering;
+        self.topology = topology;
+        self.sample_count = samples;
+        self.vertex_input = vertex_input;
+        self.recompute_side_effects();
+    }
+
     /// Applies decoded Xbox [`BlobAPsoState`] (including `effective_mask` into per-attachment
     /// `color_write_mask`) to this graphics PSO descriptor.
     pub fn apply_blob_a(&mut self, blob_a: &BlobAPsoState) {

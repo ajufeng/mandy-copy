@@ -9,7 +9,7 @@ pub use fault::KernelWritePin;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -220,6 +220,7 @@ pub struct AddressSpace {
     pub(crate) hot_frame_count_atomic: AtomicUsize,
     pub(crate) tracked_private_regions: AtomicUsize,
     pub(crate) published_space_seq: AtomicU64,
+    pub(crate) initial_guard_enabled: AtomicBool,
 }
 
 impl AddressSpace {
@@ -272,6 +273,7 @@ impl AddressSpace {
             hot_frame_count_atomic: AtomicUsize::new(0),
             tracked_private_regions: AtomicUsize::new(0),
             published_space_seq: AtomicU64::new(0),
+            initial_guard_enabled: AtomicBool::new(false),
         })
     }
 

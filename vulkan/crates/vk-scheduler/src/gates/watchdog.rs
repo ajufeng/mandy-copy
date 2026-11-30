@@ -143,9 +143,18 @@ impl<T> GateEngine<T> {
             && let Some((victim_role, waited)) = self.oldest_held_gate(now, false)
             && waited >= self.config.present_blocked_grace
         {
+            let gate_info = self.queues[queue_role_index(victim_role)]
+                .front()
+                .and_then(|e| match &e.kind {
+                    GateOpKind::Work { gate, .. } => *gate,
+                    _ => None,
+                });
+            let cur_val = gate_info.and_then(|g| memory.read_value(g.va, g.size));
             tracing::warn!(
                 ?victim_role,
                 waited_ms = waited.as_millis() as u64,
+                ?gate_info,
+                ?cur_val,
                 "vk-scheduler: releasing held gate blocking queued Present (quiescence heuristic)"
             );
             self.stats.present_blocked_releases += 1;
@@ -768,12 +777,7 @@ mod tests {
         engine.enqueue(
             QueueRole::Direct,
             GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_target,
-                    8,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
+                gate: Some(GatePredicate::new(va_target, 8, GateCompareOp::Equal, ValueSize::U32)),
                 writes: SmallVec::new(),
                 payload: 5u32,
             },
@@ -785,10 +789,7 @@ mod tests {
         assert_eq!(r_restored[0].payload, 5);
         assert!(matches!(
             r_restored[0].resolution,
-            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget {
-                demoted: false,
-                ..
-            })
+            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget { demoted: false, .. })
         ));
     }
 }

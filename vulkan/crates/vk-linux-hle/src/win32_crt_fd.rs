@@ -141,9 +141,30 @@ pub unsafe extern "win64" fn crt_read(fd: i32, buf: *mut u8, count: u32) -> i32 
                 set_crt_errno(EBADF);
                 return -1;
             };
-            match entry.lock().file.read(dst) {
-                Ok(n) => n as i32,
-                Err(_) => -1,
+            let space_opt = host.address_space.lock().clone();
+            let pin = space_opt.as_ref().and_then(|space| {
+                let va = buf as u64;
+                let len = u64::from(count);
+                if len > 0 && va.checked_add(len).is_some_and(|end| end <= vk_memory::MAX_GUEST_VA) {
+                    space.begin_kernel_write(va, len).ok()
+                } else {
+                    None
+                }
+            });
+            let res = entry.lock().file.read(dst);
+            match res {
+                Ok(n) => {
+                    if let Some(p) = pin {
+                        p.finish(n > 0);
+                    }
+                    n as i32
+                }
+                Err(_) => {
+                    if let Some(p) = pin {
+                        p.finish(false);
+                    }
+                    -1
+                }
             }
         })
     })

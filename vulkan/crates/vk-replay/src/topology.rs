@@ -322,10 +322,13 @@ impl RectListComputeExpander {
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
             .dst_stage_mask(
                 vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+                    | vk::PipelineStageFlags2::VERTEX_SHADER
                     | vk::PipelineStageFlags2::ALL_TRANSFER,
             )
             .dst_access_mask(
-                vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::TRANSFER_READ,
+                vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::TRANSFER_READ,
             )];
         let post_dep = vk::DependencyInfo::default().memory_barriers(&post);
 

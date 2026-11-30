@@ -136,8 +136,37 @@ impl Default for D3d12XboxPresentParameters {
     }
 }
 
-/// Retail Xbox native graphics PSO deserialization descriptor (`0x68` = 104 bytes, matching
-/// `d3d12_xs_device.cpp:5632-5646`, DeviceX slot 57).
+/// One `{code, code_size, stage_records, stage_records_size}` stage block in the retail Xbox
+/// slot-57 `DeserializeGraphicsPipelineStateX` descriptor (`0x20` = 32 bytes, matching
+/// `runtime/src/native_pso.h:46-63`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XboxNativeStageBlock {
+    pub p_code: *const u8,
+    pub code_size: u64,
+    pub p_records: *const u8,
+    pub records_size: u64,
+}
+
+impl Default for XboxNativeStageBlock {
+    fn default() -> Self {
+        Self {
+            p_code: std::ptr::null(),
+            code_size: 0,
+            p_records: std::ptr::null(),
+            records_size: 0,
+        }
+    }
+}
+
+/// Retail Xbox native graphics PSO deserialization descriptor (`0x108` = 264 bytes, matching
+/// `runtime/src/native_pso.h:53-63`, DeviceX slot 57):
+/// - `+0x00`: root signature
+/// - `+0x08`: State Blob A (blend/depth/raster RDNA2 context registers)
+/// - `+0x18`: State Blob B (RTV/DSV formats, topology, sample count, input layout)
+/// - `+0x28`: Stage slot 0 (`prog_a`/`stage_a` — Pixel Shader)
+/// - `+0x48`: Stage slot 1 (`prog_b`/`stage_b` — Vertex Shader)
+/// - `+0x68..+0x108`: Stage slots 2..6 (`stages_extra[0]` = slot 2 Mesh Shader)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct XboxNativeGraphicsPipelineStateDesc {
@@ -154,6 +183,7 @@ pub struct XboxNativeGraphicsPipelineStateDesc {
     pub prog_b_size: u64,
     pub p_stage_b: *const u8,
     pub stage_b_size: u64,
+    pub stages_extra: [XboxNativeStageBlock; 5],
 }
 
 impl Default for XboxNativeGraphicsPipelineStateDesc {
@@ -172,6 +202,7 @@ impl Default for XboxNativeGraphicsPipelineStateDesc {
             prog_b_size: 0,
             p_stage_b: std::ptr::null(),
             stage_b_size: 0,
+            stages_extra: [XboxNativeStageBlock::default(); 5],
         }
     }
 }
@@ -314,13 +345,15 @@ const _: () = {
     assert!(offset_of!(D3d12XboxPresentParameters, p_extended_descs) == 0x10);
     assert!(offset_of!(D3d12XboxPresentParameters, flags) == 0x18);
 
-    assert!(size_of::<XboxNativeGraphicsPipelineStateDesc>() == 0x68);
+    assert!(size_of::<XboxNativeStageBlock>() == 0x20);
+    assert!(size_of::<XboxNativeGraphicsPipelineStateDesc>() == 0x108);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, p_root_signature) == 0x00);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, p_state_blob) == 0x08);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, state_blob_size) == 0x10);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, p_pipeline_blob) == 0x18);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, p_stage_b) == 0x58);
     assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, stage_b_size) == 0x60);
+    assert!(offset_of!(XboxNativeGraphicsPipelineStateDesc, stages_extra) == 0x68);
 
     assert!(size_of::<XboxNativeComputePipelineStateDesc>() == 0x48);
     assert!(offset_of!(XboxNativeComputePipelineStateDesc, p_root_signature) == 0x00);

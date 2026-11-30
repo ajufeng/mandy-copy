@@ -65,6 +65,99 @@ const FSPX_PACKET_WAVE32: u16 = 1 << 4;
 const FSPX_PACKET_RSRC1: usize = 0x14;
 const FSPX_PACKET_RSRC2: usize = 0x18;
 
+const FSPX_PROLOGUE_LONG_BYTES: usize = 36;
+const FSPX_PROLOGUE_SHORT_BYTES: usize = 24;
+const FSPX_PROLOGUE_VOP3_OPCODE: u32 = 0xD580;
+/// Matches the measured `word1` pattern across both FSPX (`0x03FE0100`) and FSSM/pipeline-library
+/// (`0x03FE0000` / `0x03FF0000`, `docs/fssm_crosscheck.md`) 12-byte hardware NOP records.
+const FSPX_PROLOGUE_LITERAL_MASK: u32 = 0xFFFE_0000;
+const FSPX_PROLOGUE_LITERAL_VAL: u32 = 0x03FE_0000;
+
+/// Strips the 36-byte (3-record) or 24-byte (2-record) hardware no-op VOP3 opcode `0x180`
+/// hash-carrier prologue from raw native RDNA2 / FSPX shader code (`docs/fspx.md`).
+///
+/// Returns `code` unchanged when no matching prologue is present.
+pub fn strip_native_rdna2_prologue(code: &[u8]) -> &[u8] {
+    let word_at = |idx: usize| -> Option<u32> {
+        let off = idx.checked_mul(4)?;
+        let s = code.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if code.len() >= FSPX_PROLOGUE_LONG_BYTES
+        && let (Some(w0), Some(w3), Some(w6)) = (word_at(0), word_at(3), word_at(6))
+        && (w0 >> 16) == FSPX_PROLOGUE_VOP3_OPCODE
+        && (w3 >> 16) == FSPX_PROLOGUE_VOP3_OPCODE
+        && (w6 >> 16) == FSPX_PROLOGUE_VOP3_OPCODE
+    {
+        return &code[FSPX_PROLOGUE_LONG_BYTES..];
+    }
+    if code.len() >= FSPX_PROLOGUE_SHORT_BYTES
+        && let (Some(w0), Some(w1), Some(w3), Some(w4)) =
+            (word_at(0), word_at(1), word_at(3), word_at(4))
+        && (w0 >> 16) == FSPX_PROLOGUE_VOP3_OPCODE
+        && (w1 & FSPX_PROLOGUE_LITERAL_MASK) == FSPX_PROLOGUE_LITERAL_VAL
+        && (w3 >> 16) == FSPX_PROLOGUE_VOP3_OPCODE
+        && (w4 & FSPX_PROLOGUE_LITERAL_MASK) == FSPX_PROLOGUE_LITERAL_VAL
+    {
+        return &code[FSPX_PROLOGUE_SHORT_BYTES..];
+    }
+    code
+}
+
+/// Parses a split FSPX / Xbox native compute PSO `(kind0 dispatch state, kind6 code)` pair
+/// (DeviceX slot 67 `DeserializeComputePipelineStateX`), stripping any 24/36-byte hardware NOP
+/// prologue from `kind6`.
+pub fn parse_fspx_compute_parts<'a>(
+    packet: &[u8],
+    code: &'a [u8],
+) -> Result<ProgramHeader<'a>, ContainerError> {
+    let flags = u16_at(packet, FSPX_PACKET_FLAGS)?;
+    let wave_size = if (flags & FSPX_PACKET_WAVE32) != 0 {
+        WaveSize::Wave32
+    } else {
+        WaveSize::Wave64
+    };
+    let rsrc1 = u32_at(packet, FSPX_PACKET_RSRC1)?;
+    let rsrc2 = u32_at(packet, FSPX_PACKET_RSRC2)?;
+    let granules = (rsrc1 & 0x3F) + 1;
+    let vgpr_count = (granules * if wave_size.is_wave32() { 8 } else { 4 }).min(256) as u16;
+    let num_threads = [
+        u32::from(u16_at(packet, FSPX_PACKET_THREADS)?),
+        u32::from(u16_at(packet, FSPX_PACKET_THREADS + 2)?),
+        u32::from(u16_at(packet, FSPX_PACKET_THREADS + 4)?),
+    ];
+    let body = strip_native_rdna2_prologue(code);
+    Ok(ProgramHeader {
+        stage: ShaderStage::Cs,
+        wave_size,
+        lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
+        user_sgprs: ((rsrc2 >> 1) & 0x1F) as u8,
+        vgpr_count,
+        sgpr_count: 0,
+        db_shader_control: None,
+        spi_ps_input_addr: None,
+        compute_rsrc1: Some(rsrc1),
+        compute_rsrc2: Some(rsrc2),
+        num_threads,
+        max_vertices: 0,
+        max_primitives: 0,
+        mesh_topology: 0,
+        clip_cntl: 0,
+        ps_inputs: Vec::new(),
+        vs_inputs: Vec::new(),
+        producer_outputs: Vec::new(),
+        export_patches: Vec::new(),
+        isg1: Vec::new(),
+        osg1: Vec::new(),
+        psg1: Vec::new(),
+        psv0: None,
+        rdef: None,
+        sfi0: None,
+        inline_vb_table_abi: false,
+        code: Cow::Borrowed(body),
+    })
+}
+
 pub(crate) fn parse_fssm_owned(fssm: &[u8]) -> Result<Vec<ProgramHeader<'static>>, ContainerError> {
     let borrowed = parse_fssm_programs(fssm, true)?;
     Ok(borrowed
@@ -169,6 +262,7 @@ pub fn parse_fssm_programs(
             psv0: None,
             rdef: None,
             sfi0: None,
+            inline_vb_table_abi: false,
             code: if force_owned {
                 Cow::Owned(code_slice.to_vec())
             } else {
@@ -361,49 +455,7 @@ pub fn parse_fspx_program(part: &[u8]) -> Result<ProgramHeader<'_>, ContainerErr
             "FSPX code length disagrees with metadata",
         ));
     }
-    let flags = u16_at(packet, FSPX_PACKET_FLAGS)?;
-    let wave_size = if (flags & FSPX_PACKET_WAVE32) != 0 {
-        WaveSize::Wave32
-    } else {
-        WaveSize::Wave64
-    };
-    let rsrc1 = u32_at(packet, FSPX_PACKET_RSRC1)?;
-    let rsrc2 = u32_at(packet, FSPX_PACKET_RSRC2)?;
-    let granules = (rsrc1 & 0x3F) + 1;
-    let vgpr_count = (granules * if wave_size.is_wave32() { 8 } else { 4 }).min(256) as u16;
-    let num_threads = [
-        u32::from(u16_at(packet, FSPX_PACKET_THREADS)?),
-        u32::from(u16_at(packet, FSPX_PACKET_THREADS + 2)?),
-        u32::from(u16_at(packet, FSPX_PACKET_THREADS + 4)?),
-    ];
-    Ok(ProgramHeader {
-        stage: ShaderStage::Cs,
-        wave_size,
-        lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
-        user_sgprs: ((rsrc2 >> 1) & 0x1F) as u8,
-        vgpr_count,
-        sgpr_count: 0,
-        db_shader_control: None,
-        spi_ps_input_addr: None,
-        compute_rsrc1: Some(rsrc1),
-        compute_rsrc2: Some(rsrc2),
-        num_threads,
-        max_vertices: 0,
-        max_primitives: 0,
-        mesh_topology: 0,
-        clip_cntl: 0,
-        ps_inputs: Vec::new(),
-        vs_inputs: Vec::new(),
-        producer_outputs: Vec::new(),
-        export_patches: Vec::new(),
-        isg1: Vec::new(),
-        osg1: Vec::new(),
-        psg1: Vec::new(),
-        psv0: None,
-        rdef: None,
-        sfi0: None,
-        code: Cow::Borrowed(code),
-    })
+    parse_fspx_compute_parts(packet, code)
 }
 
 pub(crate) fn unpack_xbch(blob: &[u8]) -> Result<Vec<u8>, ContainerError> {

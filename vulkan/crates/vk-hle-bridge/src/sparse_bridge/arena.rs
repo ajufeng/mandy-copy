@@ -15,14 +15,20 @@ use vk_memory::arena::chunked_capture_replay::ChunkedCaptureReplayArena;
 use vk_memory::arena::single_buffer::SingleBufferArena;
 use vk_memory::{
     ArenaAddressingKind, ArenaAddressingStrategy, ArenaCapabilities, ArenaChunkDesc,
-    ArenaTranslation, MemoryError, select_arena_kind,
+    ArenaTranslation, MemoryError, PAGE_SIZE, select_arena_kind, select_memory_type,
 };
-use vk_replay::ReplayBufferBinding;
+use vk_replay::{ReplayBufferBinding, ScratchSlice};
+use vk_scheduler::{SchedulerHandle, SparseBatch};
 
 use crate::error::BridgeError;
+use crate::submitter::map_vk_err;
 
 /// Minimum acceptable single-buffer sparse aperture during OOM halving (16 GiB).
 const MIN_SPARSE_APERTURE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Total size of the internal replay scratch region pinned at the top of the sparse arena (32 MiB).
+const INTERNAL_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
+/// Size of each pooled internal arena scratch slice (`8 × 4 MiB = 32 MiB`).
+const INTERNAL_SCRATCH_SLICE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// One live sparse `VkBuffer` chunk owned by [`LiveSparseArena`].
 pub struct LiveSparseChunk {
@@ -35,6 +41,9 @@ pub struct LiveSparseArena {
     strategy: Box<dyn ArenaAddressingStrategy>,
     chunks: Vec<LiveSparseChunk>,
     capture_replay: bool,
+    internal_scratch_mem: Option<vk::DeviceMemory>,
+    internal_scratch_slices: Vec<ScratchSlice>,
+    internal_scratch_va_start: Option<u64>,
 }
 
 impl LiveSparseArena {
@@ -121,6 +130,9 @@ impl LiveSparseArena {
             strategy: Box::new(arena),
             chunks,
             capture_replay: false,
+            internal_scratch_mem: None,
+            internal_scratch_slices: Vec::new(),
+            internal_scratch_va_start: None,
         })
     }
 
@@ -237,6 +249,9 @@ impl LiveSparseArena {
             strategy: Box::new(arena),
             chunks,
             capture_replay: true,
+            internal_scratch_mem: None,
+            internal_scratch_slices: Vec::new(),
+            internal_scratch_va_start: None,
         })
     }
 
@@ -270,6 +285,9 @@ impl LiveSparseArena {
             strategy: Box::new(arena),
             chunks,
             capture_replay: false,
+            internal_scratch_mem: None,
+            internal_scratch_slices: Vec::new(),
+            internal_scratch_va_start: None,
         })
     }
 
@@ -298,8 +316,12 @@ impl LiveSparseArena {
         self.chunks.len()
     }
 
-    /// Translates `guest_va` into `(vk::Buffer, buffer_offset, device_address, chunk_size)`.
+    /// Translates `guest_va` into `(vk::Buffer, buffer_offset, device_address, chunk_size)`,
+    /// rejecting any VA inside the reserved internal replay scratch window `[internal_scratch_va_start, aperture)`.
     pub fn translate(&self, guest_va: u64) -> Option<(vk::Buffer, ArenaTranslation, u64)> {
+        if self.internal_scratch_va_start.is_some_and(|start| guest_va >= start) {
+            return None;
+        }
         let tr = self.strategy.translate_va(guest_va)?;
         let chunk = self.chunks.get(tr.chunk_index as usize)?;
         Some((chunk.buffer, tr, chunk.desc.size_bytes))
@@ -319,13 +341,108 @@ impl LiveSparseArena {
             .collect()
     }
 
+    /// Allocates and sparse-binds a 32 MiB internal replay scratch region at the very top of the
+    /// sparse arena (`aperture - 32 MiB`), producing 8 × 4 MiB [`ScratchSlice`]s whose BDAs carry
+    /// positive guest-relative VAs inside `[0, aperture)` (required by native VS `V#` table loads
+    /// that mask upper pointer bits with `s_bfe_u32`).
+    pub fn init_internal_scratch(
+        &mut self,
+        device: &VulkanDevice,
+        scheduler: &SchedulerHandle,
+    ) -> Result<(), BridgeError> {
+        if self.internal_scratch_mem.is_some() {
+            return Ok(());
+        }
+        let Some(last) = self.chunks.last() else {
+            return Ok(());
+        };
+        if last.desc.size_bytes < INTERNAL_SCRATCH_BYTES {
+            return Ok(());
+        }
+        let raw = device.raw();
+        // SAFETY: `last.buffer` is a live sparse chunk `VkBuffer` on `device`.
+        let reqs = unsafe { raw.get_buffer_memory_requirements(last.buffer) };
+        let align = reqs.alignment.max(PAGE_SIZE);
+        let chunk_offset = (last.desc.size_bytes - INTERNAL_SCRATCH_BYTES) & !(align - 1);
+        let mem_type = select_memory_type(
+            device.vulkan_memory_facts(),
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            INTERNAL_SCRATCH_BYTES,
+        )
+        .ok_or_else(|| {
+            BridgeError::InvalidArgument("no DEVICE_LOCAL memory type for arena scratch".into())
+        })?;
+        let mut flags = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
+        if self.capture_replay {
+            flags |= vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
+        }
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(flags);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(INTERNAL_SCRATCH_BYTES)
+            .memory_type_index(mem_type)
+            .push_next(&mut flags_info);
+        // SAFETY: `mem_type` was validated against `reqs.memory_type_bits` and heap capacity.
+        let memory = unsafe { raw.allocate_memory(&alloc_info, None) }
+            .map_err(|r| map_vk_err("vkAllocateMemory(arena_scratch)", r))?;
+
+        let mut batch = SparseBatch::new();
+        batch.push_bind(
+            last.buffer,
+            chunk_offset,
+            INTERNAL_SCRATCH_BYTES,
+            memory,
+            0,
+            None,
+        );
+        // SAFETY: `last.buffer` and `memory` stay live until `LiveSparseArena::destroy` runs
+        // after `QueueScheduler` and `LiveVulkanSubmitter` shut down.
+        let bind_res = unsafe { scheduler.submit_sparse(batch) }
+            .and_then(|receipt| receipt.wait().map(|_| ()));
+        if let Err(err) = bind_res {
+            // SAFETY: Sparse bind failed; `memory` is not referenced by any live binding.
+            unsafe { raw.free_memory(memory, None) };
+            return Err(err.into());
+        }
+
+        let bda_base = last.desc.device_address.wrapping_add(chunk_offset);
+        let slice_count = (INTERNAL_SCRATCH_BYTES / INTERNAL_SCRATCH_SLICE_BYTES) as usize;
+        let mut slices = Vec::with_capacity(slice_count);
+        for i in 0..slice_count {
+            let rel = (i as u64) * INTERNAL_SCRATCH_SLICE_BYTES;
+            slices.push(ScratchSlice {
+                buffer: last.buffer,
+                offset: chunk_offset + rel,
+                size: INTERNAL_SCRATCH_SLICE_BYTES,
+                device_address: bda_base.wrapping_add(rel),
+            });
+        }
+        self.internal_scratch_mem = Some(memory);
+        self.internal_scratch_slices = slices;
+        self.internal_scratch_va_start = Some(last.desc.guest_va_start.saturating_add(chunk_offset));
+        Ok(())
+    }
+
+    /// Returns the arena-backed internal replay scratch slices, if initialized.
+    #[inline]
+    pub fn internal_scratch_slices(&self) -> &[ScratchSlice] {
+        &self.internal_scratch_slices
+    }
+
     /// Destroys all sparse chunk `VkBuffer` handles (caller guarantees device idle).
     pub fn destroy(&mut self, device: &VulkanDevice) {
+        self.internal_scratch_slices.clear();
+        self.internal_scratch_va_start = None;
         for chunk in self.chunks.drain(..) {
             if chunk.buffer != vk::Buffer::null() {
                 // SAFETY: Caller guarantees device idle and no live command buffers reference chunk.
                 unsafe { device.raw().destroy_buffer(chunk.buffer, None) };
             }
+        }
+        if let Some(mem) = self.internal_scratch_mem.take() {
+            // SAFETY: Device is idle and all chunk buffers referencing `mem` were destroyed above.
+            unsafe { device.raw().free_memory(mem, None) };
         }
     }
 }

@@ -70,6 +70,7 @@ pub fn run_shader_wave_modes_and_sample_mask() {
             psv0: None,
             rdef: None,
             sfi0: None,
+            inline_vb_table_abi: false,
             code: Cow::Borrowed(&rdna),
         };
 
@@ -132,7 +133,7 @@ pub fn run_shader_wave_modes_and_sample_mask() {
             };
             let pso_id = PipelineId(id_num);
             host.submitter()
-                .register_compiled_pipeline(pso_id, pso, false, false);
+                .register_compiled_pipeline(pso_id, pso, false, false, false);
 
             let out_id = ResourceId(id_num);
             let out_b = host

@@ -347,6 +347,15 @@ pub unsafe extern "win64" fn crt_fread(
                 }
             }
             if filled < total {
+                let space_opt = host.address_space.lock().clone();
+                let va = dst[filled..].as_ptr() as u64;
+                let rem = (total - filled) as u64;
+                let pin = space_opt.as_ref().and_then(|s| {
+                    va.checked_add(rem)
+                        .is_some_and(|e| e <= vk_memory::MAX_GUEST_VA)
+                        .then(|| s.begin_kernel_write(va, rem).ok())
+                        .flatten()
+                });
                 let CrtStreamBacking::Disk { file, .. } = &mut st.backing;
                 while filled < total {
                     match file.read(&mut dst[filled..]) {
@@ -360,6 +369,9 @@ pub unsafe extern "win64" fn crt_fread(
                             break;
                         }
                     }
+                }
+                if let Some(p) = pin {
+                    p.finish(filled > 0);
                 }
             }
             filled / size
@@ -523,6 +535,14 @@ fn read_bytes_from_stream(stream: *mut c_void, dst: &mut [u8]) -> usize {
                 break;
             }
         }
+        let space_opt = crate::host_state::with_active_host(None, |h| h.address_space.lock().clone());
+        let va = dst[filled..].as_ptr() as u64;
+        let rem = (dst.len() - filled) as u64;
+        let pin = space_opt.as_ref().and_then(|s| {
+            (rem > 0 && va.checked_add(rem).is_some_and(|e| e <= vk_memory::MAX_GUEST_VA))
+                .then(|| s.begin_kernel_write(va, rem).ok())
+                .flatten()
+        });
         let CrtStreamBacking::Disk { file, .. } = &mut st.backing;
         while filled < dst.len() {
             match file.read(&mut dst[filled..]) {
@@ -536,6 +556,9 @@ fn read_bytes_from_stream(stream: *mut c_void, dst: &mut [u8]) -> usize {
                     break;
                 }
             }
+        }
+        if let Some(p) = pin {
+            p.finish(filled > 0);
         }
         filled
     })

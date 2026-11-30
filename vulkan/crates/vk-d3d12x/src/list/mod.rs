@@ -232,6 +232,23 @@ impl ListXInner {
         *self.bound_compute_root_sig.lock()
     }
 
+    /// Resolves the push-constant user-SGPR dword offset for `root_parameter_index`.
+    pub(crate) fn resolve_root_param_offset(&self, is_compute: bool, root_parameter_index: u32) -> u32 {
+        let console = self
+            .device
+            .console_extended_descriptor_heap
+            .load(std::sync::atomic::Ordering::Acquire);
+        let rs_id = if is_compute { *self.bound_compute_root_sig.lock() } else { *self.bound_graphics_root_sig.lock() };
+        let layouts = self.device.root_sig_layouts.lock();
+        crate::root_sig_layout::resolve_param_sgpr_offset(
+            console,
+            is_compute,
+            rs_id.and_then(|id| layouts.get(&id)).map(|v| v.as_ref()),
+            root_parameter_index,
+            ROOT_PARAM_STRIDE_DWORDS,
+        )
+    }
+
     /// Updates the tracked bound compute workgroup size (sanitizing zero lanes to `1`).
     #[inline]
     pub(crate) fn set_compute_workgroup_size(&self, wg: [u32; 3]) {
@@ -741,20 +758,13 @@ impl ListXInner {
         p_views: *const D3d12VertexBufferView,
     ) {
         // SAFETY: Validated for non-null, alignment, and bounds.
-        let Some(slice) = (unsafe { checked_slice(p_views, num_views as usize) }) else {
-            return;
-        };
-        if slice.is_empty() {
-            return;
-        }
-        let vbs: Vec<VertexBufferView> = slice
-            .iter()
-            .map(|v| VertexBufferView {
-                va: GpuVa(v.buffer_location),
-                size_bytes: v.size_in_bytes,
-                stride_bytes: v.stride_in_bytes,
-            })
-            .collect();
+        let Some(slice) = (unsafe { checked_slice(p_views, num_views as usize) }) else { return; };
+        if slice.is_empty() { return; }
+        let vbs: Vec<VertexBufferView> = slice.iter().map(|v| VertexBufferView {
+            va: GpuVa(v.buffer_location),
+            size_bytes: v.size_in_bytes,
+            stride_bytes: v.stride_in_bytes,
+        }).collect();
         let _ = self.recorder.lock().set_vertex_buffers(start_slot, &vbs);
     }
 
@@ -773,23 +783,10 @@ pub fn convert_rect(r: &D3d12Rect) -> ScissorRect {
 }
 
 fn decode_query_kind(raw: u32) -> QueryKind {
-    match raw {
-        0 => QueryKind::Occlusion,
-        1 => QueryKind::BinaryOcclusion,
-        2 => QueryKind::Timestamp,
-        _ => QueryKind::PipelineStatistics,
-    }
+    match raw { 0 => QueryKind::Occlusion, 1 => QueryKind::BinaryOcclusion, 2 => QueryKind::Timestamp, _ => QueryKind::PipelineStatistics }
 }
 
 /// Maps `D3D12_COMPARISON_FUNC` (`2..=7`) to [`vk_cmd_ir::CompareOp`].
 pub const fn decode_d3d_comparison(raw: u32) -> CompareOp {
-    match raw {
-        2 => CompareOp::Lt,
-        3 => CompareOp::Eq,
-        4 => CompareOp::Le,
-        5 => CompareOp::Gt,
-        6 => CompareOp::Ne,
-        7 => CompareOp::Ge,
-        _ => CompareOp::Ge,
-    }
+    match raw { 2 => CompareOp::Lt, 3 => CompareOp::Eq, 4 => CompareOp::Le, 5 => CompareOp::Gt, 6 => CompareOp::Ne, _ => CompareOp::Ge }
 }

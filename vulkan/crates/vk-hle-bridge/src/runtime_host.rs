@@ -54,6 +54,44 @@ pub use crate::runtime_config::{
 use crate::sparse_bridge::{LiveSparseBridge, SparseBridgeStats};
 use crate::submitter::{LiveVulkanSubmitter, SubmitSegmentOutcome};
 
+/// [`vk_scheduler::ValueMemory`] backed by live [`AddressSpace`] unified physical frames so
+/// `vk-scheduler` `WaitValue` / `WriteValue` gates observe CPU writes and canonicalize aliases.
+struct AddressSpaceValueMemory {
+    address_space: Arc<AddressSpace>,
+}
+
+impl vk_scheduler::ValueMemory for AddressSpaceValueMemory {
+    fn canonical_key(&self, va: vk_cmd_ir::GpuVa) -> vk_scheduler::CanonicalValueKey {
+        if let Some((frame_id, page_offset)) = self.address_space.resolve_canonical_va(va.0) {
+            vk_scheduler::CanonicalValueKey {
+                frame_id,
+                page_offset,
+            }
+        } else {
+            vk_scheduler::CanonicalValueKey {
+                frame_id: vk_memory::PhysFrameId((va.0 >> vk_memory::PAGE_SHIFT) as u32),
+                page_offset: (va.0 & (vk_memory::PAGE_SIZE - 1)) as u32,
+            }
+        }
+    }
+
+    fn read_value(&self, va: vk_cmd_ir::GpuVa, size: vk_cmd_ir::ValueSize) -> Option<u64> {
+        let len = match size {
+            vk_cmd_ir::ValueSize::U32 => 4,
+            vk_cmd_ir::ValueSize::U64 => 8,
+        };
+        self.address_space.read_mapped_word(va.0, len)
+    }
+
+    fn write_value(&self, va: vk_cmd_ir::GpuVa, value: u64, size: vk_cmd_ir::ValueSize) -> bool {
+        let len = match size {
+            vk_cmd_ir::ValueSize::U32 => 4,
+            vk_cmd_ir::ValueSize::U64 => 8,
+        };
+        self.address_space.write_mapped_word(va.0, value, len)
+    }
+}
+
 /// Complete live end-to-end Vulkan runtime host owning and coordinating all subsystems
 /// with deterministic, leak-free `Drop` teardown.
 pub struct VulkanRuntimeHost {
@@ -212,6 +250,9 @@ impl VulkanRuntimeHost {
         let sched_cfg = SchedulerConfig {
             max_frames: config.max_frames.max(64),
             submit_credits: Some(address_space.submit_credits().clone()),
+            value_memory: Arc::new(AddressSpaceValueMemory {
+                address_space: Arc::clone(&address_space),
+            }),
             ..SchedulerConfig::default()
         }
         .with_submit_gate(Arc::clone(&submit_gate) as Arc<dyn vk_scheduler::SubmitGate>);
@@ -317,6 +358,7 @@ impl VulkanRuntimeHost {
             Arc::downgrade(&submitter),
             default_wave_probe.clone(),
         ));
+        *submitter.pipeline_hook.write() = Some(Arc::downgrade(&pso_hook));
 
         // Compute GPU timestamp frequency from probed `timestampPeriod` (ns/tick).
         let ts_period = device.caps().timestamp_period;
@@ -656,7 +698,7 @@ impl VulkanRuntimeHost {
         };
         let pso_id = PipelineId(self.next_bridge_pso_id.fetch_add(1, Ordering::Relaxed));
         self.submitter()
-            .register_compiled_pipeline(pso_id, Arc::clone(&pso), false, false);
+            .register_compiled_pipeline(pso_id, Arc::clone(&pso), false, false, false);
         Ok((pso_id, pso))
     }
 

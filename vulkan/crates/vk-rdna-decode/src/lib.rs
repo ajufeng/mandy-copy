@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blob_a;
+pub mod blob_b;
 pub mod container;
 mod container_fssm;
 pub mod decode_mem;
@@ -27,14 +28,15 @@ pub use blob_a::{
     BlendRegisters, DepthRasterRegisters, decode_blob_a_blend, decode_blob_a_depth_raster,
     effective_cb_target_mask, mrt_nibble,
 };
+pub use blob_b::{BlobBInputElement, BlobBState, decode_blob_b};
 pub use container::{
     CODE_END_UNSET, ComponentType, ContainerError, DB_DEPTH_BEFORE_SHADER,
     DB_DEPTH_STENCIL_EXPORT_MASK, DxbcContainer, DxbcPart, ExportPatch, FourCC,
     PalStageDescriptor, ProducerOutputRecord, ProgramHeader, PsInputRecord, Psv0Info,
     PsvSigElement, RdefInfo, Sfi0Flags, ShaderStage, SignatureElement, VsInputRecord, WaveSize,
     fssm_db_shader_control, fssm_pal_stages, fssm_wave_size, parse_fssm_programs,
-    parse_fspx_program, parse_programs, parse_psv0, parse_rdef, parse_sfi0, parse_shex_shdr_stage,
-    parse_signature,
+    parse_fspx_compute_parts, parse_fspx_program, parse_programs, parse_psv0, parse_rdef,
+    parse_sfi0, parse_shex_shdr_stage, parse_signature, strip_native_rdna2_prologue,
 };
 pub use formats::{gfx10_format_name, mtbuf_format_name};
 pub use inst::{
@@ -713,4 +715,80 @@ pub fn unpatch_int_mrt_exports(
         prog.insts[idx].aux = new_flags.to_aux();
     }
     Ok(())
+}
+
+/// Inspects a raw native RDNA2 shader blob (after stripping any 24/36-byte hardware NOP prologue)
+/// and returns `(wave_size, uses_swappc)`:
+/// - `wave_size`: [`WaveSize::Wave64`] if any reachable instruction uses strict Wave64 markers
+///   (`exec_hi` in `dst`/`dst2`/`src[0..4]`, `s_*_saveexec_b64`, `s_*_wrexec_b64`, or
+///   `v_mbcnt_hi_u32_b32`), otherwise [`WaveSize::Wave32`].
+/// - `uses_swappc`: `true` if any reachable instruction is `s_swappc_b64` (separate fetch shader).
+pub fn inspect_native_shader(code: &[u8]) -> (WaveSize, bool) {
+    let body = strip_native_rdna2_prologue(code);
+    let Ok(prog) = decode_reachable(
+        body,
+        DecodeOptions {
+            wave_size: WaveSize::Wave32,
+            mcpu: Mcpu::Gfx1013,
+            allow_partial_vopc_dpp: false,
+        },
+    ) else {
+        return (WaveSize::Wave32, false);
+    };
+    let mut is_wave64 = false;
+    let mut uses_swappc = false;
+    for inst in &prog.insts {
+        if inst.opcode == Opcode::SSwappcB64 {
+            uses_swappc = true;
+        }
+        if matches!(
+            inst.opcode,
+            Opcode::SAndSaveexecB64
+                | Opcode::SOrSaveexecB64
+                | Opcode::SXorSaveexecB64
+                | Opcode::SAndn2SaveexecB64
+                | Opcode::SOrn2SaveexecB64
+                | Opcode::SNandSaveexecB64
+                | Opcode::SNorSaveexecB64
+                | Opcode::SXnorSaveexecB64
+                | Opcode::SAndn1SaveexecB64
+                | Opcode::SOrn1SaveexecB64
+                | Opcode::SAndn1WrexecB64
+                | Opcode::SAndn2WrexecB64
+                | Opcode::VMbcntHiU32B32
+        ) {
+            is_wave64 = true;
+        }
+        let ops = [
+            inst.dst,
+            inst.dst2,
+            inst.src[0],
+            inst.src[1],
+            inst.src[2],
+            inst.src[3],
+        ];
+        for op in ops {
+            if matches!(
+                op.kind(),
+                OperandKind::SpecialReg {
+                    reg: SpecialReg::ExecHi,
+                    ..
+                }
+            ) {
+                is_wave64 = true;
+            }
+        }
+    }
+    let wave = if is_wave64 {
+        WaveSize::Wave64
+    } else {
+        WaveSize::Wave32
+    };
+    (wave, uses_swappc)
+}
+
+/// Detects the compiled [`WaveSize`] of a raw native RDNA2 shader blob (after stripping any
+/// 24/36-byte hardware NOP prologue). Defaults to [`WaveSize::Wave32`].
+pub fn detect_native_wave_size(code: &[u8]) -> WaveSize {
+    inspect_native_shader(code).0
 }

@@ -41,6 +41,7 @@ pub struct ProgramMeta {
     pub gs_outputs: Vec<(u8, u32)>,
     pub pos_layout: PosExportLayout,
     pub ms_per_prim_params: Vec<u8>,
+    pub inline_vb_table_abi: bool,
     pub stage_link: Option<StageLinkMap>,
 }
 
@@ -73,6 +74,7 @@ impl ProgramMeta {
             gs_outputs: Vec::new(),
             pos_layout: PosExportLayout::default(),
             ms_per_prim_params: Vec::new(),
+            inline_vb_table_abi: false,
             stage_link: None,
         }
     }
@@ -170,6 +172,7 @@ impl ProgramMeta {
             gs_outputs,
             pos_layout,
             ms_per_prim_params,
+            inline_vb_table_abi: header.inline_vb_table_abi,
             stage_link: None,
         }
     }
@@ -728,6 +731,12 @@ impl ShaderAbi {
     /// Reads the 64-bit `code_base` as `(lo: u32, hi: u32)` (byte offset 136 in `Full160`, 8 in `TailUbo128`).
     pub fn load_code_base_pair(&mut self, b: &mut IrBuilder) -> (ValueId, ValueId) {
         (self.load_tail_dword(b, 2), self.load_tail_dword(b, 3))
+    }
+
+    /// Reads the 64-bit `mesh_out_va` / VS inline vertex-buffer table VA as `(lo: u32, hi: u32)`
+    /// (byte offset 144 in `Full160`, 16 in `TailUbo128`).
+    pub fn load_mesh_out_va_pair(&mut self, b: &mut IrBuilder) -> (ValueId, ValueId) {
+        (self.load_tail_dword(b, 4), self.load_tail_dword(b, 5))
     }
 
     /// Reads `user_pixel_mask` (`OMSetSampleMaskX` 4-bit 2x2 quad mask: offset 152 in `Full160`, 24 in `TailUbo128`).

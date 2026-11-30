@@ -80,7 +80,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) scheduler: SchedulerHandle,
     pub(crate) submit_gate: Arc<PipelineSubmitGate>,
     pub(crate) suballoc: Arc<VulkanSubAllocator>,
-    replay_pipelines: RwLock<Option<Arc<ReplayPipelines>>>,
+    pub(crate) replay_pipelines: RwLock<Option<Arc<ReplayPipelines>>>,
     pub(crate) resources: RwLock<ReplayResourceTable>,
     pub(crate) owned_buffers: RwLock<FxHashMap<ResourceId, OwnedBdaBuffer>>,
     pub(crate) owned_textures: RwLock<FxHashMap<ResourceId, OwnedGpuImage>>,
@@ -90,6 +90,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) address_space: RwLock<Option<Arc<AddressSpace>>>,
     pub(crate) descriptor_mgr: RwLock<Option<Weak<BridgeDescriptorManager>>>,
     pub(crate) texture_registry: RwLock<Option<Arc<Mutex<TextureRegistry>>>>,
+    pub(crate) pipeline_hook: RwLock<Option<Weak<crate::pso_bridge::BridgePipelineHook>>>,
     pub(crate) retired_buffers: Mutex<VecDeque<(u64, OwnedBdaBuffer)>>,
     pub(crate) retired_textures: Mutex<VecDeque<(u64, u64, OwnedGpuImage)>>,
     pub(crate) present_retire: Mutex<PresentRetireState>,
@@ -166,6 +167,7 @@ impl LiveVulkanSubmitter {
             address_space: RwLock::new(None),
             descriptor_mgr: RwLock::new(None),
             texture_registry: RwLock::new(None),
+            pipeline_hook: RwLock::new(None),
             retired_buffers: Mutex::new(VecDeque::new()),
             retired_textures: Mutex::new(VecDeque::new()),
             present_retire: Mutex::new(PresentRetireState::default()),
@@ -344,6 +346,7 @@ impl LiveVulkanSubmitter {
     }
 
     /// Resolves a guest VA to its live GPU `VkDeviceAddress` through `ReplayResourceTable`.
+    #[allow(dead_code)]
     pub(crate) fn resolve_guest_bda(&self, guest_va: u64) -> Option<u64> {
         self.resources.read().resolve_bda(GpuVa(guest_va))
     }
@@ -445,10 +448,12 @@ impl LiveVulkanSubmitter {
         pso: Arc<CompiledPipeline>,
         is_mesh: bool,
         dynamic_vertex_stride: bool,
+        inline_vb_table: bool,
     ) -> ReplayPipelineEntry {
         let mut entry =
             ReplayPipelineEntry::from_compiled(&pso, None, None, false, is_mesh, &self.layout);
         entry.dynamic_vertex_stride = dynamic_vertex_stride;
+        entry.inline_vb_table = inline_vb_table;
         {
             let mut owned = self.owned_pipelines.write();
             if self.destroyed.load(Ordering::Acquire) {
@@ -482,7 +487,10 @@ impl LiveVulkanSubmitter {
             BridgeError::InvalidArgument(format!("segment index {seg_idx} out of bounds"))
         })?;
 
-        // 1. Gate pending PSOs WITHOUT holding any pool or table locks.
+        // 1. Materialize deferred library PSOs & gate pending PSOs WITHOUT holding pool/table locks.
+        if let Some(hook) = self.pipeline_hook.read().as_ref().and_then(Weak::upgrade) {
+            hook.materialize_for_segment(&list, seg);
+        }
         let resolved_psos = self.submit_gate.await_segment_pipelines(&list, seg)?;
         if !resolved_psos.is_empty() {
             {

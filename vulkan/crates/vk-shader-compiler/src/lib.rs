@@ -29,7 +29,8 @@ pub mod wave;
 
 use vk_rdna_decode::{
     DecodeOptions, DecodedProgram, Mcpu, ProgramHeader, ShaderStage as DecodeStage,
-    WaveSize as DecodeWaveSize, decode_reachable, parse_programs, unpatch_int_mrt_exports,
+    WaveSize as DecodeWaveSize, decode_reachable, parse_programs, strip_native_rdna2_prologue,
+    unpatch_int_mrt_exports,
 };
 use vk_spv_emit::{EmitOptions, constants::cap, emit_module_with_meta};
 use vk_spv_ir::{
@@ -169,8 +170,9 @@ pub fn compile_bytes(
     };
     key.validate(caps)?;
 
+    let code_body = strip_native_rdna2_prologue(bytes);
     let mut decoded = decode_reachable(
-        bytes,
+        code_body,
         DecodeOptions {
             wave_size: decode_wave,
             mcpu: Mcpu::Gfx1013,
@@ -226,8 +228,9 @@ fn compile_container_program(
     };
     key.validate(caps)?;
 
+    let code_body = strip_native_rdna2_prologue(hdr.code());
     let mut decoded = decode_reachable(
-        hdr.code(),
+        code_body,
         DecodeOptions {
             wave_size: hdr.wave_size,
             mcpu: Mcpu::Gfx1013,

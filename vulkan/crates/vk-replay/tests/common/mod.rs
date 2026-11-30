@@ -640,6 +640,7 @@ impl TestGraphicsBundle {
             sample_mask_failed: false,
             is_mesh: false,
             dynamic_vertex_stride: self.dynamic_vertex_stride,
+            inline_vb_table: false,
             layout: self.unified_layout.pipeline_layout(),
             push_constant_stages: self.unified_layout.push_constant_stages(),
             push_constant_bytes: self.unified_layout.push_constant_bytes(),

@@ -5,6 +5,8 @@
 //! `x86-64` builds automatically use AVX2 when present while maintaining 100%
 //! bit-exact equivalence with the scalar implementation.
 
+use std::sync::OnceLock;
+
 use smallvec::SmallVec;
 
 use crate::va_map::{PAGE_SIZE_USIZE, PIECE_SIZE, PIECES_PER_PAGE};
@@ -160,6 +162,97 @@ pub fn hash_page_64k(page: &[u8; PAGE_SIZE_USIZE], out_hashes: &mut [u64; PIECES
             .expect("256-byte piece slice");
         *slot = hash_piece_256_scalar(piece);
     }
+}
+
+/// Returns the cached 64-bit hash of an all-zero 256-byte piece.
+#[inline]
+pub fn zero_piece_256_hash() -> u64 {
+    static ZERO_HASH: OnceLock<u64> = OnceLock::new();
+    *ZERO_HASH.get_or_init(|| hash_piece_256_scalar(&[0u8; PIECE_SIZE]))
+}
+
+/// Portable scalar all-zero check for a 256-byte piece.
+#[inline]
+pub fn is_all_zero_256_scalar(piece: &[u8; PIECE_SIZE]) -> bool {
+    let mut acc = 0u64;
+    let (chunks, _) = piece.as_chunks::<8>();
+    for c in chunks {
+        acc |= u64::from_le_bytes(*c);
+    }
+    acc == 0
+}
+
+/// AVX2-accelerated all-zero check for a 256-byte piece (`8 x 32 B` `vpor` + `vptest`).
+///
+/// # Safety
+/// Caller must ensure the current CPU supports the `avx2` instruction set.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn is_all_zero_256_avx2(piece: &[u8; PIECE_SIZE]) -> bool {
+    use core::arch::x86_64::*;
+
+    let ptr = piece.as_ptr();
+    // SAFETY: `piece` has 256 bytes (`8 x 32 B`); all offsets `0..=224` are in bounds.
+    unsafe {
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        let v2 = _mm256_loadu_si256(ptr.add(64) as *const __m256i);
+        let v3 = _mm256_loadu_si256(ptr.add(96) as *const __m256i);
+        let v4 = _mm256_loadu_si256(ptr.add(128) as *const __m256i);
+        let v5 = _mm256_loadu_si256(ptr.add(160) as *const __m256i);
+        let v6 = _mm256_loadu_si256(ptr.add(192) as *const __m256i);
+        let v7 = _mm256_loadu_si256(ptr.add(224) as *const __m256i);
+        let or01 = _mm256_or_si256(v0, v1);
+        let or23 = _mm256_or_si256(v2, v3);
+        let or45 = _mm256_or_si256(v4, v5);
+        let or67 = _mm256_or_si256(v6, v7);
+        let all = _mm256_or_si256(_mm256_or_si256(or01, or23), _mm256_or_si256(or45, or67));
+        _mm256_testz_si256(all, all) != 0
+    }
+}
+
+/// Returns `true` iff every byte in the 256-byte `piece` is zero.
+#[inline]
+pub fn is_all_zero_256(piece: &[u8; PIECE_SIZE]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime feature check confirmed AVX2 support on this CPU.
+            return unsafe { is_all_zero_256_avx2(piece) };
+        }
+    }
+    is_all_zero_256_scalar(piece)
+}
+
+/// Returns `true` iff every byte in the 64 KiB `page` is zero (early-exiting on the first
+/// non-zero 256-byte piece).
+pub fn is_all_zero_64k(page: &[u8; PAGE_SIZE_USIZE]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for i in 0..PIECES_PER_PAGE {
+                let start = i * PIECE_SIZE;
+                // SAFETY: `start + PIECE_SIZE <= PAGE_SIZE_USIZE` for `i < 256`.
+                let piece: &[u8; PIECE_SIZE] =
+                    unsafe { &*(page.as_ptr().add(start) as *const [u8; PIECE_SIZE]) };
+                // SAFETY: Runtime feature check confirmed AVX2 support.
+                if !unsafe { is_all_zero_256_avx2(piece) } {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    for i in 0..PIECES_PER_PAGE {
+        let start = i * PIECE_SIZE;
+        let piece: &[u8; PIECE_SIZE] = page[start..start + PIECE_SIZE]
+            .try_into()
+            .expect("256-byte piece slice");
+        if !is_all_zero_256_scalar(piece) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Computes 8 per-32-byte inequality bitmasks (1 bit per byte where `a[i] != b[i]`), scalar.

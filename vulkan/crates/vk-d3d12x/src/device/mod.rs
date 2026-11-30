@@ -467,6 +467,9 @@ unsafe extern "win64" fn dev_create_root_signature(
         };
         let state = Arc::clone(&dev.inner.state);
         let id = state.alloc_root_sig_id();
+        if let Some(layout) = crate::root_sig_layout::RootSigLayout::parse(blob_slice) {
+            state.root_sig_layouts.lock().insert(id, Arc::new(layout));
+        }
         let inner = RootSigXInner {
             device: state,
             id,

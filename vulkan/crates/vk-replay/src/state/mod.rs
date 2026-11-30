@@ -284,6 +284,11 @@ impl ReplayStateCache {
     }
 
     #[inline]
+    pub fn vertex_buffers(&self) -> &[Option<VertexBufferView>] {
+        &self.vertex_buffers
+    }
+
+    #[inline]
     pub fn sample_positions(&self) -> Option<SamplePositionsState> {
         self.sample_positions
     }
@@ -575,6 +580,7 @@ mod tests {
             sample_mask_failed: false,
             is_mesh: false,
             dynamic_vertex_stride: false,
+            inline_vb_table: false,
             layout: vk::PipelineLayout::null(),
             push_constant_stages: vk::ShaderStageFlags::ALL_GRAPHICS,
             push_constant_bytes: 160,

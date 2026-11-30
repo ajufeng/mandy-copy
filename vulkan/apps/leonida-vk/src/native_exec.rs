@@ -364,6 +364,7 @@ pub(crate) fn execute_native_pe(
     let _write_watch_guard =
         vk_os_pal::SigsegvGuard::install_for_address_space(Arc::clone(vk_host.address_space()))
             .map_err(|e| format!("failed to install AddressSpace SIGSEGV write-watch guard: {e}"))?;
+    vk_host.address_space().set_initial_guard_enabled(true);
     // Register main EXE + all sidecar DLLs (TLS templates, `.pdata`, exports, module handles).
     host_state.register_image_set(&image_set);
     // Install RAII POSIX signal -> Win64 VEH/SEH guest trap bridge (drains in-flight handlers

@@ -33,6 +33,7 @@ pub mod hooks;
 pub mod list;
 pub mod objects;
 pub mod queue;
+pub mod root_sig_layout;
 pub mod state;
 pub mod trace;
 pub mod types;

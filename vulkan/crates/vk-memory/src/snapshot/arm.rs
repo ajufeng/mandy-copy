@@ -253,7 +253,7 @@ mod tests {
             let res_id = if i < 10 { 1 } else { 2 };
             os.register_page(va, res_id, false);
             let sec = SectionView::try_new_zeroed().unwrap();
-            sec.write_bytes(0, &(i as u32).to_le_bytes()).unwrap();
+            sec.write_bytes(0, &((i as u32) + 1).to_le_bytes()).unwrap();
             let h = space
                 .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
                 .unwrap();

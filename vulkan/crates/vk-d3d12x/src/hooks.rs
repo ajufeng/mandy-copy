@@ -85,6 +85,10 @@ pub struct GuestGraphicsPsoRequest {
     pub stage_a: Option<Vec<u8>>,
     pub prog_b: Option<Vec<u8>>,
     pub stage_b: Option<Vec<u8>>,
+    /// Slot 2 native stage program (Mesh Shader in slot-57 `DeserializeGraphicsPipelineStateX`).
+    pub prog_ms: Option<Vec<u8>>,
+    /// Slot 2 native stage records blob.
+    pub stage_ms: Option<Vec<u8>>,
     pub blob_a_state: Option<BlobAPsoState>,
 }
 
@@ -104,6 +108,8 @@ impl GuestGraphicsPsoRequest {
             stage_a: None,
             prog_b: None,
             stage_b: None,
+            prog_ms: None,
+            stage_ms: None,
             blob_a_state: None,
         }
     }

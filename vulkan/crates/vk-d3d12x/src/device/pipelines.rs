@@ -532,6 +532,8 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
             Some(stage_a),
             Some(prog_b),
             Some(stage_b),
+            Some(prog_ms),
+            Some(stage_ms),
         ) = (
             // SAFETY: Each pair is validated by `validate_blob_pair` for null and `isize::MAX`.
             unsafe {
@@ -542,6 +544,11 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
                     validate_blob_pair(desc.p_stage_a, desc.stage_a_size),
                     validate_blob_pair(desc.p_prog_b, desc.prog_b_size),
                     validate_blob_pair(desc.p_stage_b, desc.stage_b_size),
+                    validate_blob_pair(desc.stages_extra[0].p_code, desc.stages_extra[0].code_size),
+                    validate_blob_pair(
+                        desc.stages_extra[0].p_records,
+                        desc.stages_extra[0].records_size,
+                    ),
                 )
             }
         )
@@ -579,6 +586,8 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
             req.stage_a = (!stage_a.is_empty()).then(|| stage_a.to_vec());
             req.prog_b = (!prog_b.is_empty()).then(|| prog_b.to_vec());
             req.stage_b = (!stage_b.is_empty()).then(|| stage_b.to_vec());
+            req.prog_ms = (!prog_ms.is_empty()).then(|| prog_ms.to_vec());
+            req.stage_ms = (!stage_ms.is_empty()).then(|| stage_ms.to_vec());
             req.blob_a_state = blob_a_state;
             hook.on_create_graphics_pso(req);
         }

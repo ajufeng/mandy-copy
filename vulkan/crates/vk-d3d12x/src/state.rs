@@ -248,6 +248,9 @@ pub struct DeviceState {
     descriptor_heap_ranges: Mutex<Vec<(u64, u64, u32, u32)>>,
     /// CPU-side descriptor metadata mirrored for `CopyDescriptors*` shader-visible propagation.
     pub(crate) cpu_descriptors: Mutex<FxHashMap<u64, DescriptorUpdate>>,
+    /// Parsed `RTS0` console user-SGPR layouts keyed by [`RootSignatureId`].
+    pub(crate) root_sig_layouts:
+        Mutex<FxHashMap<RootSignatureId, Arc<crate::root_sig_layout::RootSigLayout>>>,
     live_fences: Arc<Mutex<Vec<Weak<FenceWaitHub>>>>,
     watcher_sig: Arc<WatcherSignal>,
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
@@ -302,6 +305,7 @@ impl DeviceState {
             descriptor_hook: config.descriptor_hook,
             descriptor_heap_ranges: Mutex::new(Vec::new()),
             cpu_descriptors: Mutex::new(FxHashMap::default()),
+            root_sig_layouts: Mutex::new(FxHashMap::default()),
             live_fences: Arc::new(Mutex::new(Vec::new())),
             watcher_sig: Arc::new(WatcherSignal {
                 ctrl: Mutex::new(WatcherControl::default()),
@@ -469,9 +473,26 @@ impl DeviceState {
         }
         let end = dest_va.checked_add(write_bytes as u64)?;
         let ranges = self.descriptor_heap_ranges.lock();
-        ranges.iter().find_map(|&(start, stop, _, flags)| {
+        if let Some(sv) = ranges.iter().find_map(|&(start, stop, _, flags)| {
             (dest_va >= start && end <= stop).then_some((flags & 1) != 0)
-        })
+        }) {
+            return Some(sv);
+        }
+        drop(ranges);
+        // On Xbox Series D3D12-X (console-extended mode), titles may write descriptors directly
+        // into mapped XMem GPU/CPU memory without a `CreateDescriptorHeap` wrapper.
+        if self.console_extended_descriptor_heap.load(Ordering::Acquire)
+            && let Some(ref addr_space) = self.address_space
+            && (end >> 47) == 0
+        {
+            let radix = addr_space.radix();
+            if radix.load(dest_va).is_some_and(|leaf| leaf.is_mapped())
+                && radix.load(end - 1).is_some_and(|leaf| leaf.is_mapped())
+            {
+                return Some(true);
+            }
+        }
+        None
     }
 
     /// Allocates the next monotonic [`ResourceId`].

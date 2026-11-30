@@ -14,6 +14,8 @@ use vk_memory::{ArenaCapabilities, MemoryCapabilities, MemoryHeapInfo, MemoryTyp
 
 use crate::error::{BackendError, VkResultExt};
 mod probe;
+#[cfg(test)]
+mod tests;
 pub(crate) mod vk_ext;
 
 pub use vk_ext::{KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME};
@@ -103,6 +105,8 @@ pub struct PNextChainPlan {
     pub ext_host_image_copy: bool,
     /// `VK_KHR_maintenance7` advertised.
     pub khr_maintenance7: bool,
+    /// `VK_EXT_dynamic_rendering_unused_attachments` advertised.
+    pub ext_dynamic_rendering_unused_attachments: bool,
     /// `VK_KHR_swapchain` advertised.
     pub khr_swapchain: bool,
 }
@@ -152,6 +156,9 @@ impl PNextChainPlan {
             ext_extended_dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
             ext_host_image_copy: has(ash::ext::host_image_copy::NAME),
             khr_maintenance7: has(KHR_MAINTENANCE7_NAME),
+            ext_dynamic_rendering_unused_attachments: has(
+                vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME,
+            ),
             khr_swapchain: has(ash::khr::swapchain::NAME),
         }
     }
@@ -271,6 +278,24 @@ pub struct DeviceCapabilities {
     pub geometry_shader: bool,
     /// Core `shaderInt64`.
     pub shader_int64: bool,
+    /// Core `shaderInt16`.
+    pub shader_int16: bool,
+    /// Core `shaderFloat64`.
+    pub shader_float64: bool,
+    /// Core `shaderStorageImageReadWithoutFormat`.
+    pub shader_storage_image_read_without_format: bool,
+    /// Core `shaderStorageImageWriteWithoutFormat`.
+    pub shader_storage_image_write_without_format: bool,
+    /// Core `shaderClipDistance`.
+    pub shader_clip_distance: bool,
+    /// Core `shaderCullDistance`.
+    pub shader_cull_distance: bool,
+    /// Core `sampleRateShading`.
+    pub sample_rate_shading: bool,
+    /// Core `shaderImageGatherExtended`.
+    pub shader_image_gather_extended: bool,
+    /// Core `dualSrcBlend`.
+    pub dual_src_blend: bool,
     /// Core `samplerAnisotropy`.
     pub sampler_anisotropy: bool,
     /// Core `depthBounds`.
@@ -286,7 +311,31 @@ pub struct DeviceCapabilities {
     /// Core `multiDrawIndirect`.
     pub multi_draw_indirect: bool,
 
+    // --- Vulkan 1.1 core features ---
+    /// `storageBuffer16BitAccess`.
+    pub storage_buffer16_bit_access: bool,
+    /// `uniformAndStorageBuffer16BitAccess`.
+    pub uniform_and_storage_buffer16_bit_access: bool,
+    /// `shaderDrawParameters`.
+    pub shader_draw_parameters: bool,
+
     // --- Vulkan 1.2 core features ---
+    /// `shaderFloat16`.
+    pub shader_float16: bool,
+    /// `shaderInt8`.
+    pub shader_int8: bool,
+    /// `storageBuffer8BitAccess`.
+    pub storage_buffer8_bit_access: bool,
+    /// `uniformAndStorageBuffer8BitAccess`.
+    pub uniform_and_storage_buffer8_bit_access: bool,
+    /// `shaderBufferInt64Atomics`.
+    pub shader_buffer_int64_atomics: bool,
+    /// `shaderSharedInt64Atomics`.
+    pub shader_shared_int64_atomics: bool,
+    /// `shaderOutputLayer`.
+    pub shader_output_layer: bool,
+    /// `shaderOutputViewportIndex`.
+    pub shader_output_viewport_index: bool,
     /// `timelineSemaphore`.
     pub timeline_semaphore: bool,
     /// `VkPhysicalDeviceVulkan12Properties::maxTimelineSemaphoreValueDifference`.
@@ -375,6 +424,8 @@ pub struct DeviceCapabilities {
     pub null_descriptor: bool,
     /// `VK_EXT_conditional_rendering::conditionalRendering`.
     pub conditional_rendering: bool,
+    /// `VK_EXT_dynamic_rendering_unused_attachments::dynamicRenderingUnusedAttachments`.
+    pub dynamic_rendering_unused_attachments: bool,
     /// `VK_EXT_graphics_pipeline_library::graphicsPipelineLibrary`.
     pub graphics_pipeline_library: bool,
     /// `VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::graphicsPipelineLibraryFastLinking`.
@@ -606,6 +657,26 @@ impl DeviceCapabilities {
             self.residency_non_resident_strict,
             self.geometry_shader,
             self.shader_int64,
+            self.shader_int16,
+            self.shader_float16,
+            self.shader_int8,
+            self.shader_float64,
+            self.storage_buffer16_bit_access,
+            self.uniform_and_storage_buffer16_bit_access,
+            self.shader_draw_parameters,
+            self.storage_buffer8_bit_access,
+            self.uniform_and_storage_buffer8_bit_access,
+            self.shader_buffer_int64_atomics,
+            self.shader_shared_int64_atomics,
+            self.shader_output_layer,
+            self.shader_output_viewport_index,
+            self.shader_storage_image_read_without_format,
+            self.shader_storage_image_write_without_format,
+            self.shader_clip_distance,
+            self.shader_cull_distance,
+            self.sample_rate_shading,
+            self.shader_image_gather_extended,
+            self.dual_src_blend,
             self.buffer_device_address_capture_replay,
             self.descriptor_update_after_bind,
             self.descriptor_partially_bound,
@@ -644,6 +715,7 @@ impl DeviceCapabilities {
             self.maintenance7,
             self.separate_depth_stencil_attachment_access,
             self.d16_unorm_s8_uint_supported,
+            self.dynamic_rendering_unused_attachments,
         ];
         let mut mask = 0u64;
         for (bit, &enabled) in flags.iter().enumerate() {
@@ -697,126 +769,4 @@ pub(crate) fn c_char_array_to_str(buf: &[std::ffi::c_char]) -> Result<&str, std:
     // SAFETY: `c_char` and `u8` have identical size and alignment; slice is bounded by `nul_pos`.
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), nul_pos) };
     std::str::from_utf8(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pnext_chain_plan_strictly_guards_api_versions() {
-        let exts = BTreeSet::new();
-
-        let p10 = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_0, &exts);
-        assert!(!p10.vulkan11_struct);
-        assert!(!p10.vulkan12_struct);
-        assert!(!p10.vulkan13_struct);
-        assert!(!p10.is_vulkan14);
-
-        let p11 = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_1, &exts);
-        assert!(!p11.vulkan11_struct);
-        assert!(!p11.vulkan12_struct);
-        assert!(!p11.vulkan13_struct);
-
-        let p12 = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_2, &exts);
-        assert!(p12.vulkan11_struct);
-        assert!(p12.vulkan12_struct);
-        assert!(!p12.vulkan13_struct);
-
-        let p13 = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
-        assert!(p13.vulkan11_struct);
-        assert!(p13.vulkan12_struct);
-        assert!(p13.vulkan13_struct);
-        assert!(!p13.is_vulkan14);
-
-        let p14 = PNextChainPlan::from_api_and_extensions(vk::make_api_version(0, 1, 4, 0), &exts);
-        assert!(p14.vulkan13_struct);
-        assert!(p14.is_vulkan14);
-    }
-
-    #[test]
-    fn pnext_chain_plan_requires_pipeline_library_for_gpl() {
-        let mut exts = BTreeSet::new();
-        exts.insert("VK_EXT_graphics_pipeline_library".to_owned());
-        let without_dep = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
-        assert!(!without_dep.ext_graphics_pipeline_library);
-
-        exts.insert("VK_KHR_pipeline_library".to_owned());
-        let with_dep = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
-        assert!(with_dep.ext_graphics_pipeline_library);
-    }
-
-    #[test]
-    fn pnext_chain_plan_guards_wave2_extension_dependencies() {
-        let mut exts = BTreeSet::new();
-        exts.insert("VK_EXT_pageable_device_local_memory".to_owned());
-        exts.insert("VK_KHR_pipeline_binary".to_owned());
-        exts.insert("VK_EXT_vertex_input_dynamic_state".to_owned());
-        exts.insert("VK_EXT_shader_object".to_owned());
-
-        // On Vulkan 1.3 without dependencies: pageable & pipeline_binary must stay off.
-        let p13_missing = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
-        assert!(!p13_missing.ext_pageable_device_local_memory);
-        assert!(!p13_missing.khr_pipeline_binary);
-        assert!(p13_missing.ext_vertex_input_dynamic_state);
-        assert!(p13_missing.ext_shader_object);
-
-        // On Vulkan 1.4: pipeline_binary is satisfied by core maintenance5.
-        let p14 = PNextChainPlan::from_api_and_extensions(vk::make_api_version(0, 1, 4, 0), &exts);
-        assert!(p14.khr_pipeline_binary);
-        assert!(!p14.ext_pageable_device_local_memory);
-
-        // Adding VK_EXT_memory_priority and VK_KHR_maintenance5 enables both on 1.3.
-        exts.insert("VK_EXT_memory_priority".to_owned());
-        exts.insert("VK_KHR_maintenance5".to_owned());
-        let p13_full = PNextChainPlan::from_api_and_extensions(vk::API_VERSION_1_3, &exts);
-        assert!(p13_full.ext_memory_priority);
-        assert!(p13_full.ext_pageable_device_local_memory);
-        assert!(p13_full.khr_pipeline_binary);
-    }
-
-    #[test]
-    fn summarize_memory_heaps_detects_rebar_and_apu() {
-        let heaps = vec![
-            MemoryHeapInfo {
-                size: 16 * 1024 * 1024 * 1024,
-                flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
-            },
-            MemoryHeapInfo {
-                size: 32 * 1024 * 1024 * 1024,
-                flags: vk::MemoryHeapFlags::empty(),
-            },
-        ];
-        let types = vec![
-            MemoryTypeInfo {
-                index: 0,
-                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                heap_index: 0,
-            },
-            MemoryTypeInfo {
-                index: 1,
-                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
-                    | vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT,
-                heap_index: 0,
-            },
-            MemoryTypeInfo {
-                index: 2,
-                property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT,
-                heap_index: 1,
-            },
-        ];
-
-        let (rebar, vram, unified) =
-            summarize_memory_heaps(vk::PhysicalDeviceType::DISCRETE_GPU, &types, &heaps);
-        assert_eq!(rebar, 16 * 1024 * 1024 * 1024);
-        assert_eq!(vram, 16 * 1024 * 1024 * 1024);
-        assert!(!unified);
-
-        let (apu_rebar, _, apu_unified) =
-            summarize_memory_heaps(vk::PhysicalDeviceType::INTEGRATED_GPU, &types, &heaps);
-        assert_eq!(apu_rebar, 16 * 1024 * 1024 * 1024);
-        assert!(apu_unified);
-    }
 }

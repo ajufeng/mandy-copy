@@ -128,6 +128,9 @@ pub struct ReplayPipelineEntry {
     /// `true` when the PSO declared `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`
     /// (`VUID-vkCmdDraw-None-08608`).
     pub dynamic_vertex_stride: bool,
+    /// `true` when this graphics PSO's vertex shader uses Xbox inline `V#` table fetching via
+    /// `s[0:1]` (`tail.mesh_out_va`) and needs `prepare_inline_vb_table` uploaded before draws.
+    pub inline_vb_table: bool,
     /// Pipeline layout used for push constants and Set 0/1 binding.
     pub layout: vk::PipelineLayout,
     /// VUID-safe push constant stage flags matching `layout`.
@@ -154,6 +157,7 @@ impl ReplayPipelineEntry {
             sample_mask_failed,
             is_mesh,
             dynamic_vertex_stride: false,
+            inline_vb_table: false,
             layout: layout.pipeline_layout(),
             push_constant_stages: layout.push_constant_stages(),
             push_constant_bytes: layout.push_constant_bytes(),

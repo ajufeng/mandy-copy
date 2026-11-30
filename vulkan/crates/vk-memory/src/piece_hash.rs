@@ -9,11 +9,14 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::error::MemoryError;
-use crate::simd_hash::{ByteSubRange, diff_piece_bytes, hash_page_64k, hash_piece_256};
+use crate::simd_hash::{
+    ByteSubRange, diff_piece_bytes, hash_page_64k, hash_piece_256, is_all_zero_256,
+    is_all_zero_64k, zero_piece_256_hash,
+};
 use crate::va_map::{FrameHandle, PAGE_SIZE_USIZE, PIECE_SIZE, PIECES_PER_PAGE};
 
 /// Default LRU memory cap for stored 256-byte piece hashes (64 MiB = 32,768 frames).
@@ -31,6 +34,11 @@ struct HashEntry {
 pub struct PieceHashStore {
     hashes: FxHashMap<FrameHandle, HashEntry>,
     baselines: FxHashMap<FrameHandle, Box<[u8; PAGE_SIZE_USIZE]>>,
+    /// Frames that have ever had non-zero data uploaded or GPU-written (never LRU-evicted;
+    /// purged strictly when the `FrameHandle` itself is freed/recycled). Ensures lazy
+    /// zero-page elision ONLY applies to brand-new never-populated frames, never to frames
+    /// whose hash table was LRU-evicted after earlier non-zero writes.
+    ever_nonzero: FxHashSet<FrameHandle>,
     lru_queue: VecDeque<(FrameHandle, u64)>,
     next_stamp: u64,
     lru_cap_bytes: usize,
@@ -43,6 +51,7 @@ impl PieceHashStore {
         Self {
             hashes: FxHashMap::default(),
             baselines: FxHashMap::default(),
+            ever_nonzero: FxHashSet::default(),
             lru_queue: VecDeque::new(),
             next_stamp: 1,
             lru_cap_bytes: lru_cap_bytes.max(HASH_TABLE_BYTES_PER_FRAME),
@@ -115,10 +124,23 @@ impl PieceHashStore {
         self.baselines.get(&handle).map(|b| b.as_ref())
     }
 
+    /// Returns `true` if `handle` has ever had non-zero data uploaded or GPU-written.
+    #[inline]
+    pub fn was_ever_nonzero(&self, handle: FrameHandle) -> bool {
+        self.ever_nonzero.contains(&handle)
+    }
+
+    /// Returns the number of tracked frames that have ever carried non-zero data.
+    #[inline]
+    pub fn ever_nonzero_count(&self) -> usize {
+        self.ever_nonzero.len()
+    }
+
     /// Removes all hash and baseline state for a freed/reused physical frame.
     pub fn remove_frame(&mut self, handle: FrameHandle) {
         self.hashes.remove(&handle);
         self.baselines.remove(&handle);
+        self.ever_nonzero.remove(&handle);
     }
 
     /// Installs (or replaces) the synchronized 64 KiB baseline for a mixed GPU/CPU frame
@@ -129,6 +151,7 @@ impl PieceHashStore {
         let mut h = Box::new([0u64; PIECES_PER_PAGE]);
         hash_page_64k(&baseline, &mut h);
         let stamp = self.bump_stamp(handle);
+        self.ever_nonzero.insert(handle);
         self.baselines.insert(handle, baseline);
         self.hashes.insert(handle, HashEntry { hashes: h, stamp });
     }
@@ -161,6 +184,7 @@ impl PieceHashStore {
             return Ok(());
         }
 
+        self.ever_nonzero.insert(handle);
         let baseline = self
             .baselines
             .entry(handle)
@@ -207,10 +231,10 @@ impl PieceHashStore {
         live_page: &[u8; PAGE_SIZE_USIZE],
         out_ranges: &mut Vec<ByteSubRange>,
     ) {
-        let stamp = self.bump_stamp(handle);
-
         // Path 1: Synchronized mixed GPU/CPU baseline -> exact changed byte sub-ranges.
-        if let Some(baseline) = self.baselines.get_mut(&handle) {
+        if self.baselines.contains_key(&handle) {
+            let stamp = self.bump_stamp(handle);
+            let baseline = self.baselines.get_mut(&handle).expect("checked baseline");
             let entry = self.hashes.entry(handle).or_insert_with(|| {
                 let mut h = Box::new([0u64; PIECES_PER_PAGE]);
                 hash_page_64k(baseline, &mut h);
@@ -247,7 +271,9 @@ impl PieceHashStore {
         }
 
         // Path 2: Existing piece-hash table -> emit coalesced changed 256-byte pieces.
-        if let Some(entry) = self.hashes.get_mut(&handle) {
+        if self.hashes.contains_key(&handle) {
+            let stamp = self.bump_stamp(handle);
+            let entry = self.hashes.get_mut(&handle).expect("checked hash entry");
             entry.stamp = stamp;
             for p in 0..PIECES_PER_PAGE {
                 let p_start = p * PIECE_SIZE;
@@ -269,7 +295,40 @@ impl PieceHashStore {
             return;
         }
 
-        // Path 3: Cold / first-touch frame -> compute all hashes and emit full 64 KiB page.
+        // Path 3a: Brand-new frame that has NEVER had non-zero data uploaded or GPU-written.
+        // Freshly bound sparse BackingSlots start zeroed, so elide all-zero pages and all-zero
+        // 256-byte pieces without allocating hash tables or staging bytes.
+        if !self.ever_nonzero.contains(&handle) {
+            if is_all_zero_64k(live_page) {
+                return;
+            }
+            self.ever_nonzero.insert(handle);
+            let stamp = self.bump_stamp(handle);
+            let zero_h = zero_piece_256_hash();
+            let mut h = Box::new([zero_h; PIECES_PER_PAGE]);
+            for p in 0..PIECES_PER_PAGE {
+                let p_start = p * PIECE_SIZE;
+                let live_piece: &[u8; PIECE_SIZE] = live_page[p_start..p_start + PIECE_SIZE]
+                    .try_into()
+                    .expect("256-byte live piece");
+                if !is_all_zero_256(live_piece) {
+                    h[p] = hash_piece_256(live_piece);
+                    push_coalesced(
+                        out_ranges,
+                        ByteSubRange {
+                            offset: p_start as u32,
+                            len: PIECE_SIZE as u32,
+                        },
+                    );
+                }
+            }
+            self.hashes.insert(handle, HashEntry { hashes: h, stamp });
+            return;
+        }
+
+        // Path 3b: Previously populated frame whose hash entry was LRU-evicted -> conservatively
+        // hash all 256 pieces and emit full 64 KiB page so zero-overwrites are never skipped.
+        let stamp = self.bump_stamp(handle);
         let mut h = Box::new([0u64; PIECES_PER_PAGE]);
         hash_page_64k(live_page, &mut h);
         self.hashes.insert(handle, HashEntry { hashes: h, stamp });
@@ -298,6 +357,7 @@ impl PieceHashStore {
         live_cpu: &mut [u8; PAGE_SIZE_USIZE],
     ) -> Vec<ByteSubRange> {
         let mut merged_to_cpu = Vec::new();
+        self.ever_nonzero.insert(handle);
         let baseline = self.baselines.entry(handle).or_insert_with(|| {
             let mut b = Box::new([0u8; PAGE_SIZE_USIZE]);
             b.copy_from_slice(live_cpu);
@@ -382,6 +442,7 @@ impl PieceHashStore {
     {
         self.hashes.retain(|&h, _| is_live(h));
         self.baselines.retain(|&h, _| is_live(h));
+        self.ever_nonzero.retain(|&h| is_live(h));
         self.compact_lru_queue_if_needed();
     }
 

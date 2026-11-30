@@ -10,6 +10,7 @@ use crate::breadcrumbs::BreadcrumbKind;
 use crate::error::ReplayError;
 use crate::gpu_alloc::{ScratchBatch, ScratchSlice, TailUboRing};
 use crate::resources::{LayoutAccess, ReplayResourceTable};
+use crate::topology::ExpandedRectVertices;
 
 use super::{ReplayPipelines, ReplayRecorder, ReplayStats};
 
@@ -95,6 +96,17 @@ impl ReplayRecorder {
                     return Ok(());
                 }
 
+                // SAFETY: Suspends dynamic rendering if needed before `vkCmdUpdateBuffer`.
+                unsafe {
+                    self.prepare_inline_vb_table(
+                        ctx,
+                        cmd,
+                        resources,
+                        scratch_batch,
+                        rect_expanded.as_ref(),
+                    )?;
+                }
+
                 // Open conditional rendering BEFORE dynamic rendering (if not already active) so
                 // conditional scope cleanly wraps the entire rendering pass.
                 if !self.rendering.is_active() {
@@ -149,6 +161,14 @@ impl ReplayRecorder {
                     )?
                 };
 
+                tracing::trace!(
+                    pso_id = pso_id.0,
+                    ?topo,
+                    vertex_count,
+                    instance_count,
+                    rect_expanded = rect_expanded.is_some(),
+                    "replay_draw issuing VkDraw"
+                );
                 let raw = ctx.device.raw();
                 if let Some(exp) = quad_expanded {
                     // SAFETY: Dynamic rendering is active; expanded 32-bit index buffer is live.
@@ -286,6 +306,11 @@ impl ReplayRecorder {
                     return Err(ReplayError::UnsupportedFeature(
                         "indexed RECTLIST requires a Geometry Shader PSO variant".into(),
                     ));
+                }
+
+                // SAFETY: Suspends dynamic rendering if needed before `vkCmdUpdateBuffer`.
+                unsafe {
+                    self.prepare_inline_vb_table(ctx, cmd, resources, scratch_batch, None)?;
                 }
 
                 if !self.rendering.is_active() {
@@ -463,6 +488,15 @@ impl ReplayRecorder {
                 ctx.breadcrumbs.mark_end(cmd, queue_role, seq);
             }
         } else {
+            if matches!(
+                desc.kind,
+                IndirectCommandKind::Draw | IndirectCommandKind::DrawIndexed
+            ) {
+                // SAFETY: Dynamic rendering is already suspended for indirect pre-passes.
+                unsafe {
+                    self.prepare_inline_vb_table(ctx, cmd, resources, scratch_batch, None)?;
+                }
+            }
             self.rendering
                 .set_fallback_render_area(self.state.active_render_area());
             // SAFETY: Open conditional rendering BEFORE resuming dynamic rendering (`LOAD_OP_LOAD`).
@@ -508,6 +542,102 @@ impl ReplayRecorder {
             }
         }
 
+        Ok(())
+    }
+
+    /// Uploads a compact 16-byte-per-slot GFX10 `V#` vertex-buffer descriptor table into
+    /// `scratch_batch` via `vkCmdUpdateBuffer` for Xbox pipeline-library vertex shaders whose
+    /// inlined vertex fetch reads `V#` descriptors from `s[0:1]` (`tail.mesh_out_va`).
+    ///
+    /// # Safety
+    /// `cmd` must be recording on a graphics-capable queue family; any active dynamic rendering
+    /// pass is suspended before `vkCmdUpdateBuffer`.
+    unsafe fn prepare_inline_vb_table(
+        &mut self,
+        ctx: &ReplayPipelines,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+        scratch_batch: &mut ScratchBatch,
+        rect_expanded: Option<&ExpandedRectVertices>,
+    ) -> Result<(), ReplayError> {
+        let needs_inline_vb = self
+            .state
+            .graphics_pso_id()
+            .and_then(|id| resources.pipeline(id))
+            .is_some_and(|e| !e.is_mesh && e.inline_vb_table);
+        if !needs_inline_vb {
+            return Ok(());
+        }
+        let vbs = self.state.vertex_buffers();
+        let last_slot = vbs
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, v)| v.filter(|vb| !vb.va.is_null()).map(|_| i));
+        let Some(last_slot) = last_slot.or_else(|| rect_expanded.map(|_| 0)) else {
+            return Ok(());
+        };
+        let slot_count = last_slot + 1;
+        let mut table = vec![0u8; slot_count * 16];
+        let heap_base = resources.heap_base;
+        for slot in 0..slot_count {
+            let (bda, size_bytes, stride_bytes) = if slot == 0
+                && let Some(exp) = rect_expanded
+            {
+                let stride = vbs
+                    .first()
+                    .and_then(|v| *v)
+                    .map_or(0, |v| v.stride_bytes);
+                let size = exp.triangle_vertex_count.saturating_mul(stride);
+                (exp.vertex_buffer.device_address, size, stride)
+            } else if let Some(vb) = vbs.get(slot).copied().flatten()
+                && !vb.va.is_null()
+                && let Some(bda) = resources.resolve_bda(vb.va)
+            {
+                (bda, vb.size_bytes, vb.stride_bytes)
+            } else {
+                continue;
+            };
+            let guest_va = bda.wrapping_sub(heap_base);
+            let w0 = guest_va as u32;
+            let w1 = (((guest_va >> 32) as u32) & 0xFFFF) | ((stride_bytes & 0x3FFF) << 16);
+            let w2 = size_bytes.checked_div(stride_bytes).unwrap_or(size_bytes);
+            // Identity RGBA swizzle (`DST_SEL_XYZW = (4,5,6,7)`), non-zero `FORMAT` (`22` =
+            // `GFX10_FORMAT_32_FLOAT`, required by `MTBUF` `vsharp_fmt != 0` bound-buffer check),
+            // `TYPE = 0` (`SQ_RSRC_BUF`), `OOB_SELECT = 0`.
+            const VSHARP_WORD3_IDENTITY: u32 = (22 << 12) | 0x0FAC;
+            let off = slot * 16;
+            table[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            table[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+            table[off + 8..off + 12].copy_from_slice(&w2.to_le_bytes());
+            table[off + 12..off + 16].copy_from_slice(&VSHARP_WORD3_IDENTITY.to_le_bytes());
+        }
+        let slice = scratch_batch.alloc(table.len() as u64, 16)?;
+        if self.rendering.is_active() {
+            // SAFETY: `cmd` is recording; `vkCmdUpdateBuffer` must run outside dynamic rendering.
+            unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+        }
+        let raw = ctx.device.raw();
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+        let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
+        // SAFETY: `cmd` is recording outside dynamic rendering; `slice` is a 16-byte-aligned
+        // `TRANSFER_DST` scratch allocation whose length is a non-zero multiple of 4 <= 65536 B.
+        unsafe {
+            raw.cmd_update_buffer(cmd, slice.buffer, slice.offset, &table);
+            raw.cmd_pipeline_barrier2(cmd, &dep);
+        }
+        self.state
+            .set_mesh_out_va(slice.device_address.wrapping_sub(heap_base));
+        tracing::trace!(
+            vb_table_guest_va = format_args!("{:#x}", slice.device_address.wrapping_sub(heap_base)),
+            slot_count,
+            rect_expanded = rect_expanded.is_some(),
+            "prepare_inline_vb_table uploaded V# table"
+        );
         Ok(())
     }
 }

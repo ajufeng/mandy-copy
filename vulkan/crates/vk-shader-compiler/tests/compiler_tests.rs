@@ -174,6 +174,7 @@ fn synthetic_header<'a>(stage: DecodeStage, wave: DecodeWave, code: &'a [u8]) ->
         psv0: None,
         rdef: None,
         sfi0: None,
+        inline_vb_table_abi: false,
         code: Cow::Borrowed(code),
     }
 }

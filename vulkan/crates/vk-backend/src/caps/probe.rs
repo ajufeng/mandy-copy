@@ -105,6 +105,8 @@ impl DeviceCapabilities {
         let mut eds3_feat = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut host_img_copy_feat = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
         let mut maint7_feat = PhysicalDeviceMaintenance7FeaturesKHR::default();
+        let mut unused_att_feat =
+            vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
 
         // Never chain both `PhysicalDeviceVulkan14Features` and `PhysicalDeviceHostImageCopyFeaturesEXT`.
         let query_v14_features = chain_plan.is_vulkan14 && !chain_plan.ext_host_image_copy;
@@ -178,6 +180,9 @@ impl DeviceCapabilities {
         }
         if chain_plan.khr_maintenance7 {
             feat2 = feat2.push_next(&mut maint7_feat);
+        }
+        if chain_plan.ext_dynamic_rendering_unused_attachments {
+            feat2 = feat2.push_next(&mut unused_att_feat);
         }
         let f10 = if effective_api >= vk::API_VERSION_1_1 {
             // SAFETY: Every chained pNext struct is strictly validated against `chain_plan`.
@@ -398,6 +403,18 @@ impl DeviceCapabilities {
                 == vk::TRUE,
             geometry_shader: f10.geometry_shader == vk::TRUE,
             shader_int64: f10.shader_int64 == vk::TRUE,
+            shader_int16: f10.shader_int16 == vk::TRUE,
+            shader_float64: f10.shader_float64 == vk::TRUE,
+            shader_storage_image_read_without_format: f10.shader_storage_image_read_without_format
+                == vk::TRUE,
+            shader_storage_image_write_without_format: f10
+                .shader_storage_image_write_without_format
+                == vk::TRUE,
+            shader_clip_distance: f10.shader_clip_distance == vk::TRUE,
+            shader_cull_distance: f10.shader_cull_distance == vk::TRUE,
+            sample_rate_shading: f10.sample_rate_shading == vk::TRUE,
+            shader_image_gather_extended: f10.shader_image_gather_extended == vk::TRUE,
+            dual_src_blend: f10.dual_src_blend == vk::TRUE,
             sampler_anisotropy: f10.sampler_anisotropy == vk::TRUE,
             depth_bounds: f10.depth_bounds == vk::TRUE,
             independent_blend: f10.independent_blend == vk::TRUE,
@@ -405,6 +422,19 @@ impl DeviceCapabilities {
             vertex_pipeline_stores_and_atomics: f10.vertex_pipeline_stores_and_atomics == vk::TRUE,
             image_cube_array: f10.image_cube_array == vk::TRUE,
             multi_draw_indirect: f10.multi_draw_indirect == vk::TRUE,
+            storage_buffer16_bit_access: feat11.storage_buffer16_bit_access == vk::TRUE,
+            uniform_and_storage_buffer16_bit_access: feat11.uniform_and_storage_buffer16_bit_access
+                == vk::TRUE,
+            shader_draw_parameters: feat11.shader_draw_parameters == vk::TRUE,
+            shader_float16: feat12.shader_float16 == vk::TRUE,
+            shader_int8: feat12.shader_int8 == vk::TRUE,
+            storage_buffer8_bit_access: feat12.storage_buffer8_bit_access == vk::TRUE,
+            uniform_and_storage_buffer8_bit_access: feat12.uniform_and_storage_buffer8_bit_access
+                == vk::TRUE,
+            shader_buffer_int64_atomics: feat12.shader_buffer_int64_atomics == vk::TRUE,
+            shader_shared_int64_atomics: feat12.shader_shared_int64_atomics == vk::TRUE,
+            shader_output_layer: feat12.shader_output_layer == vk::TRUE,
+            shader_output_viewport_index: feat12.shader_output_viewport_index == vk::TRUE,
             timeline_semaphore: feat12.timeline_semaphore == vk::TRUE,
             max_timeline_semaphore_value_difference,
             buffer_device_address: feat12.buffer_device_address == vk::TRUE,
@@ -454,6 +484,9 @@ impl DeviceCapabilities {
             null_descriptor: chain_plan.ext_robustness2 && robust2_feat.null_descriptor == vk::TRUE,
             conditional_rendering: chain_plan.ext_conditional_rendering
                 && cond_render_feat.conditional_rendering == vk::TRUE,
+            dynamic_rendering_unused_attachments: chain_plan
+                .ext_dynamic_rendering_unused_attachments
+                && unused_att_feat.dynamic_rendering_unused_attachments == vk::TRUE,
             graphics_pipeline_library,
             graphics_pipeline_library_fast_linking,
             vertex_input_dynamic_state,

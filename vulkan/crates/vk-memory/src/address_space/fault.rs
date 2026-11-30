@@ -29,6 +29,94 @@ impl AddressSpace {
         })
     }
 
+    /// Resolves `va` to its canonical `(PhysFrameId, page_offset)` when currently mapped.
+    pub fn resolve_canonical_va(&self, va: u64) -> Option<(PhysFrameId, u32)> {
+        let page_va = align_down_page(va);
+        let leaf = self.radix.load(page_va)?;
+        if !leaf.is_mapped() {
+            return None;
+        }
+        Some((PhysFrameId(leaf.frame_id), (va & (PAGE_SIZE - 1)) as u32))
+    }
+
+    /// Enables or disables mapping brand-new all-zero `XMem` pages as read-only guarded so
+    /// untouched pages skip initial dirty scanning and trigger VEH only on actual CPU writes.
+    #[inline]
+    pub fn set_initial_guard_enabled(&self, enabled: bool) {
+        self.initial_guard_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether brand-new all-zero `XMem` pages should be mapped initially guarded.
+    #[inline]
+    pub fn initial_guard_enabled(&self) -> bool {
+        self.initial_guard_enabled.load(Ordering::Acquire)
+    }
+
+    /// Reads a 4-byte or 8-byte little-endian word from a mapped guest `va` via its internal
+    /// always-readable `SectionView` (never triggers VEH faults or races with `mprotect`).
+    pub fn read_mapped_word(&self, va: u64, byte_len: usize) -> Option<u64> {
+        if !matches!(byte_len, 4 | 8) {
+            return None;
+        }
+        let page_off = (va & (PAGE_SIZE - 1)) as usize;
+        if page_off + byte_len > PAGE_SIZE as usize {
+            return None;
+        }
+        let sec = {
+            let page_va = align_down_page(va);
+            let leaf = self.radix.load(page_va)?;
+            if !leaf.is_mapped() {
+                return None;
+            }
+            let meta = self.meta.read();
+            let frame = meta.frames.get(leaf.frame_id as usize)?.as_ref()?;
+            frame.host_section.clone()?
+        };
+        let mut buf = [0u8; 8];
+        sec.read_bytes(page_off, &mut buf[..byte_len]).ok()?;
+        Some(if byte_len == 4 {
+            u64::from(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        } else {
+            u64::from_le_bytes(buf)
+        })
+    }
+
+    /// Writes a 4-byte or 8-byte little-endian word into a mapped guest `va` via its internal
+    /// `SectionView` and marks the backing physical frame dirty for subsequent GPU uploads.
+    pub fn write_mapped_word(&self, va: u64, value: u64, byte_len: usize) -> bool {
+        if !matches!(byte_len, 4 | 8) {
+            return false;
+        }
+        let page_off = (va & (PAGE_SIZE - 1)) as usize;
+        if page_off + byte_len > PAGE_SIZE as usize {
+            return false;
+        }
+        let (frame_id, sec) = {
+            let page_va = align_down_page(va);
+            let Some(leaf) = self.radix.load(page_va) else {
+                return false;
+            };
+            if !leaf.is_mapped() {
+                return false;
+            }
+            let meta = self.meta.read();
+            let Some(frame) = meta.frames.get(leaf.frame_id as usize).and_then(|f| f.as_ref())
+            else {
+                return false;
+            };
+            let Some(sec) = frame.host_section.clone() else {
+                return false;
+            };
+            (PhysFrameId(leaf.frame_id), sec)
+        };
+        let bytes = value.to_le_bytes();
+        if sec.write_bytes(page_off, &bytes[..byte_len]).is_err() {
+            return false;
+        }
+        self.dirty_bitset().set(frame_id);
+        true
+    }
+
     /// Validates that `lease` still points to the exact same `(frame_id, frame_gen, mapping_gen)`.
     pub fn validate_lease(&self, lease: MappingLease) -> bool {
         let meta = self.meta.read();

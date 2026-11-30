@@ -365,7 +365,11 @@ pub fn build_vertex_input_library(
     let ia_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(desc.topology.to_vk())
         .primitive_restart_enable(desc.primitive_restart_enable);
-    let dyn_states = vertex_input_dynamic_states(caps, desc.vertex_input.use_dynamic_vertex_input);
+    let dyn_states = vertex_input_dynamic_states(
+        caps,
+        desc.vertex_input.use_dynamic_vertex_input,
+        !desc.vertex_input.bindings.is_empty(),
+    );
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
     let mut gp_ci = vk::GraphicsPipelineCreateInfo::default()

@@ -45,6 +45,7 @@ impl ReplayRecorder {
             *last_seq = Some(seq);
         };
 
+        tracing::trace!(?queue_role, cmd_index, ?command, "replay_one_command");
         match *command {
             // --- State-only commands ---
             Command::SetGraphicsPipeline { pso } => self.state.set_graphics_pipeline(pso),

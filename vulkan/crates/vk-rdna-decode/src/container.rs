@@ -261,6 +261,9 @@ pub struct ProgramHeader<'a> {
     pub psv0: Option<Psv0Info>,
     pub rdef: Option<RdefInfo>,
     pub sfi0: Option<Sfi0Flags>,
+    /// True for Xbox native pipeline-library vertex shaders whose inlined fetch expects the
+    /// vertex-buffer `V#` table pointer in `s[0:1]`, `BaseVertex` in `s2`, and `BaseInstance` in `s3`.
+    pub inline_vb_table_abi: bool,
     pub code: Cow<'a, [u8]>,
 }
 
@@ -467,6 +470,7 @@ fn parse_dxbc_programs(data: &[u8]) -> Result<Vec<ProgramHeader<'_>>, ContainerE
                 psv0: None,
                 rdef: None,
                 sfi0: None,
+                inline_vb_table_abi: false,
                 code: Cow::Borrowed(&[]),
             });
         }
@@ -494,7 +498,9 @@ fn parse_dxbc_programs(data: &[u8]) -> Result<Vec<ProgramHeader<'_>>, ContainerE
     Ok(programs)
 }
 
-pub use crate::container_fssm::{parse_fssm_programs, parse_fspx_program};
+pub use crate::container_fssm::{
+    parse_fssm_programs, parse_fspx_compute_parts, parse_fspx_program, strip_native_rdna2_prologue,
+};
 use crate::container_fssm::{parse_fssm_owned, unpack_xbch};
 
 #[inline]

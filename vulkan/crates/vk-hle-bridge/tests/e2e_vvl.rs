@@ -640,7 +640,7 @@ fn e2e_rdna2_shader_compile_and_gpu_draw() {
     };
     let gfx_pso_id = PipelineId(200);
     host.submitter()
-        .register_compiled_pipeline(gfx_pso_id, gfx_pso, false, false);
+        .register_compiled_pipeline(gfx_pso_id, gfx_pso, false, false, false);
 
     let rtv_id = ResourceId(201);
     let rb_id = ResourceId(202);

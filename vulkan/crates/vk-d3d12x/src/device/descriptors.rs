@@ -33,7 +33,14 @@ pub(crate) fn commit_descriptor_write<const N: usize>(
         return;
     };
     state.cpu_descriptors.lock().insert(dest_va, update.clone());
-    if shader_visible
+    // Notify `DescriptorHook` on shader-visible heaps, and on all heaps in Xbox console-extended
+    // unified-memory mode (where descriptors created in CPU heaps are copied into GPU rings via
+    // raw guest `memcpy` without calling `CopyDescriptors`).
+    let should_bind = shader_visible
+        || state
+            .console_extended_descriptor_heap
+            .load(std::sync::atomic::Ordering::Acquire);
+    if should_bind
         && let Some(ref hook) = state.descriptor_hook
         && let Some(stamped) = hook.on_descriptor_write(update)
     {

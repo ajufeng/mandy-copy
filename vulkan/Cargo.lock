@@ -473,6 +473,7 @@ dependencies = [
  "vk-replay",
  "vk-scheduler",
  "vk-shader-compiler",
+ "vk-spv-ir",
  "vk-textures",
 ]
 

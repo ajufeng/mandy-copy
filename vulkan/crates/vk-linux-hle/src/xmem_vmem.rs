@@ -277,6 +277,38 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesXbox(
     }
 }
 
+/// Computes the initial OS protection and `MAP_FLAG_IS_GUARDED` flag for a newly mapped `XMem`
+/// physical page: when the attached [`vk_memory::AddressSpace`] has initial write-guarding enabled
+/// and `page_id` is a brand-new all-zero frame (not yet tracked in `AddressSpace`), writable maps
+/// start read-only guarded so untouched pages avoid initial dirty scans and minor page faults.
+pub(crate) fn initial_xmem_map_prot(
+    host: &HleHostState,
+    page_id: u64,
+    prot: PageProt,
+) -> (PageProt, bool) {
+    let Some(space) = host.address_space.lock().clone() else {
+        return (prot, false);
+    };
+    if !space.initial_guard_enabled() {
+        return (prot, false);
+    }
+    let guarded_prot = match prot {
+        PageProt::ReadWrite => PageProt::ReadOnly,
+        PageProt::ExecuteReadWrite => PageProt::ExecuteRead,
+        _ => return (prot, false),
+    };
+    let Ok(page_u32) = u32::try_from(page_id) else {
+        return (prot, false);
+    };
+    if space
+        .lookup_guest_page(vk_memory::GuestPageNumber(page_u32))
+        .is_some()
+    {
+        return (prot, false);
+    }
+    (guarded_prot, true)
+}
+
 pub(crate) fn commit_subrange_locked(
     host: &HleHostState,
     region: &mut XMemVirtualRegion,
@@ -305,6 +337,7 @@ pub(crate) fn commit_subrange_locked(
             break;
         };
         let target_va = region.base_va + slot_idx * PAGE_GRANULARITY;
+        let (map_prot, initially_guarded) = initial_xmem_map_prot(host, page_id, prot);
         // SAFETY: `target_va` is a 64 KiB placeholder owned exclusively by `region`.
         if unsafe {
             host.vmem.map_section_view(
@@ -312,7 +345,7 @@ pub(crate) fn commit_subrange_locked(
                 entry.offset,
                 target_va,
                 PAGE_GRANULARITY,
-                prot,
+                map_prot,
             )
         }
         .is_err()
@@ -329,6 +362,7 @@ pub(crate) fn commit_subrange_locked(
             region.reservation_id,
             slot_idx == 0,
             region.write_policy,
+            initially_guarded,
         );
         region.slots[slot_idx] = XMemSlotState::Mapped { page_id, prot };
         new_ids.push((slot_idx, page_id));
@@ -676,6 +710,12 @@ pub(crate) fn protect_xmem_virtual_range(
     // SAFETY: `[start_aligned, end_aligned)` is validated as all-`Mapped` inside `xreg` under lock.
     unsafe { host.vmem.protect_range(start_aligned, prot_len, pal_prot) }
         .map_err(|_| ERROR_INVALID_ADDRESS)?;
+    if matches!(pal_prot, PageProt::ReadWrite | PageProt::ExecuteReadWrite)
+        && let Some(space) = host.address_space.lock().clone()
+        && let Ok(pin) = space.begin_kernel_write(start_aligned as u64, prot_len as u64)
+    {
+        pin.finish(true);
+    }
     for slot in &mut xreg.slots[start_slot..end_slot] {
         if let XMemSlotState::Mapped { prot, .. } = slot {
             *prot = pal_prot;
