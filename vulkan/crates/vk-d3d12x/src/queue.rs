@@ -104,11 +104,11 @@ impl QueueXInner {
         if lists.is_empty() || self.device.is_device_lost() {
             return;
         }
-        let Some(ref sched) = self.device.scheduler else {
+        if self.device.command_replay.is_none() && self.device.scheduler.is_none() {
             self.submitted_lists
                 .fetch_add(lists.len() as u64, Ordering::Relaxed);
             return;
-        };
+        }
 
         for (list, alloc_opt) in lists {
             self.submitted_lists.fetch_add(1, Ordering::Relaxed);
@@ -128,13 +128,24 @@ impl QueueXInner {
                 None
             };
 
-            // Step 3: Enqueue all segments atomically under that single permit on `self.role`.
-            match sched.submit_recorded_list_with_snapshot(
-                self.role,
-                Arc::clone(list),
-                SmallVec::new(),
-                snapshot,
-            ) {
+            // Step 3: Replay into live Vulkan command buffers when `command_replay` is wired,
+            // otherwise fall back to pure scheduler enqueue (standalone `vk-d3d12x` tests).
+            let submit_res = if let Some(ref replay) = self.device.command_replay {
+                replay.submit_recorded_list(self.role, Arc::clone(list), snapshot)
+            } else if let Some(ref sched) = self.device.scheduler {
+                sched
+                    .submit_recorded_list_with_snapshot(
+                        self.role,
+                        Arc::clone(list),
+                        SmallVec::new(),
+                        snapshot,
+                    )
+                    .map(|sv| sv.into_vec())
+            } else {
+                return;
+            };
+
+            match submit_res {
                 Ok(receipts) => {
                     if let Some(alloc) = alloc_opt {
                         alloc.inner.track_submissions(receipts);

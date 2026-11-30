@@ -828,6 +828,8 @@ def build_launch_command(
         cmd.append("--execute")
     if headless:
         cmd.append("--headless")
+    else:
+        cmd.append("--window")
     cmd.extend(["--vfs-root", safe_vfs])
     if crash_dir is not None:
         validate_safe_path(
@@ -959,7 +961,7 @@ def write_launch_artifacts(
     if os.path.isabs(expected_exe) or ntpath.isabs(expected_exe) or expected_exe.startswith(("/", "\\")):
         raise VulkanRsBuildError(f"invalid expected_exe: must be a relative path: {expected_exe!r}")
 
-    safe_vfs = validate_vfs_root(work_dir)
+    safe_vfs = validate_vfs_root(game_dir if game_dir else work_dir)
     abs_game = os.path.abspath(game_dir)
     abs_work = os.path.abspath(work_dir)
     abs_out = os.path.abspath(out_dir)

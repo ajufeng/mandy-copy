@@ -28,6 +28,7 @@ pub mod com;
 pub mod device;
 pub mod fence;
 pub mod ffi;
+pub mod hooks;
 pub mod list;
 pub mod objects;
 pub mod queue;
@@ -55,8 +56,12 @@ pub use com::{
     com_release, hand_out_com, matches_iid, release_raw, unimplemented_slot,
 };
 pub use device::{
-    D3D12XboxCreateDevice, DEVICE_VTABLE, DeviceVtable, DeviceXInner, DeviceXObject,
-    create_device_x,
+    ActiveDeviceRuntimeGuard, D3D12XboxCreateDevice, DEVICE_VTABLE, DeviceVtable, DeviceXInner,
+    DeviceXObject, create_device_x, install_active_runtime_device, install_active_runtime_state,
+};
+pub use hooks::{
+    CommandReplayHook, DescriptorHook, DescriptorUpdate, GuestComputePsoRequest,
+    GuestGraphicsPsoRequest, LiveResourceResult, PipelineCreationHook, ResourceCreationHook,
 };
 pub use fence::{FENCE_VTABLE, FenceVtable, FenceWaitHub, FenceXInner, FenceXObject};
 pub use list::{

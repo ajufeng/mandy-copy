@@ -32,8 +32,10 @@ use vk_backend::{
 };
 use vk_cmd_ir::PipelineId;
 use vk_d3d12x::{
-    ComPtr, ConsoleAbiEra, DeviceRuntimeConfig, DeviceVtable, DeviceXInner, DeviceXObject,
-    ListXObject, ResourceXObject, create_device_x,
+    ActiveDeviceRuntimeGuard, CommandReplayHook, ComPtr, ConsoleAbiEra, DescriptorHook,
+    DeviceRuntimeConfig, DeviceVtable, DeviceXInner, DeviceXObject, ListXObject,
+    PipelineCreationHook, ResourceCreationHook, ResourceXObject, create_device_x,
+    install_active_runtime_device,
 };
 use vk_memory::{
     AddressSpace, AddressSpaceConfig, ArenaAddressingKind, MemoryBackingKind, select_arena_kind,
@@ -55,10 +57,12 @@ use vk_replay::{ReplayBufferBinding, ReplayImageBinding};
 use vk_scheduler::{QueueScheduler, SchedulerConfig, SchedulerHandle, WaitSet};
 use vk_textures::{FormatSupport, TextureRegistry, dxgi_to_vk};
 
+use crate::bindless_descriptors::BridgeDescriptorManager;
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::detile_bridge::{BridgeDetileDispatcher, DetileDispatchPolicy};
 use crate::error::BridgeError;
 use crate::present_bridge::{ComposeCommandPool, PresentBridge};
+use crate::pso_bridge::BridgePipelineHook;
 use crate::submitter::{LiveVulkanSubmitter, SubmitSegmentOutcome};
 
 /// Default headless / bring-up physical frame capacity for `AddressSpace` (4,096 x 64 KiB = 256 MiB).
@@ -145,6 +149,8 @@ pub struct VulkanRuntimeHost {
     present_worker: Option<PresentWorker>,
     scheduler: Option<QueueScheduler>,
     submitter: Option<Arc<LiveVulkanSubmitter>>,
+    descriptor_mgr: Option<Arc<BridgeDescriptorManager>>,
+    pso_hook: Option<Arc<BridgePipelineHook>>,
     detile_dispatcher: Option<Arc<BridgeDetileDispatcher>>,
     present_bridge: Option<Arc<PresentBridge>>,
     headless_host: Option<Arc<HeadlessSurfaceHost>>,
@@ -233,7 +239,7 @@ impl VulkanRuntimeHost {
         let bindless_cfg = BindlessConfig::from_capabilities(device.caps());
         let pipeline_layout = Arc::new(UnifiedPipelineLayout::new(
             Arc::clone(&device),
-            bindless_cfg,
+            bindless_cfg.clone(),
             config.pipeline_layout_mode,
         )?);
         let bindless_set = pipeline_layout.allocate_set0()?;
@@ -263,7 +269,17 @@ impl VulkanRuntimeHost {
         );
         let compat = ManifestCompatibility::from_device_caps(device.caps(), pc_tail_ubo);
         let offline_provider = match &config.offline_spirv_dir {
-            Some(dir) => Some(Arc::new(OfflineSpirvProvider::from_dir(dir, compat)?)),
+            Some(dir) => match OfflineSpirvProvider::from_dir(dir, compat) {
+                Ok(provider) => Some(Arc::new(provider)),
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "offline SPIR-V directory index is not a compatible OfflineShaderIndex; falling back to OnlineRustSpirvProvider"
+                    );
+                    None
+                }
+            },
             None => None,
         };
         let target_caps = target_caps_from_device(device.caps());
@@ -288,13 +304,20 @@ impl VulkanRuntimeHost {
         let scheduler = QueueScheduler::spawn(Arc::clone(&device), sched_cfg)?;
         let sched_handle = scheduler.handle();
 
-        // Live command-IR replay & submission engine + GPU Async-Compute texture detiler.
+        // Live command-IR replay & submission engine + Bindless Set 0 descriptor manager + GPU detiler.
         let submitter = Arc::new(LiveVulkanSubmitter::new(
             Arc::clone(&device),
             Arc::clone(&pipeline_layout),
             Some(bindless_set.set()),
             sched_handle.clone(),
             Arc::clone(&submit_gate),
+        )?);
+        let descriptor_mgr = Arc::new(BridgeDescriptorManager::new(
+            Arc::clone(&device),
+            submitter.suballocator(),
+            bindless_set.set(),
+            bindless_cfg,
+            Arc::downgrade(&submitter),
         )?);
         let detile_dispatcher = Arc::new(BridgeDetileDispatcher::new(
             Arc::clone(&device),
@@ -337,12 +360,28 @@ impl VulkanRuntimeHost {
             composer,
             compose_pool: Mutex::new(compose_pool),
             present_handle,
-            scheduler: sched_handle.clone(),
             submit_gate: Arc::clone(&submit_gate),
             submitter: Arc::downgrade(&submitter),
             composed_presents: AtomicU64::new(0),
         });
         let bridge_weak = Arc::downgrade(&present_bridge);
+
+        let default_wave_probe = vk_shader_compiler::compile_bytes(
+            &0xBF81_0000u32.to_le_bytes(),
+            online_provider.target_caps(),
+            None,
+            None,
+        )?
+        .manifest;
+
+        let pso_hook = Arc::new(BridgePipelineHook::new(
+            Arc::clone(&pipeline_library),
+            Arc::clone(&online_provider),
+            offline_provider.clone(),
+            Arc::clone(&submit_gate),
+            Arc::downgrade(&submitter),
+            default_wave_probe.clone(),
+        ));
 
         // Compute GPU timestamp frequency from probed `timestampPeriod` (ns/tick).
         let ts_period = device.caps().timestamp_period;
@@ -357,6 +396,7 @@ impl VulkanRuntimeHost {
             scheduler: Some(sched_handle),
             fences: None,
             address_space: Some(Arc::clone(&address_space)),
+            texture_registry: Some(Arc::clone(&texture_registry)),
             frame_pacer: Some(Arc::clone(&frame_pacer) as Arc<dyn vk_d3d12x::FramePacerBridge>),
             timestamp_frequency_hz,
             xmem_base: vk_memory::VA_XMEM_START,
@@ -368,20 +408,18 @@ impl VulkanRuntimeHost {
                 }
             })),
             on_event_signal: None,
+            command_replay: Some(Arc::clone(&submitter) as Arc<dyn CommandReplayHook>),
+            resource_hook: Some(Arc::clone(&submitter) as Arc<dyn ResourceCreationHook>),
+            pipeline_hook: Some(Arc::clone(&pso_hook) as Arc<dyn PipelineCreationHook>),
+            descriptor_hook: Some(Arc::clone(&descriptor_mgr) as Arc<dyn DescriptorHook>),
         });
-
-        let default_wave_probe = vk_shader_compiler::compile_bytes(
-            &0xBF81_0000u32.to_le_bytes(),
-            online_provider.target_caps(),
-            None,
-            None,
-        )?
-        .manifest;
 
         Ok(Self {
             present_worker: Some(present_worker),
             scheduler: Some(scheduler),
             submitter: Some(submitter),
+            descriptor_mgr: Some(descriptor_mgr),
+            pso_hook: Some(pso_hook),
             detile_dispatcher: Some(detile_dispatcher),
             present_bridge: Some(present_bridge),
             headless_host,
@@ -513,18 +551,40 @@ impl VulkanRuntimeHost {
         self.device_x().as_raw()
     }
 
+    /// Installs this host's live `DeviceX` as the active runtime returned by guest
+    /// `D3D12XboxCreateDevice` calls until the returned [`ActiveDeviceRuntimeGuard`] is dropped.
+    pub fn activate_d3d12_device(&self) -> ActiveDeviceRuntimeGuard {
+        install_active_runtime_device(self.device_x())
+    }
+
+    /// Returns the live Bindless Set 0 [`BridgeDescriptorManager`].
+    pub fn descriptor_manager(&self) -> &Arc<BridgeDescriptorManager> {
+        self.descriptor_mgr.as_ref().expect("host live")
+    }
+
+    /// Returns the live PSO/FSSM compilation hook [`BridgePipelineHook`].
+    pub fn pipeline_hook(&self) -> &Arc<BridgePipelineHook> {
+        self.pso_hook.as_ref().expect("host live")
+    }
+
     /// Binds a `DeviceX`-created buffer [`ResourceXObject`] to a live host-visible Vulkan BDA
-    /// buffer in [`LiveVulkanSubmitter`], copying any initial guest host bytes.
+    /// buffer in [`LiveVulkanSubmitter`] (reusing the already-created buffer if wired via
+    /// `ResourceCreationHook`), copying any initial guest host bytes.
     pub fn bind_d3d12_buffer(
         &self,
         res: &ResourceXObject,
     ) -> Result<ReplayBufferBinding, BridgeError> {
-        let binding = self.submitter().create_host_bda_buffer(
-            res.inner.id,
-            res.inner.size_bytes,
-            res.inner.gpu_va,
-        )?;
-        if let Some(ref host_buf) = res.inner.backing {
+        let binding = match self.submitter().lookup_buffer_binding(res.inner.id) {
+            Some(existing) => existing,
+            None => self.submitter().create_host_bda_buffer(
+                res.inner.id,
+                res.inner.size_bytes,
+                res.inner.gpu_va,
+            )?,
+        };
+        if res.inner.live_mapped_ptr.is_none()
+            && let Some(ref host_buf) = res.inner.backing
+        {
             // SAFETY: `host_buf` is an owned live allocation of `host_buf.len()` bytes.
             let slice = unsafe {
                 std::slice::from_raw_parts(host_buf.as_mut_ptr() as *const u8, host_buf.len())
@@ -537,11 +597,15 @@ impl VulkanRuntimeHost {
     }
 
     /// Binds a `DeviceX`-created 2D texture [`ResourceXObject`] to a live device-local Vulkan
-    /// render-target + sampled `GpuTexture` in [`LiveVulkanSubmitter`].
+    /// render-target + sampled image in [`LiveVulkanSubmitter`] (reusing the already-created image
+    /// when wired via `ResourceCreationHook`).
     pub fn bind_d3d12_render_target(
         &self,
         res: &ResourceXObject,
     ) -> Result<ReplayImageBinding, BridgeError> {
+        if let Some(existing) = self.submitter().lookup_image_binding(res.inner.id) {
+            return Ok(existing);
+        }
         let fmt_support = FormatSupport::from_caps(self.device().caps(), false);
         let fmt_info = dxgi_to_vk(res.inner.desc.format, fmt_support).map_err(|_| {
             BridgeError::InvalidArgument(format!(
@@ -647,9 +711,16 @@ impl VulkanRuntimeHost {
         Ok(self.present_handle().flush()?)
     }
 
-    /// Waits for all submitted GPU work across all 5 scheduler queues to retire.
+    /// Waits for all submitted GPU work across all 5 scheduler queues and `PresentBridge`
+    /// compose slots to retire.
     pub fn wait_idle(&self, timeout: Duration) -> Result<bool, BridgeError> {
-        let idle = self.scheduler_handle().wait_idle(timeout)?;
+        let sched_idle = self.scheduler_handle().wait_idle(timeout)?;
+        let compose_idle = self
+            .present_bridge
+            .as_ref()
+            .expect("host live")
+            .wait_compose_idle(timeout)?;
+        let idle = sched_idle && compose_idle;
         if idle {
             let _ = self.submitter().reclaim_retired();
         }
@@ -679,21 +750,26 @@ impl Drop for VulkanRuntimeHost {
         if let Some(sched) = self.scheduler.take() {
             sched.shutdown();
         }
-        // 3. Drain & drop `LiveVulkanSubmitter` and `BridgeDetileDispatcher` (destroys per-queue
-        //    `VkCommandPool`s, `ReplayContext` internal pipelines, `GpuDetilePipeline`, owned BDA
-        //    buffers, render textures, PSOs).
+        // 3. Drop `DeviceX` (`DeviceState` fence watcher + hook `Arc`s) & `FramePacer` before
+        //    tearing down Vulkan descriptor/submitter pools so teardown order is strictly acyclic.
+        drop(self.device_x.take());
+        drop(self.frame_pacer.take());
+        // 4. Drain & drop `LiveVulkanSubmitter`, `BridgeDescriptorManager`, `BridgePipelineHook`,
+        //    and `BridgeDetileDispatcher` strictly before `BindlessDescriptorSet` and `VulkanDevice`.
+        if let Some(mgr) = self.descriptor_mgr.take() {
+            mgr.destroy_resources();
+            drop(mgr);
+        }
+        drop(self.pso_hook.take());
         if let Some(sub) = self.submitter.take() {
             sub.drain_and_destroy_pools();
             drop(sub);
         }
         drop(self.detile_dispatcher.take());
-        // 4. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and surface.
+        // 5. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and surface.
         drop(self.present_bridge.take());
         drop(self.headless_host.take());
         drop(self.surface_host.take());
-        // 5. Drop `DeviceX` (`DeviceState` fence watcher + COM objects) & `FramePacer`.
-        drop(self.device_x.take());
-        drop(self.frame_pacer.take());
         // 6. Drop `PipelineSubmitGate`, `PipelineLibrary` (`PipelineCompilerPool` + caches),
         //    and shader providers.
         drop(self.submit_gate.take());

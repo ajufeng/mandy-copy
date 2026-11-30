@@ -14,12 +14,12 @@ use vk_linux_loader::SyntheticPeBuilder;
 
 fn bin_cmd() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_leonida-vk"));
-    // Respect caller's MESA_VK_DEVICE_SELECT / VK_INSTANCE_LAYERS; if unset, pin Raphael iGPU
-    // so live CLI tests never touch RX 7900 XTX.
+    // Respect caller's MESA_VK_DEVICE_SELECT / LEONIDA_VK_DEVICE; otherwise default to `auto`
+    // so integration tests stay portable across all Vulkan adapters.
     if std::env::var_os("MESA_VK_DEVICE_SELECT").is_none()
         && std::env::var_os("LEONIDA_VK_DEVICE").is_none()
     {
-        cmd.env("LEONIDA_VK_DEVICE", "1002:164e");
+        cmd.env("LEONIDA_VK_DEVICE", "auto");
     }
     cmd
 }
@@ -649,7 +649,7 @@ fn cli_run_executes_synthetic_win64_pe_natively_on_linux() {
     let skip4b = asm.jz_placeholder();
     asm.emit(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
     asm.emit(&[0xFF, 0x50, 0x10]); // call qword ptr [rax + 16] (IUnknown::Release)
-    asm.emit(&[0x85, 0xC0]); // refcount == 0
+    asm.emit(&[0x83, 0xF8, 0x01]); // refcount == 1 (live VulkanRuntimeHost still holds its DeviceX ref)
     let skip4c = asm.jnz_placeholder();
     asm.emit(&[0x83, 0xCB, 0x08]);
     asm.patch_here(skip4a);
@@ -707,6 +707,7 @@ fn cli_run_executes_synthetic_win64_pe_natively_on_linux() {
         "guest PE must pass all 5 native steps (gs:[0x30], QPC, XMem, D3D12XboxCreateDevice+Release, gs:[0x48]==GetCurrentThreadId): {val}"
     );
     assert_eq!(val["validation_errors"].as_u64(), Some(0));
+    assert_eq!(val["vulkan_runtime_active"].as_bool(), Some(true));
     assert!(val["mapped_base_hex"].is_string());
     assert!(val["vfs_root"].is_string());
     assert!(val["api_events_recorded"].as_u64().unwrap_or(0) >= 2);

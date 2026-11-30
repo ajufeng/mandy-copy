@@ -147,8 +147,93 @@ impl Default for XboxNativeComputePipelineStateDesc {
     }
 }
 
+/// `D3D12_CONSTANT_BUFFER_VIEW_DESC` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3d12ConstantBufferViewDesc {
+    pub buffer_location: u64,
+    pub size_in_bytes: u32,
+    pub _pad: u32,
+}
+
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` (40 bytes, align 8 on Win64/Xbox: 4-byte padding at offset 12
+/// precedes the 8-byte-aligned union starting at offset 16).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3d12ShaderResourceViewDesc {
+    pub format: u32,
+    pub view_dimension: u32,
+    pub shader_4_component_mapping: u32,
+    pub _pad: u32,
+    pub param0: u32,
+    pub param1: u32,
+    pub param2: u32,
+    pub param3: u32,
+    pub param4: u32,
+    pub _tail_pad: u32,
+}
+
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC` (40 bytes, align 8 on Win64/Xbox: 8-byte-aligned union
+/// starts at offset 8 covering `D3D12_BUFFER_UAV` and all texture variants).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3d12UnorderedAccessViewDesc {
+    pub format: u32,
+    pub view_dimension: u32,
+    pub param0: u32,
+    pub param1: u32,
+    pub param2: u32,
+    pub param3: u32,
+    pub param4: u32,
+    pub param5: u32,
+    pub param6: u32,
+    pub _tail_pad: u32,
+}
+
+/// `D3D12_SAMPLER_DESC` (52 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3d12SamplerDesc {
+    pub filter: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub mip_lod_bias: f32,
+    pub max_anisotropy: u32,
+    pub comparison_func: u32,
+    pub border_color: [f32; 4],
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+
+impl Default for D3d12SamplerDesc {
+    fn default() -> Self {
+        Self {
+            filter: 0x15, // MIN_MAG_MIP_LINEAR
+            address_u: 1, // WRAP
+            address_v: 1,
+            address_w: 1,
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison_func: 1, // NEVER
+            border_color: [0.0; 4],
+            min_lod: 0.0,
+            max_lod: f32::MAX,
+        }
+    }
+}
+
 // Compile-time layout verification matching `xbox_present.h` and `d3d12_xs_device.cpp` byte-for-byte.
 const _: () = {
+    assert!(size_of::<D3d12ConstantBufferViewDesc>() == 16);
+    assert!(size_of::<D3d12ShaderResourceViewDesc>() == 40);
+    assert!(align_of::<D3d12ShaderResourceViewDesc>() == 8);
+    assert!(offset_of!(D3d12ShaderResourceViewDesc, shader_4_component_mapping) == 8);
+    assert!(offset_of!(D3d12ShaderResourceViewDesc, param0) == 16);
+    assert!(size_of::<D3d12UnorderedAccessViewDesc>() == 40);
+    assert!(align_of::<D3d12UnorderedAccessViewDesc>() == 8);
+    assert!(offset_of!(D3d12UnorderedAccessViewDesc, param0) == 8);
+    assert!(size_of::<D3d12SamplerDesc>() == 52);
     assert!(size_of::<D3d12XboxPresentPlaneParameters>() == 0x48);
     assert!(offset_of!(D3d12XboxPresentPlaneParameters, token) == 0x00);
     assert!(offset_of!(D3d12XboxPresentPlaneParameters, resource_count) == 0x08);

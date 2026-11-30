@@ -1,43 +1,313 @@
-//! `DeviceX` descriptor creation and copying methods (slots 17–24, 61), mirroring CPU RTV/DSV
-//! metadata in [`crate::state::ViewDescriptorTable`].
+//! `DeviceX` descriptor creation and copying methods (slots 17–24, 61):
+//! - Writes real GFX10/RDNA2 `V#` / `T#` / `S#` hardware descriptor words into guest descriptor
+//!   heaps (`32 B` CBV/SRV/UAV, `16 B` Sampler) and propagates updates via [`crate::DescriptorHook`]
+//!   into live Vulkan Bindless Set 0 (`BINDING_DESCRIPTOR_TABLE` + `BindlessAllocator`).
+//! - Mirrors CPU RTV/DSV metadata in [`crate::state::ViewDescriptorTable`].
 
 use std::ffi::c_void;
 
 use vk_cmd_ir::{DepthStencilView, DepthStencilViewFlags, GpuVa, RenderTargetView};
+use vk_textures::Gfx10ImageType;
 
 use crate::device::DeviceXObject;
+use crate::device::descriptor_enc::{encode_ssharp, encode_tsharp, encode_vsharp};
 use crate::ffi::{checked_ref, checked_slice, ffi_guard};
+use crate::hooks::DescriptorUpdate;
 use crate::objects::{ResourceXObject, descriptor_increment_size};
 use crate::state::DeviceState;
 use crate::types::{
-    D3d12CpuDescriptorHandle, D3d12DepthStencilViewDesc, D3d12RenderTargetViewDesc,
+    D3d12ConstantBufferViewDesc, D3d12CpuDescriptorHandle, D3d12DepthStencilViewDesc,
+    D3d12RenderTargetViewDesc, D3d12SamplerDesc, D3d12ShaderResourceViewDesc,
+    D3d12UnorderedAccessViewDesc,
 };
 
-/// Slot 17: `CreateConstantBufferView`.
+fn commit_descriptor_write<const N: usize>(
+    state: &DeviceState,
+    dest_va: u64,
+    mut words: [u32; N],
+    update: DescriptorUpdate,
+    stamp_word_idx: usize,
+) {
+    let bytes = N * std::mem::size_of::<u32>();
+    let Some(shader_visible) = state.descriptor_dest_kind(dest_va, bytes) else {
+        return;
+    };
+    state.cpu_descriptors.lock().insert(dest_va, update.clone());
+    if shader_visible
+        && let Some(ref hook) = state.descriptor_hook
+        && let Some(stamped) = hook.on_descriptor_write(update)
+    {
+        words[stamp_word_idx] = stamped;
+    }
+    // SAFETY: `descriptor_dest_kind` verified `dest_va` is 4-byte aligned and `[dest_va,
+    // dest_va + bytes)` lies strictly inside a live `HeapX` backing allocation owned by `state`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), dest_va as *mut u32, N);
+    }
+}
+
+fn infer_image_type_from_resource(res: &ResourceXObject, view_dim: u32) -> Gfx10ImageType {
+    match view_dim {
+        2 => Gfx10ImageType::Image1d,
+        3 => Gfx10ImageType::Image1dArray,
+        4 => Gfx10ImageType::Image2d,
+        5 => Gfx10ImageType::Image2dArray,
+        6 => Gfx10ImageType::Image2dMsaa,
+        7 => Gfx10ImageType::Image2dMsaaArray,
+        8 => Gfx10ImageType::Image3d,
+        9 | 10 => Gfx10ImageType::Cube,
+        _ => match res.inner.desc.dimension {
+            2 => Gfx10ImageType::Image1d,
+            4 => Gfx10ImageType::Image3d,
+            _ if res.inner.desc.sample_desc.count > 1 => Gfx10ImageType::Image2dMsaa,
+            _ if res.inner.desc.depth_or_array_size > 1 => Gfx10ImageType::Image2dArray,
+            _ => Gfx10ImageType::Image2d,
+        },
+    }
+}
+
+/// Slot 17: `CreateConstantBufferView` (writes GFX10 `V#` descriptor and notifies `DescriptorHook`).
 pub(crate) unsafe extern "win64" fn dev_create_cbv(
-    _this: *mut DeviceXObject,
-    _desc: *const c_void,
-    _dest: D3d12CpuDescriptorHandle,
+    this: *mut DeviceXObject,
+    desc: *const c_void,
+    dest: D3d12CpuDescriptorHandle,
 ) {
+    ffi_guard((), || {
+        if dest.ptr == 0 {
+            return;
+        }
+        // SAFETY: Validated for non-null and alignment.
+        let Some(dev) = (unsafe { checked_ref(this) }) else {
+            return;
+        };
+        // SAFETY: Validated for non-null and alignment (`desc` may be null for a null CBV).
+        let (buffer_va, size_bytes) = match unsafe {
+            checked_ref(desc.cast::<D3d12ConstantBufferViewDesc>())
+        } {
+            Some(d) => (d.buffer_location, d.size_in_bytes),
+            None => (0, 0),
+        };
+        let words = encode_vsharp(buffer_va, size_bytes, 0);
+        commit_descriptor_write(
+            &dev.inner.state,
+            dest.ptr,
+            words,
+            DescriptorUpdate::Cbv {
+                dest_va: dest.ptr,
+                buffer_va,
+                size_bytes,
+                words,
+            },
+            6,
+        );
+    });
 }
 
-/// Slot 18: `CreateShaderResourceView`.
+/// Slot 18: `CreateShaderResourceView` (writes GFX10 `T#`/`V#` and notifies `DescriptorHook`).
 pub(crate) unsafe extern "win64" fn dev_create_srv(
-    _this: *mut DeviceXObject,
-    _resource: *mut ResourceXObject,
-    _desc: *const c_void,
-    _dest: D3d12CpuDescriptorHandle,
+    this: *mut DeviceXObject,
+    resource: *mut ResourceXObject,
+    desc: *const c_void,
+    dest: D3d12CpuDescriptorHandle,
 ) {
+    ffi_guard((), || {
+        if dest.ptr == 0 {
+            return;
+        }
+        // SAFETY: Validated for non-null and alignment.
+        let Some(dev) = (unsafe { checked_ref(this) }) else {
+            return;
+        };
+        // SAFETY: Validated for non-null and alignment (`resource` and `desc` may be null).
+        let res_opt = unsafe { checked_ref(resource) };
+        // SAFETY: Validated for non-null and alignment.
+        let desc_opt = unsafe { checked_ref(desc.cast::<D3d12ShaderResourceViewDesc>()) };
+
+        let default_fmt = res_opt.map_or(0, |r| r.inner.desc.format);
+        let dxgi_format = desc_opt
+            .map(|d| if d.format == 0 { default_fmt } else { d.format })
+            .unwrap_or(default_fmt);
+        let view_dimension = desc_opt.map_or(0, |d| d.view_dimension);
+        let is_buffer = view_dimension == 1 || res_opt.is_some_and(|r| r.inner.is_buffer());
+
+        let words = if is_buffer {
+            let base_va = res_opt.map_or(0, |r| r.inner.gpu_va.0);
+            let default_size = res_opt.map_or(0, |r| r.inner.size_bytes.min(u64::from(u32::MAX)) as u32);
+            let (offset_bytes, num_bytes, stride) = match desc_opt {
+                Some(d) => {
+                    let first_elem = u64::from(d.param0) | (u64::from(d.param1) << 32);
+                    let num_elems = d.param2;
+                    let elem_stride = d.param3.max(4);
+                    let off = first_elem.saturating_mul(u64::from(elem_stride));
+                    let bytes = if num_elems > 0 {
+                        num_elems.saturating_mul(elem_stride)
+                    } else {
+                        default_size
+                    };
+                    (off, bytes, d.param3)
+                }
+                None => (0, default_size, 0),
+            };
+            encode_vsharp(base_va.saturating_add(offset_bytes), num_bytes, stride)
+        } else if let Some(res) = res_opt {
+            let img_type = infer_image_type_from_resource(res, view_dimension);
+            let res_mips = u32::from(res.inner.desc.mip_levels).max(1);
+            let res_layers = u32::from(res.inner.desc.depth_or_array_size).max(1);
+            let (first_mip, mip_count, first_layer, layer_count) = match (desc_opt, view_dimension) {
+                (Some(d), 2 | 4) => {
+                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
+                    (d.param0, m, 0, 1)
+                }
+                (Some(d), 3 | 5) => {
+                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
+                    (d.param0, m, d.param2, d.param3.max(1))
+                }
+                (Some(_), 6) => (0, 1, 0, 1),
+                (Some(d), 7) => (0, 1, d.param0, d.param1.max(1)),
+                (Some(d), 8) => {
+                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
+                    (d.param0, m, 0, res_layers)
+                }
+                // `TextureCube` (9): `param2` is `ResourceMinLODClamp: f32` (not an array slice!).
+                (Some(d), 9) => {
+                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
+                    (d.param0, m, 0, 6)
+                }
+                // `TextureCubeArray` (10): `param2 = First2DArrayFace`, `param3 = NumCubes`.
+                (Some(d), 10) => {
+                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
+                    (d.param0, m, d.param2, d.param3.max(1).saturating_mul(6))
+                }
+                _ => (0, res_mips, 0, res_layers),
+            };
+            let comp_map = desc_opt.map_or(0, |d| d.shader_4_component_mapping);
+            encode_tsharp(
+                res.inner.gpu_va.0,
+                dxgi_format,
+                img_type,
+                res.inner.desc.width.min(u64::from(u32::MAX)) as u32,
+                res.inner.desc.height,
+                res_layers,
+                first_mip,
+                mip_count,
+                res_mips,
+                first_layer,
+                layer_count,
+                res.inner.desc.sample_desc.count.max(1),
+                comp_map,
+            )
+        } else {
+            [0u32; 8]
+        };
+
+        commit_descriptor_write(
+            &dev.inner.state,
+            dest.ptr,
+            words,
+            DescriptorUpdate::Srv {
+                dest_va: dest.ptr,
+                resource_id: res_opt.map(|r| r.inner.id),
+                dxgi_format,
+                view_dimension,
+                is_buffer,
+                words,
+            },
+            6,
+        );
+    });
 }
 
-/// Slot 19: `CreateUnorderedAccessView`.
+/// Slot 19: `CreateUnorderedAccessView` (writes GFX10 `T#`/`V#` and notifies `DescriptorHook`).
 pub(crate) unsafe extern "win64" fn dev_create_uav(
-    _this: *mut DeviceXObject,
-    _resource: *mut ResourceXObject,
+    this: *mut DeviceXObject,
+    resource: *mut ResourceXObject,
     _counter: *mut ResourceXObject,
-    _desc: *const c_void,
-    _dest: D3d12CpuDescriptorHandle,
+    desc: *const c_void,
+    dest: D3d12CpuDescriptorHandle,
 ) {
+    ffi_guard((), || {
+        if dest.ptr == 0 {
+            return;
+        }
+        // SAFETY: Validated for non-null and alignment.
+        let Some(dev) = (unsafe { checked_ref(this) }) else {
+            return;
+        };
+        // SAFETY: Validated for non-null and alignment.
+        let res_opt = unsafe { checked_ref(resource) };
+        // SAFETY: Validated for non-null and alignment.
+        let desc_opt = unsafe { checked_ref(desc.cast::<D3d12UnorderedAccessViewDesc>()) };
+
+        let default_fmt = res_opt.map_or(0, |r| r.inner.desc.format);
+        let dxgi_format = desc_opt
+            .map(|d| if d.format == 0 { default_fmt } else { d.format })
+            .unwrap_or(default_fmt);
+        let view_dimension = desc_opt.map_or(0, |d| d.view_dimension);
+        let is_buffer = view_dimension == 1 || res_opt.is_some_and(|r| r.inner.is_buffer());
+
+        let words = if is_buffer {
+            let base_va = res_opt.map_or(0, |r| r.inner.gpu_va.0);
+            let default_size = res_opt.map_or(0, |r| r.inner.size_bytes.min(u64::from(u32::MAX)) as u32);
+            let (offset_bytes, num_bytes, stride) = match desc_opt {
+                Some(d) => {
+                    let first_elem = u64::from(d.param0) | (u64::from(d.param1) << 32);
+                    let num_elems = d.param2;
+                    let elem_stride = d.param3.max(4);
+                    let off = first_elem.saturating_mul(u64::from(elem_stride));
+                    let bytes = if num_elems > 0 {
+                        num_elems.saturating_mul(elem_stride)
+                    } else {
+                        default_size
+                    };
+                    (off, bytes, d.param3)
+                }
+                None => (0, default_size, 0),
+            };
+            encode_vsharp(base_va.saturating_add(offset_bytes), num_bytes, stride)
+        } else if let Some(res) = res_opt {
+            let img_type = infer_image_type_from_resource(res, view_dimension);
+            let res_mips = u32::from(res.inner.desc.mip_levels).max(1);
+            let res_layers = u32::from(res.inner.desc.depth_or_array_size).max(1);
+            // `Texture2D` (4) has `PlaneSlice` at `param1`, NOT `FirstArraySlice`.
+            let (mip_slice, first_layer, layer_count) = match (desc_opt, view_dimension) {
+                (Some(d), 2 | 4) => (d.param0, 0, 1),
+                (Some(d), 3 | 5 | 8) => (d.param0, d.param1, d.param2.max(1)),
+                _ => (0, 0, res_layers),
+            };
+            encode_tsharp(
+                res.inner.gpu_va.0,
+                dxgi_format,
+                img_type,
+                res.inner.desc.width.min(u64::from(u32::MAX)) as u32,
+                res.inner.desc.height,
+                res_layers,
+                mip_slice,
+                1,
+                res_mips,
+                first_layer,
+                layer_count,
+                1,
+                0,
+            )
+        } else {
+            [0u32; 8]
+        };
+
+        commit_descriptor_write(
+            &dev.inner.state,
+            dest.ptr,
+            words,
+            DescriptorUpdate::Uav {
+                dest_va: dest.ptr,
+                resource_id: res_opt.map(|r| r.inner.id),
+                dxgi_format,
+                view_dimension,
+                is_buffer,
+                words,
+            },
+            6,
+        );
+    });
 }
 
 /// Slot 20: `CreateRenderTargetView` (records CPU-side snapshot in `DeviceState::views`).
@@ -133,12 +403,45 @@ pub(crate) unsafe extern "win64" fn dev_create_dsv(
     });
 }
 
-/// Slots 22 & 61: `CreateSampler` / `CreateSamplerX`.
+/// Slots 22 & 61: `CreateSampler` / `CreateSamplerX` (writes GFX10 `S#` and notifies `DescriptorHook`).
 pub(crate) unsafe extern "win64" fn dev_create_sampler(
-    _this: *mut DeviceXObject,
-    _desc: *const c_void,
-    _dest: D3d12CpuDescriptorHandle,
+    this: *mut DeviceXObject,
+    desc: *const c_void,
+    dest: D3d12CpuDescriptorHandle,
 ) {
+    ffi_guard((), || {
+        if dest.ptr == 0 {
+            return;
+        }
+        // SAFETY: Validated for non-null and alignment.
+        let Some(dev) = (unsafe { checked_ref(this) }) else {
+            return;
+        };
+        // SAFETY: Validated for non-null and alignment (`desc` may be null for default sampler).
+        let sampler_desc = unsafe { checked_ref(desc.cast::<D3d12SamplerDesc>()) }
+            .copied()
+            .unwrap_or_default();
+        let words = encode_ssharp(&sampler_desc);
+        commit_descriptor_write(
+            &dev.inner.state,
+            dest.ptr,
+            words,
+            DescriptorUpdate::Sampler {
+                dest_va: dest.ptr,
+                filter: sampler_desc.filter,
+                address_u: sampler_desc.address_u,
+                address_v: sampler_desc.address_v,
+                address_w: sampler_desc.address_w,
+                mip_lod_bias: sampler_desc.mip_lod_bias,
+                max_anisotropy: sampler_desc.max_anisotropy,
+                comparison_func: sampler_desc.comparison_func,
+                min_lod: sampler_desc.min_lod,
+                max_lod: sampler_desc.max_lod,
+                words,
+            },
+            3,
+        );
+    });
 }
 
 /// Copies `count` contiguous descriptors between `dst_va` and `src_va`, mirroring `DeviceState::views`
@@ -164,7 +467,44 @@ fn copy_descriptor_run(
     unsafe {
         std::ptr::copy(src_va as *const u8, dst_va as *mut u8, bytes);
     }
-    if heap_type == 2 || heap_type == 3 {
+    if heap_type == 0 || heap_type == 1 {
+        let step = stride as u64;
+        let dst_shader_visible = state.descriptor_dest_kind(dst_va, bytes) == Some(true);
+        let stamp_off = if heap_type == 1 { 12usize } else { 24usize };
+        let indices: Vec<u32> = if dst_va > src_va {
+            (0..count).rev().collect()
+        } else {
+            (0..count).collect()
+        };
+        let mut updates = Vec::new();
+        {
+            let mut map = state.cpu_descriptors.lock();
+            for i in indices {
+                let d = dst_va.saturating_add(u64::from(i) * step);
+                let s = src_va.saturating_add(u64::from(i) * step);
+                if let Some(upd) = map.get(&s).cloned() {
+                    let redirected = upd.with_dest_va(d);
+                    map.insert(d, redirected.clone());
+                    if dst_shader_visible {
+                        updates.push((d, redirected));
+                    }
+                }
+            }
+        }
+        if dst_shader_visible && let Some(ref hook) = state.descriptor_hook {
+            for (d, upd) in updates {
+                if let Some(word) = hook.on_descriptor_write(upd)
+                    && stamp_off + 4 <= stride
+                {
+                    // SAFETY: `descriptor_dest_kind` verified `[dst_va..dst_va+bytes)` is 4-byte
+                    // aligned inside a live `HeapX`, and `d + stamp_off + 4 <= dst_va + bytes`.
+                    unsafe {
+                        ((d as usize + stamp_off) as *mut u32).write(word);
+                    }
+                }
+            }
+        }
+    } else if heap_type == 2 || heap_type == 3 {
         let mut views = state.views.lock();
         let step = stride as u64;
         // Handle overlapping ranges safely: copy backwards when `dst > src`.

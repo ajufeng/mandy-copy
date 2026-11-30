@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use vk_linux_hle::gameinput_abi::{XINPUT_GAMEPAD_A, XInputState, XInputVibration};
@@ -22,6 +24,10 @@ use vk_linux_hle::{
 #[cfg(target_os = "linux")]
 use vk_os_pal::AudioSink;
 use vk_os_pal::{AudioFormat, InputSource, WindowEvent, WindowExtent, WindowHost};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_present::SurfaceExtent;
+#[cfg(target_os = "linux")]
+use vk_present::SurfaceHost;
 
 /// Default interactive surface width in physical pixels.
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
@@ -73,12 +79,17 @@ pub struct InteractiveBackends {
 
 /// Linux interactive Wayland + `evdev` + PipeWire session owner (clean stub on non-Linux).
 pub struct InteractiveSession {
+    // Field order: `surface_host` drops strictly BEFORE `window` so Wayland handles stay valid.
+    #[cfg(target_os = "linux")]
+    surface_host: Option<Arc<dyn SurfaceHost>>,
     #[cfg(target_os = "linux")]
     window: WaylandWindow,
     #[cfg(target_os = "linux")]
     initial_events: Vec<WindowEvent>,
     #[cfg(target_os = "linux")]
     no_audio: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    surface_extent: SurfaceExtent,
     presentation_mode: &'static str,
 }
 
@@ -89,11 +100,13 @@ impl InteractiveSession {
     pub fn open(cfg: &InteractiveConfig) -> Result<Self, String> {
         use vk_linux_hle::WaylandWindowConfig;
 
+        let width = cfg.width.max(1);
+        let height = cfg.height.max(1);
         let wl_cfg = WaylandWindowConfig {
             title: cfg.title.clone(),
             app_id: "leonida-vk".to_owned(),
-            width: cfg.width.max(1),
-            height: cfg.height.max(1),
+            width,
+            height,
             headless: cfg.headless || !cfg.window,
         };
         let mut window = WaylandWindow::open(wl_cfg);
@@ -105,15 +118,22 @@ impl InteractiveSession {
         } else {
             "wayland"
         };
-        drop(surface_host);
+        #[cfg(target_arch = "x86_64")]
+        let surface_extent = surface_host.client_extent();
 
         let mut initial_events = Vec::new();
         window.poll_events(&mut initial_events);
 
         Ok(Self {
+            surface_host: Some(surface_host),
             window,
             initial_events,
             no_audio: cfg.no_audio,
+            #[cfg(target_arch = "x86_64")]
+            surface_extent: SurfaceExtent::new(
+                surface_extent.width.max(1),
+                surface_extent.height.max(1),
+            ),
             presentation_mode,
         })
     }
@@ -124,6 +144,32 @@ impl InteractiveSession {
         Ok(Self {
             presentation_mode: "headless",
         })
+    }
+
+    /// Returns `true` if this session is running in headless offscreen presentation mode.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[inline]
+    pub fn is_headless(&self) -> bool {
+        self.presentation_mode == "headless"
+    }
+
+    /// Returns the active presentation surface extent in physical pixels.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[inline]
+    pub fn surface_extent(&self) -> SurfaceExtent {
+        self.surface_extent
+    }
+
+    /// Transfers the live presentation [`SurfaceHost`] to [`vk_hle_bridge::VulkanRuntimeHost`]
+    /// so `PresentWorker` targets the active Wayland surface instead of dropping it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn take_surface_host(&mut self) -> Result<Arc<dyn SurfaceHost>, String> {
+        if let Some(host) = self.surface_host.take() {
+            return Ok(host);
+        }
+        self.window
+            .build_present_surface_host()
+            .map_err(|e| format!("failed to construct presentation SurfaceHost: {e}"))
     }
 
     /// Probes standalone audio (`PipeWireAudioSink` / `SilentAudioSink`) and `evdev` input backends

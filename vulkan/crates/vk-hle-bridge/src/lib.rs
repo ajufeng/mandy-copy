@@ -10,16 +10,20 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod aot_warmer;
+pub mod bindless_descriptors;
 pub mod compile_gate_adapter;
 pub mod detile_bridge;
 pub mod error;
 mod present_bridge;
 pub mod probe;
+pub mod pso_bridge;
 pub mod runtime_host;
 pub mod submitter;
 mod submitter_helpers;
+mod submitter_hooks;
 
 pub use aot_warmer::{AotManifestEntry, AotPipelineManifest, AotPipelineWarmer, AotWarmConfig, WarmReport};
+pub use bindless_descriptors::BridgeDescriptorManager;
 pub use compile_gate_adapter::{PipelineSubmitGate, ResolvedPipeline, SubmitGateStats};
 pub use detile_bridge::{
     BridgeDetileDispatcher, DetileDispatchPolicy, DetileMetricsSnapshot, DetileOutcome,
@@ -31,6 +35,7 @@ pub use probe::{
     PlatformProbeReport, ProbeReport, QueuePlanReport, QueueSlotReport, SelfTestReport,
     VulkanProbeReport, probe_system, run_headless_self_test, synthetic_rdna2_store_lanes_kernel,
 };
+pub use pso_bridge::BridgePipelineHook;
 pub use runtime_host::{
     DEFAULT_RUNTIME_MAX_FRAMES, DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES, RuntimeConfig,
     VulkanRuntimeHost,
@@ -38,3 +43,4 @@ pub use runtime_host::{
 pub use submitter::{
     LiveVulkanSubmitter, OwnedRenderTexture, PresentSourceInfo, SubmitSegmentOutcome,
 };
+pub use vk_d3d12x::ActiveDeviceRuntimeGuard;

@@ -39,6 +39,7 @@ pub mod resources;
 pub mod scratch;
 pub mod shaders;
 pub mod state;
+pub mod suballoc;
 pub mod sync;
 pub mod topology;
 pub mod xdxr;
@@ -59,9 +60,10 @@ pub use copies::{
 };
 pub use error::ReplayError;
 pub use gpu_alloc::{
-    DEFAULT_SCRATCH_CHUNK_BYTES, DEFAULT_TAIL_UBO_SLOTS, DeviceScratchPool,
-    InternalComputePipeline, OwnedBdaBuffer, ScratchBatch, ScratchSlice, TailUboData, TailUboRing,
-    align_up, checked_align_up,
+    DEFAULT_SCRATCH_CHUNK_BYTES, DEFAULT_SUBALLOC_BLOCK_BYTES, DEFAULT_TAIL_UBO_SLOTS,
+    DeviceScratchPool, InternalComputePipeline, OwnedBdaBuffer, ScratchBatch, ScratchSlice,
+    SubAllocStats, SubAllocation, TailUboData, TailUboRing, VulkanSubAllocator, align_up,
+    checked_align_up,
 };
 pub use indirect::{
     ENV_INDIRECT_CLAMP, INDIRECT_LIST_BUDGET, INDIRECT_MAX_GROUPS, INDIRECT_MAX_VERTEX_INSTANCES,

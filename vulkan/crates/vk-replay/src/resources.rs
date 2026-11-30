@@ -403,6 +403,17 @@ impl ReplayResourceTable {
         self.views.insert(key, view);
     }
 
+    /// Removes all buffer, image, view, and layout entries for `id` so destroyed Vulkan handles
+    /// are never re-referenced by subsequent command-buffer recordings.
+    pub fn remove_resource(&mut self, id: ResourceId) {
+        self.buffers.remove(&id);
+        self.va_buffers.retain(|(existing_id, _)| *existing_id != id);
+        self.images.remove(&id);
+        self.default_views.remove(&id);
+        self.views.retain(|k, _| k.resource != id);
+        self.layouts.remove_resource(id);
+    }
+
     /// Registers a graphics or compute pipeline entry.
     pub fn insert_pipeline(&mut self, id: PipelineId, entry: ReplayPipelineEntry) {
         self.pipelines.insert(id, entry);

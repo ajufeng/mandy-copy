@@ -336,6 +336,24 @@ class VulkanRsCommandAndValidationTest(unittest.TestCase):
             with self.assertRaises(vulkan_rs_build.VulkanRsBuildError):
                 vulkan_rs_build.build_vk_spv_cli_command("/bin/vk-spv-cli", "/tmp/in.s", "-out.spv")
 
+    def test_build_launch_command_emits_window_or_headless_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = os.path.join(tmp, "game")
+            os.makedirs(game)
+            win_cmd = vulkan_rs_build.build_launch_command(
+                "/bin/leonida-vk", os.path.join(game, "title.exe"), game, headless=False
+            )
+            self.assertIn("--window", win_cmd)
+            self.assertNotIn("--headless", win_cmd)
+            self.assertIn("--vfs-root", win_cmd)
+            self.assertEqual(win_cmd[win_cmd.index("--vfs-root") + 1], os.path.realpath(game))
+
+            hl_cmd = vulkan_rs_build.build_launch_command(
+                "/bin/leonida-vk", os.path.join(game, "title.exe"), game, headless=True
+            )
+            self.assertIn("--headless", hl_cmd)
+            self.assertNotIn("--window", hl_cmd)
+
     def test_windows_and_posix_quoting_and_wrappers(self):
         self.assertEqual(vulkan_rs_build.quote_cmd_arg(r"C:\My Games\Leonida"), r'"C:\My Games\Leonida"')
         self.assertEqual(vulkan_rs_build.quote_cmd_arg(r"C:\100%Pure\work"), r'"C:\100%%Pure\work"')
@@ -588,16 +606,18 @@ class VulkanRsMockedEndToEndTest(unittest.TestCase):
                 self.assertEqual(manifest["shader_compiler"], "rust")
                 self.assertEqual(manifest["binaries"]["leonida_vk"], expected_vk)
                 self.assertEqual(manifest["binaries"]["vk_spv_cli"], expected_cli)
-                self.assertEqual(manifest["paths"]["vfs_root"], os.path.realpath(work))
+                self.assertEqual(manifest["paths"]["vfs_root"], os.path.realpath(game))
                 self.assertEqual(manifest["command"][0], expected_vk)
                 if target_windows:
                     # Windows omits --execute because leonida-vk native PE execution is Linux x86-64 only.
                     self.assertNotIn("--execute", manifest["command"])
-                    self.assertEqual(manifest["command"][1:3], ["run", "--vfs-root"])
-                    self.assertEqual(manifest["command"][3], os.path.realpath(work))
+                    self.assertEqual(manifest["command"][1:4], ["run", "--window", "--vfs-root"])
+                    self.assertEqual(manifest["command"][4], os.path.realpath(game))
                 else:
-                    self.assertEqual(manifest["command"][1:4], ["run", "--execute", "--vfs-root"])
-                    self.assertEqual(manifest["command"][4], os.path.realpath(work))
+                    self.assertEqual(
+                        manifest["command"][1:5], ["run", "--execute", "--window", "--vfs-root"]
+                    )
+                    self.assertEqual(manifest["command"][5], os.path.realpath(game))
                 self.assertEqual(manifest["command"][-1], os.path.join(os.path.abspath(game), "synthetic_title.exe"))
 
                 expected_wrapper = os.path.join(

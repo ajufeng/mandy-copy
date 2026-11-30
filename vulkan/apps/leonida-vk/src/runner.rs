@@ -131,7 +131,13 @@ pub struct RunReport {
     pub api_events_recorded: u64,
     /// Host Vulkan 1.3/1.4 + OS PAL capability probe report.
     pub host_probe: ProbeReport,
-    /// Vulkan validation error count observed during host probing (must be 0 to succeed).
+    /// Whether live [`vk_hle_bridge::VulkanRuntimeHost`] was booted and attached during execution.
+    pub vulkan_runtime_active: bool,
+    /// Total command-list segments replayed onto live Vulkan queues during guest execution.
+    pub replayed_segments: u64,
+    /// Total `PresentX` frames composed through `PresentBridge` during guest execution.
+    pub composed_presents: u64,
+    /// Vulkan validation error count observed during host probing & live execution (must be 0).
     pub validation_errors: u64,
     /// Written & verified crash bundle metadata, if captured.
     pub crash_bundle: Option<WrittenCrashBundle>,
@@ -222,7 +228,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
         }
     };
     let device_label = Some(host_probe.vulkan.device_name.clone());
-    let validation_errors = host_probe.vulkan.validation_errors;
+    let mut validation_errors = host_probe.vulkan.validation_errors;
 
     api_ring.push(
         ApiEventKind::ExecuteCommandLists,
@@ -253,6 +259,9 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
     let mut mapped_base_hex = None;
     let mut relocated = None;
     let mut ntsync_backend = None;
+    let mut vulkan_runtime_active = false;
+    let mut replayed_segments = 0u64;
+    let mut composed_presents = 0u64;
 
     let backends = if opts.execute {
         match execute_native_pe(
@@ -270,6 +279,10 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
                 mapped_base_hex = Some(format!("{:#018x}", outcome.mapped_base));
                 relocated = Some(outcome.relocated);
                 ntsync_backend = Some(outcome.ntsync_backend);
+                vulkan_runtime_active = outcome.vulkan_runtime_active;
+                replayed_segments = outcome.replayed_segments;
+                composed_presents = outcome.composed_presents;
+                validation_errors = validation_errors.saturating_add(outcome.runtime_validation_errors);
                 outcome.backends
             }
             Err(err_msg) => {
@@ -338,6 +351,9 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
         telemetry: telemetry_snapshot,
         api_events_recorded: api_ring.latest_seq(),
         host_probe,
+        vulkan_runtime_active,
+        replayed_segments,
+        composed_presents,
         validation_errors,
         crash_bundle,
     })
@@ -380,6 +396,12 @@ pub fn print_run_text(report: &RunReport) {
         "Interactive    : presentation={} audio={} input={}",
         report.presentation_mode, report.audio_backend, report.input_backend
     );
+    if report.vulkan_runtime_active {
+        println!(
+            "Vulkan Runtime : active=true replayed_segments={} composed_presents={}",
+            report.replayed_segments, report.composed_presents
+        );
+    }
     if let Some(ref base) = report.mapped_base_hex {
         println!(
             "Mapping        : base={} relocated={:?} ntsync={}",
@@ -413,6 +435,10 @@ struct NativeExecOutcome {
     relocated: bool,
     ntsync_backend: String,
     backends: InteractiveBackends,
+    vulkan_runtime_active: bool,
+    replayed_segments: u64,
+    composed_presents: u64,
+    runtime_validation_errors: u64,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -424,6 +450,8 @@ fn execute_native_pe(
     api_ring: &ApiTraceRing,
     telemetry: &TelemetryRecorder,
 ) -> Result<NativeExecOutcome, String> {
+    use std::time::Duration;
+    use vk_hle_bridge::{RuntimeConfig, VulkanRuntimeHost};
     use vk_linux_hle::{HleHostState, LinuxHleResolver, host_state::current_tid_u32};
     use vk_linux_loader::{GuestThreadContext, MapOptions, MappedPeModule};
 
@@ -442,14 +470,52 @@ fn execute_native_pe(
     let module = MappedPeModule::load(bytes, &resolver, MapOptions::default())
         .map_err(|e| format!("failed to map PE32+ image: {e}"))?;
 
-    // Pre-validate entry point executability BEFORE running any TLS callbacks so a malformed PE
-    // with a zero or non-executable entry point never triggers TLS side effects.
+    // Pre-validate entry point executability BEFORE booting Vulkan or running TLS callbacks so a
+    // malformed PE with a zero or non-executable entry point fails fast with zero side effects.
     let entry_rva = module.entry_point_rva();
     if entry_rva == 0 || !module.is_rva_executable(entry_rva) {
         return Err(format!(
             "invalid or non-executable PE entry point RVA {entry_rva:#010x}"
         ));
     }
+
+    // Boot live `VulkanRuntimeHost` attached to the Wayland/Headless `SurfaceHost` and route
+    // guest `d3d12_x!D3D12XboxCreateDevice` calls to `vk_host.device_x()`.
+    let mut rt_cfg = RuntimeConfig {
+        app_name: "leonida-vk".to_owned(),
+        surface_extent: interactive.surface_extent(),
+        validation: ValidationMode::Auto,
+        synchronization_validation: true,
+        device_selection: DeviceSelection::from_env(),
+        enable_capture_readback: interactive.is_headless(),
+        ..RuntimeConfig::default()
+    };
+    if let Some(dir) = std::env::var_os("LEONIDA_SHADERS") {
+        let p = PathBuf::from(dir);
+        let idx = p.join("index.json");
+        if idx.is_file() {
+            let is_offline_manifest = fs::read_to_string(&idx)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v| v.get("manifest_version").is_some());
+            if is_offline_manifest {
+                rt_cfg.offline_spirv_dir = Some(p);
+            } else {
+                eprintln!(
+                    "warning: LEONIDA_SHADERS `{}` is not an OfflineShaderIndex manifest; using OnlineRustSpirvProvider",
+                    idx.display()
+                );
+            }
+        }
+    }
+    let vk_host = if interactive.is_headless() {
+        VulkanRuntimeHost::new_headless(rt_cfg)
+    } else {
+        let surface_host = interactive.take_surface_host()?;
+        VulkanRuntimeHost::new_with_surface(rt_cfg, surface_host)
+    }
+    .map_err(|e| format!("failed to boot VulkanRuntimeHost: {e}"))?;
+    let _d3d12_guard = vk_host.activate_d3d12_device();
 
     let main_mod_name = pe_path
         .file_name()
@@ -468,8 +534,8 @@ fn execute_native_pe(
     // SAFETY: Native guest execution was explicitly requested via `--execute`, establishing the
     // caller trust boundary that the PE image obeys the Win64 ABI without corrupting host memory.
     // `module` is parsed, relocated, IAT-resolved, and strictly W^X-protected; `call_tls_callbacks`
-    // pre-validates every callback RVA as `PROT_EXEC`; and both `_hle_guard` (`ActiveHleGuard`)
-    // and pinned `thread_ctx` (`GuestThreadContext`) outlive the call.
+    // pre-validates every callback RVA as `PROT_EXEC`; and `_hle_guard`, `_d3d12_guard`, `vk_host`,
+    // and pinned `thread_ctx` outlive the call.
     let tls_callbacks_invoked = unsafe {
         module.call_tls_callbacks(thread_ctx.teb_mut(), DLL_PROCESS_ATTACH)
     }
@@ -477,16 +543,33 @@ fn execute_native_pe(
 
     // SAFETY: Native guest execution was explicitly requested via `--execute` under the same
     // Win64-ABI trust boundary. `entry_rva` was pre-validated non-zero and mapped `PROT_EXEC`
-    // above, and both `_hle_guard` (`ActiveHleGuard`) and pinned `thread_ctx` (`GuestThreadContext`)
-    // remain live across the call while `ScopedGuestGs` installs and restores `GS:`.
+    // above, and `_hle_guard`, `_d3d12_guard`, `vk_host`, and pinned `thread_ctx` remain live
+    // across the call while `ScopedGuestGs` installs and restores `GS:`.
     let entry_exit_code = unsafe {
         module.call_entry_point(thread_ctx.teb_mut(), DLL_PROCESS_ATTACH)
     }
     .map_err(|e| format!("entry point execution failed: {e}"))?;
 
+    // Drain live GPU queues & flush any queued `PresentX` frames before collecting metrics and
+    // tearing down `VulkanRuntimeHost` strictly before `InteractiveSession` (`WaylandWindow`).
+    let _ = vk_host.wait_idle(Duration::from_secs(5));
+    let composed_presents = vk_host.composed_present_count();
+    if composed_presents > 0 {
+        let _ = vk_host.flush_present();
+    }
+    let replayed_segments = vk_host.submitter().total_replayed_segments();
+    let runtime_validation_errors = vk_host.validation_error_count();
+    if runtime_validation_errors > 0 {
+        for msg in vk_host.instance().validation_errors() {
+            eprintln!("VVL: {msg}");
+        }
+    }
+    drop(_d3d12_guard);
+    drop(vk_host);
+
     interactive.pump_and_stop(&host_state);
 
-    telemetry.inc_submits(1);
+    telemetry.inc_submits(replayed_segments.max(1));
     api_ring.push(
         ApiEventKind::SignalFence,
         Some(QueueRole::Direct),
@@ -501,6 +584,10 @@ fn execute_native_pe(
         relocated: module.is_relocated(),
         ntsync_backend,
         backends,
+        vulkan_runtime_active: true,
+        replayed_segments,
+        composed_presents,
+        runtime_validation_errors,
     })
 }
 

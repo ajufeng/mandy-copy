@@ -1,6 +1,7 @@
 //! `DeviceX` (`ID3D12DeviceX` / `ID3D12Device11`) COM implementation and
 //! `D3D12XboxCreateDevice` (`extern "win64"`) entry export.
 
+pub(crate) mod descriptor_enc;
 pub(crate) mod descriptors;
 pub(crate) mod features;
 pub(crate) mod pipelines;
@@ -8,8 +9,8 @@ pub(crate) mod resources;
 
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 use vk_cmd_ir::{CommandListType, IndirectCommandKind, IndirectRootArg, IndirectRootArgKind};
@@ -59,6 +60,64 @@ pub struct DeviceXInner {
 fn live_device_ptrs() -> &'static Mutex<Vec<usize>> {
     static PTRS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
     PTRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+type ActiveRuntimeStack = Mutex<Vec<(u64, Weak<DeviceState>)>>;
+
+fn active_runtime_stack() -> &'static ActiveRuntimeStack {
+    static STACK: OnceLock<ActiveRuntimeStack> = OnceLock::new();
+    STACK.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn next_runtime_guard_token() -> u64 {
+    static TOKEN: AtomicU64 = AtomicU64::new(1);
+    TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lookup_active_runtime_state() -> Option<Arc<DeviceState>> {
+    let mut stack = active_runtime_stack().lock();
+    while let Some((_, weak)) = stack.last() {
+        if let Some(state) = weak.upgrade() {
+            return Some(state);
+        }
+        stack.pop();
+    }
+    None
+}
+
+/// Scoped RAII guard routing guest `D3D12XboxCreateDevice` calls to a live runtime `DeviceX`
+/// (properly `AddRef`'d via COM pointer identity) instead of creating a detached dummy device.
+///
+/// Dropping the guard restores the previous active runtime (if nested) or standalone fallback.
+pub struct ActiveDeviceRuntimeGuard {
+    token: u64,
+}
+
+impl Drop for ActiveDeviceRuntimeGuard {
+    fn drop(&mut self) {
+        let mut stack = active_runtime_stack().lock();
+        if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.token) {
+            stack.remove(pos);
+        }
+    }
+}
+
+/// Installs `state` as the active runtime device returned by guest [`D3D12XboxCreateDevice`]
+/// calls until the returned [`ActiveDeviceRuntimeGuard`] is dropped.
+pub fn install_active_runtime_state(state: &Arc<DeviceState>) -> ActiveDeviceRuntimeGuard {
+    let token = next_runtime_guard_token();
+    active_runtime_stack()
+        .lock()
+        .push((token, Arc::downgrade(state)));
+    ActiveDeviceRuntimeGuard { token }
+}
+
+/// Installs `device` (e.g. `VulkanRuntimeHost::device_x()`) as the active runtime device
+/// returned by guest [`D3D12XboxCreateDevice`] calls until the returned guard is dropped.
+pub fn install_active_runtime_device(
+    device: &ComPtr<DeviceVtable, DeviceXInner>,
+) -> ActiveDeviceRuntimeGuard {
+    install_active_runtime_state(&device.inner.state)
 }
 
 fn register_live_device_ptr(obj: &DeviceXObject) {
@@ -212,6 +271,11 @@ pub unsafe extern "win64" fn D3D12XboxCreateDevice(
         }
         if !ppv_device.is_aligned() {
             return E_INVALIDARG;
+        }
+        if let Some(active_state) = lookup_active_runtime_state() {
+            // SAFETY: `riid` and `ppv_device` were validated above; `hand_out_device_from_state`
+            // `AddRef`s the live primary `DeviceXObject` preserving COM pointer identity.
+            return unsafe { hand_out_device_from_state(active_state, riid, ppv_device) };
         }
         let dev = create_device_x(DeviceRuntimeConfig {
             abi_era: ConsoleAbiEra::Newer,
@@ -399,6 +463,8 @@ unsafe extern "win64" fn dev_create_descriptor_heap(
         };
         let state = Arc::clone(&dev.inner.state);
         let start_va = backing.va();
+        let alloc_len = backing.len() as u64;
+        state.register_descriptor_heap_range(start_va, alloc_len, desc.heap_type, desc.flags);
         let id = state.alloc_heap_id();
         let inner = HeapXInner {
             device: state,

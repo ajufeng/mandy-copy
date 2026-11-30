@@ -10,20 +10,29 @@ use vk_backend::{TAIL_UBO_BYTES, VulkanDevice};
 use vk_memory::select_memory_type;
 
 use crate::error::{ReplayError, VkResultCtx};
+pub use crate::suballoc::{
+    DEFAULT_SUBALLOC_BLOCK_BYTES, SubAllocStats, SubAllocation, VulkanSubAllocator,
+};
 
 /// Default chunk size (2 MiB) for the timeline-recycled device-local BDA scratch pool.
 pub const DEFAULT_SCRATCH_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 /// Default number of dynamic tail-UBO slots in [`TailUboRing`].
 pub const DEFAULT_TAIL_UBO_SLOTS: u32 = 4096;
 
-/// Owned `VkBuffer` + `VkDeviceMemory` with `bufferDeviceAddress` and optional persistent host map.
+pub(crate) enum BdaMemoryBacking {
+    Dedicated(vk::DeviceMemory),
+    SubAllocated(SubAllocation),
+}
+
+/// Owned `VkBuffer` + backing `VkDeviceMemory` (dedicated or sub-allocated) with
+/// `bufferDeviceAddress` and optional persistent host map.
 pub struct OwnedBdaBuffer {
-    device: Arc<VulkanDevice>,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    size: u64,
-    device_address: u64,
-    mapped: Option<*mut u8>,
+    pub(crate) device: Arc<VulkanDevice>,
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) backing: BdaMemoryBacking,
+    pub(crate) size: u64,
+    pub(crate) device_address: u64,
+    pub(crate) mapped: Option<*mut u8>,
 }
 
 // SAFETY: `OwnedBdaBuffer` owns its Vulkan handles and mapped host pointer exclusively; callers
@@ -126,7 +135,7 @@ impl OwnedBdaBuffer {
         Ok(Self {
             device,
             buffer,
-            memory,
+            backing: BdaMemoryBacking::Dedicated(memory),
             size,
             device_address,
             mapped,
@@ -146,6 +155,21 @@ impl OwnedBdaBuffer {
     #[inline]
     pub fn device_address(&self) -> u64 {
         self.device_address
+    }
+
+    /// Returns the persistent host-mapped base pointer, if this buffer was created host-mapped.
+    #[inline]
+    pub fn mapped_ptr(&self) -> Option<*mut u8> {
+        self.mapped
+    }
+
+    /// Returns the byte offset inside its sub-allocator block, or `None` for dedicated allocations.
+    #[inline]
+    pub fn suballoc_offset(&self) -> Option<u64> {
+        match &self.backing {
+            BdaMemoryBacking::Dedicated(_) => None,
+            BdaMemoryBacking::SubAllocated(alloc) => Some(alloc.offset()),
+        }
     }
 
     /// Writes `bytes` at `offset` into a host-mapped buffer.
@@ -203,14 +227,25 @@ impl OwnedBdaBuffer {
 impl Drop for OwnedBdaBuffer {
     fn drop(&mut self) {
         let raw = self.device.raw();
-        // SAFETY: `self.buffer` and `self.memory` belong to `self.device` and are destroyed
-        // before `self.device` drops.
-        unsafe {
-            if self.mapped.is_some() {
-                raw.unmap_memory(self.memory);
+        match &self.backing {
+            BdaMemoryBacking::Dedicated(memory) => {
+                // SAFETY: `self.buffer` and `memory` belong to `self.device` and are destroyed
+                // before `self.device` drops.
+                unsafe {
+                    if self.mapped.is_some() {
+                        raw.unmap_memory(*memory);
+                    }
+                    raw.destroy_buffer(self.buffer, None);
+                    raw.free_memory(*memory, None);
+                }
             }
-            raw.destroy_buffer(self.buffer, None);
-            raw.free_memory(self.memory, None);
+            BdaMemoryBacking::SubAllocated(_) => {
+                // SAFETY: `self.buffer` belongs to `self.device`; destroy it before `SubAllocation`
+                // drops and returns its byte range to the parent persistently mapped block.
+                unsafe {
+                    raw.destroy_buffer(self.buffer, None);
+                }
+            }
         }
     }
 }

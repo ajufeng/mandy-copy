@@ -301,7 +301,7 @@ pub(crate) unsafe extern "win64" fn dev_create_heap(
         if al_usize > MAX_OWNED_ALIGN {
             return E_INVALIDARG;
         }
-        let (base_va, host_mappable, backing) = if desc.size_in_bytes <= 64 * 1024 * 1024 {
+        let (mut base_va, mut host_mappable, backing) = if desc.size_in_bytes <= 64 * 1024 * 1024 {
             let Ok(sz) = usize::try_from(desc.size_in_bytes) else {
                 return E_OUTOFMEMORY;
             };
@@ -315,6 +315,19 @@ pub(crate) unsafe extern "win64" fn dev_create_heap(
             };
             (va, false, None)
         };
+        if let Some(ref hook) = state.resource_hook
+            && let Some(live) = hook.on_create_heap(base_va, desc.size_in_bytes, &desc)
+        {
+            if backing.is_none()
+                && let Some(bda) = live.device_address
+                && bda != 0
+            {
+                base_va = bda;
+            }
+            if live.mapped_ptr.is_some() {
+                host_mappable = true;
+            }
+        }
         let inner = HeapMemXInner {
             device: state,
             desc,
@@ -633,22 +646,66 @@ fn create_resource_object(
         None
     };
 
-    let (gpu_va, host_mappable, backing) = if let Some((va, mappable)) = explicit_va {
-        (GpuVa(va), mappable, None)
-    } else if desc.dimension == 1 && size_bytes <= 16 * 1024 * 1024 {
-        let Ok(sz) = usize::try_from(size_bytes) else {
-            return E_OUTOFMEMORY;
-        };
-        match OwnedAlignedBuffer::alloc_zeroed(sz, 256) {
-            Some(buf) => (GpuVa(buf.va()), true, Some(buf)),
-            None => return E_OUTOFMEMORY,
-        }
+    let (mut gpu_va, mut host_mappable) = if let Some((va, mappable)) = explicit_va {
+        (GpuVa(va), mappable)
     } else {
         let Some(va) = state.alloc_synthetic_va() else {
             return E_OUTOFMEMORY;
         };
-        (GpuVa(va), false, None)
+        (GpuVa(va), false)
     };
+
+    let mut live_mapped_ptr: Option<usize> = None;
+    let mut backing: Option<OwnedAlignedBuffer> = None;
+    if let Some(ref hook) = state.resource_hook
+        && let Some(live) = hook.on_create_resource(
+            id,
+            &desc,
+            &heap_properties,
+            heap_flags,
+            gpu_va,
+            size_bytes,
+            placed_heap.is_some() || explicit_va.is_some(),
+        )
+    {
+        if desc.dimension == 1
+            && explicit_va.is_none()
+            && let Some(bda) = live.device_address
+            && bda != 0
+        {
+            gpu_va = GpuVa(bda);
+        }
+        if let Some(ptr) = live.mapped_ptr
+            && ptr != 0
+        {
+            live_mapped_ptr = Some(ptr);
+            host_mappable = true;
+            if let Ok(sz) = usize::try_from(size_bytes) {
+                // SAFETY: `ptr` is live host-mapped Vulkan memory owned by `resource_hook` and
+                // retained until `on_destroy_resource(id)` retires GPU work cleanly.
+                backing = unsafe { OwnedAlignedBuffer::from_external_mapped(ptr as *mut u8, sz) };
+            }
+        }
+    }
+
+    // Only allocate a fallback host buffer when no explicit VA AND no live Vulkan host map exists.
+    if explicit_va.is_none()
+        && live_mapped_ptr.is_none()
+        && desc.dimension == 1
+        && size_bytes <= 16 * 1024 * 1024
+    {
+        let Ok(sz) = usize::try_from(size_bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        match OwnedAlignedBuffer::alloc_zeroed(sz, 256) {
+            Some(buf) => {
+                gpu_va = GpuVa(buf.va());
+                host_mappable = true;
+                backing = Some(buf);
+            }
+            None => return E_OUTOFMEMORY,
+        }
+    }
 
     let texture_id = if let Some(shape) = texture_shape {
         let reg = vk_textures::TextureRegistration {
@@ -696,6 +753,7 @@ fn create_resource_object(
         texture_shape,
         texture_id,
         host_mappable,
+        live_mapped_ptr,
         backing,
         placed_heap,
     };

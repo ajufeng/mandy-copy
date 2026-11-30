@@ -13,7 +13,7 @@ use vk_present::{
     COMPOSE_SLOT_COUNT, ComposeParams, ComposeRing, PlaneDesc, PresentComposer, PresentHandle,
     PresentSync, ScalingMode, SurfaceHost, TransferFunction,
 };
-use vk_scheduler::{SchedulerHandle, SubmitGate};
+use vk_scheduler::SubmitGate;
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::error::BridgeError;
@@ -32,6 +32,7 @@ pub(crate) struct ComposeCommandPool {
     device: Arc<VulkanDevice>,
     pool: vk::CommandPool,
     cmd_bufs: [vk::CommandBuffer; COMPOSE_SLOT_COUNT],
+    last_slot_compose_sem: [vk::Semaphore; COMPOSE_SLOT_COUNT],
     last_slot_compose_val: [u64; COMPOSE_SLOT_COUNT],
 }
 
@@ -64,6 +65,7 @@ impl ComposeCommandPool {
             device,
             pool,
             cmd_bufs: [vec[0], vec[1], vec[2]],
+            last_slot_compose_sem: [vk::Semaphore::null(); COMPOSE_SLOT_COUNT],
             last_slot_compose_val: [0; COMPOSE_SLOT_COUNT],
         })
     }
@@ -89,7 +91,6 @@ pub(crate) struct PresentBridge {
     pub(crate) composer: PresentComposer,
     pub(crate) compose_pool: Mutex<ComposeCommandPool>,
     pub(crate) present_handle: PresentHandle,
-    pub(crate) scheduler: SchedulerHandle,
     pub(crate) submit_gate: Arc<PipelineSubmitGate>,
     pub(crate) submitter: Weak<LiveVulkanSubmitter>,
     pub(crate) composed_presents: AtomicU64,
@@ -108,16 +109,13 @@ impl PresentBridge {
             return Ok(false);
         }
 
-        // Wait for all preceding Direct work to retire on the GPU before composing so
-        // `PresentComposer` sees the finalized render target with zero cross-thread races.
-        // Never proceed on timeout (`Ok(false)`), which would create a SyncVal RAW hazard.
-        let idle = self.scheduler.wait_idle(Duration::from_secs(5))?;
-        if !idle {
-            return Err(BridgeError::InvalidArgument(
-                "scheduler wait_idle timed out before PresentComposer".into(),
-            ));
-        }
+        // Capture a GPU-side timeline semaphore wait chained onto all preceding Direct/Async work
+        // (zero CPU `scheduler.wait_idle()` stall, preserving full CPU/GPU frame pipelining!).
+        let (chain_sem, chain_val) = submitter.capture_direct_chain_wait(Duration::from_secs(5))?;
 
+        // Pin `src` handles BEFORE `lookup_present_source` so concurrent `on_destroy_resource` +
+        // `reclaim_retired` cannot free `src.image`/`src.view` before compose submits.
+        let compose_pin = submitter.begin_present_compose();
         let Some(src) = submitter.lookup_present_source(res_id) else {
             return Ok(false);
         };
@@ -176,6 +174,25 @@ impl PresentBridge {
                     .begin_command_buffer(cmd, &begin_ci)
                     .map_err(|r| map_vk_err("vkBeginCommandBuffer(compose)", r))?;
             }
+            // If `src.layout` is already `GENERAL` or `SHADER_READ_ONLY_OPTIMAL`,
+            // `PresentComposer::record_compose` skips the layout-transition barrier; emit an
+            // explicit Sync2 memory barrier so preceding UAV/transfer writes are visible to the
+            // compose compute shader with 0 SyncVal RAW hazards.
+            if matches!(
+                src.layout,
+                vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            ) {
+                let mem_barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+                let dep = vk::DependencyInfo::default().memory_barriers(&mem_barrier);
+                // SAFETY: `cmd` is recording outside any render pass.
+                unsafe {
+                    self.device.raw().cmd_pipeline_barrier2(cmd, &dep);
+                }
+            }
             // SAFETY: `cmd` is recording; `src` and `slot` handles are valid and live until
             // `slot.compose_signal_value` retires on `compose_timeline`.
             unsafe {
@@ -196,12 +213,17 @@ impl PresentBridge {
                     .map_err(|r| map_vk_err("vkEndCommandBuffer(compose)", r))?;
             }
 
+            let wait_infos = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(chain_sem)
+                .value(chain_val)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
             let signal_infos = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(slot.compose_timeline)
                 .value(slot.compose_signal_value)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let submit_info = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait_infos)
                 .command_buffer_infos(&cmd_infos)
                 .signal_semaphore_infos(&signal_infos);
 
@@ -221,14 +243,17 @@ impl PresentBridge {
                 })
                 .map_err(|r| map_vk_err("vkQueueSubmit2(compose)", r))?;
 
+            pool.last_slot_compose_sem[slot.slot_index] = slot.compose_timeline;
             pool.last_slot_compose_val[slot.slot_index] = slot.compose_signal_value;
             Ok(())
         })();
 
         if let Err(err) = record_and_submit {
+            drop(compose_pin);
             self.compose_ring.abort_compose_slot(slot.slot_index);
             return Err(err);
         }
+        compose_pin.finish_with_timeline(slot.compose_timeline, slot.compose_signal_value);
 
         let post_layout = match src.layout {
             vk::ImageLayout::GENERAL => vk::ImageLayout::GENERAL,
@@ -256,5 +281,35 @@ impl PresentBridge {
         self.present_handle.notify_frame_ready()?;
         self.composed_presents.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// Waits for all in-flight `PresentComposer` submissions across the 3 `ComposeRing` slots to
+    /// complete on the GPU.
+    pub(crate) fn wait_compose_idle(&self, timeout: Duration) -> Result<bool, BridgeError> {
+        let pending: Vec<(vk::Semaphore, u64)> = {
+            let pool = self.compose_pool.lock();
+            pool.last_slot_compose_sem
+                .iter()
+                .copied()
+                .zip(pool.last_slot_compose_val.iter().copied())
+                .filter(|&(sem, val)| sem != vk::Semaphore::null() && val > 0)
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(true);
+        }
+        let sems: Vec<vk::Semaphore> = pending.iter().map(|&(s, _)| s).collect();
+        let vals: Vec<u64> = pending.iter().map(|&(_, v)| v).collect();
+        let wait_info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        // SAFETY: Every timeline semaphore in `sems` is owned by `self.compose_ring` which stays
+        // alive for the entire lifetime of `self`.
+        match unsafe { self.device.raw().wait_semaphores(&wait_info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(r) => Err(map_vk_err("vkWaitSemaphores(compose_idle)", r)),
+        }
     }
 }

@@ -42,14 +42,16 @@ use crate::types::{
 /// Maximum alignment accepted for host-owned buffers and upload slabs (1 GiB).
 pub(crate) const MAX_OWNED_ALIGN: usize = 1usize << 30;
 
-/// Owned aligned host memory block backing descriptors, resources, or upload slabs when the
-/// guest does not supply an explicit unified placement address.
+/// Owned aligned host memory block (or non-owning view over live host-mapped GPU memory) backing
+/// descriptors, resources, or upload slabs when no explicit unified placement address was supplied.
 pub struct OwnedAlignedBuffer {
     ptr: NonNull<u8>,
     layout: Layout,
+    owned: bool,
 }
 
-// SAFETY: `OwnedAlignedBuffer` exclusively owns its heap allocation and can move across threads.
+// SAFETY: `OwnedAlignedBuffer` exclusively owns its heap allocation (or aliases host-mapped Vulkan
+// memory kept alive until deferred GPU retirement) and can move across threads.
 unsafe impl Send for OwnedAlignedBuffer {}
 // SAFETY: Shared references only expose immutable pointers/slices unless externally synchronized.
 unsafe impl Sync for OwnedAlignedBuffer {}
@@ -70,7 +72,26 @@ impl OwnedAlignedBuffer {
         // SAFETY: `layout.size() > 0` and alignment is a valid power of two.
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw)?;
-        Some(Self { ptr, layout })
+        Some(Self {
+            ptr,
+            layout,
+            owned: true,
+        })
+    }
+
+    /// Wraps an externally owned host-mapped GPU buffer pointer without allocating or freeing it.
+    ///
+    /// # Safety
+    /// `ptr` must remain valid for reads/writes of `size` bytes for as long as the owning
+    /// `ResourceXInner` is alive (guaranteed by deferred Vulkan resource retirement on drop).
+    pub(crate) unsafe fn from_external_mapped(ptr: *mut u8, size: usize) -> Option<Self> {
+        let nn = NonNull::new(ptr)?;
+        let layout = Layout::from_size_align(size.max(16), 16).ok()?;
+        Some(Self {
+            ptr: nn,
+            layout,
+            owned: false,
+        })
     }
 
     /// Returns the base address as a `u64` unified VA.
@@ -100,9 +121,11 @@ impl OwnedAlignedBuffer {
 
 impl Drop for OwnedAlignedBuffer {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `alloc_zeroed(self.layout)`.
-        unsafe {
-            dealloc(self.ptr.as_ptr(), self.layout);
+        if self.owned {
+            // SAFETY: `self.ptr` was allocated with `alloc_zeroed(self.layout)`.
+            unsafe {
+                dealloc(self.ptr.as_ptr(), self.layout);
+            }
         }
     }
 }
@@ -160,6 +183,12 @@ impl ComClass for HeapXInner {
         IID_ID3D12_DEVICE_CHILD,
         IID_ID3D12_OBJECT,
     ];
+}
+
+impl Drop for HeapXInner {
+    fn drop(&mut self) {
+        self.device.unregister_descriptor_heap_range(self.start_va);
+    }
 }
 
 unsafe extern "win64" fn heap_get_device(
@@ -305,6 +334,10 @@ pub struct ResourceXInner {
     /// `true` when `Map()` can return a real host-accessible address (`backing.is_some()` or
     /// explicitly placed on host/unified guest memory); `false` for synthetic-VA committed textures.
     pub host_mappable: bool,
+    /// Optional persistently host-mapped pointer returned by [`crate::ResourceCreationHook`] for
+    /// live Vulkan host-visible BDA buffers (preferred by `Map()` so guest CPU writes land directly
+    /// in GPU-visible memory).
+    pub live_mapped_ptr: Option<usize>,
     pub backing: Option<OwnedAlignedBuffer>,
     /// Retained COM reference to the backing `ID3D12Heap` for `CreatePlacedResource`, preventing
     /// use-after-free if the guest releases the heap before releasing placed resources.
@@ -321,12 +354,27 @@ impl ResourceXInner {
     /// Returns the CPU-mapped pointer if this resource is host-accessible, or `None` if it only
     /// has an unmapped synthetic VA.
     pub fn cpu_map_ptr(&self) -> Option<*mut c_void> {
-        if let Some(ref buf) = self.backing {
+        if let Some(ptr) = self.live_mapped_ptr
+            && ptr != 0
+        {
+            Some(ptr as *mut c_void)
+        } else if let Some(ref buf) = self.backing {
             Some(buf.as_mut_ptr().cast())
         } else if self.host_mappable && self.gpu_va.0 != 0 {
             Some(self.gpu_va.0 as *mut c_void)
         } else {
             None
+        }
+    }
+}
+
+impl Drop for ResourceXInner {
+    fn drop(&mut self) {
+        if let Some(ref hook) = self.device.descriptor_hook {
+            hook.on_destroy_resource(self.id);
+        }
+        if let Some(ref hook) = self.device.resource_hook {
+            hook.on_destroy_resource(self.id);
         }
     }
 }

@@ -25,6 +25,10 @@ use vk_textures::TextureRegistry;
 
 use crate::abi::ConsoleAbiEra;
 use crate::fence::FenceWaitHub;
+use crate::hooks::{
+    CommandReplayHook, DescriptorHook, DescriptorUpdate, PipelineCreationHook,
+    ResourceCreationHook,
+};
 
 /// Default GPU timestamp frequency when no live Vulkan `timestampPeriod` is attached (100 MHz).
 pub const DEFAULT_TIMESTAMP_FREQUENCY_HZ: u64 = 100_000_000;
@@ -158,6 +162,8 @@ pub struct DeviceRuntimeConfig {
     pub scheduler: Option<SchedulerHandle>,
     pub fences: Option<Arc<FenceRegistry>>,
     pub address_space: Option<Arc<AddressSpace>>,
+    /// Optional shared [`TextureRegistry`] (when `None`, `DeviceState` creates a private registry).
+    pub texture_registry: Option<Arc<Mutex<TextureRegistry>>>,
     pub frame_pacer: Option<Arc<dyn FramePacerBridge>>,
     pub timestamp_frequency_hz: u64,
     pub xmem_base: u64,
@@ -165,6 +171,14 @@ pub struct DeviceRuntimeConfig {
     /// Optional portable OS-event signal callback invoked alongside Win32 `SetEvent` when an
     /// asynchronous `ID3D12Fence::SetEventOnCompletion` handle fires (enables Linux testing).
     pub on_event_signal: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// Optional live command-list replay hook (`LiveVulkanSubmitter`) for `QueueX::ExecuteCommandLists`.
+    pub command_replay: Option<Arc<dyn CommandReplayHook>>,
+    /// Optional live Vulkan resource/heap creation hook for `DeviceX::Create*Resource*` / `CreateHeap`.
+    pub resource_hook: Option<Arc<dyn ResourceCreationHook>>,
+    /// Optional live PSO/FSSM compilation hook for `DeviceX::Create*PipelineState*` / `Deserialize*`.
+    pub pipeline_hook: Option<Arc<dyn PipelineCreationHook>>,
+    /// Optional live Bindless Set 0 descriptor hook for `CreateCBV`/`SRV`/`UAV`/`Sampler`.
+    pub descriptor_hook: Option<Arc<dyn DescriptorHook>>,
 }
 
 impl Default for DeviceRuntimeConfig {
@@ -174,11 +188,16 @@ impl Default for DeviceRuntimeConfig {
             scheduler: None,
             fences: None,
             address_space: None,
+            texture_registry: None,
             frame_pacer: None,
             timestamp_frequency_hz: DEFAULT_TIMESTAMP_FREQUENCY_HZ,
             xmem_base: vk_memory::VA_XMEM_START,
             on_present: None,
             on_event_signal: None,
+            command_replay: None,
+            resource_hook: None,
+            pipeline_hook: None,
+            descriptor_hook: None,
         }
     }
 }
@@ -200,13 +219,21 @@ pub struct DeviceState {
     pub scheduler: Option<SchedulerHandle>,
     pub fences: Arc<FenceRegistry>,
     pub address_space: Option<Arc<AddressSpace>>,
-    pub texture_registry: Mutex<TextureRegistry>,
+    pub texture_registry: Arc<Mutex<TextureRegistry>>,
     pub frame_pacer: Arc<dyn FramePacerBridge>,
     pub timestamp_frequency_hz: u64,
     pub page_pools: Mutex<FxHashMap<usize, PagePoolRegistration>>,
     pub views: Mutex<ViewDescriptorTable>,
     pub on_present: Option<Arc<dyn Fn(PresentEvent) + Send + Sync>>,
     pub on_event_signal: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    pub command_replay: Option<Arc<dyn CommandReplayHook>>,
+    pub resource_hook: Option<Arc<dyn ResourceCreationHook>>,
+    pub pipeline_hook: Option<Arc<dyn PipelineCreationHook>>,
+    pub descriptor_hook: Option<Arc<dyn DescriptorHook>>,
+    /// Live `HeapX` backing address ranges: `(start_va, end_va, heap_type, flags)`.
+    descriptor_heap_ranges: Mutex<Vec<(u64, u64, u32, u32)>>,
+    /// CPU-side descriptor metadata mirrored for `CopyDescriptors*` shader-visible propagation.
+    pub(crate) cpu_descriptors: Mutex<FxHashMap<u64, DescriptorUpdate>>,
     live_fences: Arc<Mutex<Vec<Weak<FenceWaitHub>>>>,
     watcher_sig: Arc<WatcherSignal>,
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
@@ -232,18 +259,27 @@ impl DeviceState {
         let frame_pacer = config
             .frame_pacer
             .unwrap_or_else(|| Arc::new(FramePacer::new_steady()));
+        let texture_registry = config
+            .texture_registry
+            .unwrap_or_else(|| Arc::new(Mutex::new(TextureRegistry::new(config.xmem_base))));
         Arc::new(Self {
             abi_era: config.abi_era,
             scheduler: config.scheduler,
             fences,
             address_space: config.address_space,
-            texture_registry: Mutex::new(TextureRegistry::new(config.xmem_base)),
+            texture_registry,
             frame_pacer,
             timestamp_frequency_hz: config.timestamp_frequency_hz.max(1),
             page_pools: Mutex::new(FxHashMap::default()),
             views: Mutex::new(ViewDescriptorTable::default()),
             on_present: config.on_present,
             on_event_signal: config.on_event_signal,
+            command_replay: config.command_replay,
+            resource_hook: config.resource_hook,
+            pipeline_hook: config.pipeline_hook,
+            descriptor_hook: config.descriptor_hook,
+            descriptor_heap_ranges: Mutex::new(Vec::new()),
+            cpu_descriptors: Mutex::new(FxHashMap::default()),
             live_fences: Arc::new(Mutex::new(Vec::new())),
             watcher_sig: Arc::new(WatcherSignal {
                 ctrl: Mutex::new(WatcherControl::default()),
@@ -276,6 +312,58 @@ impl DeviceState {
     pub(crate) fn clear_owner_device(&self) {
         let _guard = self.owner_device_lock.lock();
         self.owner_device_raw.store(0, Ordering::Release);
+    }
+
+    /// Registers a live `HeapX` backing address range `[start_va, start_va + len_bytes)` so
+    /// `CreateCBV`/`SRV`/`UAV`/`Sampler` and `CopyDescriptors*` can validate destination writes
+    /// and distinguish CPU-only staging heaps from `SHADER_VISIBLE` heaps.
+    pub(crate) fn register_descriptor_heap_range(
+        &self,
+        start_va: u64,
+        len_bytes: u64,
+        heap_type: u32,
+        flags: u32,
+    ) {
+        if start_va != 0 && len_bytes > 0 {
+            self.descriptor_heap_ranges.lock().push((
+                start_va,
+                start_va.saturating_add(len_bytes),
+                heap_type,
+                flags,
+            ));
+        }
+    }
+
+    /// Unregisters a `HeapX` backing address range when the heap drops and purges cached metadata.
+    pub(crate) fn unregister_descriptor_heap_range(&self, start_va: u64) {
+        if start_va != 0 {
+            let removed = {
+                let mut ranges = self.descriptor_heap_ranges.lock();
+                ranges
+                    .iter()
+                    .position(|&(s, _, _, _)| s == start_va)
+                    .map(|pos| ranges.swap_remove(pos))
+            };
+            if let Some((start, stop, _, _)) = removed {
+                self.cpu_descriptors
+                    .lock()
+                    .retain(|&va, _| va < start || va >= stop);
+            }
+        }
+    }
+
+    /// Validates `[dest_va, dest_va + write_bytes)` inside a live `HeapX` owned by this device.
+    /// Returns `Some(true)` for a `SHADER_VISIBLE` heap, `Some(false)` for a CPU-only heap, or
+    /// `None` if unaligned / out of bounds.
+    pub(crate) fn descriptor_dest_kind(&self, dest_va: u64, write_bytes: usize) -> Option<bool> {
+        if dest_va == 0 || write_bytes == 0 || !dest_va.is_multiple_of(4) {
+            return None;
+        }
+        let end = dest_va.checked_add(write_bytes as u64)?;
+        let ranges = self.descriptor_heap_ranges.lock();
+        ranges.iter().find_map(|&(start, stop, _, flags)| {
+            (dest_va >= start && end <= stop).then_some((flags & 1) != 0)
+        })
     }
 
     /// Allocates the next monotonic [`ResourceId`].

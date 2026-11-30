@@ -17,7 +17,7 @@ fn bin_cmd() -> Command {
     if std::env::var_os("MESA_VK_DEVICE_SELECT").is_none()
         && std::env::var_os("LEONIDA_VK_DEVICE").is_none()
     {
-        cmd.env("LEONIDA_VK_DEVICE", "1002:164e");
+        cmd.env("LEONIDA_VK_DEVICE", "auto");
     }
     cmd
 }
