@@ -1655,6 +1655,14 @@ pub fn host_settings() -> [u32; 4] {
     [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
 }
 
+/// Whether buffer size queries use dedicated, conservatively non-uniform handles.
+pub(super) fn separate_size_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_SEPARATE_SIZE_HANDLES").is_some_and(|v| v == "1")
+    })
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
@@ -8280,12 +8288,7 @@ impl<'a> Lower<'a> {
         let src = Source::Loaded { load: site, first };
         // On the affected AMD driver, sharing a buffer handle between
         // getDimensions and a memory access can crash the DXIL compiler.
-        static SEPARATE_SIZE_HANDLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let h = if image.is_none()
-            && *SEPARATE_SIZE_HANDLES.get_or_init(|| {
-                std::env::var_os("LEONIDA_SEPARATE_SIZE_HANDLES").is_some_and(|v| v == "1")
-            })
-        {
+        let h = if image.is_none() && separate_size_handles() {
             let index = self.heap_index(site, first, false)?;
             let (index, bias) = self.raw_twin(&src, index, false, props);
             let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), false, true, props, true);
@@ -15612,8 +15615,9 @@ mod tests {
         for words in [WATERFALL_JOINED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32] {
             let (layout, used) = texture_and_uav_tables();
             let l = lower_wave(words, layout, used, false).unwrap();
-            // One image handle, from the join's per-lane heap index.
-            assert_eq!(l.nonuniform_handles, 1);
+            // One per-lane image handle, plus the optional size-query handle.
+            // This counter is collected before unused queries are removed.
+            assert_eq!(l.nonuniform_handles, 1 + u32::from(super::separate_size_handles()));
             assert!(!l.wave_ops);
         }
     }
