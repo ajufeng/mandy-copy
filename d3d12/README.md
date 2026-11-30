@@ -477,6 +477,40 @@ number keys and the mouse wheel (weapons), aiming from a vehicle. A controller k
 all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
 details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
+### The information panel (`LEONIDA_PANEL=fps`, `simple` or `cycle`)
+
+Builds with `diagnostics` can lay a coloured information panel over the top left corner of the picture, for a run
+that asks for it: `-More @{LEONIDA_PANEL='fps'}` starts it as the frame rate alone, `'simple'` in its simple mode,
+`'cycle'` hidden. F3 then goes hidden, the frame rate alone, simple, the numbers panel (as `LEONIDA_PANEL=1` shows
+it), hidden. With `LEONIDA_PANEL` unset, empty, `0`, `1` or any other value nothing changes: F3 shows and hides the
+numbers panel, the `FPS:` line, the F1 and F4 menus and what the F1 menu saves are as they were, and no thread of
+the panel is started.
+
+- **Frame rate alone**: the frames shown a second, large.
+- **Simple**: the same rate, then the frames rendered a second; with frame generation at work
+  (`120 FPS 60.0 RENDERED +60.0 FG`) the frames shown are the frames rendered times what Streamline or FSR 3
+  frame generation reports for each, as on the `FPS:` line, and the frames generated are computed as the
+  difference, not counted.
+  `RENDER -> OUTPUT`: the render size the title gives in its FidelityFX upscale call (`ffxDispatchDescUpscale`)
+  while such calls come; without one and with `LEONIDA_RENDER_SCALE` set, the presented picture at that scale,
+  marked as an estimate (`~960X540`); else `?`. The output is the picture the title presents.
+  `UPSCALE` (`DLSS`, `STRETCH`, or `GAME FSR` when the call is passed on to the title's own FidelityFX upscale)
+  only while upscale calls come, and `WINDOW`, the window's client area in pixels, when it shows the output at
+  another size. `FG` (`OFF`; `IDLE` while Streamline's or FSR 3's swap chain has the presents and generates
+  nothing; `X2`...) and `RT` (`ON` while the layer's ray-tracing structure builder,
+  `LEONIDA_BVH_BUILDER=1`, ran a stage in the last three seconds). `PANEL CPU n US/FRAME | n US/PAINT`: the
+  panel's own time on the presenting thread a frame and on its own thread a repaint, means over two seconds, `-`
+  until measured.
+
+What it costs: hidden, a present loads the mode (one atomic) once for the panel's draw, once more while the `FPS:`
+line is on and the F1 menu closed, and once more while the F4 menu is open; an upscale call and a stage of the
+ray-tracing builder load it once. Shown, the panel's own thread gathers the figures twice a second and paints the
+box on the CPU only when a row changed; the presenting thread copies a new box into a texture at most twice a
+second and draws it in one blended quad with the trainer menu's pipeline. Each frame it allocates nothing and takes
+no lock but a `try_lock`; when the box's size or format changes, the old texture goes to the host's retirement (one
+allocation, its lock). The text's dots follow the swap chain buffer's height. If the panel's thread panics or
+cannot be started, the panel is hidden for good and F3 goes between hidden and the numbers panel.
+
 ### Picking a resolution
 
 There is one script per console and resolution in `scripts\`. Each one runs

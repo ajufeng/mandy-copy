@@ -9,7 +9,7 @@ It is one of three things that runtime lays over the picture, each on its own ke
 | Key | What | Code (`d3d12/crates/leonida-gpu/src/`) | Builds |
 |---|---|---|---|
 | F1 | the settings menu that came with the renderer merged at `00698e1e8`: launcher settings, saved to `leonida-settings.txt` | `host/menu.rs` | diagnostics |
-| F3 | the numbers panel (frame rate, memory) | `host/panel.rs` | diagnostics |
+| F3 | the numbers panel (frame rate, memory); with `LEONIDA_PANEL=fps`, `simple` or `cycle`, the information panel's cycle (`d3d12/README.md`) | `host/panel.rs`, `host/hud.rs` | diagnostics |
 | F4 | the trainer menu, this document | `host/trainer.rs`, and the crate `d3d12/crates/leonida-menu` | all |
 
 Status: the menu was written against the renderer as it was at `db723a4c4` and brought onto the merged one
@@ -107,7 +107,7 @@ What is wired to something real, as built and unit-tested; none of it has been t
 | Page, item | What it does | Where |
 |---|---|---|
 | Settings, Display, Sharpen strength | DLSS's sharpness, 0 to 1 in steps of 0.05: the same setting as the F1 menu's DLSS SHARPNESS (`LEONIDA_DLSS_SHARPNESS`, which `dlss.rs` reads at every upscale). There when the build has the `dlss` feature and `LEONIDA_UPSCALE=dlss`; dimmed otherwise. Whether the DLSS library in use still honours that parameter was not checked. (`LEONIDA_SHARPEN`, the menu's first target, went with the compose pass the merged renderer replaced.) | `knobs::SHARPNESS`, `host/trainer.rs` |
-| Settings, Display, FPS panel | shows and hides the numbers panel (F3 does the same). Diagnostics builds; dimmed otherwise. | `knobs::PANEL`, `host/panel.rs` |
+| Settings, Display, FPS panel | shows and hides the numbers panel (F3 does the same); with `LEONIDA_PANEL=fps`, `simple` or `cycle`, the information panel's simple mode. Diagnostics builds; dimmed otherwise. | `knobs::PANEL`, `host/panel.rs`, `host/hud.rs` |
 | Settings, Menu, Menu size | 0.6x to 1.6x | `knobs::MENU_SCALE` |
 | Misc, Save screenshot | the next presented frame, without the menus or the panel, at full size, as a PNG in `LEONIDA_SCREENSHOTS` (else `screenshots` beside the runtime): 8-bit, 10-bit and half-float pictures. It is the present's own read-back (`capture::read_back`), so diagnostics builds; dimmed otherwise. | `host/trainer.rs`, `capture.rs` |
 | Misc, Frame recording | every presented frame saved, by making and removing the file `rec` in the capture folder, which is what `capture.rs` looks for (a script that makes the file shows in the menu as on). Diagnostics builds with `LEONIDA_CAPTURE` set (the launcher's `-Capture`); dimmed otherwise. | `knobs::RECORD`, `capture.rs` |
