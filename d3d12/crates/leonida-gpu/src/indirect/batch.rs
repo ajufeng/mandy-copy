@@ -103,15 +103,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
+            // Mesh dispatches: X alone, Y and Z run as 1 (indirect.rs: the
+            // terrain writes (X, 0, 0), which D3D12 drops).
             if (record[0] > 65535u) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
+            } else {
+                record[1] = 1u;
+                record[2] = 1u;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
+            cost = record[0] * 128u;
         }
         uint empty = jobs.Load(4);
         if (((empty & 1u) != 0 && kind > 2) || ((empty & 2u) != 0 && kind <= 1) || ((empty & 4u) != 0 && kind == 2)) {

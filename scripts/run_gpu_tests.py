@@ -170,7 +170,7 @@ def spirv_as(asm_text: str, out_spv: str, assembler: str = "spirv-as") -> None:
         return
     try:
         p = subprocess.run(["spirv-as", "--target-env", "vulkan1.2", "-o", out_spv, "-"],
-                           input=asm_text, capture_output=True, text=True)
+                           input=asm_text, capture_output=True, encoding="utf-8", errors="backslashreplace")
     except FileNotFoundError:
         raise RuntimeError("spirv-as not found on PATH (use --assembler python to assemble with tools/spirv_asm.py)") from None
     except OSError as exc:
@@ -369,8 +369,15 @@ def f16_interp_fallback() -> bool:
     return _device_per_vertex() is False
 
 
+def no_ftz32() -> bool:
+    """Translate with --no-ftz32 when tools/vk_subgroup_info.py reports denorm_flush_to_zero_f32: false
+    (drivers such as NVIDIA Vulkan that do not advertise DenormFlushToZero 32)."""
+    return _device_denorm_ftz_f32() is False
+
+
 _PER_VERTEX = []
 _BARYCENTRIC_FALLBACK = []
+_DENORM_FTZ_F32 = []
 
 
 def _device_per_vertex():
@@ -404,6 +411,22 @@ def _device_barycentric_fallback():
             pass
         _BARYCENTRIC_FALLBACK.append(answer)
     return _BARYCENTRIC_FALLBACK[0]
+
+
+def _device_denorm_ftz_f32():
+    """denorm_flush_to_zero_f32 from tools/vk_subgroup_info.py for the device the tests run on (cached), or None."""
+    if not _DENORM_FTZ_F32:
+        answer = None
+        try:
+            r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "vk_subgroup_info.py")],
+                               capture_output=True, text=True, timeout=60)
+            report = json.loads(r.stdout.strip().splitlines()[-1])
+            if isinstance(report, dict) and isinstance(report.get("denorm_flush_to_zero_f32"), bool):
+                answer = report["denorm_flush_to_zero_f32"]
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass
+        _DENORM_FTZ_F32.append(answer)
+    return _DENORM_FTZ_F32[0]
 
 
 def w64_emulated() -> bool:
@@ -798,6 +821,9 @@ def main() -> int:
     ap.add_argument("--no-validate", action="store_true",
                     help="skip spirv-val during translation (automatic when --assembler resolves to python "
                          "and spirv-val is not on PATH)")
+    ap.add_argument("--no-ftz32", action="store_true",
+                    help="translate shaders with --no-ftz32 (automatic when tools/vk_subgroup_info.py reports "
+                         "denorm_flush_to_zero_f32: false)")
     ap.add_argument("--disasm-dir", default=None,
                     help="folder of pre-disassembled <name>.s listings (e.g. tests/semantic/fixtures/disasm); "
                          "skips llvm-mc and runs only fixtures present there")
@@ -974,6 +1000,8 @@ def run_suite(a, work: str) -> int:
             cmd.append("--bary-fallback")
         if f16_interp_fallback():   # *_f16 interps from decoded-half inputs, no PerVertexKHR (MoltenVK)
             cmd.append("--f16-interp-fallback")
+        if getattr(a, "no_ftz32", False) or no_ftz32():   # no DenormFlushToZero 32 (e.g. NVIDIA Vulkan)
+            cmd.append("--no-ftz32")
         if TEXOFF_FALLBACK:   # image_sample*_o: offset folded into the coordinate, no VK_KHR_maintenance8
             cmd.append("--texel-offset-fallback")
         if MESH_COMPUTE:   # mesh shaders as compute writing to a buffer, drawn by tools/mesh_compute_vs.py
@@ -1118,6 +1146,24 @@ def run_suite(a, work: str) -> int:
                 "cs_buf_fmt8": [0x7F, 0x80, 0xFF, 0x01, 0, 0, 0xFF, 1],
             }[name]
             results.append((name,) + dump_result(rc, msg, want))
+        elif name == "cs_w64x_dynamic_r32_uint":
+            word = 0x8A600250
+            descriptor_at, value_at = 0x100, 0x180
+            with tempfile.TemporaryDirectory(prefix="dynamic-r32-", dir=work) as scratch:
+                heap = os.path.join(scratch, "heap.bin")
+                with open(heap, "wb") as stream:
+                    descriptor = struct.pack("<4I", value_at, 4 << 16, 1, (2 << 28) | (20 << 12) | 4)
+                    stream.write(descriptor)
+                    stream.write(bytes(value_at - descriptor_at - len(descriptor)))
+                    stream.write(struct.pack("<I", word))
+                env = dict(cs_env or os.environ, VKC_SGPRS=f"0,{descriptor_at}",
+                           VKC_HEAP_FILE=f"{heap}@{descriptor_at}")
+                command = [vk_compute, spv, "1", "dump"]
+                if not w64_emulated():
+                    command.append("--require-wave64")
+                rc, msg = run_cmd(command, env=env)
+            results.append((name,) + judge_cs_dump(rc, msg, [word] * 8, wave64=not w64_emulated(),
+                                                   partial=False, emulated=w64_emulated()))
         elif name == "cs_fmt_1010102":
             problem = fmt_1010102_test(a.build, spirv_dir, cs_env)
             results.append((name, not problem, problem or "64/64 dumped words exact"))

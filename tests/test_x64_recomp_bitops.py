@@ -20,11 +20,7 @@ if TOOLS_DIR not in sys.path:
 
 import x64_recomp as x  # noqa: E402
 
-QEMU = os.environ.get(
-    "QEMU_AARCH64",
-    "/home/nolan/.nix-profile/bin/qemu-system-aarch64"
-    if os.path.exists("/home/nolan/.nix-profile/bin/qemu-system-aarch64")
-    else shutil.which("qemu-system-aarch64") or "")
+QEMU = os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64") or ""
 HAS_QEMU = bool(QEMU) and os.path.exists(QEMU)
 USE_MACHO = bool(getattr(x, "CAN_RUN_MACHO", False)) and not os.environ.get("QEMU_AARCH64")
 CAN_RUN = USE_MACHO or HAS_QEMU

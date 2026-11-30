@@ -5554,7 +5554,19 @@ int main() {
         EXPECT(rule_mismatches <= 0);
 
         // D3D-46: copies against the host runtime (d3d12_copy_compare.h).
-        const int copy_mismatches = copycmp::compare_copies(device.p, d.bc);
+        // LEONIDA_COPY_CLIP defaults to on for game compatibility; disable it around the host-D3D12 copy comparison so
+        // it verifies raw parity (d3d12_state_map_test covers LEONIDA_COPY_CLIP=1).
+        const int copy_mismatches = [&] {
+            struct CopyClipGuard {
+                int prev;
+                CopyClipGuard()
+                    : prev(leonida::detail::copy_clip_override().exchange(0, std::memory_order_acq_rel)) {}
+                ~CopyClipGuard() {
+                    leonida::detail::copy_clip_override().store(prev, std::memory_order_release);
+                }
+            } copy_clip_guard;
+            return copycmp::compare_copies(device.p, d.bc);
+        }();
         if (copy_mismatches < 0) std::printf("Copies: no host D3D12 device to compare with, skipped\n");
         EXPECT(copy_mismatches <= 0);
         const int depth24_mismatches = copycmp::compare_depth24(device.p, d.depth_format_usable(VK_FORMAT_D24_UNORM_S8_UINT));

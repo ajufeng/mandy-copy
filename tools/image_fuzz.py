@@ -33,7 +33,6 @@ for and the hardware oracle's tools or GPU are missing. Nothing here reads game 
 import argparse
 import os
 import random
-import re
 import signal
 import struct
 import subprocess

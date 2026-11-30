@@ -469,6 +469,27 @@ fn wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
+fn reserve_frame_wait(
+    spent: &mut (u64, Duration),
+    frame: u64,
+    budget: Duration,
+    own: Duration,
+    shared: bool,
+) -> Duration {
+    // Recording threads sample the frame before taking the budget lock.
+    if frame < spent.0 {
+        return Duration::ZERO;
+    }
+    if frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1).min(own);
+    if shared {
+        spent.1 += left;
+    }
+    left
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -488,19 +509,12 @@ fn wait(p: &Pending, frame: u64) {
     };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((0, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1).min(own);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        reserve_frame_wait(&mut spent, frame, budget, own, shared)
     };
     if left.is_zero() {
         return;
@@ -775,6 +789,26 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_frames_cannot_reopen_a_pipeline_wait_budget() {
+        let budget = Duration::from_millis(500);
+        for shared in [true, false] {
+            let mut spent = (0, Duration::ZERO);
+            let reserve = |spent: &mut _, frame| reserve_frame_wait(spent, frame, budget, budget, shared);
+            assert_eq!(reserve(&mut spent, 0), budget);
+            assert_eq!(reserve(&mut spent, 42), budget);
+            if !shared {
+                // Without a reservation, the wait is charged when it finishes.
+                spent.1 += budget;
+            }
+
+            let delayed = reserve(&mut spent, 41);
+            let same_frame = reserve(&mut spent, 42);
+            assert_eq!((delayed, same_frame), (Duration::ZERO, Duration::ZERO));
+            assert_eq!(reserve(&mut spent, 43), budget);
+        }
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

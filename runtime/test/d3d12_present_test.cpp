@@ -519,13 +519,14 @@ int main() {
         //    whole: the half-made semaphores and swapchain go, and a retry at the same vsync makes a complete one
         //    instead of acquiring an image without its semaphore (validation would report a null semaphore).
         //    The device makes only timeline semaphores, so the binary ones are the presenter's: one acquire
-        //    semaphore per frame in flight (2) and one per swapchain image.
-        EXPECT(driver::binary.size() > 2);
+        //    semaphore per frame in flight (4, VulkanPresenter::frames_in_flight) and one per swapchain image.
+        constexpr std::size_t kAcquireSemaphores = 4;
+        EXPECT(driver::binary.size() > kAcquireSemaphores);
         EXPECT(!frame(1, [] { driver::fail_semaphore_in = 2; }));
-        EXPECT(driver::binary.size() == 2);  // the old swapchain's went, and nothing of the new set is left
+        EXPECT(driver::binary.size() == kAcquireSemaphores);  // the old swapchain's went, and nothing of the new set is left
         before = presenter->presented();
         EXPECT(frame(1));
-        EXPECT(presenter->presented() == before + 1 && driver::binary.size() > 2);
+        EXPECT(presenter->presented() == before + 1 && driver::binary.size() > kAcquireSemaphores);
 
         // 3. A submit that fails after an image was acquired: present reports it, and the next present neither
         //    waits forever on the frame's fence nor reuses a semaphore that is still pending.

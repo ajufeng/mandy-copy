@@ -2,9 +2,10 @@
 
     python -I tests/test_ci_registration.py
 
-``.github/workflows/ci.yml`` splits ``tests/test_*.py`` between two jobs with a single predicate
-(``PYTEST_FILE_MARKERS``, or no ``__main__``): the standard-library loop in ``check`` runs the rest with
-``python -I``, and ``translator-tests`` hands the matched files to pytest.  ``tests/semantic/`` goes to
+``.github/workflows/ci.yml`` splits ``tests/test_*.py`` between two runners with a single predicate
+(``PYTEST_FILE_MARKERS``, or no ``__main__``): the standard-library loop in ``check`` (and the Linux stdlib
+step of ``linux-python-and-viewer``) runs the rest with ``python -I``, and ``linux-python-and-viewer`` hands
+the matched files to pytest.  ``tests/semantic/`` goes to
 ``unittest discover`` and ``tests/*.cjs`` to ``node --test``.  This is the test-file counterpart of
 ``tests/test_ctest_registration.py``: it reads the patterns from the workflow (not from a copy, so it cannot
 drift) and fails on the three ways a test goes missing without CI turning red --
@@ -404,9 +405,10 @@ def spirv_using_stdlib_files(root, files, rules):
 
 
 def stdlib_loop_jobs_with_spirv_tools(workflow):
-    """Jobs that `apt-get install` spirv-tools and run the standard-library loop (`python -I "$t"`)."""
+    """Jobs that `apt-get install` spirv-tools and run the standard-library loop."""
     jobs = re.findall(r"^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
-    return [name for name, job in jobs if re.search(r'python\s+-I\s+"\$t"', job)
+    return [name for name, job in jobs
+            if re.search(r'python3?\s+-I\s+(?:"\$t"|scripts/run_standalone_tests\.py)', job)
             and re.search(r"apt-get\s+install[^\n]*\bspirv-tools\b", job)]
 
 
@@ -558,8 +560,8 @@ class RepositoryRegistrationTest(unittest.TestCase):
             self.assertIn(expected, gated)
         problem = spirv_tools_problem(read(ROOT, WORKFLOW), gated)
         self.assertIsNone(problem, "the `semantic-tests` job in ci.yml runs tests that skip without SPIRV-Tools, but " +
-                          str(problem) + ".\nInstall spirv-tools on the Linux leg and set LEONIDA_REQUIRE_SPIRV_TOOLS "
-                          "to '1' there (see tests/semantic/test_spirv_tools_required.py).")
+                          str(problem) + ".\nInstall spirv-tools and set LEONIDA_REQUIRE_SPIRV_TOOLS "
+                          "to '1' (see tests/semantic/test_spirv_tools_required.py).")
 
     def test_a_job_runs_the_spirv_using_stdlib_files_with_spirv_tools(self):
         # The check job's Windows runner has no SPIRV-Tools, so these files skip their spirv-val checks there.
@@ -580,10 +582,10 @@ class RepositoryRegistrationTest(unittest.TestCase):
                                       "sudo apt-get install -y --no-install-recommends curl\n", 1)
         self.assertNotEqual(no_install, workflow)
         self.assertIn("apt-get", no_install)
-        # the translator-tests job above installs spirv-tools too; only the semantic job's own text may count
+        # the linux-python-and-viewer job above installs spirv-tools too; only the semantic job's own text may count
         self.assertIn("does not `apt-get install` spirv-tools", spirv_tools_problem(no_install, gated) or "")
-        no_switch = workflow.replace("LEONIDA_REQUIRE_SPIRV_TOOLS: ${{ runner.os == 'Linux' && '1' || '0' }}",
-                                     "LEONIDA_REQUIRE_SPIRV_TOOLS: ${{ runner.os == 'Linux' && 'yes' || 'no' }}")
+        no_switch = workflow.replace('LEONIDA_REQUIRE_SPIRV_TOOLS: "1"',
+                                     'LEONIDA_REQUIRE_SPIRV_TOOLS: "0"')
         self.assertNotEqual(no_switch, workflow)
         self.assertIn("never sets LEONIDA_REQUIRE_SPIRV_TOOLS", spirv_tools_problem(no_switch, gated) or "")
 
@@ -811,7 +813,7 @@ class StdlibLoopTest(unittest.TestCase):
 
     def test_step_script_reads_the_check_loop(self):
         script = step_script(ROOT, STDLIB_STEP)
-        self.assertIn('python -I scripts/run_standalone_tests.py -j 2', script)
+        self.assertIn('python -I scripts/run_standalone_tests.py -j 4', script)
         self.assertIn("-name 'test_*.py'", script)
 
 

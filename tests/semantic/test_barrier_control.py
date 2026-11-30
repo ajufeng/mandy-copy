@@ -10,11 +10,12 @@ Covers:
       - OpControlBarrier <Execution_Scope> <Memory_Scope> <Memory_Semantics>
       - Execution Scope = 2 (Scope::Workgroup)
       - Memory Scope = 2 (Scope::Workgroup)
-      - Memory Semantics = 0x108 (WorkgroupMemory [0x100] | AcquireRelease [0x8])
+      - Memory Semantics = 0x948 (AcquireRelease [0x8] | UniformMemory [0x40] | WorkgroupMemory [0x100] | ImageMemory [0x800]),
+        or 0x6948 (+ MakeAvailable [0x2000] | MakeVisible [0x4000]) under VulkanMemoryModel.
       - Uniformity: OpControlBarrier must be dynamically uniform across the Execution scope.
   * Translator verification (tools/rdna2spirv.py):
       - In compute shaders (cs) and mesh shaders (ms), s_barrier emits
-        'OpControlBarrier %c2 %c2 %c108'.
+        'OpControlBarrier %c2 %c2 %c948' (or '%c6948' under VulkanMemoryModel).
       - In pixel (ps), vertex (vs), and geometry (gs) shaders, s_barrier raises
         Unsupported("s_barrier outside compute").
   * Multi-thread / multi-wave workgroup execution simulation:
@@ -64,9 +65,16 @@ SEMANTICS_SEQUENTIALLY_CONSISTENT = 0x10
 SEMANTICS_UNIFORM_MEMORY = 0x40
 SEMANTICS_WORKGROUP_MEMORY = 0x100
 SEMANTICS_IMAGE_MEMORY = 0x800
+SEMANTICS_MAKE_AVAILABLE = 0x2000
+SEMANTICS_MAKE_VISIBLE = 0x4000
 
 # The exact memory semantics emitted by rdna2spirv for s_barrier
-EXPECTED_BARRIER_SEMANTICS = SEMANTICS_WORKGROUP_MEMORY | SEMANTICS_ACQUIRE_RELEASE  # 0x108 = 264
+EXPECTED_BARRIER_SEMANTICS = (
+    SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY | SEMANTICS_WORKGROUP_MEMORY | SEMANTICS_IMAGE_MEMORY
+)  # 0x948 = 2376
+EXPECTED_VMM_BARRIER_SEMANTICS = (
+    EXPECTED_BARRIER_SEMANTICS | SEMANTICS_MAKE_AVAILABLE | SEMANTICS_MAKE_VISIBLE
+)  # 0x6948 = 26952
 
 
 class BarrierSynchronizationError(Exception):
@@ -212,17 +220,22 @@ class BarrierSpecificationTests(unittest.TestCase):
         self.assertEqual(SCOPE_DEVICE, 1)
 
     def test_memory_semantics_constants(self):
+        self.assertEqual(SEMANTICS_UNIFORM_MEMORY, 0x40)
         self.assertEqual(SEMANTICS_WORKGROUP_MEMORY, 0x100)
+        self.assertEqual(SEMANTICS_IMAGE_MEMORY, 0x800)
         self.assertEqual(SEMANTICS_ACQUIRE_RELEASE, 0x8)
-        self.assertEqual(EXPECTED_BARRIER_SEMANTICS, 0x108)
+        self.assertEqual(EXPECTED_BARRIER_SEMANTICS, 0x948)
+        self.assertEqual(EXPECTED_VMM_BARRIER_SEMANTICS, 0x6948)
 
     def test_semantics_contains_required_flags(self):
-        # Workgroup barrier must order workgroup memory (LDS) with acquire-release semantics
+        # Workgroup barrier orders LDS, storage buffer/uniform, and storage image memory with acquire-release semantics.
         self.assertTrue(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_WORKGROUP_MEMORY)
         self.assertTrue(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_ACQUIRE_RELEASE)
-        # Should not set device-level or uniform memory scopes unless specified
-        self.assertFalse(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_UNIFORM_MEMORY)
-        self.assertFalse(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_IMAGE_MEMORY)
+        self.assertTrue(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_UNIFORM_MEMORY)
+        self.assertTrue(EXPECTED_BARRIER_SEMANTICS & SEMANTICS_IMAGE_MEMORY)
+        self.assertFalse(EXPECTED_BARRIER_SEMANTICS & (SEMANTICS_MAKE_AVAILABLE | SEMANTICS_MAKE_VISIBLE))
+        self.assertTrue(EXPECTED_VMM_BARRIER_SEMANTICS & SEMANTICS_MAKE_AVAILABLE)
+        self.assertTrue(EXPECTED_VMM_BARRIER_SEMANTICS & SEMANTICS_MAKE_VISIBLE)
 
 
 class TranslatorBarrierEmissionTests(unittest.TestCase):
@@ -233,11 +246,96 @@ class TranslatorBarrierEmissionTests(unittest.TestCase):
         g.insn({"op": "s_barrier", "args": [], "mods": []})
         emitted = "\n".join(g.body)
         self.assertIn("OpControlBarrier", emitted)
-        # Scope 2 (Workgroup), Scope 2 (Workgroup), Semantics 0x108 (264)
+        # Scope 2 (Workgroup), Scope 2 (Workgroup), Semantics 0x948 (2376)
         c2 = g.cu(2)
-        c108 = g.cu(0x108)
-        expected_line = f"OpControlBarrier {c2} {c2} {c108}"
+        c948 = g.cu(0x948)
+        expected_line = f"OpControlBarrier {c2} {c2} {c948}"
         self.assertIn(expected_line, emitted)
+
+    def test_compute_stage_vmm_emits_6948_opcontrolbarrier(self):
+        g = rdna2spirv.Gen(stage="cs")
+        g.uses_vmm = True
+        g.insn({"op": "s_barrier", "args": [], "mods": []})
+        emitted = "\n".join(g.body)
+        c2 = g.cu(2)
+        c6948 = g.cu(0x6948)
+        self.assertIn(f"OpControlBarrier {c2} {c2} {c6948}", emitted)
+
+    def test_compute_stage_vmm_after_barrier_upgrades_in_assemble(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import support
+        import spirv_asm
+
+        fssm = bytearray(0x148)
+        struct.pack_into("<4I", fssm, 0x138, 0x8088, 64, 1, 1)
+        lines = [
+            "s_barrier",
+            "s_mov_b32 s4, 0x1000",
+            "s_mov_b32 s5, 0",
+            "s_mov_b32 s6, 0x100",
+            "s_mov_b32 s7, 0x30016fac",
+            "v_mov_b32 v1, 0",
+            "buffer_load_dword v0, v1, s[4:7], 0 offen glc",
+            "s_waitcnt vmcnt(0)",
+            "s_endpgm",
+        ]
+        asm = support.translate_lines("cs_bar_then_glc", lines, fssm=bytes(fssm))
+        self.assertIn("OpCapability VulkanMemoryModel", asm)
+        self.assertIn("OpControlBarrier %c2 %c2 %c6948", asm)
+        self.assertNotIn("OpControlBarrier %c2 %c2 %c948", asm)
+        if shutil.which("spirv-val"):
+            with tempfile.TemporaryDirectory() as tmp:
+                spv = os.path.join(tmp, "cs_bar_then_glc.spv")
+                with open(spv, "wb") as f:
+                    f.write(spirv_asm.assemble(asm, target_env="vulkan1.2"))
+                r = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"spirv-val failed:\n{r.stderr}\n{r.stdout}")
+
+    def test_bar_rounds_emits_948_and_vmm_6948(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import support
+        import spirv_asm
+
+        fssm = bytearray(0x148)
+        struct.pack_into("<4I", fssm, 0x138, 0x8088, 64, 1, 1)
+        for vmm, expected in ((False, "%c948"), (True, "%c6948")):
+            with self.subTest(vmm=vmm):
+                # Conditional branch around s_barrier forces bar_rounds (non-uniform control flow).
+                # s_cmp_eq_u32 s0, 0; s_cbranch_scc1 +1 (skip s_barrier); s_barrier; [glc load]; s_endpgm
+                extra = (
+                    "\ts_mov_b32 s4, 0x1000\t; encoding: [0xff,0x03,0x84,0xbe,0x00,0x10,0x00,0x00]\n"
+                    "\ts_mov_b32 s5, 0\t; encoding: [0x80,0x03,0x85,0xbe]\n"
+                    "\ts_mov_b32 s6, 0x100\t; encoding: [0xff,0x03,0x86,0xbe,0x00,0x01,0x00,0x00]\n"
+                    "\ts_mov_b32 s7, 0x30016fac\t; encoding: [0xff,0x03,0x87,0xbe,0xac,0x6f,0x01,0x30]\n"
+                    "\tv_mov_b32_e32 v1, 0\t; encoding: [0x80,0x02,0x02,0x7e]\n"
+                    "\tbuffer_load_dword v0, v1, s[4:7], 0 offen glc\t; encoding: [0x00,0x50,0x30,0xe0,0x01,0x00,0x01,0x80]\n"
+                    "\ts_waitcnt vmcnt(0)\t; encoding: [0x70,0x0f,0x8c,0xbf]\n"
+                ) if vmm else ""
+                listing = (
+                    "; cs_bar_rounds_sem  hand-written test program\n"
+                    "\tv_cmp_eq_u32_e32 vcc_lo, 0, v0\t; encoding: [0x80,0x00,0x94,0x7d]\n"
+                    "\ts_cbranch_vccnz 1\t; encoding: [0x01,0x00,0x87,0xbf]\n"
+                    "\ts_barrier\t; encoding: [0x00,0x00,0x8a,0xbf]\n"
+                    + extra +
+                    "\ts_endpgm\t; encoding: [0x00,0x00,0x81,0xbf]\n"
+                ).encode("utf-8")
+                asm = support.translate_listing("cs_bar_rounds_sem", listing, fssm=bytes(fssm))
+                self.assertIn(f"OpControlBarrier %c2 %c2 {expected}", asm)
+                self.assertNotIn("OpControlBarrier %c2 %c2 %c108", asm)
+                if shutil.which("spirv-val"):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        spv = os.path.join(tmp, f"cs_bar_rounds_{vmm}.spv")
+                        with open(spv, "wb") as f:
+                            f.write(spirv_asm.assemble(asm, target_env="vulkan1.2"))
+                        r = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv],
+                                           capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, f"spirv-val failed:\n{r.stderr}\n{r.stdout}")
 
     def test_mesh_stage_emits_opcontrolbarrier(self):
         g = rdna2spirv.Gen(stage="ms")
@@ -245,8 +343,8 @@ class TranslatorBarrierEmissionTests(unittest.TestCase):
         emitted = "\n".join(g.body)
         self.assertIn("OpControlBarrier", emitted)
         c2 = g.cu(2)
-        c108 = g.cu(0x108)
-        expected_line = f"OpControlBarrier {c2} {c2} {c108}"
+        c948 = g.cu(0x948)
+        expected_line = f"OpControlBarrier {c2} {c2} {c948}"
         self.assertIn(expected_line, emitted)
 
     def test_pixel_stage_rejects_s_barrier(self):

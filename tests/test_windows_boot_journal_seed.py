@@ -128,9 +128,11 @@ class BootJournalSeedTest(unittest.TestCase):
         self.assertEqual(os.path.normcase(lines.get(SEED, "")), os.path.normcase(str(self.runtime / "pipeline_cache.d")))
 
     def test_no_seed_for_a_relative_cache_folder(self):
-        # The runtime resolves it against its own working folder, which this script cannot check.
         (self.runtime / "pipeline_cache.d").mkdir()
-        self.assertNotIn(SEED, self.env_lines("LEONIDA_PIPELINE_CACHE_DIR=relative\\cache"))
+        lines = self.env_lines("LEONIDA_PIPELINE_CACHE_DIR=relative\\cache", command_in=str(self.tmp))
+        self.assertNotIn(SEED, lines)
+        self.assertEqual(os.path.normcase(lines["LEONIDA_PIPELINE_CACHE_DIR"]),
+                         os.path.normcase(str(self.tmp / "relative" / "cache")))
 
     def test_a_long_path_prefix_names_the_same_folder(self):
         (self.runtime / "pipeline_cache.d").mkdir()

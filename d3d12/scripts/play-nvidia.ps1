@@ -23,6 +23,11 @@
 # -NoFrameGen      no DLSS frame generation (Smooth Motion instead, if the NVIDIA App has it on for leonida_sm.exe)
 # -MotionBlur      the title's own motion blur, left out by default: it blurs by the movement of one frame, so at
 #                  this port's frame rate its smears are twice as long as at 30 and break into blocks on camera turns
+# -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
+#                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
+#                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
+#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+# -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -49,6 +54,8 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
+# -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
+#                  instead of the built-in key caps
 # -DryRun          prints the settings this start would run with (after the F1 menu's saved ones) and stops: nothing
 #                  is built or started
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -65,6 +72,8 @@ param(
     [ValidateRange(2, 6)][int]$FrameGen,
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
+    [switch]$FsrFrameGen,
+    [string]$FidelityFxDir,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -75,6 +84,7 @@ param(
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
+    [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
     [switch]$DryRun
 )
@@ -142,6 +152,11 @@ $settings = @{
     # (2026-11-28), in turns of 4 s against 1: standing -2.15 ms a frame (+-0.39, of 60 to 82; 2: -3.77), walking
     # -1.6 (+-1.6); 900 to 1,000 batch passes a frame against 1,150. No sea fault found in 1,116 recorded frames.
     LEONIDA_INDIRECT_BATCH = '4'; LEONIDA_MAP_THREADS = '1'; LEONIDA_TITLE_PRIORITIES = '0'
+    # Leonida: renderer port #6, the guards' lock shared by the title's write faults, a block's claim for what
+    # changes it (watch.rs). The title's threads waited 76 ms a frame in all for that lock, 337 times, the submitting
+    # thread and the heap sync holding it (run d43, timeline d46). In turns of 4 s standing (runs d50, 147 phases):
+    # the frame's median -0.47 +-0.18 ms, the submitting thread -0.58 +-0.11; the card 0.52 busier, as it is fed sooner.
+    LEONIDA_PORT_GUARD = '1'
     # Leonida: the card is not kept awake between submissions (it was '1': a small compute loop that keeps the
     # card's clocks up while it stands idle between submissions, host\awake.rs). Switched in turns of 4 s (LEONIDA_AB)
     # from one save, Series X, RTX 4060 Ti, Ryzen 5 7600X (2026-11-28), the frame with the loop against without:
@@ -187,12 +202,71 @@ $settings = @{
     # half of the lights). Two recorded tours of one build from the same save, these approximate against paired
     # (runs d33, d34): in sunlight the player's cap, light grey with a dark brim, came out black as if in shadow in
     # the approximate form, and lit in the paired one; indoors both were alike.
-    LEONIDA_PAIRED_FOR = 'be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc'
+    # And the other 22 the chain gave an approximate form (docs/findings.md, "Forms of ..."): what shades where no ray
+    # hit and the irradiance cache, the shader bins, the shadow tiles' classification and screen-space rays, the
+    # volumetrics' resolve, the gathers and mip scans, the projected decals' vectorized resolve and the fire's. Timing
+    # runs of one build, these 11 against all 33 (run d39): the frames alike, the named programs' card time 2.31 ms a
+    # frame against 1.98 (CS_ProjDecalResolve_Vectorized c4183d3cbee28e8e 0.46 against 0.07); no removed device; and a
+    # recorded tour each way (runs d37, d38) with nothing broken in either.
+    # And the decal heap's relocations with the five programs that move its blocks (voidopcode/vilocity add4873):
+    # CS_DefragHeap_ComputeRelocations 02384a60fda6f2d0, dropped every frame before (two console waves that meet only
+    # at barriers each passes once), and CS_RelocateVfxStartIndexLocation 339d476c267c03c7, its Alt 39998898c90889b2,
+    # CS_DefragHeap_Defrag c042a10ed3428758, _RelocateAllocations c85cb6bc1cd8e2ad and _PostDefrag c80d02ddc38ef279,
+    # which copy overlapping blocks of 1 KB a pass: in 32-lane halves one half stored over what the other had not read
+    # yet (white blotches there). Named, they take the paired form before their own translation.
+    # And two particle programs dropped in every run since the first (5e3dd99e0f067aee, 57f1b81de55c2842: one console
+    # wave whose lane branches hold LDS reads and writes, which no other form takes): the paired form takes them since
+    # it lowers ds_write2st64_b32 and the atomics with the old value back (60 and 71 branches taken wave-wide).
+    # And the other three model emitters of the same kind (particles from a character's body; voidopcode/vilocity
+    # 324fe01 and 4244b51, issue 17, GPL-3.0): GpuParticleEmit CS_Emit_Dynamic_Model_Skinned ae0deeafe219c15c,
+    # _AttachMesh 407eca669212d400 and CS_Emit_Dynamic_Model 18d957e62926ed3e. Translated alone here (leonida
+    # translate --warm, a host of 32-lane waves) none of the three translates as it is (an LDS read and write in one
+    # lane-branch region of a 64-thread group) and all three do paired (41 and 69 branches taken wave-wide).
+    LEONIDA_PAIRED_FOR = 'ae0deeafe219c15c,407eca669212d400,18d957e62926ed3e,5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
+    # Leonida: asks for memory outside buffers remembered per thread (shadow.rs quick_windows). Series X, RX 6800,
+    # two sessions played from a new game (2026-11-29, runs ab-02 and ab-03, LEONIDA_AB in turns of 4 s, 222 and 215
+    # world phases): the frame -2.4 ms (+-1.5) and -0.9 ms (+-1.0) median, -2.0 (+-1.7) and -2.5 (+-1.4) mean, of 61-68.
+    # (LEONIDA_AHEAD_SPLIT, the list ahead of each frame recorded by two threads, cut the submitting thread's wait for
+    # it 7.6 -> 4.7 ms but not the frame: -1.6 (+-1.3) and +0.8 (+-1.1) ms median in the same runs. Left off.)
+    LEONIDA_QUICK_FIND_WINDOWS = '1'
+    # Leonida: renderer port 2 (port_descriptors.rs): the title's descriptor stores tell which slots they wrote, in
+    # place of a look at every slot of every changed heap page. Series X, RX 6800, the boat mission from a new game
+    # (2026-11-29, run ab-04, LEONIDA_AB in turns of 4 s, 106 world phases): the frame -3.4 ms (+-1.4) median, -3.9
+    # (+-1.7) mean, -6.0 (+-3.3) p90, of 63-69. Its fallback made 7,528 view records no store told of (about one a
+    # frame; writers outside the title's image), the player saw no flicker and no black textures.
+    LEONIDA_PORT_DESCRIPTORS = '1'
+    # Leonida: a title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it
+    # touches (host.rs title_written_at), not all of them. Series X, RX 6800, from a new game (2026-11-29, run ab-06,
+    # LEONIDA_AB in turns of 4 s, 185 world phases): the frame -2.2 ms (+-1.0) median, -2.5 (+-1.2) mean, -3.4 (+-2.4)
+    # p90, of 59-62; about 13 scoped forgettings a frame kept ~1,600 copies, none fell back to forgetting all.
+    # (In the same run LEONIDA_REFRESH_NEXT, the next submission's front spans refreshed early by helpers, found
+    # ~24 spans and no bytes to copy and cost +1.2 ms (+-0.7); LEONIDA_WIDE_SPIN=30 -0.6 (+-1.8). Both left off.)
+    LEONIDA_COPY_SCOPED = '1'
+    # Leonida: the list ahead of each frame recorded by two threads (above: left off on the RX 6800). Series X, RTX
+    # 4060 Ti, Ryzen 5 7600X, standing (2026-11-30, runs whab1 and whab2, LEONIDA_AB in turns of 4 s with three other
+    # helper switches, 77 world phases each): the frame -0.22 (+-0.29) and -0.73 (+-0.39) ms median, -0.65 (+-0.40) and
+    # -0.66 (+-0.46) mean. The wider views' and records' pools did nothing there, half the processors refreshing copies
+    # made the frame slower (+0.84 and +1.24 ms): left as they are.
+    LEONIDA_AHEAD_SPLIT = '1'
     # Leonida: the light stand-in stays on while the rays are off (below). Off, with every ray missing, shade went
     # black and the sky white (run n1, 453 frames); on, the same view is lit as on the console. What the title left
     # is kept up to 2 times the estimate (ambient.rs).
-    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'light'
+    # Device-removed data: the faulting address only. The breadcrumbs of 'light' kept the card 89% busy against 83%
+    # for 'faults' at the same frame time (runs d35, two pairs standing, frame generation on); 'light' is for a
+    # removed device that needs the command it stopped at.
+    LEONIDA_SHOW_AFTER = '1'; LEONIDA_AMBIENT = '0.8'; LEONIDA_AMBIENT_MOST = '2'; LEONIDA_D3D12_DRED = 'faults'
     LEONIDA_THIN = '1'; LEONIDA_JOIN_PARTS = '8'; LEONIDA_UPLOAD_AHEAD = '1'
+    # Leonida: six threads translate the title's lists, not eight (list\thin.rs). The eight stood idle 39 % of their
+    # time while the title's threads waited for a core on the frame's chain (3.2 ms a frame "woken, not running yet").
+    # Two of the eight parked by turns of 4 s (LEONIDA_THIN_PARK), standing at one save, Series X, 1440p, RTX 4060 Ti,
+    # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
+    # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
+    LEONIDA_THIN_THREADS = '6'
+    # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
+    # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
+    # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture
+    # late or wrong. '0' in -More: every texture hashed every turn, as before.
+    LEONIDA_TEXTURE_HASH_BACKOFF = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
     # Leonida: reflections no brighter than half the room's light (ambient.rs, after CS_UpdateHistory). Without rays
@@ -314,6 +388,7 @@ if ($Resolution -or $Lowest) {
 }
 if ($Dlss -and -not $dlssOn) { Write-Host "-Dlss ${Dlss}: no DLSS here (its files, or a build with it): the title's picture is not made by DLSS." }
 if ($FrameGen) { $settings.LEONIDA_FRAME_GEN = "$FrameGen" }
+if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Leonida: DLSS frame generation twice the frames shown by default on cards that make it (RTX 40 and 50) when its
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
@@ -443,6 +518,30 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
+    if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
+    if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $FidelityFxDir $_ }
+    if ($fsrFiles | Where-Object { -not (Test-Path $_) }) {
+        Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
+        Write-Host "in $FidelityFxDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } elseif ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
+        Write-Host 'Ray tracing is on: FSR 3 frame generation is left off (as DLSS frame generation is).'
+        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } else {
+        $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
+        if ($settings.LEONIDA_FRAME_GEN) {
+            Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
+            $settings.Remove('LEONIDA_FRAME_GEN')
+        }
+        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
+        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
+        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
+    }
+}
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
 # loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
@@ -466,16 +565,17 @@ if ($console -eq 'series-x') {
 }
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'NoPrecompile', 'Log', 'Capture') {
+foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -494,6 +594,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
 $extras = ''
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
+if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
@@ -520,6 +621,29 @@ Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyC
 $paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+# Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
+# pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), and this builds both into
+# target\ from the built-in key caps (or -PcGlyphs) over the title's own glyph movie, read from the copy's
+# data.rpf. Seconds, and only when one is missing or its tool changed; a movie of yours (anywhere the layer looks,
+# or LEONIDA_PC_GLYPHS / LEONIDA_PS_GLYPHS in -More) is left alone. Needs Python; without it the Xbox glyphs stay.
+$glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
+# python before py, and two minutes at most: where py is the Python install manager's alias, its first run waits for
+# an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
+# time, 2026-11-30); python, the same manager's, ran the tool.
+$python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ((Test-Path $glyphTool) -and $python) {
+    $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
+    if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
+    if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
+    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    try {
+        $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
+        if (-not $glyphRun.WaitForExit(120000)) {
+            & taskkill.exe /T /F /PID $glyphRun.Id 2>&1 | Out-Null
+            Write-Host 'Button prompts: not built (the tool had not finished after two minutes); the title shows its Xbox glyphs.'
+        }
+    } catch { Write-Host "Button prompts: not built ($_); the title shows its Xbox glyphs." }
+}
 # The title's own graphics settings (storage\settings\settings.xml in the data folder). It writes the file with its
 # console defaults whenever it exits by itself: ray-traced dynamic shadows on, two samples of screen-space
 # occlusion, motion blur, full detail and grass distances. -More @{LEONIDA_TITLE_GRAPHICS='performance'} writes the
@@ -610,8 +734,31 @@ if (-not $NoPrecompile) {
         $dxCache = Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'
         $dxBefore = @{}
         Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | ForEach-Object { $dxBefore[$_.Name] = $_.LastWriteTimeUtc }
-        & $leonida warm --used | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        # Leonida: the pipelines made before are not made again (warm-done.txt), so a driver cache emptied since (by
+        # hand, or a full one moved aside) left them all to be compiled in the game: a tour at 8.6 frames a second
+        # against 11, up to 480 ms a frame waiting for pipelines (runs d76, d96, 2026-11-29). The files the last
+        # precompile wrote are noted; if one of them is gone, every pipeline is made again.
+        # (The cache folder: the variable, else `cache_dir` of leonida.toml beside the layer, as the layer reads it.)
+        $cacheRoot = $env:LEONIDA_CACHE_DIR
+        if (-not $cacheRoot -and (Test-Path $toml) -and ((Get-Content $toml -Raw) -match "(?m)^\s*cache_dir\s*=\s*['""]([^'""]+)['""]")) {
+            $cacheRoot = $Matches[1] -replace '\\\\', '\'
+        }
+        $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
+        $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
+        $warmArgs = @('warm', '--used')
+        if ($dxNoted -and (Test-Path $dxNoted)) {
+            $gone = @(Get-Content $dxNoted | Where-Object { $_ -and -not (Test-Path (Join-Path $dxCache $_)) })
+            if ($gone.Count) {
+                Write-Host "  NVIDIA's shader cache for this game was emptied ($($gone -join ', ')): its pipelines are made again (minutes)."
+                $warmArgs += '--again'
+            }
+        }
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
             ForEach-Object { Write-Host "  $_" }
+        if ($dxNoted -and (Test-Path $pipelineDir)) {
+            $written = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } | ForEach-Object { $_.Name })
+            if ($written.Count) { $written | Set-Content -Path $dxNoted -Encoding ascii }
+        }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
                 $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
         if ($dxFull.Count) {

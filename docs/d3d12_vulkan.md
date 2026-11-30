@@ -889,7 +889,42 @@ The compute path, end to end:
   D3D-448); the compute bind point uses it.
 - **GPU address arena** (section 3.3, when the device has `bufferDeviceAddress`): one host-visible,
   device-addressable buffer, 256 MiB by default (`LEONIDA_ARENA_MB`, at most 4095 MiB, so every VA fits 32-bit
-  table pointers).
+  table pointers). `LEONIDA_ARENA_MB` bounds the address range; with sparse binding it is not memory.
+  - **Backing blocks** (`runtime/src/arena_backing.h`). Where the device has `sparseBinding`,
+    `sparseResidencyBuffer`, `residencyNonResidentStrict`, a sparse address space at least as large as the arena and
+    a queue with the sparse binding bit to spare (`pick_arena_bind_queue`: RADV's sparse-only family), the arena is a
+    sparse buffer and its memory comes in units bound in 2 MiB blocks: a block is bound when the first allocation
+    needs it, before the allocation is handed out, and unbound once its last allocation is released and the GPU has
+    passed the retire ticket of the release (`submitted_retire_ticket() + 1`, checked at the start of every
+    `ExecuteCommandLists` against `completed_retire_ticket()`), then its memory is freed. Binds go to that queue alone
+    and are waited for there, so a bind never sits behind a submission that waits for a fence the CPU signals later.
+  - **Only with signed V# offsets.** A driver can place a sparse buffer anywhere relative to ordinary ones: RADV
+    (Mesa 26.3.1, natively and under Wine) gives sparse buffers a range of their own 64 TiB above them
+    (0xffffc00100200000 against 0xffff800100010000), so with a sparse arena every buffer outside it (geometry copies,
+    title windows and shadows outside it, upload buffers) lies below heap_base, at a negative offset. A shader that
+    sign-extends a V#'s 48-bit base (docs/design.md, "Heap-relative buffer device addresses") reaches it, since RADV
+    hands out addresses from one 2^47 half of the 48-bit space, so any two lie within 2^47 of each other. One that
+    zero-extends does not. The device counts each loaded module's `vsharp_base_sign_extended` marker
+    (`VsharpBaseCensus`, `runtime/src/shader_library.h`) and logs
+    `V# bases: signed offsets from heap_base (N of N modules sign-extend)`. The arena is sparse only when every module
+    sign-extends (or `LEONIDA_IMPORT_BELOW_ARENA=1` says to read bases signed). With older modules it stays one
+    allocation and one line says why. `TitleBufferWindows::shader_reachable` checks every block made outside the
+    arena against the same range when it is made, and a block it refuses is logged with both addresses.
+    `d3d12_title_va_game_device` and `d3d12_geometry_views_game_device` run the title-memory tests on the device the
+    game makes (with the bind queue), so on RADV their windows and geometry copies are read through negative offsets.
+  - No allocation crosses a unit: one no larger than a block stays inside one block, a larger one takes whole blocks
+    of its own. So each allocation is one run of one mapping, and the CPU reaches an arena offset through
+    `DeviceState::arena_host()` (one table read; null, with a line, for a range without memory), or
+    `ArenaBacking::with_host()` for an offset the caller does not hold (value writes, `read_arena`). A D3D12 heap in the
+    arena lends its unit's memory to reserved resources' tiles at the heap's place in that unit.
+  - The block size is measured, not tuned: a world run had about 5,000 live arena allocations averaging 160 KiB
+    (790 MiB live, 990 MiB peak end, 4,095 MiB asked). 2 MiB is a multiple of the 64 KiB sparse page, keeps a 4 GiB
+    arena within the 4,096 memory objects some Windows drivers allow (2,048 at most, about 500 at that peak), and is
+    amdgpu's large page.
+  - Without those capabilities (llvmpipe: a 2 GiB sparse address space and one queue) one allocation backs the whole
+    arena, as before, through the same accessors. `arena_backing_test` (CPU) and `arena_sparse_gpu_test` (a real
+    device; skipped without sparse binding) check both. The arena's line at device release (and with a console
+    heap's log) reads `GPU address arena: bound N MiB now (peak P, U units of 2 MiB blocks, sparse)`.
   - It is also no larger than the device's `maxBufferSize` (Vulkan 1.3) and, counting the buffer's memory
     requirement, `maxMemoryAllocationSize` (Vulkan 1.1), whichever is smaller (`runtime/src/arena_size.h`). When a
     limit cuts the request, one log line names the limit and the size used. `arena_size_test` (CPU) checks the
@@ -1735,7 +1770,9 @@ The copies:
   cover (the title remaps its pool frames instead), and the tracker follows the pages.
   A tracker the window shared with a copy still live keeps its extent (a retirement never splits one). A window that
   cannot fit between the title's address reservations can use a separate mapped buffer. The buffer's device address
-  must fit as a positive 47-bit offset from the arena base. The same window cap and dirty-page refresh apply.
+  must lie within reach of a V# base from the arena base: a positive offset below 2^47, or, when every loaded shader
+  sign-extends the base, anywhere within 2^47 on either side (`TitleBufferWindows::shader_reachable`). The same
+  window cap and dirty-page refresh apply.
   `LEONIDA_STREAM_BUFFER_WINDOWS=0` requires the window to fit in the arena.
 - **What the GPU wrote goes back.** The same return copy serves slot-133 shadows (a buffer the driver would not
   import, a compute result the title reads again): the ranges are recorded through the alias of the buffer's pages and
@@ -2143,15 +2180,90 @@ The game can use D3D12 descriptors in three ways, and the layer must handle all 
    Missing console V# backing leaves a zero descriptor in the copy. Each V# half of a console resource heap's copy
    (the buffer V# and the UAV counter) has a record in host RAM of what it resolved to: the title's base and span,
    the device address its copy names, and whether it resolved or waits (`src/console_heap_slot_records.h`, written
-   only by `fix_console_slot`). Two indexes find the halves near a range, by base and by target, per power-of-two
-   span class and 64 KiB-or-larger granule. Releases (a backing, a title-window or geometry block), alias ranges
+   only by `fix_console_slot`). Two indexes, by base and by target, hold the halves by their exact range: halves
+   naming the same range share one group (with a resolved and a waiting list, each half's place in it kept, so a
+   half moves or goes in O(1)), and the groups are ordered by start per power-of-two class of their length. A change
+   visits exactly the halves whose range overlaps it; an addition visits the waiting halves whose range starts inside
+   it, since a V# resolves only through a backing, alias range, copy or title memory that holds its base (title memory
+   is told as the merged range that holds it); each half once per index in a submission, however many changes name
+   it. The groups compared to find them are those plus, for a removal, per class, the ones that start less than one
+   class length before it and end before it.
+   Releases (a backing, a title-window or geometry block), alias ranges
    removed or replaced (`TitleVaAliases` tells its listeners as it happens, `forget_copy` included) and additions
    (a backing, an alias range, title memory) go on an unbounded per-device list; at the next submission each heap
    fixes again exactly the slots whose records a change touches: a release or removal every half naming it, an
-   addition the waiting halves over it. Nothing walks the heap or reads the copy for this. A zeroed range, a slot
+   addition the waiting halves whose base it holds. Nothing walks the heap or reads the copy for this. A zeroed range, a slot
    the title rewrote and a heap destroyed drop their records. `console_heap_slot_records_test` checks that a release
-   of a buffer 10 of 60,010 slots name looks at those 10, and compares the copy with a full re-resolution through
-   random writes, releases, additions and alias changes.
+   of a buffer 10 of 60,010 slots name looks at those 10, that a 40-byte release among 300,000 slots packed into 74
+   blocks of 64 KiB looks at the 3 it overlaps, and compares the copy with a full re-resolution through random
+   writes, releases, additions and alias changes.
+   A title-written T# has a record too, under the exact base address it names (`bind_title_image` looks textures up
+   by that address, or by the other view of texture-pool memory): bound, or waiting for a texture there (no texture,
+   or one whose type, samples, mips, layers, image or views do not fit the T#), or waiting for room in its bindless
+   array. A texture registered, replaced or published at an address (`note_image_address`, a title texture's
+   placement, a streamed texture's image), or gone from it (`forget_image`, a placement removed), goes on the same
+   list, and the next submission fixes again exactly the T#s naming that address; freed bindless entries fix the
+   T#s waiting for room. Nothing looks at a waiting T# otherwise: before, a round robin tried the waiting slots again
+   for 500 µs a submission (`LEONIDA_CONSOLE_RETRY_US`), which in world runs took tens of submissions to come round
+   and counted every look as a T# "naming no texture" again. A texture that goes takes its T#s out of the descriptor
+   hash table at once (`forget_image_views_locked`), so a shader reading the slot gets the fallback; the slot then
+   waits for the next texture at the address, which a texture streamed out and back in needs. A V# half whose
+   geometry copy was refused for lack of room waits for room the same way: the slots are fixed again when geometry
+   copies are freed (`GeometryViews::free_generation`), not only when something is added over their base.
+   A T# with no texture at its address is counted by what the address is (`unbound T#s by reason` in the heap's log
+   line): title memory, a texture of the layer's own that is gone, an address whose low 32 bits are one of the
+   layer's texture addresses with other high bits (the texture there with the T#'s shape, with another, or gone),
+   or none of these. The heap's `slot records` line gives the T#s recorded, those waiting, the T# fixes that left
+   one waiting and the refills since the last line. `d3d12_tsharp_refill_test` samples, through the last of 60,001
+   waiting slots, a texture made after the T# was written, at the first submission after it appears. T#s are a third
+   index of the same kind, keyed by their address: a texture change visits exactly the T#s recorded for that address,
+   and the records waiting for room are kept in a list per kind, which a change saying room was made visits whole.
+   The title rebuilds T#s of the layer's textures from 32 bits: the unbound T#s of one world run named 0x7f0000021400
+   for the layer's 0x100021400, and 0x2ef600 for 0x1002ef600 (bits 32-39 clear, 0x7f or 0 in bits 40-47). Such an
+   address outside the title's memory names the layer's texture with the same low 32 bits (`tsharp_texture_key`,
+   while fewer than 2^24 texture addresses were handed out): `bind_title_image` looks it up there, and the T# waits
+   under that address, where the texture's creation is announced. Before, such T#s waited under the title's form,
+   which no arrival names, and the run showed no refill at all; `d3d12_tsharp_refill_test` writes both forms before
+   the texture exists and expects them bound at the first submission after it appears.
+   A V# the title rewrote whose range another half of the heap waits for is answered as that half was
+   (`ConsoleHeapSlotRecords::waiting_answer`), without walking the alias table, backings, geometry copies and title
+   memory again: a waiting record is fixed again by every change that could let it resolve, so while it waits its
+   answer stands. The changes noted since the submission's list was taken are applied to the heap first
+   (`sync_slot_changes`), and the submission's own changes before the rewritten slots, so an answer is never older
+   than a change that concerns it. In one world run 70% of the 2,100 rewritten V# halves a submission resolved to
+   nothing at about 9 µs each.
+   **A console resource heap read in place.** When the page mirror holds every page of the heap (a reservation xmem
+   placed in the mirror's range), there is no copy of the whole heap and no page tracker of its own. Its pages have
+   two homes. At the title's address (the mirror) the home is the title's bytes exactly, as for any page: the title
+   keeps plain data inline in its heap pages and points V#s at it (run 64w3: four words a compute program reads as
+   its sizes, `[512 256 1280 720]`), so a V# or a title pointer into those pages must read what the title wrote, and
+   GPU stores there are written back as for any page. At the table address, below 4 GiB of the arena (25,865 of
+   26,503 shaders keep 32 bits of a descriptor-table pointer), each page has a filtered copy of its own
+   (`TitleMirror::alias`: a second home per page, bound there in the same batches as the mirror's binds, so the one
+   wait orders a reader of either address), in a range of whole arena blocks with no arena memory behind it; the null
+   slots after the heap are that range's rest, unbound, which reads zero. The filter writes only that copy
+   (`filter_heap_page`), refilled when a 256-byte piece of the title's page changed (the upload's sums compare the
+   title's bytes with the title's) or write-back changed it. Each slot that changed since it was last filtered, or
+   that a change of the address space touched, is filtered: a V# half whose base lies in the arena, in the mirror
+   (named to it as any reader names title memory) or in a buffer of ours is kept as the title wrote it
+   (`reachable_as_written`); a half nothing holds is null whole, all four words (a shader reading it as a V# would
+   fault at heap_base + its base: the "resolved to nothing" classes of the heap's log line), never three of four; a
+   T# is kept as written and bound; words that decode as neither are null, as a shader taking them as a V# would
+   fault. The filter runs inside the mirror's fills, under its lock, so it takes no other lock of ours: a V# the mirror
+   does not hold reads null until the heap's refresh resolves it as a copied slot was, and a T# is bound there too,
+   its dword 6 in the copy then taking the bindless index word (`tsharp_index_word`, docs/design.md "Bindless index in
+   the T#"; 0, the fallback, from the filter until then and while the T# waits; the title's dword 6 stays in its
+   bytes), each result written into the copy unless the title rewrote the slot meanwhile (`finish_in_place`). Lock
+   order: `console_heap_mutex`, then the mirror's, then the change list's. Table pointers reach shaders in user SGPRs,
+   which the layer sets to the table address (`console_descriptor_table_va`) for every module; a table pointer a
+   shader loads from memory is the title's address and reads the title's bytes there: V#s as written (the mirror
+   holds what they name, or the read faults as on any unfiltered memory) and T#s without the index word, which a
+   module of the index-word contract reads as the fallback. A heap the mirror does not hold (a device without the
+   mirror, memory outside its range) is copied as before. `d3d12_heap_in_place_test` checks that the GPU reads the
+   filtered slots at the table address while the title's bytes never change, that a rewrite reaches the GPU at the
+   next refresh, that inline data reads exactly through a V# while the table reads it filtered, that a GPU store into
+   the heap goes back, and that the null slots read zero; `title_mirror_hooks_test` checks the alias without a GPU
+   and `vk_heap_alias_test` a second binding on a device.
    Console resource heap copies and shader-visible CBV/SRV/UAV heaps with at least 65,536 slots request
    64 MiB of zeroed padding after their last descriptor. `LEONIDA_HEAP_GUARD_MB` sets the padding in MiB
    (0 disables it). When arena space is tight, allocation can fall back to the heap alone. Only indices
@@ -2177,7 +2289,9 @@ The layer's descriptor model:
   which is the assumption to verify. If it uses an opaque format, the layer must translate at bind time.
 - At execution, for each bound table (or the whole bound heap when direct indexing is enabled), the layer walks
   the declared descriptor range with the heap's stride, parses each T#/S#, and ensures a bindless entry exists:
-  - image T# → `VkImageView` (format, view type, mip range, array layers) → bindless image index;
+  - image T# → `VkImageView` (format, view type, mip range, array layers) → bindless image index, which the layer
+    writes into dword 6 of the T# where shaders read it (the console heap copy's slot, or the layer's own heap), with
+    the arrays it is bound in (`docs/design.md`, "Bindless index in the T#"); the hash table keeps the key as written;
   - sampler S# → `VkSampler` (filter, address modes, LOD, compare, anisotropy) → bindless sampler index;
   - buffer V# / CBV → no Vulkan view; the descriptor already contains a console VA the shader dereferences.
 - **Buffer UAVs.** `CreateUnorderedAccessView` on a buffer writes a V# in the first 16 bytes of the slot (the rest of
@@ -3291,7 +3405,7 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
 
 | D3D12 / Xbox object | Vulkan / layer object | Notes |
 |---|---|---|
-| `ID3D12Device` … `ID3D12Device11` | one `Device` object with the public chain plus measured Xbox overrides | The shipped BVH builder names Device11; slots 1/15/18/19/27/38 matched desktop in prior art, slot 48 is called as `(desc, riid, out)` with `IID_ID3D12CommandQueue` (PC slot 48 is `OpenExistingHeapFromAddress`; the 32-byte desc is a PC `D3D12_COMMAND_QUEUE_DESC` plus four Xbox words, logged once, and the proxy takes the slot 8 path with the PC prefix and only `DISABLE_GPU_TIMEOUT` kept), slot 62 is called as `CreateComputePipelineState`, slot 76 is Xbox texture creation, and heap slots 9/10 return in RAX. Unknown Xbox IIDs/slots are logged and refused. |
+| `ID3D12Device` … `ID3D12Device11` | one `Device` object with the public chain plus measured Xbox overrides | The shipped BVH builder names Device11; slots 1/15/18/19/27/38 matched desktop in prior art, slot 48 is called as `(desc, riid, out)` with `IID_ID3D12CommandQueue` (PC slot 48 is `OpenExistingHeapFromAddress`; the 32-byte desc is a PC `D3D12_COMMAND_QUEUE_DESC` plus four Xbox words, logged once, and the proxy takes the slot 8 path with the PC prefix and only `DISABLE_GPU_TIMEOUT` kept), slot 62 is called at `0x14247FE66` as a create with `(desc, 0, 0, &riid, &out)` — five parameters with an explicit IID/out pair, where the PC method it forwards to, `CreateComputePipelineState`, takes three — and static Capstone disassembly over the executable's `.text` (following the device globals `0x148759D00` and `0x1475DF000`–`0x1475DF048` from renderer init `0x142478440`) finds no device call site for slot 76 (`+0x260`; none of the 57 indirect `call [reg+0x260]` sites in `.text` loads a device global); its only measured caller is the shipped FidelityFX upscaler, with the seven `CreateCommittedResource` arguments ([d3d12_command_objects.md](d3d12_command_objects.md) §3.5a), and heap slots 9/10 return in RAX. Unknown Xbox IIDs/slots are logged and refused. |
 | `ID3D12CommandQueue` | one leased `VkQueue` per live queue: direct queues on the graphics family, compute queues on an async-compute family and copy queues on a transfer-only (DMA) family when the GPU has them (`src/queue_families.h`), else graphics-family leases | Distinct Vulkan queues allow cross-queue waits and signals to make progress. With more than one family in use, buffers, images, the arena and staging are created `VK_SHARING_MODE_CONCURRENT` over those families, so no ownership transfers are needed. Barriers on copy and compute queues are narrowed to the stages their family has; render-target and depth clears are refused there (as in D3D12), and the D24/RGB96 copy conversions and bindless flushes stay off a transfer-only queue. Tested by `vk_queue_test`. `PresentX`, `SuspendX`, `ResumeX` are Xbox queue methods, not in the public vtable; public GDKX samples present only through them (§4.5). Call shapes known, slots **Open**. |
 | `ID3D12CommandAllocator` | IR arena + `VkCommandPool` | Reset only when the previous submission's fence is complete. |
 | `ID3D12GraphicsCommandList` … `8` | `CommandList` with IR | Replay at `ExecuteCommandLists`; bundles inlined. Supports render passes, mesh dispatch, enhanced barriers; records the GCL8 front/back stencil references (applied only once a pipeline path consumes them). `Draw` views are inlined and moved into the command stream (D3D-289), eliminating per-draw heap allocations. |
@@ -3663,7 +3777,10 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   the mips from there on are filled and only the descriptor keys of views that start there or later are published.
   The others stay on the fallback (`PendingImage::first_mip`) until a later fill has their mips. The image still has
   memory for every mip: `LEONIDA_TITLE_PARTIAL_MIPS_MB` (2048) limits the image memory of the textures filled in
-  part. Arrays, cubes and volumes are filled whole or not at all.
+  part. Arrays, cubes and volumes are filled whole or not at all. `LEONIDA_TITLE_STREAM_BUDGET_MB` (16 by default, `0`
+  for unlimited) bounds newly streamed unmapped texture uploads and partial-mip upgrades per `refresh_title_textures`
+  pass (deferring excess textures via `watch.touch` to the next submission while never deferring mapped video planes,
+  already-filled dynamic updates, or the first streamed texture of a pass).
 - Small optimal Vulkan images synthesized for slot-70 texture views share memory pages. Each slice meets the
   image's size, alignment and memory type requirements. The GPU retirement queue destroys the image before its
   slice can be reused. Large images, dedicated-only images, and failed pool allocations use individual memory
@@ -3679,11 +3796,15 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
 - Sampled title images can use device-local memory even when Vulkan host image copies require a
   host-visible memory type. The runtime queries the same image with and without host-transfer usage.
   When only the latter permits plain device-local backing, it detiles the complete image into a reusable
-  staging buffer and transfers all its mips and layers together. Linear slot-133 placements retain host
-  copies. On a device without `VK_EXT_host_image_copy` every colour title image, linear placements too, takes the
-  staged upload: the refresh before a submission has no other way to fill one, and without it the title's textures
-  stayed zero (a flat green intro movie). An allocation failure retries the original host-copyable image.
-  `LEONIDA_TITLE_IMAGE_STAGING=0`
+  staging buffer and transfers all its mips and layers together. Linear slot-133 placements use host
+  copies when the image supports them.
+  A CPU-visible, single-sampled colour title image that needs no format conversion uses the staged upload
+  if the device, format or image usage lacks host-transfer support, or if the host-transfer image has no
+  compatible memory type. The runtime logs that last case once per Vulkan format. A GTX 1050 Ti on
+  NVIDIA 582.66 reported it for R8_UNORM, R8G8B8A8_UNORM and BC1_RGBA_UNORM_BLOCK.
+  [GTX 1050 Ti test results](https://github.com/ubiquitarianism/leonida/pull/1894#issuecomment-7174515492)
+  When both placements are available, an allocation failure on the staged path retries the original
+  host-copyable image. `LEONIDA_TITLE_IMAGE_STAGING=0`
   restores the original placement policy. With `LEONIDA_MEM_PROBE`, each title image class logs its
   Vulkan memory type mask, mask without host transfer, and selected type.
 - `WriteToSubresource`/`ReadFromSubresource` (implemented in `d3d12_vulkan_device.cpp`) complete before they
@@ -3705,7 +3826,8 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   the host refuses and the layer copies on purpose.
   - A driver can report `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT` for a format, create the image with
     host-transfer usage, and then give it no memory type (`memoryTypeBits = 0`). This was measured on a GTX 1050 Ti
-    with NVIDIA 582.78, and the validation layer of Vulkan SDK 1.4.363 reports nothing. Such a texture is made again
+    with NVIDIA 582.78 and again with 582.66 on Windows 10 (#1364), where the same image without host-transfer usage
+    takes device-local memory; the validation layer of Vulkan SDK 1.4.363 reports nothing. Such a texture is made again
     without host-transfer usage before it is bound, and takes the staging path. `d3d12_vulkan_device_test` and
     `d3d12_subresource_copy_test` force this branch on any GPU with `VulkanDeviceInfo::force_host_transfer_retry`
     (their third CPU-copy path; the second compares it with the host runtime).
@@ -3906,13 +4028,52 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   and 2^32 in alpha match WARP). `d3d12_clear_test` compares full and rectangular D3D12 readbacks with WARP across
   UNORM, SNORM, FLOAT, all 15 exposed UINT/SINT render targets (11 value vectors, including 8-/16-/10-/2-bit range
   boundaries) and depth/stencil; `clear_color_test` checks both replay paths for 19 integer formats without a GPU,
-  including unchanged float values. SRGB clears are omitted from the comparison: the
-  linear→sRGB encoding rounds differently at the `.5` boundary on WARP vs Vulkan (a 1-ulp driver difference).
+  including unchanged float values. SRGB clears are omitted from that comparison; `d3d12_clear_formats_test`
+  compares them (next item).
   **Open:** on NVIDIA RTX 5080 (driver 616.56) clears that land exactly on a `.5` UNORM/SNORM step round down where
   WARP rounds up: `R8G8B8A8_UNORM`/`SNORM` 0.5 store `7f`/`3f` vs WARP `80`/`40`, and a `D16_UNORM` 0.5 depth clear
   stores `0x7fff` vs WARP `0x8000` (all on `main` before this change; same 1-ulp class as SRGB, not addressed here).
   `D32_FLOAT` and `D32_FLOAT_S8X24_UINT` match WARP.
   This does not add typed-view reinterpretation of typeless resources.
+- **sRGB RTV clears (D3D-CLEAR-SRGB-ENCODE):** `ClearRenderTargetView` through an `R8G8B8A8_UNORM_SRGB` or
+  `B8G8R8A8_UNORM_SRGB` view encodes the colour channels in the layer and hands Vulkan the linear value of the
+  resulting code (`srgb8_from_linear` and `srgb8_linear` in `vulkan_replay.h`); alpha is linear and rounds like
+  UNORM. Before, the linear float went to `vkCmdClearColorImage` or `vkCmdClearAttachments` as it was and the GPU
+  encoded it, so the stored byte depended on the GPU: 0.5 was `bb` on an Intel Iris Xe and `bc` on WARP and an
+  NVIDIA RTX 4060. **Measured** (Windows 11 build 26100, WARP 10.0.26100.5074, Iris Xe with Intel 32.0.101.7092, RTX
+  4060 Laptop with NVIDIA 616.92; a scratch program cleared 256-slice sRGB targets through the layer and through
+  WARP, a whole view and a rectangle each, and bisected over float bit patterns):
+  - No driver is wrong. D3D permits FLOAT → SRGB a tolerance of 0.6 of a step (Direct3D 11.3 functional
+    specification, 3.2.3.8), and each implementation puts the 255 steps between two codes somewhere else: measured
+    against the halfway point of the ideal curve, the Iris Xe's sit between 0.18 of a code below and 0.33 above, the
+    RTX 4060's within 0.10 and WARP's between 0.29 below and 0.34 above. On each GPU both Vulkan commands have the
+    same 255 steps. Of 60 000 random values (half uniform in 0..1, half log-uniform from 1e-6) the Iris Xe stored
+    another byte than WARP for 6 649 and the RTX 4060 for 3 648, never more than one code away.
+  - WARP takes the value to 12 bits first and encodes that: `j = floor(x * 4095 + 0.5)` with the product rounded to
+    single precision, then the nearest code of the IEC 61966-2-1 curve at `j / 4095`. The 255 floats at which WARP's
+    byte changes are the 255 this rule gives (with the product in exact arithmetic only 188 are: `0x3f018018` times
+    4095 is 2071.4999986, which a float rounds to 2071.5), and WARP agrees with it on 84 582 further values: every
+    12-bit value, five floats around each of the 4 095 places between two of them, the 60 000 random ones, 0, 1,
+    values outside 0..1, NaN and both infinities. It is not the nearest code of the ideal curve for 2 852 of the
+    60 000 (0.0004 is 2, the curve gives 1.32).
+  - WARP and both GPUs store the linear value of a code as that code, for all 256 codes and with both commands. That
+    value is the one farthest from any implementation's steps, so it is what the layer hands over; a GPU whose
+    encoding is more than half a code off at one of these values would still differ.
+  - Each GPU's own D3D12 driver stores what its Vulkan driver stores (the same byte for 84 582 of 84 582 values, on
+    both GPUs): the encoding is the hardware's. So the layer used to store the bytes of the D3D12 driver of the GPU it
+    ran on, and now stores WARP's on every GPU, which differ from the Intel driver's for those 6 649 of 60 000 values
+    and from the NVIDIA driver's for 3 648. That is the choice made before for the ties of UNORM clears and for D24:
+    the layer converts, WARP is the reference, and a host driver that does otherwise is a host quirk.
+
+  `clear_color_test` (no GPU) pins 38 values to the bytes WARP stored, checks that every code encodes to itself and
+  that the result is the same under each floating-point rounding mode. `d3d12_clear_formats_test` clears both formats
+  to the UNORM colours, the value of every code and the value halfway between every two codes (176 colours each, as
+  a whole view and as a rectangle): against WARP, 178 of the 352 cases differed on the Iris Xe and 170 on the RTX
+  4060 before, none after (the five UNORM colours alone differed in 10 of 10 cases on the Iris Xe and in none on the
+  RTX 4060). `d3d12_state_sweep_test` compares with the D3D12 driver of the same adapter and cleared its sRGB targets
+  to 0.2, 0.4 and 0.6, of which the first two are codes 124 and 170 on WARP and 123 and 169 on the Iris Xe; it now
+  clears them to the values of codes 124, 170 and 203, so its eight sRGB cases compare the blending whichever way
+  the host encodes. A draw into an sRGB target is still encoded by the GPU.
 - **Depth clears.** Microsoft documents a `[0, 1]` clamp. On Windows 11 build 26100, both WARP and native D3D12 on
   an RTX 5070 Ti (610.74) preserved finite out-of-range `D32_FLOAT` values and quiet NaN in full and rectangle
   clears. Replay preserves those values when the Vulkan device has enabled `VK_EXT_depth_range_unrestricted`.
@@ -4922,13 +5083,13 @@ to be recovered from call sites (or the NDA GDK headers, if a developer has acce
 | No ESRAM | Xbox Series X\|S uses unified GDDR6; ESRAM was Xbox One | Do not implement ESRAM-era APIs. The `d3d12_xs.cpp` comment about "ESRAM-era extensions" should be read as Xbox One, not Series. |
 | Binning | The GDK topic index names Xbox binning modes (NDA content) | Should be a no-op if the game uses it only as an optimisation: it changes how a render pass uses on-chip memory, not the result. Log and ignore for the first boot; revisit for performance. **Open** whether the game relies on binning for correctness. |
 | DCC / texture compatibility | Public release note for `D3D12XBOX_RESOURCE_FLAG_FORCE_TEXTURE_COMPATIBILITY` | Let Vulkan choose compression; fail if the game aliases/reads raw compressed data. |
-| PresentX / present planes / frame events | Public GDK samples (MIT/zlib), §4.5 | Likely the only present path of a GDKX title. Presenter + vblank-timed frame events; 1-2 planes composed into the Vulkan swapchain (placement, filter, alpha overlay, HDR10 conversions). Call shapes known; slots/layouts **Open**. |
-| Device slots 48/73/78/79/80 | Public HLE `Freminet`/`ScarlettX` (third-party, not Microsoft documentation) | `d3d12_xs_device.cpp` routes `CreateCommandQueueX` (48), `CreateCommandListX` (73), `SetFrameIntervalX` (78), `ScheduleFrameEventX` (79) and `WaitFrameEventX` (80) before it indexes the PC vtable. Queue and list creation use the existing create paths. The frame-event calls are a per-device token counter: `WaitFrameEventX` returns at once with a fresh non-zero token, because there is no vblank source before a presenter exists. The five indices can be moved with `LEONIDA_XS_QUEUE_X_SLOT`, `LEONIDA_XS_LIST_X_SLOT`, `LEONIDA_XS_FRAME_INTERVAL_SLOT`, `LEONIDA_XS_SCHEDULE_EVENT_SLOT` and `LEONIDA_XS_WAIT_EVENT_SLOT` (3..127; a value that names a slot the proxy already handles keeps that slot's handler); a trace that disagrees wins. |
+| PresentX / present planes / frame events | Public GDK samples (MIT/zlib), §4.5; the device calls are measured (§7.1) | Likely the only present path of a GDKX title. Presenter + vblank-timed frame events; 1-2 planes composed into the Vulkan swapchain (placement, filter, alpha overlay, HDR10 conversions). Call shapes known; the four frame-call slots are **Measured** called, on one device pointer; plane/parameter layouts **Open**. |
+| Device slots 48/73/78/79/80 | Public HLE `Freminet`/`ScarlettX` (third-party, not Microsoft documentation); 78-80 **Measured** in the executable at the documented arities (§7.1) | `d3d12_xs_device.cpp` routes `CreateCommandQueueX` (48), `CreateCommandListX` (73), `SetFrameIntervalX` (78), `ScheduleFrameEventX` (79) and `WaitFrameEventX` (80) before it indexes the PC vtable. Queue and list creation use the existing create paths. The frame-event calls are a per-device token counter: `WaitFrameEventX` returns at once with a fresh non-zero token, because there is no vblank source before a presenter exists. The five indices can be moved with `LEONIDA_XS_QUEUE_X_SLOT`, `LEONIDA_XS_LIST_X_SLOT`, `LEONIDA_XS_FRAME_INTERVAL_SLOT`, `LEONIDA_XS_SCHEDULE_EVENT_SLOT` and `LEONIDA_XS_WAIT_EVENT_SLOT` (3..127; a value that names a slot the proxy already handles keeps that slot's handler); a trace that disagrees wins. |
 | Indirect argument type 105 | The retail title's startup creates five one-argument command signatures (device slot 41) with no root signature; one has type 105 and a 12-byte stride. Its two `ExecuteIndirect` sites, read statically, set the compute state first, as the `DISPATCH` sites do, and pass one command from the same argument buffer, on a second command list | `d3d12_xs_device.cpp` creates it as `DISPATCH` (`D3D12_DISPATCH_ARGUMENTS`). What the console does differently for it is **Open**. |
 | Device slot 61 | The retail title's boot under `gta6rt --run` (stop 20 of the RT-5 measurements in #6910): called as `(desc, dest handle)` once per sampler | `d3d12_xs_device.cpp` routes it to the PC `CreateSampler` (slot 22) with the description's PC `D3D12_SAMPLER_DESC` prefix, for a caller in an image the guest loader mapped; the PC slot 61 is `CreateMetaCommand`, which any other caller (a host test driving the device through the proxy) still gets. The layout of the description beyond the PC fields is **Open**. |
 | Device slot 74 | The retail title's boot under `gta6rt --run`: called as `(pointer, u32, pointer)` | **Stand-in.** `d3d12_xs_device.cpp` answers `S_OK` and does nothing, for a caller in an image the guest loader mapped; the PC slot 74 is `ShaderCacheControl`, which the call does not fit and which any other caller still gets. What the console method is, and what it should do, is **Open**. |
 | Command-allocator slot 9 | The retail title's boot under `gta6rt --run`: called past the 9-slot PC allocator, as `(function pointer, context, ...)`; `SetAllocatorCallbackX` is the name the commit that added it uses | **Stand-in.** The allocator proxy records the callback and its context (`allocator_proxy_callback`, `allocator_proxy_callback_context`) and answers `S_OK`. **Nothing calls the callback**: the Vulkan layer backs command buffers itself. Whether the title depends on being called back is **Open**. |
-| Device slot 81, queue `PresentX`/`SuspendX`/`ResumeX` | XCL (GPL-2.0-only, third-party): `GetFrameStatisticsX` at device slot 81, `PresentX` at queue slot 30 (older runtime layout) or 32 (newer); `SuspendX`/`ResumeX` slots unmeasured | `set_presentation_handler` forwards 78-81 and the queue routes to a presenter (`attach_xbox_presentation`). Without one, slot 81 answers `S_OK` with a zero count (no statistics yet; the answer the retail boot through the story load was measured with, where the public samples' "not available yet" is `S_FALSE`; a null count, or a count above zero with no array, is `E_POINTER`); `PresentX` goes to the presentation the device proxy builds itself on the first call (`queue_present_x`: in the title's window or one of the runtime's, `LEONIDA_PRESENT_WINDOW`), which takes its frame tokens from the same source as the device's `WaitFrameEventX`; every other queue slot past the PC table answers `S_OK` and does nothing, except slot 31 (next row). `PresentX` is slot 30 on a queue in the older layout and slot 32 on a queue detected as the newer one (a fence reaching slot 16 or 17, or `SignalX` at 25), never both: in the newer layout slot 30 is another method. Slot 81 moves with `LEONIDA_XS_FRAME_STATISTICS_SLOT` (3..127); `LEONIDA_XS_PRESENT_X_SLOT` pins `PresentX` to one slot whatever the layout; `SuspendX` and `ResumeX` are routed only when `LEONIDA_XS_SUSPEND_X_SLOT` / `LEONIDA_XS_RESUME_X_SLOT` are set (queue slots 19..127; two routes on one slot are refused with a log). |
+| Device slot 81, queue `PresentX`/`SuspendX`/`ResumeX` | XCL (GPL-2.0-only, third-party): `GetFrameStatisticsX` at device slot 81, `PresentX` at queue slot 30 (older runtime layout) or 32 (newer); `SuspendX`/`ResumeX` slots unmeasured; slot 81 **Measured** called (§7.1) | `set_presentation_handler` forwards 78-81 and the queue routes to a presenter (`attach_xbox_presentation`). Without one, slot 81 answers `S_OK` with a zero count (no statistics yet; the answer the retail boot through the story load was measured with, where the public samples' "not available yet" is `S_FALSE`; a null count, or a count above zero with no array, is `E_POINTER`); `PresentX` goes to the presentation the device proxy builds itself on the first call (`queue_present_x`: in the title's window or one of the runtime's, `LEONIDA_PRESENT_WINDOW`), which takes its frame tokens from the same source as the device's `WaitFrameEventX`; every other queue slot past the PC table answers `S_OK` and does nothing, except slot 31 (next row). `PresentX` is slot 30 on a queue in the older layout and slot 32 on a queue detected as the newer one (a fence reaching slot 16 or 17, or `SignalX` at 25), never both: in the newer layout slot 30 is another method. Slot 81 moves with `LEONIDA_XS_FRAME_STATISTICS_SLOT` (3..127); `LEONIDA_XS_PRESENT_X_SLOT` pins `PresentX` to one slot whatever the layout; `SuspendX` and `ResumeX` are routed only when `LEONIDA_XS_SUSPEND_X_SLOT` / `LEONIDA_XS_RESUME_X_SLOT` are set (queue slots 19..127; two routes on one slot are refused with a log). |
 | Queue slot 31, `CopyPageMappingsBatchX` | Arguments `(count, batches, pool, pool pages, flags)`, a 24-byte batch `{UINT64 destination; UINT32 range count; const range* ranges}` and a 12-byte range `{UINT32 kind, start, count}`: read statically from the retail executable's call site and the code that fills the batches (#968), corroborated by the same call shape in a public project's queue (VIctory, `copy_page_mappings`, where the newer layout puts it at 29), and the pool-size argument equalled the page count of the title's own `XMemAllocatePhysicalPages` call in a boot | Every range goes to xmem's `copy_page_mappings_fn` (`d3d12_xs_device.cpp`, `queue_copy_page_mappings`): kind 0 maps pool pages `start, start + 1, ...` at the destination, 1 maps pool page `start` at every destination page, 2 unmaps, 3 leaves the destination as it is; each range moves the destination on by `count` pages. A destination page gets a second view of the physical page mapped at its source page, and the same view at the paired CPU range when the destination is a GPU-only reservation (`title_gpu_views`), where the layer reads that memory. `S_OK` when every range was applied, `E_INVALIDARG` (logged once) for a range past the pool, an unknown kind or one xmem refuses; without xmem linked (tests of the proxy alone) the slot answers `S_OK` like the other console-only slots. Tested by `xmem_test` and `xs_proxy_mock_test`. **Known gap:** the mappings change when the call is made, not when the queue reaches the batch, as on the console; whether earlier queued work still reads a destination page then is not measured. |
 | VRS | Public `D3D12_SHADING_RATE` / `D3D12_AXIS_SHADING_RATE` | `VK_KHR_fragment_shading_rate`; `RSSetShadingRate`/image-based rate map to `vkCmdSetFragmentShadingRateKHR`. |
 | Mesh shader tier | Public `D3D12_MESH_SHADER_TIER` | `VK_EXT_mesh_shader`; the 9,282 translated mesh shaders make this a hard requirement for any content that uses them. |
@@ -5000,34 +5161,79 @@ when it cannot sample the submission lock for that long. A progress warning leav
 device state intact. The driver checkpoint and fault-info queries run after Vulkan reports device loss. This mode
 is off by default.
 
+Each fault address is also looked up in this process (RT-FAULT-ADDRESS-OWNER). On Windows, `VirtualQuery` of the
+same number gives the region's base, allocation base, state, protection and type. A GPU address isn't a CPU one,
+but a host import, a range of the title's memory and a raw CPU pointer that reached a shader all share the
+number. With `LEONIDA_ADDRESS_BINDINGS=1` as well, the device enables `VK_EXT_device_address_binding_report`, and
+a debug messenger records the GPU virtual address range of every buffer, image and allocation the driver binds
+and unbinds (`runtime/src/address_binding.h`). The fault report then lists, for each address:
+- the live objects that contain the address ("containing"), and those that only share its reported page, whose
+  size is the fault's `addressPrecision` ("on the page");
+- the live objects that end nearest below it and start nearest above it;
+- up to 16 recently unbound objects that held it, with their type, range, handle and the times they were bound
+  and unbound.
+
+"Nothing live or recently unbound there" means that no object of this device had that GPU address. On an
+RTX 5070 Ti the world-start loss of 1.0.2.1 reported write addresses far above every bound range, at about 50,000
+binds. The record keeps the last 16,384 unbinds and costs one map entry per live binding.
+
+There is one record per process. A second Vulkan instance in the same process (a second device) is refused a
+messenger, and its device doesn't enable the extension, so the two devices' GPU addresses aren't mixed. If
+`LEONIDA_ADDRESS_BINDINGS=1` is set but no messenger records the device, the fault report says that the bindings
+were not recorded, so this can't be mistaken for "nothing live or recently unbound there".
+
 Each dispatch line carries a `seq`: a number every recorded dispatch gets, across queues and submissions, in the
 order the submissions were recorded. The list keeps the last 64, so its numbers can have gaps where a submission
 recorded more than that.
 
 **AMD breadcrumbs.** NVIDIA's checkpoints say where a queue stopped; RADV has none. With `LEONIDA_DEVICE_MARKERS=1`
-as well, on a device with `VK_AMD_buffer_marker`, every numbered dispatch writes its `seq` into its queue's slot of
-one persistent buffer twice (`src/vulkan_device_markers.h`): at top of pipe before the dispatch (started) and at
-bottom of pipe after it (finished), with `vkCmdWriteBufferMarker2AMD` (or `vkCmdWriteBufferMarkerAMD` without
-synchronization2). A bottom-of-pipe write waits for all earlier work on the queue, so the finished value is the last
-dispatch before which everything had completed, and the queue's dispatches after it up to the started value are the
-ones the GPU began and did not finish. The oldest of them is the likely hang. The buffer is host-visible and
-coherent, in system memory where the device has such a type, so it can still be read after a device loss. The loss
-and stall reports then add lines like these (the shader names are made up):
+as well, on a device with `VK_AMD_buffer_marker`, every numbered dispatch and every draw writes its `seq` into its
+queue's slot of one persistent buffer twice (`src/vulkan_device_markers.h`): at top of pipe before the work
+(started) and at bottom of pipe after it (finished), with `vkCmdWriteBufferMarker2AMD` (or
+`vkCmdWriteBufferMarkerAMD` without synchronization2). Draws and dispatches share the numbering, so the 64-entry
+dispatch list has gaps where draws ran. A bottom-of-pipe write waits for all earlier work on the queue, so the
+finished value is the last item before which everything had completed, and the queue's items after it up to the
+started value are the ones the GPU began and did not finish. The oldest of them is the likely hang. The buffer is
+host-visible and coherent, in system memory where the device has such a type, so it can still be read after a device
+loss. The loss and stall reports then add lines like these (the shader names are made up):
 
 ```
 [rt] device-markers: AMD buffer markers, read after the device loss; best-effort: only what the GPU wrote before it stopped, and a reset may have lost the last writes
 [rt] device-markers: queue 0000000012345678 (compute) finished seq=1203 started seq=1205; started, not finished: 1204 1205
+[rt] device-markers:   finished: seq=1203 execute=88 queue=0000000012345678 (compute) list=0 command=16 shader=cs_example_b
 [rt] device-markers: likely hang: seq=1204 execute=88 queue=0000000012345678 (compute) list=0 command=17 shader=cs_example_a
-[rt] device-markers: queue 00000000123456a0 (direct) idle: finished seq=1199, nothing started after it; next submitted seq=1206 not started (waiting, or behind other work of the queue)
+[rt] device-markers:   in flight: seq=1205 execute=88 queue=0000000012345678 (compute) list=0 command=18 shader=cs_example_a
+[rt] device-markers: queue 00000000123456a0 (direct) finished seq=1199 started seq=1200; started, not finished: 1200
+[rt] device-markers:   finished: seq=1199 execute=89 queue=00000000123456a0 (direct) list=1 command=1 shader=cs_example_c
+[rt] device-markers: likely hang: seq=1200 execute=89 queue=00000000123456a0 (direct) list=1 command=7 draw=indexed count=3480 instances=1 pipeline=vs vs_example ps ps_example pass=draw 4 since command 2 (3 colours + depth, 1920x1080)
 [rt] device-fault: submitted dispatch seq=1204 execute=88 queue=0000000012345678 (compute) list=0 command=17 shader=cs_example_a groups=64,1,1 <- likely hang (device-markers)
 ```
 
-A separate history of the last 16,384 dispatches names the likely hang when it has already left the 64-entry list.
-An idle queue (finished equals started) is not called hung: if it still has dispatches submitted, it was waiting
-on a semaphore or stuck in work that is not a dispatch (a draw, a copy). The values are what the GPU wrote before
-it stopped; after a loss and a ring reset they may be stale, so read them as a pointer, not a proof. The cost with
-the switch on is two marker writes per dispatch (a command-processor write and an end-of-pipe event, no wait) plus
-one entry in the history; with it off nothing is recorded. Without the extension, or without
+A draw line gives its kind (`indexed`, `vertices`, `mesh`, with `-quads` for a quad list and `-indirect` or
+`-indirect-count` for arguments from a buffer) and counts (vertex or index count and instances, a mesh dispatch's
+`groups`, an indirect draw's `max` records and `stride`), its pipeline named as the `LEONIDA_GPU_PROFILE` lines name
+it (`gpu_profile::label`: each stage's tag and entry name, or `pso 0x...`), and its place among the draws of the list
+to the same targets: `pass=draw 4 since command 2` is the fourth draw to these targets since command 2. An idle queue
+gets a `not started:` line for its next submitted item. When `VK_EXT_device_fault` reports an address, a
+`device-fault: last started draw (device-markers):` line per queue follows the address lines, with `(not finished)`
+or `(finished)` and `<- likely hang` when it is the queue's likely hang.
+
+Granularity: a pair per draw, as per dispatch. The replay opens a rendering scope per draw, so the started write goes
+before the draw's helper passes (quad index expansion, indirect clamp; a hang there is named as the draw's) and the
+finished one after the scope ends, both outside a render pass instance. The extension allows them inside one too
+(`vk.xml`: `renderpass="both"`, and conditional rendering does not apply), which the legacy graphics ExecuteIndirect
+path, drawing in the caller's scope, uses; `vk_device_markers_test` writes a pair inside an open scope under
+validation. RADV (`radv_CmdWriteMarkerToMemoryAMD`) emits the cache flushes already pending, then a top-of-pipe write
+as one write-confirmed COPY_DATA (the command processor waits for that write only) and any other stage as one
+bottom-of-pipe EOP event (no wait): at most 24 dwords per draw, against the hundreds the draw's own scope and state
+take. A pair per run of one pipeline would be cheaper but could not name the draw, so it was not chosen.
+
+A separate history of the last 65,536 dispatches and draws (about 6 MiB) names the likely hang when it has already
+left the 64-entry list, and names every draw. An idle queue (finished equals started) is not called hung: if it
+still has work submitted, it was waiting on a semaphore or stuck in work that is neither (a copy, a barrier). The
+values are what the GPU wrote before it stopped; after a loss and a ring reset they may be stale, so read them as a
+pointer, not a proof. The cost with the switch on is two marker writes per dispatch and per draw plus one entry in
+the history; with it off nothing is recorded. Without the extension, or without
 `LEONIDA_DEVICE_FAULT`, the runtime logs one `device-markers: unavailable` line and runs as before.
 
 For a local pre-submit inspection, also set `LEONIDA_COMPUTE_INPUTS` to comma-separated shader name fragments and
@@ -5062,6 +5268,12 @@ store, load, mesh, geometry and BVH tests; this layer is the other half.
 | Code-embedded data | The whole FSSM blob is in the arena; `s_getpc_b64` becomes `code_base + next-instruction offset`. |
 
 ### 5.1 Descriptor hash table details
+
+Since the T# index word (`docs/design.md`, "Bindless index in the T#") the table serves only what the word does not
+reach: every S#, and the T#s a translated module cannot trace to a heap slot (1,062 of the 439,415 T# operands of
+the 1.0.2.1 corpus, in 108 modules). A T# loaded from a heap the layer writes carries its index and kind in dword 6
+and is never looked up. Every T# key is still inserted, as the title wrote it: a T# outside the heaps is found by
+those words.
 
 The exact layout the shader reads (from `tools/rdna2spirv.py`, `desc_lookup`):
 
@@ -5353,6 +5565,25 @@ folded into the table below with the measurement basis noted per row; nothing is
   is wrapped. The public chain is a usable base for those methods, not a guess.
 - The BVH builder receives the device and command lists from the caller; prior art runs it exactly that way.
 
+**Measured: the presentation slots 78, 79, 80 and 81 are called, on the device** (D3D12-PRESENT-SLOTS-MEASURED).
+All eight device sites load the one device pointer from the BSS global `0x148759D00` into `rcx` and call through
+`[[rcx] + offset]`; that is the same global the layer's known device calls use (e.g. `CreateCommittedResource`,
+slot 27, at `0x142481bce`), and many subsystems load it rip-relative, as they would a device singleton. The
+other `call [reg+offset]` sites at those offsets belong to other interfaces that share the PC slot numbers, so they are
+counted but not attributed. Arity and arguments are the register and stack words written before each site:
+
+| slot | offset | raw sites | device sites | receiver | arguments (registers, then stack) | what it is |
+|---:|---|---:|---:|---|---|---|
+| 78 | `0x270` | 31 | 1 | `[0x148759D00]` | `0x14247abd8`: `rdx`=0 (output), `r8d`=`edi` (latency word from the interval table indexed at `0x14247ab95`), `r9d`=2 or 3 (flags, same table), `[rsp+0x20]`=0 | `SetFrameIntervalX`, 4 arguments (output NULL, latency, flags, 0). Its function (`0x14247ab10`) has three callers on the frame-interval paths; the slot itself has one site. |
+| 79 | `0x278` | 40 | 3 | `[0x148759D00]` | `0x14247abfc`: `rdx`=0 (event), `r8d`=`edi` (offset), `r9d`=0 (reserved), `[rsp+0x20]`=0. `0x142478de4`: `rdx`=2, `r8`=0, `r9`=0, `[rsp+0x20]`=0. `0x1424900e3`: same as the previous site. | `ScheduleFrameEventX`, 4 arguments (event, offset, null, flags 0). Event 0 is `ORIGIN`; event 2 is unlabelled and only appears on the two later sites. |
+| 80 | `0x280` | 42 | 3 | `[0x148759D00]` | `0x142482405`: `rdx`=2 (event), `r8d`=`0xFFFFFFFF` (INFINITE), `r9`=0 (reserved), `[rsp+0x20]`=0 (flags), `[rsp+0x28]`=`&[rsp+0x68]` (token out). `0x142482448`: `rdx`=0, `r8d`=INFINITE, `r9`=0, `[rsp+0x20]`=2 (flags), `[rsp+0x28]`=`&global token`. `0x142484637`: `rdx`=0, `r8d`=INFINITE, `r9`=0, `[rsp+0x20]`=0, `[rsp+0x28]`=`&[rsp+0x30]`. | `WaitFrameEventX`, 5 arguments (event, INFINITE, null, flags, token out) — the per-frame wait, once at the top of the loop; event 0 with flag 2 on the path that arms the origin, event 2 on the other. |
+| 81 | `0x288` | 522 | 1 | `[0x148759D00]` | `0x142482710`: `rdx`=token (`[r9 + r8*8]`, the previous round's entry of a 4-slot ring), `r8d`=`0x11100` (type mask), `r9`=`&count` (`[rsp+0x2c]`, seeded with 6), `[rsp+0x20]`=`&[rsp+0x30]` (0x38-byte statistics array) | `GetFrameStatisticsX`, 4 arguments. After the call it walks the returned entries and matches type `0x10000` (`FRAME_INTERVAL`) and `0x1000` (`FRAME_EVENT`), exactly the documented shape. |
+
+The sites also confirm the order the samples use: interval, schedule, then a wait per frame; the statistics call reads
+a token that an earlier wait wrote. Flag 2 on the wait is the one XCL gives the "write the token even on timeout"
+meaning. `PresentX` itself is not in this set (it is a queue slot, §4.5); 78-81 are device slots beyond the public
+vtable order, as the prior art said.
+
 **Corrects.**
 
 - **Device creation.** `D3D12XboxCreateDevice` is the entry point. The 24-word params struct is only logged, so
@@ -5373,8 +5604,7 @@ folded into the table below with the measurement basis noted per row; nothing is
 
 **Narrows.**
 
-- Presentation slots and struct layouts (`PresentX` and plane parameters; call shapes are known from public samples, §4.5), command-list extensions, and queue/fence creation slots remain
-  unknown; the prior art explicitly stops before them.
+- Presentation slots 78-81 are now measured, with arity and receiver (above); the plane/parameter struct layouts, the queue `PresentX`/`SuspendX`/`ResumeX` slots (prior art only), command-list extensions, and queue/fence creation slots remain **Open**.
 - Descriptor start-handle ABI is known; descriptor bytes and heap increments are still **Open**. Slot 15 is
   forwarded unchanged, but the actual increment values were not measured.
 - Texture creation ABI and the `0x101` value are known; the tiled data layout, detile path and DCC remain
@@ -5426,11 +5656,11 @@ nothing is copied from their trees.
 | # | Question | How to resolve |
 |---|---|---|
 | 1 | The device entry point is now named `D3D12XboxCreateDevice(adapter, params, riid, out)`. What do its 24-word params and flag bits mean? | Public documentation and the executable's call sites. Log the words and accept any flag bits; do not treat a wrong params layout as fatal until the fields are understood. |
-| 2 | Which Xbox device/heap/queue/command-list slots differ? Prior art measured device slots 62 and 76 and descriptor-heap slots 9/10; slot 14 is the public `CreateDescriptorHeap`, with only the returned heap's start-handle return wrapped. **Partly measured** with the FSR DLL ([d3d12_command_objects.md §3.5a](d3d12_command_objects.md)): device slots 14, 15, 16, 18, 19, 27, 38, 62 and 76 at their expected shapes (24 in the code, not called), slot 67 a console-only pipeline call; command-list slots 14, 15, 25 and 26 at their PC positions, then shifted (+4 from `SetDescriptorHeaps` at 32, +2 at `ExecuteIndirect` at 61), with console-only methods at 85 and 141. The BVH builder's call sites add the rest of the +4 root group (37, 39, 43, 45) and console slots 71, 73, 80, 146 (the GCL7 `Barrier`) and 148 (an upload allocator whose pointer is also the GPU address) ([d3d12_command_objects.md §3.3, §3.3a](d3d12_command_objects.md)). A second, retail-title measurement adds console slots 83 (`CopyTextureRegion`), 84 (`CopyResource`), 26 (barriers), 127 (direct mesh dispatch — not the PC position, GCL6 slot 79), 59 (a second indirect/mesh dispatch path) and 96 (an async-compute budget call) (section 7). Presentation, queue and fence slots remain unknown. | Trace every `QueryInterface` and every method slot with per-slot hit counters. A wrong slot shows as an immediate crash or wrong argument; compare against the SDK vtable. |
+| 2 | Which Xbox device/heap/queue/command-list slots differ? Prior art measured device slots 62 and 76 and descriptor-heap slots 9/10; slot 14 is the public `CreateDescriptorHeap`, with only the returned heap's start-handle return wrapped. **Partly measured** with the FSR DLL ([d3d12_command_objects.md §3.5a](d3d12_command_objects.md)): device slots 14, 15, 16, 18, 19, 27, 38, 62 and 76 at their expected shapes (24 in the code, not called), slot 67 a console-only pipeline call; command-list slots 14, 15, 25 and 26 at their PC positions, then shifted (+4 from `SetDescriptorHeaps` at 32, +2 at `ExecuteIndirect` at 61), with console-only methods at 85 and 141. The BVH builder's call sites add the rest of the +4 root group (37, 39, 43, 45) and console slots 71, 73, 80, 146 (the GCL7 `Barrier`) and 148 (an upload allocator whose pointer is also the GPU address) ([d3d12_command_objects.md §3.3, §3.3a](d3d12_command_objects.md)). A second, retail-title measurement adds console slots 83 (`CopyTextureRegion`), 84 (`CopyResource`), 26 (barriers), 127 (direct mesh dispatch — not the PC position, GCL6 slot 79), 59 (a second indirect/mesh dispatch path) and 96 (an async-compute budget call) (section 7). Presentation slots 78-81 are measured ([§7.1](#71-what-this-confirms-corrects-and-narrows)); the rest of presentation, queue and fence slots remain unknown. | Trace every `QueryInterface` and every method slot with per-slot hit counters. A wrong slot shows as an immediate crash or wrong argument; compare against the SDK vtable. |
 | 3 | How does the console map a root signature to `s0..s31` (order, per-stage visibility, spills above 32 dwords, static samplers, direct-heap base)? | **Compute partly measured** by a sibling project's console-compiler output (section 7): parameters inline in user SGPRs from `s4` in root order while each fits whole; the first that does not fit, and all after it, go into a packed array addressed by a 40-bit pointer at `s[0:1]`; thread-group ids follow the user SGPRs. That matches this repo's CS census (lowest CS pointer SGPR `s4`). VS/PS/MS bases remain open. Static samplers: no sampling instruction was found reading one from a driver table (SHADER-735, section 3.5; 0.66% undetermined); which S# is a static sampler remains open. Dump the game's root-signature blobs with the host deserializer; mask the `0x03000000` flag byte on a copy first; match against the per-shader user-SGPR read sets. If a signature exceeds 32 dwords, reverse the spill pointer from the shader. |
 | 4 | Are Xbox descriptor bytes GFX10 T#/S#, and what are the heap increments? Does the game use `Create*View` or build descriptors itself? | Dump a shader-visible heap after the first `CreateShaderResourceView` and after the first draw; compare the bytes the shader loads with the T# parser. The start-handle return ABI is known (RAX). The game calls `GetDescriptorHandleIncrementSize` itself (ten device sites, all five heap types, section 3.4) and sizes heaps and handles from the answer; the numeric console values still need measuring, by hooking slot 15 and logging the answer. |
 | 5 | What is the buffer/descriptor/code VA range, and what arena capacity is needed? | Log every `GetGPUVirtualAddress` and every descriptor base; track the high-water mark. Choose a capacity; grow at a frame boundary if needed. |
-| 6 | Which swapchain/present path is used: DXGI, `PresentX`, or both? | **Partly answered from public samples (§4.5):** GDKX samples use `PresentX` + frame events and no DXGI swapchain (DXGI only for `IDXGIDevice1`→adapter→output). Hypothesis for the game, not observed: same. Still open: vtable slots, `D3D12XBOX_*` layouts, and whether the game also creates a swapchain. Check imports and the first present call. Implement the `PresentX` + frame-event presenter first; keep DXGI swapchain as fallback. |
+| 6 | Which swapchain/present path is used: DXGI, `PresentX`, or both? | **Answered for the device half (measured, §7.1):** the game calls the frame-event device slots 78-81 on its device pointer, the same path the GDKX samples use; those samples present with `PresentX` and no DXGI swapchain (DXGI only for `IDXGIDevice1`→adapter→output). Still open: the queue `PresentX` slot the game calls, `SuspendX`/`ResumeX`, the `D3D12XBOX_*` layouts, and whether it also creates a swapchain. Check imports and the first present call. Implement the `PresentX` + frame-event presenter first; keep DXGI swapchain as fallback. |
 | 7 | Does the game build acceleration structures through the standard D3D12 calls or through `XboxBvhBuilder`'s own compute path? | Log `BuildRaytracingAccelerationStructure`, `CopyRaytracingAccelerationStructure`, `Emit...PostbuildInfo`, and the builder's command-list method calls on the first RT frame. The builder's container carries a DXIL bitcode blob and a console `XBCH` record; the record is `FSSM` and all 52 programs pass `spirv-val` ([embedded_shaders.md](embedded_shaders.md)). If the builder path is used, translate the `XBCH` record rather than the bitcode. |
 | 8 | What are the layouts of `D3D12XBOX_XDXR_STREAM_DESC`, the batched build desc, and the offline statistics desc? | **Measured** from `XboxBvhBuilder.dll`'s reads ([xdxr.md](xdxr.md)): `BATCHED_DESC2` (`0x50`) and `XDXR_STREAM_DESC` (`0x10`) with every field's offset, and the stream records' offsets, types and defaults. Still open: the record names, and the offline statistics layout, which the DLL never writes (it rejects that postbuild type). |
 | 9 | Xbox texture creation is device slot 76 with layout `0x101` (tiled) or `0x1` (row-major). What is the tiled data layout, and does the game upload console-tiled or DCC data? | Trace slot 76, `CopyTextureRegion` and the resource descs. If the game uploads console-tiled data, add a detile step or a matching layout. |

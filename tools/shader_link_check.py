@@ -17,7 +17,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_mode import published_mode  # noqa: E402
 from report_paths import same_report_path  # noqa: E402
-from spirv_interface import (Address, Declaration, InterfaceError, NumericType,  # noqa: E402
+from spirv_interface import (Address, InterfaceError, NumericType,  # noqa: E402
                              StageInterface, reflect_module)
 
 
