@@ -14,7 +14,7 @@ mod bcpack_blocks;
 pub mod d3d12_bridge;
 pub mod dstorage;
 pub mod dstorage_abi;
-mod dstorage_queue;
+pub mod dstorage_queue;
 mod dstorage_worker;
 pub mod gameinput_abi;
 mod gameinput_com;
