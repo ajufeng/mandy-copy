@@ -307,17 +307,18 @@ pub fn hle_ffi_guard<R>(default: R, f: impl FnOnce() -> R) -> R {
 
 /// Converts a Win32/Xbox `PAGE_*` protection constant into [`vk_os_pal::PageProt`].
 ///
-/// Accepts `PAGE_NOCACHE` (`0x200`) and `PAGE_WRITECOMBINE` (`0x400`) cache-attribute modifiers
-/// (mutually exclusive and invalid with `PAGE_NOACCESS`), rejects `PAGE_GUARD` and unknown upper
-/// bits, and enforces strict **W^X** (`PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` are
-/// rejected unless `allow_rwx` is explicitly `true`).
+/// Accepts `PAGE_NOCACHE` (`0x200`), `PAGE_WRITECOMBINE` (`0x400`), and Xbox `PAGE_GRAPHICS_*`
+/// (`PAGE_GRAPHICS_MASK`) modifiers, rejects mutually exclusive cache bits, `PAGE_GUARD`, and
+/// unknown upper bits, and enforces strict **W^X** (`PAGE_EXECUTE_READWRITE` /
+/// `PAGE_EXECUTE_WRITECOPY` are rejected unless `allow_rwx` is explicitly `true`).
 #[inline]
 pub const fn win32_prot_to_pal_checked(protect: u32, allow_rwx: bool) -> Option<PageProt> {
-    let cache_mods = protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    let cpu_protect = protect & !PAGE_GRAPHICS_MASK;
+    let cache_mods = cpu_protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if cache_mods == (PAGE_NOCACHE | PAGE_WRITECOMBINE) {
         return None;
     }
-    let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    let base = cpu_protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if base == PAGE_NOACCESS && cache_mods != 0 {
         return None;
     }

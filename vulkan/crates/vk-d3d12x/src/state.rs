@@ -2,6 +2,7 @@
 //! descriptor table, page-pool registry, and lazy fence-completion watcher shared by
 //! `DeviceX` and all child COM objects.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -29,6 +30,19 @@ use crate::hooks::{
     CommandReplayHook, DescriptorHook, DescriptorUpdate, PipelineCreationHook,
     ResourceCreationHook,
 };
+
+/// Xbox GDK `XMEM_ALLOCATION_HOOKS` callback table exported by console titles as
+/// `__XMemAllocationHooks__`.
+///
+/// When installed on [`DeviceState`], internal D3D12 allocations (such as descriptor heap backing
+/// memory) route through these `extern "win64"` callbacks so title-managed unified addresses match
+/// what `GetCPUDescriptorHandleForHeapStart` / `GetGPUDescriptorHandleForHeapStart` return.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XMemAllocationHooksTable {
+    pub alloc: Option<unsafe extern "win64" fn(size: usize, attributes: u64) -> *mut c_void>,
+    pub free: Option<unsafe extern "win64" fn(ptr: *mut c_void, attributes: u64)>,
+}
 
 /// Default GPU timestamp frequency when no live Vulkan `timestampPeriod` is attached (100 MHz).
 pub const DEFAULT_TIMESTAMP_FREQUENCY_HZ: u64 = 100_000_000;
@@ -244,6 +258,9 @@ pub struct DeviceState {
     /// `+0x18` byte size). Defaults to `false` for 16-byte PC callers and enabled by live Xbox
     /// guest PE execution (`leonida-vk::native_exec`).
     pub console_extended_descriptor_heap: AtomicBool,
+    /// Pointer to a live guest/test [`XMemAllocationHooksTable`] (`__XMemAllocationHooks__`), or `0`
+    /// when unset. Cleared before guest PE unload via [`Self::clear_xmem_allocation_hooks`].
+    xmem_alloc_hooks_ptr: AtomicUsize,
     next_resource_id: AtomicU64,
     next_pso_id: AtomicU64,
     next_fence_id: AtomicU64,
@@ -293,6 +310,7 @@ impl DeviceState {
             owner_device_lock: Mutex::new(()),
             owner_device_raw: AtomicUsize::new(0),
             console_extended_descriptor_heap: AtomicBool::new(false),
+            xmem_alloc_hooks_ptr: AtomicUsize::new(0),
             next_resource_id: AtomicU64::new(1),
             next_pso_id: AtomicU64::new(1),
             next_fence_id: AtomicU64::new(1),
@@ -324,6 +342,58 @@ impl DeviceState {
     pub fn set_console_extended_descriptor_heap(&self, enabled: bool) {
         self.console_extended_descriptor_heap
             .store(enabled, Ordering::Release);
+    }
+
+    /// Registers a live [`XMemAllocationHooksTable`] (`__XMemAllocationHooks__`) exported by a
+    /// mapped guest PE image (or synthetic test).
+    ///
+    /// # Safety
+    /// `table` must be null or remain readable (and its function pointers callable under
+    /// `extern "win64"`) until [`Self::clear_xmem_allocation_hooks`] is called.
+    pub unsafe fn set_xmem_allocation_hooks(&self, table: *const XMemAllocationHooksTable) {
+        self.xmem_alloc_hooks_ptr
+            .store(table as usize, Ordering::Release);
+    }
+
+    /// Clears any registered [`XMemAllocationHooksTable`] before guest PE unload.
+    pub fn clear_xmem_allocation_hooks(&self) {
+        self.xmem_alloc_hooks_ptr.store(0, Ordering::Release);
+    }
+
+    /// Allocates `size` bytes via the registered `__XMemAllocationHooks__` table if present.
+    pub(crate) fn alloc_via_xmem_hooks(&self, size: usize, attributes: u64) -> Option<u64> {
+        let raw = self.xmem_alloc_hooks_ptr.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let table_ptr = raw as *const XMemAllocationHooksTable;
+        // SAFETY: Caller of `set_xmem_allocation_hooks` guarantees `table_ptr` stays valid until
+        // `clear_xmem_allocation_hooks`; use `read_unaligned` defensively against packed PE exports.
+        let table = unsafe { table_ptr.read_unaligned() };
+        let alloc_fn = table.alloc?;
+        // SAFETY: Guest/test-supplied `extern "win64"` `XMemAlloc` hook callback.
+        let ptr = unsafe { alloc_fn(size, attributes) };
+        let va = ptr as u64;
+        (va != 0).then_some(va)
+    }
+
+    /// Frees `va` via the registered `__XMemAllocationHooks__` table if still active.
+    pub(crate) fn free_via_xmem_hooks(&self, va: u64, attributes: u64) {
+        if va == 0 {
+            return;
+        }
+        let raw = self.xmem_alloc_hooks_ptr.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let table_ptr = raw as *const XMemAllocationHooksTable;
+        // SAFETY: Caller of `set_xmem_allocation_hooks` guarantees `table_ptr` stays valid until
+        // `clear_xmem_allocation_hooks`; use `read_unaligned` defensively.
+        let table = unsafe { table_ptr.read_unaligned() };
+        if let Some(free_fn) = table.free {
+            // SAFETY: Guest/test-supplied `extern "win64"` `XMemFree` hook callback for `va`.
+            unsafe { free_fn(va as *mut c_void, attributes) };
+        }
     }
 
     /// Validates a candidate title-managed descriptor heap VA `[va, va + len)` against canonical

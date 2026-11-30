@@ -19,10 +19,11 @@ use vk_os_pal::{
 
 use crate::abi::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_LARGE_PAGES, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN,
-    MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, checked_ref, checked_slice, checked_write, hle_ffi_guard, win32_prot_to_pal,
+    ERROR_TIMEOUT, FALSE, INFINITE, MEM_4MB_PAGES, MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT,
+    MEM_DECOMMIT, MEM_GRAPHICS, MEM_LARGE_PAGES, MEM_PHYSICAL, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN, MemoryBasicInformation, PAGE_NOACCESS, TRUE,
+    WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, checked_ref, checked_slice,
+    checked_write, hle_ffi_guard, win32_prot_to_pal,
 };
 use crate::host_state::{HandleEntry, current_tid_u32, with_active_host};
 use crate::threads::check_suspend_checkpoint;
@@ -74,7 +75,8 @@ pub unsafe extern "win64" fn VirtualAlloc(
     hle_ffi_guard(ptr::null_mut(), || {
         with_active_host(ptr::null_mut(), |host| {
             let action_mask = MEM_COMMIT | MEM_RESERVE;
-            let mod_mask = MEM_TOP_DOWN | MEM_LARGE_PAGES;
+            let mod_mask =
+                MEM_TOP_DOWN | MEM_LARGE_PAGES | MEM_GRAPHICS | MEM_4MB_PAGES | MEM_PHYSICAL;
             if (fl_allocation_type & !(action_mask | mod_mask)) != 0
                 || (fl_allocation_type & action_mask) == 0
             {
@@ -87,8 +89,20 @@ pub unsafe extern "win64" fn VirtualAlloc(
                 && (fl_allocation_type & MEM_RESERVE) == 0
             {
                 match host.commit_reserved_vmem(req_addr, dw_size, fl_protect) {
-                    Ok(base) => return base as *mut c_void,
+                    Ok(base) => {
+                        if crate::xmem_vmem::vmem_trace_enabled() {
+                            eprintln!(
+                                "[vmem] VirtualAlloc(COMMIT) req={req_addr:#x} size={dw_size:#x} prot={fl_protect:#x} -> {base:#x}"
+                            );
+                        }
+                        return base as *mut c_void;
+                    }
                     Err(code) => {
+                        if crate::xmem_vmem::vmem_trace_enabled() {
+                            eprintln!(
+                                "[vmem] VirtualAlloc(COMMIT) FAILED req={req_addr:#x} size={dw_size:#x} prot={fl_protect:#x} err={code}"
+                            );
+                        }
                         host.set_last_error(code);
                         return ptr::null_mut();
                     }
@@ -101,8 +115,20 @@ pub unsafe extern "win64" fn VirtualAlloc(
                 None
             };
             match host.alloc_vmem(hint, dw_size, fl_allocation_type, fl_protect) {
-                Ok(va) => va as *mut c_void,
+                Ok(va) => {
+                    if crate::xmem_vmem::vmem_trace_enabled() {
+                        eprintln!(
+                            "[vmem] VirtualAlloc req={req_addr:#x} size={dw_size:#x} type={fl_allocation_type:#x} prot={fl_protect:#x} -> {va:#x}"
+                        );
+                    }
+                    va as *mut c_void
+                }
                 Err(code) => {
+                    if crate::xmem_vmem::vmem_trace_enabled() {
+                        eprintln!(
+                            "[vmem] VirtualAlloc FAILED req={req_addr:#x} size={dw_size:#x} type={fl_allocation_type:#x} prot={fl_protect:#x} err={code}"
+                        );
+                    }
                     host.set_last_error(code);
                     ptr::null_mut()
                 }
@@ -123,6 +149,11 @@ pub unsafe extern "win64" fn VirtualFree(
     hle_ffi_guard(FALSE, || {
         with_active_host(FALSE, |host| {
             let addr = lp_address as usize;
+            if crate::xmem_vmem::vmem_trace_enabled() {
+                eprintln!(
+                    "[vmem] VirtualFree addr={addr:#x} size={dw_size:#x} type={dw_free_type:#x}"
+                );
+            }
             if addr == 0 {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
@@ -203,40 +234,46 @@ pub unsafe extern "win64" fn VirtualFree(
                 FALSE
             } else if dw_free_type == MEM_DECOMMIT {
                 let mut regions = host.vmem_regions.lock();
-                let Some(reg) = regions
+                if let Some(reg) = regions
                     .values_mut()
                     .find(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
-                else {
-                    host.set_last_error(ERROR_INVALID_ADDRESS);
-                    return FALSE;
-                };
-                let effective_len = if dw_size == 0 {
-                    if addr != reg.base {
-                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                {
+                    let effective_len = if dw_size == 0 {
+                        if addr != reg.base {
+                            host.set_last_error(ERROR_INVALID_PARAMETER);
+                            return FALSE;
+                        }
+                        reg.size
+                    } else {
+                        dw_size
+                    };
+                    let Some((start_idx, end_idx)) = reg.granule_range(addr, effective_len) else {
+                        host.set_last_error(ERROR_INVALID_ADDRESS);
                         return FALSE;
+                    };
+                    let decommit_base = reg.base + start_idx * PAGE_GRANULARITY;
+                    let decommit_len = (end_idx - start_idx) * PAGE_GRANULARITY;
+                    // SAFETY: `[decommit_base, decommit_base + decommit_len)` is a validated
+                    // 64 KiB subrange owned exclusively by `host.vmem_regions` under mutex.
+                    let res = unsafe { host.vmem.decommit(decommit_base, decommit_len) };
+                    if res.is_ok() {
+                        for i in start_idx..end_idx {
+                            reg.granule_committed[i] = false;
+                            reg.granule_protect[i] = PAGE_NOACCESS;
+                        }
+                        return TRUE;
                     }
-                    reg.size
-                } else {
-                    dw_size
-                };
-                let Some((start_idx, end_idx)) = reg.granule_range(addr, effective_len) else {
                     host.set_last_error(ERROR_INVALID_ADDRESS);
                     return FALSE;
-                };
-                let decommit_base = reg.base + start_idx * PAGE_GRANULARITY;
-                let decommit_len = (end_idx - start_idx) * PAGE_GRANULARITY;
-                // SAFETY: `[decommit_base, decommit_base + decommit_len)` is a validated 64 KiB
-                // subrange owned exclusively by `host.vmem_regions` under mutex.
-                let res = unsafe { host.vmem.decommit(decommit_base, decommit_len) };
-                if res.is_ok() {
-                    for i in start_idx..end_idx {
-                        reg.granule_committed[i] = false;
-                        reg.granule_protect[i] = PAGE_NOACCESS;
+                }
+                drop(regions);
+                // Also support `VirtualFree(..., MEM_DECOMMIT)` on `XMemVirtualAlloc` regions.
+                match crate::xmem_vmem::decommit_xmem_virtual_range(host, addr, dw_size) {
+                    Ok(()) => TRUE,
+                    Err(code) => {
+                        host.set_last_error(code);
+                        FALSE
                     }
-                    TRUE
-                } else {
-                    host.set_last_error(ERROR_INVALID_ADDRESS);
-                    FALSE
                 }
             } else {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
@@ -260,6 +297,11 @@ pub unsafe extern "win64" fn VirtualProtect(
     hle_ffi_guard(FALSE, || {
         with_active_host(FALSE, |host| {
             let addr = lp_address as usize;
+            if crate::xmem_vmem::vmem_trace_enabled() {
+                eprintln!(
+                    "[vmem] VirtualProtect addr={addr:#x} size={dw_size:#x} prot={fl_new_protect:#x}"
+                );
+            }
             let Some(pal_prot) = win32_prot_to_pal(fl_new_protect) else {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
@@ -273,37 +315,53 @@ pub unsafe extern "win64" fn VirtualProtect(
                 return FALSE;
             }
             let mut regions = host.vmem_regions.lock();
-            let Some(reg) = regions
+            if let Some(reg) = regions
                 .values_mut()
                 .find(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
-            else {
-                host.set_last_error(ERROR_INVALID_ADDRESS);
-                return FALSE;
-            };
-            let Some((start_idx, end_idx)) = reg.granule_range(addr, dw_size) else {
-                host.set_last_error(ERROR_INVALID_ADDRESS);
-                return FALSE;
-            };
-            // Every granule in the requested range must be committed (`MEM_COMMIT`).
-            if !reg.granule_committed[start_idx..end_idx].iter().all(|&c| c) {
-                host.set_last_error(ERROR_INVALID_ADDRESS);
-                return FALSE;
+            {
+                let Some((start_idx, end_idx)) = reg.granule_range(addr, dw_size) else {
+                    host.set_last_error(ERROR_INVALID_ADDRESS);
+                    return FALSE;
+                };
+                // Every granule in the requested range must be committed (`MEM_COMMIT`).
+                if !reg.granule_committed[start_idx..end_idx].iter().all(|&c| c) {
+                    host.set_last_error(ERROR_INVALID_ADDRESS);
+                    return FALSE;
+                }
+                let prev_prot = reg.granule_protect[start_idx];
+                let prot_base = reg.base + start_idx * PAGE_GRANULARITY;
+                let prot_len = (end_idx - start_idx) * PAGE_GRANULARITY;
+                // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned
+                // committed subrange of our owned region.
+                if unsafe { host.vmem.protect_range(prot_base, prot_len, pal_prot) }.is_err() {
+                    host.set_last_error(ERROR_INVALID_ADDRESS);
+                    return FALSE;
+                }
+                for p in &mut reg.granule_protect[start_idx..end_idx] {
+                    *p = fl_new_protect;
+                }
+                // SAFETY: `lpfl_old_protect` verified non-null and aligned above.
+                unsafe { checked_write(lpfl_old_protect, prev_prot) };
+                return TRUE;
             }
-            let prev_prot = reg.granule_protect[start_idx];
-            let prot_base = reg.base + start_idx * PAGE_GRANULARITY;
-            let prot_len = (end_idx - start_idx) * PAGE_GRANULARITY;
-            // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned committed
-            // subrange of our owned region.
-            if unsafe { host.vmem.protect_range(prot_base, prot_len, pal_prot) }.is_err() {
-                host.set_last_error(ERROR_INVALID_ADDRESS);
-                return FALSE;
+            drop(regions);
+            match crate::xmem_vmem::protect_xmem_virtual_range(host, addr, dw_size, pal_prot) {
+                Ok(prev_prot) => {
+                    // SAFETY: `lpfl_old_protect` verified non-null and aligned above.
+                    unsafe { checked_write(lpfl_old_protect, prev_prot) };
+                    TRUE
+                }
+                Err(code) => {
+                    tracing::warn!(
+                        addr = format_args!("{addr:#x}"),
+                        size = format_args!("{dw_size:#x}"),
+                        prot = format_args!("{fl_new_protect:#x}"),
+                        "VirtualProtect failed: address not committed in vmem_regions or xmem_virtual"
+                    );
+                    host.set_last_error(code);
+                    FALSE
+                }
             }
-            for p in &mut reg.granule_protect[start_idx..end_idx] {
-                *p = fl_new_protect;
-            }
-            // SAFETY: `lpfl_old_protect` verified non-null and aligned above.
-            unsafe { checked_write(lpfl_old_protect, prev_prot) };
-            TRUE
         })
     })
 }

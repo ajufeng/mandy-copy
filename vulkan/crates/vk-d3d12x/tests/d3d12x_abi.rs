@@ -73,10 +73,10 @@ fn dual_era_vtable_slot_indices_exact() {
         );
     }
 
-    // --- ListX: slots < 59 identical (incl. 50/51/52/53/54/55); slots 59+ shift +2 in Newer ---
+    // --- ListX: slots < 57 identical (incl. 31 ExecuteBundle, 49..=55); slots 57+ shift +2 in Newer ---
     let list_unshifted = [
-        9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-        33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55,
+        9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32,
+        33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
     ];
     for slot in list_unshifted {
         assert_eq!(
@@ -97,6 +97,8 @@ fn dual_era_vtable_slot_indices_exact() {
     assert_ne!(LIST_VTABLE_NEWER.slot(53), LIST_VTABLE_NEWER.slot(54));
 
     let list_shifted_pairs = [
+        (59, 57, "SetPredication"),
+        (60, 58, "EndEvent"),
         (61, 59, "ExecuteIndirect"),
         (62, 60, "CopyMemoryToMemoryX"),
         (70, 68, "OMSetDepthBounds"),
@@ -104,10 +106,13 @@ fn dual_era_vtable_slot_indices_exact() {
         (72, 70, "WriteValue64"),
         (73, 71, "WaitValue32"),
         (74, 72, "WaitValue64"),
+        (75, 73, "PsDepthOrder"),
         (80, 78, "DispatchX"),
         (85, 83, "CopyTextureRegionX"),
         (86, 84, "CopyResourceX"),
         (100, 98, "DispatchMeshX"),
+        (101, 99, "DriverHintX"),
+        (126, 124, "RSSetShadingRate"),
         (129, 127, "DispatchMesh"),
         (131, 129, "FullPipelineSync0"),
         (132, 130, "FullPipelineSync1"),
@@ -129,7 +134,12 @@ fn dual_era_vtable_slot_indices_exact() {
     // Newer-only console slots: 142 (OMSetSampleMaskX), 146 (Barrier), 148 (AllocateUploadMemory)
     for newer_only in [142, 146, 148] {
         assert_ne!(LIST_VTABLE_NEWER.slot(newer_only), list_unimpl);
-        assert_eq!(LIST_VTABLE_OLDER.slot(newer_only), list_unimpl);
+        assert_ne!(LIST_VTABLE_OLDER.slot(newer_only), LIST_VTABLE_NEWER.slot(newer_only));
+        // SAFETY: Unimplemented diagnostic vtable thunks safely accept 4 zero integer args and return `E_NOTIMPL`.
+        let older_fn: unsafe extern "win64" fn(usize, usize, usize, usize) -> HResult =
+            unsafe { std::mem::transmute(LIST_VTABLE_OLDER.slot(newer_only)) };
+        // SAFETY: Invoking diagnostic `E_NOTIMPL` thunk without dereferencing arguments.
+        assert_eq!(unsafe { older_fn(0, 0, 0, 0) }, vk_d3d12x::types::E_NOTIMPL);
     }
 
     // --- DeviceX critical console slots ---

@@ -21,7 +21,7 @@ use crate::types::{
     D3d12UnorderedAccessViewDesc,
 };
 
-fn commit_descriptor_write<const N: usize>(
+pub(crate) fn commit_descriptor_write<const N: usize>(
     state: &DeviceState,
     dest_va: u64,
     mut words: [u32; N],

@@ -44,4 +44,4 @@ pub use runtime_host::{
 pub use submitter::{
     LiveVulkanSubmitter, OwnedRenderTexture, PresentSourceInfo, SubmitSegmentOutcome,
 };
-pub use vk_d3d12x::ActiveDeviceRuntimeGuard;
+pub use vk_d3d12x::{ActiveDeviceRuntimeGuard, DeviceState, XMemAllocationHooksTable};

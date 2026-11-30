@@ -42,6 +42,102 @@ pub(crate) struct NativeExecOutcome {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ScopedGpuBcpackGuard {
+    host_state: std::sync::Arc<vk_linux_hle::HleHostState>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ScopedGpuBcpackGuard {
+    fn install(
+        host_state: &std::sync::Arc<vk_linux_hle::HleHostState>,
+        vk_host: &vk_hle_bridge::VulkanRuntimeHost,
+    ) -> Option<Self> {
+        let helper = std::sync::Arc::clone(vk_host.bcpack_helper()?);
+        let sched = vk_host.scheduler_handle();
+        let hook: vk_linux_hle::dstorage_queue::GpuBcpackHook =
+            std::sync::Arc::new(move |bc_mode, src, dst| {
+                match helper.try_decompress_gpu(&sched, bc_mode, src, dst) {
+                    Ok(Some(_)) => Some(Ok(())),
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::debug!(
+                            bc_mode,
+                            src_len = src.len(),
+                            dst_len = dst.len(),
+                            error = %err,
+                            "GPU BCPack decode declined/errored; falling back to CPU decoder"
+                        );
+                        None
+                    }
+                }
+            });
+        vk_linux_hle::dstorage_queue::register_gpu_bcpack_hook(host_state, hook);
+        Some(Self {
+            host_state: std::sync::Arc::clone(host_state),
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for ScopedGpuBcpackGuard {
+    fn drop(&mut self) {
+        let _ = vk_linux_hle::dstorage_queue::unregister_gpu_bcpack_hook(&self.host_state);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ScopedXMemAllocHooksGuard {
+    device_state: std::sync::Arc<vk_hle_bridge::DeviceState>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ScopedXMemAllocHooksGuard {
+    fn install(
+        vk_host: &vk_hle_bridge::VulkanRuntimeHost,
+        main_module: &vk_linux_loader::MappedPeModule,
+    ) -> Option<Self> {
+        let addr = main_module.resolve_export("__XMemAllocationHooks__")?;
+        let base = main_module.mapped_base();
+        let end = base.checked_add(main_module.mapped_len())?;
+        let table_end = addr.checked_add(std::mem::size_of::<vk_hle_bridge::XMemAllocationHooksTable>())?;
+        if addr < base || table_end > end {
+            return None;
+        }
+        let table_ptr = addr as *const vk_hle_bridge::XMemAllocationHooksTable;
+        let device_state = std::sync::Arc::clone(&vk_host.device_x().inner.state);
+        // SAFETY: `table_ptr` lies inside `main_module` (which outlives `vk_host` and this guard),
+        // and this RAII guard clears the pointer before `vk_host` or `image_set` drops.
+        unsafe {
+            device_state.set_xmem_allocation_hooks(table_ptr);
+        }
+        tracing::info!(
+            hooks_va = format_args!("{addr:#x}"),
+            "registered title-exported __XMemAllocationHooks__ for D3D12-X descriptor heaps"
+        );
+        Some(Self { device_state })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for ScopedXMemAllocHooksGuard {
+    fn drop(&mut self) {
+        self.device_state.clear_xmem_allocation_hooks();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ScopedOverlayDirGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for ScopedOverlayDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct ScopedMediaRuntimeGuard<'a> {
     interactive: &'a mut InteractiveSession,
     active: bool,
@@ -96,11 +192,26 @@ pub(crate) fn execute_native_pe(
     use vk_linux_hle::{HleHostState, LinuxHleResolver};
     use vk_linux_loader::{DLL_PROCESS_ATTACH, MapOptions, PeImageSet};
 
+    static OVERLAY_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let overlay_seq = OVERLAY_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let overlay_dir = std::env::temp_dir().join(format!(
+        "leonida-vk-overlay-{}-{overlay_seq}",
+        std::process::id()
+    ));
+    let _overlay_guard = if fs::create_dir_all(&overlay_dir).is_ok() {
+        Some(ScopedOverlayDirGuard { path: overlay_dir })
+    } else {
+        None
+    };
+
     let host_state = match params.vfs_root {
         Some(root) => HleHostState::with_vfs_root(root)
             .map_err(|e| format!("failed to initialize HleHostState with VFS root: {e}"))?,
         None => HleHostState::new(),
     };
+    if let Some(ref guard) = _overlay_guard {
+        let _ = host_state.set_writable_overlay_root(&guard.path);
+    }
     let ntsync_backend = format!("{:?}", host_state.ntsync_backend());
     let backends = interactive.attach_to_hle_host(&host_state);
     let _hle_guard = host_state.activate();
@@ -210,6 +321,12 @@ pub(crate) fn execute_native_pe(
 
     // Unify `XMem` physical page tracking with `VulkanRuntimeHost`'s `AddressSpace`.
     host_state.attach_address_space(Arc::clone(vk_host.address_space()));
+    // Install async-signal-safe `AddressSpace` write-watch `SIGSEGV` guard BEFORE guest code runs
+    // so cold-armed XMem pages restore RW transparently on guest writes (composes cleanly with
+    // `_trap_guard` via `vk-os-pal`'s shared refcounted `SIGSEGV` trampoline).
+    let _write_watch_guard =
+        vk_os_pal::SigsegvGuard::install_for_address_space(Arc::clone(vk_host.address_space()))
+            .map_err(|e| format!("failed to install AddressSpace SIGSEGV write-watch guard: {e}"))?;
     // Register main EXE + all sidecar DLLs (TLS templates, `.pdata`, exports, module handles).
     host_state.register_image_set(&image_set);
     // Install RAII POSIX signal -> Win64 VEH/SEH guest trap bridge (drains in-flight handlers
@@ -223,6 +340,12 @@ pub(crate) fn execute_native_pe(
         .inner
         .state
         .set_console_extended_descriptor_heap(true);
+    // Route D3D12-X descriptor-heap backing through title-exported `__XMemAllocationHooks__` when
+    // present (cleared on drop BEFORE `vk_host` and `image_set` tear down).
+    let _xmem_hooks_guard = ScopedXMemAllocHooksGuard::install(&vk_host, &main_module);
+    // Register Wave 8B GPU Async-Compute BCPack decompression hook for DirectStorage (unregistered
+    // on drop BEFORE `vk_host` tears down).
+    let _gpu_bcpack_guard = ScopedGpuBcpackGuard::install(&host_state, &vk_host);
     let _d3d12_guard = vk_host.activate_d3d12_device();
 
     // Create pinned guest thread context with multi-DLL static TLS, real OS stack bounds,
@@ -282,6 +405,10 @@ pub(crate) fn execute_native_pe(
         }
     }
     drop(_d3d12_guard);
+    drop(_gpu_bcpack_guard);
+    drop(_xmem_hooks_guard);
+    drop(_trap_guard);
+    drop(_write_watch_guard);
     drop(vk_host);
 
     interactive.pump_and_stop(&host_state);

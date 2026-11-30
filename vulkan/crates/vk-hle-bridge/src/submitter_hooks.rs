@@ -10,7 +10,7 @@ use std::time::Duration;
 use ash::vk;
 use parking_lot::Mutex;
 use vk_backend::{QueueRole, UnifiedPipelineLayout, VulkanDevice};
-use vk_cmd_ir::{GpuVa, RecordedCommandList, ResourceId};
+use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
 use vk_d3d12x::{
     CommandReplayHook, D3d12HeapProperties, D3d12ResourceDesc, LiveResourceResult,
     ResourceCreationHook,
@@ -27,6 +27,32 @@ use vk_scheduler::{
 use crate::error::BridgeError;
 use crate::submitter::{LiveVulkanSubmitter, map_vk_err};
 use crate::submitter_helpers::OwnedGpuImage;
+
+impl LiveVulkanSubmitter {
+    /// Aliases a compiled pipeline registered under `base_id` to `derived_id` in both
+    /// `owned_pipelines` and `ReplayResourceTable` so Xbox `CreateDerivedPipelineState` draws
+    /// resolve to a live `VkPipeline`. Returns `true` if `base_id` was already compiled.
+    pub fn alias_compiled_pipeline(&self, base_id: PipelineId, derived_id: PipelineId) -> bool {
+        let base_pso = {
+            let owned = self.owned_pipelines.read();
+            owned.get(&base_id).cloned()
+        };
+        let base_entry = self.resources.read().pipeline(base_id);
+        let (Some(pso), Some(entry)) = (base_pso, base_entry) else {
+            return false;
+        };
+        {
+            let mut owned = self.owned_pipelines.write();
+            if self.destroyed.load(Ordering::Acquire) {
+                return false;
+            }
+            owned.insert(derived_id, pso);
+        }
+        self.resources.write().insert_pipeline(derived_id, entry);
+        self.submit_gate.mark_ready(derived_id);
+        true
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PresentRetireState {

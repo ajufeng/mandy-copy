@@ -26,6 +26,7 @@ pub mod abi;
 pub mod bvh_builder;
 pub mod com;
 pub mod device;
+pub mod dxgi;
 pub mod fence;
 pub mod ffi;
 pub mod hooks;
@@ -33,6 +34,7 @@ pub mod list;
 pub mod objects;
 pub mod queue;
 pub mod state;
+pub mod trace;
 pub mod types;
 pub mod xbox_types;
 
@@ -55,6 +57,9 @@ pub use com::{
     ComClass, ComObject, ComPtr, RawVtable, VtableSlot, com_add_ref, com_query_interface,
     com_release, hand_out_com, matches_iid, release_raw, unimplemented_slot,
 };
+pub use device::console_slots::D3d12ResourceAllocationInfo1;
+pub use device::descriptor_heap::XMEM_DESCRIPTOR_HEAP_ATTRIBUTES;
+pub use device::resources::XMEM_COMMITTED_RESOURCE_ATTRIBUTES;
 pub use device::{
     ActiveDeviceRuntimeGuard, D3D12XboxCreateDevice, DEVICE_VTABLE, DeviceVtable, DeviceXInner,
     DeviceXObject, create_device_x, install_active_runtime_device, install_active_runtime_state,
@@ -83,6 +88,7 @@ pub use queue::{
 };
 pub use state::{
     DEFAULT_TIMESTAMP_FREQUENCY_HZ, DeviceRuntimeConfig, DeviceState, FramePacerBridge,
-    PagePoolRegistration, PresentEvent, ViewDescriptorTable, pacer_status_to_hresult,
+    PagePoolRegistration, PresentEvent, ViewDescriptorTable, XMemAllocationHooksTable,
+    pacer_status_to_hresult,
 };
 pub use types::*;

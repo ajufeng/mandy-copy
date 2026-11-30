@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -117,6 +117,10 @@ pub struct AllocatorXInner {
     pub uploads: Arc<Mutex<UploadSlabPool>>,
     open_lists: AtomicU32,
     in_flight: Mutex<Vec<TrackedSubmission>>,
+    /// Optional console callback recorded by `SetAllocatorCallbackX` (slot 9).
+    allocator_callback: AtomicUsize,
+    /// Optional console callback context recorded by `SetAllocatorCallbackX` (slot 9).
+    allocator_callback_context: AtomicUsize,
 }
 
 impl AllocatorXInner {
@@ -129,6 +133,8 @@ impl AllocatorXInner {
             uploads: Arc::new(Mutex::new(UploadSlabPool::default())),
             open_lists: AtomicU32::new(0),
             in_flight: Mutex::new(Vec::new()),
+            allocator_callback: AtomicUsize::new(0),
+            allocator_callback_context: AtomicUsize::new(0),
         }
     }
 
@@ -245,6 +251,30 @@ unsafe extern "win64" fn allocator_reset(this: *mut AllocatorXObject) -> HResult
     })
 }
 
+/// Slot 9: Console `ID3D12CommandAllocator::SetAllocatorCallbackX(callback, context, ...)`.
+unsafe extern "win64" fn allocator_set_callback_x(
+    this: *mut AllocatorXObject,
+    callback: usize,
+    context: usize,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
+        // SAFETY: Validated for non-null and alignment.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        obj.inner
+            .allocator_callback
+            .store(callback, Ordering::Release);
+        obj.inner
+            .allocator_callback_context
+            .store(context, Ordering::Release);
+        crate::d3d12_trace!(
+            "AllocatorX::SetAllocatorCallbackX(slot 9) callback={callback:#x} context={context:#x} -> S_OK"
+        );
+        S_OK
+    })
+}
+
 /// Static vtable for [`AllocatorXObject`].
 pub static ALLOCATOR_VTABLE: AllocatorVtable =
     VtableBuilder::<{ allocator_slots::TABLE_LEN }>::new_d3d12_object::<AllocatorXInner>()
@@ -253,6 +283,10 @@ pub static ALLOCATOR_VTABLE: AllocatorVtable =
             allocator_get_device as VtableSlot,
         )
         .with_slot(allocator_slots::RESET, allocator_reset as VtableSlot)
+        .with_slot(
+            allocator_slots::SET_ALLOCATOR_CALLBACK_X,
+            allocator_set_callback_x as VtableSlot,
+        )
         .build();
 
 // ============================================================================

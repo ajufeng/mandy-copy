@@ -26,9 +26,9 @@ use vk_os_pal::{
 };
 
 use crate::abi::{
-    ConsoleDeviceType, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    HleError, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, MEM_TOP_DOWN, PAGE_NOACCESS,
-    PAGE_READWRITE, win32_prot_to_pal,
+    ConsoleDeviceType, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, HleError, MEM_4MB_PAGES,
+    MEM_COMMIT, MEM_GRAPHICS, MEM_LARGE_PAGES, MEM_PHYSICAL, MEM_RESERVE, MEM_TOP_DOWN,
+    PAGE_NOACCESS, PAGE_READWRITE, win32_prot_to_pal,
 };
 use crate::dstorage::DStorageStatusArrayShared;
 use crate::dstorage_queue::QueueShared;
@@ -489,7 +489,8 @@ impl HleHostState {
         protect: u32,
     ) -> Result<usize, u32> {
         let action_mask = MEM_COMMIT | MEM_RESERVE;
-        let mod_mask = MEM_TOP_DOWN | MEM_LARGE_PAGES;
+        let mod_mask =
+            MEM_TOP_DOWN | MEM_LARGE_PAGES | MEM_GRAPHICS | MEM_4MB_PAGES | MEM_PHYSICAL;
         if size == 0
             || (alloc_type & !(action_mask | mod_mask)) != 0
             || (alloc_type & action_mask) == 0
@@ -540,46 +541,6 @@ impl HleHostState {
             );
             Ok(ph.base_va)
         }
-    }
-
-    /// Commits `[req_addr, req_addr + size)` inside an existing `VirtualAlloc` region with strict
-    /// bounds and W^X validation.
-    pub(crate) fn commit_reserved_vmem(
-        &self,
-        req_addr: usize,
-        size: usize,
-        protect: u32,
-    ) -> Result<usize, u32> {
-        let Some(pal_prot) = win32_prot_to_pal(protect) else {
-            return Err(ERROR_INVALID_PARAMETER);
-        };
-        if size == 0 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        let mut regions = self.vmem_regions.lock();
-        let Some(reg) = regions
-            .values_mut()
-            .find(|r| req_addr >= r.base && req_addr < r.base.saturating_add(r.size))
-        else {
-            return Err(ERROR_INVALID_ADDRESS);
-        };
-        let Some((start_idx, end_idx)) = reg.granule_range(req_addr, size) else {
-            return Err(ERROR_INVALID_ADDRESS);
-        };
-        let prot_base = reg.base + start_idx * PAGE_GRANULARITY;
-        let prot_len = (end_idx - start_idx) * PAGE_GRANULARITY;
-        // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned subrange of
-        // our exclusively tracked region under `self.vmem_regions` mutex.
-        unsafe {
-            self.vmem
-                .protect_range(prot_base, prot_len, pal_prot)
-                .map_err(|_| ERROR_INVALID_ADDRESS)?;
-        }
-        for i in start_idx..end_idx {
-            reg.granule_committed[i] = true;
-            reg.granule_protect[i] = protect;
-        }
-        Ok(prot_base)
     }
 }
 

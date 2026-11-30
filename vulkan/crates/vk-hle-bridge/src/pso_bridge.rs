@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use ash::vk;
+use vk_cmd_ir::PipelineId;
 use vk_d3d12x::{GuestComputePsoRequest, GuestGraphicsPsoRequest, PipelineCreationHook};
 use vk_pipelines::{
     ColorBlendAttachment, CompilePriority, ComputePsoDesc, GraphicsPsoDesc, LookupResult,
@@ -254,6 +255,17 @@ impl PipelineCreationHook for BridgePipelineHook {
                     "BridgePipelineHook graphics PSO compilation failed"
                 );
             }
+        }
+    }
+
+    fn on_create_derived_pso(&self, base_id: PipelineId, derived_id: PipelineId) {
+        let Some(submitter) = self.submitter.upgrade() else {
+            return;
+        };
+        if submitter.alias_compiled_pipeline(base_id, derived_id) {
+            self.compiled_psos.fetch_add(1, Ordering::Relaxed);
+        } else if self.submit_gate.alias_pending(base_id, derived_id) {
+            self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

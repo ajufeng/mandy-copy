@@ -39,48 +39,7 @@ impl SandboxedVfs {
     /// Resolves a raw guest Win32/Xbox path strictly inside [`Self::root`], returning a Win32
     /// `ERROR_*` code on any traversal attempt, symlink escape, or missing file.
     pub fn resolve_existing_file(&self, raw_guest_path: &str) -> Result<PathBuf, u32> {
-        if raw_guest_path.is_empty() || raw_guest_path.contains('\0') {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-
-        // Reject UNC network paths (`\\server\share`) and POSIX absolute paths (`/etc/passwd`).
-        if raw_guest_path.starts_with('/') || raw_guest_path.starts_with("\\\\") {
-            return Err(ERROR_ACCESS_DENIED);
-        }
-
-        // Strip a single Xbox/Win32 drive prefix like `D:\` or `G:/` if present.
-        let normalized = raw_guest_path.replace('\\', "/");
-        let relative_str = strip_single_drive_prefix(&normalized)?;
-
-        // Reject any remaining colon (e.g. NTFS alternate data streams or second drive prefix)
-        // or empty relative path.
-        if relative_str.is_empty() || relative_str.contains(':') {
-            return Err(ERROR_ACCESS_DENIED);
-        }
-
-        let mut candidate = self.canonical_root.clone();
-        let mut depth = 0usize;
-        for part in relative_str.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." {
-                return Err(ERROR_ACCESS_DENIED);
-            }
-            let p = Path::new(part);
-            let mut comps = p.components();
-            match (comps.next(), comps.next()) {
-                (Some(Component::Normal(seg)), None) => {
-                    candidate.push(seg);
-                    depth += 1;
-                }
-                _ => return Err(ERROR_ACCESS_DENIED),
-            }
-        }
-
-        if depth == 0 {
-            return Err(ERROR_ACCESS_DENIED);
-        }
+        let candidate = self.join_jailed_relative(raw_guest_path, false, true)?;
 
         let canonical = match fs::canonicalize(&candidate) {
             Ok(p) => p,
@@ -111,7 +70,7 @@ impl SandboxedVfs {
     /// Resolves an existing file OR directory strictly inside [`Self::root`] (allowing the root
     /// itself when `raw_guest_path` is `"."`, `""` after drive strip, etc.).
     pub fn resolve_existing_entry(&self, raw_guest_path: &str) -> Result<PathBuf, u32> {
-        let candidate = self.join_jailed_relative(raw_guest_path, true)?;
+        let candidate = self.join_jailed_relative(raw_guest_path, true, true)?;
         let canonical = match fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ERROR_FILE_NOT_FOUND),
@@ -126,7 +85,7 @@ impl SandboxedVfs {
     /// Resolves a writable file path strictly inside [`Self::root`] (verifying the existing
     /// parent directory canonicalizes inside [`Self::root`] and defeating symlink escapes).
     pub fn resolve_writable_file(&self, raw_guest_path: &str) -> Result<PathBuf, u32> {
-        let candidate = self.join_jailed_relative(raw_guest_path, false)?;
+        let candidate = self.join_jailed_relative(raw_guest_path, false, true)?;
         let parent = candidate.parent().ok_or(ERROR_ACCESS_DENIED)?;
         let file_name = candidate.file_name().ok_or(ERROR_ACCESS_DENIED)?;
         let canonical_parent = match fs::canonicalize(parent) {
@@ -157,14 +116,23 @@ impl SandboxedVfs {
         }
     }
 
-    fn join_jailed_relative(&self, raw_guest_path: &str, allow_root: bool) -> Result<PathBuf, u32> {
+    fn join_jailed_relative(
+        &self,
+        raw_guest_path: &str,
+        allow_root: bool,
+        case_insensitive_fallback: bool,
+    ) -> Result<PathBuf, u32> {
         if raw_guest_path.is_empty() || raw_guest_path.contains('\0') {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        if raw_guest_path.starts_with('/') || raw_guest_path.starts_with("\\\\") {
+        // Strip Win32/NT verbatim local-drive prefixes (`\\?\X:\...` or `\??\X:\...`), while
+        // strictly rejecting UNC paths (`\\?\UNC\...`, `\\server\share`), raw POSIX roots
+        // (`/etc/passwd`), and non-drive device paths (`\\?\PhysicalDrive0`).
+        let stripped = strip_verbatim_local_prefix(raw_guest_path)?;
+        if stripped.starts_with('/') || stripped.starts_with("\\\\") {
             return Err(ERROR_ACCESS_DENIED);
         }
-        let normalized = raw_guest_path.replace('\\', "/");
+        let normalized = stripped.replace('\\', "/");
         let relative_str = strip_single_drive_prefix(&normalized)?;
         if relative_str.contains(':') {
             return Err(ERROR_ACCESS_DENIED);
@@ -182,7 +150,16 @@ impl SandboxedVfs {
             let mut comps = p.components();
             match (comps.next(), comps.next()) {
                 (Some(Component::Normal(seg)), None) => {
-                    candidate.push(seg);
+                    let exact = candidate.join(seg);
+                    if case_insensitive_fallback && !exact.exists() {
+                        if let Some(matched) = resolve_segment_case_insensitive(&candidate, part) {
+                            candidate.push(matched);
+                        } else {
+                            candidate = exact;
+                        }
+                    } else {
+                        candidate = exact;
+                    }
                     depth += 1;
                 }
                 _ => return Err(ERROR_ACCESS_DENIED),
@@ -193,6 +170,42 @@ impl SandboxedVfs {
         }
         Ok(candidate)
     }
+}
+
+/// Strips `\\?\` or `\??\` ONLY when immediately followed by a local Windows/Xbox drive letter
+/// (`X:\` or `X:/`). Rejects `\\?\UNC\...` and other device/network namespaces.
+fn strip_verbatim_local_prefix(raw: &str) -> Result<&str, u32> {
+    let rest = if let Some(r) = raw.strip_prefix("\\\\?\\") {
+        r
+    } else if let Some(r) = raw.strip_prefix("\\??\\") {
+        r
+    } else {
+        return Ok(raw);
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Ok(rest)
+    } else {
+        Err(ERROR_ACCESS_DENIED)
+    }
+}
+
+/// Resolves a single directory entry case-insensitively on case-sensitive Linux filesystems.
+fn resolve_segment_case_insensitive(parent: &Path, segment: &str) -> Option<std::ffi::OsString> {
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && name_str.eq_ignore_ascii_case(segment)
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn strip_single_drive_prefix(path: &str) -> Result<&str, u32> {

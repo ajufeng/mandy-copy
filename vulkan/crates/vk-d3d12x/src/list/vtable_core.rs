@@ -52,7 +52,9 @@ pub(crate) unsafe extern "win64" fn list_close(this: *mut ListXObject) -> HResul
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.inner.close()
+        let hr = obj.inner.close();
+        crate::d3d12_trace_v!("ListX({this:p})::Close -> hr={:#010x}", hr as u32);
+        hr
     })
 }
 
@@ -66,7 +68,12 @@ pub(crate) unsafe extern "win64" fn list_reset(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.inner.reset(allocator, pso)
+        let hr = obj.inner.reset(allocator, pso);
+        crate::d3d12_trace_v!(
+            "ListX({this:p})::Reset(alloc={allocator:p}, pso={pso:p}) -> hr={:#010x}",
+            hr as u32
+        );
+        hr
     })
 }
 
@@ -89,6 +96,9 @@ pub(crate) unsafe extern "win64" fn list_draw_instanced(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!(
+                "ListX({this:p})::DrawInstanced({vertex_count}, {instance_count}, {start_vertex}, {start_instance})"
+            );
             let _ = obj.inner.recorder.lock().draw(
                 vertex_count,
                 instance_count,
@@ -110,6 +120,9 @@ pub(crate) unsafe extern "win64" fn list_draw_indexed_instanced(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!(
+                "ListX({this:p})::DrawIndexedInstanced({index_count}, {instance_count}, {start_index}, {base_vertex}, {start_instance})"
+            );
             let _ = obj.inner.recorder.lock().draw_indexed(
                 index_count,
                 instance_count,
@@ -125,6 +138,7 @@ pub(crate) unsafe extern "win64" fn list_dispatch(this: *mut ListXObject, x: u32
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::Dispatch({x}, {y}, {z})");
             let _ = obj.inner.recorder.lock().dispatch(x, y, z);
         }
     });
@@ -272,6 +286,7 @@ pub(crate) unsafe extern "win64" fn list_set_pipeline_state(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::SetPipelineState(pso={pso:p})");
             obj.inner.record_set_pipeline(pso);
         }
     });
@@ -285,6 +300,7 @@ pub(crate) unsafe extern "win64" fn list_resource_barrier(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::ResourceBarrier(n={num_barriers})");
             obj.inner.record_legacy_barriers(num_barriers, p_barriers);
         }
     });
@@ -297,6 +313,7 @@ pub(crate) unsafe extern "win64" fn list_execute_bundle(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::ExecuteBundle(bundle={bundle:p})");
             obj.inner.record_execute_bundle(bundle);
         }
     });
@@ -376,15 +393,19 @@ pub(crate) unsafe extern "win64" fn list_set_descriptor_heaps(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::SetDescriptorHeaps(n={num_heaps})");
             obj.inner.record_set_descriptor_heaps(num_heaps, pp_heaps);
         }
     });
 }
 
 pub(crate) unsafe extern "win64" fn list_set_root_signature(
-    _this: *mut ListXObject,
-    _root_sig: *mut c_void,
+    this: *mut ListXObject,
+    root_sig: *mut c_void,
 ) {
+    ffi_guard((), || {
+        crate::d3d12_trace_v!("ListX({this:p})::SetRootSignature(rs={root_sig:p})");
+    });
 }
 
 pub(crate) unsafe extern "win64" fn list_set_root_table<const IS_COMPUTE: bool>(
@@ -527,6 +548,9 @@ pub(crate) unsafe extern "win64" fn list_om_set_render_targets(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!(
+                "ListX({this:p})::OMSetRenderTargets(n={num_rtvs}, dsv={p_dsv:p})"
+            );
             obj.inner
                 .record_om_set_render_targets(num_rtvs, p_rtvs, rts_single_handle, p_dsv);
         }

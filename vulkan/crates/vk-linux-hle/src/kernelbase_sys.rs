@@ -185,7 +185,23 @@ pub unsafe extern "win64" fn GetModuleHandleW(lp_module_name: *const u16) -> usi
 pub unsafe extern "win64" fn GetProcAddress(h_module: usize, lp_proc_name: *const u8) -> usize {
     hle_ffi_guard(0, || {
         with_active_host(0, |host| {
-            if h_module == 0 || lp_proc_name.is_null() || (lp_proc_name as usize) < 0x10000 {
+            if h_module == 0 || lp_proc_name.is_null() {
+                host.set_last_error(ERROR_PROC_NOT_FOUND);
+                return 0;
+            }
+            let raw = lp_proc_name as usize;
+            if raw < 0x10000 {
+                let ord_name = format!("#{raw}");
+                let modules = host.modules.lock();
+                if let Some(addr) = modules.resolve_proc(h_module, &ord_name) {
+                    return addr;
+                }
+                if let Some(mod_name) = modules.lookup_name(h_module)
+                    && let Some(addr) =
+                        crate::resolver::resolve_hle_ordinal_export(mod_name, raw as u16)
+                {
+                    return addr;
+                }
                 host.set_last_error(ERROR_PROC_NOT_FOUND);
                 return 0;
             }
@@ -316,6 +332,11 @@ pub unsafe extern "win64" fn CreateFileW(
                         .insert(HandleEntry::File(Arc::new(parking_lot::Mutex::new(file))))
                 }
                 Err(code) => {
+                    tracing::debug!(
+                        code,
+                        path_len = raw_path.len(),
+                        "CreateFileW(RO) failed to open path in VFS"
+                    );
                     host.set_last_error(code);
                     INVALID_HANDLE_VALUE
                 }

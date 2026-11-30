@@ -230,8 +230,27 @@ pub(crate) unsafe extern "win64" fn dev_check_feature_support(
                 };
                 S_OK
             }
-            _ => E_NOTIMPL,
+            _ => {
+                crate::d3d12_trace!(
+                    "CheckFeatureSupport UNSUPPORTED feature={feature} size={data_size} -> E_NOTIMPL"
+                );
+                E_NOTIMPL
+            }
         }
+    })
+}
+
+/// Slot 69: `SetDebugErrorFilterX` (console debug filter no-op returning `S_OK`).
+pub(crate) unsafe extern "win64" fn dev_set_debug_error_filter_x(
+    this: *mut DeviceXObject,
+    _filter_arg0: usize,
+    _filter_arg1: usize,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
+        if this.is_null() {
+            return E_INVALIDARG;
+        }
+        S_OK
     })
 }
 

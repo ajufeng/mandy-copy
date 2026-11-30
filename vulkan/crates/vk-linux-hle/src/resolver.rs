@@ -154,6 +154,28 @@ impl LinuxHleResolver {
     }
 }
 
+/// Resolves known HLE DLL exports by ordinal (shared by static IAT resolution and `GetProcAddress`).
+pub(crate) fn resolve_hle_ordinal_export(dll: &str, ordinal: u16) -> Option<usize> {
+    let norm_dll = normalize_dll_name(dll);
+    match (norm_dll.as_str(), ordinal) {
+        ("ws2_32", ord) => win32_net_offline::resolve_ws2_32_ordinal(ord),
+        ("gameinput", 1) => Some(gameinput_evdev::GameInputCreate as *const () as usize),
+        ("xaudio2_9" | "xaudio2_9redist", 1) => {
+            Some(xaudio2::XAudio2Create as *const () as usize)
+        }
+        ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 2) => {
+            Some(gameinput_evdev::XInputGetState as *const () as usize)
+        }
+        ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 3) => {
+            Some(gameinput_evdev::XInputSetState as *const () as usize)
+        }
+        ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 4) => {
+            Some(gameinput_evdev::XInputGetCapabilities as *const () as usize)
+        }
+        _ => None,
+    }
+}
+
 impl ImportResolver for LinuxHleResolver {
     fn resolve_by_name(&self, dll: &str, name: &str) -> Option<usize> {
         self.resolve_export_by_name(dll, name)
@@ -161,23 +183,7 @@ impl ImportResolver for LinuxHleResolver {
 
     fn resolve_by_ordinal(&self, dll: &str, ordinal: u16) -> Option<usize> {
         let norm_dll = normalize_dll_name(dll);
-        let found = match (norm_dll.as_str(), ordinal) {
-            ("ws2_32", ord) => win32_net_offline::resolve_ws2_32_ordinal(ord),
-            ("gameinput", 1) => Some(gameinput_evdev::GameInputCreate as *const () as usize),
-            ("xaudio2_9" | "xaudio2_9redist", 1) => {
-                Some(xaudio2::XAudio2Create as *const () as usize)
-            }
-            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 2) => {
-                Some(gameinput_evdev::XInputGetState as *const () as usize)
-            }
-            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 3) => {
-                Some(gameinput_evdev::XInputSetState as *const () as usize)
-            }
-            ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 4) => {
-                Some(gameinput_evdev::XInputGetCapabilities as *const () as usize)
-            }
-            _ => None,
-        };
+        let found = resolve_hle_ordinal_export(&norm_dll, ordinal);
         if let Some(addr) = found {
             if self.api_tracing {
                 let sym = format!("#{ordinal}");

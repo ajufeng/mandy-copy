@@ -141,6 +141,11 @@ pub trait PipelineCreationHook: Send + Sync {
 
     /// Compiles and/or enqueues a compute PSO in `PipelineLibrary` and registers it under `req.id`.
     fn on_create_compute_pso(&self, req: GuestComputePsoRequest);
+
+    /// Notifies the hook that `derived_id` was created from `base_id` via Xbox
+    /// `CreateDerivedPipelineState` (slot 55), allowing the live submitter to alias or clone the
+    /// base compiled/pending Vulkan pipeline under `derived_id`.
+    fn on_create_derived_pso(&self, _base_id: PipelineId, _derived_id: PipelineId) {}
 }
 
 /// Shader-visible descriptor update emitted by `CreateConstantBufferView`,

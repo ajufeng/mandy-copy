@@ -276,6 +276,11 @@ pub unsafe fn hand_out_com<V: 'static, T: ComClass>(
 ) -> HResult {
     // SAFETY: Caller guarantees `riid` is null or readable.
     if !unsafe { matches_iid(riid, T::IIDS) } {
+        if crate::trace::d3d12_trace_enabled() {
+            // SAFETY: Validated for non-null and alignment.
+            let g = unsafe { checked_ref(riid) };
+            eprintln!("[d3d12x] hand_out_com({}) E_NOINTERFACE riid={g:?}", T::NAME);
+        }
         // SAFETY: `checked_write` validates non-null and alignment before writing.
         unsafe { checked_write(ppv_out, std::ptr::null_mut()) };
         return E_NOINTERFACE;
@@ -322,6 +327,11 @@ pub unsafe extern "win64" fn com_query_interface<V: 'static, T: ComClass>(
             unsafe { ppv_out.write(this.cast()) };
             S_OK
         } else {
+            if crate::trace::d3d12_trace_enabled() {
+                // SAFETY: Validated for non-null and alignment.
+                let g = unsafe { checked_ref(riid) };
+                eprintln!("[d3d12x] {}::QueryInterface E_NOINTERFACE riid={g:?}", T::NAME);
+            }
             // SAFETY: `ppv_out` verified non-null and aligned above.
             unsafe { ppv_out.write(std::ptr::null_mut()) };
             E_NOINTERFACE
@@ -360,6 +370,25 @@ pub unsafe extern "win64" fn com_release<V: 'static, T>(this: *mut ComObject<V, 
 /// Always safe to invoke under `extern "win64"`; takes no arguments and returns `E_NOTIMPL`.
 pub unsafe extern "win64" fn unimplemented_slot() -> HResult {
     E_NOTIMPL
+}
+
+/// Per-`(ComClass, SLOT)` diagnostic fallback `extern "win64"` thunk returning `E_NOTIMPL` while
+/// reporting the exact class name and vtable slot index on first call (or every call when
+/// `LEONIDA_VK_TRACE_D3D12=1`).
+///
+/// # Safety
+/// Always safe to invoke under `extern "win64"`; inspects only the four integer register args
+/// without dereferencing them and returns `E_NOTIMPL`.
+pub unsafe extern "win64" fn unimplemented_vtable_slot<T: ComClass, const SLOT: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> HResult {
+    ffi_guard(E_NOTIMPL, || {
+        crate::trace::note_unimplemented_slot(T::NAME, SLOT, a0, a1, a2, a3);
+        E_NOTIMPL
+    })
 }
 
 /// Thread-safe wrapper around a guest `IUnknown*` stored via `SetPrivateDataInterface`.

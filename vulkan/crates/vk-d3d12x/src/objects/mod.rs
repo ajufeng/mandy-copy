@@ -161,6 +161,9 @@ pub struct HeapXInner {
     pub stride_bytes: u32,
     /// Unified CPU/GPU VA of descriptor slot 0 (returned directly in `RAX` by slots 9 and 10).
     pub start_va: u64,
+    /// `true` when `start_va` was allocated via `__XMemAllocationHooks__` and must be freed via
+    /// the hook table on drop.
+    pub from_xmem_hooks: bool,
     pub _backing: Option<OwnedAlignedBuffer>,
 }
 
@@ -188,6 +191,12 @@ impl ComClass for HeapXInner {
 impl Drop for HeapXInner {
     fn drop(&mut self) {
         self.device.unregister_descriptor_heap_range(self.start_va);
+        if self.from_xmem_hooks {
+            self.device.free_via_xmem_hooks(
+                self.start_va,
+                crate::device::descriptor_heap::XMEM_DESCRIPTOR_HEAP_ATTRIBUTES,
+            );
+        }
     }
 }
 
@@ -229,6 +238,11 @@ unsafe extern "win64" fn heap_get_start_va_rax(this: *mut HeapXObject) -> u64 {
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return 0;
         };
+        crate::d3d12_trace!(
+            "HeapX({:?})::GetDescriptorHandleForHeapStart -> {:#x}",
+            obj.inner.id,
+            obj.inner.start_va
+        );
         obj.inner.start_va
     })
 }
@@ -339,6 +353,9 @@ pub struct ResourceXInner {
     /// in GPU-visible memory).
     pub live_mapped_ptr: Option<usize>,
     pub backing: Option<OwnedAlignedBuffer>,
+    /// Optional title-memory lease VA allocated via `__XMemAllocationHooks__` for committed
+    /// resources (`XMEM_COMMITTED_RESOURCE_ATTRIBUTES`), freed on drop.
+    pub xmem_lease_va: Option<u64>,
     /// Retained COM reference to the backing `ID3D12Heap` for `CreatePlacedResource`, preventing
     /// use-after-free if the guest releases the heap before releasing placed resources.
     pub placed_heap: Option<ComPtr<HeapMemVtable, HeapMemXInner>>,
@@ -375,6 +392,12 @@ impl Drop for ResourceXInner {
         }
         if let Some(ref hook) = self.device.resource_hook {
             hook.on_destroy_resource(self.id);
+        }
+        if let Some(lease_va) = self.xmem_lease_va {
+            self.device.free_via_xmem_hooks(
+                lease_va,
+                crate::device::resources::XMEM_COMMITTED_RESOURCE_ATTRIBUTES,
+            );
         }
     }
 }

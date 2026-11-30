@@ -207,6 +207,26 @@ impl PipelineSubmitGate {
         );
     }
 
+    /// Aliases a pending PSO ticket from `base_id` to `derived_id` (used for Xbox
+    /// `CreateDerivedPipelineState` when the base PSO is still compiling asynchronously).
+    /// Returns `true` if `base_id` was pending and `derived_id` was registered.
+    pub fn alias_pending(&self, base_id: PipelineId, derived_id: PipelineId) -> bool {
+        let mut map = self.pending_psos.write();
+        let Some(base) = map.get(&base_id) else {
+            return false;
+        };
+        let cloned = PendingPsoEntry {
+            ticket: base.ticket.clone(),
+            kind: base.kind,
+            is_mesh: base.is_mesh,
+            dynamic_vertex_stride: base.dynamic_vertex_stride,
+            promoted: base.promoted,
+            promote_spec: None,
+        };
+        map.insert(derived_id, cloned);
+        true
+    }
+
     /// Returns `true` if `id` is currently tracked as pending compilation.
     pub fn is_pending(&self, id: PipelineId) -> bool {
         self.pending_psos.read().contains_key(&id)

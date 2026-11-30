@@ -96,6 +96,12 @@ pub(crate) fn free_xmem_virtual_region(host: &crate::host_state::HleHostState, a
     let Some(reg) = host.xmem_virtual.lock().remove(&addr) else {
         return false;
     };
+    if crate::xmem_vmem::vmem_trace_enabled() {
+        eprintln!(
+            "[vmem] free_xmem_virtual_region base={:#x} pages={}",
+            reg.base_va, reg.page_count
+        );
+    }
     let total_bytes = reg.page_count * PAGE_GRANULARITY;
     #[cfg(target_os = "linux")]
     {
@@ -270,6 +276,11 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     hle_ffi_guard(FALSE, || {
         with_active_host(FALSE, |host| {
             let va = virtual_address as usize;
+            if crate::xmem_vmem::vmem_trace_enabled() {
+                eprintln!(
+                    "[vmem] XMemMapPhysicalPages va={va:#x} pages={page_count} prot={fl_protect:#x}"
+                );
+            }
             if va == 0 || !va.is_multiple_of(PAGE_GRANULARITY) || page_count == 0 {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
@@ -428,6 +439,9 @@ pub unsafe extern "win64" fn XMemUnmapPhysicalPages(
     hle_ffi_guard(FALSE, || {
         with_active_host(FALSE, |host| {
             let va = virtual_address as usize;
+            if crate::xmem_vmem::vmem_trace_enabled() {
+                eprintln!("[vmem] XMemUnmapPhysicalPages va={va:#x} pages={page_count}");
+            }
             if va == 0 || !va.is_multiple_of(PAGE_GRANULARITY) || page_count == 0 {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;

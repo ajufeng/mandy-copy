@@ -13,6 +13,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vk_memory::{VA_XMEM_MAX_END, VA_XMEM_START, WritePolicy};
@@ -28,6 +29,16 @@ use crate::host_state::{
     HleHostState, XMemSlotState, XMemVirtualRegion, align_up_64k, with_active_host,
 };
 use crate::xmem::{XMemAllocatePhysicalPages, XMemMapPhysicalPages, XMemUnmapPhysicalPages};
+
+#[inline]
+pub(crate) fn vmem_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEONIDA_VK_TRACE_VMEM")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
 
 const ALIGN_2M: usize = 2 * 1024 * 1024;
 
@@ -66,6 +77,69 @@ fn next_xmem_va_hint(len: usize, align: usize) -> Option<usize> {
 }
 
 impl HleHostState {
+    /// Commits `[req_addr, req_addr + size)` inside an existing `VirtualAlloc` or
+    /// `XMemVirtualAlloc` region with strict bounds and W^X validation.
+    pub(crate) fn commit_reserved_vmem(
+        &self,
+        req_addr: usize,
+        size: usize,
+        protect: u32,
+    ) -> Result<usize, u32> {
+        let cpu_prot = protect & !PAGE_GRAPHICS_MASK;
+        let Some(pal_prot) = win32_prot_to_pal(cpu_prot) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        if size == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        {
+            let mut regions = self.vmem_regions.lock();
+            if let Some(reg) = regions
+                .values_mut()
+                .find(|r| req_addr >= r.base && req_addr < r.base.saturating_add(r.size))
+            {
+                let Some((start_idx, end_idx)) = reg.granule_range(req_addr, size) else {
+                    return Err(ERROR_INVALID_ADDRESS);
+                };
+                let prot_base = reg.base + start_idx * PAGE_GRANULARITY;
+                let prot_len = (end_idx - start_idx) * PAGE_GRANULARITY;
+                // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned
+                // subrange of our exclusively tracked region under `self.vmem_regions` mutex.
+                unsafe {
+                    self.vmem
+                        .protect_range(prot_base, prot_len, pal_prot)
+                        .map_err(|_| ERROR_INVALID_ADDRESS)?;
+                }
+                for i in start_idx..end_idx {
+                    reg.granule_committed[i] = true;
+                    reg.granule_protect[i] = protect;
+                }
+                return Ok(prot_base);
+            }
+        }
+        let start_aligned = req_addr & !(PAGE_GRANULARITY - 1);
+        let raw_end = req_addr.checked_add(size).ok_or(ERROR_INVALID_PARAMETER)?;
+        let end_aligned = raw_end
+            .checked_add(PAGE_GRANULARITY - 1)
+            .map(|v| v & !(PAGE_GRANULARITY - 1))
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        let mut xregions = self.xmem_virtual.lock();
+        if let Some(region) = xregions.values_mut().find(|r| {
+            r.page_count
+                .checked_mul(PAGE_GRANULARITY)
+                .and_then(|bytes| r.base_va.checked_add(bytes))
+                .is_some_and(|end| start_aligned >= r.base_va && end_aligned <= end)
+        }) {
+            let start_slot = (start_aligned - region.base_va) / PAGE_GRANULARITY;
+            let sub_pages = (end_aligned - start_aligned) / PAGE_GRANULARITY;
+            if commit_subrange_locked(self, region, start_slot, sub_pages, pal_prot) {
+                return Ok(start_aligned);
+            }
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        Err(ERROR_INVALID_ADDRESS)
+    }
+
     /// Ensures a reserved `XMemVirtualRegion` is split into 64 KiB placeholder granules.
     pub(crate) fn ensure_xmem_split(
         &self,
@@ -169,7 +243,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesXbox(
     }
 }
 
-fn commit_subrange_locked(
+pub(crate) fn commit_subrange_locked(
     host: &HleHostState,
     region: &mut XMemVirtualRegion,
     start_slot: usize,
@@ -283,11 +357,32 @@ pub(crate) fn xmem_virtual_alloc_impl(
             if hint_raw != 0
                 && (want_replace || (want_commit && (fl_allocation_type & MEM_RESERVE) == 0))
             {
-                if !hint_raw.is_multiple_of(PAGE_GRANULARITY) {
-                    host.set_last_error(ERROR_INVALID_PARAMETER);
-                    return ptr::null_mut();
-                }
-                let Some(req_end) = hint_raw.checked_add(aligned_len) else {
+                let (eff_start, eff_len) = if want_replace {
+                    if !hint_raw.is_multiple_of(PAGE_GRANULARITY) {
+                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                        return ptr::null_mut();
+                    }
+                    (hint_raw, aligned_len)
+                } else {
+                    if dw_size == 0 {
+                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                        return ptr::null_mut();
+                    }
+                    let start_aligned = hint_raw & !(PAGE_GRANULARITY - 1);
+                    let Some(raw_end) = hint_raw.checked_add(dw_size) else {
+                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                        return ptr::null_mut();
+                    };
+                    let Some(end_aligned) = raw_end
+                        .checked_add(PAGE_GRANULARITY - 1)
+                        .map(|v| v & !(PAGE_GRANULARITY - 1))
+                    else {
+                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                        return ptr::null_mut();
+                    };
+                    (start_aligned, end_aligned - start_aligned)
+                };
+                let Some(req_end) = eff_start.checked_add(eff_len) else {
                     host.set_last_error(ERROR_INVALID_PARAMETER);
                     return ptr::null_mut();
                 };
@@ -296,15 +391,15 @@ pub(crate) fn xmem_virtual_alloc_impl(
                     r.page_count
                         .checked_mul(PAGE_GRANULARITY)
                         .and_then(|bytes| r.base_va.checked_add(bytes))
-                        .is_some_and(|end| hint_raw >= r.base_va && req_end <= end)
+                        .is_some_and(|end| eff_start >= r.base_va && req_end <= end)
                 }) {
                     if !want_commit {
-                        return hint_raw as *mut c_void;
+                        return eff_start as *mut c_void;
                     }
-                    let start_slot = (hint_raw - region.base_va) / PAGE_GRANULARITY;
-                    let sub_pages = aligned_len / PAGE_GRANULARITY;
+                    let start_slot = (eff_start - region.base_va) / PAGE_GRANULARITY;
+                    let sub_pages = eff_len / PAGE_GRANULARITY;
                     if commit_subrange_locked(host, region, start_slot, sub_pages, prot) {
-                        return hint_raw as *mut c_void;
+                        return eff_start as *mut c_void;
                     }
                     host.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return ptr::null_mut();
@@ -363,8 +458,156 @@ pub(crate) fn xmem_virtual_alloc_impl(
                 return ptr::null_mut();
             }
             let base = region.base_va;
+            if vmem_trace_enabled() {
+                eprintln!(
+                    "[vmem] XMemVirtualAlloc req={:#x} size={:#x} type={:#x} prot={:#x} -> base={:#x} pages={}",
+                    hint_raw, dw_size, fl_allocation_type, fl_protect, base, page_count
+                );
+            }
             host.xmem_virtual.lock().insert(base, region);
             base as *mut c_void
         })
     })
+}
+
+/// Decommits a 64 KiB-aligned subrange inside an `XMemVirtualAlloc` reservation for `VirtualFree`.
+///
+/// Unmaps each active `Mapped` section view back into a `NoAccess` placeholder via
+/// `host.vmem.unmap_view(..., true)` BEFORE updating `AddressSpace` and slot state, then recycles
+/// any unaliased internally-owned physical pages (`owned_pages`).
+pub(crate) fn decommit_xmem_virtual_range(
+    host: &HleHostState,
+    addr: usize,
+    dw_size: usize,
+) -> Result<(), u32> {
+    let mut xregions = host.xmem_virtual.lock();
+    let Some(base_va) = xregions
+        .values()
+        .find(|r| {
+            r.page_count
+                .checked_mul(PAGE_GRANULARITY)
+                .and_then(|bytes| r.base_va.checked_add(bytes))
+                .is_some_and(|end| addr >= r.base_va && addr < end)
+        })
+        .map(|r| r.base_va)
+    else {
+        return Err(ERROR_INVALID_ADDRESS);
+    };
+    let mut unmapped_page_ids: Vec<u64> = Vec::new();
+    let mut unmap_err: Option<u32> = None;
+    {
+        let xreg = xregions
+            .get_mut(&base_va)
+            .expect("region base_va just looked up under lock");
+        let region_bytes = xreg.page_count * PAGE_GRANULARITY;
+        let effective_len = if dw_size == 0 {
+            if addr != xreg.base_va {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            region_bytes
+        } else {
+            dw_size
+        };
+        let Some(req_end) = addr.checked_add(effective_len) else {
+            return Err(ERROR_INVALID_PARAMETER);
+        };
+        if req_end > xreg.base_va + region_bytes {
+            return Err(ERROR_INVALID_ADDRESS);
+        }
+        let start_idx = (addr - xreg.base_va) / PAGE_GRANULARITY;
+        let end_idx = (req_end - xreg.base_va).div_ceil(PAGE_GRANULARITY);
+        for i in start_idx..end_idx {
+            if let XMemSlotState::Mapped { page_id, .. } = xreg.slots[i] {
+                let target_va = xreg.base_va + i * PAGE_GRANULARITY;
+                // SAFETY: `target_va` is an active 64 KiB mapped view owned exclusively by `xreg`.
+                if unsafe { host.vmem.unmap_view(target_va, PAGE_GRANULARITY, true) }.is_err() {
+                    unmap_err = Some(ERROR_INVALID_ADDRESS);
+                    break;
+                }
+                host.sync_xmem_unmap_from_address_space(target_va);
+                xreg.slots[i] = XMemSlotState::Placeholder;
+                unmapped_page_ids.push(page_id);
+            }
+        }
+    }
+
+    if !unmapped_page_ids.is_empty() {
+        let mut to_free: Vec<u64> = Vec::new();
+        for pid in unmapped_page_ids {
+            let still_mapped = xregions.values().any(|r| {
+                r.slots
+                    .iter()
+                    .any(|s| matches!(*s, XMemSlotState::Mapped { page_id, .. } if page_id == pid))
+            });
+            if still_mapped {
+                continue;
+            }
+            if let Some(xreg) = xregions.get_mut(&base_va)
+                && let Some(pos) = xreg.owned_pages.iter().position(|&id| id == pid)
+            {
+                xreg.owned_pages.swap_remove(pos);
+                to_free.push(pid);
+            }
+        }
+        if !to_free.is_empty() {
+            let mut phys = host.xmem_phys.lock();
+            for pid in to_free {
+                host.sync_xmem_free_page_in_address_space(pid);
+                let _ = phys.free_page(pid);
+            }
+        }
+    }
+
+    match unmap_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Updates CPU protection on a committed subrange inside an `XMemVirtualAlloc` reservation for
+/// `VirtualProtect`, rejecting any range containing uncommitted `Placeholder` slots.
+pub(crate) fn protect_xmem_virtual_range(
+    host: &HleHostState,
+    addr: usize,
+    dw_size: usize,
+    pal_prot: PageProt,
+) -> Result<u32, u32> {
+    let start_aligned = addr & !(PAGE_GRANULARITY - 1);
+    let end_aligned = addr
+        .checked_add(dw_size)
+        .and_then(|e| e.checked_add(PAGE_GRANULARITY - 1))
+        .map(|e| e & !(PAGE_GRANULARITY - 1))
+        .ok_or(ERROR_INVALID_ADDRESS)?;
+    let mut xregions = host.xmem_virtual.lock();
+    let Some(xreg) = xregions.values_mut().find(|r| {
+        r.page_count
+            .checked_mul(PAGE_GRANULARITY)
+            .and_then(|bytes| r.base_va.checked_add(bytes))
+            .is_some_and(|end| start_aligned >= r.base_va && end_aligned <= end)
+    }) else {
+        return Err(ERROR_INVALID_ADDRESS);
+    };
+    let start_slot = (start_aligned - xreg.base_va) / PAGE_GRANULARITY;
+    let end_slot = (end_aligned - xreg.base_va) / PAGE_GRANULARITY;
+    if start_slot >= end_slot
+        || !xreg.slots[start_slot..end_slot]
+            .iter()
+            .all(|s| matches!(*s, XMemSlotState::Mapped { .. }))
+    {
+        return Err(ERROR_INVALID_ADDRESS);
+    }
+    let prev_prot = match xreg.slots[start_slot] {
+        XMemSlotState::Mapped { prot, .. } => crate::abi::pal_prot_to_win32(prot),
+        XMemSlotState::Placeholder => return Err(ERROR_INVALID_ADDRESS),
+    };
+    let prot_len = (end_slot - start_slot) * PAGE_GRANULARITY;
+    // SAFETY: `[start_aligned, end_aligned)` is validated as all-`Mapped` inside `xreg` under lock.
+    unsafe { host.vmem.protect_range(start_aligned, prot_len, pal_prot) }
+        .map_err(|_| ERROR_INVALID_ADDRESS)?;
+    for slot in &mut xreg.slots[start_slot..end_slot] {
+        if let XMemSlotState::Mapped { prot, .. } = slot {
+            *prot = pal_prot;
+        }
+    }
+    Ok(prev_prot)
 }

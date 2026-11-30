@@ -5,8 +5,9 @@
 
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use smallvec::SmallVec;
 use vk_backend::QueueRole;
@@ -213,6 +214,12 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 items.push(pair);
             }
         }
+        crate::d3d12_trace_v!(
+            "QueueX({:?})::ExecuteCommandLists count={} valid={}",
+            queue_obj.inner.role,
+            num_lists,
+            items.len()
+        );
         queue_obj.inner.execute_lists_with_allocators(&items);
     });
 }
@@ -346,6 +353,12 @@ unsafe extern "win64" fn queue_get_timestamp_frequency(
     })
 }
 
+/// Process-wide monotonic clock epoch for `GetClockCalibration`.
+fn clock_calibration_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
 /// Slot 19 (Older 17): `ID3D12CommandQueue::GetClockCalibration`.
 unsafe extern "win64" fn queue_get_clock_calibration(
     this: *mut QueueXObject,
@@ -353,15 +366,36 @@ unsafe extern "win64" fn queue_get_clock_calibration(
     p_cpu_timestamp: *mut u64,
 ) -> HResult {
     ffi_guard(E_FAIL, || {
+        // SAFETY: Validated for non-null and alignment.
+        let Some(q) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        let elapsed_ns = clock_calibration_epoch().elapsed().as_nanos();
+        // QPC runs at 10 MHz (`10_000_000` ticks/sec); GPU ticks scale by `timestamp_frequency_hz`.
+        let cpu_ticks = ((elapsed_ns / 100) as u64).max(1);
+        let freq = u128::from(q.inner.device.timestamp_frequency_hz.max(1));
+        let gpu_ticks = ((elapsed_ns.saturating_mul(freq) / 1_000_000_000) as u64).max(1);
+        // SAFETY: `checked_write` validates non-null and alignment.
+        if !unsafe { checked_write(p_gpu_timestamp, gpu_ticks) } {
+            return E_INVALIDARG;
+        }
+        // SAFETY: `checked_write` validates non-null and alignment.
+        if !unsafe { checked_write(p_cpu_timestamp, cpu_ticks) } {
+            return E_INVALIDARG;
+        }
+        S_OK
+    })
+}
+
+/// Console-only queue control no-op returning `S_OK` (Newer slots 14/15, `SuspendX` 23/21,
+/// `ResumeX` 24/22 — `docs/d3d12_xs_console_abi.md` §4).
+unsafe extern "win64" fn queue_console_noop_ok(
+    this: *mut QueueXObject,
+    _a0: usize,
+    _a1: usize,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
         if this.is_null() {
-            return E_INVALIDARG;
-        }
-        // SAFETY: `checked_write` validates non-null and alignment.
-        if !unsafe { checked_write(p_gpu_timestamp, 0) } {
-            return E_INVALIDARG;
-        }
-        // SAFETY: `checked_write` validates non-null and alignment.
-        if !unsafe { checked_write(p_cpu_timestamp, 0) } {
             return E_INVALIDARG;
         }
         S_OK
@@ -605,7 +639,11 @@ unsafe extern "win64" fn queue_present_x(
             params.immediate_threshold_percent
         };
 
-        inner.presents.fetch_add(1, Ordering::Relaxed);
+        let presents = inner.presents.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::d3d12_trace!(
+            "QueueX({:?})::PresentX #{presents} planes={plane_count} primary={primary_resource:?} token={frame_token}",
+            inner.role
+        );
         let sync = if frame_token != 0 {
             let timing = inner.device.frame_pacer.present_timing(frame_token);
             let decision = decide_present_sync(timing.late_us, timing.period_us, threshold_pct);
@@ -635,7 +673,7 @@ unsafe extern "win64" fn queue_present_x(
 
 /// Declarative `const` builder generating both `Newer` and `Older` (`-2` at slot 14+) `QueueX` vtables.
 const fn build_queue_vtable(era: ConsoleAbiEra) -> QueueVtable {
-    VtableBuilder::<{ queue_slots::TABLE_LEN }>::new_d3d12_object::<QueueXInner>()
+    let mut b = VtableBuilder::<{ queue_slots::TABLE_LEN }>::new_d3d12_object::<QueueXInner>()
         .with_slot(queue_slots::GET_DEVICE, queue_get_device as VtableSlot)
         .with_slot(
             queue_slots::EXECUTE_COMMAND_LISTS,
@@ -643,7 +681,19 @@ const fn build_queue_vtable(era: ConsoleAbiEra) -> QueueVtable {
         )
         .with_slot(queue_slots::SET_MARKER, queue_debug_marker as VtableSlot)
         .with_slot(queue_slots::BEGIN_EVENT, queue_debug_marker as VtableSlot)
-        .with_slot(queue_slots::END_EVENT, queue_end_event as VtableSlot)
+        .with_slot(queue_slots::END_EVENT, queue_end_event as VtableSlot);
+    if era.is_newer() {
+        b = b
+            .with_slot(
+                queue_slots::NEWER_CONSOLE_NOOP_14,
+                queue_console_noop_ok as VtableSlot,
+            )
+            .with_slot(
+                queue_slots::NEWER_CONSOLE_NOOP_15,
+                queue_console_noop_ok as VtableSlot,
+            );
+    }
+    b
         // Shifted slots (>= 14 in Older -> +2 in Newer):
         .with_queue_slot(era, queue_slots::OLDER_SIGNAL, queue_signal as VtableSlot)
         .with_queue_slot(era, queue_slots::OLDER_WAIT, queue_wait as VtableSlot)
@@ -661,6 +711,16 @@ const fn build_queue_vtable(era: ConsoleAbiEra) -> QueueVtable {
             era,
             queue_slots::OLDER_GET_DESC,
             queue_get_desc as VtableSlot,
+        )
+        .with_queue_slot(
+            era,
+            queue_slots::OLDER_SUSPEND_X,
+            queue_console_noop_ok as VtableSlot,
+        )
+        .with_queue_slot(
+            era,
+            queue_slots::OLDER_RESUME_X,
+            queue_console_noop_ok as VtableSlot,
         )
         .with_queue_slot(
             era,

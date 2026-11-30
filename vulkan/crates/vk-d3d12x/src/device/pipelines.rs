@@ -301,6 +301,79 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
     })
 }
 
+/// Xbox `CreateDerivedPipelineState` (device slot 55) record byte size (`0x14c` = 4-byte tag +
+/// 328-byte payload).
+const DERIVED_PSO_RECORD_SIZE: usize = 0x14c;
+/// Maximum number of derived state override records accepted by Xbox slot 55.
+const DERIVED_PSO_MAX_RECORDS: u32 = 4;
+
+/// Slot 55: `CreateDerivedPipelineState(p_base_pso, count, p_records, riid, ppv_out)`.
+///
+/// Validates `count in 1..=4`, each `0x14c`-byte record header tag (`0` DepthStencil, `1`
+/// Rasterizer, `2` Blend, `3` SampleMask, `5` StencilReadWriteMask), and clones the base PSO's
+/// metadata into a fresh `PsoXObject` registered with `pipeline_hook`.
+pub(crate) unsafe extern "win64" fn dev_create_derived_pso(
+    this: *mut DeviceXObject,
+    base_pso: *mut PsoXObject,
+    count: u32,
+    p_records: *const u8,
+    riid: *const Guid,
+    ppv_out: *mut *mut c_void,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
+        // SAFETY: Validated for non-null and alignment.
+        let (Some(dev), Some(base_obj)) =
+            (unsafe { checked_ref(this) }, unsafe { checked_ref(base_pso) })
+        else {
+            return E_INVALIDARG;
+        };
+        if count == 0 || count > DERIVED_PSO_MAX_RECORDS {
+            return E_INVALIDARG;
+        }
+        let Some(total_bytes) = (count as usize).checked_mul(DERIVED_PSO_RECORD_SIZE) else {
+            return E_INVALIDARG;
+        };
+        // SAFETY: Validated non-null and bounded `count * 0x14c` readable bytes.
+        let Some(records) = (unsafe { checked_slice(p_records, total_bytes) }) else {
+            return E_INVALIDARG;
+        };
+        for i in 0..(count as usize) {
+            let off = i * DERIVED_PSO_RECORD_SIZE;
+            let tag = u32::from_le_bytes(
+                records[off..off + 4].try_into().unwrap_or([0xFF; 4]),
+            );
+            if !matches!(tag, 0 | 1 | 2 | 3 | 5) {
+                crate::d3d12_trace!(
+                    "CreateDerivedPipelineState(slot 55) rejected unknown tag={tag}"
+                );
+                return E_INVALIDARG;
+            }
+        }
+        let state = Arc::clone(&dev.inner.state);
+        let id = state.alloc_pipeline_id();
+        crate::d3d12_trace!(
+            "CreateDerivedPipelineState(slot 55) base={:?} count={count} -> id={:?}",
+            base_obj.inner.id,
+            id
+        );
+        if let Some(ref hook) = state.pipeline_hook {
+            hook.on_create_derived_pso(base_obj.inner.id, id);
+        }
+        let inner = PsoXInner {
+            inline_record: base_obj.inner.inline_record,
+            device: state,
+            id,
+            bind_point: base_obj.inner.bind_point,
+            blob_a_state: base_obj.inner.blob_a_state,
+            blend_regs: base_obj.inner.blend_regs,
+            depth_raster_regs: base_obj.inner.depth_raster_regs,
+            serialized_blob: base_obj.inner.serialized_blob.clone(),
+        };
+        // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
+        unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
+    })
+}
+
 /// Slot 56 & 66: `SerializeGraphicsPipelineStateX` / `SerializeComputePipelineStateX`.
 pub(crate) unsafe extern "win64" fn dev_serialize_pso_x(
     this: *mut DeviceXObject,
@@ -374,9 +447,11 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
             }
         )
         else {
+            crate::d3d12_trace!("DeserializeGraphicsPipelineStateX(slot 57) FAILED validate_blob_pair");
             return E_INVALIDARG;
         };
         if state_blob.is_empty() && desc.pipeline_blob_size == 0 {
+            crate::d3d12_trace!("DeserializeGraphicsPipelineStateX(slot 57) FAILED empty blobs");
             return E_INVALIDARG;
         }
         let blend_regs = if state_blob.is_empty() {
@@ -448,9 +523,11 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_compute_pso_x(
                 validate_blob_pair(desc.p_kind7, desc.kind7_size),
             )
         }) else {
+            crate::d3d12_trace!("DeserializeComputePipelineStateX(slot 67) FAILED validate_blob_pair");
             return E_INVALIDARG;
         };
         if kind0.is_empty() && kind1.is_empty() && desc.kind6_size == 0 && desc.kind7_size == 0 {
+            crate::d3d12_trace!("DeserializeComputePipelineStateX(slot 67) FAILED empty blobs");
             return E_INVALIDARG;
         }
         let primary = if !kind0.is_empty() { kind0 } else { kind1 };

@@ -1,10 +1,13 @@
 //! `DeviceX` (`ID3D12DeviceX` / `ID3D12Device11`) COM implementation and
 //! `D3D12XboxCreateDevice` (`extern "win64"`) entry export.
 
+pub(crate) mod console_slots;
 pub(crate) mod descriptor_enc;
+pub(crate) mod descriptor_heap;
 pub(crate) mod descriptors;
 pub(crate) mod features;
 pub(crate) mod pipelines;
+pub(crate) mod resource_layout;
 pub(crate) mod resources;
 
 use std::ffi::c_void;
@@ -21,17 +24,15 @@ use crate::fence::{FENCE_VTABLE, FenceXInner};
 use crate::ffi::{checked_ref, checked_slice, checked_write, ffi_guard};
 use crate::list::{ListXInner, ROOT_PARAM_STRIDE_DWORDS, list_vtable_for_era};
 use crate::objects::{
-    ALLOCATOR_VTABLE, AllocatorXInner, AllocatorXObject, CMD_SIG_VTABLE, CmdSigXInner, HEAP_VTABLE,
-    HeapXInner, OwnedAlignedBuffer, PsoXObject, QUERY_HEAP_VTABLE, QueryHeapXInner,
-    ROOT_SIG_VTABLE, RootSigXInner, descriptor_increment_size,
+    ALLOCATOR_VTABLE, AllocatorXInner, AllocatorXObject, CMD_SIG_VTABLE, CmdSigXInner, PsoXObject,
+    QUERY_HEAP_VTABLE, QueryHeapXInner, ROOT_SIG_VTABLE, RootSigXInner,
 };
 use crate::queue::{QueueXInner, queue_vtable_for_era};
 use crate::state::{DeviceRuntimeConfig, DeviceState};
 use crate::types::{
     D3D12XBOX_CHECKED_VERSION, D3d12CommandQueueDesc, D3d12CommandSignatureDesc,
-    D3d12DescriptorHeapDesc, D3d12QueryHeapDesc, D3d12XboxCommandQueueDesc,
-    D3d12XboxCreateDeviceParameters, DEVICE_IIDS, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG,
-    E_NOINTERFACE, E_OUTOFMEMORY, Guid, HResult, S_FALSE, S_OK,
+    D3d12QueryHeapDesc, D3d12XboxCommandQueueDesc, D3d12XboxCreateDeviceParameters, DEVICE_IIDS,
+    DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, Guid, HResult, S_FALSE, S_OK,
 };
 
 /// Xbox-specific indirect argument type `D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH` (`105`).
@@ -195,6 +196,10 @@ pub fn create_device_x(config: DeviceRuntimeConfig) -> ComPtr<DeviceVtable, Devi
 /// Hands out the parent `DeviceX` COM interface preserving COM pointer identity (and private data)
 /// for child `GetDevice` (slot 7) calls, falling back to a wrapper if the primary device already
 /// dropped while children outlived it.
+///
+/// # Safety
+/// `riid` must be null or point to a valid readable [`Guid`], and `ppv_out` must be null or point
+/// to aligned writable memory for a `*mut c_void` COM output interface pointer.
 pub(crate) unsafe fn hand_out_device_from_state(
     state: Arc<DeviceState>,
     riid: *const Guid,
@@ -434,95 +439,6 @@ unsafe extern "win64" fn dev_create_command_list_x(
     })
 }
 
-/// Slot 14: `CreateDescriptorHeap` (supports both 16-byte PC `D3D12_DESCRIPTOR_HEAP_DESC` and
-/// 32-byte Xbox console-extended descriptor heap desc with title-managed VA at `+0x10` and byte
-/// size at `+0x18`).
-unsafe extern "win64" fn dev_create_descriptor_heap(
-    this: *mut DeviceXObject,
-    p_desc: *const D3d12DescriptorHeapDesc,
-    riid: *const Guid,
-    ppv_out: *mut *mut c_void,
-) -> HResult {
-    ffi_guard(E_FAIL, || {
-        // SAFETY: Validated for non-null and alignment.
-        let (Some(dev), Some(&desc)) =
-            (unsafe { checked_ref(this) }, unsafe { checked_ref(p_desc) })
-        else {
-            return E_INVALIDARG;
-        };
-        let stride_bytes = descriptor_increment_size(desc.heap_type);
-        if stride_bytes == 0 {
-            return E_INVALIDARG;
-        }
-        let Some(expected_bytes_u64) = u64::from(desc.num_descriptors).checked_mul(u64::from(stride_bytes)) else {
-            return E_OUTOFMEMORY;
-        };
-        let state = Arc::clone(&dev.inner.state);
-
-        // Only inspect the 32-byte Xbox console-extended descriptor tail (`+0x10` title VA,
-        // `+0x18` byte size) when opted-in on `DeviceState` (live Xbox guest PE execution).
-        // Plain 16-byte PC callers never read past `sizeof(D3d12DescriptorHeapDesc)`.
-        let mut console_va_opt: Option<(u64, u64)> = None;
-        if state.console_extended_descriptor_heap.load(Ordering::Acquire)
-            && desc.heap_type <= 3
-            && (desc.flags & !1) == 0
-            && expected_bytes_u64 > 0
-        {
-            let tail = (p_desc as *const u8).wrapping_add(16);
-            // SAFETY: `console_extended_descriptor_heap` opts into the 32-byte Xbox console
-            // `CreateDescriptorHeap` ABI, so `[p_desc + 16..p_desc + 32)` is valid caller memory.
-            let (cand_va, cand_size) = unsafe {
-                (
-                    tail.cast::<u64>().read_unaligned(),
-                    tail.add(8).cast::<u64>().read_unaligned(),
-                )
-            };
-            if cand_size == expected_bytes_u64 && state.is_valid_console_heap_va(cand_va, cand_size)
-            {
-                console_va_opt = Some((cand_va, cand_size));
-            }
-        }
-
-        let (start_va, alloc_len, backing) = if let Some((va, len)) = console_va_opt {
-            (va, len, None)
-        } else {
-            let Some(total_bytes) = usize::try_from(expected_bytes_u64)
-                .ok()
-                .map(|n| n.max(stride_bytes as usize))
-            else {
-                return E_OUTOFMEMORY;
-            };
-            let Some(owned) = OwnedAlignedBuffer::alloc_zeroed(total_bytes, 64) else {
-                return E_OUTOFMEMORY;
-            };
-            let va = owned.va();
-            let len = owned.len() as u64;
-            (va, len, Some(owned))
-        };
-
-        state.register_descriptor_heap_range(start_va, alloc_len, desc.heap_type, desc.flags);
-        let id = state.alloc_heap_id();
-        let inner = HeapXInner {
-            device: state,
-            id,
-            desc,
-            stride_bytes,
-            start_va,
-            _backing: backing,
-        };
-        // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
-        unsafe { hand_out_com(ComObject::new_boxed(&HEAP_VTABLE, inner), riid, ppv_out) }
-    })
-}
-
-/// Slot 15: `GetDescriptorHandleIncrementSize` (**32 B** CBV/SRV/UAV, **16 B** Sampler).
-unsafe extern "win64" fn dev_get_descriptor_increment_size(
-    _this: *mut DeviceXObject,
-    heap_type: u32,
-) -> u32 {
-    descriptor_increment_size(heap_type)
-}
-
 /// Slot 16: `CreateRootSignature`.
 unsafe extern "win64" fn dev_create_root_signature(
     this: *mut DeviceXObject,
@@ -736,6 +652,7 @@ unsafe extern "win64" fn dev_create_command_signature(
 /// Static vtable for [`DeviceXObject`] (`ID3D12DeviceX`, 160 slots).
 pub static DEVICE_VTABLE: DeviceVtable =
     VtableBuilder::<{ device_slots::TABLE_LEN }>::new_d3d12_object::<DeviceXInner>()
+        .with_slot(0, crate::dxgi::device_query_interface as VtableSlot)
         .with_slot(device_slots::GET_NODE_COUNT, dev_get_node_count as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_QUEUE, dev_create_command_queue as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_ALLOCATOR, dev_create_command_allocator as VtableSlot)
@@ -743,8 +660,8 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::CREATE_COMPUTE_PIPELINE_STATE, pipelines::dev_create_compute_pso as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_LIST, dev_create_command_list as VtableSlot)
         .with_slot(device_slots::CHECK_FEATURE_SUPPORT, features::dev_check_feature_support as VtableSlot)
-        .with_slot(device_slots::CREATE_DESCRIPTOR_HEAP, dev_create_descriptor_heap as VtableSlot)
-        .with_slot(device_slots::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE, dev_get_descriptor_increment_size as VtableSlot)
+        .with_slot(device_slots::CREATE_DESCRIPTOR_HEAP, descriptor_heap::dev_create_descriptor_heap as VtableSlot)
+        .with_slot(device_slots::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE, descriptor_heap::dev_get_descriptor_increment_size as VtableSlot)
         .with_slot(device_slots::CREATE_ROOT_SIGNATURE, dev_create_root_signature as VtableSlot)
         .with_slot(device_slots::CREATE_CONSTANT_BUFFER_VIEW, descriptors::dev_create_cbv as VtableSlot)
         .with_slot(device_slots::CREATE_SHADER_RESOURCE_VIEW, descriptors::dev_create_srv as VtableSlot)
@@ -754,17 +671,19 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::CREATE_SAMPLER, descriptors::dev_create_sampler as VtableSlot)
         .with_slot(device_slots::COPY_DESCRIPTORS, descriptors::dev_copy_descriptors as VtableSlot)
         .with_slot(device_slots::COPY_DESCRIPTORS_SIMPLE, descriptors::dev_copy_descriptors_simple as VtableSlot)
-        .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO, resources::dev_get_resource_allocation_info as VtableSlot)
+        .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO, resource_layout::dev_get_resource_allocation_info as VtableSlot)
+        .with_slot(device_slots::GET_CUSTOM_HEAP_PROPERTIES, console_slots::dev_get_custom_heap_properties as VtableSlot)
         .with_slot(device_slots::CREATE_COMMITTED_RESOURCE, resources::dev_create_committed_resource as VtableSlot)
         .with_slot(device_slots::CREATE_HEAP, resources::dev_create_heap as VtableSlot)
         .with_slot(device_slots::CREATE_PLACED_RESOURCE, resources::dev_create_placed_resource as VtableSlot)
         .with_slot(device_slots::CREATE_FENCE, dev_create_fence as VtableSlot)
         .with_slot(device_slots::GET_DEVICE_REMOVED_REASON, dev_get_device_removed_reason as VtableSlot)
-        .with_slot(device_slots::GET_COPYABLE_FOOTPRINTS, resources::dev_get_copyable_footprints as VtableSlot)
+        .with_slot(device_slots::GET_COPYABLE_FOOTPRINTS, resource_layout::dev_get_copyable_footprints as VtableSlot)
         .with_slot(device_slots::CREATE_QUERY_HEAP, dev_create_query_heap as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_SIGNATURE, dev_create_command_signature as VtableSlot)
         .with_slot(device_slots::CREATE_PLACED_RESOURCE_X, resources::dev_create_placed_resource as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_QUEUE_X, dev_create_command_queue_x as VtableSlot)
+        .with_slot(device_slots::CREATE_DERIVED_PIPELINE_STATE, pipelines::dev_create_derived_pso as VtableSlot)
         .with_slot(device_slots::SERIALIZE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_serialize_pso_x as VtableSlot)
         .with_slot(device_slots::DESERIALIZE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_deserialize_graphics_pso_x as VtableSlot)
         .with_slot(device_slots::CREATE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_create_graphics_pso as VtableSlot)
@@ -772,6 +691,9 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::CREATE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_create_compute_pso_x as VtableSlot)
         .with_slot(device_slots::SERIALIZE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_serialize_pso_x as VtableSlot)
         .with_slot(device_slots::DESERIALIZE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_deserialize_compute_pso_x as VtableSlot)
+        .with_slot(device_slots::SET_DEBUG_ERROR_FILTER_X, features::dev_set_debug_error_filter_x as VtableSlot)
+        .with_slot(device_slots::CREATE_PLACED_SHADER_RESOURCE_VIEW_X, console_slots::dev_create_placed_srv_x as VtableSlot)
+        .with_slot(device_slots::CREATE_PLACED_UNORDERED_ACCESS_VIEW_X, console_slots::dev_create_placed_uav_x as VtableSlot)
         .with_slot(device_slots::CREATE_COMMAND_LIST_X, dev_create_command_list_x as VtableSlot)
         .with_slot(device_slots::REGISTER_PAGE_POOL_X, features::dev_register_page_pool_x as VtableSlot)
         .with_slot(device_slots::UNREGISTER_PAGE_POOL_X, features::dev_unregister_page_pool_x as VtableSlot)
@@ -781,6 +703,7 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::WAIT_FRAME_EVENT_X, features::dev_wait_frame_event_x as VtableSlot)
         .with_slot(device_slots::GET_FRAME_STATISTICS_X, features::dev_get_frame_statistics_x as VtableSlot)
         .with_slot(device_slots::CREATE_PIPELINE_STATE_STREAM, pipelines::dev_create_pipeline_state_stream as VtableSlot)
+        .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO_2, console_slots::dev_get_resource_allocation_info_2 as VtableSlot)
         .with_slot(device_slots::CREATE_COMMITTED_RESOURCE_3, resources::dev_create_committed_resource_3 as VtableSlot)
         .with_slot(device_slots::CREATE_PLACED_RESOURCE_AT_ADDRESS_X, resources::dev_create_placed_resource_at_address_x as VtableSlot)
         .build();

@@ -122,14 +122,19 @@ unsafe extern "win64" fn list_reset_x(
     this: *mut ListXObject,
     allocator: *mut AllocatorXObject,
     pso: *mut PsoXObject,
-    _flags: u32,
+    flags: u32,
 ) -> HResult {
     ffi_guard(E_FAIL, || {
         // SAFETY: Validated for non-null and alignment.
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.inner.reset(allocator, pso)
+        let hr = obj.inner.reset(allocator, pso);
+        crate::d3d12_trace_v!(
+            "ListX({this:p})::ResetX(alloc={allocator:p}, pso={pso:p}, flags={flags:#x}) -> hr={:#010x}",
+            hr as u32
+        );
+        hr
     })
 }
 
@@ -282,9 +287,20 @@ unsafe extern "win64" fn list_barrier(
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
+            crate::d3d12_trace_v!("ListX({this:p})::Barrier(groups={num_groups})");
             obj.inner.record_enhanced_barriers(num_groups, p_groups);
         }
     });
+}
+
+/// Console state/hint no-op slot (`SOSetTargets`, `EndEvent`, `PsDepthOrder`, `DriverHintX`,
+/// `RSSetShadingRate`) returning `()`.
+unsafe extern "win64" fn list_noop_void(
+    _this: *mut ListXObject,
+    _a0: usize,
+    _a1: usize,
+    _a2: usize,
+) {
 }
 
 /// Slot 148 (Newer-only): `AllocateUploadMemory(size_bytes, alignment)` backed by the bound
@@ -299,7 +315,11 @@ unsafe extern "win64" fn list_allocate_upload_memory(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return std::ptr::null_mut();
         };
-        obj.inner.allocate_upload_memory(size_bytes, alignment)
+        let ptr = obj.inner.allocate_upload_memory(size_bytes, alignment);
+        crate::d3d12_trace_v!(
+            "ListX({this:p})::AllocateUploadMemory(size={size_bytes:#x}, align={alignment:#x}) -> {ptr:p}"
+        );
+        ptr
     })
 }
 
@@ -326,11 +346,10 @@ const fn build_list_vtable(era: ConsoleAbiEra) -> ListVtable {
         .with_slot(list_slots::OM_SET_STENCIL_REF, list_om_set_stencil_ref as VtableSlot)
         .with_slot(list_slots::SET_PIPELINE_STATE, list_set_pipeline_state as VtableSlot)
         .with_slot(list_slots::RESOURCE_BARRIER, list_resource_barrier as VtableSlot)
-        .with_slot(list_slots::EXECUTE_BUNDLE, list_execute_bundle as VtableSlot)
         .with_slot(list_slots::BEGIN_QUERY, list_begin_query as VtableSlot)
         .with_slot(list_slots::END_QUERY, list_end_query as VtableSlot)
         .with_slot(list_slots::RESOLVE_QUERY_DATA, list_resolve_query_data as VtableSlot)
-        .with_slot(list_slots::SET_PREDICATION, list_set_predication as VtableSlot)
+        .with_slot(list_slots::EXECUTE_BUNDLE, list_execute_bundle as VtableSlot)
         .with_slot(list_slots::SET_DESCRIPTOR_HEAPS, list_set_descriptor_heaps as VtableSlot)
         .with_slot(list_slots::SET_COMPUTE_ROOT_SIGNATURE, list_set_root_signature as VtableSlot)
         .with_slot(list_slots::SET_GRAPHICS_ROOT_SIGNATURE, list_set_root_signature as VtableSlot)
@@ -348,13 +367,16 @@ const fn build_list_vtable(era: ConsoleAbiEra) -> ListVtable {
         .with_slot(list_slots::SET_GRAPHICS_ROOT_UAV, list_set_root_view::<false> as VtableSlot)
         .with_slot(list_slots::IA_SET_INDEX_BUFFER, list_ia_set_index_buffer as VtableSlot)
         .with_slot(list_slots::IA_SET_VERTEX_BUFFERS, list_ia_set_vertex_buffers as VtableSlot)
+        .with_slot(list_slots::SO_SET_TARGETS, list_noop_void as VtableSlot)
         .with_slot(list_slots::OM_SET_RENDER_TARGETS, list_om_set_render_targets as VtableSlot)
         .with_slot(list_slots::CLEAR_DEPTH_STENCIL_VIEW, list_clear_dsv as VtableSlot)
         .with_slot(list_slots::CLEAR_RENDER_TARGET_VIEW, list_clear_rtv as VtableSlot)
         .with_slot(list_slots::CLEAR_UAV_UINT, list_clear_uav_uint as VtableSlot)
         .with_slot(list_slots::CLEAR_UAV_FLOAT, list_clear_uav_float as VtableSlot)
         .with_slot(list_slots::DISCARD_RESOURCE, list_discard_resource as VtableSlot)
-        // Shifted slots (>= 59 in Older -> +2 in Newer):
+        // Shifted slots (>= 57 in Older -> +2 in Newer):
+        .with_list_slot(era, list_slots::OLDER_SET_PREDICATION, list_set_predication as VtableSlot)
+        .with_list_slot(era, list_slots::OLDER_END_EVENT, list_noop_void as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_EXECUTE_INDIRECT, list_execute_indirect as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_COPY_MEMORY_TO_MEMORY_X, list_copy_memory_to_memory_x as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_OM_SET_DEPTH_BOUNDS, list_om_set_depth_bounds as VtableSlot)
@@ -362,10 +384,13 @@ const fn build_list_vtable(era: ConsoleAbiEra) -> ListVtable {
         .with_list_slot(era, list_slots::OLDER_WRITE_VALUE_64, list_write_value_64 as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_WAIT_VALUE_32, list_wait_value_32 as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_WAIT_VALUE_64, list_wait_value_64 as VtableSlot)
+        .with_list_slot(era, list_slots::OLDER_PS_DEPTH_ORDER, list_noop_void as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_DISPATCH_X, list_dispatch_x as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_COPY_TEXTURE_REGION_X, list_copy_texture_region_x as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_COPY_RESOURCE_X, list_copy_resource_x as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_DISPATCH_MESH_X, list_dispatch_mesh_x as VtableSlot)
+        .with_list_slot(era, list_slots::OLDER_DRIVER_HINT_X, list_noop_void as VtableSlot)
+        .with_list_slot(era, list_slots::OLDER_RS_SET_SHADING_RATE, list_noop_void as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_DISPATCH_MESH, list_dispatch_mesh as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_FULL_PIPELINE_SYNC_0, list_full_pipeline_sync::<131> as VtableSlot)
         .with_list_slot(era, list_slots::OLDER_FULL_PIPELINE_SYNC_1, list_full_pipeline_sync::<132> as VtableSlot)
