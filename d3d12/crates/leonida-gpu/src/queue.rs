@@ -466,6 +466,16 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// With the line ([`behind`]): `f` with the host lists of the next submission
+/// in it that nothing holds, under the line's lock (`behind::next_lists`).
+#[cfg(windows)]
+pub(crate) fn next_lists<R>(f: impl FnOnce(&[&crate::host::HostList]) -> R) -> Option<R> {
+    if !behind::on() {
+        return None;
+    }
+    behind::next_lists(f)
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
@@ -482,13 +492,10 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
-/// The list ahead of the next frame ([`ahead_of_frame`]): 0 not begun, 1 being
-/// recorded by its thread, 2 recorded; and the list.
+/// The list ahead of the next frame ([`ahead_of_frame`]): where it is, and
+/// the lists recorded (`behind::AheadSlot`).
 #[cfg(windows)]
-struct Ahead {
-    state: u8,
-    list: Option<crate::list::Detached>,
-}
+struct Ahead(behind::AheadSlot<crate::list::Detached>);
 
 // SAFETY: a host list and what it holds, handed from the thread that records
 // it to the one that sends it, as the line hands its submissions on.
@@ -497,7 +504,7 @@ unsafe impl Send for Ahead {}
 
 #[cfg(windows)]
 static AHEAD: (std::sync::Mutex<Ahead>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Ahead { state: 0, list: None }), std::sync::Condvar::new());
+    (std::sync::Mutex::new(Ahead(behind::AheadSlot::new())), std::sync::Condvar::new());
 
 /// The list ahead of the frame being sent has been sent, or there was none.
 #[cfg(windows)]
@@ -508,10 +515,140 @@ static AHEAD_SENT: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static AHEAD_NONE: AtomicBool = AtomicBool::new(false);
 
+/// The thread that records the lists ahead of frames is there.
+#[cfg(windows)]
+static AHEAD_THREAD: AtomicBool = AtomicBool::new(false);
+
 /// Since the last frame-rate line: microseconds the line's thread waited for
 /// lists ahead of frames, and the lists it sent.
 #[cfg(windows)]
 static AHEAD_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame-rate line (`LEONIDA_AHEAD_EARLY`): lists sent that
+/// were recorded early (with their top-up), frames whose list was recorded
+/// whole from the line's present all the same (fallen back), early ones not
+/// begun at the title's first submission (`behind::AheadSlot::begin_early`),
+/// microseconds the early recordings and the top-ups took, early ones begun
+/// and the frames waiting in all when they were (for the mean depth), the
+/// most frames waiting, and early ones sent whose heap was let go since
+/// (their frame's list recorded whole where it is sent).
+#[cfg(windows)]
+static AHEAD_EARLY_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+#[cfg(windows)]
+const EARLY_BEGUN: usize = 5;
+#[cfg(windows)]
+const EARLY_DEPTHS: usize = 6;
+#[cfg(windows)]
+const EARLY_DEEPEST: usize = 7;
+#[cfg(windows)]
+const EARLY_HEAP_GONE: usize = 8;
+#[cfg(windows)]
+const EARLY_SENT: usize = 0;
+#[cfg(windows)]
+const EARLY_FELL_BACK: usize = 1;
+#[cfg(windows)]
+const EARLY_REFUSED: usize = 2;
+#[cfg(windows)]
+const EARLY_MICROS: usize = 3;
+#[cfg(windows)]
+const TOP_UP_MICROS: usize = 4;
+
+/// Leonida: `LEONIDA_AHEAD_EARLY=1`: the list ahead of a frame is begun at the
+/// title's first submission of that frame (`behind::title_submitted`), by the
+/// thread that records these lists, instead of at the line's present before
+/// it; at that present only what changed since is recorded, into a second,
+/// small list sent right behind it (its top-up).
+///
+/// The line's thread stood 13.4 ms a frame for the list (RX 6800,
+/// 2026-11-29, run ab-06: recorded in 14.2 ms) because it is ~14
+/// submissions, about a frame, behind the title: from its present it is at
+/// the next frame's first submission at once, and the recording begun at the
+/// present has barely started. The title's first submission of a frame is
+/// put into the line about a frame earlier.
+///
+/// Why the two lists are as correct as the whole one: what the recording
+/// does at once is look at the heap's slots and mirror their host slots, and
+/// stage the textures picked by index; the buffer copies' refreshes are
+/// deferred to when the line sends the list (`HostList::defer_refresh`),
+/// where both are sent, so they copy title memory at the same moment as
+/// before. The top-up looks at the slots written since the early recording
+/// (the heap's written set is taken by each pass) and the textures due since,
+/// and refreshes every span of a copy the early list did not refresh as it
+/// is now (`crate::draw::AheadMode`): the two see every write the whole list
+/// recorded at the present would have seen. What the early recording does
+/// at once, the title wrote before its first submission of the frame; the
+/// frame before, still in the line, does not read those slots or that
+/// memory as they were (the title rewrites them only when a fence behind
+/// what reads them has been reached, and no fence behind the frame in the
+/// line is reached before it has run). The line is often a frame or two
+/// behind the title: early lists wait for up to `behind::AHEAD_DEPTH` frames,
+/// each recorded once the one before is topped up and each topped up at its
+/// own present. Where no early recording could be begun (that many frames
+/// waiting, or a frame between without a list yet), the whole list is
+/// recorded from the present, as before, and counted; an early one begun on
+/// a heap let go since is sent and its frame's list recorded whole where it is
+/// sent. `LEONIDA_AB` can switch it.
+#[cfg(windows)]
+pub(crate) fn ahead_early_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AHEAD_EARLY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("LEONIDA_AHEAD_EARLY");
+        tracing::info!(
+            on,
+            "the list ahead of a frame begun at the title's first submission of it, topped up at the line's present (LEONIDA_AHEAD_EARLY)"
+        );
+        on
+    })
+}
+
+/// Leonida: `LEONIDA_AHEAD_EARLY_SERIAL=1` (with [`ahead_early_on`]): the early
+/// recording looks at the heap's slots on its own thread alone, not on the
+/// views' pool. It has about a frame to spare; the pool's threads are raised
+/// above the title's for the line's thread (`LEONIDA_HELPER_PRIORITY`), which
+/// meanwhile sends the frame before with its own raised helpers (the heaps'
+/// records, the refreshes spread over threads). On six cores kept busy by the
+/// title's threads and the translating ones, work given to more threads is
+/// taken from those the line waits for next: the likely reason
+/// `LEONIDA_AHEAD_SPLIT` cut the line's wait for the list (7.6 to 4.7 ms) and
+/// not the frame. `LEONIDA_AB` can switch it.
+#[cfg(windows)]
+pub(crate) fn ahead_early_serial() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AHEAD_EARLY_SERIAL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AHEAD_EARLY_SERIAL"))
+}
+
+/// The title's first submission of `frame` is in the line: the list ahead of
+/// that frame is begun now ([`ahead_early_on`]), if it can be
+/// (`behind::AheadSlot::begin_early`).
+#[cfg(windows)]
+fn ahead_early(frame: u64) {
+    if !ahead_early_on()
+        || !crate::draw::passes_ahead()
+        || crate::draw::passes_ahead_where_sent()
+        || !AHEAD_THREAD.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut ahead = lock(&AHEAD.0);
+    if ahead.0.begin_early(frame, crate::draw::ahead_heaps_gone()) {
+        let depth = ahead.0.depth() as u64;
+        drop(ahead);
+        AHEAD.1.notify_all();
+        AHEAD_EARLY_STATS[EARLY_BEGUN].fetch_add(1, Ordering::Relaxed);
+        AHEAD_EARLY_STATS[EARLY_DEPTHS].fetch_add(depth, Ordering::Relaxed);
+        AHEAD_EARLY_STATS[EARLY_DEEPEST].fetch_max(depth, Ordering::Relaxed);
+    } else {
+        AHEAD_EARLY_STATS[EARLY_REFUSED].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Ahead of the first submission since the last present, and of a present
 /// nothing was submitted before: the list of the frame's passes over the
@@ -527,40 +664,102 @@ fn ahead_of_frame(host: &crate::host::Host) {
         return;
     }
     let began = std::time::Instant::now();
-    let list = {
+    let lists = {
         let _waiting = crate::timeline::span("the line: the list ahead of the frame is waited for");
         let mut ahead = lock(&AHEAD.0);
-        if ahead.state == 0 {
-            // Not begun (the first frame, no thread for it, or
-            // `LEONIDA_PASSES_AHEAD=2`): recorded here.
-            drop(ahead);
-            crate::list::ahead_of_frame()
-        } else {
-            while ahead.state == 1 {
-                ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
+        let mut asked = false;
+        loop {
+            match ahead.0.take(crate::draw::ahead_heaps_gone()) {
+                behind::AheadTake::Take { mut lists, early, record_here } => {
+                    drop(ahead);
+                    // (Lists of frames before were taken too.)
+                    AHEAD.1.notify_all();
+                    if early {
+                        AHEAD_EARLY_STATS[EARLY_SENT].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if record_here {
+                        if !lists.is_empty() {
+                            // Begun early on a heap let go since.
+                            AHEAD_EARLY_STATS[EARLY_HEAP_GONE].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // Not begun (the first frame, no thread for it, or
+                        // `LEONIDA_PASSES_AHEAD=2`): recorded here, behind
+                        // what is there.
+                        lists.extend(crate::list::ahead_of_frame());
+                    }
+                    break lists;
+                }
+                behind::AheadTake::Wait => {
+                    if !asked {
+                        // (A top-up the take may have asked for.)
+                        asked = true;
+                        AHEAD.1.notify_all();
+                    }
+                    ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
+                }
             }
-            ahead.state = 0;
-            ahead.list.take()
         }
     };
     AHEAD_WAITED[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    if let Some(list) = list {
+    if !lists.is_empty() {
         AHEAD_WAITED[1].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::capture::op(0, || "RUN the list of ours ahead of the frame (its passes over the heap's views)".to_string());
-        host.execute_late(vec![list], vec![0]);
+        // (Split: the buffer views' list, then the textures', as one list had
+        // them; early: the early list, then its top-up.)
+        let order = (0..lists.len()).collect();
+        host.execute_late(lists, order);
     }
+}
+
+/// The list ahead of a frame as two lists recorded at once (`crate::draw::ahead_split`): the
+/// buffer views' pass on this thread, the textures' on one beside it; in that order.
+#[cfg(windows)]
+fn record_ahead_split(mode: crate::draw::AheadMode) -> std::thread::Result<Vec<crate::list::Detached>> {
+    use crate::draw::AheadPart;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    /// A recorded list handed back from the thread beside.
+    struct Sent(Option<crate::list::Detached>);
+    // SAFETY: a closed host list, handed from the thread that recorded it to the one that sends it
+    // (as `Ahead` hands it on).
+    unsafe impl Send for Sent {}
+    let began = std::time::Instant::now();
+    let (buffers, textures) = std::thread::scope(|scope| {
+        let beside = std::thread::Builder::new().name("leonida-ahead-textures".into()).stack_size(8 << 20).spawn_scoped(scope, || {
+            crate::cores::keep_on_fast_cores("leonida-ahead-textures");
+            // As the thread it helps: the line waits for it, so it does not wait for the line.
+            behind::no_drain_here();
+            catch_unwind(AssertUnwindSafe(|| Sent(crate::list::ahead_of_frame_part(AheadPart::Textures, mode))))
+        });
+        let buffers = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Buffers, mode)));
+        let textures = match beside {
+            Ok(thread) => thread.join().and_then(|r| r).map(|sent| sent.0),
+            // No thread: here, after the buffers.
+            Err(_) => catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Textures, mode))),
+        };
+        (buffers, textures)
+    });
+    let lists: Vec<_> = buffers?.into_iter().chain(textures?).collect();
+    if !lists.is_empty() && mode != crate::draw::AheadMode::TopUp {
+        crate::draw::AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        crate::draw::AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    Ok(lists)
 }
 
 /// The line's thread is at a present, with everything of that frame sent: the
 /// list ahead of the next one is recorded from now on, by a thread of its own,
 /// beside the present and whatever comes before the next frame's first
-/// submission. (Begun at the title's present call instead it no longer saw
-/// what the title wrote into its heap while the line caught up, and what
-/// streamed in flickered: the fork's run ve173.)
+/// submission; or, begun early ([`ahead_early_on`]), its top-up. (Begun at the
+/// title's present call instead it no longer saw what the title wrote into
+/// its heap while the line caught up, and what streamed in flickered: the
+/// fork's run ve173. The top-up of an early one is what sees that.)
 #[cfg(windows)]
 fn ahead_begin() {
     AHEAD_SENT.store(false, Ordering::Relaxed);
+    // The line is in the next frame now (counted whatever the switches say:
+    // the title's frames are counted so too).
+    lock(&AHEAD.0).0.presented();
     if !crate::draw::passes_ahead() {
         return;
     }
@@ -583,28 +782,54 @@ fn ahead_begin() {
             // The line waits for this thread: it does not wait for the line.
             behind::no_drain_here();
             loop {
-                {
+                let (frame, kind) = {
                     let mut ahead = lock(&AHEAD.0);
-                    while ahead.state != 1 {
+                    loop {
+                        if let Some(job) = ahead.0.next_job() {
+                            break job;
+                        }
                         ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
                     }
-                }
-                let Ok(list) = std::panic::catch_unwind(crate::list::ahead_of_frame) else {
+                };
+                let mode = match kind {
+                    behind::AheadKind::Full => crate::draw::AheadMode::Whole,
+                    behind::AheadKind::Early => crate::draw::AheadMode::Early,
+                    behind::AheadKind::TopUp => crate::draw::AheadMode::TopUp,
+                };
+                let began = std::time::Instant::now();
+                let recorded = if crate::draw::ahead_split() {
+                    record_ahead_split(mode)
+                } else {
+                    std::panic::catch_unwind(|| crate::list::ahead_of_frame_mode(mode)).map(|list| list.into_iter().collect())
+                };
+                let Ok(lists) = recorded else {
                     // The line's thread would wait for the list for good.
                     crate::host::fail(format_args!("the thread that records the lists ahead of frames panicked"));
                 };
+                let micros = began.elapsed().as_micros() as u64;
+                match kind {
+                    behind::AheadKind::Full => {}
+                    behind::AheadKind::Early => {
+                        AHEAD_EARLY_STATS[EARLY_MICROS].fetch_add(micros, Ordering::Relaxed);
+                    }
+                    behind::AheadKind::TopUp => {
+                        AHEAD_EARLY_STATS[TOP_UP_MICROS].fetch_add(micros, Ordering::Relaxed);
+                    }
+                }
                 let mut ahead = lock(&AHEAD.0);
-                ahead.list = list;
-                ahead.state = 2;
+                ahead.0.recorded(frame, kind, lists);
                 drop(ahead);
                 AHEAD.1.notify_all();
             }
         };
         match std::thread::Builder::new().name("leonida-ahead".into()).stack_size(8 << 20).spawn(worker) {
-            Ok(_) => tracing::info!(
-                "the once-a-frame passes over the heap's views are recorded into a list of ours sent ahead of each frame's \
-                 first submission (LEONIDA_PASSES_AHEAD=0: into the list that asks first, as before)"
-            ),
+            Ok(_) => {
+                AHEAD_THREAD.store(true, Ordering::Release);
+                tracing::info!(
+                    "the once-a-frame passes over the heap's views are recorded into a list of ours sent ahead of each frame's \
+                     first submission (LEONIDA_PASSES_AHEAD=0: into the list that asks first, as before)"
+                )
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no thread for the list ahead of a frame: it is recorded where it is sent");
                 AHEAD_NONE.store(true, Ordering::Relaxed);
@@ -615,11 +840,14 @@ fn ahead_begin() {
         return;
     }
     let mut ahead = lock(&AHEAD.0);
-    // (The one before was taken, at this present at the latest. One left from
-    // before the line was last off, `crate::ab`, is sent first as it is.)
-    if ahead.state == 0 {
-        ahead.state = 1;
-        drop(ahead);
+    // (One left from before the line was last off, `crate::ab`, is sent
+    // first as it is.)
+    let asked = ahead.0.at_present();
+    drop(ahead);
+    if asked == Some(behind::AheadKind::Full) && ahead_early_on() {
+        AHEAD_EARLY_STATS[EARLY_FELL_BACK].fetch_add(1, Ordering::Relaxed);
+    }
+    if asked.is_some() {
         AHEAD.1.notify_all();
     }
 }
@@ -632,13 +860,24 @@ fn ahead_line(frames: f64) {
     }
     let [lists, micros, buffers, textures] = [0, 1, 2, 3].map(|i| crate::draw::AHEAD_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let [waited, sent] = [0, 1].map(|i| AHEAD_WAITED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [early, fell_back, refused, early_us, top_up_us, begun, depths, _, heap_gone] =
+        std::array::from_fn(|i| AHEAD_EARLY_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let deepest = AHEAD_EARLY_STATS[EARLY_DEEPEST].swap(0, Ordering::Relaxed);
+    let depth = if begun > 0.0 { depths / begun } else { 0.0 };
     tracing::info!(
         "lists of ours ahead of a frame's first submission, for its passes over the heap's views (LEONIDA_PASSES_AHEAD=0: in the \
          list that asks first; 2: recorded where they are sent): {lists:.2} recorded a frame in {:.1} ms, {sent:.2} sent; the \
          line's thread stood {:.1} ms a frame for them; lists left to make the pass for themselves: {buffers:.2} (buffers), \
-         {textures:.2} (textures) a frame",
+         {textures:.2} (textures) a frame; recorded early (LEONIDA_AHEAD_EARLY={}): {early:.2} a frame, {:.1} ms early and \
+         {:.1} ms topped up from the line's present; frames waiting when one was begun {depth:.2} on average, {deepest} at most \
+         (of {}); fallen back to the whole list there {fell_back:.2}, early ones not begun at the title's first submission \
+         {refused:.2} (that many frames waiting, or one between without a list), early ones whose heap was let go {heap_gone:.2}",
         micros / 1000.0,
-        waited / 1000.0
+        waited / 1000.0,
+        u8::from(ahead_early_on()),
+        early_us / 1000.0,
+        top_up_us / 1000.0,
+        behind::AHEAD_DEPTH
     );
 }
 

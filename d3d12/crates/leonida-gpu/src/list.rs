@@ -499,8 +499,26 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// has had a view heap yet, or nothing of it changed), or no host list.
 #[cfg(windows)]
 pub(crate) fn ahead_of_frame() -> Option<Detached> {
+    ahead_list(crate::draw::record_passes_ahead)
+}
+
+/// [`ahead_of_frame`] recorded early, or as an early one's top-up
+/// (`crate::queue::ahead_early_on`).
+#[cfg(windows)]
+pub(crate) fn ahead_of_frame_mode(mode: crate::draw::AheadMode) -> Option<Detached> {
+    ahead_list(|host| crate::draw::record_passes_ahead_mode(host, mode))
+}
+
+/// [`ahead_of_frame_mode`] for one part of the passes (`crate::draw::ahead_split`).
+#[cfg(windows)]
+pub(crate) fn ahead_of_frame_part(part: crate::draw::AheadPart, mode: crate::draw::AheadMode) -> Option<Detached> {
+    ahead_list(|host| crate::draw::record_passes_ahead_part(host, part, mode))
+}
+
+#[cfg(windows)]
+fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Detached> {
     let host = fresh_list()?;
-    let recorded = crate::draw::record_passes_ahead(&host);
+    let recorded = record(&host);
     // (Nothing recorded: no step, no texture, nothing kept.)
     let empty = !recorded || host.untouched();
     host.close();

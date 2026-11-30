@@ -101,6 +101,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(all(test, windows))]
+mod twin_bias_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -140,7 +142,7 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -3316,7 +3318,9 @@ mod tests {
                     &root,
                     &pso,
                     &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        roots: std::iter::once((0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0])))
+                            .chain(super::host::strides_root(&cs, vec![0; views.len()]))
+                            .collect(),
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],

@@ -326,9 +326,10 @@ pub(crate) fn passes_ahead_where_sent() -> bool {
 /// ([`passes_ahead`]; 0: none yet), and its slots: the biggest a draw has had
 /// set, as elsewhere (`crate::descriptor::lent_heap`).
 static AHEAD_HEAP: std::sync::Mutex<(usize, u32)> = std::sync::Mutex::new((0, 0));
-/// Held while a list ahead of a frame is recorded: a heap that is let go waits
-/// for it ([`view_heap_gone`]).
-static AHEAD_RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held (shared) while a list ahead of a frame is recorded: a heap that is let
+/// go waits for it ([`view_heap_gone`]). Shared, as the two halves of a split
+/// recording ([`AheadPart`]) hold it at once.
+static AHEAD_RECORDING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// A shader has picked a buffer from [`AHEAD_HEAP`] by index: the lists ahead
 /// of frames have the buffers' pass from now on.
 static AHEAD_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -407,9 +408,70 @@ pub(crate) fn view_heap_gone(at: usize) {
         let mut theirs = AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if theirs.0 == at {
             *theirs = (0, 0);
+            AHEAD_HEAPS_GONE.fetch_add(1, Ordering::Relaxed);
         }
     }
-    drop(AHEAD_RECORDING.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(AHEAD_RECORDING.write().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Heaps the lists ahead of frames recorded for that were let go
+/// ([`view_heap_gone`]).
+static AHEAD_HEAPS_GONE: AtomicU64 = AtomicU64::new(0);
+
+/// How many heaps the lists ahead of frames recorded for were let go so far:
+/// an early list waiting to be sent (`crate::queue::ahead_early_on`) whose
+/// number differs may have looked at one that is gone, and its frame's list
+/// is recorded anew.
+pub(crate) fn ahead_heaps_gone() -> u64 {
+    AHEAD_HEAPS_GONE.load(Ordering::Relaxed)
+}
+
+/// Which passes a list ahead of a frame records ([`record_passes_ahead_part`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AheadPart {
+    /// Both, the buffers' then the textures', in one list (as before).
+    All,
+    /// The heap's buffer views alone.
+    Buffers,
+    /// The textures picked by index alone.
+    Textures,
+}
+
+/// Leonida: `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two
+/// threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of
+/// one after the other into one list. The line's thread stood 8-13 ms a frame for that list on an
+/// RX 6800 (2026-11-29, run ab-01: recorded in 10.6-14.2 ms, of it 6-10 the buffer views and 4-16
+/// the textures): with the two beside each other it waits for the longer one alone. The two touch
+/// different state (the buffer views' sweep and copies, the texture slots' queue and uploads), as
+/// lists that make both passes for themselves on the translating threads already do at once.
+/// `LEONIDA_AB` can switch it.
+pub(crate) fn ahead_split() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AHEAD_SPLIT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("LEONIDA_AHEAD_SPLIT");
+        tracing::info!(on, "the list ahead of a frame recorded as two lists by two threads at once (LEONIDA_AHEAD_SPLIT)");
+        on
+    })
+}
+
+/// How a list ahead of a frame is recorded (`crate::queue::ahead_early_on`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AheadMode {
+    /// Whole, at once (as before).
+    Whole,
+    /// Early, at the title's first submission of the frame: as a whole one,
+    /// and the spans its buffer views' pass refreshes are kept for its top-up.
+    Early,
+    /// The top-up of an early one, from the line's present on: only the slots
+    /// written since are looked at, and only the spans the early one did not
+    /// refresh as they are now are refreshed ([`top_up_spans`]). Without an
+    /// early pass to build on (none had the buffers' pass, or a list made the
+    /// pass for itself in between), a whole pass.
+    TopUp,
 }
 
 /// Records into `list`, a list of ours that is sent ahead of a frame's first
@@ -418,8 +480,26 @@ pub(crate) fn view_heap_gone(at: usize) {
 /// textures picked by index uploaded. `false`: nothing was recorded (no draw
 /// has had a view heap set yet, or that heap is gone).
 pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
+    record_passes_ahead_mode(list, AheadMode::Whole)
+}
+
+/// [`record_passes_ahead`] as `mode` has it (a top-up is not counted as a
+/// list recorded in [`AHEAD_STATS`]: its early one is).
+pub(crate) fn record_passes_ahead_mode(list: &HostList, mode: AheadMode) -> bool {
     let began = std::time::Instant::now();
-    let _recording = AHEAD_RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    let recorded = record_passes_ahead_part(list, AheadPart::All, mode);
+    if recorded && mode != AheadMode::TopUp {
+        AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    recorded
+}
+
+/// [`record_passes_ahead`] for one `part` of it (no counts in [`AHEAD_STATS`]: the caller of
+/// a split recording makes them once for both).
+pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart, mode: AheadMode) -> bool {
+    let began = std::time::Instant::now();
+    let _recording = AHEAD_RECORDING.read().unwrap_or_else(|e| e.into_inner());
     let at = AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0;
     // (It stays from here on: `view_heap_gone` waits for this recording.)
     if at == 0 || crate::descriptor::with_heap(at, |_| ()).is_none() {
@@ -431,9 +511,10 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     };
     let frame = crate::frame::current();
     let buffers = AHEAD_BUFFERS.load(Ordering::Relaxed) && host.strides_gpu().is_some();
+    let do_buffers = buffers && part != AheadPart::Textures;
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
-    if buffers {
-        for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+    if do_buffers {
+        for (shadow, from, to) in heap_buffer_pass(heap, host, frame, mode) {
             shadow.refresh(list, from, to - from);
         }
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -445,7 +526,8 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     // buffers' pass, the early one's before any shader picks a buffer.
     let (early_ms, _) = early_budgets();
     let textures = buffers || early_ms > 0;
-    if textures {
+    let do_textures = textures && part != AheadPart::Buffers;
+    if do_textures {
         if !buffers {
             EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
             PASS_BUDGET.set(Some((early_ms, 64 << 20, false)));
@@ -455,23 +537,21 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     }
     stage.end();
     #[cfg(feature = "diagnostics")]
-    if buffers {
+    if buffers && do_textures {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    if buffers {
+    if do_buffers {
         HEAP_BUFFER_MICROS.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     // What the lists that ask may now leave to these: unless the heap is
     // another's by now.
     if AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0 == at {
-        for (did, made) in AHEAD_DID.iter().zip([buffers, textures]) {
+        for (did, made) in AHEAD_DID.iter().zip([do_buffers, do_textures]) {
             if made {
                 did.store(frame + 1, Ordering::Relaxed);
             }
         }
     }
-    AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
-    AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
 }
 
@@ -1680,7 +1760,34 @@ pub(crate) struct BufferSweep {
     ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    /// The spans the last pass refreshed, if it was an early one
+    /// ([`AheadMode::Early`]), for its top-up. (The copies are held: one let
+    /// go cannot be taken for another at its address.)
+    early: Option<Vec<Span<crate::shadow::Shadow>>>,
 }
+
+/// Of the spans a pass finds `now`, those the top-up of an early pass
+/// refreshes ([`AheadMode::TopUp`]): each that the early pass, which
+/// refreshed `early`, did not refresh as it is now (a copy's span that grew,
+/// moved, or is new). The early list's refreshes copy when the line sends it,
+/// right before the top-up's, so the two together refresh every span a whole
+/// pass would have at the top-up's moment, from title memory as it is then.
+fn top_up_spans<T>(early: &[Span<T>], now: &SweepSnapshot<'_, T>) -> Vec<Span<T>> {
+    let key = |(copy, from, to): &Span<T>| (std::sync::Arc::as_ptr(copy).cast::<()>() as usize, *from, *to);
+    let done: std::collections::HashSet<(usize, u64, u64)> = early.iter().map(key).collect();
+    let mut left = Vec::new();
+    now.for_each(|span| {
+        if !done.contains(&key(span)) {
+            left.push(span.clone());
+        }
+    });
+    left
+}
+
+/// Since the start: top-ups of early passes over the heap's buffer views
+/// ([`AheadMode::TopUp`]), and the slots they looked at.
+pub(crate) static HEAP_TOP_UPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TOP_UP_SLOTS: AtomicU64 = AtomicU64::new(0);
 
 impl<T> HeapRanges<T> {
     #[cfg(test)]
@@ -2064,7 +2171,12 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
-fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+fn heap_buffer_pass(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    frame: u64,
+    mode: AheadMode,
+) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
@@ -2074,8 +2186,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let changed = host.buffer_changes();
-    let all = kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
+    // The top-up of an early pass (`AheadMode::TopUp`): the slots written
+    // since, and no part of the others (the early pass had this round's).
+    let top_up = mode == AheadMode::TopUp && kept.passes > 0 && kept.early.is_some();
+    let all = !top_up && (kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread()));
+    let slots = if top_up {
+        changed
+    } else if all {
         kept.ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -2095,7 +2212,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
-    kept.passes += 1;
+    if !top_up {
+        kept.passes += 1;
+    }
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2134,7 +2253,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
+    let work = |n: usize| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
         // (After each piece while the device lives: a cheap query.)
         if alive
@@ -2150,7 +2269,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             crate::host::log_removal_context();
         }
         let _ = found[n].set(looked);
-    });
+    };
+    // An early pass, with a frame to spare, on its own thread alone: the
+    // pool's threads are raised for the line's thread, which sends the frame
+    // before meanwhile (`crate::queue::ahead_early_serial`).
+    if mode == AheadMode::Early && crate::queue::ahead_early_serial() {
+        (0..parts.len()).for_each(work);
+    } else {
+        crate::land::each_view(false, parts.len(), &work);
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -2167,7 +2294,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover ([`sweep_spans`]).
     let BufferSweep {
-        ranges, unwatched, ..
+        ranges, unwatched, early, ..
     } = &mut *kept;
     let spans = ranges.snapshot();
     let (copies, views) = spans.counts();
@@ -2187,6 +2314,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(copies);
     let mut bytes = 0;
+    if top_up {
+        // What the early list refreshes as it is now, it refreshes when the
+        // line sends it, right before this one.
+        let done = early.take().unwrap_or_default();
+        for span in top_up_spans(&done, &spans) {
+            found.push(clamped_heap_refresh(&span));
+        }
+        drop(spans);
+        drop(kept);
+        crate::watch::look_at_holes();
+        HEAP_TOP_UPS.fetch_add(1, Ordering::Relaxed);
+        HEAP_TOP_UP_SLOTS.fetch_add(slots.len() as u64, Ordering::Relaxed);
+        return found;
+    }
+    let mut emitted = Vec::new();
     let mut next_unwatched = std::collections::HashMap::new();
     spans.for_each(|span @ (shadow, from, to)| {
         bytes += to - from;
@@ -2204,9 +2346,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             next_unwatched.insert(id, (frame, *from, *to));
         }
         found.push(clamped_heap_refresh(span));
+        if mode == AheadMode::Early {
+            emitted.push(span.clone());
+        }
     });
     drop(spans);
     *unwatched = next_unwatched;
+    // Kept for the top-up of an early pass alone: after any other pass a
+    // top-up is a whole pass.
+    *early = (mode == AheadMode::Early).then_some(emitted);
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -3412,13 +3560,13 @@ impl State {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
-                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
+                    heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame, AheadMode::Whole))
                 })
                     .flatten()
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            for (shadow, from, to) in heap_buffer_pass(heap, host, frame, AheadMode::Whole) {
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -7361,6 +7509,88 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod ahead_refresh_tests {
+    use super::{Span, SweepState, top_up_spans};
+    use std::sync::Arc;
+
+    type Ranges = Vec<(u32, Option<Span<u64>>)>;
+
+    /// The spans a pass over `state` refreshes, after `updates`.
+    fn pass(state: &mut SweepState<u64>, updates: &Ranges) -> Vec<Span<u64>> {
+        for (slot, range) in updates {
+            state.set(*slot, range.clone());
+        }
+        let mut spans = Vec::new();
+        state.snapshot().for_each(|span| spans.push(span.clone()));
+        spans
+    }
+
+    /// The early pass's spans and its top-up's, after `before` and then `between`.
+    fn early_and_top_up(indexed: bool, seed: &Ranges, before: &Ranges, between: &Ranges) -> (Vec<Span<u64>>, Vec<Span<u64>>) {
+        let mut state = SweepState::new(indexed);
+        pass(&mut state, seed);
+        let early = pass(&mut state, before);
+        for (slot, range) in between {
+            state.set(*slot, range.clone());
+        }
+        let top_up = top_up_spans(&early, &state.snapshot());
+        (early, top_up)
+    }
+
+    fn key((copy, from, to): &Span<u64>) -> (usize, u64, u64) {
+        (Arc::as_ptr(copy) as usize, *from, *to)
+    }
+
+    fn keys(spans: &[Span<u64>]) -> std::collections::BTreeSet<(usize, u64, u64)> {
+        spans.iter().map(key).collect()
+    }
+
+    /// A heap whose slots nobody wrote between the early recording and the
+    /// line's present: the early list refreshes what the whole one recorded
+    /// at the present would, and its top-up nothing.
+    #[test]
+    fn a_fixed_heap_is_refreshed_alike_early_and_in_line() {
+        let copies: Vec<Arc<u64>> = (0..8).map(Arc::new).collect();
+        let seed: Ranges = (0..64u32).map(|i| (i, Some((copies[i as usize % 8].clone(), u64::from(i) * 16, u64::from(i) * 16 + 64)))).collect();
+        for indexed in [false, true] {
+            let (early, top_up) = early_and_top_up(indexed, &seed, &Vec::new(), &Vec::new());
+            let mut whole = SweepState::new(indexed);
+            pass(&mut whole, &seed);
+            let in_line = pass(&mut whole, &Vec::new());
+            assert_eq!(keys(&early), keys(&in_line), "indexed {indexed}");
+            assert!(top_up.is_empty(), "indexed {indexed}: {} spans topped up", top_up.len());
+        }
+    }
+
+    /// Slots written between the early recording and the line's present (a
+    /// span grown, one moved to another copy, a new copy, one let go): the
+    /// early list and its top-up refresh every span the whole list recorded
+    /// at the present would, and the top-up no span that one would not.
+    #[test]
+    fn a_top_up_refreshes_what_was_written_since_the_early_pass() {
+        let copies: Vec<Arc<u64>> = (0..8).map(Arc::new).collect();
+        let range = |copy: usize, from: u64, len: u64| Some((copies[copy].clone(), from, from + len));
+        let seed: Ranges = (0..64u32).map(|i| (i, range(i as usize % 6, u64::from(i) * 16, 64))).collect();
+        let before: Ranges = vec![(3, range(3, 0, 4096)), (10, None)];
+        let between: Ranges = vec![(5, range(5, 1 << 20, 256)), (6, range(7, 0, 32)), (12, range(1, 8, 8)), (20, None)];
+        for indexed in [false, true] {
+            let (early, top_up) = early_and_top_up(indexed, &seed, &before, &between);
+            let mut whole = SweepState::new(indexed);
+            pass(&mut whole, &seed);
+            pass(&mut whole, &before);
+            let in_line = pass(&mut whole, &between);
+            let both: std::collections::BTreeSet<_> = keys(&early).union(&keys(&top_up)).copied().collect();
+            assert!(keys(&in_line).is_subset(&both), "indexed {indexed}: a span of the whole list left out");
+            assert!(keys(&top_up).is_subset(&keys(&in_line)), "indexed {indexed}: the top-up refreshed what the whole list would not");
+            assert!(!top_up.is_empty());
+            assert!(top_up.len() < in_line.len(), "indexed {indexed}: the top-up refreshed everything again");
+            // The new copy's span is the top-up's.
+            assert!(top_up.iter().any(|(copy, ..)| Arc::ptr_eq(copy, &copies[7])));
+        }
     }
 }
 

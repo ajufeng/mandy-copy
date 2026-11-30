@@ -294,7 +294,8 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(node_byte);
             let byte = self.s.m.bin(c, Bin::Add, byte, k);
             let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
+            // (Through a raw twin: moved by its bias, `Lower::buffer_op`.)
+            let r = self.buffer_op(
                 c,
                 "rawBufferLoad.f32",
                 Attr::ReadOnly,

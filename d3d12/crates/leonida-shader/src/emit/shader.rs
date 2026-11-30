@@ -29,8 +29,21 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride. (24 bits: a
+/// console buffer's stride field has 14; bits 24..27 hold [`VIEW_BIAS_MASK`].)
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Where [`VIEW_BIAS_MASK`] begins in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// In a [`SLOT_STRIDES`] (and [`SLOT_TABLE_STRIDES`]) dword, bits 24..27: the
+/// bytes the slot's raw twin ([`raw_views`]) begins before the view (0..15, a
+/// multiple of 4). A raw view begins on 16 bytes; the twin of a view that does
+/// not is made from the multiple of 16 before it, and translated programs add
+/// this to every byte offset they read or write through a twin (`lower.rs`
+/// `twin_bias`). Measured on an RX 6800: the host's CPU descriptors hold no
+/// hardware descriptor there, so such a twin cannot be moved in place
+/// (`move_raw` in leonida-gpu), and without the bias it was left null. Only a
+/// buffer view's twin has one: a constant buffer's begins on 256 bytes.
+pub const VIEW_BIAS_MASK: u32 = 15 << VIEW_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After Leonida 4243a96a.)
@@ -49,7 +62,8 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// address (a page fault on AMD).
 /// `LEONIDA_CONSTANT_MARKS=1` turns it on. Off by default here (on in the
 /// PR): not yet run in the game on this tree, where a constant buffer slot
-/// whose mark is not written yet would read zeros.
+/// whose mark is not written yet would read zeros. (No bias bits: compared
+/// with the whole dword.)
 pub const SLOT_STRIDE_CONSTANT: u32 = VIEW_STRIDE_BITS;
 
 /// Whether [`SLOT_STRIDE_CONSTANT`] is in use: read once, by the host and

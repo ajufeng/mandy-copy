@@ -1,20 +1,27 @@
 use super::*;
 use windows::core::s;
 
+/// What a translated program does through a raw twin (`lower.rs` `twin_bias`, `buffer_op`): the
+/// slot's word from the table of strides (`SLOT_TABLE_STRIDES`), its bias (bits 24..27,
+/// `leonida_shader::emit::VIEW_BIAS_MASK`) added to the byte offset of the raw load.
 const TRANSFER: &str = r#"
-#define RS "DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), RootConstants(num32BitConstants=2, b0)"
+#define RS "DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), RootConstants(num32BitConstants=3, b0), SRV(t1)"
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer target : register(u0);
-cbuffer Offsets : register(b0) { uint source_offset; uint target_offset; };
+ByteAddressBuffer strides : register(t1);
+cbuffer Offsets : register(b0) { uint source_offset; uint target_offset; uint slot; };
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    target.Store2(target_offset, source.Load2(source_offset));
+    uint bias = (strides.Load(slot * 4) >> 24) & 15;
+    target.Store2(target_offset, source.Load2(source_offset + bias));
 }
 "#;
 
-/// Reproduce the current null SRV and check a public D3D12 alternative with
-/// synthetic buffers. The alternative is a probe, not used by the renderer.
+/// A per-list view at 4, 8 and 12 bytes past a multiple of 16: its raw twin is made from the
+/// multiple of 16 before it with the bias in its slot's stride word (`twin_bias`), and a program
+/// that adds the bias reads the view's own dwords through it, and zeros past its end. Public
+/// views at the same places and an explicit offset read the same.
 #[test]
 #[ignore = "offscreen descriptor probe requiring a host with raw view twins"]
 fn listed_off_alignment_raw_twin_readback() {
@@ -72,7 +79,14 @@ fn listed_off_alignment_raw_twin_readback() {
         (root, pipeline)
     };
 
-    let run = |srv_slot, uav_slot, offsets: [u32; 2], expected: [u32; 2]| {
+    let strides = heap.strides_gpu().expect("the view heap's table of strides");
+    let word = |slot: u32| {
+        let (_, _, data) = heap.strides.as_ref().expect("the table's mapping");
+        // SAFETY: inside the mapping of `SLOT_STRIDES_COUNT` dwords.
+        unsafe { (*data as *const u32).add(slot as usize).read_volatile() }
+    };
+    // (`word_slot`: the title slot whose stride word the program reads its bias from.)
+    let run = |srv_slot, uav_slot, word_slot: u32, offsets: [u32; 2], expected: [u32; 2]| {
         let list = host.new_list().expect("an open sentinel list");
         // SAFETY: all descriptor bindings and mapped resources stay live until execute waits.
         unsafe {
@@ -84,8 +98,10 @@ fn listed_off_alignment_raw_twin_readback() {
                 .SetComputeRootDescriptorTable(0, heap.gpu_handle(srv_slot));
             list.list
                 .SetComputeRootDescriptorTable(1, heap.gpu_handle(uav_slot));
+            let constants = [offsets[0], offsets[1], word_slot];
             list.list
-                .SetComputeRoot32BitConstants(2, 2, offsets.as_ptr().cast(), 0);
+                .SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(3, strides);
             list.list.Dispatch(1, 1, 1);
             list.close();
             host.execute(&[&list]);
@@ -98,7 +114,7 @@ fn listed_off_alignment_raw_twin_readback() {
             assert_eq!(
                 result.cast::<[u32; 16]>().read_volatile(),
                 full,
-                "target offsets {offsets:?}"
+                "slot {srv_slot}, offsets {offsets:?}, bias from slot {word_slot}"
             );
         }
     };
@@ -164,12 +180,26 @@ fn listed_off_alignment_raw_twin_readback() {
             heap.copy_from(slot, cpu.slot(0));
             heap.copy_from(slot + 1, cpu.slot(1));
         }
-        for slot in [first, first + 1] {
-            run(heap.raw + slot, first + 3, [0, target_bias], [0; 2]);
-        }
         let expected = [values[start as usize], values[start as usize + 1]];
+        // The words: R32_UINT (4 bytes, integer) and the twin's bias, made and copied alike.
+        for slot in [first, first + 1] {
+            assert_eq!(
+                word(slot),
+                4 | leonida_shader::emit::VIEW_INTEGER | bias << leonida_shader::emit::VIEW_BIAS_SHIFT,
+                "stride word of slot {slot}"
+            );
+        }
+        // Copied with `copy_from`: no word, no bias.
+        assert_eq!(word(first + 2), 0);
+        for slot in [first, first + 1] {
+            // The view's own two dwords, then nothing past its end.
+            run(heap.raw + slot, first + 3, slot, [0, target_bias], expected);
+            run(heap.raw + slot, first + 3, slot, [8, target_bias], [0; 2]);
+            // Without the bias: the 16 bytes before the view's place, where the twin begins.
+            run(heap.raw + slot, first + 3, first + 2, [0, target_bias], [values[4], values[5]]);
+        }
         for slot in [first + 2, first + 4] {
-            run(slot, slot + 1, [bias, target_bias], expected);
+            run(slot, slot + 1, first + 2, [bias, target_bias], expected);
         }
         let srv_guard = move_raw(cpu.slot(0), source.gpu(address) + 16, bias + 8, bias);
         // SAFETY: target is still live and provides an aligned GPU address.
@@ -180,7 +210,75 @@ fn listed_off_alignment_raw_twin_readback() {
             target_bias,
         );
         println!(
-            "source bias {bias}, target bias {target_bias}: cached SRVs null, public transfer correct, existing layout guard SRV={srv_guard} UAV={uav_guard}"
+            "source bias {bias}, target bias {target_bias}: listed twins read right with their bias, public transfer correct, existing layout guard SRV={srv_guard} UAV={uav_guard}"
+        );
+    }
+}
+
+/// Prints the bytes the driver writes for raw, structured and typed buffer views in a CPU-only
+/// slot, for [`move_raw`]'s layout check (which found no raw descriptor it knew on an RX 6800).
+#[test]
+#[ignore = "prints a host's descriptor bytes; needs a D3D12 device"]
+fn dump_buffer_view_descriptor_bytes() {
+    const SIZE: u64 = 1 << 16;
+    let host = host().expect("an active D3D12 device");
+    let cpu = ListViews::new().expect("CPU-only per-recording descriptor storage");
+    let (buffer, _mapped) = host.shared_buffer(SIZE).expect("a buffer");
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    println!("buffer GPU address {gpu:#x}, {SIZE} bytes");
+    let dump = |what: &str, slot: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        let mut bytes = [0u8; 32];
+        assert!(crate::host::read_into(slot.ptr as *const u8, &mut bytes), "slot readable");
+        let words: Vec<String> = bytes.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        println!("{what:44} {}", words.join(" "));
+    };
+    for (first, count) in [(4u64, 64u32), (8, 64), (4, 65)] {
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        let structured = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, StructureByteStride: 4, ..Default::default() },
+            },
+            ..raw
+        };
+        let typed = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32_UINT, Anonymous: structured.Anonymous, ..raw };
+        let typed = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, ..Default::default() },
+            },
+            ..typed
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: count, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: private CPU-only slots and a live buffer.
+        unsafe {
+            host.device.CreateShaderResourceView(&buffer, Some(&raw), cpu.slot(0));
+            host.device.CreateShaderResourceView(&buffer, Some(&structured), cpu.slot(1));
+            host.device.CreateShaderResourceView(&buffer, Some(&typed), cpu.slot(2));
+            host.device.CreateUnorderedAccessView(&buffer, None::<&ID3D12Resource>, Some(&uav), cpu.slot(3));
+        }
+        println!("first dword {first}, {count} dwords: start {:#x}, {} bytes", gpu + first * 4, count * 4);
+        dump("raw SRV", cpu.slot(0));
+        dump("structured SRV, stride 4", cpu.slot(1));
+        dump("typed SRV R32_UINT", cpu.slot(2));
+        dump("raw UAV", cpu.slot(3));
+        println!(
+            "  move_raw would take: SRV {} UAV {}",
+            move_raw(cpu.slot(0), gpu + first * 4, count * 4, 4),
+            move_raw(cpu.slot(3), gpu + first * 4, count * 4, 4)
         );
     }
 }

@@ -106,6 +106,9 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Told before anything is taken out of the line (and so before what an
+    /// entry holds may move): whoever reads an entry in place is done.
+    fn taking() {}
 }
 
 struct Entry<W> {
@@ -349,6 +352,8 @@ impl<W: Work> Lane<W> {
                 (first, true)
             }
         };
+        // (Entries in place are read elsewhere until now: `next_lists`.)
+        W::taking();
         let mut entry = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
@@ -542,6 +547,10 @@ impl Work for Job {
         crate::port_journal::set_mark(mark);
     }
 
+    fn taking() {
+        crate::host::next_lane_moves();
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
@@ -709,6 +718,39 @@ impl Work for Job {
 
 static LANE: Lane<Job> = Lane::new();
 
+/// The host lists, in the order they run, of the first submission in the line
+/// that nothing it stands behind holds (no unmet wait of its queue ahead of
+/// it, no lists still being translated), given to `f` under the line's lock.
+/// Only our thread takes entries out of the line, and it says so first
+/// ([`Work::taking`]); entries put in meanwhile do not move what these lists
+/// hold. `None` if there is no such submission, or this is not our thread
+/// (only it knows that nothing is taken out until it says so).
+pub(super) fn next_lists<R>(f: impl FnOnce(&[&crate::host::HostList]) -> R) -> Option<R> {
+    if !SERVES.get() {
+        return None;
+    }
+    let state = LANE.lock();
+    // Queues that something unmet holds.
+    let mut held: Vec<usize> = Vec::new();
+    for e in &state.items {
+        if held.contains(&e.queue) {
+            continue;
+        }
+        match &e.what {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                let hosts: Vec<&crate::host::HostList> = order.iter().filter_map(|&i| lists.get(i)).map(crate::list::Detached::host).collect();
+                return Some(f(&hosts));
+            }
+            what => {
+                if what.folded() || what.ask().is_some_and(|ask| !Job::met(&ask)) {
+                    held.push(e.queue);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -763,6 +805,9 @@ fn number(name: &str) -> Option<usize> {
 thread_local! {
     /// This is the thread that does what is in the line.
     static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This is the thread that takes entries out of the line ([`next_lists`]).
+    /// (Plain data: no destructor, see the runtime traps in AGENTS.md.)
+    static SERVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether submissions are prepared by a thread of ours
@@ -802,6 +847,7 @@ fn started() -> bool {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("leonida-submit");
             OURS.set(true);
+            SERVES.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread
@@ -950,6 +996,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
         LANE.push(queue, [Job::Lists(queue, recordings)]);
+        title_submitted();
         room(before + 1);
         return;
     }
@@ -960,6 +1007,9 @@ pub(super) fn submit(this: This, lists: &[This]) {
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
     LANE.push(queue, jobs);
+    if runs > 0 {
+        title_submitted();
+    }
     room(before + runs);
 }
 
@@ -1036,10 +1086,269 @@ pub(super) fn present(
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    // The title's next submission is the first of its next frame.
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    TITLE_FRAME_BEGUN.store(false, Relaxed);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The title has put a submission into the line since its last present
+/// (`LEONIDA_AHEAD_EARLY`: the first one begins the list ahead of its frame).
+static TITLE_FRAME_BEGUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's presents put into the line: the frame its submissions are of
+/// (the line counts the same presents, in the same order: `AheadSlot::line`).
+static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// After a submission of the title's is in the line: the first since its
+/// present asks for the list ahead of that frame to be begun now
+/// (`super::ahead_early`), about a frame's worth of submissions before the
+/// line's thread gets to it.
+fn title_submitted() {
+    if !TITLE_FRAME_BEGUN.swap(true, Relaxed) {
+        super::ahead_early(TITLE_FRAMES.load(Relaxed));
+    }
+}
+
+/// What a list ahead of a frame is recorded as (`super::ahead_of_frame`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum AheadKind {
+    /// Whole, from the line's present on (as before `LEONIDA_AHEAD_EARLY`).
+    Full,
+    /// Early: from the title's first submission of the frame on, while the
+    /// line still sends frames before it (`LEONIDA_AHEAD_EARLY`).
+    Early,
+    /// What the title wrote between the early recording and the line's
+    /// present before the frame: sent right behind the early list.
+    TopUp,
+}
+
+/// Where one frame's list ahead of it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum AheadStage {
+    /// Asked of the thread that records them, not begun.
+    Asked(AheadKind),
+    /// Being recorded.
+    Recording(AheadKind),
+    /// Recorded (an early one perhaps still to be topped up).
+    Recorded,
+}
+
+/// What the line's thread does at a frame's first submission
+/// ([`AheadSlot::take`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AheadTake<L> {
+    /// Wait for the thread that records them, then ask again.
+    Wait,
+    /// Send `lists`, in their order (those of frames before, left from while
+    /// the passes were off, then the frame's); `early`: the frame's are an
+    /// early list and its top-up; `record_here`: the frame has none (none was
+    /// begun, or its early one was begun on a heap that has gone since): it
+    /// is recorded here, behind them, as before.
+    Take { lists: Vec<L>, early: bool, record_here: bool },
+}
+
+/// Early lists for at most this many frames the line has not taken
+/// ([`AheadSlot`]): the frame the line sends and up to two after it. A
+/// present of the title's returns once at most `LEONIDA_SUBMIT_FRAMES`
+/// presents are in the line (1, or 2 by turns with `LEONIDA_AB`), so the
+/// frames the title has begun and the line has not taken the list of are at
+/// most that plus one: 2, or 3. More would never be used.
+pub(super) const AHEAD_DEPTH: usize = 3;
+
+/// One frame's list ahead of it.
+struct AheadEntry<L> {
+    /// The frame: presents before it, in the title's order (the line's are
+    /// the same, in the same order).
+    frame: u64,
+    stage: AheadStage,
+    /// An early list still without its top-up.
+    early: bool,
+    /// Begun early (topped up or not).
+    was_early: bool,
+    /// Its top-up was asked for.
+    topped: bool,
+    /// The heaps' number ([`super::ahead_heaps`]) when its early recording
+    /// began: a heap let go since may be one it looked at.
+    heaps: u64,
+    lists: Vec<L>,
+}
+
+/// The lists ahead of the frames the line has not sent yet, in frame order,
+/// handed between the title's thread that begins them early, the thread
+/// that records them and the line's thread that sends them
+/// (`LEONIDA_AHEAD_EARLY`; held under one lock).
+///
+/// An early list is never sent without its top-up, recorded from the line's
+/// present before its frame on (or from the frame's first submission at the
+/// latest): the two together look at every slot the title wrote before that
+/// present, as the whole list recorded from there does, and refresh at least
+/// the ranges it would. And an early list is recorded only once every list
+/// of a frame before it is recorded whole (topped up): the passes take the
+/// heap's written slots and the textures due for themselves, and what a later
+/// frame's list took would come behind the earlier frame's lists.
+pub(super) struct AheadSlot<L> {
+    entries: std::collections::VecDeque<AheadEntry<L>>,
+    /// The frame the line sends: its presents so far.
+    pub(super) line: u64,
+}
+
+impl<L> AheadSlot<L> {
+    pub(super) const fn new() -> Self {
+        AheadSlot { entries: std::collections::VecDeque::new(), line: 0 }
+    }
+
+    /// Lists of frames the line has not taken.
+    pub(super) fn depth(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The line's present: the frame after it is the one it sends now.
+    pub(super) fn presented(&mut self) -> u64 {
+        self.line += 1;
+        self.line
+    }
+
+    /// At the title's first submission of `frame`: whether its early
+    /// recording was asked for. Not if the line is in that frame already, nor
+    /// with [`AHEAD_DEPTH`] frames waiting, nor while a frame between the
+    /// line's and this one has no list asked for yet (its list, asked at the
+    /// line's present, would come after this one's).
+    pub(super) fn begin_early(&mut self, frame: u64, heaps: u64) -> bool {
+        if frame <= self.line || self.entries.len() >= AHEAD_DEPTH || self.entries.iter().any(|e| e.frame >= frame) {
+            return false;
+        }
+        if (self.line + 1..frame).any(|g| !self.entries.iter().any(|e| e.frame == g)) {
+            return false;
+        }
+        self.entries.push_back(AheadEntry {
+            frame,
+            stage: AheadStage::Asked(AheadKind::Early),
+            early: true,
+            was_early: true,
+            topped: false,
+            heaps,
+            lists: Vec::new(),
+        });
+        true
+    }
+
+    fn at(&mut self, frame: u64) -> Option<&mut AheadEntry<L>> {
+        self.entries.iter_mut().find(|e| e.frame == frame)
+    }
+
+    /// At the line's present (after [`Self::presented`]): the whole list of
+    /// the frame it begins is asked for, or its early one's top-up; `None`:
+    /// one recorded whole is there (left from before the line was off).
+    pub(super) fn at_present(&mut self) -> Option<AheadKind> {
+        let frame = self.line;
+        match self.at(frame) {
+            Some(entry) if entry.early => {
+                entry.ask_top_up();
+                Some(AheadKind::TopUp)
+            }
+            Some(_) => None,
+            None => {
+                let place = self.entries.iter().position(|e| e.frame > frame).unwrap_or(self.entries.len());
+                self.entries.insert(
+                    place,
+                    AheadEntry {
+                        frame,
+                        stage: AheadStage::Asked(AheadKind::Full),
+                        early: false,
+                        was_early: false,
+                        topped: false,
+                        heaps: 0,
+                        lists: Vec::new(),
+                    },
+                );
+                Some(AheadKind::Full)
+            }
+        }
+    }
+
+    /// For the thread that records: what to record next (the frame and how),
+    /// if anything. The oldest first; an early one only once every frame's
+    /// before it is recorded and topped up.
+    pub(super) fn next_job(&mut self) -> Option<(u64, AheadKind)> {
+        let mut settled = true;
+        for entry in self.entries.iter_mut() {
+            if let AheadStage::Asked(kind) = entry.stage
+                && (kind != AheadKind::Early || settled)
+            {
+                entry.stage = AheadStage::Recording(kind);
+                return Some((entry.frame, kind));
+            }
+            settled &= entry.stage == AheadStage::Recorded && !entry.early;
+        }
+        None
+    }
+
+    /// The thread that records has recorded `lists` for `frame` as `kind`.
+    pub(super) fn recorded(&mut self, frame: u64, kind: AheadKind, lists: impl IntoIterator<Item = L>) {
+        let Some(entry) = self.at(frame) else {
+            return;
+        };
+        entry.lists.extend(lists);
+        entry.stage = match kind {
+            AheadKind::Early if entry.topped => AheadStage::Asked(AheadKind::TopUp),
+            AheadKind::TopUp => {
+                entry.early = false;
+                AheadStage::Recorded
+            }
+            _ => AheadStage::Recorded,
+        };
+    }
+
+    /// At a frame's first submission (or a present nothing was submitted
+    /// before), by the line's thread; `heaps`: the heaps' number now.
+    pub(super) fn take(&mut self, heaps: u64) -> AheadTake<L> {
+        let frame = self.line;
+        // (Frames before it the line went by with the passes off: early ones
+        // never begun are dropped, the others are sent as they are.)
+        self.entries.retain(|e| e.frame >= frame || e.stage != AheadStage::Asked(AheadKind::Early));
+        if let Some(entry) = self.at(frame)
+            && entry.early
+            && !entry.topped
+        {
+            // (No present of the line's since the early one was begun: the
+            // first frame, or the switch turned on in between.)
+            entry.ask_top_up();
+        }
+        let due = self.entries.iter().take_while(|e| e.frame <= frame);
+        let mut waiting = false;
+        for entry in due {
+            let done = entry.stage == AheadStage::Recorded && (entry.frame < frame || !entry.early);
+            waiting |= !done;
+        }
+        if waiting {
+            return AheadTake::Wait;
+        }
+        let mut lists = Vec::new();
+        let (mut early, mut record_here) = (false, true);
+        while self.entries.front().is_some_and(|e| e.frame <= frame) {
+            let Some(entry) = self.entries.pop_front() else { break };
+            lists.extend(entry.lists);
+            if entry.frame == frame {
+                let gone = entry.was_early && entry.heaps != heaps;
+                early = entry.was_early && !gone;
+                record_here = gone;
+            }
+        }
+        AheadTake::Take { lists, early, record_here }
+    }
+}
+
+impl<L> AheadEntry<L> {
+    fn ask_top_up(&mut self) {
+        self.topped = true;
+        if self.stage == AheadStage::Recorded {
+            self.stage = AheadStage::Asked(AheadKind::TopUp);
+        }
+    }
 }
 
 /// For the frame-rate line.
@@ -1361,5 +1670,178 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{AHEAD_DEPTH, AheadKind, AheadSlot, AheadTake};
+
+    type Slot = AheadSlot<String>;
+
+    /// What the thread that records does with what it is asked: the list is
+    /// named after the frame and the kind.
+    fn record(slot: &mut Slot) -> Option<(u64, AheadKind)> {
+        let (frame, kind) = slot.next_job()?;
+        let name = match kind {
+            AheadKind::Full => "whole",
+            AheadKind::Early => "early",
+            AheadKind::TopUp => "top-up",
+        };
+        slot.recorded(frame, kind, [format!("{name} {frame}")]);
+        Some((frame, kind))
+    }
+
+    fn take(lists: &[&str], early: bool, record_here: bool) -> AheadTake<String> {
+        AheadTake::Take { lists: lists.iter().map(|s| s.to_string()).collect(), early, record_here }
+    }
+
+    /// Without `LEONIDA_AHEAD_EARLY`: begun at the line's present, taken at
+    /// the frame's first submission, as before.
+    #[test]
+    fn the_whole_list_is_begun_at_the_present_as_before() {
+        let mut slot = Slot::new();
+        assert_eq!(slot.take(0), take(&[], false, true), "none begun: recorded where it is sent");
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::Full));
+        assert_eq!(slot.take(0), AheadTake::Wait);
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Full)));
+        assert_eq!(slot.take(0), take(&["whole 1"], false, false));
+        assert_eq!(slot.depth(), 0);
+    }
+
+    /// Begun at the title's first submission, while the line sends the frame
+    /// before; topped up from the line's present; both sent, in that order.
+    #[test]
+    fn an_early_list_goes_with_its_top_up() {
+        let mut slot = Slot::new();
+        assert!(slot.begin_early(1, 0));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
+        assert_eq!(record(&mut slot), None, "nothing more until the line's present");
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        assert_eq!(slot.take(0), AheadTake::Wait, "never sent without its top-up");
+        assert_eq!(record(&mut slot), Some((1, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["early 1", "top-up 1"], true, false));
+    }
+
+    /// The line's present comes while the early one is still recorded: its
+    /// top-up follows it at once.
+    #[test]
+    fn a_present_during_the_early_recording_asks_for_the_top_up_behind_it() {
+        let mut slot = Slot::new();
+        assert!(slot.begin_early(1, 0));
+        assert_eq!(slot.next_job(), Some((1, AheadKind::Early)));
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        slot.recorded(1, AheadKind::Early, ["early 1".to_string()]);
+        assert_eq!(slot.take(0), AheadTake::Wait);
+        assert_eq!(record(&mut slot), Some((1, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["early 1", "top-up 1"], true, false));
+    }
+
+    /// The line one and two frames behind the title: an early list for each
+    /// frame it has not taken, up to [`AHEAD_DEPTH`]; each recorded only once
+    /// the frame's before it is topped up, each topped up at its own present,
+    /// and sent in order, each at its frame's first submission.
+    #[test]
+    fn early_lists_queue_while_the_line_is_behind() {
+        let mut slot = Slot::new();
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::Full));
+        // The title begins frames 2, 3, 4 while the line still sends frame 1.
+        assert!(slot.begin_early(2, 0));
+        assert!(slot.begin_early(3, 0));
+        assert_eq!(slot.depth(), AHEAD_DEPTH);
+        assert!(!slot.begin_early(4, 0), "deeper than the title can run ahead");
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Full)));
+        assert_eq!(record(&mut slot), Some((2, AheadKind::Early)));
+        assert_eq!(record(&mut slot), None, "frame 3's waits for frame 2's top-up");
+        assert_eq!(slot.take(0), take(&["whole 1"], false, false));
+        // The line's present of frame 1: frame 2's top-up, then frame 3 early.
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        assert_eq!(record(&mut slot), Some((2, AheadKind::TopUp)));
+        assert_eq!(record(&mut slot), Some((3, AheadKind::Early)));
+        assert!(slot.begin_early(4, 0), "room again");
+        assert_eq!(slot.take(0), take(&["early 2", "top-up 2"], true, false));
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        assert_eq!(slot.take(0), AheadTake::Wait);
+        assert_eq!(record(&mut slot), Some((3, AheadKind::TopUp)));
+        assert_eq!(record(&mut slot), Some((4, AheadKind::Early)));
+        assert_eq!(slot.take(0), take(&["early 3", "top-up 3"], true, false));
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        assert_eq!(record(&mut slot), Some((4, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["early 4", "top-up 4"], true, false));
+        assert_eq!(slot.depth(), 0);
+    }
+
+    /// A frame between the line's and the one the title begins has no list
+    /// asked for yet (refused while the line was further behind): no early
+    /// recording, that frame's whole list would come after it. Nor one for a
+    /// frame the line is in already.
+    #[test]
+    fn no_early_recording_past_a_frame_without_a_list() {
+        let mut slot = Slot::new();
+        assert!(!slot.begin_early(2, 0), "frame 1 has none");
+        assert!(slot.begin_early(1, 0));
+        assert!(slot.begin_early(2, 0));
+        assert!(!slot.begin_early(2, 0), "begun once");
+        slot.presented();
+        slot.presented();
+        assert!(!slot.begin_early(2, 0), "the line is in it");
+    }
+
+    /// An early list begun on a heap let go before it was sent: sent all the
+    /// same (what it uploaded is in it), and the frame's list is recorded
+    /// whole where it is sent.
+    #[test]
+    fn an_early_list_from_a_heap_gone_falls_back() {
+        let mut slot = Slot::new();
+        assert!(slot.begin_early(1, 7));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::TopUp)));
+        assert_eq!(slot.take(8), take(&["early 1", "top-up 1"], false, true));
+    }
+
+    /// Nothing of the line's present came between the early recording and the
+    /// frame's first submission (the first frame, or the switch turned on in
+    /// between): the take asks for the top-up and waits for it.
+    #[test]
+    fn a_take_without_a_present_tops_up_first() {
+        let mut slot = Slot::new();
+        assert!(slot.begin_early(1, 0));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
+        slot.line = 1;
+        assert_eq!(slot.take(0), AheadTake::Wait);
+        assert_eq!(record(&mut slot), Some((1, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["early 1", "top-up 1"], true, false));
+    }
+
+    /// Lists of frames the line went by while the passes were off: sent as
+    /// they are ahead of the frame's; early ones never begun are dropped.
+    #[test]
+    fn lists_left_from_frames_gone_by_are_sent_first() {
+        let mut slot = Slot::new();
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::Full));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Full)));
+        assert!(slot.begin_early(2, 0));
+        assert!(slot.begin_early(3, 0));
+        // The line goes by frames 1 and 2 without taking them.
+        slot.presented();
+        slot.presented();
+        assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
+        // Frame 2's early one was never begun: dropped; frame 3's is not
+        // recorded yet.
+        assert_eq!(slot.take(0), AheadTake::Wait);
+        assert_eq!(record(&mut slot), Some((3, AheadKind::Early)));
+        assert_eq!(record(&mut slot), Some((3, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["whole 1", "early 3", "top-up 3"], true, false));
+        assert_eq!(slot.depth(), 0);
     }
 }

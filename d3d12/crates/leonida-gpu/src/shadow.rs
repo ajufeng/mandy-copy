@@ -1999,14 +1999,107 @@ struct Workers {
     thread_count: usize,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// Work for the threads when no job is queued ([`idle_post`]): taken a
+    /// piece at a time, and only while `jobs` is empty.
+    idle: Mutex<Option<Arc<dyn IdleWork>>>,
+    /// `idle` holds work with pieces left, for [`spin`].
+    idle_there: std::sync::atomic::AtomicBool,
+}
+
+/// Work the kept threads do when they have nothing else ([`idle_post`]): many
+/// small pieces, any of which may also be done by whoever ends the work.
+pub(crate) trait IdleWork: Send + Sync {
+    /// Whether a piece may be taken now.
+    fn more(&self) -> bool;
+    /// Does a piece, if one is left; whether one was.
+    fn piece(&self) -> bool;
+}
+
+/// Hands `work` to the kept threads, to be done a piece at a time whenever
+/// none of them has a job of [`wide`]'s (`wide` comes first: a thread looks at
+/// its queue before every piece). It replaces what was posted before. Whoever
+/// posts it ends it: [`idle_clear`], then the pieces left on its own thread.
+pub(crate) fn idle_post(work: Arc<dyn IdleWork>) {
+    let workers = workers();
+    // (Under the queue's lock, as a thread looks before it sleeps.)
+    let jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    *workers.idle.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+    workers.idle_there.store(true, Ordering::Release);
+    drop(jobs);
+    workers.more.notify_all();
+}
+
+/// What [`idle_post`] posted may have pieces to take again (they could not be
+/// taken for a while): the threads look.
+pub(crate) fn idle_wake() {
+    let Some(workers) = WORKERS.get() else {
+        return;
+    };
+    let jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if workers.idle.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    workers.idle_there.store(true, Ordering::Release);
+    drop(jobs);
+    workers.more.notify_all();
+}
+
+/// No thread takes another piece of what [`idle_post`] posted.
+pub(crate) fn idle_clear() {
+    let Some(workers) = WORKERS.get() else {
+        return;
+    };
+    workers.idle_there.store(false, Ordering::Release);
+    *workers.idle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// What a kept thread with no job may do now ([`idle_post`]): the work, if a
+/// piece of it may be taken.
+fn idle_work(workers: &Workers) -> Option<Arc<dyn IdleWork>> {
+    if !workers.idle_there.load(Ordering::Acquire) {
+        return None;
+    }
+    let idle = workers.idle.lock().unwrap_or_else(|e| e.into_inner());
+    match idle.as_ref() {
+        Some(work) if work.more() => Some(work.clone()),
+        _ => None,
+    }
+}
+
+/// How long [`spin`] waits awake, in microseconds: `LEONIDA_WIDE_SPIN=<us>`
+/// (0, the default: not at all). With `LEONIDA_AB` naming `LEONIDA_WIDE_SPIN`
+/// it goes by turns: on, the variable's value or [`SPIN_BY_TURNS`] if it is
+/// unset or 0; off, 0. Asked again each time a thread goes idle, so that the
+/// turns reach threads that are kept.
+fn spin_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("LEONIDA_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_WIDE_SPIN") {
+        return spin_by_turns(on, most);
+    }
+    most
+}
+
+/// The spin of a thread that waits awake by turns (`LEONIDA_AB`), in
+/// microseconds, when the variable gives none.
+const SPIN_BY_TURNS: u64 = 30;
+
+/// [`spin_most`] while `LEONIDA_AB` turns the spin on and off: `most` is what
+/// the variable asked for.
+fn spin_by_turns(on: bool, most: u64) -> u64 {
+    match (on, most) {
+        (false, _) => 0,
+        (true, 0) => SPIN_BY_TURNS,
+        (true, most) => most,
+    }
 }
 
 /// Waits awake until `there` says so, `LEONIDA_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
+/// most ([`spin_most`]; 0, the default: not at all): asleep, a thread is
+/// woken in 50 us and more, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("LEONIDA_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let most = spin_most();
     if most == 0 {
         return;
     }
@@ -2015,6 +2108,21 @@ fn spin(there: impl Fn() -> bool) {
         for _ in 0..16 {
             std::hint::spin_loop();
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_tests {
+    use super::{SPIN_BY_TURNS, spin_by_turns};
+
+    /// By turns (`LEONIDA_AB`): off is no spin, on is the variable's value, or
+    /// a short spin if it gives none.
+    #[test]
+    fn the_spin_by_turns() {
+        assert_eq!(spin_by_turns(false, 0), 0);
+        assert_eq!(spin_by_turns(false, 80), 0);
+        assert_eq!(spin_by_turns(true, 0), SPIN_BY_TURNS);
+        assert_eq!(spin_by_turns(true, 80), 80);
     }
 }
 
@@ -2082,14 +2190,17 @@ fn wide_threads() -> usize {
     helpers_for(logical_cores(), wide_fixed(), wide_half())
 }
 
+static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
+
 fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         thread_count: wide_kept(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        idle: Mutex::new(None),
+        idle_there: std::sync::atomic::AtomicBool::new(false),
     });
     STARTED.call_once(|| {
         for i in 0..workers.thread_count {
@@ -2100,21 +2211,42 @@ fn workers() -> &'static Workers {
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     priority.keep();
-                    let job = {
+                    let next = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        spin(|| workers.there.load(Ordering::Acquire) > 0 || workers.idle_there.load(Ordering::Acquire));
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break Ok(job);
+                            }
+                            if let Some(work) = idle_work(workers) {
+                                break Err(work);
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    match next {
+                        Ok(job) => {
+                            let _working = crate::timeline::span("a job for another thread");
+                            job();
+                        }
+                        Err(work) => {
+                            let _working = crate::timeline::span("work for idle threads");
+                            // A piece at a time, and none while a job waits.
+                            while workers.there.load(Ordering::Acquire) == 0 && work.piece() {}
+                            // Nothing to take for now: the threads sleep until
+                            // `idle_wake` (under the queue's lock, as it).
+                            let _jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            let idle = workers.idle.lock().unwrap_or_else(|e| e.into_inner());
+                            // (Not if other work was posted meanwhile.)
+                            let same = idle.as_ref().is_some_and(|w| std::ptr::addr_eq(Arc::as_ptr(w), Arc::as_ptr(&work)));
+                            if same && !work.more() {
+                                workers.idle_there.store(false, Ordering::Release);
+                            }
+                        }
+                    }
                 }
             });
         }
