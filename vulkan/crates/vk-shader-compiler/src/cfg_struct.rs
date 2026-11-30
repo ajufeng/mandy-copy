@@ -81,31 +81,60 @@ pub(crate) fn compute_idom(blocks: &[CfgBlock], rpo: &[usize], rpo_pos: &[usize]
     idom
 }
 
-fn dominates_via(idom: &[usize], a: usize, mut b: usize, limit: usize) -> bool {
-    if a == b {
-        return true;
+/// O(1) Euler-tour `tin`/`tout` intervals over the CFG dominator tree.
+#[derive(Clone, Debug)]
+pub(crate) struct DomEuler {
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl DomEuler {
+    pub(crate) fn build(idom: &[usize]) -> Self {
+        let n = idom.len();
+        let mut children = vec![Vec::<usize>::new(); n];
+        for (b, &p) in idom.iter().enumerate() {
+            if b != 0 && p < n && p != b {
+                children[p].push(b);
+            }
+        }
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        if n > 0 && idom[0] != usize::MAX {
+            let mut timer = 0u32;
+            let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n * 2);
+            stack.push((0, false));
+            while let Some((u, exiting)) = stack.pop() {
+                if exiting {
+                    tout[u] = timer;
+                } else {
+                    timer += 1;
+                    tin[u] = timer;
+                    stack.push((u, true));
+                    for &c in children[u].iter().rev() {
+                        stack.push((c, false));
+                    }
+                }
+            }
+        }
+        Self { tin, tout }
     }
-    for _ in 0..=limit {
-        if b == usize::MAX {
+
+    #[inline]
+    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
+        if a >= self.tin.len() || b >= self.tin.len() {
             return false;
         }
-        let p = idom[b];
-        if p == a {
-            return true;
-        }
-        if p == b {
-            return false;
-        }
-        b = p;
+        let ta = self.tin[a];
+        let tb = self.tin[b];
+        ta != 0 && tb != 0 && ta <= tb && self.tout[b] <= self.tout[a]
     }
-    false
 }
 
 pub(crate) fn analyze_sccs_and_loops(
     blocks: &[CfgBlock],
     rpo: &[usize],
     rpo_pos: &[usize],
-    idom: &[usize],
+    dom: &DomEuler,
 ) -> (bool, FxHashSet<usize>) {
     let n = blocks.len();
     let mut index_counter = 0u32;
@@ -186,7 +215,7 @@ pub(crate) fn analyze_sccs_and_loops(
         if entries.len() != 1
             || !comp
                 .iter()
-                .all(|&b| dominates_via(idom, entries[0], b, n))
+                .all(|&b| dom.dominates(entries[0], b))
         {
             is_reducible = false;
         } else {
@@ -197,7 +226,7 @@ pub(crate) fn analyze_sccs_and_loops(
     // Also record any direct back-edge target as a loop header.
     for &u in rpo {
         for &v in &blocks[u].succs {
-            if dominates_via(idom, v, u, n) {
+            if dom.dominates(v, u) {
                 loop_headers.insert(v);
             }
         }
@@ -307,7 +336,7 @@ pub(crate) fn compute_ipdom(blocks: &[CfgBlock], rpo: &[usize]) -> Vec<Option<us
 pub(crate) fn structurize_region(
     blocks: &[CfgBlock],
     rpo_pos: &[usize],
-    idom: &[usize],
+    dom: &DomEuler,
     ipdom: &[Option<usize>],
     loop_headers: &FxHashSet<usize>,
     start: usize,
@@ -316,8 +345,10 @@ pub(crate) fn structurize_region(
     loop_blocks: Option<&FxHashSet<usize>>,
     depth: usize,
     max_depth: usize,
+    emitted_blocks: &mut usize,
+    max_emitted_blocks: usize,
 ) -> Option<Vec<RegionNode>> {
-    if depth > max_depth {
+    if depth > max_depth || *emitted_blocks > max_emitted_blocks {
         return None;
     }
     let mut out = Vec::new();
@@ -338,7 +369,7 @@ pub(crate) fn structurize_region(
 
         // Loop header (not currently inside its own body emission).
         if loop_headers.contains(&cur) && active_loop != Some(cur) {
-            let loop_blocks = collect_natural_loop(blocks, cur, idom);
+            let loop_blocks = collect_natural_loop(blocks, cur, dom);
             let mut exits: Vec<usize> = Vec::new();
             for &lb in &loop_blocks {
                 for &s in &blocks[lb].succs {
@@ -354,7 +385,7 @@ pub(crate) fn structurize_region(
             let body = structurize_loop_body(
                 blocks,
                 rpo_pos,
-                idom,
+                dom,
                 ipdom,
                 loop_headers,
                 cur,
@@ -362,6 +393,8 @@ pub(crate) fn structurize_region(
                 &loop_blocks,
                 depth + 1,
                 max_depth,
+                emitted_blocks,
+                max_emitted_blocks,
             )?;
             out.push(RegionNode::Loop {
                 header: cur,
@@ -375,6 +408,11 @@ pub(crate) fn structurize_region(
                 }
                 _ => break,
             }
+        }
+
+        *emitted_blocks += 1;
+        if *emitted_blocks > max_emitted_blocks {
+            return None;
         }
 
         match blocks[cur].term {
@@ -428,7 +466,7 @@ pub(crate) fn structurize_region(
                     structurize_region(
                         blocks,
                         rpo_pos,
-                        idom,
+                        dom,
                         ipdom,
                         loop_headers,
                         taken,
@@ -437,6 +475,8 @@ pub(crate) fn structurize_region(
                         loop_blocks,
                         depth + 1,
                         max_depth,
+                        emitted_blocks,
+                        max_emitted_blocks,
                     )?
                 };
                 let else_region = if Some(fallthrough) == merge {
@@ -445,7 +485,7 @@ pub(crate) fn structurize_region(
                     structurize_region(
                         blocks,
                         rpo_pos,
-                        idom,
+                        dom,
                         ipdom,
                         loop_headers,
                         fallthrough,
@@ -454,6 +494,8 @@ pub(crate) fn structurize_region(
                         loop_blocks,
                         depth + 1,
                         max_depth,
+                        emitted_blocks,
+                        max_emitted_blocks,
                     )?
                 };
                 out.push(RegionNode::Selection {
@@ -487,7 +529,7 @@ pub(crate) fn structurize_region(
 fn structurize_loop_body(
     blocks: &[CfgBlock],
     rpo_pos: &[usize],
-    idom: &[usize],
+    dom: &DomEuler,
     ipdom: &[Option<usize>],
     loop_headers: &FxHashSet<usize>,
     header: usize,
@@ -495,11 +537,13 @@ fn structurize_loop_body(
     loop_blocks: &FxHashSet<usize>,
     depth: usize,
     max_depth: usize,
+    emitted_blocks: &mut usize,
+    max_emitted_blocks: usize,
 ) -> Option<Vec<RegionNode>> {
     structurize_region(
         blocks,
         rpo_pos,
-        idom,
+        dom,
         ipdom,
         loop_headers,
         header,
@@ -508,16 +552,17 @@ fn structurize_loop_body(
         Some(loop_blocks),
         depth,
         max_depth,
+        emitted_blocks,
+        max_emitted_blocks,
     )
 }
 
-fn collect_natural_loop(blocks: &[CfgBlock], header: usize, idom: &[usize]) -> FxHashSet<usize> {
-    let n = blocks.len();
+fn collect_natural_loop(blocks: &[CfgBlock], header: usize, dom: &DomEuler) -> FxHashSet<usize> {
     let mut loop_set = FxHashSet::default();
     loop_set.insert(header);
     let mut worklist = Vec::new();
     for &p in &blocks[header].preds {
-        if dominates_via(idom, header, p, n) && loop_set.insert(p) {
+        if dom.dominates(header, p) && loop_set.insert(p) {
             worklist.push(p);
         }
     }

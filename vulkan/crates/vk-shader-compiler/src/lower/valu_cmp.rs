@@ -663,6 +663,15 @@ pub(crate) fn try_lower_vcmp(
         CmpKind::ClassF64 => emit_cmp_class_f64(ctx, inst, mods),
     };
 
+    if ctx.dpp_write_en.is_none()
+        && matches!(ctx.program.ext_mod(inst), Some(ExtMod::Dpp16 { .. }))
+    {
+        // Constant-predicate compares (`F`/`Tru`/`T`) skip reading `src[0]`; still evaluate
+        // DPP16 `row_mask`/`bank_mask`/`bound_ctrl` so write-masked lanes clear their compare bit.
+        let dummy = ctx.b.const_u32(0);
+        let _ = apply_dpp_src0(ctx, inst, 0, dummy);
+    }
+
     let active = ctx.effective_write_active();
     if is_cmpx {
         let new_act = ctx

@@ -406,8 +406,11 @@ pub(crate) fn lower_image_gather(
         apply_unorm_scale(ctx, img, &mut coords, dim);
     }
 
+    let is_explicit_shadow_gather = z_cmp.is_some() && sf.has_l;
     let mut operands = ImageOperands::NONE;
-    if let Some(off_raw) = raw_off {
+    if !is_explicit_shadow_gather
+        && let Some(off_raw) = raw_off
+    {
         let off_vec = decode_texel_offset(ctx, off_raw, dim.spatial_count);
         if ctx.key.texel_offset_fallback {
             let _ = fold_texel_offset(ctx, img, &mut coords, off_vec, dim, None, None, false);
@@ -436,13 +439,49 @@ pub(crate) fn lower_image_gather(
 
     let channels = if let Some(dref) = z_cmp {
         if sf.has_l {
-            // Explicit-LOD shadow gather: Vulkan OpImageDrefGather has no Lod operand, so fetch
-            // depth texel at explicit mip (no comparison sampler -> avoids VUID-06479) and apply
-            // S# DEPTH_COMPARE_FUNC[14:12].
-            let lod_f = tail_floats.get(nc).copied().unwrap_or_else(|| ctx.b.const_f32(0.0));
+            // Explicit-LOD shadow gather (`image_gather4_c_l[_o]`): Vulkan `OpImageDrefGather` has
+            // no `Lod` operand, so emulate the 2x2 gather footprint via clamped `OpImageFetch` at
+            // the rounded/clamped explicit mip and apply S# `DEPTH_COMPARE_FUNC[14:12]` per tap.
+            let lod_f = tail_floats
+                .get(nc)
+                .copied()
+                .unwrap_or_else(|| ctx.b.const_f32(0.0));
             let i32_ty = ctx.b.ty_i32();
-            let fl = ctx.b.glsl(f32_ty, GlslOp::Floor, &[lod_f], InstFlags::NONE);
-            let lod_i = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(fl));
+            let u32_ty = ctx.b.ty_u32();
+            let c0_i = ctx.b.const_i32(0);
+            let c1_i = ctx.b.const_i32(1);
+            let levels = ctx
+                .b
+                .emit_val(i32_ty, InstFlags::NONE, Op::ImageQueryLevels { image: img });
+            let levels_m1 = ctx.b.isub(levels, c1_i);
+            let max_mip = ctx
+                .b
+                .glsl(i32_ty, GlslOp::SMax, &[levels_m1, c0_i], InstFlags::NONE);
+            // Clamp float LOD into a finite range before `ConvertFToS` (NClamp maps NaN -> -1.0,
+            // preventing SPIR-V `ConvertFToS` UB on huge/inf/NaN LODs) while preserving exact
+            // RDNA2 8-bit fractional rounding `(RoundEven(lod * 256.0) + 128) >> 8`.
+            let c_lod_lo = ctx.b.const_f32(-1.0);
+            let c_lod_hi = ctx.b.const_f32(32.0);
+            let lod_safe = ctx.b.glsl(
+                f32_ty,
+                GlslOp::NClamp,
+                &[lod_f, c_lod_lo, c_lod_hi],
+                InstFlags::NONE,
+            );
+            let c256 = ctx.b.const_f32(256.0);
+            let sc = ctx.b.fmul_no_contraction(lod_safe, c256);
+            let q = ctx.b.glsl(f32_ty, GlslOp::RoundEven, &[sc], InstFlags::NONE);
+            let qi = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(q));
+            let c128 = ctx.b.const_i32(128);
+            let biased = ctx.b.iadd(qi, c128);
+            let c8 = ctx.b.const_u32(8);
+            let mi = ctx
+                .b
+                .emit_val(i32_ty, InstFlags::NONE, Op::ShiftRightArithmetic(biased, c8));
+            let lod_clamped = ctx
+                .b
+                .glsl(i32_ty, GlslOp::SClamp, &[mi, c0_i, max_mip], InstFlags::NONE);
+
             let q_ty = match dim.sampled_coord_count {
                 1 => i32_ty,
                 2 => ctx.b.ty_vec(i32_ty, 2),
@@ -453,51 +492,172 @@ pub(crate) fn lower_image_gather(
                 InstFlags::NONE,
                 Op::ImageQuerySizeLod {
                     image: img,
-                    lod: lod_i,
+                    lod: lod_clamped,
                 },
             );
-            let mut icoords = SmallVec::<[ValueId; 3]>::new();
-            for (axis, &cf) in coords.iter().enumerate() {
-                let is_spatial = axis < usize::from(dim.sampled_spatial_count);
-                let ci = if is_spatial {
+            let ssamp_w0 = ctx.read_op_u32_offset(inst.dst2, 0, false);
+            let mut fops = ImageOperands::NONE;
+            fops.lod = Some(lod_clamped);
+
+            if dim.sampled_spatial_count >= 2 && coords.len() >= 2 {
+                let szx = ctx.b.composite_extract(i32_ty, sz, &[0]);
+                let szy = ctx.b.composite_extract(i32_ty, sz, &[1]);
+                let szx_m1 = ctx.b.isub(szx, c1_i);
+                let szy_m1 = ctx.b.isub(szy, c1_i);
+                let max_x = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SMax, &[szx_m1, c0_i], InstFlags::NONE);
+                let max_y = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SMax, &[szy_m1, c0_i], InstFlags::NONE);
+                let layer = if dim.sampled_coord_count >= 3 && coords.len() >= 3 {
+                    let szl = ctx.b.composite_extract(i32_ty, sz, &[2]);
+                    let szl_m1 = ctx.b.isub(szl, c1_i);
+                    let max_l = ctx
+                        .b
+                        .glsl(i32_ty, GlslOp::SMax, &[szl_m1, c0_i], InstFlags::NONE);
+                    let rl = ctx
+                        .b
+                        .glsl(f32_ty, GlslOp::RoundEven, &[coords[2]], InstFlags::NONE);
+                    let il = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(rl));
+                    Some(
+                        ctx.b
+                            .glsl(i32_ty, GlslOp::SClamp, &[il, c0_i, max_l], InstFlags::NONE),
+                    )
+                } else {
+                    None
+                };
+                let szxf = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(szx));
+                let szyf = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(szy));
+                let half = ctx.b.const_f32(0.5);
+                let st_x = ctx.b.fmul_no_contraction(coords[0], szxf);
+                let st_y = ctx.b.fmul_no_contraction(coords[1], szyf);
+                let sub_x = ctx
+                    .b
+                    .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(st_x, half));
+                let sub_y = ctx
+                    .b
+                    .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(st_y, half));
+                let fl_x = ctx.b.glsl(f32_ty, GlslOp::Floor, &[sub_x], InstFlags::NONE);
+                let fl_y = ctx.b.glsl(f32_ty, GlslOp::Floor, &[sub_y], InstFlags::NONE);
+                let mut i0_x = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(fl_x));
+                let mut i0_y = ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(fl_y));
+                if let Some(off_raw) = raw_off {
+                    let c0_u = ctx.b.const_u32(0);
+                    let c6_u = ctx.b.const_u32(6);
+                    let c8_u = ctx.b.const_u32(8);
+                    let off_i = ctx.b.bitcast(i32_ty, off_raw);
+                    let gx = ctx.b.emit_val(
+                        i32_ty,
+                        InstFlags::NONE,
+                        Op::BitFieldSExtract {
+                            base: off_i,
+                            offset: c0_u,
+                            count: c6_u,
+                        },
+                    );
+                    let gy = ctx.b.emit_val(
+                        i32_ty,
+                        InstFlags::NONE,
+                        Op::BitFieldSExtract {
+                            base: off_i,
+                            offset: c8_u,
+                            count: c6_u,
+                        },
+                    );
+                    i0_x = ctx.b.iadd(i0_x, gx);
+                    i0_y = ctx.b.iadd(i0_y, gy);
+                }
+                let i1_x = ctx.b.iadd(i0_x, c1_i);
+                let i1_y = ctx.b.iadd(i0_y, c1_i);
+                let x0 = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SClamp, &[i0_x, c0_i, max_x], InstFlags::NONE);
+                let x1 = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SClamp, &[i1_x, c0_i, max_x], InstFlags::NONE);
+                let y0 = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SClamp, &[i0_y, c0_i, max_y], InstFlags::NONE);
+                let y1 = ctx
+                    .b
+                    .glsl(i32_ty, GlslOp::SClamp, &[i1_y, c0_i, max_y], InstFlags::NONE);
+
+                // Vulkan/RDNA2 gather tap order: (x0, y1), (x1, y1), (x1, y0), (x0, y0).
+                let tap_pairs = [(x0, y1), (x1, y1), (x1, y0), (x0, y0)];
+                let coord_ty = if layer.is_some() {
+                    ctx.b.ty_vec(i32_ty, 3)
+                } else {
+                    ctx.b.ty_vec(i32_ty, 2)
+                };
+                let mut taps = [ctx.b.const_u32(0); 4];
+                for (ti, (tx, ty)) in tap_pairs.into_iter().enumerate() {
+                    let iv = if let Some(l) = layer {
+                        ctx.b.composite_construct(coord_ty, &[tx, ty, l])
+                    } else {
+                        ctx.b.composite_construct(coord_ty, &[tx, ty])
+                    };
+                    let fetched = ctx.b.emit_val(
+                        v4f32_ty,
+                        InstFlags::NONE,
+                        Op::ImageFetch {
+                            image: img,
+                            coord: iv,
+                            operands: fops,
+                        },
+                    );
+                    let d = ctx.b.composite_extract(f32_ty, fetched, &[0]);
+                    let r = apply_depth_compare(ctx, ssamp_w0, dref, d);
+                    taps[ti] = ctx.b.bitcast(u32_ty, r);
+                }
+                taps
+            } else {
+                let mut icoords = SmallVec::<[ValueId; 3]>::new();
+                for (axis, &cf) in coords.iter().enumerate() {
                     let ext_i = if dim.sampled_coord_count == 1 {
                         sz
                     } else {
                         ctx.b.composite_extract(i32_ty, sz, &[axis as u32])
                     };
-                    let ext_f = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(ext_i));
-                    let scaled = ctx.b.emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FMul(cf, ext_f));
-                    let floored = ctx.b.glsl(f32_ty, GlslOp::Floor, &[scaled], InstFlags::NONE);
-                    ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(floored))
+                    let ext_m1 = ctx.b.isub(ext_i, c1_i);
+                    let max_i = ctx
+                        .b
+                        .glsl(i32_ty, GlslOp::SMax, &[ext_m1, c0_i], InstFlags::NONE);
+                    let is_spatial = axis < usize::from(dim.sampled_spatial_count);
+                    let raw_ci = if is_spatial {
+                        let ext_f = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(ext_i));
+                        let scaled = ctx.b.fmul_no_contraction(cf, ext_f);
+                        let floored = ctx.b.glsl(f32_ty, GlslOp::Floor, &[scaled], InstFlags::NONE);
+                        ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(floored))
+                    } else {
+                        let r = ctx.b.glsl(f32_ty, GlslOp::RoundEven, &[cf], InstFlags::NONE);
+                        ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(r))
+                    };
+                    let ci = ctx
+                        .b
+                        .glsl(i32_ty, GlslOp::SClamp, &[raw_ci, c0_i, max_i], InstFlags::NONE);
+                    icoords.push(ci);
+                }
+                let iv = if icoords.len() == 1 {
+                    icoords[0]
                 } else {
-                    let r = ctx.b.glsl(f32_ty, GlslOp::RoundEven, &[cf], InstFlags::NONE);
-                    ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ConvertFToS(r))
+                    let vty = ctx.b.ty_vec(i32_ty, icoords.len() as u8);
+                    ctx.b.composite_construct(vty, &icoords)
                 };
-                icoords.push(ci);
+                let fetched = ctx.b.emit_val(
+                    v4f32_ty,
+                    InstFlags::NONE,
+                    Op::ImageFetch {
+                        image: img,
+                        coord: iv,
+                        operands: fops,
+                    },
+                );
+                let d = ctx.b.composite_extract(f32_ty, fetched, &[0]);
+                let r = apply_depth_compare(ctx, ssamp_w0, dref, d);
+                let ru = ctx.b.bitcast(u32_ty, r);
+                [ru, ru, ru, ru]
             }
-            let iv = if icoords.len() == 1 {
-                icoords[0]
-            } else {
-                let vty = ctx.b.ty_vec(i32_ty, icoords.len() as u8);
-                ctx.b.composite_construct(vty, &icoords)
-            };
-            let mut fops = ImageOperands::NONE;
-            fops.lod = Some(lod_i);
-            let fetched = ctx.b.emit_val(
-                v4f32_ty,
-                InstFlags::NONE,
-                Op::ImageFetch {
-                    image: img,
-                    coord: iv,
-                    operands: fops,
-                },
-            );
-            let ssamp_w0 = ctx.read_op_u32_offset(inst.dst2, 0, false);
-            let d = ctx.b.composite_extract(f32_ty, fetched, &[0]);
-            let r = apply_depth_compare(ctx, ssamp_w0, dref, d);
-            let u32_ty = ctx.b.ty_u32();
-            let ru = ctx.b.bitcast(u32_ty, r);
-            [ru, ru, ru, ru]
         } else {
             let gathered = ctx.b.emit_val(
                 v4f32_ty,

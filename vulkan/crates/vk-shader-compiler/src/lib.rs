@@ -33,8 +33,8 @@ use vk_rdna_decode::{
 };
 use vk_spv_emit::{EmitOptions, constants::cap, emit_module_with_meta};
 use vk_spv_ir::{
-    ExecutionMode, ScheduleMode, ShaderStage, SpecKeyDigest, SpecializationKey, TargetCaps,
-    WaveLoweringMode, WaveSize, blake3_hash,
+    ExecutionMode, SPEC_ID_LITERAL_SAMPLER_BASE, ScheduleMode, ShaderStage, SpecKeyDigest,
+    SpecializationKey, TargetCaps, WaveLoweringMode, WaveSize, blake3_hash,
 };
 
 pub use abi::ProgramMeta;
@@ -66,7 +66,9 @@ pub struct ShaderManifest {
     pub uses_tail_ubo: bool,
     pub early_depth: bool,
     pub literal_samplers: Vec<[u32; 4]>,
+    pub literal_sampler_spec_base: u32,
     pub buffer_write_slots: BufferWriteSlots,
+    pub warnings: Vec<String>,
 }
 
 /// Verified, deterministic binary SPIR-V 1.5 shader artifact.
@@ -250,11 +252,11 @@ fn compile_internal(
     let mut ctx = lower::LowerCtx::new(program, cfg, key, meta)?;
     ctx.lower_program()?;
     let has_coherent_mem_op = ctx.has_coherent_mem_op;
-    let mut literal_samplers = std::mem::take(&mut ctx.literal_samplers);
-    literal_samplers.sort_unstable();
-    literal_samplers.dedup();
+    // Preserve exact slot ordering matching `SPEC_ID_LITERAL_SAMPLER_BASE + i` (pre-sorted in `LowerCtx::new`).
+    let literal_samplers = std::mem::take(&mut ctx.literal_samplers);
     let mut buf_write_slots = std::mem::take(&mut ctx.buf_write_slots);
     let buf_write_dynamic = ctx.buf_write_dynamic;
+    let warnings = std::mem::take(&mut ctx.warnings);
     let mut module = ctx.b.finish();
 
     // Stage 3.5: Native IR specializations (OMSetSampleMaskX, D24/D16 OpSpecConstant, --hdr-clamp, --nan-scrub).
@@ -328,7 +330,9 @@ fn compile_internal(
             uses_tail_ubo,
             early_depth,
             literal_samplers,
+            literal_sampler_spec_base: SPEC_ID_LITERAL_SAMPLER_BASE,
             buffer_write_slots,
+            warnings,
         },
     })
 }

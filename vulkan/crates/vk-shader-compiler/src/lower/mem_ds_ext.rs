@@ -9,7 +9,7 @@ use vk_spv_ir::{
 
 use super::LowerCtx;
 use super::mem_ds_exp::{lds_read_u32, lds_write_u32};
-use super::mem_vmem_ext::emit_fcmpswap_loop;
+use super::mem_vmem_ext::{emit_atomic_masked_rmw_cas, emit_fcmpswap_loop};
 use crate::error::CompileError;
 use crate::wave::WaveOps;
 
@@ -20,8 +20,8 @@ fn ds_pair_offsets(ctx: &LowerCtx<'_>, inst: &MachineInst, off16: u16) -> (u32, 
     }
 }
 
-/// Writes `value` (low 8 or 16 bits) into LDS byte address `byte_addr` using race-free Workgroup
-/// `AtomicAnd` + `AtomicOr` (splitting 16-bit stores at `byte_off == 3` across adjacent dwords).
+/// Writes `value` (low 8 or 16 bits) into LDS byte address `byte_addr` using a race-free Workgroup
+/// `OpAtomicCompareExchange` CAS loop (splitting 16-bit stores at `byte_off == 3` across adjacent dwords).
 fn lds_write_subdword(
     ctx: &mut LowerCtx<'_>,
     byte_addr: ValueId,
@@ -71,27 +71,7 @@ fn lds_write_subdword(
 
         ctx.b.switch_to_block(body_blk);
         let ptr = ctx.b.access_chain(wg_ptr_ty, lds, &[dw_idx], InstFlags::NONE);
-        let nmask = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::Not(mask));
-        let _ = ctx.b.emit_val(
-            u32_ty,
-            InstFlags::NONE,
-            Op::AtomicAnd {
-                ptr,
-                scope: Scope::Workgroup,
-                semantics: MemorySemantics::NONE,
-                value: nmask,
-            },
-        );
-        let _ = ctx.b.emit_val(
-            u32_ty,
-            InstFlags::NONE,
-            Op::AtomicOr {
-                ptr,
-                scope: Scope::Workgroup,
-                semantics: MemorySemantics::NONE,
-                value: ins_val,
-            },
-        );
+        emit_atomic_masked_rmw_cas(ctx, ptr, Scope::Workgroup, mask, ins_val);
         ctx.b.branch(merge_blk);
         ctx.b.switch_to_block(merge_blk);
     };

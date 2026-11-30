@@ -335,14 +335,19 @@ impl LowerCtx<'_> {
                     | SpecialReg::SharedLimit
                     | SpecialReg::PrivateBase
                     | SpecialReg::PrivateLimit
-                    | SpecialReg::PopsExitingWaveId,
+                    | SpecialReg::PopsExitingWaveId
+                    | SpecialReg::Null
+                    | SpecialReg::Off,
                     _,
                 ) => {
-                    // Aperture base/limit registers and POPS exiting wave ID lower to 0
-                    // (POPS ordering is handled at pipeline/interlock level; 0 = no collision).
+                    // Aperture base/limit registers, POPS exiting wave ID, and `null`/`off`
+                    // architectural zero sources lower to 0.
                     self.b.const_u32(0)
                 }
-                _ => self.b.const_u32(0),
+                _ => {
+                    self.warn_unhandled_special_reg("read", reg, offset);
+                    self.b.const_u32(0)
+                }
             },
             OperandKind::InlineConst { code } => {
                 if offset > 0 {
@@ -464,9 +469,25 @@ impl LowerCtx<'_> {
                     let var = self.ensure_ttmp_var(base.wrapping_add(offset));
                     self.b.store(var, val, MemoryAccess::NONE);
                 }
-                _ => {}
+                (SpecialReg::Null | SpecialReg::Off, _) => {}
+                (SpecialReg::Scc, _) => {
+                    self.set_scc_nz_u32(val);
+                }
+                _ => {
+                    self.warn_unhandled_special_reg("write", reg, offset);
+                }
             },
             _ => {}
+        }
+    }
+
+    fn warn_unhandled_special_reg(&mut self, access: &str, reg: SpecialReg, offset: u8) {
+        let msg = format!(
+            "unhandled SpecialReg {access}: {reg:?} (offset {offset}); falling back to 0/no-op"
+        );
+        if !self.warnings.iter().any(|w| w == &msg) {
+            tracing::warn!("{msg}");
+            self.warnings.push(msg);
         }
     }
 

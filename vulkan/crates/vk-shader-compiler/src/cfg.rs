@@ -12,7 +12,9 @@ use smallvec::SmallVec;
 use vk_rdna_decode::{DecodedProgram, HwReg, MachineInst, Opcode, Operand, OperandKind};
 use vk_spv_ir::{ScheduleMode, SpecializationKey, WaveLoweringMode};
 
-use crate::cfg_struct::{analyze_sccs_and_loops, compute_idom, compute_ipdom, compute_rpo, structurize_region};
+use crate::cfg_struct::{
+    DomEuler, analyze_sccs_and_loops, compute_idom, compute_ipdom, compute_rpo, structurize_region,
+};
 use crate::error::CompileError;
 
 /// Scalar branch condition kind on a conditional SOPP terminator.
@@ -104,6 +106,7 @@ pub struct CfgAnalysis {
     pub blocks: Vec<CfgBlock>,
     pub rpo: Vec<usize>,
     pub idom: Vec<usize>,
+    dom_euler: DomEuler,
     pub loop_headers: FxHashSet<usize>,
     pub is_reducible: bool,
     pub schedule_mode: ScheduleMode,
@@ -353,28 +356,33 @@ impl CfgAnalysis {
             }
         }
 
-        // 4. Dominators (Cooper-Harvey-Kennedy) & Tarjan SCC reducibility check.
+        // 4. Dominators (Cooper-Harvey-Kennedy + O(1) Euler tour) & Tarjan SCC reducibility check.
         let idom = compute_idom(&blocks, &rpo, &rpo_pos);
-        let (is_reducible, loop_headers) = analyze_sccs_and_loops(&blocks, &rpo, &rpo_pos, &idom);
+        let dom_euler = DomEuler::build(&idom);
+        let (is_reducible, loop_headers) =
+            analyze_sccs_and_loops(&blocks, &rpo, &rpo_pos, &dom_euler);
 
         // 5. Post-dominators for SESE selection merge discovery.
         let ipdom = compute_ipdom(&blocks, &rpo);
 
-        // 6. Structurize into RegionNode tree (falling back to DispatchLoop when needed).
+        // 6. Structurize into RegionNode tree (falling back to DispatchLoop when needed,
+        //    and bounding `ipdom == None` tail duplication to at most `2 * rpo.len() + 32` blocks).
         let max_depth = if key.max_structured_depth == 0 {
             usize::MAX
         } else {
             usize::from(key.max_structured_depth)
         };
+        let max_emitted_blocks = rpo.len().saturating_mul(2).saturating_add(32);
         let region_tree = if key.force_dispatch_loop || !is_reducible || !call_return_sites.is_empty() {
             vec![RegionNode::DispatchLoop {
                 blocks: rpo.clone(),
             }]
         } else {
+            let mut emitted_blocks = 0usize;
             match structurize_region(
                 &blocks,
                 &rpo_pos,
-                &idom,
+                &dom_euler,
                 &ipdom,
                 &loop_headers,
                 0,
@@ -383,6 +391,8 @@ impl CfgAnalysis {
                 None,
                 0,
                 max_depth,
+                &mut emitted_blocks,
+                max_emitted_blocks,
             ) {
                 Some(nodes) => nodes,
                 None => vec![RegionNode::DispatchLoop {
@@ -398,6 +408,7 @@ impl CfgAnalysis {
             blocks,
             rpo,
             idom,
+            dom_euler,
             loop_headers,
             is_reducible,
             schedule_mode,
@@ -412,24 +423,10 @@ impl CfgAnalysis {
         })
     }
 
-    /// Returns `true` if block `a` dominates block `b`.
-    pub fn dominates(&self, a: usize, mut b: usize) -> bool {
-        if a == b {
-            return true;
-        }
-        let mut steps = 0;
-        while b != 0 && b != usize::MAX && steps <= self.blocks.len() {
-            let parent = self.idom[b];
-            if parent == a {
-                return true;
-            }
-            if parent == b {
-                break;
-            }
-            b = parent;
-            steps += 1;
-        }
-        a == 0 && b == 0
+    /// Returns `true` if block `a` dominates block `b` in O(1) via Euler-tour intervals.
+    #[inline]
+    pub fn dominates(&self, a: usize, b: usize) -> bool {
+        self.dom_euler.dominates(a, b)
     }
 }
 

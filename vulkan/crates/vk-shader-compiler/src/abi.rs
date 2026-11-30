@@ -260,6 +260,11 @@ pub struct ShaderAbi {
     pub fmt_norm_fn: Option<FuncId>,
     pub fmt_dec_fn: Option<FuncId>,
     pub fmt_enc_fn: Option<FuncId>,
+    // Outlined formatted buffer load/store helpers `[non_coherent, coherent]`.
+    pub fmt_load_fns: [Option<FuncId>; 2],
+    pub fmt_store_fns: [Option<FuncId>; 2],
+    // Cached `OpSpecConstant` values for literal S# sampler bypass slots (`slot -> ValueId`).
+    pub literal_sampler_specs: FxHashMap<u32, ValueId>,
 }
 
 impl ShaderAbi {
@@ -395,6 +400,9 @@ impl ShaderAbi {
             fmt_norm_fn: None,
             fmt_dec_fn: None,
             fmt_enc_fn: None,
+            fmt_load_fns: [None, None],
+            fmt_store_fns: [None, None],
+            literal_sampler_specs: FxHashMap::default(),
         };
 
         abi.init_stage_globals(b, key)?;

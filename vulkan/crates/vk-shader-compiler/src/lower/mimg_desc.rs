@@ -6,8 +6,8 @@ use smallvec::SmallVec;
 use vk_rdna_decode::{Operand, gfx10_format_name};
 use vk_spv_ir::{
     DescriptorHashMode, DescriptorTableMode, FuncId, InstFlags, LoopControl, MemoryAccess, Op,
-    SelectionControl, StorageClass, StructMember, TsharpIndexMode, TypeId, ValueId,
-    VarDecorations,
+    SPEC_ID_LITERAL_SAMPLER_BASE, SelectionControl, SpecConstDefault, StorageClass, StructMember,
+    TsharpIndexMode, TypeId, ValueId, VarDecorations,
 };
 
 use super::LowerCtx;
@@ -267,9 +267,43 @@ pub fn lookup_sampler(ctx: &mut LowerCtx<'_>, ssamp: Operand) -> ResolvedDesc {
     }
     if let [Some(w0), Some(w1), Some(w2), Some(w3)] = lit_words {
         let desc = [w0, w1, w2, w3];
-        if !ctx.literal_samplers.contains(&desc) {
-            ctx.literal_samplers.push(desc);
-        }
+        let slot = match ctx.literal_samplers.iter().position(|d| *d == desc) {
+            Some(idx) => idx as u32,
+            None => {
+                let idx = ctx.literal_samplers.len() as u32;
+                ctx.literal_samplers.push(desc);
+                idx
+            }
+        };
+        let u32_ty = ctx.b.ty_u32();
+        let bool_ty = ctx.b.ty_bool();
+        let spec_val = *ctx.abi.literal_sampler_specs.entry(slot).or_insert_with(|| {
+            ctx.b.module_mut().add_spec_const(
+                u32_ty,
+                SPEC_ID_LITERAL_SAMPLER_BASE + slot,
+                SpecConstDefault::Scalar32(u32::MAX),
+                Some(format!("lit_smp_{slot}")),
+            )
+        });
+        let is_spec = ctx
+            .b
+            .emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(spec_val, pad));
+        let pre_blk = ctx.b.current_block();
+        let fb_blk = ctx.b.create_block(Some("lit_smp_fb"));
+        let end_blk = ctx.b.create_block(Some("lit_smp_end"));
+        ctx.b.selection_merge(end_blk, SelectionControl::None);
+        ctx.b.branch_cond(is_spec, end_blk, fb_blk);
+
+        ctx.b.switch_to_block(fb_blk);
+        let (fb_idx, _) = call_desc_lookup(ctx, &words);
+        let fb_exit = ctx.b.current_block();
+        ctx.b.branch(end_blk);
+
+        ctx.b.switch_to_block(end_blk);
+        let idx = ctx
+            .b
+            .phi(u32_ty, &[(spec_val, pre_blk), (fb_idx, fb_exit)]);
+        return finalize_uniform_desc(ctx, idx, None);
     }
     let (raw_idx, raw_kind) = call_desc_lookup(ctx, &words);
     finalize_uniform_desc(ctx, raw_idx, raw_kind)

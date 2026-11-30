@@ -294,10 +294,11 @@ impl ParsedModule {
             if let Some(func) = cur_func.as_mut() {
                 match opc {
                     spv::op::FUNCTION_END => {
-                        let mut finished = cur_func.take().unwrap();
-                        finished.rpo_rank =
-                            compute_rpo_ranks(&finished.blocks, &finished.block_index);
-                        m.functions.insert(finished.id, finished);
+                        if let Some(mut finished) = cur_func.take() {
+                            finished.rpo_rank =
+                                compute_rpo_ranks(&finished.blocks, &finished.block_index);
+                            m.functions.insert(finished.id, finished);
+                        }
                     }
                     spv::op::FUNCTION_PARAMETER => {
                         check(2, "OpFunctionParameter")?;

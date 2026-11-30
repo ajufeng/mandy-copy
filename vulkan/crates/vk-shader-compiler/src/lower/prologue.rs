@@ -193,10 +193,10 @@ impl<'a> LowerCtx<'a> {
             let ly = self.b.composite_extract(u32_ty, lid, &[1]);
             let lz = self.b.composite_extract(u32_ty, lid, &[2]);
             self.write_vgpr_raw(0, lx);
-            if self.cfg.max_vgpr > 1 {
+            if self.cfg.max_vgpr > 1 || self.abi.meta.num_threads[1] > 1 {
                 self.write_vgpr_raw(1, ly);
             }
-            if self.cfg.max_vgpr > 2 {
+            if self.cfg.max_vgpr > 2 || self.abi.meta.num_threads[2] > 1 {
                 self.write_vgpr_raw(2, lz);
             }
         }

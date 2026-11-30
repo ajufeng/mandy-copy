@@ -187,9 +187,9 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
             }
 
             let mut emit = |m: &mut IrModule, ty: TypeId, op: Op| -> ValueId {
-                let (id, val) = emit_detached(m, fid, bid, Some(ty), InstFlags::NONE, op);
+                let (id, val) = emit_detached_val(m, fid, bid, ty, InstFlags::NONE, op);
                 new_insts.push(id);
-                val.expect("value-producing inst")
+                val
             };
 
             let resolve_pair = |m: &mut IrModule,
@@ -523,35 +523,32 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
     }
 }
 
-fn emit_detached(
+fn emit_detached_val(
     module: &mut IrModule,
     func: FuncId,
     block: BlockId,
-    result_ty: Option<TypeId>,
+    result_ty: TypeId,
     flags: InstFlags,
     op: Op,
-) -> (InstId, Option<ValueId>) {
+) -> (InstId, ValueId) {
     let inst_id = InstId(module.functions[func.index()].insts.len() as u32);
-    let result = result_ty.map(|ty| {
-        let val_id = ValueId(module.values.len() as u32);
-        module.values.push(vk_spv_ir::ValueInfo {
-            ty,
-            def: ValueDef::Inst {
-                func,
-                block,
-                inst: inst_id,
-            },
-            name: None,
-        });
-        val_id
+    let val_id = ValueId(module.values.len() as u32);
+    module.values.push(vk_spv_ir::ValueInfo {
+        ty: result_ty,
+        def: ValueDef::Inst {
+            func,
+            block,
+            inst: inst_id,
+        },
+        name: None,
     });
     module.functions[func.index()].insts.push(vk_spv_ir::IrInst {
         id: inst_id,
-        result,
+        result: Some(val_id),
         flags,
         op,
     });
-    (inst_id, result)
+    (inst_id, val_id)
 }
 
 fn compute_func_rpo(module: &IrModule, fid: FuncId) -> Vec<BlockId> {

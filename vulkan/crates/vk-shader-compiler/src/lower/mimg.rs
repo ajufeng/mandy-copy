@@ -19,7 +19,11 @@ use super::mimg_sample::{lower_image_gather, lower_image_sample};
 use crate::error::CompileError;
 
 /// Top-level `Encoding::Mimg` instruction dispatcher.
-pub fn lower_mimg(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
+pub fn lower_mimg(
+    ctx: &mut LowerCtx<'_>,
+    inst: &MachineInst,
+    inst_idx: usize,
+) -> Result<(), CompileError> {
     if inst.opcode.is_bvh_intersect() {
         return lower_bvh_intersect(ctx, inst);
     }
@@ -37,7 +41,7 @@ pub fn lower_mimg(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Comp
         return lower_image_store(ctx, inst);
     }
     if name.starts_with("image_load") || inst.opcode == Opcode::ImageMsaaLoad {
-        return lower_image_load(ctx, inst);
+        return lower_image_load(ctx, inst, inst_idx);
     }
     if name.starts_with("image_gather4") {
         return lower_image_gather(ctx, inst);
@@ -213,11 +217,23 @@ pub(crate) fn store_mimg_result(
 // image_load* / image_load_mip* / image_msaa_load
 // ---------------------------------------------------------------------------
 
-fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
+fn lower_image_load(
+    ctx: &mut LowerCtx<'_>,
+    inst: &MachineInst,
+    inst_idx: usize,
+) -> Result<(), CompileError> {
     let flags = inst.mem_flags();
     let dim = mimg_dim_info(flags.dim);
     let is_mip = inst.opcode.name().contains("_mip");
     let is_msaa = dim.is_msaa || inst.opcode == Opcode::ImageMsaaLoad;
+    let float_only = ctx.float_only_image_loads.contains(&inst_idx)
+        || matches!(
+            inst.opcode,
+            Opcode::ImageLoadPck
+                | Opcode::ImageLoadPckSgn
+                | Opcode::ImageLoadMipPck
+                | Opcode::ImageLoadMipPckSgn
+        );
 
     let mut raw = read_mimg_addr_vgprs(ctx, inst);
     if flags.a16 {
@@ -259,7 +275,7 @@ fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             iv,
             None,
             true,
-            false,
+            float_only,
             active,
         );
         let pm = is_int.map_or(D16PackMode::Float, D16PackMode::Dynamic);
@@ -287,15 +303,6 @@ fn lower_image_load(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             c0_i
         });
     }
-
-    // Float-only elision: normalized/packed image_load_pck* variants always return float data.
-    let float_only = matches!(
-        inst.opcode,
-        Opcode::ImageLoadPck
-            | Opcode::ImageLoadPckSgn
-            | Opcode::ImageLoadMipPck
-            | Opcode::ImageLoadMipPckSgn
-    );
 
     let (channels, is_int) = emit_typed_image_read(
         ctx,

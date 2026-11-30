@@ -343,7 +343,8 @@ pub(crate) fn try_lower_valu_int(
             let r = ctx
                 .b
                 .emit_val(i32_ty, InstFlags::NONE, Op::ShiftRightArithmetic(val, sh));
-            ctx.write_op_i32(inst.dst, r);
+            let r_u = ctx.b.bitcast(u32_ty, r);
+            write_valu_dst_u32(ctx, inst, r_u);
         }
         Opcode::VLshlrevB64 | Opcode::VLshrrevB64 | Opcode::VAshrrevI64 => {
             let raw_sh = read_s0(ctx);
@@ -380,7 +381,8 @@ pub(crate) fn try_lower_valu_int(
                 GlslOp::SMax
             };
             let r = ctx.b.glsl(i32_ty, gop, &[a, b], InstFlags::NONE);
-            ctx.write_op_i32(inst.dst, r);
+            let r_u = ctx.b.bitcast(u32_ty, r);
+            write_valu_dst_u32(ctx, inst, r_u);
         }
         Opcode::VMin3U32 | Opcode::VMax3U32 => {
             let a = read_s0(ctx);

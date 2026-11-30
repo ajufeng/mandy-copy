@@ -61,6 +61,30 @@ pub(crate) fn check_buf_bounds_dyn(
         .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(fits, in_lim))
 }
 
+/// Overflow-proof 1-byte and 2-byte sub-dword buffer bounds check, returning `(ok0, ok1)` where
+/// `ok0 = act_buf && off64 < total_bytes64` and `ok1 = ok0 && (off64 + 1) < total_bytes64`.
+/// Gating `ok1` on `ok0` ensures `off64 < total_bytes64 <= u64::MAX`, preventing `off64 + 1` wrap.
+pub(crate) fn check_subdword_buf_bounds(
+    ctx: &mut LowerCtx<'_>,
+    off64: ValueId,
+    total_bytes64: ValueId,
+    act_buf: ValueId,
+) -> (ValueId, ValueId) {
+    let u64_ty = ctx.b.ty_u64();
+    let bool_ty = ctx.b.ty_bool();
+    let in0 = ctx.b.uless_than(off64, total_bytes64);
+    let ok0 = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in0));
+    let c1 = ctx.b.const_u64(1);
+    let off1 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, c1));
+    let in1_raw = ctx.b.uless_than(off1, total_bytes64);
+    let ok1 = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ok0, in1_raw));
+    (ok0, ok1)
+}
+
 /// Enforces RDNA2/GFX10.3 natural alignment on `PhysicalStorageBuffer` atomics (`align_mask = 3`
 /// for 32-bit atomics, `7` for 64-bit `_x2` atomics) combined with `guard` and null-pointer safety.
 pub(crate) fn atomic_aligned_guard(

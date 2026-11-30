@@ -3,8 +3,11 @@
 //!
 //! Zero `unsafe` code, zero external runtime tools, zero per-instruction heap allocations.
 
+#![forbid(unsafe_code)]
+
 pub mod blob_a;
 pub mod container;
+mod container_fssm;
 pub mod decode_mem;
 pub mod decode_scalar;
 pub mod decode_valu;
@@ -15,6 +18,7 @@ pub mod opcode;
 pub mod tables_mem;
 pub mod tables_scalar;
 pub mod tables_valu;
+mod tables_valu_vop3;
 
 use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;

@@ -10,12 +10,14 @@ mod mem_ds_exp;
 mod mem_ds_ext;
 mod mem_format;
 mod mem_format_fns;
+mod mem_format_ops;
 mod mem_format_tables;
 mod mem_vmem_ext;
 pub mod mimg;
 mod mimg_atomic;
 mod mimg_coords;
 mod mimg_desc;
+mod mimg_float;
 mod mimg_sample;
 mod prologue;
 pub mod ps_io;
@@ -26,6 +28,7 @@ pub mod scalar;
 mod scalar_ops;
 pub mod valu;
 mod valu_cmp;
+mod valu_div;
 mod valu_ext;
 mod valu_f16;
 mod valu_f64;
@@ -34,7 +37,7 @@ mod valu_int;
 mod valu_packed;
 pub mod vintrp;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vk_rdna_decode::{
     DecodedProgram, Encoding, MachineInst,
 };
@@ -80,6 +83,10 @@ pub struct LowerCtx<'a> {
     pub has_barrier: bool,
     /// Constant-propagated compile-time literal `S#` sampler descriptors seen during lowering.
     pub literal_samplers: Vec<[u32; 4]>,
+    /// Pre-lowering set of `image_load*`/`image_msaa_load` instruction indices proven float-only.
+    pub(crate) float_only_image_loads: FxHashSet<usize>,
+    /// Diagnostics/warnings emitted during lowering (e.g., unhandled `SpecialReg` fallbacks).
+    pub warnings: Vec<String>,
     /// SGPRs written exactly once in the entire program by a constant `s_mov_b32`.
     pub(crate) single_const_sgprs: [Option<u32>; NUM_SGPRS],
     /// SGPRs written by any instruction in the program (for root user-SGPR write-slot tracing).
@@ -97,8 +104,8 @@ pub struct LowerCtx<'a> {
     /// Backing `StorageClass::Function` locals allocated lazily for cross-block registers.
     sgpr_vars: Vec<Option<ValueId>>,
     vgpr_vars: Vec<Option<ValueId>>,
-    /// Lazily allocated `[u32; 256]` function-local mirror for relative VGPR indexing (`v_movrel*`/`v_swaprel`).
-    pub(crate) vgpr_rel_arr: Option<ValueId>,
+    /// Lazily allocated function-local mirror `(arr_var, arr_len, max_used_vgpr)` for relative VGPR indexing.
+    pub(crate) vgpr_rel_arr: Option<(ValueId, u32, u8)>,
     ttmp_vars: [Option<ValueId>; 16],
     vcc_lo_var: ValueId,
     vcc_hi_var: ValueId,
@@ -126,6 +133,8 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Self, CompileError> {
         let mut b = IrBuilder::new(key.stage, "main");
         let ps_analysis = ps_io::PsAnalysis::analyze(program, &abi_meta, key);
+        let float_only_image_loads =
+            mimg_float::analyze_float_only_image_loads(program, cfg, &abi_meta);
         let abi = ShaderAbi::init(&mut b, abi_meta, key, cfg)?;
         let wave = WaveLowering::from_mode(key.wave_mode);
         let mut wave_state = WaveState::init(&mut b, &abi, key)?;
@@ -142,6 +151,7 @@ impl<'a> LowerCtx<'a> {
         let (_, m0_var) = b.add_local_var(u32_ty, Some("m0"));
 
         let (single_const_sgprs, written_sgprs) = scan_sgpr_const_defs(program);
+        let literal_samplers = prescan_literal_samplers(program, &single_const_sgprs);
 
         let mut ctx = Self {
             program,
@@ -156,7 +166,9 @@ impl<'a> LowerCtx<'a> {
             has_mem_write: false,
             dpp_write_en: None,
             has_barrier: cfg.has_barrier,
-            literal_samplers: Vec::new(),
+            literal_samplers,
+            float_only_image_loads,
+            warnings: Vec::new(),
             single_const_sgprs,
             written_sgprs,
             buf_write_slots: Vec::new(),
@@ -574,7 +586,7 @@ impl<'a> LowerCtx<'a> {
             | Encoding::Mtbuf
             | Encoding::Ds
             | Encoding::Exp => mem::lower_mem(self, inst),
-            Encoding::Mimg => mimg::lower_mimg(self, inst),
+            Encoding::Mimg => mimg::lower_mimg(self, inst, inst_idx),
             other => Err(CompileError::UnsupportedOpcode {
                 pc: inst.pc,
                 encoding: other,
@@ -742,4 +754,46 @@ fn scan_sgpr_const_defs(program: &DecodedProgram) -> ([Option<u32>; NUM_SGPRS], 
         }
     }
     (single_const, written)
+}
+
+/// Pre-scans `MIMG` sampler operands to collect and sort compile-time literal `S#` descriptors
+/// so `OpSpecConstant` `SpecId` slots (`SPEC_ID_LITERAL_SAMPLER_BASE + i`) match sorted order.
+fn prescan_literal_samplers(
+    program: &DecodedProgram,
+    single_const_sgprs: &[Option<u32>; NUM_SGPRS],
+) -> Vec<[u32; 4]> {
+    use vk_rdna_decode::OperandKind;
+    let mut out = Vec::new();
+    for inst in &program.insts {
+        if inst.encoding != Encoding::Mimg || inst.dst2.is_none() {
+            continue;
+        }
+        let name = inst.opcode.name();
+        if !name.starts_with("image_sample")
+            && !name.starts_with("image_gather4")
+            && inst.opcode != vk_rdna_decode::Opcode::ImageGetLod
+        {
+            continue;
+        }
+        let OperandKind::Sgpr { reg, .. } = inst.dst2.kind() else {
+            continue;
+        };
+        let mut w = [0u32; 4];
+        let mut ok = true;
+        for (i, slot) in w.iter_mut().enumerate() {
+            let idx = usize::from(reg.wrapping_add(i as u8));
+            if let Some(Some(v)) = single_const_sgprs.get(idx) {
+                *slot = *v;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            out.push(w);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }

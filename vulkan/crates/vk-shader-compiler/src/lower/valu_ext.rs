@@ -563,32 +563,62 @@ fn lower_permlane16(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) 
     ctx.write_op_u32(inst.dst, res);
 }
 
-fn ensure_vgpr_rel_arr(ctx: &mut LowerCtx<'_>) -> ValueId {
-    if let Some(arr) = ctx.vgpr_rel_arr {
-        return arr;
+fn ensure_vgpr_rel_arr(ctx: &mut LowerCtx<'_>) -> (ValueId, u32, u8) {
+    if let Some(cached) = ctx.vgpr_rel_arr {
+        return cached;
     }
-    // Pre-allocate local vars for every statically referenced VGPR (plus v0) so sync is complete.
+    // Pre-allocate local vars ONLY for VGPRs actually referenced by stage prologue or instructions.
     let _ = ctx.read_vgpr(0);
+    let mut max_used = ctx
+        .vgpr_vars
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, slot)| slot.map(|_| i as u8))
+        .unwrap_or(0);
+    let mut has_rel_write = false;
+    let mut has_rel_read = false;
     for inst in &ctx.program.insts {
-        for op in [
-            inst.dst,
-            inst.dst2,
-            inst.src[0],
-            inst.src[1],
-            inst.src[2],
-            inst.src[3],
-        ] {
-            if let OperandKind::Vgpr { reg, dwords } = op.kind() {
-                for off in 0..dwords.max(1) {
-                    let r = reg.wrapping_add(off);
-                    let _ = ctx.read_vgpr(r);
+        match inst.opcode {
+            Opcode::VMovreldB32 => has_rel_write = true,
+            Opcode::VMovrelsB32 => has_rel_read = true,
+            Opcode::VMovrelsdB32 | Opcode::VMovrelsd2B32 | Opcode::VSwaprelB32 => {
+                has_rel_write = true;
+                has_rel_read = true;
+            }
+            _ => {}
+        }
+        for op in [inst.dst, inst.dst2, inst.src[0], inst.src[1], inst.src[2], inst.src[3]] {
+            match op.kind() {
+                OperandKind::Vgpr { reg, dwords } => {
+                    for off in 0..dwords.max(1) {
+                        let r = reg.wrapping_add(off);
+                        max_used = max_used.max(r);
+                        let _ = ctx.read_vgpr(r);
+                    }
                 }
+                OperandKind::NsaSlice { .. } => {
+                    if let Some(regs) = ctx.program.nsa_slice(op) {
+                        let regs_copy: Vec<u8> = regs.to_vec();
+                        for r in regs_copy {
+                            max_used = max_used.max(r);
+                            let _ = ctx.read_vgpr(r);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
+    // Keep 256-entry storage when both relative reads and writes exist; else bound to `max_used + 1`.
+    let arr_len = if has_rel_write && has_rel_read {
+        256u32
+    } else {
+        (u32::from(max_used) + 1).clamp(1, 256)
+    };
     let u32_ty = ctx.b.ty_u32();
-    let c256 = ctx.b.const_u32(256);
-    let arr_ty = ctx.b.ty_array(u32_ty, c256, None);
+    let c_len = ctx.b.const_u32(arr_len);
+    let arr_ty = ctx.b.ty_array(u32_ty, c_len, None);
     let zero_arr = ctx.b.const_null(arr_ty);
     let cur_func = ctx.b.current_func();
     let (_, arr) = ctx.b.module_mut().add_local_var(
@@ -597,14 +627,27 @@ fn ensure_vgpr_rel_arr(ctx: &mut LowerCtx<'_>) -> ValueId {
         Some("vgpr_rel_arr".to_string()),
         Some(zero_arr),
     );
-    ctx.vgpr_rel_arr = Some(arr);
-    arr
+    let entry = (arr, arr_len, max_used);
+    ctx.vgpr_rel_arr = Some(entry);
+    entry
 }
 
-fn sync_vgprs_to_rel_arr(ctx: &mut LowerCtx<'_>, arr: ValueId) {
+fn sync_vgprs_to_rel_arr(
+    ctx: &mut LowerCtx<'_>,
+    arr: ValueId,
+    min_reg: u8,
+    max_reg: u8,
+    include_v0: bool,
+) {
     let u32_ty = ctx.b.ty_u32();
     let fn_ptr_ty = ctx.b.ty_ptr(StorageClass::Function, u32_ty);
-    for r in 0..256usize {
+    if include_v0 && min_reg > 0 && ctx.vgpr_vars[0].is_some() {
+        let val = ctx.read_vgpr(0);
+        let c0 = ctx.b.const_u32(0);
+        let p = ctx.b.access_chain(fn_ptr_ty, arr, &[c0], InstFlags::NONE);
+        ctx.b.store(p, val, MemoryAccess::NONE);
+    }
+    for r in usize::from(min_reg)..=usize::from(max_reg) {
         if ctx.vgpr_vars[r].is_some() {
             let val = ctx.read_vgpr(r as u8);
             let cr = ctx.b.const_u32(r as u32);
@@ -614,10 +657,10 @@ fn sync_vgprs_to_rel_arr(ctx: &mut LowerCtx<'_>, arr: ValueId) {
     }
 }
 
-fn sync_rel_arr_to_vgprs(ctx: &mut LowerCtx<'_>, arr: ValueId) {
+fn sync_rel_arr_to_vgprs(ctx: &mut LowerCtx<'_>, arr: ValueId, min_reg: u8, max_reg: u8) {
     let u32_ty = ctx.b.ty_u32();
     let fn_ptr_ty = ctx.b.ty_ptr(StorageClass::Function, u32_ty);
-    for r in 0..256usize {
+    for r in usize::from(min_reg)..=usize::from(max_reg) {
         if ctx.vgpr_vars[r].is_some() {
             let cr = ctx.b.const_u32(r as u32);
             let p = ctx.b.access_chain(fn_ptr_ty, arr, &[cr], InstFlags::NONE);
@@ -627,32 +670,35 @@ fn sync_rel_arr_to_vgprs(ctx: &mut LowerCtx<'_>, arr: ValueId) {
     }
 }
 
+/// Computes bounded pointer into `vgpr_rel_arr[0..arr_len]` plus `(in_arr, in_hw_256)` predicates.
 fn rel_vgpr_ptr(
     ctx: &mut LowerCtx<'_>,
     arr: ValueId,
+    arr_len: u32,
     base_reg: u8,
     offset: ValueId,
-) -> (ValueId, ValueId) {
+) -> (ValueId, ValueId, ValueId) {
     let u32_ty = ctx.b.ty_u32();
     let fn_ptr_ty = ctx.b.ty_ptr(StorageClass::Function, u32_ty);
     let c0 = ctx.b.const_u32(0);
-    // Overflow-proof bounds check: `base_reg + offset < 256` iff `offset < 256 - base_reg`.
-    let max_off = ctx.b.const_u32(256 - u32::from(base_reg));
+    // Overflow-proof bounds checks against both `arr_len` and architectural 256-VGPR limit.
+    let max_off_arr = ctx.b.const_u32(arr_len.saturating_sub(u32::from(base_reg)));
+    let max_off_hw = ctx.b.const_u32(256 - u32::from(base_reg));
     let c_base = ctx.b.const_u32(u32::from(base_reg));
-    let in_b = ctx.b.uless_than(offset, max_off);
+    let in_arr = ctx.b.uless_than(offset, max_off_arr);
+    let in_hw = ctx.b.uless_than(offset, max_off_hw);
     let idx = ctx.b.iadd(c_base, offset);
-    let safe_idx = ctx.b.select(in_b, idx, c0);
+    let safe_idx = ctx.b.select(in_arr, idx, c0);
     let ptr = ctx
         .b
         .access_chain(fn_ptr_ty, arr, &[safe_idx], InstFlags::NONE);
-    (ptr, in_b)
+    (ptr, in_arr, in_hw)
 }
 
 fn lower_relative_vgpr(ctx: &mut LowerCtx<'_>, inst: &MachineInst) {
     let u32_ty = ctx.b.ty_u32();
     let bool_ty = ctx.b.ty_bool();
-    let arr = ensure_vgpr_rel_arr(ctx);
-    sync_vgprs_to_rel_arr(ctx, arr);
+    let (arr, arr_len, max_used) = ensure_vgpr_rel_arr(ctx);
 
     let m0 = ctx.read_m0();
     let (m0_src, m0_dst) = if matches!(inst.opcode, Opcode::VMovrelsd2B32 | Opcode::VSwaprelB32) {
@@ -676,8 +722,10 @@ fn lower_relative_vgpr(ctx: &mut LowerCtx<'_>, inst: &MachineInst) {
     };
 
     if inst.opcode == Opcode::VSwaprelB32 {
-        let (dp, d_ok) = rel_vgpr_ptr(ctx, arr, d_reg, m0_dst);
-        let (sp, s_ok) = rel_vgpr_ptr(ctx, arr, s_reg, m0_src);
+        let min_r = d_reg.min(s_reg);
+        sync_vgprs_to_rel_arr(ctx, arr, min_r, max_used, true);
+        let (dp, d_ok, _) = rel_vgpr_ptr(ctx, arr, arr_len, d_reg, m0_dst);
+        let (sp, s_ok, _) = rel_vgpr_ptr(ctx, arr, arr_len, s_reg, m0_src);
         let d_old = ctx.b.load(u32_ty, dp, MemoryAccess::NONE, InstFlags::NONE);
         let s_old = ctx.b.load(u32_ty, sp, MemoryAccess::NONE, InstFlags::NONE);
         let both_ok = ctx
@@ -691,26 +739,48 @@ fn lower_relative_vgpr(ctx: &mut LowerCtx<'_>, inst: &MachineInst) {
         let s_new = ctx.b.select(do_wr, d_old, s_old);
         ctx.b.store(dp, d_new, MemoryAccess::NONE);
         ctx.b.store(sp, s_new, MemoryAccess::NONE);
-        sync_rel_arr_to_vgprs(ctx, arr);
+        sync_rel_arr_to_vgprs(ctx, arr, min_r, max_used);
         return;
     }
 
-    let val = if matches!(
+    let reads_rel = matches!(
         inst.opcode,
         Opcode::VMovrelsB32 | Opcode::VMovrelsdB32 | Opcode::VMovrelsd2B32
-    ) {
-        // Per AMD RDNA2 ISA §3.6.1, an OOB relative VGPR read returns `v0` (`safe_idx = 0`).
-        let (sp, _) = rel_vgpr_ptr(ctx, arr, s_reg, m0_src);
-        ctx.b.load(u32_ty, sp, MemoryAccess::NONE, InstFlags::NONE)
+    );
+    let writes_rel = matches!(
+        inst.opcode,
+        Opcode::VMovreldB32 | Opcode::VMovrelsdB32 | Opcode::VMovrelsd2B32
+    );
+    let sync_min = match (reads_rel, writes_rel) {
+        (true, true) => s_reg.min(d_reg),
+        (true, false) => s_reg,
+        _ => d_reg,
+    };
+    sync_vgprs_to_rel_arr(ctx, arr, sync_min, max_used, reads_rel);
+
+    let val = if reads_rel {
+        // Per AMD RDNA2 ISA §3.6.1, an OOB (`>= 256`) relative VGPR read returns `v0` (`safe_idx = 0`),
+        // while an unwritten in-range VGPR (`arr_len <= idx < 256`) reads as `0`.
+        let (sp, in_arr, in_hw) = rel_vgpr_ptr(ctx, arr, arr_len, s_reg, m0_src);
+        let loaded = ctx.b.load(u32_ty, sp, MemoryAccess::NONE, InstFlags::NONE);
+        if arr_len < 256 {
+            let not_in_arr = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(in_arr));
+            let unwritten = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(in_hw, not_in_arr));
+            let c0 = ctx.b.const_u32(0);
+            ctx.b.select(unwritten, c0, loaded)
+        } else {
+            loaded
+        }
     } else {
         ctx.read_op_u32(inst.src[0])
     };
 
-    if matches!(
-        inst.opcode,
-        Opcode::VMovreldB32 | Opcode::VMovrelsdB32 | Opcode::VMovrelsd2B32
-    ) {
-        let (dp, d_ok) = rel_vgpr_ptr(ctx, arr, d_reg, m0_dst);
+    if writes_rel {
+        let (dp, d_ok, _) = rel_vgpr_ptr(ctx, arr, arr_len, d_reg, m0_dst);
         let old = ctx.b.load(u32_ty, dp, MemoryAccess::NONE, InstFlags::NONE);
         let active = ctx.read_active();
         let do_wr = ctx
@@ -718,7 +788,7 @@ fn lower_relative_vgpr(ctx: &mut LowerCtx<'_>, inst: &MachineInst) {
             .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(active, d_ok));
         let sel = ctx.b.select(do_wr, val, old);
         ctx.b.store(dp, sel, MemoryAccess::NONE);
-        sync_rel_arr_to_vgprs(ctx, arr);
+        sync_rel_arr_to_vgprs(ctx, arr, d_reg, max_used);
     } else {
         ctx.write_op_u32(inst.dst, val);
     }

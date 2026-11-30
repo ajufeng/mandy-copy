@@ -64,6 +64,16 @@ pub struct FlatBuffer {
     pub poison: Vec<bool>,
 }
 
+fn bytes_to_array<const N: usize>(
+    bytes: &[u8],
+    context: &'static str,
+) -> Result<[u8; N], InterpError> {
+    bytes.try_into().map_err(|_| InterpError::TypeMismatch {
+        context,
+        detail: format!("expected {N} bytes, got {}", bytes.len()),
+    })
+}
+
 impl FlatBuffer {
     pub fn new(base_addr: u64, data: Vec<u8>) -> Self {
         let len = data.len();
@@ -208,7 +218,9 @@ impl FlatBuffer {
                 if p {
                     return Ok(Value::Poison);
                 }
-                Ok(Value::Bool(u32::from_le_bytes(b.try_into().unwrap()) != 0))
+                Ok(Value::Bool(
+                    u32::from_le_bytes(bytes_to_array(b, "FlatBuffer::read_value")?) != 0,
+                ))
             }
             SpvType::Int { width, signed } => {
                 let n = (*width as usize).div_ceil(8);
@@ -236,9 +248,18 @@ impl FlatBuffer {
                     return Ok(Value::Poison);
                 }
                 Ok(match width {
-                    16 => Value::F16(u16::from_le_bytes(b.try_into().unwrap())),
-                    32 => Value::F32(f32::from_le_bytes(b.try_into().unwrap())),
-                    64 => Value::F64(f64::from_le_bytes(b.try_into().unwrap())),
+                    16 => Value::F16(u16::from_le_bytes(bytes_to_array(
+                        b,
+                        "FlatBuffer::read_value",
+                    )?)),
+                    32 => Value::F32(f32::from_le_bytes(bytes_to_array(
+                        b,
+                        "FlatBuffer::read_value",
+                    )?)),
+                    64 => Value::F64(f64::from_le_bytes(bytes_to_array(
+                        b,
+                        "FlatBuffer::read_value",
+                    )?)),
                     _ => unreachable!(),
                 })
             }
@@ -323,7 +344,7 @@ impl FlatBuffer {
                 if p {
                     return Ok(Value::Poison);
                 }
-                let raw = u64::from_le_bytes(b.try_into().unwrap());
+                let raw = u64::from_le_bytes(bytes_to_array(b, "FlatBuffer::read_value")?);
                 Ok(Value::Pointer(PointerVal {
                     storage_class: spv::sc::PHYSICAL_STORAGE_BUFFER,
                     ptr_ty: ty_id,
@@ -518,7 +539,7 @@ impl FlatBuffer {
         if self.poison[start..end].iter().any(|&p| p) {
             return Err(InterpError::PoisonTrap { context: space, lane });
         }
-        let old = u32::from_le_bytes(self.data[start..end].try_into().unwrap());
+        let old = u32::from_le_bytes(bytes_to_array(&self.data[start..end], "atomic_rmw_u32")?);
         let new = apply_atomic_u32(op, old, operand);
         self.data[start..end].copy_from_slice(&new.to_le_bytes());
         Ok(old)
@@ -536,7 +557,7 @@ impl FlatBuffer {
         if self.poison[start..end].iter().any(|&p| p) {
             return Err(InterpError::PoisonTrap { context: space, lane });
         }
-        let old = u64::from_le_bytes(self.data[start..end].try_into().unwrap());
+        let old = u64::from_le_bytes(bytes_to_array(&self.data[start..end], "atomic_rmw_u64")?);
         let new = apply_atomic_u64(op, old, operand);
         self.data[start..end].copy_from_slice(&new.to_le_bytes());
         Ok(old)
@@ -554,7 +575,10 @@ impl FlatBuffer {
         if self.poison[start..end].iter().any(|&p| p) {
             return Err(InterpError::PoisonTrap { context: space, lane });
         }
-        let old = u32::from_le_bytes(self.data[start..end].try_into().unwrap());
+        let old = u32::from_le_bytes(bytes_to_array(
+            &self.data[start..end],
+            "atomic_cmpxchg_u32",
+        )?);
         if old == comparator {
             self.data[start..end].copy_from_slice(&value.to_le_bytes());
         }
@@ -573,7 +597,10 @@ impl FlatBuffer {
         if self.poison[start..end].iter().any(|&p| p) {
             return Err(InterpError::PoisonTrap { context: space, lane });
         }
-        let old = u64::from_le_bytes(self.data[start..end].try_into().unwrap());
+        let old = u64::from_le_bytes(bytes_to_array(
+            &self.data[start..end],
+            "atomic_cmpxchg_u64",
+        )?);
         if old == comparator {
             self.data[start..end].copy_from_slice(&value.to_le_bytes());
         }

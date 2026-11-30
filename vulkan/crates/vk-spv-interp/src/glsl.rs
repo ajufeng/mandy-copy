@@ -149,6 +149,45 @@ pub fn eval_glsl_ext(
                 .collect();
             return Ok(Value::from_scalars(res, matches!(a0, Value::Vec(_))));
         }
+        59 => {
+            // PackDouble2x32: uvec2(lo, hi) -> f64
+            let a0 = args.first().ok_or_else(|| InterpError::TypeMismatch {
+                context: "PackDouble2x32",
+                detail: "missing operand".to_string(),
+            })?;
+            let sc = a0.to_scalars().ok_or_else(|| InterpError::TypeMismatch {
+                context: "PackDouble2x32",
+                detail: format!("expected uvec2, got {a0:?}"),
+            })?;
+            if sc.len() < 2 {
+                return Err(InterpError::TypeMismatch {
+                    context: "PackDouble2x32",
+                    detail: format!("expected 2 components, got {}", sc.len()),
+                });
+            }
+            let lo = sc[0].as_u64_bits().unwrap_or(0) & 0xFFFF_FFFF;
+            let hi = sc[1].as_u64_bits().unwrap_or(0) & 0xFFFF_FFFF;
+            return Ok(Value::F64(f64::from_bits(lo | (hi << 32))));
+        }
+        65 => {
+            // UnpackDouble2x32: f64 -> uvec2(lo, hi)
+            let a0 = args.first().ok_or_else(|| InterpError::TypeMismatch {
+                context: "UnpackDouble2x32",
+                detail: "missing operand".to_string(),
+            })?;
+            let bits = match *a0 {
+                Value::F64(d) => d.to_bits(),
+                _ => {
+                    return Err(InterpError::TypeMismatch {
+                        context: "UnpackDouble2x32",
+                        detail: format!("expected f64, got {a0:?}"),
+                    });
+                }
+            };
+            let lo = Scalar::U32(bits as u32);
+            let hi = Scalar::U32((bits >> 32) as u32);
+            return Ok(Value::Vec(SmallVec::from_slice(&[lo, hi])));
+        }
         _ => {}
     }
 

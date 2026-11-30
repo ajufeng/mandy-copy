@@ -303,9 +303,9 @@ fn load_wg_local_index(ctx: &mut LowerCtx<'_>) -> ValueId {
     ctx.wave_state.load_local_invocation_index(&mut ctx.b)
 }
 
-/// Repeatedly splits any block in `seg_blocks` containing `Op::ControlBarrier { exec_scope: Workgroup }`
-/// into a pre-barrier case (yielding to the uniform outer barrier via `hit_bar_var = true`) and a
-/// post-barrier continuation case, spilling/rematerializing any SSA values live across the split.
+/// Splits every block in `seg_blocks` containing one or more `Op::ControlBarrier { exec_scope: Workgroup }`
+/// in a single O(N) pass into pre-barrier and post-barrier switch cases, reusing a single spill slot
+/// per cross-barrier SSA value instead of O(K^2) repeated rescanning and cascading spills.
 #[allow(clippy::too_many_arguments)]
 fn split_workgroup_barriers_in_segment(
     ctx: &mut LowerCtx<'_>,
@@ -318,102 +318,135 @@ fn split_workgroup_barriers_in_segment(
     next_case_id: &mut u32,
     case_targets: &mut Vec<(u32, BlockId)>,
 ) {
-    loop {
-        let found = find_first_wg_barrier(ctx, func, seg_blocks);
-        let Some((blk, bar_pos)) = found else {
-            break;
+    let orig_len = seg_blocks.len();
+    let mut tail_of: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    let mut post_entries: Vec<(BlockId, bool)> = Vec::new();
+
+    for seg_i in 0..orig_len {
+        let blk = seg_blocks[seg_i];
+        let bar_positions: Vec<usize> = {
+            let f = ctx.b.module().func(func);
+            f.block(blk)
+                .insts
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &iid)| {
+                    matches!(
+                        f.inst(iid).op,
+                        Op::ControlBarrier {
+                            exec_scope: Scope::Workgroup,
+                            ..
+                        }
+                    )
+                    .then_some(pos)
+                })
+                .collect()
         };
-
-        let new_case_id = *next_case_id;
-        *next_case_id += 1;
-        let case_const = ctx.b.const_u32(new_case_id);
-        let post_name = format!("rnd_c{new_case_id}");
-        let post_blk = ctx.b.create_block(Some(&post_name));
-        case_targets.push((new_case_id, post_blk));
-        seg_blocks.push(post_blk);
-
-        // Move instructions after `bar_pos`, merge annotation, and terminator from `blk` to `post_blk`.
-        let (moved_insts, moved_merge, moved_term) = {
-            let f = ctx.b.module_mut().func_mut(func);
-            let b = f.block_mut(blk);
-            let tail: Vec<InstId> = b.insts.drain(bar_pos..).collect();
-            let moved = tail[1..].to_vec(); // drop the ControlBarrier itself
-            let merge = b.merge.take();
-            let term = b.terminator.take();
-            (moved, merge, term)
-        };
-
-        // Update ValueDef::Inst block ownership for moved instructions.
-        {
-            let m = ctx.b.module_mut();
-            for &iid in &moved_insts {
-                if let Some(res) = m.func(func).inst(iid).result {
-                    m.values[res.index()].def = ValueDef::Inst {
-                        func,
-                        block: post_blk,
-                        inst: iid,
-                    };
-                }
-            }
-            let pb = m.func_mut(func).block_mut(post_blk);
-            pb.insts = moved_insts;
-            pb.merge = moved_merge;
-            pb.terminator = moved_term;
+        if bar_positions.is_empty() {
+            continue;
         }
 
-        // Terminate `blk` by storing `pc_var = new_case_id`, `hit_bar_var = true`, and branching to `sw_merge`.
-        ctx.b.switch_to_block(blk);
-        ctx.b.store(pc_var, case_const, MemoryAccess::NONE);
-        ctx.b.store(hit_bar_var, c_true, MemoryAccess::NONE);
-        ctx.b.branch(sw_merge);
+        let num_bars = bar_positions.len();
+        let mut new_cases: Vec<(u32, BlockId)> = Vec::with_capacity(num_bars);
+        for _ in 0..num_bars {
+            let cid = *next_case_id;
+            *next_case_id += 1;
+            let post_name = format!("rnd_c{cid}");
+            let pb = ctx.b.create_block(Some(&post_name));
+            case_targets.push((cid, pb));
+            seg_blocks.push(pb);
+            new_cases.push((cid, pb));
+        }
 
-        // Find all blocks reachable from `post_blk` (before `sw_merge`).
-        let post_set = collect_reachable_before(ctx, func, post_blk, sw_merge);
+        // Partition `blk`'s instruction list across `[blk, post_1, ..., post_m]` in one linear pass.
+        let (orig_insts, mut orig_merge, mut orig_term) = {
+            let f = ctx.b.module_mut().func_mut(func);
+            let b = f.block_mut(blk);
+            let insts = std::mem::take(&mut b.insts);
+            let merge = b.merge.take();
+            let term = b.terminator.take();
+            (insts, merge, term)
+        };
 
-        // Rewrite any OpPhi in `post_set` whose incoming block was `blk` to `post_blk`.
         {
             let m = ctx.b.module_mut();
-            let f = m.func_mut(func);
-            for &pb in &post_set {
-                let iids: Vec<InstId> = f.block(pb).insts.clone();
-                for iid in iids {
-                    if let Op::Phi(ref mut pairs) = f.inst_mut(iid).op {
-                        for (_, inc_blk) in pairs.iter_mut() {
-                            if *inc_blk == blk {
-                                *inc_blk = post_blk;
-                            }
+            m.func_mut(func).block_mut(blk).insts = orig_insts[..bar_positions[0]].to_vec();
+            for j in 0..num_bars {
+                let start = bar_positions[j] + 1;
+                let end = bar_positions
+                    .get(j + 1)
+                    .copied()
+                    .unwrap_or(orig_insts.len());
+                let post_blk = new_cases[j].1;
+                let slice = orig_insts[start..end].to_vec();
+                for &iid in &slice {
+                    if let Some(res) = m.func(func).inst(iid).result {
+                        m.values[res.index()].def = ValueDef::Inst {
+                            func,
+                            block: post_blk,
+                            inst: iid,
+                        };
+                    }
+                }
+                let pb = m.func_mut(func).block_mut(post_blk);
+                pb.insts = slice;
+                if j + 1 == num_bars {
+                    pb.merge = orig_merge.take();
+                    pb.terminator = orig_term.take();
+                }
+            }
+        }
+
+        // Terminate `[blk, post_1, ..., post_{m-1}]` with yield-to-outer-barrier jumps.
+        for j in 0..num_bars {
+            let yield_blk = if j == 0 { blk } else { new_cases[j - 1].1 };
+            let next_cid = new_cases[j].0;
+            let case_const = ctx.b.const_u32(next_cid);
+            ctx.b.switch_to_block(yield_blk);
+            ctx.b.store(pc_var, case_const, MemoryAccess::NONE);
+            ctx.b.store(hit_bar_var, c_true, MemoryAccess::NONE);
+            ctx.b.branch(sw_merge);
+            post_entries.push((new_cases[j].1, j + 1 == num_bars));
+        }
+
+        let final_post = new_cases[num_bars - 1].1;
+        tail_of.insert(blk, final_post);
+    }
+
+    if post_entries.is_empty() {
+        return;
+    }
+
+    // Rewrite any OpPhi incoming edge in `seg_blocks` whose predecessor was split.
+    {
+        let f = ctx.b.module_mut().func_mut(func);
+        for &sb in seg_blocks.iter() {
+            let iids: Vec<InstId> = f.block(sb).insts.clone();
+            for iid in iids {
+                if let Op::Phi(ref mut pairs) = f.inst_mut(iid).op {
+                    for (_, inc_blk) in pairs.iter_mut() {
+                        if let Some(&new_tail) = tail_of.get(inc_blk) {
+                            *inc_blk = new_tail;
                         }
                     }
                 }
             }
         }
-
-        // Spill / rematerialize every SSA value defined in `pre` blocks and used in `post_set`.
-        spill_live_values_into_post(ctx, func, post_blk, &post_set);
     }
-}
 
-fn find_first_wg_barrier(
-    ctx: &LowerCtx<'_>,
-    func: FuncId,
-    seg_blocks: &[BlockId],
-) -> Option<(BlockId, usize)> {
-    let f = ctx.b.module().func(func);
-    for &bid in seg_blocks {
-        let blk = f.block(bid);
-        for (pos, &iid) in blk.insts.iter().enumerate() {
-            if matches!(
-                f.inst(iid).op,
-                Op::ControlBarrier {
-                    exec_scope: Scope::Workgroup,
-                    ..
-                }
-            ) {
-                return Some((bid, pos));
-            }
-        }
+    // Spill/rematerialize cross-barrier live values once per post-barrier component, reusing a
+    // single spill local var per original SSA definition.
+    let mut spill_vars: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for (post_blk, is_final) in post_entries {
+        let post_set = if is_final {
+            collect_reachable_before(ctx, func, post_blk, sw_merge)
+        } else {
+            let mut single = FxHashSet::default();
+            single.insert(post_blk);
+            single
+        };
+        spill_live_values_into_post(ctx, func, post_blk, &post_set, &mut spill_vars);
     }
-    None
 }
 
 fn collect_reachable_before(
@@ -461,6 +494,7 @@ fn spill_live_values_into_post(
     func: FuncId,
     post_blk: BlockId,
     post_set: &FxHashSet<BlockId>,
+    spill_vars: &mut FxHashMap<ValueId, ValueId>,
 ) {
     let mut remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut prepended: Vec<InstId> = Vec::new();
@@ -481,7 +515,16 @@ fn spill_live_values_into_post(
     }
 
     for v in used {
-        ensure_available_in_post(ctx, func, post_blk, post_set, v, &mut remap, &mut prepended);
+        ensure_available_in_post(
+            ctx,
+            func,
+            post_blk,
+            post_set,
+            v,
+            spill_vars,
+            &mut remap,
+            &mut prepended,
+        );
     }
 
     if !prepended.is_empty() {
@@ -511,12 +554,14 @@ fn spill_live_values_into_post(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_available_in_post(
     ctx: &mut LowerCtx<'_>,
     func: FuncId,
     post_blk: BlockId,
     post_set: &FxHashSet<BlockId>,
     val: ValueId,
+    spill_vars: &mut FxHashMap<ValueId, ValueId>,
     remap: &mut FxHashMap<ValueId, ValueId>,
     prepended: &mut Vec<InstId>,
 ) -> ValueId {
@@ -539,12 +584,13 @@ fn ensure_available_in_post(
     // Never store Workgroup/Storage pointers in Function vars; rematerialize AccessChain in `post_blk`.
     let op_clone = ctx.b.module().func(func).inst(def_iid).op.clone();
     if let Op::AccessChain { base, indices } = op_clone {
-        let new_base =
-            ensure_available_in_post(ctx, func, post_blk, post_set, base, remap, prepended);
+        let new_base = ensure_available_in_post(
+            ctx, func, post_blk, post_set, base, spill_vars, remap, prepended,
+        );
         let mut new_indices = SmallVec::with_capacity(indices.len());
         for idx in indices {
             new_indices.push(ensure_available_in_post(
-                ctx, func, post_blk, post_set, idx, remap, prepended,
+                ctx, func, post_blk, post_set, idx, spill_vars, remap, prepended,
             ));
         }
         let flags = ctx.b.module().func(func).inst(def_iid).flags;
@@ -559,39 +605,45 @@ fn ensure_available_in_post(
         return nv;
     }
 
-    // Spill ordinary SSA value into a Function local var right after its def in `def_blk`.
-    let (_, spill_var) = ctx
-        .b
-        .module_mut()
-        .add_local_var(func, val_ty, Some("bar_spill".to_string()), None);
-    let (store_iid, _) = append_detached_inst(
-        ctx,
-        func,
-        def_blk,
-        None,
-        InstFlags::NONE,
-        Op::Store {
-            ptr: spill_var,
-            value: val,
-            access: MemoryAccess::NONE,
-        },
-    );
-    {
-        let f = ctx.b.module_mut().func_mut(func);
-        let first_non_phi = f
-            .block(def_blk)
-            .insts
-            .iter()
-            .take_while(|&&id| matches!(f.inst(id).op, Op::Phi(_)))
-            .count();
-        let blk = f.block_mut(def_blk);
-        if let Some(pos) = blk.insts.iter().position(|&id| id == def_iid) {
-            let insert_at = (pos + 1).max(first_non_phi);
-            blk.insts.insert(insert_at, store_iid);
-        } else {
-            blk.insts.push(store_iid);
+    // Spill ordinary SSA value into a shared Function local var once right after its def in `def_blk`.
+    let spill_var = if let Some(&existing) = spill_vars.get(&val) {
+        existing
+    } else {
+        let (_, sv) = ctx
+            .b
+            .module_mut()
+            .add_local_var(func, val_ty, Some("bar_spill".to_string()), None);
+        let (store_iid, _) = append_detached_inst(
+            ctx,
+            func,
+            def_blk,
+            None,
+            InstFlags::NONE,
+            Op::Store {
+                ptr: sv,
+                value: val,
+                access: MemoryAccess::NONE,
+            },
+        );
+        {
+            let f = ctx.b.module_mut().func_mut(func);
+            let first_non_phi = f
+                .block(def_blk)
+                .insts
+                .iter()
+                .take_while(|&&id| matches!(f.inst(id).op, Op::Phi(_)))
+                .count();
+            let blk = f.block_mut(def_blk);
+            if let Some(pos) = blk.insts.iter().position(|&id| id == def_iid) {
+                let insert_at = (pos + 1).max(first_non_phi);
+                blk.insts.insert(insert_at, store_iid);
+            } else {
+                blk.insts.push(store_iid);
+            }
         }
-    }
+        spill_vars.insert(val, sv);
+        sv
+    };
 
     let (load_iid, loaded_val) = append_detached_inst(
         ctx,

@@ -3,7 +3,9 @@
 use std::io::{self, BufRead, Write};
 
 use crate::asm::CachedAssembler;
-use crate::spec_json::{BridgeRequest, BridgeResponse, compile_asm_request, err_response, ok_response};
+use crate::spec_json::{
+    BridgeRequest, BridgeResponse, compile_asm_request_timed, err_response, ok_response,
+};
 
 /// Runs the persistent `--asm-bridge` loop reading one JSON request per line from `stdin`
 /// and writing one JSON response per line to `stdout` (flushing after every response).
@@ -37,6 +39,8 @@ pub fn run_asm_bridge() -> Result<(), String> {
                 spirv_hex: None,
                 spirv_words: None,
                 manifest: None,
+                llvm_mc_ms: None,
+                compile_ms: None,
                 diagnostics: vec!["bye".to_string()],
                 error: None,
             };
@@ -45,8 +49,11 @@ pub fn run_asm_bridge() -> Result<(), String> {
         }
 
         let include_words = req.include_words.unwrap_or(false);
-        let resp = match compile_asm_request(&mut assembler, &req) {
-            Ok((compiled, diags)) => ok_response(req.id, &compiled, diags, include_words),
+        let include_hex = req.include_hex.unwrap_or(true);
+        let resp = match compile_asm_request_timed(&mut assembler, &req) {
+            Ok((compiled, diags, timings)) => {
+                ok_response(req.id, &compiled, diags, include_words, include_hex, timings)
+            }
             Err(err) => err_response(req.id, err),
         };
         write_json_line(&mut out, &resp)?;

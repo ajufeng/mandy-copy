@@ -5,6 +5,7 @@
 pub mod constants;
 pub mod encode;
 mod encode_inst;
+mod encode_inst_ext;
 mod encode_types;
 pub mod sections;
 pub mod verify;

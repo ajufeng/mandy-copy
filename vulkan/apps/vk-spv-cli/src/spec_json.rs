@@ -4,11 +4,11 @@
 use std::borrow::Cow;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use vk_rdna_decode::{DecodeOptions, Mcpu, ProgramHeader, decode_reachable, unpatch_int_mrt_exports};
 use vk_shader_compiler::{CompiledShader, ShaderManifest, compile_program_with_header};
-use vk_spv_emit::verify_spirv_words;
 use vk_spv_interp::{
     DispatchEnv, HelperBallotPolicy, InterpConfig, InterpError, run_compute, run_fragment_quad,
 };
@@ -73,6 +73,8 @@ pub struct BridgeRequest {
     pub interp_smoke: Option<bool>,
     #[serde(default)]
     pub include_words: Option<bool>,
+    #[serde(default)]
+    pub include_hex: Option<bool>,
 }
 
 /// Serializable manifest returned in `--asm-bridge` JSON responses.
@@ -91,6 +93,7 @@ pub struct ManifestJson {
     pub uses_tail_ubo: bool,
     pub early_depth: bool,
     pub literal_samplers: Vec<[u32; 4]>,
+    pub literal_sampler_spec_base: u32,
     pub buffer_write_slots: serde_json::Value,
 }
 
@@ -114,9 +117,17 @@ impl From<&ShaderManifest> for ManifestJson {
             uses_tail_ubo: m.uses_tail_ubo,
             early_depth: m.early_depth,
             literal_samplers: m.literal_samplers.clone(),
+            literal_sampler_spec_base: m.literal_sampler_spec_base,
             buffer_write_slots,
         }
     }
+}
+
+/// Phase timing breakdown (milliseconds) for a `--asm-bridge` compilation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompileTimings {
+    pub llvm_mc_ms: f64,
+    pub compile_ms: f64,
 }
 
 /// JSON-RPC response written to stdout (one JSON object per line).
@@ -132,6 +143,10 @@ pub struct BridgeResponse {
     pub spirv_words: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<ManifestJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llvm_mc_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compile_ms: Option<f64>,
     pub diagnostics: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -301,6 +316,16 @@ pub fn compile_asm_request(
     assembler: &mut CachedAssembler,
     req: &BridgeRequest,
 ) -> Result<(CompiledShader, Vec<String>), String> {
+    let (compiled, diags, _) = compile_asm_request_timed(assembler, req)?;
+    Ok((compiled, diags))
+}
+
+/// Compiles a `.s`/`.asm` listing end-to-end, measuring assembly (`llvm-mc` / inline `; encoding:`)
+/// and Rust decode+compile durations separately.
+pub fn compile_asm_request_timed(
+    assembler: &mut CachedAssembler,
+    req: &BridgeRequest,
+) -> Result<(CompiledShader, Vec<String>, CompileTimings), String> {
     let asm_src = req
         .asm
         .as_deref()
@@ -309,9 +334,13 @@ pub fn compile_asm_request(
     let mut diags = listing.diagnostics.clone();
     let key = build_key_from_request(req, &listing)?;
 
+    let t_asm = Instant::now();
     let code = assembler
         .assemble_listing(&listing, key.program_wave)
         .map_err(|e| e.to_string())?;
+    let llvm_mc_ms = t_asm.elapsed().as_secs_f64() * 1000.0;
+
+    let t_comp = Instant::now();
     let hdr = build_header_from_listing(&listing, &key, &code);
 
     let mut decoded = decode_reachable(
@@ -329,7 +358,7 @@ pub fn compile_asm_request(
     }
 
     let compiled = compile_program_with_header(&decoded, &hdr, &key).map_err(|e| e.to_string())?;
-    verify_spirv_words(&compiled.spirv).map_err(|e| format!("verify_spirv_words failed: {e}"))?;
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
 
     if req.validate == Some(true) {
         run_external_spirv_val(&compiled.spirv, &mut diags)?;
@@ -339,7 +368,14 @@ pub fn compile_asm_request(
         run_interp_smoke(&compiled, &mut diags)?;
     }
 
-    Ok((compiled, diags))
+    Ok((
+        compiled,
+        diags,
+        CompileTimings {
+            llvm_mc_ms,
+            compile_ms,
+        },
+    ))
 }
 
 /// Runs external `spirv-val` (if available on PATH) against both `vulkan1.2` and `vulkan1.3`.
@@ -407,14 +443,18 @@ pub fn ok_response(
     compiled: &CompiledShader,
     diagnostics: Vec<String>,
     include_words: bool,
+    include_hex: bool,
+    timings: CompileTimings,
 ) -> BridgeResponse {
     BridgeResponse {
         id,
         ok: true,
         spirv_b64: Some(spirv_to_base64(&compiled.spirv)),
-        spirv_hex: Some(spirv_to_hex(&compiled.spirv)),
+        spirv_hex: include_hex.then(|| spirv_to_hex(&compiled.spirv)),
         spirv_words: include_words.then(|| compiled.spirv.clone()),
         manifest: Some(ManifestJson::from(&compiled.manifest)),
+        llvm_mc_ms: Some((timings.llvm_mc_ms * 1000.0).round() / 1000.0),
+        compile_ms: Some((timings.compile_ms * 1000.0).round() / 1000.0),
         diagnostics,
         error: None,
     }
@@ -429,6 +469,8 @@ pub fn err_response(id: serde_json::Value, error: String) -> BridgeResponse {
         spirv_hex: None,
         spirv_words: None,
         manifest: None,
+        llvm_mc_ms: None,
+        compile_ms: None,
         diagnostics: Vec::new(),
         error: Some(error),
     }

@@ -6,7 +6,8 @@ use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId, WaveSize};
 use super::LowerCtx;
 use super::valu_cmp::try_lower_vcmp;
 use super::valu_helpers::{
-    emit_fma_f32, emit_fmul_legacy_f32, read_valu_src_f32, read_valu_src_u32, write_valu_dst_u32,
+    emit_fma_f32, emit_fmul_legacy_f32, read_valu_src_f32, read_valu_src_u32, write_valu_dst_f32,
+    write_valu_dst_u32,
 };
 use super::valu_int::try_lower_valu_int;
 use crate::error::CompileError;
@@ -35,6 +36,9 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         return Ok(());
     }
     if super::valu_f64::try_lower_valu_f64(ctx, inst, mods)? {
+        return Ok(());
+    }
+    if super::valu_div::try_lower_valu_div(ctx, inst, mods)? {
         return Ok(());
     }
     if super::valu_ext::try_lower_valu_ext(ctx, inst, mods)? {
@@ -118,7 +122,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let a = read_s0_f32(ctx);
             let b = read_s1_f32(ctx);
             let r = ctx.b.fadd_no_contraction(a, b);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VSubF32 => {
@@ -127,7 +131,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(a, b));
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VSubrevF32 => {
@@ -136,21 +140,21 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FSub(b, a));
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VMulF32 => {
             let a = read_s0_f32(ctx);
             let b = read_s1_f32(ctx);
             let r = ctx.b.fmul_no_contraction(a, b);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VMulLegacyF32 => {
             let a = read_s0_f32(ctx);
             let b = read_s1_f32(ctx);
             let r = emit_fmul_legacy_f32(ctx, a, b);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VFmaF32 | Opcode::VMadF32 => {
@@ -204,7 +208,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
                 GlslOp::NMax
             };
             let r = ctx.b.glsl(f32_ty, gop, &[a, b], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VMin3F32 | Opcode::VMax3F32 => {
@@ -246,7 +250,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FDiv(c1, a));
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VRsqF32 => {
@@ -254,7 +258,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .glsl(f32_ty, GlslOp::InverseSqrt, &[a], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VSqrtF32 => {
@@ -262,7 +266,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .glsl(f32_ty, GlslOp::Sqrt, &[a], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VExpF32 => {
@@ -270,7 +274,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .glsl(f32_ty, GlslOp::Exp2, &[a], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VLogF32 => {
@@ -278,7 +282,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let r = ctx
                 .b
                 .glsl(f32_ty, GlslOp::Log2, &[a], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VSinF32 | Opcode::VCosF32 => {
@@ -291,7 +295,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
                 GlslOp::Cos
             };
             let r = ctx.b.glsl(f32_ty, gop, &[rad], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VFloorF32
@@ -308,7 +312,7 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
                 _ => GlslOp::RoundEven,
             };
             let r = ctx.b.glsl(f32_ty, gop, &[a], InstFlags::NO_CONTRACTION);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
 
@@ -317,13 +321,13 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             let raw = read_s0_u32(ctx);
             let a = ctx.b.bitcast(i32_ty, raw);
             let r = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::ConvertSToF(a));
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VCvtF32U32 => {
             let a = read_s0_u32(ctx);
             let r = ctx.b.convert_u_to_f(f32_ty, a);
-            ctx.write_f32_mod(inst.dst, r, mods);
+            write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }
         Opcode::VCvtI32F32 => {

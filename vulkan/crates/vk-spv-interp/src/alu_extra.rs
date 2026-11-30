@@ -100,7 +100,11 @@ fn decode_bitcast_bytes(
                     detail: format!("PSB pointer bitcast needs 8 bytes, got {}", bytes.len()),
                 });
             }
-            let addr = u64::from_le_bytes(bytes.try_into().unwrap());
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| InterpError::TypeMismatch {
+                context: "OpBitcast",
+                detail: format!("PSB pointer bitcast needs 8 bytes, got {}", bytes.len()),
+            })?;
+            let addr = u64::from_le_bytes(raw);
             Ok(Value::Pointer(PointerVal {
                 storage_class: spv::sc::PHYSICAL_STORAGE_BUFFER,
                 ptr_ty: dst_ty_id,
@@ -133,9 +137,24 @@ fn decode_bitcast_bytes(
                 });
             }
             Ok(match width {
-                16 => Value::F16(u16::from_le_bytes(bytes.try_into().unwrap())),
-                32 => Value::F32(f32::from_le_bytes(bytes.try_into().unwrap())),
-                64 => Value::F64(f64::from_le_bytes(bytes.try_into().unwrap())),
+                16 => Value::F16(u16::from_le_bytes(bytes.try_into().map_err(|_| {
+                    InterpError::TypeMismatch {
+                        context: "OpBitcast",
+                        detail: format!("float16 bitcast size mismatch ({})", bytes.len()),
+                    }
+                })?)),
+                32 => Value::F32(f32::from_le_bytes(bytes.try_into().map_err(|_| {
+                    InterpError::TypeMismatch {
+                        context: "OpBitcast",
+                        detail: format!("float32 bitcast size mismatch ({})", bytes.len()),
+                    }
+                })?)),
+                64 => Value::F64(f64::from_le_bytes(bytes.try_into().map_err(|_| {
+                    InterpError::TypeMismatch {
+                        context: "OpBitcast",
+                        detail: format!("float64 bitcast size mismatch ({})", bytes.len()),
+                    }
+                })?)),
                 _ => unreachable!(),
             })
         }

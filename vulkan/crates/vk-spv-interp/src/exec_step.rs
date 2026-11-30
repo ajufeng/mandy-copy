@@ -31,14 +31,14 @@ pub(crate) fn step_single_lane(
 ) -> Result<(), InterpError> {
     match opcode {
         spv::op::SELECTION_MERGE | spv::op::LOOP_MERGE | spv::op::MEMORY_BARRIER | spv::op::NOP => {
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
         spv::op::UNDEF => {
             let res_ty = ops[0];
             let res_id = ops[1];
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, module.poison_for_type(res_ty));
             frame.inst_idx += 1;
             Ok(())
@@ -58,7 +58,7 @@ pub(crate) fn step_single_lane(
                 module.zero_value(pointee_ty, &env.spec_overrides)?
             };
             let frame_idx = inv.call_stack.len() - 1;
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.locals.insert(res_id, init_val);
             frame.values.insert(
                 res_id,
@@ -92,7 +92,7 @@ pub(crate) fn step_single_lane(
                 &env.spec_overrides,
                 ctx.lane_id,
             )?;
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, ptr);
             frame.inst_idx += 1;
             Ok(())
@@ -115,7 +115,7 @@ pub(crate) fn step_single_lane(
                 &inv.output_vars,
                 ctx,
             )?;
-            let frame_mut = inv.call_stack.last_mut().unwrap();
+            let frame_mut = inv.cur_frame_mut()?;
             frame_mut.values.insert(res_id, val);
             frame_mut.inst_idx += 1;
             Ok(())
@@ -139,7 +139,7 @@ pub(crate) fn step_single_lane(
                 &mut inv.frag_depth,
                 ctx,
             )?;
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
@@ -185,7 +185,7 @@ pub(crate) fn step_single_lane(
                     sample: sample_v.as_u32().unwrap_or(0),
                 },
             });
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, texel_ptr);
             frame.inst_idx += 1;
             Ok(())
@@ -233,7 +233,7 @@ pub(crate) fn step_single_lane(
                 mem,
                 ctx,
             )?;
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             if let (Some(rid), Some(rv)) = (res_id, res) {
                 frame.values.insert(rid, rv);
             }
@@ -249,7 +249,7 @@ pub(crate) fn step_single_lane(
                 (Value::Image(i), Value::Sampler(s)) => Value::SampledImage(i, s),
                 _ => Value::Poison,
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -276,7 +276,7 @@ pub(crate) fn step_single_lane(
             } else {
                 module.poison_for_type(res_ty)
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -308,7 +308,7 @@ pub(crate) fn step_single_lane(
             } else {
                 module.poison_for_type(res_ty)
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -332,7 +332,7 @@ pub(crate) fn step_single_lane(
             } else {
                 module.poison_for_type(res_ty)
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -363,7 +363,7 @@ pub(crate) fn step_single_lane(
                     }
                 }
             }
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
@@ -385,7 +385,7 @@ pub(crate) fn step_single_lane(
             } else {
                 module.zero_value(res_ty, &env.spec_overrides)?
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -401,7 +401,7 @@ pub(crate) fn step_single_lane(
             } else {
                 1
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, Value::U32(lvls));
             frame.inst_idx += 1;
             Ok(())
@@ -409,7 +409,7 @@ pub(crate) fn step_single_lane(
 
         spv::op::IMAGE_QUERY_LOD => {
             let res_id = ops[1];
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(
                 res_id,
                 Value::Vec(smallvec::smallvec![Scalar::F32(0.0), Scalar::F32(0.0)]),
@@ -420,14 +420,14 @@ pub(crate) fn step_single_lane(
 
         spv::op::DEMOTE_TO_HELPER_INVOCATION => {
             inv.is_helper = true;
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
         spv::op::IS_HELPER_INVOCATION_EXT => {
             let res_id = ops[1];
             let is_h = inv.is_helper;
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, Value::Bool(is_h));
             frame.inst_idx += 1;
             Ok(())
@@ -445,20 +445,20 @@ pub(crate) fn step_single_lane(
             mem.mesh_output.set_mesh_outputs_called = true;
             mem.mesh_output.vertex_count = vc.as_u32();
             mem.mesh_output.primitive_count = pc.as_u32();
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
         spv::op::EMIT_VERTEX => {
             mem.geometry_output.vertices.push(inv.location_outputs.clone());
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
         spv::op::END_PRIMITIVE => {
             let cur = mem.geometry_output.vertices.len();
             mem.geometry_output.primitive_ends.push(cur);
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             Ok(())
         }
 
@@ -469,7 +469,7 @@ pub(crate) fn step_single_lane(
                 Some(SpvType::Vector { .. }) => Value::uvec2([steps as u32, (steps >> 32) as u32]),
                 _ => Value::U64(steps),
             };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -496,7 +496,7 @@ pub(crate) fn step_single_lane(
                 args.push(resolve_operand(inv, aid, const_cache, module)?);
             }
             let val = eval_glsl_ext(ext_op, res_ty, &args, module)?;
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.values.insert(res_id, val);
             frame.inst_idx += 1;
             Ok(())
@@ -521,7 +521,7 @@ pub(crate) fn step_single_lane(
                 })?;
                 callee_vals.insert(param_id, resolve_operand(inv, arg_id, const_cache, module)?);
             }
-            inv.call_stack.last_mut().unwrap().inst_idx += 1;
+            inv.cur_frame_mut()?.inst_idx += 1;
             inv.call_stack.push(CallFrame {
                 func_id: callee_id,
                 current_block: entry_blk,
@@ -536,7 +536,7 @@ pub(crate) fn step_single_lane(
 
         spv::op::BRANCH => {
             let target = ops[0];
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.prev_block = frame.current_block;
             frame.current_block = target;
             frame.inst_idx = 0;
@@ -556,7 +556,7 @@ pub(crate) fn step_single_lane(
                 detail: format!("expected bool, got {cond:?}"),
             })?;
             let target = if b { ops[1] } else { ops[2] };
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.prev_block = frame.current_block;
             frame.current_block = target;
             frame.inst_idx = 0;
@@ -593,7 +593,7 @@ pub(crate) fn step_single_lane(
                     k += 2;
                 }
             }
-            let frame = inv.call_stack.last_mut().unwrap();
+            let frame = inv.cur_frame_mut()?;
             frame.prev_block = frame.current_block;
             frame.current_block = target;
             frame.inst_idx = 0;
@@ -601,7 +601,7 @@ pub(crate) fn step_single_lane(
         }
 
         spv::op::RETURN => {
-            let popped = inv.call_stack.pop().unwrap();
+            let popped = inv.pop_frame()?;
             if inv.call_stack.is_empty() {
                 inv.final_values = popped.values;
                 inv.alive = false;
@@ -611,7 +611,7 @@ pub(crate) fn step_single_lane(
 
         spv::op::RETURN_VALUE => {
             let val = resolve_operand(inv, ops[0], const_cache, module)?;
-            let popped = inv.call_stack.pop().unwrap();
+            let popped = inv.pop_frame()?;
             if let Some(caller) = inv.call_stack.last_mut() {
                 if let Some(dst) = popped.ret_dest {
                     caller.values.insert(dst, val);
@@ -642,7 +642,7 @@ pub(crate) fn step_single_lane(
                 })?
             {
                 let res_id = ops[1];
-                let frame = inv.call_stack.last_mut().unwrap();
+                let frame = inv.cur_frame_mut()?;
                 frame.values.insert(res_id, val);
                 frame.inst_idx += 1;
                 return Ok(());

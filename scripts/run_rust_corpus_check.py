@@ -91,6 +91,9 @@ class ShaderOutcome:
     spirv_val_ok: bool
     spirv_bytes: int
     elapsed_ms: float
+    llvm_mc_ms: float = 0.0
+    compile_ms: float = 0.0
+    spirv_val_ms: float = 0.0
     error_phase: str | None = None
     error_message: str | None = None
 
@@ -104,7 +107,11 @@ class ShaderOutcome:
             "spirv_val_checked": self.spirv_val_checked,
             "spirv_val_ok": self.spirv_val_ok,
             "spirv_bytes": self.spirv_bytes,
+            "spirv_words": self.spirv_bytes // 4,
             "elapsed_ms": round(self.elapsed_ms, 3),
+            "llvm_mc_ms": round(self.llvm_mc_ms, 3),
+            "compile_ms": round(self.compile_ms, 3),
+            "spirv_val_ms": round(self.spirv_val_ms, 3),
             "error_phase": self.error_phase,
             "error_message": self.error_message,
         }
@@ -477,13 +484,18 @@ def process_text_shader(
         "name": stem,
         "asm": payload_asm,
         "validate": False,
+        "include_hex": False,
     }
     if not has_stage_dir:
         req["stage"] = stage
     if not has_wave_dir:
         req["wave"] = wave
 
+    t_bridge = time.monotonic()
     resp = bridge.request(req)
+    bridge_ms = (time.monotonic() - t_bridge) * 1000.0
+    llvm_mc_ms = float(resp.get("llvm_mc_ms") or 0.0)
+    compile_ms = float(resp.get("compile_ms") if resp.get("compile_ms") is not None else max(0.0, bridge_ms - llvm_mc_ms))
     if resp.get("ok"):
         try:
             spv_bytes = base64.b64decode(resp.get("spirv_b64") or "", validate=True)
@@ -492,7 +504,9 @@ def process_text_shader(
                 f"vk-spv-cli --asm-bridge emitted invalid base64 for id={req_id!r}: {exc}"
             ) from exc
         if spirv_val_path is not None:
+            t_val = time.monotonic()
             val_ok, val_err = run_spirv_val(spirv_val_path, spv_bytes, timeout_s=timeout_s)
+            spirv_val_ms = (time.monotonic() - t_val) * 1000.0
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             return ShaderOutcome(
                 rel_path=rel_path,
@@ -504,6 +518,9 @@ def process_text_shader(
                 spirv_val_ok=val_ok,
                 spirv_bytes=len(spv_bytes),
                 elapsed_ms=elapsed_ms,
+                llvm_mc_ms=llvm_mc_ms,
+                compile_ms=compile_ms,
+                spirv_val_ms=spirv_val_ms,
                 error_phase=None if val_ok else "spirv_val",
                 error_message=None if val_ok else val_err,
             )
@@ -518,6 +535,9 @@ def process_text_shader(
             spirv_val_ok=False,
             spirv_bytes=len(spv_bytes),
             elapsed_ms=elapsed_ms,
+            llvm_mc_ms=llvm_mc_ms,
+            compile_ms=compile_ms,
+            spirv_val_ms=0.0,
         )
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -531,6 +551,8 @@ def process_text_shader(
         spirv_val_ok=False,
         spirv_bytes=0,
         elapsed_ms=elapsed_ms,
+        llvm_mc_ms=llvm_mc_ms,
+        compile_ms=compile_ms,
         error_phase="compile",
         error_message=str(resp.get("error") or "unknown bridge error").strip(),
     )
@@ -558,6 +580,7 @@ def process_binary_shader(
         cmd.append("--wave64" if wave == 64 else "--wave32")
 
     try:
+        t_comp = time.monotonic()
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -565,6 +588,7 @@ def process_binary_shader(
             timeout=timeout_s,
             check=False,
         )
+        compile_ms = (time.monotonic() - t_comp) * 1000.0
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             if not err:
@@ -580,13 +604,16 @@ def process_binary_shader(
                 spirv_val_ok=False,
                 spirv_bytes=0,
                 elapsed_ms=elapsed_ms,
+                compile_ms=compile_ms,
                 error_phase="compile",
                 error_message=err or f"vk-spv-cli exited with status {proc.returncode}",
             )
         with open(out_spv, "rb") as fh:
             spv_bytes = fh.read()
         if spirv_val_path is not None:
+            t_val = time.monotonic()
             val_ok, val_err = run_spirv_val(spirv_val_path, spv_bytes, timeout_s=timeout_s)
+            spirv_val_ms = (time.monotonic() - t_val) * 1000.0
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             return ShaderOutcome(
                 rel_path=rel_path,
@@ -598,6 +625,8 @@ def process_binary_shader(
                 spirv_val_ok=val_ok,
                 spirv_bytes=len(spv_bytes),
                 elapsed_ms=elapsed_ms,
+                compile_ms=compile_ms,
+                spirv_val_ms=spirv_val_ms,
                 error_phase=None if val_ok else "spirv_val",
                 error_message=None if val_ok else val_err,
             )
@@ -612,6 +641,7 @@ def process_binary_shader(
             spirv_val_ok=False,
             spirv_bytes=len(spv_bytes),
             elapsed_ms=elapsed_ms,
+            compile_ms=compile_ms,
         )
     except subprocess.TimeoutExpired:
         elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -884,7 +914,23 @@ def main(argv: list[str]) -> int:
     spv_valid = sum(1 for o in finished if o.spirv_val_checked and o.spirv_val_ok)
     spv_failed = spv_checked - spv_valid
     total_spv_bytes = sum(o.spirv_bytes for o in finished)
+    total_spv_words = total_spv_bytes // 4
+    mean_spv_words = (total_spv_words / compiled_ok) if compiled_ok else 0.0
     latencies = sorted(o.elapsed_ms for o in finished)
+    llvm_mc_times = sorted(o.llvm_mc_ms for o in finished)
+    compile_times = sorted(o.compile_ms for o in finished)
+    spirv_val_times = sorted(o.spirv_val_ms for o in finished if o.spirv_val_checked)
+
+    def summarize_ms(vals: list[float]) -> dict[str, float]:
+        n = len(vals)
+        return {
+            "total_ms": round(sum(vals), 3),
+            "mean": round(sum(vals) / n, 3) if n else 0.0,
+            "p50": round(percentile(vals, 0.50), 3),
+            "p95": round(percentile(vals, 0.95), 3),
+            "max": round(vals[-1], 3) if n else 0.0,
+        }
+
     ext_counts = Counter(o.ext for o in finished)
     stage_counts = Counter(o.stage for o in finished)
     err_buckets = Counter(
@@ -910,6 +956,8 @@ def main(argv: list[str]) -> int:
             "spirv_val_valid": spv_valid,
             "spirv_val_failed": spv_failed,
             "total_spirv_bytes": total_spv_bytes,
+            "total_spirv_words": total_spv_words,
+            "mean_spirv_words": round(mean_spv_words, 1),
             "by_extension": dict(sorted(ext_counts.items())),
             "by_stage": dict(sorted(stage_counts.items())),
             "latency_ms": {
@@ -917,6 +965,11 @@ def main(argv: list[str]) -> int:
                 "p50": round(percentile(latencies, 0.50), 3),
                 "p95": round(percentile(latencies, 0.95), 3),
                 "max": round(latencies[-1], 3) if latencies else 0.0,
+            },
+            "timing_breakdown_ms": {
+                "llvm_mc": summarize_ms(llvm_mc_times),
+                "compile": summarize_ms(compile_times),
+                "spirv_val": summarize_ms(spirv_val_times),
             },
             "top_error_categories": dict(err_buckets.most_common(15)),
         },
@@ -927,6 +980,7 @@ def main(argv: list[str]) -> int:
     if not json_to_stdout:
         comp_pct = (100.0 * compiled_ok / total) if total else 0.0
         val_pct = (100.0 * spv_valid / compiled_ok) if compiled_ok else 0.0
+        tb = report["summary"]["timing_breakdown_ms"]
         print("Rust Shader Corpus Check Summary (vk-spv-cli)")
         print("=============================================")
         print(f"  Directory            : {args.dir}")
@@ -941,9 +995,21 @@ def main(argv: list[str]) -> int:
                 f"({val_pct:.1f}%, {spv_failed} failed)"
             )
         print(
+            f"  SPIR-V size          : {total_spv_words:,} words "
+            f"({total_spv_bytes / (1024 * 1024):.2f} MiB, mean {mean_spv_words:.1f} words/shader)"
+        )
+        print(
             f"  Throughput           : {throughput:.1f} shaders/s "
             f"(elapsed {elapsed_s:.2f}s, p50={report['summary']['latency_ms']['p50']:.1f}ms, "
             f"p95={report['summary']['latency_ms']['p95']:.1f}ms)"
+        )
+        print(
+            f"  Phase breakdown (CPU): llvm-mc={tb['llvm_mc']['total_ms'] / 1000.0:.2f}s "
+            f"(mean {tb['llvm_mc']['mean']:.2f}ms), "
+            f"compile={tb['compile']['total_ms'] / 1000.0:.2f}s "
+            f"(mean {tb['compile']['mean']:.2f}ms), "
+            f"spirv-val={tb['spirv_val']['total_ms'] / 1000.0:.2f}s "
+            f"(mean {tb['spirv_val']['mean']:.2f}ms)"
         )
         if err_buckets:
             print("\nTop failure categories:")

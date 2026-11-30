@@ -47,6 +47,31 @@ pub(crate) struct Invocation {
     pub final_values: FxHashMap<u32, Value>,
 }
 
+impl Invocation {
+    pub(crate) fn cur_frame(&self) -> Result<&CallFrame, InterpError> {
+        self.call_stack.last().ok_or_else(|| {
+            InterpError::Decode(format!(
+                "lane {} executed with empty call stack",
+                self.lane_id
+            ))
+        })
+    }
+
+    pub(crate) fn cur_frame_mut(&mut self) -> Result<&mut CallFrame, InterpError> {
+        let lane_id = self.lane_id;
+        self.call_stack.last_mut().ok_or_else(|| {
+            InterpError::Decode(format!("lane {lane_id} executed with empty call stack"))
+        })
+    }
+
+    pub(crate) fn pop_frame(&mut self) -> Result<CallFrame, InterpError> {
+        let lane_id = self.lane_id;
+        self.call_stack.pop().ok_or_else(|| {
+            InterpError::Decode(format!("lane {lane_id} returned with empty call stack"))
+        })
+    }
+}
+
 /// Launch descriptor for one invocation in a dispatch.
 #[derive(Clone, Debug)]
 pub struct LaunchInvocation {
@@ -179,7 +204,7 @@ pub fn execute_module(
                 continue;
             }
             let depth = inv.call_stack.len();
-            let frame = inv.call_stack.last().unwrap();
+            let frame = inv.cur_frame()?;
             let func = module
                 .functions
                 .get(&frame.func_id)
@@ -400,7 +425,7 @@ fn step_phi_run(
         phi_end += 1;
     }
     for &i in cohort {
-        let prev = invs[i].call_stack.last().unwrap().prev_block;
+        let prev = invs[i].cur_frame()?.prev_block;
         let mut updates: Vec<(u32, Value)> = Vec::with_capacity(phi_end - inst_idx);
         for phi_inst in &insts[inst_idx..phi_end] {
             let res_id = phi_inst.operands[1];
@@ -420,7 +445,7 @@ fn step_phi_run(
             })?;
             updates.push((res_id, resolve_operand(&invs[i], val_id, const_cache, module)?));
         }
-        let frame = invs[i].call_stack.last_mut().unwrap();
+        let frame = invs[i].cur_frame_mut()?;
         for (id, v) in updates {
             frame.values.insert(id, v);
         }
@@ -469,7 +494,7 @@ fn step_subgroup_cohort(
         )?;
         for (local_i, val) in results.into_iter().enumerate() {
             if lane_views[local_i].active {
-                let frame = invs[sg_inv_indices[local_i]].call_stack.last_mut().unwrap();
+                let frame = invs[sg_inv_indices[local_i]].cur_frame_mut()?;
                 frame.values.insert(res_id, val);
                 frame.inst_idx += 1;
             }
@@ -493,7 +518,7 @@ fn step_control_barrier(
         .as_u32()
         .unwrap_or(spv::scope::WORKGROUP);
     for &i in cohort {
-        invs[i].call_stack.last_mut().unwrap().inst_idx += 1;
+        invs[i].cur_frame_mut()?.inst_idx += 1;
         invs[i].at_barrier = Some((func_id, block_id, inst_idx, exec_scope));
     }
     if exec_scope == spv::scope::SUBGROUP {

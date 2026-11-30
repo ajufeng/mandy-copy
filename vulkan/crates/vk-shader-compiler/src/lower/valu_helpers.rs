@@ -112,6 +112,19 @@ pub(crate) fn write_valu_dst_u32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, val
     ctx.write_op_u32(inst.dst, val);
 }
 
+/// Applies `omod`/`clamp` to an `f32` result, bitcasts to `u32`, and writes respecting SDWA `dst_sel`.
+pub(crate) fn write_valu_dst_f32(
+    ctx: &mut LowerCtx<'_>,
+    inst: &MachineInst,
+    val: ValueId,
+    mods: ValuMods,
+) {
+    let modded = ctx.apply_f32_out_mods(val, mods);
+    let u32_ty = ctx.b.ty_u32();
+    let bits = ctx.b.bitcast(u32_ty, modded);
+    write_valu_dst_u32(ctx, inst, bits);
+}
+
 pub(crate) fn apply_sdwa_src(ctx: &mut LowerCtx<'_>, val: ValueId, sel: u8, sext: bool) -> ValueId {
     let u32_ty = ctx.b.ty_u32();
     let i32_ty = ctx.b.ty_i32();

@@ -5,19 +5,23 @@
 
 pub mod builder;
 pub mod caps;
+mod caps_key;
 pub mod hash;
 pub mod ir;
 pub mod op;
+mod op_operands;
 pub mod types;
 pub mod verify;
 mod verify_cfg;
 mod verify_types;
+mod verify_types_ext;
 
 pub use builder::IrBuilder;
 pub use caps::{
     COMPILER_ABI_VERSION, DepthQuantMode, DescriptorHashMode, DescriptorTableMode, FmaMode,
     FloatControlsConfig, PsoSpecParams, PushConstantTier, SPEC_ID_DEPTH_BIAS, SPEC_ID_DEPTH_CLAMP,
-    SPEC_ID_DEPTH_SLOPE, SPEC_ID_HDR_CLAMP_MAX, ScheduleMode, ShaderClockMode, ShaderStage,
+    SPEC_ID_DEPTH_SLOPE, SPEC_ID_HDR_CLAMP_MAX, SPEC_ID_LITERAL_SAMPLER_BASE, ScheduleMode,
+    ShaderClockMode, ShaderStage,
     SpecKeyDigest, SpecializationKey, SpirvVersion, StageLinkEntry, StageLinkMap,
     StageSubgroupGuarantee, TargetCaps, TargetCapsError, TsharpIndexMode, Wave64GraphicsPolicy,
     WaveLoweringMode, WaveSize,

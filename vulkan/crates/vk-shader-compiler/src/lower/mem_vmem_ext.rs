@@ -97,6 +97,74 @@ fn psb_elem_ptr(ctx: &mut LowerCtx<'_>, addr_u64: ValueId) -> ValueId {
     )
 }
 
+/// Race-free sub-dword RMW via `OpAtomicCompareExchange` CAS loop: atomically updates
+/// `(*ptr & !mask) | (ins_val & mask)` so concurrent byte/short stores to adjacent lanes in the
+/// same 32-bit dword cannot race or corrupt each other.
+pub(crate) fn emit_atomic_masked_rmw_cas(
+    ctx: &mut LowerCtx<'_>,
+    ptr: ValueId,
+    scope: Scope,
+    mask: ValueId,
+    ins_val: ValueId,
+) {
+    let u32_ty = ctx.b.ty_u32();
+    let nmask = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::Not(mask));
+    let masked_ins = ctx.b.bitwise_and(ins_val, mask);
+    let init = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::AtomicLoad {
+            ptr,
+            scope,
+            semantics: MemorySemantics::NONE,
+        },
+    );
+    let entry_blk = ctx.b.current_block();
+    let hdr_blk = ctx.b.create_block(Some("rmw_cas_hdr"));
+    let body_blk = ctx.b.create_block(Some("rmw_cas_body"));
+    let cont_blk = ctx.b.create_block(Some("rmw_cas_cont"));
+    let end_blk = ctx.b.create_block(Some("rmw_cas_end"));
+    for blk in [hdr_blk, body_blk, cont_blk, end_blk] {
+        ctx.b.set_lane_divergent_guard(blk, true);
+    }
+    ctx.b.branch(hdr_blk);
+
+    ctx.b.switch_to_block(hdr_blk);
+    let cur_phi = ctx
+        .b
+        .emit_val(u32_ty, InstFlags::NONE, Op::Phi(smallvec::SmallVec::new()));
+    ctx.b.loop_merge(end_blk, cont_blk, LoopControl::None);
+    ctx.b.branch(body_blk);
+
+    ctx.b.switch_to_block(body_blk);
+    let kept = ctx.b.bitwise_and(cur_phi, nmask);
+    let next = ctx.b.bitwise_or(kept, masked_ins);
+    let got = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::AtomicCompareExchange {
+            ptr,
+            scope,
+            equal_sem: MemorySemantics::NONE,
+            unequal_sem: MemorySemantics::NONE,
+            value: next,
+            comparator: cur_phi,
+        },
+    );
+    let ok = ctx.b.iequal(got, cur_phi);
+    ctx.b.branch_cond(ok, end_blk, cont_blk);
+
+    ctx.b.switch_to_block(cont_blk);
+    ctx.b.branch(hdr_blk);
+
+    let func_id = ctx.b.current_func();
+    let phi_id = ctx.b.module().func(func_id).block(hdr_blk).insts[0];
+    ctx.b.module_mut().func_mut(func_id).inst_mut(phi_id).op =
+        Op::Phi(smallvec::smallvec![(init, entry_blk), (got, cont_blk)]);
+
+    ctx.b.switch_to_block(end_blk);
+}
+
 fn psb_rmw_u32(
     ctx: &mut LowerCtx<'_>,
     aligned_addr: ValueId,
@@ -107,7 +175,6 @@ fn psb_rmw_u32(
     ctx.uses_psb = true;
     ctx.has_mem_write = true;
     ctx.has_coherent_mem_op = true;
-    let u32_ty = ctx.b.ty_u32();
     let guard = combine_addr_guard(ctx, aligned_addr, Some(cond)).unwrap_or(cond);
     let body_blk = ctx.b.create_block(Some("psb_sub_wr"));
     let merge_blk = ctx.b.create_block(Some("psb_sub_end"));
@@ -117,27 +184,7 @@ fn psb_rmw_u32(
 
     ctx.b.switch_to_block(body_blk);
     let ptr = psb_elem_ptr(ctx, aligned_addr);
-    let nmask = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::Not(mask));
-    let _ = ctx.b.emit_val(
-        u32_ty,
-        InstFlags::NONE,
-        Op::AtomicAnd {
-            ptr,
-            scope: Scope::Device,
-            semantics: MemorySemantics::NONE,
-            value: nmask,
-        },
-    );
-    let _ = ctx.b.emit_val(
-        u32_ty,
-        InstFlags::NONE,
-        Op::AtomicOr {
-            ptr,
-            scope: Scope::Device,
-            semantics: MemorySemantics::NONE,
-            value: ins_val,
-        },
-    );
+    emit_atomic_masked_rmw_cas(ctx, ptr, Scope::Device, mask, ins_val);
     ctx.b.branch(merge_blk);
     ctx.b.switch_to_block(merge_blk);
 }
@@ -635,7 +682,6 @@ pub(crate) fn try_lower_buffer_ext(
     glc_dlc: bool,
 ) -> Result<bool, CompileError> {
     let bool_ty = ctx.b.ty_bool();
-    let u64_ty = ctx.b.ty_u64();
 
     match inst.opcode {
         Opcode::BufferLoadUbyte
@@ -662,18 +708,8 @@ pub(crate) fn try_lower_buffer_ext(
                     | Opcode::BufferLoadSbyteD16
                     | Opcode::BufferLoadSbyteD16Hi
             );
-            let in0 = ctx.b.uless_than(off64, total_bytes64);
-            let ok0 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in0));
-            let c1 = ctx.b.const_u64(1);
-            let off1 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, c1));
-            let in1_raw = ctx.b.uless_than(off1, total_bytes64);
-            // Gate `ok1` on `ok0` (which implies `off64 < total_bytes64 <= u64::MAX`, so `off64 + 1`
-            // cannot wrap at `u64::MAX`).
-            let ok1 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ok0, in1_raw));
+            let (ok0, ok1) =
+                super::mem_bounds::check_subdword_buf_bounds(ctx, off64, total_bytes64, act_buf);
             let val = psb_load_subdword(ctx, base_addr, width, signed, ok0, ok1, glc_dlc);
             match inst.opcode {
                 Opcode::BufferLoadUbyteD16
@@ -710,17 +746,8 @@ pub(crate) fn try_lower_buffer_ext(
             } else {
                 16
             };
-            let in0 = ctx.b.uless_than(off64, total_bytes64);
-            let ok0 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in0));
-            let c1 = ctx.b.const_u64(1);
-            let off1 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, c1));
-            let in1_raw = ctx.b.uless_than(off1, total_bytes64);
-            // Gate `ok1` on `ok0` so `off64 == u64::MAX` cannot wrap `off64 + 1` to `0`.
-            let ok1 = ctx
-                .b
-                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ok0, in1_raw));
+            let (ok0, ok1) =
+                super::mem_bounds::check_subdword_buf_bounds(ctx, off64, total_bytes64, act_buf);
             psb_store_subdword(ctx, base_addr, val, width, ok0, ok1);
         }
         Opcode::BufferAtomicCmpswap | Opcode::BufferAtomicFcmpswap => {
