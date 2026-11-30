@@ -9,7 +9,7 @@ use vk_cmd_ir::{
 };
 
 use crate::error::ReplayError;
-use crate::resources::{ReplayImageBinding, ReplayResourceTable};
+use crate::resources::{LayoutAccess, ReplayImageBinding, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
 use super::transition_copy_pair;
@@ -145,7 +145,8 @@ pub fn build_image_copy_region(
 pub unsafe fn record_copy_texture_region(
     device: &VulkanDevice,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    resources: &ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     desc: &CopyTextureRegionDesc,
     enable_clip: bool,
@@ -203,7 +204,7 @@ pub unsafe fn record_copy_texture_region(
                 transition_copy_pair(
                     raw,
                     cmd,
-                    resources,
+                    layouts,
                     scratch,
                     Some((src_id, src_img, src_mip, src_layer, src_layout, false)),
                     Some((dst_id, dst_img, dst_mip, dst_layer, dst_layout, true)),
@@ -294,7 +295,7 @@ pub unsafe fn record_copy_texture_region(
                 transition_copy_pair(
                     raw,
                     cmd,
-                    resources,
+                    layouts,
                     scratch,
                     None,
                     Some((dst_id, dst_img, dst_mip, dst_layer, dst_layout, true)),
@@ -382,7 +383,7 @@ pub unsafe fn record_copy_texture_region(
                 transition_copy_pair(
                     raw,
                     cmd,
-                    resources,
+                    layouts,
                     scratch,
                     Some((src_id, src_img, src_mip, src_layer, src_layout, false)),
                     None,

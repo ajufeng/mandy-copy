@@ -9,6 +9,7 @@ pub use queries::{
 use std::sync::Arc;
 
 use ash::vk;
+use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use vk_backend::VulkanDevice;
 use vk_cmd_ir::{
@@ -19,7 +20,7 @@ use vk_cmd_ir::{
 use crate::error::ReplayError;
 use crate::gpu_alloc::{InternalComputePipeline, as_bytes};
 use crate::rendering::RenderingScope;
-use crate::resources::ReplayResourceTable;
+use crate::resources::{LayoutAccess, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 use crate::shaders::{BINARY_OCCLUSION_SPIRV, STATISTICS_SUM_SPIRV, UAV_CLEAR_SPIRV};
 
@@ -43,6 +44,14 @@ struct StatisticsSumPushLayout { _a: u64, _b: u64, _c: u32, _d: u32 }
 #[repr(C)]
 struct BinaryOcclusionPushLayout { _a: u64, _b: u64, _c: u32, _d: u32 }
 
+#[derive(Default)]
+pub(super) struct QuerySlotTracking {
+    /// Query slots written since last reset; must be reset outside dynamic rendering before reuse.
+    pub(super) dirty: FxHashSet<(QueryHeapId, u32)>,
+    /// Query slots initialized on GPU when `hostQueryReset` is unavailable.
+    pub(super) initialized: FxHashSet<(QueryHeapId, u32)>,
+}
+
 /// Engine handling RTV/DSV clears (in-scope `vkCmdClearAttachments` & outside-scope image clears),
 /// UAV pattern clears (`ClearUavUint`/`ClearUavFloat`), and Xbox GPU query resolution.
 pub struct ClearQueryEngine {
@@ -51,10 +60,7 @@ pub struct ClearQueryEngine {
     pub(super) stats_sum_pipeline: InternalComputePipeline,
     pub(super) binary_occ_pipeline: InternalComputePipeline,
     max_workgroup_count_x: u32,
-    /// Query slots written since last reset; must be reset outside dynamic rendering before reuse.
-    pub(super) dirty_queries: FxHashSet<(QueryHeapId, u32)>,
-    /// Query slots initialized on GPU when `hostQueryReset` is unavailable.
-    pub(super) initialized_queries: FxHashSet<(QueryHeapId, u32)>,
+    pub(super) query_tracking: Mutex<QuerySlotTracking>,
 }
 
 impl ClearQueryEngine {
@@ -82,8 +88,7 @@ impl ClearQueryEngine {
             stats_sum_pipeline,
             binary_occ_pipeline,
             max_workgroup_count_x,
-            dirty_queries: FxHashSet::default(),
-            initialized_queries: FxHashSet::default(),
+            query_tracking: Mutex::new(QuerySlotTracking::default()),
         })
     }
 
@@ -97,7 +102,8 @@ impl ClearQueryEngine {
     pub unsafe fn record_clear_rtv(
         &self,
         cmd: vk::CommandBuffer,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         rendering: &mut RenderingScope,
         scratch: &mut EmitScratch,
         desc: &ClearRenderTargetDesc,
@@ -120,7 +126,7 @@ impl ClearQueryEngine {
             && (!rects.is_empty() || rendering.is_active() || predication_active)
         {
             // SAFETY: Caller guarantees `cmd` is recording.
-            unsafe { rendering.ensure_active(&self.device, cmd, resources, scratch)? };
+            unsafe { rendering.ensure_active(&self.device, cmd, resources, layouts, scratch)? };
             scratch.clear_attachments.clear();
             scratch.clear_attachments.push(
                 vk::ClearAttachment::default()
@@ -166,7 +172,7 @@ impl ClearQueryEngine {
                 transition_single_view(
                     raw,
                     cmd,
-                    resources,
+                    layouts,
                     scratch,
                     view.resource,
                     view.image,
@@ -238,7 +244,7 @@ impl ClearQueryEngine {
             transition_single_view(
                 raw,
                 cmd,
-                resources,
+                layouts,
                 scratch,
                 desc.rtv.resource,
                 img.image,
@@ -271,7 +277,8 @@ impl ClearQueryEngine {
     pub unsafe fn record_clear_dsv(
         &self,
         cmd: vk::CommandBuffer,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         rendering: &mut RenderingScope,
         scratch: &mut EmitScratch,
         desc: &ClearDepthStencilDesc,
@@ -315,7 +322,7 @@ impl ClearQueryEngine {
             && (!rects.is_empty() || rendering.is_active() || predication_active)
         {
             // SAFETY: Caller guarantees `cmd` is recording.
-            unsafe { rendering.ensure_active(&self.device, cmd, resources, scratch)? };
+            unsafe { rendering.ensure_active(&self.device, cmd, resources, layouts, scratch)? };
             let eff_aspects = resources
                 .image(desc.dsv.resource)
                 .map(|img| aspects & img.aspects)
@@ -369,7 +376,7 @@ impl ClearQueryEngine {
                 transition_single_view(
                     raw,
                     cmd,
-                    resources,
+                    layouts,
                     scratch,
                     view.resource,
                     view.image,
@@ -448,7 +455,7 @@ impl ClearQueryEngine {
             transition_single_view(
                 raw,
                 cmd,
-                resources,
+                layouts,
                 scratch,
                 desc.dsv.resource,
                 img.image,
@@ -623,7 +630,7 @@ fn fill_clear_rects(
 unsafe fn transition_single_view(
     raw: &ash::Device,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     resource: vk_cmd_ir::ResourceId,
     image: vk::Image,
@@ -636,12 +643,12 @@ unsafe fn transition_single_view(
     dst_access: vk::AccessFlags2,
 ) {
     scratch.clear_barriers();
-    let split_ds = resources.layouts.separate_depth_stencil()
+    let split_ds = layouts.separate_depth_stencil()
         && aspects.contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-        && !resources.layouts.depth_stencil_planes_match(resource, mip, base_layer);
+        && !layouts.depth_stencil_planes_match(resource, mip, base_layer);
     if split_ds {
         for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
-            let old_layout = resources.layouts.get(resource, mip, base_layer, aspect);
+            let old_layout = layouts.get(resource, mip, base_layer, aspect);
             scratch.image_barriers.push(
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -660,12 +667,10 @@ unsafe fn transition_single_view(
                             .layer_count(layer_count),
                     ),
             );
-            resources
-                .layouts
-                .set_range(resource, mip, 1, base_layer, layer_count, aspect, new_layout);
+            layouts.set_range(resource, mip, 1, base_layer, layer_count, aspect, new_layout);
         }
     } else {
-        let old_layout = resources.layouts.get(resource, mip, base_layer, aspects);
+        let old_layout = layouts.get(resource, mip, base_layer, aspects);
         // Always emit a barrier even when `old_layout == new_layout` so prior writes are ordered
         // before the clear (e.g. consecutive clears or draw -> clear on `GENERAL` images).
         scratch.image_barriers.push(
@@ -686,9 +691,7 @@ unsafe fn transition_single_view(
                         .layer_count(layer_count),
                 ),
         );
-        resources
-            .layouts
-            .set_range(resource, mip, 1, base_layer, layer_count, aspects, new_layout);
+        layouts.set_range(resource, mip, 1, base_layer, layer_count, aspects, new_layout);
     }
     let dep = vk::DependencyInfo::default().image_memory_barriers(&scratch.image_barriers);
     // SAFETY: Caller guarantees `cmd` is recording outside dynamic rendering.

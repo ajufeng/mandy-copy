@@ -11,22 +11,24 @@ use crate::copies::{
     record_discard_resource, record_resolve_subresource,
 };
 use crate::error::ReplayError;
-use crate::gpu_alloc::{ScratchBatch, ScratchSlice};
-use crate::resources::ReplayResourceTable;
+use crate::gpu_alloc::{ScratchBatch, ScratchSlice, TailUboRing};
+use crate::resources::{LayoutAccess, ReplayResourceTable};
 use crate::sync::{RecordedWriteValue, emit_global_pipeline_sync, emit_resource_barriers};
 
-use super::{ReplayContext, ReplayRecorder, ReplayStats};
+use super::{ReplayPipelines, ReplayRecorder, ReplayStats};
 
 impl ReplayRecorder {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn replay_one_command(
         &mut self,
-        ctx: &mut ReplayContext,
+        ctx: &ReplayPipelines,
+        tail_ubo_ring: Option<&mut TailUboRing>,
         cmd: vk::CommandBuffer,
         queue_role: QueueRole,
         list_gen: u64,
         cmd_index: u32,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         arena: &vk_cmd_ir::CommandArena,
         command: &Command,
         scratch_batch: &mut ScratchBatch,
@@ -108,8 +110,8 @@ impl ReplayRecorder {
                 // SAFETY: Caller guarantees `cmd` is recording.
                 unsafe {
                     self.replay_draw(
-                        ctx, cmd, queue_role, list_gen, cmd_index, resources,
-                        scratch_batch, vertex_count, instance_count, first_vertex,
+                        ctx, tail_ubo_ring, cmd, queue_role, list_gen, cmd_index, resources,
+                        layouts, scratch_batch, vertex_count, instance_count, first_vertex,
                         first_instance, stats, &mut note_seq,
                     )?;
                 }
@@ -124,8 +126,8 @@ impl ReplayRecorder {
                 // SAFETY: Caller guarantees `cmd` is recording.
                 unsafe {
                     self.replay_draw_indexed(
-                        ctx, cmd, queue_role, list_gen, cmd_index, resources,
-                        scratch_batch, index_count, instance_count, first_index,
+                        ctx, tail_ubo_ring, cmd, queue_role, list_gen, cmd_index, resources,
+                        layouts, scratch_batch, index_count, instance_count, first_index,
                         vertex_offset, first_instance, stats, &mut note_seq,
                     )?;
                 }
@@ -159,7 +161,7 @@ impl ReplayRecorder {
                         cmd,
                         resources,
                         &mut self.scratch,
-                        ctx.tail_ubo_ring.as_mut(),
+                        tail_ubo_ring,
                     )?
                 };
                 // SAFETY: Compute pipeline and push constants are bound.
@@ -190,7 +192,7 @@ impl ReplayRecorder {
                 // SAFETY: `cmd` is recording.
                 unsafe {
                     self.rendering
-                        .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                        .ensure_active(&ctx.device, cmd, resources, layouts, &mut self.scratch)?;
                 }
 
                 let pso_id = self.state.graphics_pso_id().unwrap_or(PipelineId(0));
@@ -216,7 +218,7 @@ impl ReplayRecorder {
                         cmd,
                         resources,
                         &mut self.scratch,
-                        ctx.tail_ubo_ring.as_mut(),
+                        tail_ubo_ring,
                         false,
                         None,
                         true,
@@ -237,11 +239,13 @@ impl ReplayRecorder {
                 unsafe {
                     self.replay_execute_indirect(
                         ctx,
+                        tail_ubo_ring,
                         cmd,
                         queue_role,
                         list_gen,
                         cmd_index,
                         resources,
+                        layouts,
                         &desc,
                         root_args,
                         scratch_batch,
@@ -347,9 +351,10 @@ impl ReplayRecorder {
                         &ctx.device,
                         cmd,
                         resources,
+                        layouts,
                         &mut self.scratch,
                         &desc,
-                        ctx.copy_clip,
+                        ctx.copy_clip_enabled(),
                     )?
                 };
                 if emitted {
@@ -394,6 +399,7 @@ impl ReplayRecorder {
                             &ctx.device,
                             cmd,
                             resources,
+                            layouts,
                             &mut self.scratch,
                             scratch_batch,
                             dst,
@@ -420,6 +426,7 @@ impl ReplayRecorder {
                         &ctx.device,
                         cmd,
                         resources,
+                        layouts,
                         &mut self.scratch,
                         &desc,
                     )?;
@@ -431,7 +438,7 @@ impl ReplayRecorder {
                 let desc = *arena.get_one(desc_ref);
                 // SAFETY: Suspend dynamic rendering so discarded layout takes effect cleanly.
                 unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
-                record_discard_resource(resources, &desc);
+                record_discard_resource(resources, layouts, &desc);
                 stats.discards += 1;
             }
 
@@ -449,6 +456,7 @@ impl ReplayRecorder {
                     ctx.clears_queries.record_clear_rtv(
                         cmd,
                         resources,
+                        layouts,
                         &mut self.rendering,
                         &mut self.scratch,
                         &desc,
@@ -472,6 +480,7 @@ impl ReplayRecorder {
                     ctx.clears_queries.record_clear_dsv(
                         cmd,
                         resources,
+                        layouts,
                         &mut self.rendering,
                         &mut self.scratch,
                         &desc,
@@ -526,6 +535,7 @@ impl ReplayRecorder {
                         &ctx.device,
                         cmd,
                         resources,
+                        layouts,
                         &mut self.scratch,
                         arena.get(barriers),
                     );

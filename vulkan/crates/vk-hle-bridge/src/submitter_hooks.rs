@@ -16,7 +16,9 @@ use vk_d3d12x::{
     ResourceCreationHook,
 };
 use vk_memory::SubmissionSnapshot;
-use vk_replay::{OwnedBdaBuffer, ReplayRecorder, ScratchBatch};
+use vk_replay::{
+    ImageLayoutOverlay, OwnedBdaBuffer, ReplayPipelines, ReplayRecorder, ScratchBatch, TailUboRing,
+};
 use vk_scheduler::{
     QueueTicket, SchedulerError, SchedulerHandle, SubmissionReceipt, SubmitGate, SubmitWork,
     WaitSet, queue_role_index,
@@ -134,11 +136,20 @@ pub(crate) struct QueueCommandPool {
     pub(crate) in_flight: VecDeque<InFlightBatch>,
     abandoned_batches: Vec<AbandonedBatch>,
     pub(crate) recorder: ReplayRecorder,
+    pub(crate) tail_ubo_ring: Option<TailUboRing>,
+    pub(crate) layout_overlay: ImageLayoutOverlay,
 }
 
 impl QueueCommandPool {
-    pub(crate) fn new(role: QueueRole, family_index: u32, layout: &UnifiedPipelineLayout) -> Self {
-        Self {
+    pub(crate) fn new(
+        role: QueueRole,
+        family_index: u32,
+        layout: &UnifiedPipelineLayout,
+        pipelines: &ReplayPipelines,
+        separate_ds: bool,
+    ) -> Result<Self, BridgeError> {
+        let tail_ubo_ring = pipelines.create_tail_ubo_ring(Some(layout))?;
+        Ok(Self {
             role,
             family_index,
             pool: vk::CommandPool::null(),
@@ -146,7 +157,9 @@ impl QueueCommandPool {
             in_flight: VecDeque::new(),
             abandoned_batches: Vec::new(),
             recorder: ReplayRecorder::new(layout.tier()),
-        }
+            tail_ubo_ring,
+            layout_overlay: ImageLayoutOverlay::new(separate_ds),
+        })
     }
 
     fn ensure_pool(&mut self, device: &VulkanDevice) -> Result<vk::CommandPool, BridgeError> {
@@ -195,6 +208,11 @@ impl QueueCommandPool {
                 self.free_cmds.push(batch.cmd);
                 reclaimed += 1;
             }
+        }
+        if self.in_flight.is_empty()
+            && let Some(ref mut ring) = self.tail_ubo_ring
+        {
+            ring.reset_epoch();
         }
         Ok(reclaimed)
     }
@@ -261,6 +279,8 @@ impl QueueCommandPool {
         self.in_flight.clear();
         self.abandoned_batches.clear();
         self.free_cmds.clear();
+        self.layout_overlay.clear();
+        self.tail_ubo_ring.take();
         if self.pool != vk::CommandPool::null() {
             // SAFETY: Caller has waited for GPU idle before destroying per-queue command pools.
             unsafe { device.raw().destroy_command_pool(self.pool, None) };
@@ -466,17 +486,21 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
                 device_address: bda,
                 guest_va: gpu_va,
             };
-            {
+            let prev = {
                 let mut owned = self.owned_buffers.write();
                 if self.destroyed.load(Ordering::Acquire) {
                     return None;
                 }
-                if let Some(prev) = owned.insert(id, buf) {
-                    let seq = self.global_submit_seq.load(Ordering::Acquire);
-                    self.retired_buffers.lock().push_back((seq, prev));
-                }
+                owned.insert(id, buf)
+            };
+            let seq = {
+                let mut res = self.resources.write();
+                res.insert_buffer(id, binding);
+                self.global_submit_seq.load(Ordering::Acquire)
+            };
+            if let Some(prev) = prev {
+                self.retired_buffers.lock().push_back((seq, prev));
             }
-            self.resources.write().insert_buffer(id, binding);
             return Some(LiveResourceResult {
                 device_address: Some(bda),
                 mapped_ptr,
@@ -503,20 +527,23 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         };
         let binding = tex.replay_binding();
         let view = tex.replay_view(id);
-        {
+        let prev = {
             let mut owned = self.owned_textures.write();
             if self.destroyed.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(prev) = owned.insert(id, tex) {
-                let seq = self.global_submit_seq.load(Ordering::Acquire);
-                let pe = self.capture_present_retire_epoch();
-                self.retired_textures.lock().push_back((seq, pe, prev));
-            }
+            owned.insert(id, tex)
+        };
+        let pe = self.capture_present_retire_epoch();
+        let seq = {
+            let mut res = self.resources.write();
+            res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
+            res.insert_view(view);
+            self.global_submit_seq.load(Ordering::Acquire)
+        };
+        if let Some(prev) = prev {
+            self.retired_textures.lock().push_back((seq, pe, prev));
         }
-        let mut res = self.resources.write();
-        res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
-        res.insert_view(view);
         Some(LiveResourceResult::default())
     }
 
@@ -524,19 +551,22 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        // Purge `id` from `ReplayResourceTable` and snapshot `global_submit_seq` under the SAME
-        // `resources.write()` lock that `enqueue_recorded_segment` holds across replay+bump so
-        // no concurrent recorder can reference `id` with `submit_seq > seq`.
+        // Remove from `owned_*` BEFORE capturing `pe`, and purge from `ReplayResourceTable`
+        // + snapshot `global_submit_seq` under the SAME `resources.write()` lock that
+        // `enqueue_recorded_segment` holds across replay+bump so neither `PresentBridge` nor
+        // any concurrent recorder can observe `id` after retirement snapshots.
+        let buf = self.owned_buffers.write().remove(&id);
+        let tex = self.owned_textures.write().remove(&id);
+        let pe = self.capture_present_retire_epoch();
         let seq = {
             let mut res = self.resources.write();
             res.remove_resource(id);
             self.global_submit_seq.load(Ordering::Acquire)
         };
-        let pe = self.capture_present_retire_epoch();
-        if let Some(buf) = self.owned_buffers.write().remove(&id) {
+        if let Some(buf) = buf {
             self.retired_buffers.lock().push_back((seq, buf));
         }
-        if let Some(tex) = self.owned_textures.write().remove(&id) {
+        if let Some(tex) = tex {
             self.retired_textures.lock().push_back((seq, pe, tex));
         }
     }

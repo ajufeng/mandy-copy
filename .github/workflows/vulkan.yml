@@ -135,6 +135,10 @@ jobs:
           cargo test --manifest-path vulkan/Cargo.toml --locked --bins \
             -p leonida-vk \
             -p vk-bench
+          cargo test --manifest-path vulkan/Cargo.toml --locked \
+            -p leonida-vk --test cli_integration -- \
+            cli_help_and_version_exit_zero \
+            cli_rejects_flag_swallowing_duplicates_and_path_traversal
           cargo run --manifest-path vulkan/Cargo.toml --locked -p vk-bench -- --quick --no-gpu
       - name: Rust shader parity check (strict-stale)
         shell: bash

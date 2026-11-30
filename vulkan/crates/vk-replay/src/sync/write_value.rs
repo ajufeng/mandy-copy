@@ -1,6 +1,7 @@
 //! In-stream Xbox `WriteValue32/64` (`Immediate`, `GpuTimestamp`, `QpcTimestamp`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
 use vk_backend::VulkanDevice;
@@ -42,7 +43,7 @@ pub struct WriteValueEngine {
     bda_pipeline: InternalComputePipeline,
     timestamp_pool: vk::QueryPool,
     timestamp_readback: OwnedBdaBuffer,
-    next_timestamp_slot: u32,
+    next_timestamp_slot: AtomicU32,
 }
 
 impl WriteValueEngine {
@@ -86,7 +87,7 @@ impl WriteValueEngine {
             bda_pipeline,
             timestamp_pool,
             timestamp_readback,
-            next_timestamp_slot: 0,
+            next_timestamp_slot: AtomicU32::new(0),
         })
     }
 
@@ -105,7 +106,7 @@ impl WriteValueEngine {
     /// `cmd` must be recording **outside** any dynamic rendering instance.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn record_write_value(
-        &mut self,
+        &self,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
         va: GpuVa,
@@ -203,9 +204,9 @@ impl WriteValueEngine {
                 ))
             }
             WriteValueFlags::GpuTimestamp => {
-                let wrapped = self.next_timestamp_slot >= TIMESTAMP_POOL_CAPACITY;
-                let slot = self.next_timestamp_slot % TIMESTAMP_POOL_CAPACITY;
-                self.next_timestamp_slot = self.next_timestamp_slot.wrapping_add(1);
+                let raw_slot = self.next_timestamp_slot.fetch_add(1, Ordering::Relaxed);
+                let wrapped = raw_slot >= TIMESTAMP_POOL_CAPACITY;
+                let slot = raw_slot % TIMESTAMP_POOL_CAPACITY;
                 if wrapped {
                     // Synchronize before reusing a readback ring slot in the same command buffer.
                     let wrap_barrier = [vk::MemoryBarrier2::default()

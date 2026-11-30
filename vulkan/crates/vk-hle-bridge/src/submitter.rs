@@ -15,8 +15,8 @@ use vk_memory::{PhysFrameId, SubmissionSnapshot};
 use vk_pipelines::CompiledPipeline;
 use vk_present::SurfaceExtent;
 use vk_replay::{
-    DEFAULT_SUBALLOC_BLOCK_BYTES, OwnedBdaBuffer, ReplayBufferBinding, ReplayContext,
-    ReplayImageBinding, ReplayPipelineEntry, ReplayResourceTable, ReplayStats, SubAllocStats,
+    DEFAULT_SUBALLOC_BLOCK_BYTES, OwnedBdaBuffer, ReplayBufferBinding, ReplayImageBinding,
+    ReplayPipelineEntry, ReplayPipelines, ReplayResourceTable, ReplayStats, SubAllocStats,
     VulkanSubAllocator,
 };
 use vk_scheduler::{
@@ -77,7 +77,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) scheduler: SchedulerHandle,
     pub(crate) submit_gate: Arc<PipelineSubmitGate>,
     pub(crate) suballoc: Arc<VulkanSubAllocator>,
-    replay_ctx: Mutex<Option<ReplayContext>>,
+    replay_pipelines: RwLock<Option<Arc<ReplayPipelines>>>,
     pub(crate) resources: RwLock<ReplayResourceTable>,
     pub(crate) owned_buffers: RwLock<FxHashMap<ResourceId, OwnedBdaBuffer>>,
     pub(crate) owned_textures: RwLock<FxHashMap<ResourceId, OwnedGpuImage>>,
@@ -96,8 +96,9 @@ pub struct LiveVulkanSubmitter {
 }
 
 impl LiveVulkanSubmitter {
-    /// Initializes `ReplayContext`, `ReplayResourceTable`, `VulkanSubAllocator`, timeline chain
-    /// semaphore, and per-queue command pools.
+    /// Initializes immutable shared [`ReplayPipelines`], [`ReplayResourceTable`],
+    /// [`VulkanSubAllocator`], timeline chain semaphore, and per-queue command pools (each with
+    /// independent `ReplayRecorder`, `TailUboRing`, and `ImageLayoutOverlay`).
     pub fn new(
         device: Arc<VulkanDevice>,
         layout: Arc<UnifiedPipelineLayout>,
@@ -105,8 +106,9 @@ impl LiveVulkanSubmitter {
         scheduler: SchedulerHandle,
         submit_gate: Arc<PipelineSubmitGate>,
     ) -> Result<Self, BridgeError> {
-        let replay_ctx = ReplayContext::new(Arc::clone(&device), layout.tier(), Some(&layout))?;
-        let mut resources = ReplayResourceTable::new(device.caps().separate_depth_stencil_layouts);
+        let separate_ds = device.caps().separate_depth_stencil_layouts;
+        let replay_pipelines = Arc::new(ReplayPipelines::new(Arc::clone(&device), layout.tier())?);
+        let mut resources = ReplayResourceTable::new(separate_ds);
         resources.set0_descriptor_set = set0_descriptor_set;
 
         let suballoc = VulkanSubAllocator::new(Arc::clone(&device), DEFAULT_SUBALLOC_BLOCK_BYTES);
@@ -123,11 +125,22 @@ impl LiveVulkanSubmitter {
                 .map_err(|r| map_vk_err("vkCreateSemaphore(direct_chain)", r))?
         };
 
-        let queue_pools = core::array::from_fn(|i| {
-            let role = ALL_QUEUE_ROLES[i];
+        let mut pools_vec = Vec::with_capacity(QUEUE_ROLE_COUNT);
+        for &role in &ALL_QUEUE_ROLES {
             let fam = device.queues().by_role(role).family_index;
-            Mutex::new(QueueCommandPool::new(role, fam, &layout))
-        });
+            let qpool = match QueueCommandPool::new(role, fam, &layout, &replay_pipelines, separate_ds) {
+                Ok(p) => p,
+                Err(err) => {
+                    // SAFETY: Clean up `chain_sem` on initialization failure to avoid VVL leaks.
+                    unsafe { device.raw().destroy_semaphore(chain_sem, None) };
+                    return Err(err);
+                }
+            };
+            pools_vec.push(Mutex::new(qpool));
+        }
+        let queue_pools: [Mutex<QueueCommandPool>; QUEUE_ROLE_COUNT] = pools_vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("ALL_QUEUE_ROLES length == QUEUE_ROLE_COUNT"));
 
         Ok(Self {
             device,
@@ -135,7 +148,7 @@ impl LiveVulkanSubmitter {
             scheduler,
             submit_gate,
             suballoc,
-            replay_ctx: Mutex::new(Some(replay_ctx)),
+            replay_pipelines: RwLock::new(Some(replay_pipelines)),
             resources: RwLock::new(resources),
             owned_buffers: RwLock::new(FxHashMap::default()),
             owned_textures: RwLock::new(FxHashMap::default()),
@@ -189,6 +202,25 @@ impl LiveVulkanSubmitter {
         self.total_reclaimed_cmds.load(Ordering::Relaxed)
     }
 
+    fn install_buffer(&self, id: ResourceId, buf: OwnedBdaBuffer, binding: ReplayBufferBinding) -> bool {
+        let prev = {
+            let mut owned = self.owned_buffers.write();
+            if self.destroyed.load(Ordering::Acquire) {
+                return false;
+            }
+            owned.insert(id, buf)
+        };
+        let seq = {
+            let mut res = self.resources.write();
+            res.insert_buffer(id, binding);
+            self.global_submit_seq.load(Ordering::Acquire)
+        };
+        if let Some(prev) = prev {
+            self.retired_buffers.lock().push_back((seq, prev));
+        }
+        true
+    }
+
     /// Creates a sub-allocated host-visible, coherent, BDA-enabled Vulkan buffer and binds it to
     /// `id` / `guest_va`.
     pub fn create_host_bda_buffer(
@@ -227,19 +259,9 @@ impl LiveVulkanSubmitter {
             device_address: buf.device_address(),
             guest_va,
         };
-        {
-            let mut owned = self.owned_buffers.write();
-            if self.destroyed.load(Ordering::Acquire) {
-                return Err(BridgeError::DeviceLost(
-                    "LiveVulkanSubmitter shut down".into(),
-                ));
-            }
-            if let Some(prev) = owned.insert(id, buf) {
-                let seq = self.global_submit_seq.load(Ordering::Acquire);
-                self.retired_buffers.lock().push_back((seq, prev));
-            }
+        if !self.install_buffer(id, buf, binding) {
+            return Err(BridgeError::DeviceLost("LiveVulkanSubmitter shut down".into()));
         }
-        self.resources.write().insert_buffer(id, binding);
         Ok(binding)
     }
 
@@ -257,17 +279,7 @@ impl LiveVulkanSubmitter {
             device_address: buf.device_address(),
             guest_va,
         };
-        {
-            let mut owned = self.owned_buffers.write();
-            if self.destroyed.load(Ordering::Acquire) {
-                return binding;
-            }
-            if let Some(prev) = owned.insert(id, buf) {
-                let seq = self.global_submit_seq.load(Ordering::Acquire);
-                self.retired_buffers.lock().push_back((seq, prev));
-            }
-        }
-        self.resources.write().insert_buffer(id, binding);
+        self.install_buffer(id, buf, binding);
         binding
     }
 
@@ -347,22 +359,25 @@ impl LiveVulkanSubmitter {
         )?;
         let binding = tex.replay_binding();
         let view = tex.replay_view(id);
-        {
+        let prev = {
             let mut owned = self.owned_textures.write();
             if self.destroyed.load(Ordering::Acquire) {
                 return Err(BridgeError::DeviceLost(
                     "LiveVulkanSubmitter shut down".into(),
                 ));
             }
-            if let Some(prev) = owned.insert(id, tex) {
-                let seq = self.global_submit_seq.load(Ordering::Acquire);
-                let pe = self.capture_present_retire_epoch();
-                self.retired_textures.lock().push_back((seq, pe, prev));
-            }
+            owned.insert(id, tex)
+        };
+        let pe = self.capture_present_retire_epoch();
+        let seq = {
+            let mut res = self.resources.write();
+            res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
+            res.insert_view(view);
+            self.global_submit_seq.load(Ordering::Acquire)
+        };
+        if let Some(prev) = prev {
+            self.retired_textures.lock().push_back((seq, pe, prev));
         }
-        let mut res = self.resources.write();
-        res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
-        res.insert_view(view);
         Ok(binding)
     }
 
@@ -473,9 +488,20 @@ impl LiveVulkanSubmitter {
                 .install_and_mark_ready(&resolved_psos, &mut resources, &self.layout);
         }
 
-        // 2. Record under per-queue `pool_slot` (reserving `submit_seq` while holding
-        //    `self.resources.write()` and registering `InFlightBatch` BEFORE releasing `qpool`),
-        //    then DROP `qpool` strictly BEFORE calling blocking `self.scheduler.submit()`!
+        // 2. Record under per-queue `pool_slot` using shared immutable `Arc<ReplayPipelines>`
+        //    and shared `self.resources.read()` (so Direct, AsyncCompute, and AsyncCopy record
+        //    concurrently without serializing on each other!). Reserve `submit_seq` while still
+        //    holding `self.resources.read()` so concurrent `on_destroy_resource(id)` (which takes
+        //    `self.resources.write()` before snapshotting `global_submit_seq`) always sees
+        //    `retire_seq >= submit_seq`, merge any per-queue image-layout overlay cleanly, push
+        //    `InFlightBatch` BEFORE releasing `qpool`, and DROP `qpool` strictly BEFORE calling
+        //    blocking `self.scheduler.submit()`!
+        let pipelines = self
+            .replay_pipelines
+            .read()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| BridgeError::DeviceLost("ReplayPipelines already torn down".into()))?;
         let role_idx = queue_role_index(role);
         let pool_slot = &self.queue_pools[role_idx];
         let dispatched_ticket = Arc::new(AtomicU64::new(0));
@@ -492,57 +518,60 @@ impl LiveVulkanSubmitter {
                     .fetch_add(reclaimed as u64, Ordering::Relaxed);
             }
 
-            let (cmd, replayed, submit_seq) = {
-                let mut ctx_guard = self.replay_ctx.lock();
-                let ctx = ctx_guard.as_mut().ok_or_else(|| {
-                    BridgeError::DeviceLost("ReplayContext already torn down".into())
-                })?;
-                let cmd = qpool.acquire_cmd(&self.device)?;
+            let cmd = qpool.acquire_cmd(&self.device)?;
+            let begin_ci = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cmd` was freshly allocated or reset after GPU retirement.
+            if let Err(r) = unsafe { self.device.raw().begin_command_buffer(cmd, &begin_ci) } {
+                qpool.free_cmds.push(cmd);
+                return Err(map_vk_err("vkBeginCommandBuffer", r));
+            }
+            if role == QueueRole::Direct {
+                // SAFETY: `cmd` is recording on the graphics-capable `Direct` queue family.
+                unsafe { emit_initial_dynamic_state_defaults(&self.device, cmd) };
+            }
 
-                let begin_ci = vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-                // SAFETY: `cmd` was freshly allocated or reset after GPU retirement.
-                if let Err(r) = unsafe { self.device.raw().begin_command_buffer(cmd, &begin_ci) } {
-                    qpool.free_cmds.push(cmd);
-                    return Err(map_vk_err("vkBeginCommandBuffer", r));
-                }
-                if role == QueueRole::Direct {
-                    // SAFETY: `cmd` is recording on the graphics-capable `Direct` queue family.
-                    unsafe { emit_initial_dynamic_state_defaults(&self.device, cmd) };
-                }
-
-                // Hold `self.resources.write()` across BOTH replay AND `global_submit_seq` bump so
-                // concurrent `on_destroy_resource(id)` never observes a stale `seq < submit_seq`.
-                let (replay_res, submit_seq) = {
-                    let mut resources = self.resources.write();
-                    // SAFETY: `cmd` is recording on `role`'s queue family outside any render pass.
-                    let res = unsafe {
-                        qpool.recorder.replay_segment_into_raw_cmd(
-                            ctx,
-                            cmd,
-                            role,
-                            &mut resources,
-                            &list,
-                            seg,
-                        )
-                    };
-                    let seq = self.global_submit_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    (res, seq)
+            qpool.layout_overlay.clear();
+            let qpool_ref = &mut *qpool;
+            // Hold shared `self.resources.read()` across BOTH concurrent replay AND
+            // `global_submit_seq` bump so `on_destroy_resource(id)` (`resources.write()`)
+            // cannot observe a stale `seq < submit_seq`.
+            let (replay_res, submit_seq) = {
+                let resources = self.resources.read();
+                // SAFETY: `cmd` is recording on `role`'s queue family outside any render pass.
+                let res = unsafe {
+                    qpool_ref.recorder.replay_segment_shared(
+                        &pipelines,
+                        qpool_ref.tail_ubo_ring.as_mut(),
+                        cmd,
+                        role,
+                        &resources,
+                        &mut qpool_ref.layout_overlay,
+                        &list,
+                        seg,
+                    )
                 };
-                let replayed = match replay_res {
-                    Ok(r) => r,
-                    Err(err) => {
-                        qpool.reset_and_return_unsubmitted(&self.device, cmd);
-                        return Err(BridgeError::Replay(err));
-                    }
-                };
-                // SAFETY: Matching `begin_command_buffer` succeeded and replay closed all passes.
-                if let Err(res) = unsafe { self.device.raw().end_command_buffer(cmd) } {
-                    qpool.reset_and_return_unsubmitted(&self.device, cmd);
-                    return Err(map_vk_err("vkEndCommandBuffer", res));
-                }
-                (cmd, replayed, submit_seq)
+                let seq = self.global_submit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                (res, seq)
             };
+            let replayed = match replay_res {
+                Ok(r) => r,
+                Err(err) => {
+                    qpool.layout_overlay.clear();
+                    qpool.reset_and_return_unsubmitted(&self.device, cmd);
+                    return Err(BridgeError::Replay(err));
+                }
+            };
+            // SAFETY: Matching `begin_command_buffer` succeeded and replay closed all passes.
+            if let Err(res) = unsafe { self.device.raw().end_command_buffer(cmd) } {
+                qpool.layout_overlay.clear();
+                qpool.reset_and_return_unsubmitted(&self.device, cmd);
+                return Err(map_vk_err("vkEndCommandBuffer", res));
+            }
+            if !qpool.layout_overlay.is_empty() {
+                let mut res = self.resources.write();
+                qpool.layout_overlay.apply_to(&mut res);
+            }
 
             let replay_stats = replayed.stats;
             qpool.in_flight.push_back(InFlightBatch {
@@ -690,12 +719,14 @@ impl LiveVulkanSubmitter {
     /// Reclaims all retired command buffers, `ScratchBatch`es, and deferred-dropped resources
     /// across all 5 queue roles.
     pub fn reclaim_retired(&self) -> Result<usize, BridgeError> {
+        // Snapshot `global_submit_seq` BEFORE scanning `queue_pools` so a submission allocated
+        // after a pool is scanned can never have its resources prematurely reclaimed.
+        let ceiling = self.global_submit_seq.load(Ordering::Acquire);
         let mut total = 0usize;
         let mut oldest_active: Option<u64> = None;
         for slot in &self.queue_pools {
             let mut qpool = slot.lock();
-            let n = qpool.reclaim_retired(&self.scheduler)?;
-            total += n;
+            total += qpool.reclaim_retired(&self.scheduler)?;
             if let Some(seq) = qpool.oldest_in_flight_seq() {
                 oldest_active = Some(oldest_active.map_or(seq, |cur| cur.min(seq)));
             }
@@ -705,8 +736,8 @@ impl LiveVulkanSubmitter {
                 .fetch_add(total as u64, Ordering::Relaxed);
         }
         let safe_present_epoch = self.poll_present_retire_epoch();
-        // Reclaim deferred-dropped buffers/textures strictly after all submissions <= retire_seq retired.
-        let safe_before = oldest_active.unwrap_or(u64::MAX);
+        let cap = ceiling.saturating_add(1);
+        let safe_before = oldest_active.map_or(cap, |o| o.min(cap));
         {
             let mut bufs = self.retired_buffers.lock();
             while let Some(&(seq, _)) = bufs.front() {
@@ -740,7 +771,7 @@ impl LiveVulkanSubmitter {
         for slot in &self.queue_pools {
             slot.lock().destroy(&self.device);
         }
-        self.replay_ctx.lock().take();
+        self.replay_pipelines.write().take();
         self.present_retire.lock().clear();
         self.owned_textures.write().clear();
         self.owned_buffers.write().clear();

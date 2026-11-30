@@ -323,6 +323,204 @@ impl ImageLayoutTracker {
     }
 }
 
+/// Per-queue mutable image-layout overlay recorded while holding only a shared
+/// `&ReplayResourceTable` read lock, then merged cleanly into [`ReplayResourceTable::layouts`]
+/// at the submit boundary.
+#[derive(Clone, Debug, Default)]
+pub struct ImageLayoutOverlay {
+    overrides: FxHashMap<LayoutKey, (vk::Image, vk::ImageLayout)>,
+    separate_ds: bool,
+}
+
+impl ImageLayoutOverlay {
+    /// Creates an empty overlay matching `separate_ds`.
+    pub fn new(separate_ds: bool) -> Self {
+        Self {
+            overrides: FxHashMap::default(),
+            separate_ds,
+        }
+    }
+
+    /// Returns `true` if no layout transitions were recorded in this overlay.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.overrides.is_empty()
+    }
+
+    /// Clears recorded layout overrides while retaining allocated map capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.overrides.clear();
+    }
+
+    /// Merges all recorded layout transitions into `table.layouts` strictly for images whose
+    /// live `VkImage` handle still matches the handle recorded under that `ResourceId` (preventing
+    /// a stale overlay from clobbering a destroyed-and-recreated image's `UNDEFINED` layout), then
+    /// clears this overlay.
+    pub fn apply_to(&mut self, table: &mut ReplayResourceTable) {
+        for (key, (recorded_img, layout)) in self.overrides.drain() {
+            if table
+                .images
+                .get(&key.resource)
+                .is_some_and(|b| b.image == recorded_img)
+            {
+                table.layouts.layouts.insert(key, layout);
+            }
+        }
+    }
+}
+
+/// Mutable image-layout accessor used during command-buffer replay, supporting either direct
+/// mutation of [`ImageLayoutTracker`] or a per-queue [`ImageLayoutOverlay`] layered over a
+/// shared `&ReplayResourceTable` read lock.
+pub enum LayoutAccess<'a> {
+    /// Direct mutable access to a [`ImageLayoutTracker`] (legacy single-threaded replay path).
+    Direct(&'a mut ImageLayoutTracker),
+    /// Per-queue overlay layered over a shared read-locked [`ReplayResourceTable`].
+    Overlay {
+        base: &'a ReplayResourceTable,
+        overlay: &'a mut ImageLayoutOverlay,
+    },
+}
+
+impl LayoutAccess<'_> {
+    #[inline]
+    pub fn separate_depth_stencil(&self) -> bool {
+        match self {
+            Self::Direct(t) => t.separate_depth_stencil(),
+            Self::Overlay { base, .. } => base.layouts.separate_depth_stencil(),
+        }
+    }
+
+    #[inline]
+    pub fn get(
+        &self,
+        resource: ResourceId,
+        mip: u32,
+        layer: u32,
+        aspect: vk::ImageAspectFlags,
+    ) -> vk::ImageLayout {
+        match self {
+            Self::Direct(t) => t.get(resource, mip, layer, aspect),
+            Self::Overlay { base, overlay } => {
+                let stencil_plane = base.layouts.separate_depth_stencil()
+                    && aspect == vk::ImageAspectFlags::STENCIL;
+                let key = LayoutKey {
+                    resource,
+                    mip,
+                    layer,
+                    stencil_plane,
+                };
+                overlay
+                    .overrides
+                    .get(&key)
+                    .map(|&(_, layout)| layout)
+                    .unwrap_or_else(|| base.layouts.get(resource, mip, layer, aspect))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set(
+        &mut self,
+        resource: ResourceId,
+        mip: u32,
+        layer: u32,
+        aspect: vk::ImageAspectFlags,
+        layout: vk::ImageLayout,
+    ) {
+        match self {
+            Self::Direct(t) => t.set(resource, mip, layer, aspect, layout),
+            Self::Overlay { base, overlay } => {
+                let recorded_img = base.image(resource).map_or(vk::Image::null(), |b| b.image);
+                let separate_ds = base.layouts.separate_depth_stencil();
+                overlay.separate_ds = separate_ds;
+                if separate_ds
+                    && aspect.contains(vk::ImageAspectFlags::DEPTH)
+                    && aspect.contains(vk::ImageAspectFlags::STENCIL)
+                {
+                    overlay.overrides.insert(
+                        LayoutKey {
+                            resource,
+                            mip,
+                            layer,
+                            stencil_plane: false,
+                        },
+                        (recorded_img, layout),
+                    );
+                    overlay.overrides.insert(
+                        LayoutKey {
+                            resource,
+                            mip,
+                            layer,
+                            stencil_plane: true,
+                        },
+                        (recorded_img, layout),
+                    );
+                } else {
+                    let stencil_plane = separate_ds && aspect == vk::ImageAspectFlags::STENCIL;
+                    overlay.overrides.insert(
+                        LayoutKey {
+                            resource,
+                            mip,
+                            layer,
+                            stencil_plane,
+                        },
+                        (recorded_img, layout),
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_range(
+        &mut self,
+        resource: ResourceId,
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+        aspect: vk::ImageAspectFlags,
+        layout: vk::ImageLayout,
+    ) {
+        for layer in base_layer..base_layer.saturating_add(layer_count) {
+            for mip in base_mip..base_mip.saturating_add(mip_count) {
+                self.set(resource, mip, layer, aspect, layout);
+            }
+        }
+    }
+
+    pub fn mark_discarded(
+        &mut self,
+        resource: ResourceId,
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+        aspect: vk::ImageAspectFlags,
+    ) {
+        self.set_range(
+            resource,
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+            aspect,
+            vk::ImageLayout::UNDEFINED,
+        );
+    }
+
+    #[inline]
+    pub fn depth_stencil_planes_match(&self, resource: ResourceId, mip: u32, layer: u32) -> bool {
+        if !self.separate_depth_stencil() {
+            return true;
+        }
+        self.get(resource, mip, layer, vk::ImageAspectFlags::DEPTH)
+            == self.get(resource, mip, layer, vk::ImageAspectFlags::STENCIL)
+    }
+}
+
 /// Unified table mapping D3D12-X IDs and guest GPU VAs to live Vulkan objects during replay.
 #[derive(Default)]
 pub struct ReplayResourceTable {
@@ -539,5 +737,46 @@ impl ReplayResourceTable {
             return self.heap_base.checked_add(va.0);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn layout_overlay_ignores_recreated_image_under_same_resource_id() {
+        let id = ResourceId(42);
+        let mk = |raw| ReplayImageBinding {
+            image: vk::Image::from_raw(raw),
+            format: vk::Format::R8G8B8A8_UNORM,
+            dxgi_format: 28,
+            aspects: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            is_volume: false,
+            simultaneous_access: false,
+            sampled_in_general: false,
+            presentable: false,
+        };
+        let mut table = ReplayResourceTable::new(false);
+        table.insert_image(id, mk(0x1001), vk::ImageLayout::UNDEFINED);
+        let mut overlay = ImageLayoutOverlay::new(false);
+        {
+            let mut acc = LayoutAccess::Overlay { base: &table, overlay: &mut overlay };
+            acc.set(id, 0, 0, vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            assert_eq!(acc.get(id, 0, 0, vk::ImageAspectFlags::COLOR), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        }
+        table.remove_resource(id);
+        table.insert_image(id, mk(0x2002), vk::ImageLayout::UNDEFINED);
+        overlay.apply_to(&mut table);
+        assert_eq!(
+            table.layouts.get(id, 0, 0, vk::ImageAspectFlags::COLOR),
+            vk::ImageLayout::UNDEFINED,
+            "stale overlay from destroyed VkImage must not clobber recreated image layout"
+        );
     }
 }

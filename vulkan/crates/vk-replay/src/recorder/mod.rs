@@ -3,7 +3,9 @@
 mod commands;
 mod draws;
 
+use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 use smallvec::SmallVec;
@@ -22,7 +24,7 @@ use crate::gpu_alloc::{
 use crate::indirect::IndirectClampEngine;
 use crate::predication::{ActivePredication, PredicateEngine};
 use crate::rendering::{RenderingScope, RenderingScopeStats};
-use crate::resources::ReplayResourceTable;
+use crate::resources::{ImageLayoutOverlay, LayoutAccess, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 use crate::state::{ReplayStateCache, StateCacheStats};
 use crate::sync::{RecordedWriteValue, WriteValueEngine};
@@ -80,14 +82,15 @@ impl ReplayedSegment {
     }
 }
 
-/// Shared device-level replay subsystem container owning all internal Vulkan compute pipelines,
-/// timeline-recycled scratch pools, timestamp readback ring, optional `TailUboRing`, and
-/// [`BreadcrumbTracker`].
-pub struct ReplayContext {
+/// Immutable, lock-free shared (`Send + Sync`) device-level replay pipelines and subsystems.
+///
+/// Shared via `Arc<ReplayPipelines>` across all per-queue command recorders (`Direct`,
+/// `AsyncCompute`, `AsyncCopy`, `Upload`, `SparseBind`) so concurrent multi-queue command-buffer
+/// recording never serializes on internal pipelines, scratch pools, or breadcrumbs.
+pub struct ReplayPipelines {
     device: Arc<VulkanDevice>,
     layout_tier: PipelineLayoutTier,
     scratch_pool: Arc<DeviceScratchPool>,
-    pub(super) tail_ubo_ring: Option<TailUboRing>,
     pub xdxr: XdxrBuilder,
     pub indirect: IndirectClampEngine,
     pub quad_expander: QuadIndexExpander,
@@ -96,38 +99,15 @@ pub struct ReplayContext {
     pub clears_queries: ClearQueryEngine,
     pub write_value: WriteValueEngine,
     pub breadcrumbs: BreadcrumbTracker,
-    pub(super) copy_clip: bool,
+    pub(super) copy_clip: AtomicBool,
 }
 
-impl ReplayContext {
-    /// Initializes all 7 Xbox GPU replay subsystems on `device` for `layout_tier`.
-    ///
-    /// Pass `unified_layout` when using [`PipelineLayoutTier::TailUbo128`] so the Set 1 Binding 0
-    /// dynamic [`TailUboRing`] is allocated automatically.
+impl ReplayPipelines {
+    /// Initializes all 7 immutable Xbox GPU replay subsystems on `device` for `layout_tier`.
     pub fn new(
         device: Arc<VulkanDevice>,
         layout_tier: PipelineLayoutTier,
-        unified_layout: Option<&UnifiedPipelineLayout>,
     ) -> Result<Self, ReplayError> {
-        let tail_ubo_ring = match (layout_tier, unified_layout) {
-            (PipelineLayoutTier::TailUbo128 { tail_ubo_stride }, Some(ul)) => {
-                if let Some(set1_layout) = ul.set1_tail_ubo_layout() {
-                    // SAFETY: `set1_layout` comes from `UnifiedPipelineLayout` created on `device`.
-                    Some(unsafe {
-                        TailUboRing::new(
-                            Arc::clone(&device),
-                            set1_layout,
-                            tail_ubo_stride,
-                            DEFAULT_TAIL_UBO_SLOTS,
-                        )?
-                    })
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
         let scratch_pool = Arc::new(DeviceScratchPool::new(
             Arc::clone(&device),
             DEFAULT_SCRATCH_CHUNK_BYTES,
@@ -145,7 +125,6 @@ impl ReplayContext {
             device,
             layout_tier,
             scratch_pool,
-            tail_ubo_ring,
             xdxr,
             indirect,
             quad_expander,
@@ -154,8 +133,34 @@ impl ReplayContext {
             clears_queries,
             write_value,
             breadcrumbs,
-            copy_clip: copy_clip_enabled(),
+            copy_clip: AtomicBool::new(copy_clip_enabled()),
         })
+    }
+
+    /// Allocates an independent per-queue Set 1 [`TailUboRing`] when `layout_tier` is
+    /// [`PipelineLayoutTier::TailUbo128`] and `unified_layout` provides the Set 1 layout.
+    pub fn create_tail_ubo_ring(
+        &self,
+        unified_layout: Option<&UnifiedPipelineLayout>,
+    ) -> Result<Option<TailUboRing>, ReplayError> {
+        match (self.layout_tier, unified_layout) {
+            (PipelineLayoutTier::TailUbo128 { tail_ubo_stride }, Some(ul)) => {
+                if let Some(set1_layout) = ul.set1_tail_ubo_layout() {
+                    // SAFETY: `set1_layout` comes from `UnifiedPipelineLayout` created on `self.device`.
+                    Ok(Some(unsafe {
+                        TailUboRing::new(
+                            Arc::clone(&self.device),
+                            set1_layout,
+                            tail_ubo_stride,
+                            DEFAULT_TAIL_UBO_SLOTS,
+                        )?
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     #[inline]
@@ -175,12 +180,53 @@ impl ReplayContext {
 
     #[inline]
     pub fn copy_clip_enabled(&self) -> bool {
-        self.copy_clip
+        self.copy_clip.load(Ordering::Relaxed)
     }
 
     #[inline]
-    pub fn set_copy_clip_enabled(&mut self, enabled: bool) {
-        self.copy_clip = enabled;
+    pub fn set_copy_clip_enabled(&self, enabled: bool) {
+        self.copy_clip.store(enabled, Ordering::Relaxed);
+    }
+}
+
+/// Convenience single-owner replay context bundling [`Arc<ReplayPipelines>`] with a single
+/// mutable Set 1 [`TailUboRing`].
+pub struct ReplayContext {
+    pipelines: Arc<ReplayPipelines>,
+    pub(super) tail_ubo_ring: Option<TailUboRing>,
+}
+
+impl Deref for ReplayContext {
+    type Target = ReplayPipelines;
+
+    #[inline]
+    fn deref(&self) -> &ReplayPipelines {
+        &self.pipelines
+    }
+}
+
+impl ReplayContext {
+    /// Initializes all 7 Xbox GPU replay subsystems on `device` for `layout_tier`.
+    ///
+    /// Pass `unified_layout` when using [`PipelineLayoutTier::TailUbo128`] so the Set 1 Binding 0
+    /// dynamic [`TailUboRing`] is allocated automatically.
+    pub fn new(
+        device: Arc<VulkanDevice>,
+        layout_tier: PipelineLayoutTier,
+        unified_layout: Option<&UnifiedPipelineLayout>,
+    ) -> Result<Self, ReplayError> {
+        let pipelines = Arc::new(ReplayPipelines::new(device, layout_tier)?);
+        let tail_ubo_ring = pipelines.create_tail_ubo_ring(unified_layout)?;
+        Ok(Self {
+            pipelines,
+            tail_ubo_ring,
+        })
+    }
+
+    /// Returns the underlying shared immutable [`ReplayPipelines`].
+    #[inline]
+    pub fn pipelines(&self) -> &Arc<ReplayPipelines> {
+        &self.pipelines
     }
 
     #[inline]
@@ -242,6 +288,44 @@ impl ReplayRecorder {
         &self.scratch
     }
 
+    /// Replays all commands in `segment` of `list` into `cmd` while holding only a shared
+    /// `&ReplayResourceTable` read lock and immutable `&ReplayPipelines`, recording any image
+    /// layout transitions into the caller's per-queue [`ImageLayoutOverlay`].
+    ///
+    /// # Safety
+    /// `cmd` must be a valid primary `VkCommandBuffer` in the recording state (`vkBeginCommandBuffer`
+    /// already called) on a queue compatible with `queue_role`, outside any render pass instance.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn replay_segment_shared(
+        &mut self,
+        pipelines: &ReplayPipelines,
+        tail_ubo_ring: Option<&mut TailUboRing>,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        resources: &ReplayResourceTable,
+        layout_overlay: &mut ImageLayoutOverlay,
+        list: &RecordedCommandList,
+        segment: &Segment,
+    ) -> Result<ReplayedSegment, ReplayError> {
+        let mut layouts = LayoutAccess::Overlay {
+            base: resources,
+            overlay: layout_overlay,
+        };
+        // SAFETY: Caller upholds `cmd` recording contract.
+        unsafe {
+            self.replay_segment_inner(
+                pipelines,
+                tail_ubo_ring,
+                cmd,
+                queue_role,
+                resources,
+                &mut layouts,
+                list,
+                segment,
+            )
+        }
+    }
+
     /// Replays all commands in `segment` of `list` into `cmd`, restoring any `segment.entry_state`
     /// snapshot before executing segment commands and cleanly suspending dynamic rendering and
     /// conditional rendering before returning.
@@ -255,6 +339,40 @@ impl ReplayRecorder {
         cmd: vk::CommandBuffer,
         queue_role: QueueRole,
         resources: &mut ReplayResourceTable,
+        list: &RecordedCommandList,
+        segment: &Segment,
+    ) -> Result<ReplayedSegment, ReplayError> {
+        // Move `resources.layouts` out temporarily so `resources` can be borrowed immutably
+        // while `layouts` is mutated directly with zero heap allocation, then restore it before
+        // returning on both `Ok` and `Err`.
+        let mut direct_layouts = std::mem::take(&mut resources.layouts);
+        let mut layouts = LayoutAccess::Direct(&mut direct_layouts);
+        // SAFETY: Caller upholds `cmd` recording contract.
+        let res = unsafe {
+            self.replay_segment_inner(
+                &ctx.pipelines,
+                ctx.tail_ubo_ring.as_mut(),
+                cmd,
+                queue_role,
+                resources,
+                &mut layouts,
+                list,
+                segment,
+            )
+        };
+        resources.layouts = direct_layouts;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn replay_segment_inner(
+        &mut self,
+        ctx: &ReplayPipelines,
+        mut tail_ubo_ring: Option<&mut TailUboRing>,
+        cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         list: &RecordedCommandList,
         segment: &Segment,
     ) -> Result<ReplayedSegment, ReplayError> {
@@ -304,11 +422,13 @@ impl ReplayRecorder {
             let step_res = unsafe {
                 self.replay_one_command(
                     ctx,
+                    tail_ubo_ring.as_deref_mut(),
                     cmd,
                     queue_role,
                     list_gen,
                     cmd_index,
                     resources,
+                    layouts,
                     arena,
                     cmd_ir,
                     &mut scratch_batch,
@@ -369,7 +489,7 @@ impl ReplayRecorder {
 
     unsafe fn close_all_scopes(
         &mut self,
-        ctx: &ReplayContext,
+        ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
     ) {
@@ -384,7 +504,7 @@ impl ReplayRecorder {
 
     pub(super) unsafe fn suspend_for_non_rendering(
         &mut self,
-        ctx: &ReplayContext,
+        ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
         pause_predication: bool,
@@ -398,7 +518,11 @@ impl ReplayRecorder {
         }
     }
 
-    pub(super) unsafe fn ensure_predication_open(&mut self, ctx: &ReplayContext, cmd: vk::CommandBuffer) {
+    pub(super) unsafe fn ensure_predication_open(
+        &mut self,
+        ctx: &ReplayPipelines,
+        cmd: vk::CommandBuffer,
+    ) {
         if let Some(ref mut pred) = self.active_predication {
             // SAFETY: Caller guarantees `cmd` is recording and predication is safe to open here.
             unsafe { ctx.predication.begin_scope(cmd, pred) };
@@ -407,9 +531,9 @@ impl ReplayRecorder {
 
     unsafe fn apply_restore_op(
         &mut self,
-        ctx: &mut ReplayContext,
+        ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
         scratch_batch: &mut ScratchBatch,
         op: RestoreOp<'_>,
     ) -> Result<(), ReplayError> {

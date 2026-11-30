@@ -31,4 +31,5 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+vk-linux-hle = { workspace = true }
 vk-rdna-decode = { workspace = true }

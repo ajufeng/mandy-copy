@@ -1,22 +1,11 @@
 //! [`VulkanRuntimeHost`] & [`RuntimeConfig`]: Top-level owner and coordinator of all
-//! Wave 1–2B Rust Vulkan runtime crates with strict deterministic, leak-free `Drop` teardown.
-//!
-//! Teardown order enforced explicitly in [`Drop`]:
-//! 1. Stop [`PresentWorker`] (`shutdown()`, joining `vk-present-worker` and draining present queue).
-//! 2. Drain & shutdown [`QueueScheduler`] (`shutdown()`, joining physical queue-owner threads,
-//!    calling `device.wait_idle()`, destroying `TimelinePool` & `ZeroPage`).
-//! 3. Drain & drop [`LiveVulkanSubmitter`] and [`BridgeDetileDispatcher`] (`ReplayContext`,
-//!    per-queue `VkCommandPool`s, `GpuDetilePipeline`, owned BDA buffers, render textures, and
-//!    pipeline references).
-//! 4. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and
-//!    [`SurfaceHost`].
-//! 5. Drop `DeviceX` (`ComPtr<DeviceVtable, DeviceXInner>` and its `DeviceState` fence watcher).
-//! 6. Drop [`PipelineSubmitGate`], [`PipelineLibrary`] (`PipelineCompilerPool` + caches), and
-//!    shader providers (`OnlineRustSpirvProvider` / `OfflineSpirvProvider`).
-//! 7. Drop `BindlessDescriptorSet` and `UnifiedPipelineLayout`.
-//! 8. Drop `TextureRegistry`.
-//! 9. Drop `AddressSpace`.
-//! 10. Final `device.wait_idle()`, drop `VulkanDevice`, then drop `VulkanInstance`.
+//! Rust Vulkan runtime crates with strict deterministic, leak-free `Drop` teardown:
+//! 1. `PresentWorker` -> 2. `QueueScheduler` -> 3. `DeviceX` & `FramePacer` ->
+//! 4. `LiveVulkanSubmitter`, `BridgeDescriptorManager`, `BridgePipelineHook`,
+//!    `BridgeDetileDispatcher`, `GpuBcpackHelper` -> 5. `PresentBridge` & `SurfaceHost` ->
+//! 6. `PipelineSubmitGate`, `PipelineLibrary`, shader providers ->
+//! 7. `BindlessDescriptorSet` & `UnifiedPipelineLayout` -> 8. `TextureRegistry` ->
+//! 9. `AddressSpace` -> 10. `VulkanDevice` -> `VulkanInstance`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,7 +44,9 @@ use vk_present::{
 };
 use vk_replay::{ReplayBufferBinding, ReplayImageBinding};
 use vk_scheduler::{QueueScheduler, SchedulerConfig, SchedulerHandle, WaitSet};
-use vk_textures::{FormatSupport, TextureRegistry, dxgi_to_vk};
+use vk_textures::{
+    FormatSupport, GpuBcpackHelper, TextureRegistry, device_supports_gpu_bcpack, dxgi_to_vk,
+};
 
 use crate::bindless_descriptors::BridgeDescriptorManager;
 use crate::compile_gate_adapter::PipelineSubmitGate;
@@ -152,6 +143,7 @@ pub struct VulkanRuntimeHost {
     descriptor_mgr: Option<Arc<BridgeDescriptorManager>>,
     pso_hook: Option<Arc<BridgePipelineHook>>,
     detile_dispatcher: Option<Arc<BridgeDetileDispatcher>>,
+    pub(crate) bcpack_helper: Option<Arc<GpuBcpackHelper>>,
     present_bridge: Option<Arc<PresentBridge>>,
     headless_host: Option<Arc<HeadlessSurfaceHost>>,
     surface_host: Option<Arc<dyn SurfaceHost>>,
@@ -323,6 +315,11 @@ impl VulkanRuntimeHost {
             Arc::clone(&device),
             config.detile_policy,
         )?);
+        let bcpack_helper = if device_supports_gpu_bcpack(&device) {
+            GpuBcpackHelper::new(Arc::clone(&device)).ok().map(Arc::new)
+        } else {
+            None
+        };
 
         // Presentation: 3-slot ComposeRing + PresentComposer + FramePacer + PresentWorker.
         let initial_ext = SurfaceExtent::new(
@@ -421,6 +418,7 @@ impl VulkanRuntimeHost {
             descriptor_mgr: Some(descriptor_mgr),
             pso_hook: Some(pso_hook),
             detile_dispatcher: Some(detile_dispatcher),
+            bcpack_helper,
             present_bridge: Some(present_bridge),
             headless_host,
             surface_host: Some(surface_host),
@@ -766,6 +764,7 @@ impl Drop for VulkanRuntimeHost {
             drop(sub);
         }
         drop(self.detile_dispatcher.take());
+        drop(self.bcpack_helper.take());
         // 5. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and surface.
         drop(self.present_bridge.take());
         drop(self.headless_host.take());

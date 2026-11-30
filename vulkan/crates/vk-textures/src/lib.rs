@@ -10,6 +10,10 @@
 #![deny(unused_must_use)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod bcpack_gpu;
+pub mod bcpack_gpu_spv;
+mod bcpack_stream;
+mod bcpack_tables;
 pub mod error;
 pub mod format;
 pub mod gpu_detile;
@@ -22,6 +26,14 @@ pub mod streaming;
 pub mod upload;
 pub mod views;
 
+pub use bcpack_gpu::{
+    BCPACK_TABLES_SIZE, BcPackFormat, DEFAULT_MIN_GPU_BCPACK_BLOCKS, GpuBcpackHelper,
+    GpuBcpackMetrics, GpuBcpackOutcome, GpuBcpackPipeline, GpuBcpackPushConstants,
+    MAX_GPU_BCPACK_BLOCKS, device_supports_gpu_bcpack,
+};
+pub use bcpack_gpu_spv::{
+    GPU_BCPACK_PUSH_CONSTANT_BYTES, GPU_BCPACK_SPIRV, GPU_BCPACK_WORKGROUP_SIZE_X,
+};
 pub use error::TextureError;
 pub use format::{
     DecodedTsharp, DxgiFormatInfo, FormatSupport, Gfx10ImageType, TSHARP_INDEX_DWORD,

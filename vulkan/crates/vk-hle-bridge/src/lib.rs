@@ -10,6 +10,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod aot_warmer;
+pub mod bcpack_bridge;
 pub mod bindless_descriptors;
 pub mod compile_gate_adapter;
 pub mod detile_bridge;

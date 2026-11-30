@@ -31,6 +31,62 @@ pub type DStorageQueueVtable = RawVtable<14>;
 /// COM object for `IDStorageQueueX`.
 pub type DStorageQueueXObject = ComObject<DStorageQueueVtable, DStorageQueueInner>;
 
+/// Minimum BC block count above which a registered [`GpuBcpackHook`] is invoked before falling
+/// back to parallel CPU `bcpack` decoding.
+pub const GPU_BCPACK_MIN_BLOCKS: usize = 64;
+
+/// Per-`HleHostState` GPU Async-Compute BCPack decompression hook.
+///
+/// Arguments: `(bc_mode, compressed_src, destination_out)`.
+/// - Return `Some(Ok(()))` when GPU Async-Compute decompressed the full stream into `destination_out`.
+/// - Return `Some(Err(hr))` to propagate a fatal decompression error without CPU retry.
+/// - Return `None` to fall back cleanly to parallel CPU `bcpack` decompression.
+pub type GpuBcpackHook =
+    Arc<dyn Fn(u8, &[u8], &mut [u8]) -> Option<Result<(), HResult>> + Send + Sync>;
+
+static GPU_BCPACK_HOOKS: Mutex<Vec<(Weak<HleHostState>, GpuBcpackHook)>> = Mutex::new(Vec::new());
+
+/// Registers a GPU Async-Compute BCPack decompression hook scoped strictly to `host`
+/// (tracked via `Weak<HleHostState>` with dead-host pruning so dropped hosts never leak or
+/// alias across concurrent tests/runtimes).
+pub fn register_gpu_bcpack_hook(host: &Arc<HleHostState>, hook: GpuBcpackHook) {
+    let target = Arc::downgrade(host);
+    let mut table = GPU_BCPACK_HOOKS.lock();
+    table.retain(|(w, _)| w.strong_count() > 0 && !w.ptr_eq(&target));
+    table.push((target, hook));
+}
+
+/// Unregisters any GPU Async-Compute BCPack hook previously bound to `host` (pruning dead hosts).
+/// Returns `true` if a live hook was removed.
+pub fn unregister_gpu_bcpack_hook(host: &Arc<HleHostState>) -> bool {
+    let target = Arc::downgrade(host);
+    let mut table = GPU_BCPACK_HOOKS.lock();
+    let mut removed = false;
+    table.retain(|(w, _)| {
+        if w.strong_count() == 0 {
+            return false;
+        }
+        if w.ptr_eq(&target) {
+            removed = true;
+            return false;
+        }
+        true
+    });
+    removed
+}
+
+pub(crate) fn lookup_gpu_bcpack_hook(host: &Weak<HleHostState>) -> Option<GpuBcpackHook> {
+    if host.strong_count() == 0 {
+        return None;
+    }
+    let mut table = GPU_BCPACK_HOOKS.lock();
+    table.retain(|(w, _)| w.strong_count() > 0);
+    table
+        .iter()
+        .find(|(w, _)| w.ptr_eq(host))
+        .map(|(_, hook)| Arc::clone(hook))
+}
+
 struct QueueDescStored {
     source_type: u64,
     capacity: u16,
@@ -247,7 +303,17 @@ impl QueueShared {
                         };
                         execute_extended_request(host.as_ref(), &ext, self.desc.source_type)
                     } else {
-                        execute_request(&req, self.desc.source_type, &mut scratch)
+                        let gpu_hook = if req.options.bcpack_mode() != DSTORAGE_BCPACK_MODE_NONE {
+                            lookup_gpu_bcpack_hook(&self.host)
+                        } else {
+                            None
+                        };
+                        execute_request(
+                            &req,
+                            self.desc.source_type,
+                            &mut scratch,
+                            gpu_hook.as_ref(),
+                        )
                     };
                     scratch.trim_oversized();
                     if hr != S_OK {

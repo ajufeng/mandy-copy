@@ -127,7 +127,7 @@ impl ClearQueryEngine {
     /// # Safety
     /// `cmd` must be recording.
     pub unsafe fn record_begin_query(
-        &mut self,
+        &self,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
         rendering: &mut RenderingScope,
@@ -143,9 +143,13 @@ impl ClearQueryEngine {
             .ok_or(ReplayError::MissingQueryHeap(heap))?;
         let raw = self.device.raw();
         let key = (heap, index);
-        let was_dirty = self.dirty_queries.contains(&key);
-        let needs_reset = was_dirty
-            || (!self.device.caps().host_query_reset && !self.initialized_queries.contains(&key));
+        let (was_dirty, needs_reset) = {
+            let track = self.query_tracking.lock();
+            let dirty = track.dirty.contains(&key);
+            let reset =
+                dirty || (!self.device.caps().host_query_reset && !track.initialized.contains(&key));
+            (dirty, reset)
+        };
         if needs_reset || !rendering.is_active() {
             if rendering.is_active() {
                 // `VUID-vkCmdResetQueryPool-renderpass`: resetting a dirty query slot must occur
@@ -166,12 +170,13 @@ impl ClearQueryEngine {
             }
             // SAFETY: Resetting a query slot is legal outside dynamic rendering.
             unsafe { raw.cmd_reset_query_pool(cmd, qp.pool, index, 1) };
-            self.dirty_queries.remove(&key);
-            self.initialized_queries.insert(key);
+            let mut track = self.query_tracking.lock();
+            track.dirty.remove(&key);
+            track.initialized.insert(key);
         }
         // SAFETY: `qp.pool` is live, reset, and `index < qp.count`.
         unsafe { raw.cmd_begin_query(cmd, qp.pool, index, vk::QueryControlFlags::empty()) };
-        self.dirty_queries.insert(key);
+        self.query_tracking.lock().dirty.insert(key);
         let q = ActiveQuery { heap, kind, index };
         if rendering.is_active() {
             rendering.track_query_begin(q);
@@ -186,7 +191,7 @@ impl ClearQueryEngine {
     /// # Safety
     /// `cmd` must be recording.
     pub unsafe fn record_end_query(
-        &mut self,
+        &self,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
         rendering: &mut RenderingScope,
@@ -200,10 +205,13 @@ impl ClearQueryEngine {
         let raw = self.device.raw();
         if kind == QueryKind::Timestamp {
             let key = (heap, index);
-            let was_dirty = self.dirty_queries.contains(&key);
-            let needs_reset = was_dirty
-                || (!self.device.caps().host_query_reset
-                    && !self.initialized_queries.contains(&key));
+            let (was_dirty, needs_reset) = {
+                let track = self.query_tracking.lock();
+                let dirty = track.dirty.contains(&key);
+                let reset = dirty
+                    || (!self.device.caps().host_query_reset && !track.initialized.contains(&key));
+                (dirty, reset)
+            };
             if needs_reset || !rendering.is_active() {
                 if rendering.is_active() {
                     // SAFETY: Caller guarantees `cmd` is recording.
@@ -221,8 +229,9 @@ impl ClearQueryEngine {
                 }
                 // SAFETY: Outside dynamic rendering.
                 unsafe { raw.cmd_reset_query_pool(cmd, qp.pool, index, 1) };
-                self.dirty_queries.remove(&key);
-                self.initialized_queries.insert(key);
+                let mut track = self.query_tracking.lock();
+                track.dirty.remove(&key);
+                track.initialized.insert(key);
             }
             // SAFETY: `vkCmdWriteTimestamp2` is valid both inside and outside dynamic rendering.
             unsafe {
@@ -233,7 +242,7 @@ impl ClearQueryEngine {
                     index,
                 );
             }
-            self.dirty_queries.insert(key);
+            self.query_tracking.lock().dirty.insert(key);
             return Ok(());
         }
         let q = ActiveQuery { heap, kind, index };
@@ -270,7 +279,7 @@ impl ClearQueryEngine {
     /// # Safety
     /// `cmd` must be recording **outside** dynamic rendering.
     pub unsafe fn record_resolve_query_data(
-        &mut self,
+        &self,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
         scratch_batch: &mut ScratchBatch,

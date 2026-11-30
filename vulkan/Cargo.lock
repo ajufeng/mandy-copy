@@ -464,6 +464,7 @@ dependencies = [
  "vk-backend",
  "vk-cmd-ir",
  "vk-d3d12x",
+ "vk-linux-hle",
  "vk-memory",
  "vk-os-pal",
  "vk-pipelines",
@@ -513,6 +514,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
+ "libc",
  "parking_lot",
  "rustc-hash",
  "smallvec",

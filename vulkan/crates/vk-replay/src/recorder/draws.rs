@@ -8,21 +8,23 @@ use vk_cmd_ir::{
 
 use crate::breadcrumbs::BreadcrumbKind;
 use crate::error::ReplayError;
-use crate::gpu_alloc::{ScratchBatch, ScratchSlice};
-use crate::resources::ReplayResourceTable;
+use crate::gpu_alloc::{ScratchBatch, ScratchSlice, TailUboRing};
+use crate::resources::{LayoutAccess, ReplayResourceTable};
 
-use super::{ReplayContext, ReplayRecorder, ReplayStats};
+use super::{ReplayPipelines, ReplayRecorder, ReplayStats};
 
 impl ReplayRecorder {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn replay_draw(
         &mut self,
-        ctx: &mut ReplayContext,
+        ctx: &ReplayPipelines,
+        tail_ubo_ring: Option<&mut TailUboRing>,
         cmd: vk::CommandBuffer,
         queue_role: QueueRole,
         list_gen: u64,
         cmd_index: u32,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         scratch_batch: &mut ScratchBatch,
         vertex_count: u32,
         instance_count: u32,
@@ -104,7 +106,7 @@ impl ReplayRecorder {
                 // SAFETY: `cmd` is recording.
                 unsafe {
                     self.rendering
-                        .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                        .ensure_active(&ctx.device, cmd, resources, layouts, &mut self.scratch)?;
                 }
                 if self.rendering.is_active() {
                     // SAFETY: Inside dynamic rendering if predication wasn't opened yet.
@@ -135,7 +137,7 @@ impl ReplayRecorder {
                         cmd,
                         resources,
                         &mut self.scratch,
-                        ctx.tail_ubo_ring.as_mut(),
+                        tail_ubo_ring,
                         has_rect_gs,
                         if is_quad || is_rect {
                             Some(vk::PrimitiveTopology::TRIANGLE_LIST)
@@ -224,12 +226,14 @@ impl ReplayRecorder {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn replay_draw_indexed(
         &mut self,
-        ctx: &mut ReplayContext,
+        ctx: &ReplayPipelines,
+        tail_ubo_ring: Option<&mut TailUboRing>,
         cmd: vk::CommandBuffer,
         queue_role: QueueRole,
         list_gen: u64,
         cmd_index: u32,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         scratch_batch: &mut ScratchBatch,
         index_count: u32,
         instance_count: u32,
@@ -293,7 +297,7 @@ impl ReplayRecorder {
                 // SAFETY: `cmd` is recording.
                 unsafe {
                     self.rendering
-                        .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                        .ensure_active(&ctx.device, cmd, resources, layouts, &mut self.scratch)?;
                 }
                 if self.rendering.is_active() {
                     // SAFETY: Inside dynamic rendering.
@@ -323,7 +327,7 @@ impl ReplayRecorder {
                         cmd,
                         resources,
                         &mut self.scratch,
-                        ctx.tail_ubo_ring.as_mut(),
+                        tail_ubo_ring,
                         has_rect_gs,
                         if is_quad || is_rect {
                             Some(vk::PrimitiveTopology::TRIANGLE_LIST)
@@ -379,12 +383,14 @@ impl ReplayRecorder {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn replay_execute_indirect(
         &mut self,
-        ctx: &mut ReplayContext,
+        ctx: &ReplayPipelines,
+        tail_ubo_ring: Option<&mut TailUboRing>,
         cmd: vk::CommandBuffer,
         queue_role: QueueRole,
         list_gen: u64,
         cmd_index: u32,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         desc: &ExecuteIndirectDesc,
         root_args: &[IndirectRootArg],
         scratch_batch: &mut ScratchBatch,
@@ -448,7 +454,7 @@ impl ReplayRecorder {
                     cmd,
                     resources,
                     &mut self.scratch,
-                    ctx.tail_ubo_ring.as_mut(),
+                    tail_ubo_ring,
                 )?
             };
             // SAFETY: Outside dynamic rendering, compute PSO is bound.
@@ -463,7 +469,7 @@ impl ReplayRecorder {
             unsafe {
                 self.ensure_predication_open(ctx, cmd);
                 self.rendering
-                    .ensure_active(&ctx.device, cmd, resources, &mut self.scratch)?;
+                    .ensure_active(&ctx.device, cmd, resources, layouts, &mut self.scratch)?;
             }
             let pso_id = self.state.graphics_pso_id().unwrap_or(PipelineId(0));
             // SAFETY: Legal inside dynamic rendering.
@@ -488,7 +494,7 @@ impl ReplayRecorder {
                     cmd,
                     resources,
                     &mut self.scratch,
-                    ctx.tail_ubo_ring.as_mut(),
+                    tail_ubo_ring,
                     false,
                     None,
                     is_mesh,

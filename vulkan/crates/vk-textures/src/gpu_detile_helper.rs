@@ -209,6 +209,20 @@ impl BdaStagingBuffer {
         }
         Ok(out)
     }
+
+    /// Returns a read-only slice over the first `len` bytes of the mapped staging buffer.
+    pub(crate) fn as_slice(&self, len: usize) -> &[u8] {
+        assert!((len as u64) <= self.size, "BdaStagingBuffer::as_slice out of bounds");
+        // SAFETY: `self.mapped` is mapped for `self.size >= len` coherent bytes.
+        unsafe { std::slice::from_raw_parts(self.mapped, len) }
+    }
+
+    /// Returns a mutable slice over the first `len` bytes of the mapped staging buffer.
+    pub(crate) fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        assert!((len as u64) <= self.size, "BdaStagingBuffer::as_mut_slice out of bounds");
+        // SAFETY: `&mut self` guarantees exclusive access to `self.mapped[..len]`.
+        unsafe { std::slice::from_raw_parts_mut(self.mapped, len) }
+    }
 }
 
 impl Drop for BdaStagingBuffer {

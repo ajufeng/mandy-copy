@@ -71,11 +71,11 @@ pub use indirect::{
     indirect_clamp_enabled, indirect_record_bytes,
 };
 pub use predication::{ActivePredication, PredicateEngine};
-pub use recorder::{ReplayContext, ReplayRecorder, ReplayStats, ReplayedSegment};
+pub use recorder::{ReplayContext, ReplayPipelines, ReplayRecorder, ReplayStats, ReplayedSegment};
 pub use rendering::{DeferredAttachmentClear, RenderingScope, RenderingScopeStats};
 pub use resources::{
-    AttachmentViewKey, ImageLayoutTracker, ReplayBufferBinding, ReplayImageBinding,
-    ReplayImageView, ReplayPipelineEntry, ReplayQueryPool, ReplayResourceTable,
+    AttachmentViewKey, ImageLayoutOverlay, ImageLayoutTracker, LayoutAccess, ReplayBufferBinding,
+    ReplayImageBinding, ReplayImageView, ReplayPipelineEntry, ReplayQueryPool, ReplayResourceTable,
 };
 pub use scratch::EmitScratch;
 pub use shaders::{

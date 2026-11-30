@@ -597,9 +597,12 @@ pub fn run(
     gpu_available: bool,
     results: &mut Vec<BenchResult>,
 ) -> Result<u64, String> {
+    crate::bench_wave8b::run_cpu_only(cfg, results);
+
     let run_frame_loop = cfg.matches(SUITE_BRIDGE, BENCH_FRAME_LOOP);
     let run_rdna2_dispatch = cfg.matches(SUITE_BRIDGE, BENCH_RDNA2_DISPATCH);
-    if !run_frame_loop && !run_rdna2_dispatch {
+    let run_wave8b_gpu = crate::bench_wave8b::needs_gpu(cfg);
+    if !run_frame_loop && !run_rdna2_dispatch && !run_wave8b_gpu {
         return Ok(0);
     }
 
@@ -618,6 +621,7 @@ pub fn run(
                 "GPU disabled (--no-gpu or unavailable)",
             ));
         }
+        crate::bench_wave8b::push_gpu_skipped(cfg, results);
         return Ok(0);
     }
 
@@ -634,6 +638,9 @@ pub fn run(
     }
     if run_rdna2_dispatch {
         bench_bridge_gpu_e2e_rdna2_compute_dispatch(cfg, &host, results);
+    }
+    if run_wave8b_gpu {
+        crate::bench_wave8b::run_gpu(cfg, &host, results);
     }
 
     let wait_res = host.wait_idle(Duration::from_secs(5));

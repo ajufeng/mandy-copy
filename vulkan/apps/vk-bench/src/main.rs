@@ -16,6 +16,7 @@ mod bench_replay_d3d12x;
 mod bench_sched_pipelines;
 mod bench_shader;
 mod bench_textures_present;
+mod bench_wave8b;
 mod stats;
 
 use std::env;
@@ -187,6 +188,7 @@ fn needs_gpu(cfg: &BenchConfig) -> bool {
         ("bridge", "gpu_e2e_rdna2_compute_dispatch"),
     ];
     bench_detile::needs_gpu(cfg)
+        || bench_wave8b::needs_gpu(cfg)
         || GPU_BENCHMARKS
             .iter()
             .any(|&(suite, name)| cfg.matches(suite, name))
@@ -545,15 +547,20 @@ mod tests {
         assert_eq!(detile_cpu_count, 4, "expected 4 CPU detile rows");
         assert_eq!(detile_gpu_skipped, 4, "expected 4 skipped GPU detile rows under no_gpu: true");
 
-        let bridge_rows: Vec<_> = report
+        let bridge_cpu_count = report
             .results
             .iter()
-            .filter(|r| r.suite == "bridge")
-            .collect();
-        assert_eq!(bridge_rows.len(), 2, "expected both bridge rows");
-        assert!(
-            bridge_rows.iter().all(|r| r.iterations == 0),
-            "bridge GPU rows must be skipped (iterations == 0) under no_gpu: true"
+            .filter(|r| r.suite == "bridge" && r.name.starts_with("cpu_") && r.iterations == 2)
+            .count();
+        let bridge_gpu_skipped = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "bridge" && r.name.starts_with("gpu_") && r.iterations == 0)
+            .count();
+        assert_eq!(bridge_cpu_count, 1, "expected 1 CPU bridge row (CPU BCPack baseline)");
+        assert_eq!(
+            bridge_gpu_skipped, 5,
+            "expected 5 skipped GPU bridge rows under no_gpu: true"
         );
 
         // Verify every emitted suite matches `KNOWN_SUITES` (1:1 parity, zero drift).

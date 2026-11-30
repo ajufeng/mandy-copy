@@ -13,7 +13,7 @@ use vk_cmd_ir::{DiscardResourceDesc, GpuVa, ResolveSubresourceDesc, ResourceId};
 
 use crate::error::ReplayError;
 use crate::gpu_alloc::ScratchBatch;
-use crate::resources::{ReplayImageBinding, ReplayResourceTable};
+use crate::resources::{LayoutAccess, ReplayImageBinding, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
 /// Records `CopyMemory` (overlap-safe BDA buffer copy) or `CopyBufferRegion` strictly outside
@@ -100,7 +100,8 @@ pub unsafe fn record_copy_buffer(
 pub unsafe fn record_copy_resource(
     device: &VulkanDevice,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    resources: &ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     scratch_batch: &mut ScratchBatch,
     dst: ResourceId,
@@ -181,7 +182,7 @@ pub unsafe fn record_copy_resource(
                     transition_copy_pair(
                         raw,
                         cmd,
-                        resources,
+                        layouts,
                         scratch,
                         Some((src, src_img, mip, layer, src_layout, false)),
                         Some((dst, dst_img, mip, layer, dst_layout, true)),
@@ -224,7 +225,8 @@ fn image_binding_shape(img: ReplayImageBinding) -> vk_cmd_ir::TextureShape {
 pub unsafe fn record_resolve_subresource(
     device: &VulkanDevice,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    resources: &ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     desc: &ResolveSubresourceDesc,
 ) -> Result<(), ReplayError> {
@@ -286,7 +288,7 @@ pub unsafe fn record_resolve_subresource(
         transition_copy_pair(
             raw,
             cmd,
-            resources,
+            layouts,
             scratch,
             Some((desc.src, src_img, src_mip, src_layer, src_layout, false)),
             Some((desc.dst, dst_img, dst_mip, dst_layer, dst_layout, true)),
@@ -304,9 +306,10 @@ pub unsafe fn record_resolve_subresource(
 }
 
 /// Applies `DiscardResource` by resetting discarded subresource layouts to `UNDEFINED` in
-/// [`ReplayResourceTable::layouts`] when no partial sub-rects are specified.
+/// `layouts` when no partial sub-rects are specified.
 pub fn record_discard_resource(
-    resources: &mut ReplayResourceTable,
+    resources: &ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     desc: &DiscardResourceDesc,
 ) {
     let Some(img) = resources.image(desc.resource) else {
@@ -314,7 +317,7 @@ pub fn record_discard_resource(
     };
     match desc.region {
         None => {
-            resources.layouts.mark_discarded(
+            layouts.mark_discarded(
                 desc.resource,
                 0,
                 img.mip_levels.max(1),
@@ -333,7 +336,7 @@ pub fn record_discard_resource(
                 let sub = region.first_subresource.saturating_add(i);
                 let (mip, layer) = img.decompose_subresource(sub);
                 if mip < img.mip_levels.max(1) && layer < img.array_layers.max(1) {
-                    resources.layouts.mark_discarded(
+                    layouts.mark_discarded(
                         desc.resource,
                         mip,
                         1,
@@ -352,13 +355,13 @@ pub fn record_discard_resource(
 pub(crate) unsafe fn transition_copy_pair(
     raw: &ash::Device,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     src: Option<(ResourceId, ReplayImageBinding, u32, u32, vk::ImageLayout, bool)>,
     dst: Option<(ResourceId, ReplayImageBinding, u32, u32, vk::ImageLayout, bool)>,
 ) {
     scratch.clear_barriers();
-    let separate_ds = resources.layouts.separate_depth_stencil();
+    let separate_ds = layouts.separate_depth_stencil();
     for item in [src, dst].into_iter().flatten() {
         let (id, img, mip, layer, new_layout, is_dst) = item;
         let dst_access = if is_dst {
@@ -370,11 +373,11 @@ pub(crate) unsafe fn transition_copy_pair(
             && img
                 .aspects
                 .contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-            && !resources.layouts.depth_stencil_planes_match(id, mip, layer);
+            && !layouts.depth_stencil_planes_match(id, mip, layer);
 
         if split_planes {
             for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
-                let old_layout = resources.layouts.get(id, mip, layer, aspect);
+                let old_layout = layouts.get(id, mip, layer, aspect);
                 scratch.image_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -393,12 +396,12 @@ pub(crate) unsafe fn transition_copy_pair(
                                 .layer_count(1),
                         ),
                 );
-                resources.layouts.set(id, mip, layer, aspect, new_layout);
+                layouts.set(id, mip, layer, aspect, new_layout);
             }
             continue;
         }
 
-        let old_layout = resources.layouts.get(id, mip, layer, img.aspects);
+        let old_layout = layouts.get(id, mip, layer, img.aspects);
         if old_layout != new_layout {
             scratch.image_barriers.push(
                 vk::ImageMemoryBarrier2::default()
@@ -418,7 +421,7 @@ pub(crate) unsafe fn transition_copy_pair(
                             .layer_count(1),
                     ),
             );
-            resources.layouts.set(id, mip, layer, img.aspects, new_layout);
+            layouts.set(id, mip, layer, img.aspects, new_layout);
         } else {
             // Even when layout already matches, ensure prior writes are visible to transfer.
             scratch.memory_barriers.push(

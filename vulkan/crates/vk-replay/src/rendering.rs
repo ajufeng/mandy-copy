@@ -20,7 +20,7 @@ use vk_cmd_ir::{
 };
 
 use crate::error::ReplayError;
-use crate::resources::{ReplayImageView, ReplayResourceTable};
+use crate::resources::{LayoutAccess, ReplayImageView, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
 /// Pending deferred attachment clear folded into the FIRST open of a [`RenderingScope`] (cleared
@@ -284,7 +284,8 @@ impl RenderingScope {
         &mut self,
         device: &VulkanDevice,
         cmd: vk::CommandBuffer,
-        resources: &mut ReplayResourceTable,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         scratch: &mut EmitScratch,
     ) -> Result<(), ReplayError> {
         if self.active {
@@ -361,9 +362,7 @@ impl RenderingScope {
         scratch.clear_barriers();
         for (i, view) in rtv_views.iter().enumerate() {
             let old_layout =
-                resources
-                    .layouts
-                    .get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
+                layouts.get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
             let target_layout = if resources
                 .image(view.resource)
                 .is_some_and(|img| img.simultaneous_access)
@@ -399,7 +398,7 @@ impl RenderingScope {
                         .image(view.image)
                         .subresource_range(subrange),
                 );
-                resources.layouts.set_range(
+                layouts.set_range(
                     view.resource,
                     view.mip_level,
                     1,
@@ -430,7 +429,7 @@ impl RenderingScope {
         let mut depth_target_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         let mut stencil_target_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         if let Some((dsv, view)) = dsv_view {
-            let separate_ds = resources.layouts.separate_depth_stencil()
+            let separate_ds = layouts.separate_depth_stencil()
                 && view
                     .aspects
                     .contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -457,7 +456,7 @@ impl RenderingScope {
                         dsv.flags.read_only_stencil,
                     ),
                 ] {
-                    push_dsv_plane_barrier(resources, scratch, view, aspect, target, ro, is_resume);
+                    push_dsv_plane_barrier(layouts, scratch, view, aspect, target, ro, is_resume);
                 }
             } else {
                 let ro = dsv.flags.read_only_depth && dsv.flags.read_only_stencil;
@@ -469,7 +468,7 @@ impl RenderingScope {
                 depth_target_layout = combined_layout;
                 stencil_target_layout = combined_layout;
                 push_dsv_plane_barrier(
-                    resources,
+                    layouts,
                     scratch,
                     view,
                     view.aspects,
@@ -491,9 +490,7 @@ impl RenderingScope {
         scratch.color_attachments.clear();
         for (i, view) in rtv_views.iter().enumerate() {
             let layout =
-                resources
-                    .layouts
-                    .get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
+                layouts.get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
             // CRITICAL INVARIANT: NEVER use CLEAR on resume!
             let clear = if is_resume {
                 None
@@ -671,7 +668,7 @@ impl RenderingScope {
 
 /// Pushes a layout-transition or resume (`STORE -> LOAD`) barrier for one depth/stencil plane.
 fn push_dsv_plane_barrier(
-    resources: &mut ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     view: ReplayImageView,
     aspect: vk::ImageAspectFlags,
@@ -679,9 +676,7 @@ fn push_dsv_plane_barrier(
     read_only: bool,
     is_resume: bool,
 ) {
-    let old_layout = resources
-        .layouts
-        .get(view.resource, view.mip_level, view.base_array_layer, aspect);
+    let old_layout = layouts.get(view.resource, view.mip_level, view.base_array_layer, aspect);
     let subrange = vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
         .base_mip_level(view.mip_level)
@@ -709,7 +704,7 @@ fn push_dsv_plane_barrier(
                 .image(view.image)
                 .subresource_range(subrange),
         );
-        resources.layouts.set_range(
+        layouts.set_range(
             view.resource,
             view.mip_level,
             1,

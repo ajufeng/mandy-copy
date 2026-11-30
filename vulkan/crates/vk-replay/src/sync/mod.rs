@@ -11,7 +11,7 @@ use vk_cmd_ir::{
     BarrierAccess, BarrierLayout, BarrierSync, PipelineSyncFlags, ResourceBarrier, ResourceStates,
 };
 
-use crate::resources::{ReplayImageBinding, ReplayResourceTable};
+use crate::resources::{LayoutAccess, ReplayImageBinding, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
 const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = u32::MAX;
@@ -47,7 +47,8 @@ pub unsafe fn emit_global_pipeline_sync(
 pub unsafe fn emit_resource_barriers(
     device: &VulkanDevice,
     cmd: vk::CommandBuffer,
-    resources: &mut ReplayResourceTable,
+    resources: &ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     barriers: &[ResourceBarrier],
 ) {
@@ -82,7 +83,7 @@ pub unsafe fn emit_resource_barriers(
                         let mips = img.mip_levels.max(1);
                         let layers = img.array_layers.max(1);
                         push_image_range_barriers(
-                            resources,
+                            layouts,
                             scratch,
                             resource,
                             img,
@@ -101,7 +102,7 @@ pub unsafe fn emit_resource_barriers(
                         let (mip, layer) = img.decompose_subresource(subresource);
                         if mip < img.mip_levels.max(1) && layer < img.array_layers.max(1) {
                             push_image_range_barriers(
-                                resources,
+                                layouts,
                                 scratch,
                                 resource,
                                 img,
@@ -242,7 +243,7 @@ pub unsafe fn emit_resource_barriers(
                     let new_layout = map_barrier_layout(layout_after, img);
                     let force_undefined = layout_before == BarrierLayout::Undefined;
                     push_image_range_barriers(
-                        resources,
+                        layouts,
                         scratch,
                         resource,
                         img,
@@ -426,7 +427,7 @@ fn legacy_state_to_sync2(
 /// depth/stencil plane layouts (`VK_KHR_separate_depth_stencil_layouts`) cleanly.
 #[allow(clippy::too_many_arguments)]
 fn push_image_range_barriers(
-    resources: &mut ReplayResourceTable,
+    layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
     resource: vk_cmd_ir::ResourceId,
     img: ReplayImageBinding,
@@ -441,7 +442,7 @@ fn push_image_range_barriers(
     dst_access: vk::AccessFlags2,
     new_layout: vk::ImageLayout,
 ) {
-    let separate_ds = resources.layouts.separate_depth_stencil()
+    let separate_ds = layouts.separate_depth_stencil()
         && img
             .aspects
             .contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -465,24 +466,20 @@ fn push_image_range_barriers(
                         .layer_count(layers),
                 ),
         );
-        resources
-            .layouts
-            .set_range(resource, first_mip, mips, first_layer, layers, img.aspects, new_layout);
+        layouts.set_range(resource, first_mip, mips, first_layer, layers, img.aspects, new_layout);
         return;
     }
 
     // Check whether all subresources (and both depth/stencil planes, if applicable) share one layout.
-    let first = resources
-        .layouts
-        .get(resource, first_mip, first_layer, img.aspects);
+    let first = layouts.get(resource, first_mip, first_layer, img.aspects);
     let mut uniform = true;
     'check: for l in first_layer..first_layer.saturating_add(layers) {
         for m in first_mip..first_mip.saturating_add(mips) {
-            if separate_ds && !resources.layouts.depth_stencil_planes_match(resource, m, l) {
+            if separate_ds && !layouts.depth_stencil_planes_match(resource, m, l) {
                 uniform = false;
                 break 'check;
             }
-            if resources.layouts.get(resource, m, l, img.aspects) != first {
+            if layouts.get(resource, m, l, img.aspects) != first {
                 uniform = false;
                 break 'check;
             }
@@ -512,7 +509,7 @@ fn push_image_range_barriers(
                             .layer_count(layers),
                     ),
             );
-            resources.layouts.set_range(
+            layouts.set_range(
                 resource,
                 first_mip,
                 mips,
@@ -527,9 +524,9 @@ fn push_image_range_barriers(
 
     for l in first_layer..first_layer.saturating_add(layers) {
         for m in first_mip..first_mip.saturating_add(mips) {
-            if separate_ds && !resources.layouts.depth_stencil_planes_match(resource, m, l) {
+            if separate_ds && !layouts.depth_stencil_planes_match(resource, m, l) {
                 for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
-                    let old = resources.layouts.get(resource, m, l, aspect);
+                    let old = layouts.get(resource, m, l, aspect);
                     // A plane whose tracked layout was a writable attachment (e.g. stencil plane
                     // in `STENCIL_ATTACHMENT_OPTIMAL` while depth was read-only) may have pending
                     // `storeOp = STORE` writes; include `LATE_FRAGMENT_TESTS` +
@@ -562,10 +559,10 @@ fn push_image_range_barriers(
                                     .layer_count(1),
                             ),
                     );
-                    resources.layouts.set(resource, m, l, aspect, new_layout);
+                    layouts.set(resource, m, l, aspect, new_layout);
                 }
             } else {
-                let old = resources.layouts.get(resource, m, l, img.aspects);
+                let old = layouts.get(resource, m, l, img.aspects);
                 scratch.image_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(src_stage)
@@ -584,7 +581,7 @@ fn push_image_range_barriers(
                                 .layer_count(1),
                         ),
                 );
-                resources.layouts.set(resource, m, l, img.aspects, new_layout);
+                layouts.set(resource, m, l, img.aspects, new_layout);
             }
         }
     }
