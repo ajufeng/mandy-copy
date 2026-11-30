@@ -272,6 +272,161 @@ impl SurfaceLayout {
         Ok(())
     }
 
+    /// Detiles one `(mip, array_layer)` subresource (or all `m.depth` slices of a 3D mip)
+    /// into a caller-strided linear buffer (`row_pitch` bytes between element rows and
+    /// `slice_pitch` bytes between 3D depth slices).
+    pub fn detile_subresource_strided(
+        &self,
+        tiled_surface: &[u8],
+        mip: u32,
+        array_layer: u32,
+        dst_linear: &mut [u8],
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) -> Result<usize, TextureError> {
+        let m = self
+            .mips
+            .get(mip as usize)
+            .ok_or_else(|| TextureError::InvalidSubresource(format!("mip {mip} out of range")))?;
+        if !self.is_addressable() {
+            return Err(TextureError::UnsupportedSwizzle(self.desc.swizzle));
+        }
+        let bpe = self.desc.element_bytes as usize;
+        let row_bytes = (m.width as usize).checked_mul(bpe).ok_or_else(|| {
+            TextureError::InvalidLayout("subresource row byte count overflow".into())
+        })?;
+        if row_pitch < row_bytes {
+            return Err(TextureError::InvalidSubresource(format!(
+                "row_pitch {row_pitch} < row_bytes {row_bytes}"
+            )));
+        }
+        let z_range = self.subresource_z_range(m.depth, array_layer)?;
+        let depth_count = z_range.end - z_range.start;
+        let one_slice_bytes = row_pitch
+            .checked_mul((m.height as usize).saturating_sub(1))
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| TextureError::InvalidLayout("slice byte size overflow".into()))?;
+        if depth_count > 1 && slice_pitch < one_slice_bytes {
+            return Err(TextureError::InvalidSubresource(format!(
+                "slice_pitch {slice_pitch} < one_slice_bytes {one_slice_bytes}"
+            )));
+        }
+        let required_linear = slice_pitch
+            .checked_mul((depth_count as usize).saturating_sub(1))
+            .and_then(|v| v.checked_add(one_slice_bytes))
+            .ok_or_else(|| TextureError::InvalidLayout("linear buffer size overflow".into()))?;
+        if dst_linear.len() < required_linear {
+            return Err(TextureError::BufferTooSmall {
+                required: required_linear,
+                actual: dst_linear.len(),
+            });
+        }
+        let required_surface = self.bytes_from(mip) as usize;
+        if tiled_surface.len() < required_surface {
+            return Err(TextureError::BufferTooSmall {
+                required: required_surface,
+                actual: tiled_surface.len(),
+            });
+        }
+
+        for (local_z, z) in z_range.enumerate() {
+            let z_base = local_z * slice_pitch;
+            for y in 0..m.height {
+                let row_base = z_base + (y as usize) * row_pitch;
+                if self.desc.swizzle == SwizzleMode::Linear {
+                    let src_off = self.element_offset(mip, 0, y, z)? as usize;
+                    dst_linear[row_base..row_base + row_bytes]
+                        .copy_from_slice(&tiled_surface[src_off..src_off + row_bytes]);
+                } else {
+                    for x in 0..m.width {
+                        let src_off = self.element_offset(mip, x, y, z)? as usize;
+                        let dst_off = row_base + (x as usize) * bpe;
+                        dst_linear[dst_off..dst_off + bpe]
+                            .copy_from_slice(&tiled_surface[src_off..src_off + bpe]);
+                    }
+                }
+            }
+        }
+        Ok(required_linear)
+    }
+
+    /// Tiles a caller-strided linear buffer (`row_pitch` bytes between element rows and
+    /// `slice_pitch` bytes between 3D depth slices) into `tiled_surface` for `(mip, array_layer)`.
+    pub fn tile_subresource_strided(
+        &self,
+        src_linear: &[u8],
+        mip: u32,
+        array_layer: u32,
+        tiled_surface: &mut [u8],
+        row_pitch: usize,
+        slice_pitch: usize,
+    ) -> Result<(), TextureError> {
+        let m = self
+            .mips
+            .get(mip as usize)
+            .ok_or_else(|| TextureError::InvalidSubresource(format!("mip {mip} out of range")))?;
+        if !self.is_addressable() {
+            return Err(TextureError::UnsupportedSwizzle(self.desc.swizzle));
+        }
+        let bpe = self.desc.element_bytes as usize;
+        let row_bytes = (m.width as usize).checked_mul(bpe).ok_or_else(|| {
+            TextureError::InvalidLayout("subresource row byte count overflow".into())
+        })?;
+        if row_pitch < row_bytes {
+            return Err(TextureError::InvalidSubresource(format!(
+                "row_pitch {row_pitch} < row_bytes {row_bytes}"
+            )));
+        }
+        let z_range = self.subresource_z_range(m.depth, array_layer)?;
+        let depth_count = z_range.end - z_range.start;
+        let one_slice_bytes = row_pitch
+            .checked_mul((m.height as usize).saturating_sub(1))
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| TextureError::InvalidLayout("slice byte size overflow".into()))?;
+        if depth_count > 1 && slice_pitch < one_slice_bytes {
+            return Err(TextureError::InvalidSubresource(format!(
+                "slice_pitch {slice_pitch} < one_slice_bytes {one_slice_bytes}"
+            )));
+        }
+        let required_linear = slice_pitch
+            .checked_mul((depth_count as usize).saturating_sub(1))
+            .and_then(|v| v.checked_add(one_slice_bytes))
+            .ok_or_else(|| TextureError::InvalidLayout("linear buffer size overflow".into()))?;
+        if src_linear.len() < required_linear {
+            return Err(TextureError::BufferTooSmall {
+                required: required_linear,
+                actual: src_linear.len(),
+            });
+        }
+        let required_surface = self.total_bytes as usize;
+        if tiled_surface.len() < required_surface {
+            return Err(TextureError::BufferTooSmall {
+                required: required_surface,
+                actual: tiled_surface.len(),
+            });
+        }
+
+        for (local_z, z) in z_range.enumerate() {
+            let z_base = local_z * slice_pitch;
+            for y in 0..m.height {
+                let row_base = z_base + (y as usize) * row_pitch;
+                if self.desc.swizzle == SwizzleMode::Linear {
+                    let dst_off = self.element_offset(mip, 0, y, z)? as usize;
+                    tiled_surface[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src_linear[row_base..row_base + row_bytes]);
+                } else {
+                    for x in 0..m.width {
+                        let dst_off = self.element_offset(mip, x, y, z)? as usize;
+                        let src_off = row_base + (x as usize) * bpe;
+                        tiled_surface[dst_off..dst_off + bpe]
+                            .copy_from_slice(&src_linear[src_off..src_off + bpe]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn subresource_z_range(
         &self,
         mip_depth: u32,

@@ -29,6 +29,11 @@ use crate::host_state::{
 
 const XMEM_DEFAULT_ALIGN: usize = 64;
 
+pub use crate::xbox_shims_dispatch::xmem_ext::{
+    XMemAllocDefault, XMemFreeDefault, XMemGetWorkingSetStatistics, XMemIsToolsMemAvailable,
+    XMemMapPhysicalPagesScatter, XMemTransferMemory, XMemVirtualQuery,
+};
+
 /// `xmem!XMemAlloc` (`extern "win64"`): allocates `dw_size` zeroed, 64-byte-aligned bytes
 /// tracked inside the active [`crate::kernelbase::HleHostState`].
 pub extern "win64" fn XMemAlloc(dw_size: usize, _dw_alloc_attributes: u64) -> *mut c_void {

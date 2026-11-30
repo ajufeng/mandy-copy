@@ -45,6 +45,13 @@ pub const DSTORAGE_BCPACK_MODE_BC5: u64 = 5;
 pub const DSTORAGE_BCPACK_MODE_BC6H: u64 = 6;
 pub const DSTORAGE_BCPACK_MODE_BC7: u64 = 7;
 
+/// Console DirectStorage swizzle macro-unshuffle modes (`DSTORAGE_SWIZZLE_MODE`).
+pub const DSTORAGE_SWIZZLE_MODE_NONE: u64 = 0;
+pub const DSTORAGE_SWIZZLE_MODE_4K_4K_8K: u64 = 1;
+pub const DSTORAGE_SWIZZLE_MODE_4K_4K_24K: u64 = 2;
+pub const DSTORAGE_SWIZZLE_MODE_4K_12K_4K_4K_8K: u64 = 3;
+pub const DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K: u64 = 4;
+
 /// DirectStorage request option bit masks (`DSTORAGE_REQUEST_OPTIONS`).
 pub const DSTORAGE_OPT_ZLIB: u64 = 1u64 << 0;
 pub const DSTORAGE_OPT_BCPACK_SHIFT: u32 = 1;
@@ -70,6 +77,7 @@ pub const DSTORAGE_COMMAND_TYPE_EVENT: i32 = 3;
 pub const E_DSTORAGE_INVALID_QUEUE_CAPACITY: HResult = 0x8924_0003u32 as i32;
 pub const E_DSTORAGE_END_OF_FILE: HResult = 0x8924_0007u32 as i32;
 pub const E_DSTORAGE_REQUEST_TOO_LARGE: HResult = 0x8924_0008u32 as i32;
+pub const E_DSTORAGE_ACCESS_VIOLATION: HResult = 0x8924_0009u32 as i32;
 pub const E_DSTORAGE_FILE_NOT_OPEN: HResult = 0x8924_000Bu32 as i32;
 pub const E_DSTORAGE_RESERVED_FIELDS: HResult = 0x8924_000Cu32 as i32;
 pub const E_DSTORAGE_INVALID_BCPACK_MODE: HResult = 0x8924_000Du32 as i32;
@@ -211,6 +219,46 @@ impl DStorageRequestOptions {
             DSTORAGE_REQUEST_SOURCE_MEMORY
         } else {
             DSTORAGE_REQUEST_SOURCE_FILE
+        }
+    }
+
+    #[inline]
+    pub const fn dest_pages(self) -> bool {
+        (self.as_u64 & DSTORAGE_OPT_DEST_PAGES) != 0
+    }
+
+    #[inline]
+    pub const fn source_pages(self) -> bool {
+        (self.as_u64 & DSTORAGE_OPT_SOURCE_PAGES) != 0
+    }
+
+    #[inline]
+    pub const fn swizzle_mode(self) -> u64 {
+        (self.as_u64 & DSTORAGE_OPT_SWIZZLE_MASK) >> DSTORAGE_OPT_SWIZZLE_SHIFT
+    }
+
+    /// Returns a copy with `DSTORAGE_OPT_DEST_PAGES` enabled.
+    #[inline]
+    pub const fn with_dest_pages(self) -> Self {
+        Self {
+            as_u64: self.as_u64 | DSTORAGE_OPT_DEST_PAGES,
+        }
+    }
+
+    /// Returns a copy with `DSTORAGE_OPT_SOURCE_PAGES` enabled.
+    #[inline]
+    pub const fn with_source_pages(self) -> Self {
+        Self {
+            as_u64: self.as_u64 | DSTORAGE_OPT_SOURCE_PAGES,
+        }
+    }
+
+    /// Returns a copy with the requested DirectStorage swizzle mode set.
+    #[inline]
+    pub const fn with_swizzle_mode(self, mode: u64) -> Self {
+        Self {
+            as_u64: (self.as_u64 & !DSTORAGE_OPT_SWIZZLE_MASK)
+                | ((mode & 0xFFFF) << DSTORAGE_OPT_SWIZZLE_SHIFT),
         }
     }
 }

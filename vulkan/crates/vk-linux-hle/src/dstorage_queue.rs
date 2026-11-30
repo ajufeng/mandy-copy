@@ -22,6 +22,9 @@ use crate::dstorage::{DStorageStatusArrayShared, DStorageStatusArrayXObject, Ret
 use crate::dstorage_abi::*;
 use crate::dstorage_worker::{CapturedRequest, WorkerScratch, execute_request};
 use crate::host_state::{HandleEntry, HleHostState};
+use crate::xbox_shims_dispatch::dstorage_ext::{
+    ExtendedDStorageRequest, execute_extended_request,
+};
 
 /// Vtable type for `IDStorageQueueX` / `X1` / `X2` (14 slots).
 pub type DStorageQueueVtable = RawVtable<14>;
@@ -80,7 +83,10 @@ impl QueueDescStored {
 }
 
 enum QueuedCommand {
-    Request(CapturedRequest),
+    Request {
+        req: CapturedRequest,
+        dest_page_offset: u16,
+    },
     Status {
         array: Arc<DStorageStatusArrayShared>,
         index: u32,
@@ -161,7 +167,7 @@ impl QueueShared {
 
     fn execute_barrier(&self, cmd: QueuedCommand) {
         match cmd {
-            QueuedCommand::Request(_) => {}
+            QueuedCommand::Request { .. } => {}
             QueuedCommand::Status { array, index } => {
                 let hr = {
                     let mut st = self.state.lock();
@@ -197,7 +203,7 @@ impl QueueShared {
                 loop {
                     if !st.barrier_pending {
                         match st.submitted.front() {
-                            Some(QueuedCommand::Request(_)) => {
+                            Some(QueuedCommand::Request { .. }) => {
                                 st.in_flight_requests += 1;
                                 break st.submitted.pop_front();
                             }
@@ -219,8 +225,30 @@ impl QueueShared {
                 }
             };
             match next_cmd {
-                Some(QueuedCommand::Request(req)) => {
-                    let hr = execute_request(&req, self.desc.source_type, &mut scratch);
+                Some(QueuedCommand::Request {
+                    req,
+                    dest_page_offset,
+                }) => {
+                    let hr = if req.options.dest_pages()
+                        || req.options.source_pages()
+                        || req.options.swizzle_mode() != DSTORAGE_SWIZZLE_MODE_NONE
+                    {
+                        let host = self.host.upgrade();
+                        let ext = ExtendedDStorageRequest {
+                            options: req.options,
+                            dest_addr: req.dest_addr,
+                            dest_page_offset,
+                            dest_size: req.dest_size,
+                            file: req.file,
+                            file_offset: req.file_offset,
+                            source_addr: req.source_addr,
+                            source_size: req.source_size,
+                            intermediate_size: req.intermediate_size,
+                        };
+                        execute_extended_request(host.as_ref(), &ext, self.desc.source_type)
+                    } else {
+                        execute_request(&req, self.desc.source_type, &mut scratch)
+                    };
                     scratch.trim_oversized();
                     if hr != S_OK {
                         self.record_failure(hr, DSTORAGE_COMMAND_TYPE_REQUEST);
@@ -387,7 +415,10 @@ unsafe extern "win64" fn queue_enqueue_request(
             .state
             .lock()
             .staged
-            .push(QueuedCommand::Request(captured));
+            .push(QueuedCommand::Request {
+                req: captured,
+                dest_page_offset: req.destination_page_offset,
+            });
     });
 }
 
@@ -503,7 +534,7 @@ unsafe extern "win64" fn queue_cancel_requests_with_tag(
         };
         let mut st = obj.inner.shared.state.lock();
         let keep = |cmd: &QueuedCommand| match cmd {
-            QueuedCommand::Request(r) => (r.cancellation_tag & mask) != value,
+            QueuedCommand::Request { req, .. } => (req.cancellation_tag & mask) != value,
             _ => true,
         };
         st.staged.retain(keep);

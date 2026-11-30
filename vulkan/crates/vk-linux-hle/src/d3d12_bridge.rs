@@ -17,6 +17,14 @@ use crate::abi::hle_ffi_guard;
 pub use vk_d3d12x::{
     D3D12XBOX_CHECKED_VERSION, D3D12XboxCreateDevice, IID_ID3D12_DEVICE, IID_IUNKNOWN, S_OK,
 };
+pub use crate::xbox_shims_dispatch::d3d12_ext::{
+    D3D_BLOB_VTABLE, D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_1,
+    D3D_ROOT_SIGNATURE_VERSION_1_2, D3D12ConfigureVirtualMemoryX,
+    D3D12SerializeVersionedRootSignature, D3d12DescriptorRangeV10, D3d12DescriptorRangeV11,
+    D3d12RootParameterRaw, D3d12StaticSamplerDesc, D3d12StaticSamplerDesc1,
+    D3d12VersionedRootSignatureDesc, D3dBlobInner, D3dBlobObject, D3dBlobVtable, IID_ID3D10_BLOB,
+    XboxVirtualMemoryConfig, compute_dxbc_checksum, last_virtual_memory_config,
+};
 
 /// `d3d12_x!D3D12XboxCreateDevice` (`extern "win64"`): panic-guarded bridge forwarding directly
 /// to [`vk_d3d12x::D3D12XboxCreateDevice`], returning a real `DeviceX` COM pointer.

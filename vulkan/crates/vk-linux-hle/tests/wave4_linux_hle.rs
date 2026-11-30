@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use vk_d3d12x::{
     D3D12XBOX_CHECKED_VERSION, D3d12XboxCreateDeviceParameters, DeviceXObject, E_NOINTERFACE,
-    E_NOTIMPL, FenceXObject, Guid, HResult, IID_ID3D12_DEVICE, IID_ID3D12_FENCE, S_OK, VtableSlot,
+    FenceXObject, Guid, HResult, IID_ID3D12_DEVICE, IID_ID3D12_FENCE, S_OK, VtableSlot,
 };
 use vk_linux_hle::bcpack;
 use vk_linux_hle::dstorage::{
@@ -29,12 +29,13 @@ use vk_linux_hle::dstorage::{
     DSTORAGE_PRIORITY_NORMAL, DSTORAGE_REQUEST_SOURCE_FILE, DSTORAGE_REQUEST_SOURCE_MEMORY,
     DStorageErrorRecord, DStorageFactoryXObject, DStorageFileXObject, DStorageQueueDesc,
     DStorageQueueInfo, DStorageQueueXObject, DStorageRequest, DStorageRequestOptions,
-    DStorageStatusArrayXObject, DStorageStats, E_ACCESSDENIED, E_DSTORAGE_INVALID_FILE_HANDLE,
-    E_DSTORAGE_INVALID_SOURCE_TYPE, E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE,
-    E_DSTORAGE_INVALID_SWIZZLE_MODE, E_DSTORAGE_QUEUE_CLOSED, E_DSTORAGE_STAGING_BUFFER_LOCKED,
-    E_DSTORAGE_ZLIB_BAD_HEADER, E_PENDING, IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1,
-    IID_IDSTORAGE_FACTORY_X2, IID_IDSTORAGE_FILE_X, IID_IDSTORAGE_QUEUE_X, IID_IDSTORAGE_QUEUE_X1,
-    IID_IDSTORAGE_QUEUE_X2, IID_IDSTORAGE_STATUS_ARRAY_X, PC_ONLY_DSTORAGE_IIDS,
+    DStorageStatusArrayXObject, DStorageStats, E_ACCESSDENIED, E_DSTORAGE_INVALID_DESTINATION_SIZE,
+    E_DSTORAGE_INVALID_FILE_HANDLE, E_DSTORAGE_INVALID_SOURCE_TYPE,
+    E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE, E_DSTORAGE_QUEUE_CLOSED,
+    E_DSTORAGE_STAGING_BUFFER_LOCKED, E_DSTORAGE_ZLIB_BAD_HEADER, E_PENDING,
+    IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2,
+    IID_IDSTORAGE_FILE_X, IID_IDSTORAGE_QUEUE_X, IID_IDSTORAGE_QUEUE_X1, IID_IDSTORAGE_QUEUE_X2,
+    IID_IDSTORAGE_STATUS_ARRAY_X, PC_ONLY_DSTORAGE_IIDS,
 };
 use vk_linux_hle::xgameruntime::{
     self, HRESULT_INSUFFICIENT_BUFFER, OFFLINE_LOCAL_USER_ID, XAsyncBlock,
@@ -2175,8 +2176,9 @@ fn wave4_r2_dstorage_iids_pending_provenance_fence_close_staging_cancel() {
     }
     assert_eq!(wait_sa(2), E_DSTORAGE_INVALID_FILE_HANDLE);
 
-    // 6. Reopen `blob.bin` and verify physical-page bits (`E_NOTIMPL`), non-zero swizzle
-    //    (`E_DSTORAGE_INVALID_SWIZZLE_MODE`), and `CancelRequestsWithTag` `(tag & mask) == value`.
+    // 6. Reopen `blob.bin` and verify `SOURCE_PAGES` on a file queue (`E_DSTORAGE_INVALID_SOURCE_TYPE`),
+    //    unaligned swizzle size (`E_DSTORAGE_INVALID_DESTINATION_SIZE`), and `CancelRequestsWithTag`
+    //    `(tag & mask) == value`.
     // SAFETY: Valid OpenFile call.
     let hr_open2 = unsafe { open_f(factory, path_w.as_ptr(), &IID_IDSTORAGE_FILE_X, &mut file_raw) };
     assert_eq!(hr_open2, S_OK);
@@ -2192,13 +2194,13 @@ fn wave4_r2_dstorage_iids_pending_provenance_fence_close_staging_cancel() {
         source_size: 16,
         ..Default::default()
     };
-    // SAFETY: Testing physical-page rejection.
+    // SAFETY: Testing `SOURCE_PAGES` rejection on a file-backed queue.
     unsafe {
         enq_req(q, &pages_req);
         enq_status(q, sa, 3);
         submit_fn(q);
     }
-    assert_eq!(wait_sa(3), E_NOTIMPL);
+    assert_eq!(wait_sa(3), E_DSTORAGE_INVALID_SOURCE_TYPE);
 
     let swizzle_req = DStorageRequest {
         options: DStorageRequestOptions {
@@ -2211,13 +2213,13 @@ fn wave4_r2_dstorage_iids_pending_provenance_fence_close_staging_cancel() {
         source_size: 16,
         ..Default::default()
     };
-    // SAFETY: Testing non-zero swizzle rejection.
+    // SAFETY: Testing swizzle destination-size alignment rejection.
     unsafe {
         enq_req(q, &swizzle_req);
         enq_status(q, sa, 4);
         submit_fn(q);
     }
-    assert_eq!(wait_sa(4), E_DSTORAGE_INVALID_SWIZZLE_MODE);
+    assert_eq!(wait_sa(4), E_DSTORAGE_INVALID_DESTINATION_SIZE);
 
     // `CancelRequestsWithTag(mask = 0xFF, value = 0x42)`: cancels tag `0x1042`, preserves `0x1043`!
     let mut dst_canceled = [0u8; 16];
