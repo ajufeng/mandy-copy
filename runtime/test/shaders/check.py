@@ -49,9 +49,9 @@ def barycentric_fallback():
     try:
         tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
         r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, errors="backslashreplace", timeout=60)
         answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("barycentric_fallback") is True
+        return isinstance(answer, dict) and answer.get("barycentric_fallback") is True
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
 
@@ -872,6 +872,8 @@ PIXEL_BITS = {"ps_clip_color": (0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000),
               "ps_cmp_nlg": (0x40000037, 0x40000007, 0x40000001, 0x3f800000),
               # far branches: s_getpc/s_add|s_sub/s_addc|s_subb/s_setpc forward, backward loops, conditional (.asm header)
               "ps_far_branch": (0x00000007, 0x00000013, 0x00000051, 0x0000000b),
+              # POPS wait loop: rounds with EXEC off (1, not the loop guard) and on (0) (.asm header)
+              "ps_pops_wait_loop": (0x00000001, 0x00000000, 0x3f800000, 0x3f800000),
               # 16-bit float v_cmp, all 16 predicates, e32 and e64 with swapped operands (.asm headers)
               "ps_vcmp_f16": (0x48a12080, 0x4ce9b1a2, 0x4ba72c98, 0x4fefbdba),
               "ps_vcmp_f16_e64": (0x44c11100, 0x4cf171c1, 0x47c71d18, 0x4ff77dd9),
@@ -1078,7 +1080,8 @@ def timed_out(name, limit):
 def run(*cmd, env=None, cwd=None):
     limit = gpu_test_timeout()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit, cwd=cwd)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace",
+                           env=env, timeout=limit, cwd=cwd)
     except subprocess.TimeoutExpired:
         return 1, timed_out(cmd[0], limit)
     except OSError as e:
@@ -1515,7 +1518,8 @@ def mesh_w64x_test(tools, spirv, name):
         harness = os.path.join(tools, "vk_harness" + EXE)
         limit = gpu_test_timeout()
         try:
-            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True, env=env, timeout=limit)
+            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True,
+                               errors="backslashreplace", env=env, timeout=limit)
         except subprocess.TimeoutExpired:
             return timed_out(harness, limit)
         except OSError as e:
@@ -2058,6 +2062,21 @@ def wide_pixel_skip(name, out):
     m = re.search(r"subgroup (\d+)\.\.(\d+)", out)
     seen = f": subgroup {m.group(1)}..{m.group(2)}" if m else ""
     return Skip(f"SKIP (this device cannot require a {want}-wide fragment subgroup{seen})")
+
+
+def paravirtual_exp2_skip(name, out):
+    """A Skip for the exact-power-of-two exp2 case on Apple's Paravirtual device, else None.
+
+    That device's OpExp2 lands two ulps low on 2^-125 (measured on the CI runner), while real Apple hardware returns the
+    exact pattern (measured on an M5 Max with MoltenVK 1.4.2). So the case is judged wherever the device can be exact and
+    skipped where it cannot, rather than given a tolerance that would weaken it everywhere.
+    """
+    if name != "ps_exp_f32_denorm_rt":
+        return None
+    m = re.search(r"^device: (.*)$", out, re.MULTILINE)
+    if not m or "Paravirtual" not in m.group(1):
+        return None
+    return Skip("SKIP (Apple Paravirtual: OpExp2 lands two ulps low on 2^-125, real Apple hardware is exact)")
 
 
 def f32(x):

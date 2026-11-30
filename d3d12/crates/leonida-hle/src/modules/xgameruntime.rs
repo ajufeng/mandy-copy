@@ -225,9 +225,12 @@ pub extern "system" fn QueryApiImpl(
     out: *mut *mut c_void,
 ) -> HRESULT {
     static QUERIED: Mutex<Vec<(Guid, Guid)>> = Mutex::new(Vec::new());
-    // SAFETY: the title passes pointers to GUIDs (null is tolerated).
-    let (Some(&provider), Some(&iid)) = (unsafe { provider.as_ref() }, unsafe { iid.as_ref() })
-    else {
+    // SAFETY: the title passes pointers to GUIDs (null is tolerated); a GUID
+    // in a title's own buffer need not be aligned for `Guid`.
+    let (Some(provider), Some(iid)) = (
+        (!provider.is_null()).then(|| unsafe { provider.read_unaligned() }),
+        (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+    ) else {
         return NOT_SUPPORTED;
     };
     #[cfg(feature = "diagnostics")]
@@ -340,5 +343,33 @@ mod tests {
             assert!(!kernel32.is_null(), "host DLLs still load from the host");
             assert!(!GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()).is_null());
         }
+    }
+
+    /// A GUID in a title's own buffer need not be aligned for `Guid`: the
+    /// aligned access this replaces panics in a debug build.
+    #[test]
+    fn a_guid_at_an_odd_address_is_read_as_the_aligned_one_is() {
+        let guid = Guid::new(
+            0x1234_abcd,
+            0x00ef,
+            0x4a5b,
+            [0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde],
+        );
+        // The aligned call, for the misaligned one to match.
+        let mut out = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(&guid, &guid, &mut out), NOT_SUPPORTED);
+        assert!(out.is_null());
+
+        // An 8-byte aligned buffer plus 1: the GUID is at an odd address.
+        #[repr(align(8))]
+        struct Aligned([u8; 32]);
+        let mut buffer = Aligned([0u8; 32]);
+        let at = unsafe { buffer.0.as_mut_ptr().add(1) }.cast::<Guid>();
+        assert_eq!((at as usize) % std::mem::align_of::<Guid>(), 1);
+        // SAFETY: the buffer holds the GUID.
+        unsafe { at.write_unaligned(guid) };
+        let mut out = std::ptr::null_mut();
+        assert_eq!(QueryApiImpl(at, at, &mut out), NOT_SUPPORTED);
+        assert!(out.is_null());
     }
 }

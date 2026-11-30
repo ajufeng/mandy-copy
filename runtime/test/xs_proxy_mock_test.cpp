@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <new>
 #include <utility>
 
@@ -1887,6 +1888,13 @@ int check_xbox_slots() {
     // 78 SetFrameIntervalX(output, interval_us, latency, flags): S_OK, not forwarded to PC slot 78.
     EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK);
     EXPECT(mock->calls[78] == 0 && xs::device_slot_hits(78) == 1);
+    // RT-526: the first call of a slot in the generic branch keeps its caller (no formatter here: hex), a reset
+    // forgets it with the first-call flag, and the next call records it again.
+    EXPECT(xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).rfind("0x", 0) == 0);
+    xs::reset_device_proxy_stats();
+    EXPECT(!xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).empty());
+    EXPECT(hr_of(raw(device, 78, 0, 16667, 1, 0)) == S_OK);
+    EXPECT(xs::device_slot_first_call_seen(78) && xs::device_slot_first_caller(78).rfind("0x", 0) == 0);
     // 79 ScheduleFrameEventX(event, offset_us, pEvent, flags): S_OK, not forwarded to PC slot 79.
     EXPECT(hr_of(raw(device, 79, 0, 0, 0x1234, 0)) == S_OK);
     EXPECT(mock->calls[79] == 0 && xs::device_slot_hits(79) == 1);
@@ -3987,9 +3995,13 @@ int check_list_tail_names() {
     const auto same = [](const char* a, const char* b) { return a && b && std::strcmp(a, b) == 0; };
     EXPECT(same(xs::list_tail_slot_name(83, older), "CopyTextureRegionX"));
     EXPECT(same(xs::list_tail_slot_name(85, newer), "CopyTextureRegionX"));
+    EXPECT(same(xs::list_tail_slot_name(84, older), "CopyResourceX"));
+    EXPECT(same(xs::list_tail_slot_name(86, newer), "CopyResourceX"));
     // The same numbers under the other layout are different methods.
     EXPECT(!xs::list_tail_slot_name(83, newer));  // not a measured slot of the newer layout
+    EXPECT(!xs::list_tail_slot_name(84, newer));  // not a measured slot of the newer layout
     EXPECT(xs::list_tail_slot_name(85, older) && !same(xs::list_tail_slot_name(85, older), "CopyTextureRegionX"));
+    EXPECT(!xs::list_tail_slot_name(86, older));  // not a measured slot of the older layout
     // Every measured newer->older pair has one name, and the eight names differ.
     const unsigned pairs[][2] = {{85, 83}, {86, 84}, {87, 85}, {90, 88}, {91, 89}, {92, 90}, {95, 93}, {96, 94}};
     for (const auto& pair : pairs) {
@@ -4200,7 +4212,6 @@ int check_list_values() {
     EXPECT(device);
     mock->zero_fences = true;  // the gate and write fences start at 0: nothing is reached before the test says so
     xs::reset_list_value_stats();
-    xs::set_list_value_wait_timeout_ms(5000);
     void* qa = make_queue(device);
     void* qb = make_queue(device);
     EXPECT(qa && qb);
@@ -4264,7 +4275,7 @@ int check_list_values() {
     fence_signal(a_written, 2);
     EXPECT(xs::list_values_idle(2000) && cell(3) == 5 && fence_completed(b_gate) == 1);
     stats = xs::list_value_stats();
-    EXPECT(stats.waits_recorded == 1 && stats.gates_held == 1 && stats.gates_met == 1 && stats.gates_timed_out == 0);
+    EXPECT(stats.waits_recorded == 1 && stats.gates_held == 1 && stats.gates_met == 1 && stats.gates_released == 0);
 
     // 3. A wait a write in flight will meet is relayed: the waiter's queue waits on the writer's fence value.
     EXPECT(hr_of(raw(lw, 139, word(allocator), 0)) == S_OK);
@@ -4286,22 +4297,28 @@ int check_list_values() {
     EXPECT(xs::list_values_idle(2000) && cell(4) == 9);
 
     // 4. A met wait costs nothing (a 32-bit one ignores the high half of memory); an unmet one that nothing meets
-    // is bounded: the gate opens after the timeout.
+    // is held, past the old 200 ms timeout, until the title presents: a present queued behind it with nothing else
+    // able to run releases it, counted and logged with the reason.
     g_cells[5] = 0xffffffff00000077ull;
-    xs::set_list_value_wait_timeout_ms(30);
     EXPECT(hr_of(raw(lv, 139, word(allocator), 0)) == S_OK);
     raw(lv, 73, word(&g_cells[5]), 3, 0x77, 1);  // wait32(address, ==, 0x77): met now
     raw(lv, 73, word(&g_cells[6]), 3, 0x77, 1);  // never written
     raw(lv, 14, 1, 1, 1);
     EXPECT(hr_of(raw(lv, 9)) == S_OK);
     g_queue_call_count = 0;
-    const ULONGLONG started = GetTickCount64();
     EXPECT(submit(qb, lv) == 0);
     EXPECT(g_queue_call_count == 2 && queue_call_is(0, qb_mock, 15, word(b_gate), 2));
-    EXPECT(xs::list_values_idle(3000) && fence_completed(b_gate) == 2 && GetTickCount64() - started >= 20);
+    EXPECT(!xs::list_values_idle(400) && fence_completed(b_gate) == 1);  // held: no timeout
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_timed_out == 1 && stats.waits_met_at_submit >= 1);
-    xs::set_list_value_wait_timeout_ms(5000);
+    EXPECT(stats.gates_released == 0 && stats.waits_met_at_submit >= 1);
+    // steady_clock, not GetTickCount64: avoids coarse 15.6 ms tick steps (upstream a5314101c)
+    const auto presented = std::chrono::steady_clock::now();
+    xs::note_list_value_present();
+    EXPECT(xs::list_values_idle(3000) && fence_completed(b_gate) == 2 &&
+           std::chrono::steady_clock::now() - presented < std::chrono::milliseconds(1000));
+    stats = xs::list_value_stats();
+    EXPECT(stats.gates_released == 1 && stats.released_present == 1 && stats.released_cycle == 0 &&
+           stats.released_stalled == 0 && stats.met_after_release == 0);
 
     // 5. Memory the title's CPU writes opens a gate too (the pump looks at it while a gate is held).
     EXPECT(hr_of(raw(lv, 139, word(allocator), 0)) == S_OK);
@@ -4361,18 +4378,18 @@ int check_list_values() {
 
     // 7. A query open across a wait defers the cut to its EndQuery: a list must end the queries it begins.
     EXPECT(hr_of(raw(lw, 139, word(allocator), 0)) == S_OK);
-    raw(lw, 56, 0x1111, D3D12_QUERY_TYPE_OCCLUSION, 0);  // BeginQuery -> PC 52
+    raw(lw, 28, 0x1111, D3D12_QUERY_TYPE_OCCLUSION, 0);  // BeginQuery -> PC 52
     raw(lw, 12, 3, 1, 0, 0);                              // DrawInstanced
     raw(lw, 74, word(&g_cells[6]), 7, 1, 1);
     EXPECT(xs::list_proxy_part_count(lw) == 1 && xs::list_value_stats().cuts_deferred == 1);
-    raw(lw, 57, 0x1111, D3D12_QUERY_TYPE_OCCLUSION, 0);  // EndQuery -> PC 53: the cut happens here
+    raw(lw, 29, 0x1111, D3D12_QUERY_TYPE_OCCLUSION, 0);  // EndQuery -> PC 53: the cut happens here
     EXPECT(xs::list_proxy_part_count(lw) == 2);
     EXPECT(hr_of(raw(lw, 9)) == S_OK);
     EXPECT(xs::list_value_stats().cut_failures == 0);
 
     // 8. Writes before a part's first wait (no work yet) land before the queue stands at it, without a cut: the
     // title's direct lists write job tags as their first calls and then wait for compute results whose lists wait
-    // for those tags; a gate ahead of the writes would hold both queues until the timeout.
+    // for those tags; a gate ahead of the writes would hold both queues until nothing else could run.
     EXPECT(hr_of(raw(lw, 139, word(allocator), 0)) == S_OK);
     raw(lw, 72, word(&g_cells[3]), 0x55, 0, 0);  // write64 first
     raw(lw, 74, word(&g_cells[7]), 7, 2, 1);     // then a wait (memory holds 1)
@@ -4415,13 +4432,14 @@ int check_list_values() {
     EXPECT(a_gate->refs == 0 && a_written->refs == 0 && b_gate->refs == 0 && b_written->refs == 0);
     EXPECT(release(device) == 0 && mock->refs == 0);
     std::printf("%s: list memory writes land after their part, waits hold their part behind a gate (relayed onto a "
-                "write in flight, bounded by a timeout), and a wait after work cuts the list with its state replayed\n",
+                "write in flight, released unmet only when nothing else can run), and a wait after work cuts the list "
+                "with its state replayed\n",
                 g_label);
     return 0;
 }
 
 // ---- 15. List values, the rest: LEONIDA_LIST_VALUES=0, bundles, ClearState, root constants, landing order across
-// queues, the short timeout for every wait, CopyPageMappingsBatchX behind held work, value stores, the exit ----
+// queues, holding and releasing waits, CopyPageMappingsBatchX behind held work, value stores, the exit ----
 
 alignas(64) std::uint64_t g_cells2[32];
 
@@ -4447,6 +4465,12 @@ std::uint64_t logged_signal(const Mock* queue, const Mock* fence) {
         if (g_queue_calls[i].queue == queue && g_queue_calls[i].slot == 14 && g_queue_calls[i].a1 == word(fence))
             return g_queue_calls[i].a2;
     return 0;
+}
+
+// The write fence whose Signals the test says the layer holds (section 5c, 11c): not running work.
+Mock* g_held_fence = nullptr;
+bool held_fence_hook(ID3D12Fence* fence, std::uint64_t) {
+    return reinterpret_cast<Mock*>(fence) != g_held_fence;
 }
 
 DWORD WINAPI tear_reader(LPVOID) {
@@ -4493,7 +4517,6 @@ int check_list_values_more() {
     EXPECT(device);
     mock->zero_fences = true;
     xs::reset_list_value_stats();
-    xs::set_list_value_wait_timeout_ms(5000);
     void* qa = make_queue(device);
     void* qb = make_queue(device);
     void* qc = make_queue(device);
@@ -4615,11 +4638,9 @@ int check_list_values_more() {
     EXPECT(xs::list_values_idle(2000) && fence_completed(a_written) == 1);
     EXPECT(cell2(2) == 2 && cell2(3) == 0xA);
 
-    // 5. Four gates in a row that time out give the short timeout to every wait whose address was never met (a new
-    // address each time here, so none times out three times on its own). A wait cut short and met in the rest of the
-    // full timeout keeps the full timeout for its address only; a gate cut short and met within its short timeout
-    // gives every wait the full timeout again.
-    xs::set_list_value_wait_timeout_ms(100);
+    // 5. A wait is held until its value is in memory, with no timeout (before: let go after 200 ms), while work that
+    // does not depend on it goes on; it goes without its value only when nothing else can make progress: in a cycle
+    // at once, and, with nothing writing it, when the title stops calling (here: no present).
     xs::reset_list_value_stats();
     const auto hold_on = [&](void* queue, int index, std::uint64_t reference) -> bool {
         if (FAILED(hr_of(raw(lb, 139, word(allocator), 0)))) return false;
@@ -4635,45 +4656,76 @@ int check_list_values_more() {
     const auto set_cell = [](int index, std::uint64_t value) {
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_cells2[index]), static_cast<LONG64>(value));
     };
-    for (int i = 0; i < 4; ++i) EXPECT(hold(4 + i) && xs::list_values_idle(3000));
-    stats = xs::list_value_stats();
-    EXPECT(stats.gates_held == 4 && stats.gates_timed_out == 4 && stats.demotions == 1 && stats.gates_short == 0);
+    // One list on queue A writing `value` to a cell; the value of A's write fence it lands at.
+    const auto write_on_a = [&](int index, std::uint64_t value, std::uint64_t& signal_value) -> bool {
+        if (FAILED(hr_of(raw(direct, 139, word(allocator), 0)))) return false;
+        raw(direct, 14, 1, 1, 1);  // Dispatch
+        raw(direct, 72, word(&g_cells2[index]), value, 0, 0);  // write64
+        if (FAILED(hr_of(raw(direct, 9)))) return false;
+        g_queue_call_count = 0;
+        if (submit(qa, direct) != 0) return false;
+        signal_value = logged_signal(qa_mock, a_written);
+        return signal_value != 0;
+    };
+    // 5a. The writer comes 300 ms after the wait, later than the old timeout: the gate opens only once the write has
+    //     landed (the waiting list runs after the write), and is counted met.
+    // 5b. Meanwhile queue A's work that the wait does not concern lands at once.
     Clock::time_point started = Clock::now();
-    EXPECT(hold(8) && xs::list_values_idle(3000) && ms_since(started) < 60);  // a new address: cut short
+    const std::uint64_t b_gate_before = fence_completed(b_gate);
+    EXPECT(hold_on(qb, 4, 1));
+    Sleep(300);
+    EXPECT(fence_completed(b_gate) == b_gate_before && cell2(4) == 0);
+    std::uint64_t unrelated = 0;
+    EXPECT(write_on_a(5, 7, unrelated));
+    fence_signal(a_written, unrelated);
+    for (int i = 0; i < 2000 && cell2(5) != 7; ++i) Sleep(1);
+    EXPECT(cell2(5) == 7 && fence_completed(b_gate) == b_gate_before);  // A's write landed, B still held
+    std::uint64_t producer = 0;
+    EXPECT(write_on_a(4, 1, producer));
+    Sleep(50);
+    EXPECT(fence_completed(b_gate) == b_gate_before && cell2(4) == 0);  // written on the GPU only once A ran
+    fence_signal(a_written, producer);
+    EXPECT(xs::list_values_idle(3000) && cell2(4) == 1 && fence_completed(b_gate) == b_gate_before + 1);
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_short == 1 && stats.gates_timed_out == 5 && stats.late_met == 0);
-    set_cell(8, 1);  // late, within the full timeout
-    for (int i = 0; i < 2000 && xs::list_value_stats().late_met == 0; ++i) Sleep(1);
-    EXPECT(xs::list_value_stats().late_met == 1);
+    EXPECT(stats.gates_held == 1 && stats.gates_met == 1 && stats.gates_released == 0 && ms_since(started) >= 300);
+    // 5c. A queue stands at a wait that its own later list writes, a list the layer holds behind that wait (the hook
+    //     says its Signal never reached the GPU): a cycle, released at once, without a present.
+    g_held_fence = b_written;
+    xs::set_list_value_signal_submitted_hook(&held_fence_hook);
+    EXPECT(hold_on(qb, 6, 1));
+    EXPECT(hr_of(raw(lb, 139, word(allocator), 0)) == S_OK);
+    raw(lb, 14, 1, 1, 1);
+    raw(lb, 72, word(&g_cells2[6]), 1, 0, 0);
+    EXPECT(hr_of(raw(lb, 9)) == S_OK);
+    g_queue_call_count = 0;
     started = Clock::now();
-    EXPECT(hold(9) && xs::list_values_idle(3000) && ms_since(started) < 60);  // still demoted for a new address
+    EXPECT(submit(qb, lb) == 0);
+    const std::uint64_t own_write = logged_signal(qb_mock, b_written);
+    EXPECT(own_write != 0);
+    // The pump counts the decision before the releaser signals the fence.
+    const std::uint64_t expected_gate = b_gate_before + 2;
+    while (ms_since(started) < 1000 &&
+           (xs::list_value_stats().released_cycle == 0 || fence_completed(b_gate) < expected_gate))
+        Sleep(1);
+    EXPECT(xs::list_value_stats().released_cycle == 1 && ms_since(started) < 1000);
+    EXPECT(fence_completed(b_gate) == expected_gate && cell2(6) == 0);
+    xs::set_list_value_signal_submitted_hook(nullptr);
+    g_held_fence = nullptr;
+    fence_signal(b_written, own_write);  // the held list ran: its write lands, and the release is seen met later
+    EXPECT(xs::list_values_idle(3000) && cell2(6) == 1);
+    for (int i = 0; i < 2000 && xs::list_value_stats().met_after_release == 0; ++i) Sleep(1);
+    EXPECT(xs::list_value_stats().met_after_release == 1);
+    // 5d. Nothing writes the value, nothing else runs, and the title presents nothing: held while the title calls; it
+    //     goes once the title has made no queue call for the stall period (its threads wait for the held work).
+    started = Clock::now();
+    EXPECT(hold(7));
+    Sleep(300);
+    EXPECT(fence_completed(b_gate) == b_gate_before + 2 && xs::list_value_stats().released_stalled == 0);
+    for (int i = 0; i < 5000 && xs::list_value_stats().released_stalled == 0; ++i) Sleep(1);
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_short == 2 && stats.gates_timed_out == 6 && stats.demotions == 1);
-    // Cell 8 was met before: it keeps the full timeout (met here after 30 ms, within it), and the demotion stays.
-    EXPECT(hold_on(qb, 8, 2) && !xs::list_values_idle(30));
-    set_cell(8, 2);
-    EXPECT(xs::list_values_idle(3000));
-    stats = xs::list_value_stats();
-    EXPECT(stats.gates_short == 2 && stats.gates_met == 1 && stats.gates_timed_out == 6);
-    started = Clock::now();
-    EXPECT(hold(10) && xs::list_values_idle(3000) && ms_since(started) < 60);
-    EXPECT(xs::list_value_stats().gates_short == 3);
-    // A gate cut short and met within its short timeout lifts the demotion (the write follows the submission at
-    // once; a slow machine may need another try).
-    bool lifted = false;
-    for (int i = 0; i < 3 && !lifted; ++i) {
-        const std::uint64_t met_before = xs::list_value_stats().gates_met;
-        EXPECT(hold(11 + i));
-        set_cell(11 + i, 1);
-        EXPECT(xs::list_values_idle(3000));
-        lifted = xs::list_value_stats().gates_met == met_before + 1;
-    }
-    EXPECT(lifted);
-    const std::uint64_t short_before = xs::list_value_stats().gates_short;
-    started = Clock::now();
-    EXPECT(hold(14) && !xs::list_values_idle(40));  // a new address, the full timeout again
-    EXPECT(xs::list_values_idle(3000) && ms_since(started) >= 90);
-    EXPECT(xs::list_value_stats().gates_short == short_before && xs::list_value_stats().demotions == 1);
+    EXPECT(stats.released_stalled == 1 && stats.released_present == 0 && stats.gates_released == 2 &&
+           ms_since(started) >= 1900);
+    EXPECT(xs::list_values_idle(3000) && fence_completed(b_gate) == b_gate_before + 3);
 
     // 6. CopyPageMappingsBatchX behind work the queue has not done: the call returns, and the remap (of a copy of
     // the batches) runs once the queue gets there, before the gate its later work waits on opens. With the earlier
@@ -4693,16 +4745,16 @@ int check_list_values_more() {
     EXPECT(g_queue_call_count == 2 && queue_call_is(0, qc_mock, 14, word(c_written), 1) &&
            queue_call_is(1, qc_mock, 15, word(c_gate), 1));
     EXPECT(!xs::list_values_idle(30) && fence_completed(c_gate) == 0 && g_page_mapping.count == 0);
-    // A memory wait behind the remap on the same queue: its time starts when the remap's gate opens, not at its
-    // submission (held 150 ms behind the remap, it does not open at once then).
-    const std::uint64_t timed_out_before = xs::list_value_stats().gates_timed_out;
+    // A memory wait behind the remap on the same queue: held behind it, and after it until memory meets it.
+    const std::uint64_t released_before = xs::list_value_stats().gates_released;
     EXPECT(hold_on(qc, 15, 1));
     Sleep(150);
-    EXPECT(fence_completed(c_gate) == 0 && xs::list_value_stats().gates_timed_out == timed_out_before);
+    EXPECT(fence_completed(c_gate) == 0 && xs::list_value_stats().gates_released == released_before);
     fence_signal(c_written, 1);
     EXPECT(!xs::list_values_idle(40) && fence_completed(c_gate) == 1);
+    set_cell(15, 1);
     EXPECT(xs::list_values_idle(3000) && fence_completed(c_gate) == 2);
-    EXPECT(xs::list_value_stats().gates_timed_out == timed_out_before + 1);
+    EXPECT(xs::list_value_stats().gates_released == released_before);
     EXPECT(g_page_mapping.count == 1 && g_page_mapping.batches != remap && g_page_mapping.pool == 0x7000000000 &&
            g_page_mapping.pages == 16 && g_page_mapping.first_destination == 0x9000000000 &&
            g_page_mapping.first_count == 2 && g_page_mapping.first_ranges[0].start == 4 &&
@@ -4718,7 +4770,6 @@ int check_list_values_more() {
     EXPECT(stats.remaps_deferred == 1 && stats.remaps_now == 1);
     qc_mock->signals_complete = false;
     xs::set_copy_page_mappings_hook(nullptr);
-    xs::set_list_value_wait_timeout_ms(5000);
 
     // 7. Value stores: an aligned 4- or 8-byte value in one locked access (a reader polling it never sees half of
     // each), an unaligned one byte by byte, memory that cannot be written reported, not raised.
@@ -4746,7 +4797,6 @@ int check_list_values_more() {
     // begin/end pair is the GPU work's, not one landing time), flag 2 as the QPC value the queue's clock calibration
     // gives. A pre-write that lands before its part ran (the gate is held) takes the CPU's clock instead.
     xs::reset_list_value_stats();
-    xs::set_list_value_wait_timeout_ms(5000);
     EXPECT(hr_of(raw(direct, 139, word(allocator), 0)) == S_OK);
     const unsigned end_queries = direct_real->calls[53], resolves = direct_real->calls[54];
     raw(direct, 72, word(&g_cells2[20]), 0, 0, 1);  // begin
@@ -4797,7 +4847,7 @@ int check_list_values_more() {
     EXPECT(xs::list_values_idle(3000));
 
     // 10. A GPU wait for a label a CPU job of the title's writes later never blocks the submitting thread: the
-    // submission returns at once with the gate held (with a 5 s timeout), a submission behind it on the same queue
+    // submission returns at once with the gate held, a submission behind it on the same queue
     // returns at once too, and the CPU job's write (on another thread, 100 ms later) opens the gate.
     const std::uint64_t met_before = xs::list_value_stats().gates_met;
     started = Clock::now();
@@ -4811,37 +4861,26 @@ int check_list_values_more() {
     WaitForSingleObject(job, INFINITE);
     CloseHandle(job);
 
-    // 11. Work-aware timeout in Pump (src/list_value_wait_budget.h):
-    //   a) a matching in-flight producer pauses a held memory gate past the idle timeout until the producer lands;
-    //   b) a busy releaser executing an action gate pauses a concurrent memory gate past the idle timeout;
-    //   c) a demoted gate (4 ms budget) scales its pause caps with its short budget so unrelated active work does not
-    //      hold it for the full timeout's cap;
-    //   d) a matching producer stuck behind an unsignalled fence still hits a finite pause cap instead of hanging.
-    const auto write_on_a = [&](int index, std::uint64_t value, std::uint64_t& signal_value) -> bool {
-        if (FAILED(hr_of(raw(direct, 139, word(allocator), 0)))) return false;
-        raw(direct, 14, 1, 1, 1);  // Dispatch
-        raw(direct, 72, word(&g_cells2[index]), value, 0, 0);  // write64
-        if (FAILED(hr_of(raw(direct, 9)))) return false;
-        g_queue_call_count = 0;
-        if (submit(qa, direct) != 0) return false;
-        signal_value = logged_signal(qa_mock, a_written);
-        return signal_value != 0;
-    };
-    xs::set_list_value_wait_timeout_ms(40);
+    // 11. What counts as progress (src/list_value_progress.h):
+    //   a) a matching write in flight on the GPU keeps a held gate shut, even past a present, until it lands;
+    //   b) a releaser running held work (an action gate's remap) keeps a concurrent memory gate shut;
+    //   c) a writer the layer holds (its Signal never reached the GPU, behind a relayed wait or a title fence) is not
+    //      progress: at a present the gate goes, and the write still lands later.
     xs::reset_list_value_stats();
-    // 11a. Wait on qb before qa submits its matching write (so relay() misses it and Pump holds a gate).
+    // 11a. Wait on qb before qa submits its matching write (so relay() misses it and the pump holds a gate).
     EXPECT(hold_on(qb, 27, 1));
     std::uint64_t producer_sig = 0;
     EXPECT(write_on_a(27, 1, producer_sig));
-    EXPECT(!xs::list_values_idle(150));  // >3x the 40 ms idle timeout: pauses while producer is in flight
+    xs::note_list_value_present();
+    EXPECT(!xs::list_values_idle(300));  // the producer runs: neither the present nor the time releases the gate
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_timed_out == 0 && stats.gates_met == 0 && cell2(27) == 0);
+    EXPECT(stats.gates_released == 0 && stats.gates_met == 0 && cell2(27) == 0);
     fence_signal(a_written, producer_sig);
     EXPECT(xs::list_values_idle(3000) && cell2(27) == 1);
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_met == 1 && stats.gates_timed_out == 0);
+    EXPECT(stats.gates_met == 1 && stats.gates_released == 0);
 
-    // 11b. Releaser inside a 150 ms action gate pauses a concurrent memory gate past the 40 ms idle timeout.
+    // 11b. Releaser inside a 150 ms action gate: a concurrent memory gate stays shut, met once the action wrote.
     xs::set_copy_page_mappings_hook([](std::uint32_t, const rt::xmem::PageBatch*, std::uintptr_t, std::uint32_t,
                                        std::uint32_t) -> bool {
         Sleep(150);
@@ -4853,47 +4892,144 @@ int check_list_values_more() {
     const std::uint64_t action_sig = logged_signal(qc_mock, c_written);
     EXPECT(action_sig != 0);
     const std::uint64_t met_before_rel = xs::list_value_stats().gates_met;
-    const std::uint64_t to_before_rel = xs::list_value_stats().gates_timed_out;
     EXPECT(hold_on(qb, 28, 1));
+    xs::note_list_value_present();
     fence_signal(c_written, action_sig);
     EXPECT(xs::list_values_idle(3000) && cell2(28) == 1);
     xs::set_copy_page_mappings_hook(nullptr);
     stats = xs::list_value_stats();
-    EXPECT(stats.gates_met == met_before_rel + 1 && stats.gates_timed_out == to_before_rel);
+    EXPECT(stats.gates_met == met_before_rel + 1 && stats.gates_released == 0);
 
-    // 11c. Demoted gate (3 timeouts -> 4 ms budget) with unrelated in-flight work on qa times out in a few ms, not
-    // the 12 s active-work cap of the 40 ms full timeout.
-    for (int i = 0; i < 3; ++i) EXPECT(hold_on(qb, 29, 1) && xs::list_values_idle(3000));
-    std::uint64_t unrelated_sig = 0;
-    EXPECT(write_on_a(30, 1, unrelated_sig));
-    const std::uint64_t short_before_dem = xs::list_value_stats().gates_short;
-    const std::uint64_t to_before_dem = xs::list_value_stats().gates_timed_out;
-    started = Clock::now();
-    EXPECT(hold_on(qb, 29, 1));
-    for (int i = 0; i < 1000 && xs::list_value_stats().gates_timed_out == to_before_dem; ++i) Sleep(1);
-    const auto demoted_active_ms = ms_since(started);
-    EXPECT(xs::list_value_stats().gates_timed_out == to_before_dem + 1 &&
-           xs::list_value_stats().gates_short == short_before_dem + 1 && demoted_active_ms < 500);
-    fence_signal(a_written, unrelated_sig);
-    EXPECT(xs::list_values_idle(3000));
-
-    // 11d. Stuck matching producer (fence never signals) still hits the finite max pause cap instead of hanging.
-    const std::uint64_t to_before_stuck = xs::list_value_stats().gates_timed_out;
-    started = Clock::now();
+    // 11c. The writer is held in the layer: a present releases the gate (a root: nothing that runs can meet it).
     EXPECT(hold_on(qb, 29, 1));
     std::uint64_t stuck_sig = 0;
+    g_held_fence = a_written;
+    xs::set_list_value_signal_submitted_hook(&held_fence_hook);
     EXPECT(write_on_a(29, 1, stuck_sig));
-    for (int i = 0; i < 1000 && xs::list_value_stats().gates_timed_out == to_before_stuck; ++i) Sleep(1);
-    const auto stuck_producer_ms = ms_since(started);
-    EXPECT(xs::list_value_stats().gates_timed_out == to_before_stuck + 1 && stuck_producer_ms < 500);
+    EXPECT(!xs::list_values_idle(100) && xs::list_value_stats().gates_released == 0);  // no present yet
+    started = Clock::now();
+    xs::note_list_value_present();
+    for (int i = 0; i < 2000 && xs::list_value_stats().released_present == 0; ++i) Sleep(1);
+    EXPECT(xs::list_value_stats().released_present == 1 && ms_since(started) < 1000);
+    xs::set_list_value_signal_submitted_hook(nullptr);
+    g_held_fence = nullptr;
     fence_signal(a_written, stuck_sig);
-    EXPECT(xs::list_values_idle(3000));
-    xs::set_list_value_wait_timeout_ms(5000);
+    EXPECT(xs::list_values_idle(3000) && cell2(29) == 1);
+
+    // 11d. Direct relay() MUST NOT relay onto a WriteGroup whose Signal is held in the layer (!signal_submitted), even
+    //      when after_gate == 0 (e.g. producer held behind a title fence); otherwise a cross-queue cycle with that
+    //      title fence would bypass Pump::gates_ and deadlock permanently.
+    xs::reset_list_value_stats();
+    std::uint64_t held_wr_sig = 0;
+    g_held_fence = a_written;
+    xs::set_list_value_signal_submitted_hook(&held_fence_hook);
+    EXPECT(write_on_a(30, 1, held_wr_sig));
+    EXPECT(hold_on(qb, 30, 1));
+    stats = xs::list_value_stats();
+    EXPECT(stats.waits_relayed == 0 && stats.gates_held == 1);
+    started = Clock::now();
+    xs::note_list_value_present();
+    for (int i = 0; i < 2000 && xs::list_value_stats().released_present == 0; ++i) Sleep(1);
+    EXPECT(xs::list_value_stats().released_present == 1 && ms_since(started) < 1000);
+    xs::set_list_value_signal_submitted_hook(nullptr);
+    g_held_fence = nullptr;
+    fence_signal(a_written, held_wr_sig);
+    EXPECT(xs::list_values_idle(3000) && cell2(30) == 1);
+
+    // 11e. CopyPageMappingsBatchX on a queue already held behind a pending gate OR an unsatisfied fence wait defers
+    //      immediately (< 10 ms) without burning the 16 ms synchronous wait, while an unheld queue runs its bounded
+    //      synchronous wait (does not falsely defer immediately).
+    xs::set_copy_page_mappings_hook(&record_page_mapping);
+    g_page_mapping = {};
+    EXPECT(hold_on(qc, 31, 1));
+    g_queue_call_count = 0;
+    started = Clock::now();
+    EXPECT(hr_of(raw(qc, 31, 1, word(remap), 0x7000000000, 16, 0)) == S_OK);
+    const auto held_defer_ms = ms_since(started);
+    EXPECT(held_defer_ms < 10 && g_page_mapping.count == 0);
+    const std::uint64_t remap_sig = logged_signal(qc_mock, c_written);
+    EXPECT(remap_sig != 0);
+    set_cell(31, 1);
+    fence_signal(c_written, remap_sig);
+    EXPECT(xs::list_values_idle(3000) && g_page_mapping.count == 1);
+
+    // Held behind an unsatisfied fence wait (no pending gate on qa, simulated via held_fence_hook): defers immediately.
+    g_page_mapping = {};
+    g_held_fence = a_written;
+    xs::set_list_value_signal_submitted_hook(&held_fence_hook);
+    g_queue_call_count = 0;
+    started = Clock::now();
+    EXPECT(hr_of(raw(qa, 31, 1, word(remap), 0x7000000000, 16, 0)) == S_OK);
+    EXPECT(ms_since(started) < 10 && g_page_mapping.count == 0);
+    const std::uint64_t a_held_remap_sig = logged_signal(qa_mock, a_written);
+    EXPECT(a_held_remap_sig != 0);
+    xs::set_list_value_signal_submitted_hook(nullptr);
+    g_held_fence = nullptr;
+    fence_signal(a_written, a_held_remap_sig);
+    EXPECT(xs::list_values_idle(3000) && g_page_mapping.count == 1);
+
+    // Unheld queue (no pending gate, hook clear): runs the bounded 16 ms synchronous wait instead of deferring at 0 ms.
+    g_page_mapping = {};
+    g_queue_call_count = 0;
+    started = Clock::now();
+    EXPECT(hr_of(raw(qa, 31, 1, word(remap), 0x7000000000, 16, 0)) == S_OK);
+    EXPECT(ms_since(started) >= 12 && g_page_mapping.count == 0);
+    const std::uint64_t a_unheld_remap_sig = logged_signal(qa_mock, a_written);
+    EXPECT(a_unheld_remap_sig != 0);
+    fence_signal(a_written, a_unheld_remap_sig);
+    EXPECT(xs::list_values_idle(3000) && g_page_mapping.count == 1);
+    xs::set_copy_page_mappings_hook(nullptr);
+
+    // 11f. Delayed submission (e.g. LEONIDA_SUBMIT_ASYNC > 0 where async_worker submits Signal after add_writes(), or
+    //      a non-cyclic title fence unblocks the producer): Pump::pass() retries retroactive GPU-to-GPU relaying once
+    //      signal_submitted() flips false -> true, BEFORE the producer finishes on the GPU.
+    set_cell(30, 0);
+    xs::reset_list_value_stats();
+    static std::atomic<int> g_delayed_relay_calls{0};
+    static ID3D12Fence* g_delayed_relay_target_fence = nullptr;
+    static std::uint64_t g_delayed_relay_target_val = 0;
+    g_delayed_relay_calls.store(0, std::memory_order_relaxed);
+    g_delayed_relay_target_fence = nullptr;
+    g_delayed_relay_target_val = 0;
+    xs::set_list_value_relay_wait_hook([](ID3D12Fence*, std::uint64_t, ID3D12Fence* tf, std::uint64_t tv) -> bool {
+        g_delayed_relay_target_fence = tf;
+        g_delayed_relay_target_val = tv;
+        g_delayed_relay_calls.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    });
+    g_held_fence = a_written;
+    xs::set_list_value_signal_submitted_hook(&held_fence_hook);
+    EXPECT(hold_on(qb, 30, 1));
+    std::uint64_t delayed_wr_sig = 0;
+    EXPECT(write_on_a(30, 1, delayed_wr_sig));
+    Sleep(20);
+    stats = xs::list_value_stats();
+    EXPECT(stats.waits_relayed == 0 && stats.gates_held == 1 &&
+           g_delayed_relay_calls.load(std::memory_order_acquire) == 0);
+    // Producer Signal now reaches the GPU (still not completed on GPU!): Pump::pass() retroactively relays the gate.
+    xs::set_list_value_signal_submitted_hook(nullptr);
+    g_held_fence = nullptr;
+    for (int i = 0; i < 2000 && xs::list_value_stats().waits_relayed == 0; ++i) Sleep(1);
+    stats = xs::list_value_stats();
+    EXPECT(stats.waits_relayed == 1 && stats.gates_met == 1 && stats.gates_released == 0);
+    EXPECT(g_delayed_relay_calls.load(std::memory_order_acquire) == 1 &&
+           g_delayed_relay_target_fence == reinterpret_cast<ID3D12Fence*>(a_written) &&
+           g_delayed_relay_target_val == delayed_wr_sig);
+    xs::set_list_value_relay_wait_hook(nullptr);
+    fence_signal(a_written, delayed_wr_sig);
+    EXPECT(xs::list_values_idle(3000) && cell2(30) == 1);
 
     // 8. stop() ends both threads. Afterwards nothing new is landed or opened (the process is ending: a gate
     // signalled from another thread could open one whose remap was skipped, or go below one still to come), and
-    // CopyPageMappingsBatchX remaps at the call rather than wait for a queue whose gates stay shut.
+    // CopyPageMappingsBatchX remaps at the call rather than wait for a queue whose gates stay shut. A gate held at the
+    // time (nothing writes it) does not keep stop() waiting, and stays shut.
+    const std::uint64_t held_at_stop = fence_completed(b_gate);
+    EXPECT(hold(17) && !xs::list_values_idle(50));
+    started = Clock::now();
     xs::stop_list_values(2000);
+    EXPECT(ms_since(started) < 1000);
+    Sleep(20);
+    EXPECT(fence_completed(b_gate) == held_at_stop);
     const std::uint64_t gates_before = fence_completed(b_gate);
     EXPECT(hold(16));
     Sleep(20);
@@ -4916,11 +5052,12 @@ int check_list_values_more() {
            c_gate->refs == 0);
     EXPECT(release(device) == 0 && mock->refs == 0);
     std::printf("%s: with LEONIDA_LIST_VALUES=0 and on bundles writes and waits are no-ops, a bundle's and "
-                "ClearState's state carry over a cut, writes land in submission order across queues, timeouts in a "
-                "row shorten the waits for addresses never met until one cut short is met, a gate's time starts at "
-                "its queue's head, a page remap behind held work is deferred, value stores do not tear, and nothing "
-                "is opened after stop(); timestamp writes land the GPU's timestamps, and a wait for a label a CPU job "
-                "writes later never blocks the submitting thread\n",
+                "ClearState's state carry over a cut, writes land in submission order across queues, a wait is held "
+                "until its write lands however late while other queues' writes land, a cycle and a wait nothing "
+                "writes are released only when nothing else can run (at once, at a present, when the title stops "
+                "calling), a page remap behind held work is deferred, value stores do not tear, and nothing "
+                "is opened after stop(), which a held gate does not delay; timestamp writes land the GPU's "
+                "timestamps, and a wait for a label a CPU job writes later never blocks the submitting thread\n",
                 g_label);
     return 0;
 }
@@ -4942,13 +5079,24 @@ int check_console_command_list() {
     // 1. Slot mapping checks
     EXPECT(xs::console_to_pc_list_slot(14) == 14);   // Dispatch
     EXPECT(xs::console_to_pc_list_slot(26) == 26);   // ResourceBarrier
+    EXPECT(xs::console_to_pc_list_slot(27) == xs::kListNotForwarded);
+    EXPECT(xs::console_to_pc_list_slot(28) == 52);   // BeginQuery
+    EXPECT(xs::console_to_pc_list_slot(29) == 53);   // EndQuery
+    EXPECT(xs::console_to_pc_list_slot(30) == 54);   // ResolveQueryData
     EXPECT(xs::console_to_pc_list_slot(31) == 27);   // ExecuteBundle
     EXPECT(xs::console_to_pc_list_slot(32) == 28);   // SetDescriptorHeaps
     EXPECT(xs::console_to_pc_list_slot(33) == 29);   // SetComputeRootSignature
     EXPECT(xs::console_to_pc_list_slot(35) == 31);   // SetComputeRootDescriptorTable
-    EXPECT(xs::console_to_pc_list_slot(60) == 58);   // EndEvent
+    EXPECT(xs::console_to_pc_list_slot(56) == xs::kListNotForwarded);
+    EXPECT(xs::console_to_pc_list_slot(57) == xs::kListNotForwarded);
+    EXPECT(xs::console_to_pc_list_slot(58) == xs::kListNotForwarded);
+    EXPECT(xs::console_to_pc_list_slot(59) == 55);   // SetPredication
+    EXPECT(xs::console_to_pc_list_slot(60) == 58);   // EndEvent (newer layout)
     EXPECT(xs::console_to_pc_list_slot(61) == 59);   // ExecuteIndirect
-    EXPECT(xs::console_to_pc_list_slot(85) == 16);   // CopyTextureRegion
+    EXPECT(xs::console_to_pc_list_slot(62) == xs::kListNotForwarded); // CopyMemoryToMemoryX (handled by proxy)
+    EXPECT(xs::console_to_pc_list_slot(85) == 16);   // CopyTextureRegionX -> CopyTextureRegion
+    EXPECT(xs::console_to_pc_list_slot(86) == 17);   // CopyResourceX -> CopyResource
+    EXPECT(xs::console_to_pc_list_slot(129) == 79);  // DispatchMesh (newer console layout)
     EXPECT(xs::console_to_pc_list_slot(139) == 10);  // Reset, as the retail title calls it
     EXPECT(xs::console_to_pc_list_slot(146) == 80);  // GCL7 Barrier
     EXPECT(xs::console_to_pc_list_slot(148) == xs::kListNotForwarded); // AllocateUploadMemory
@@ -5027,6 +5175,18 @@ int check_console_command_list() {
     EXPECT(xs::list_slot_hits(33) == 1);
     EXPECT(xs::list_slot_first_call_seen(33));
 
+    // Console slot 28/29/30 (BeginQuery / EndQuery / ResolveQueryData) -> PC slots 52/53/54
+    raw(list_proxy, 28, 0x3000, D3D12_QUERY_TYPE_OCCLUSION, 3, 0);
+    EXPECT(real_list->calls[52] == 1 && real_list->args[52][0] == 0x3000 &&
+           real_list->args[52][1] == D3D12_QUERY_TYPE_OCCLUSION && real_list->args[52][2] == 3);
+    raw(list_proxy, 29, 0x3000, D3D12_QUERY_TYPE_OCCLUSION, 3, 0);
+    EXPECT(real_list->calls[53] == 1 && real_list->args[53][0] == 0x3000 &&
+           real_list->args[53][1] == D3D12_QUERY_TYPE_OCCLUSION && real_list->args[53][2] == 3);
+    raw(list_proxy, 30, 0x3000, D3D12_QUERY_TYPE_OCCLUSION, 3, 21, 0x4000, 0x100);
+    EXPECT(real_list->calls[54] == 1 && real_list->args[54][0] == 0x3000 &&
+           real_list->args[54][1] == D3D12_QUERY_TYPE_OCCLUSION && real_list->args[54][2] == 3 &&
+           real_list->args[54][3] == 21 && real_list->args[54][4] == 0x4000 && real_list->args[54][5] == 0x100);
+
     // Console slot 60 (EndEvent) -> PC slot 58
     raw(list_proxy, 60, 0, 0, 0, 0);
     EXPECT(real_list->calls[58] == 1);
@@ -5035,6 +5195,23 @@ int check_console_command_list() {
     raw(list_proxy, 61, 0x10, 0x20, 0x30, 0x40);
     EXPECT(real_list->calls[59] == 1);
     EXPECT(real_list->args[59][0] == 0x10);
+
+    // Console slot 80 (DispatchX(x, y, z, flags)) -> PC slot 14 (Dispatch(x, y, z))
+    raw(list_proxy, 80, 16, 2, 1, 0x8020);
+    EXPECT(real_list->calls[14] == 1);
+    EXPECT(real_list->args[14][0] == 16 && real_list->args[14][1] == 2 && real_list->args[14][2] == 1);
+
+    // Console slot 86 (CopyResourceX) -> PC slot 17 (CopyResource(dst, src); Flags ignored)
+    raw(list_proxy, 86, 0x1111, 0x2222, 0, 0);
+    EXPECT(real_list->calls[17] == 1);
+    EXPECT(real_list->args[17][0] == 0x1111);
+    EXPECT(real_list->args[17][1] == 0x2222);
+    EXPECT(xs::list_slot_hits(86) == 1);
+    EXPECT(xs::list_slot_first_call_seen(86));
+
+    // Console slot 129 (DispatchMesh) on base 60-slot list returns E_NOTIMPL (PC slot 79 >= 60)
+    EXPECT(hr_of(raw(list_proxy, 129, 92, 1, 1, 0)) == E_NOTIMPL);
+    EXPECT(real_list->calls[79] == 0);
 
     // Console slot 148 (AllocateUploadMemory) -> an upload-arena pointer (the boot stack's arena, which the merge
     // kept; main's stub returned 0)
@@ -5152,6 +5329,217 @@ int check_console_command_list() {
         raw(list7_proxy, 146, 1, word(&group), 0, 0);
         EXPECT(real_list7->calls[80] == 1);
         EXPECT(real_list7->args[80][0] == 1 && real_list7->args[80][1] == word(&group));
+    }
+    // Console slot 129 (DispatchMesh) -> PC slot 79 on a GCL6+ list (79 < 81 slots).
+    {
+        raw(list7_proxy, 129, 92, 1, 1, 0);
+        EXPECT(real_list7->calls[79] == 1);
+        EXPECT(real_list7->args[79][0] == 92 && real_list7->args[79][1] == 1 && real_list7->args[79][2] == 1);
+    }
+    // Console slot 62 (CopyMemoryToMemoryX) in the newer/default layout: forwards (dst, src, size) through
+    // upload_translate, ignores zero/null/overflow, and marks part_has_work so a later wait cuts the list.
+    {
+        static struct CopyCapture {
+            unsigned calls = 0;
+            ID3D12GraphicsCommandList* list = nullptr;
+            std::uint64_t dst = 0, src = 0, size = 0;
+        } cap;
+        cap = {};
+        xs::set_copy_memory_hook([](ID3D12GraphicsCommandList* l, std::uint64_t dst, std::uint64_t src,
+                                    std::uint64_t size) -> bool {
+            ++cap.calls;
+            cap.list = l;
+            cap.dst = dst;
+            cap.src = src;
+            cap.size = size;
+            return true;
+        });
+        raw(list7_proxy, 62, 0x100829c80510ull, 0x10045db70000ull, 0x4000, 0);
+        EXPECT(cap.calls == 1 && cap.list == reinterpret_cast<ID3D12GraphicsCommandList*>(real_list7) &&
+               cap.dst == 0x100829c80510ull && cap.src == 0x10045db70000ull && cap.size == 0x4000);
+        // Zero size, null addresses and overflow are ignored without hitting the recorder.
+        raw(list7_proxy, 62, 0, 0x10045db70000ull, 0x4000, 0);
+        raw(list7_proxy, 62, 0x100829c80510ull, 0, 0x4000, 0);
+        raw(list7_proxy, 62, 0x100829c80510ull, 0x10045db70000ull, 0, 0);
+        raw(list7_proxy, 62, UINT64_MAX - 16, 0x10045db70000ull, 64, 0);
+        EXPECT(cap.calls == 1);
+        // A wait after slot 62 cuts the list (part_has_work == true), as does a wait after slot 129 DispatchMesh.
+        volatile std::uint64_t wait_cell = 1;
+        EXPECT(hr_of(raw(list7_proxy, 139, word(allocator), 0)) == S_OK && xs::list_proxy_part_count(list7_proxy) == 1);
+        raw(list7_proxy, 62, 0x100829c80510ull, 0x10045db70000ull, 0x4000, 0);
+        raw(list7_proxy, 74, word(&wait_cell), 7, 1, 1);
+        EXPECT(xs::list_proxy_part_count(list7_proxy) == 2);
+        EXPECT(hr_of(raw(list7_proxy, 139, word(allocator), 0)) == S_OK && xs::list_proxy_part_count(list7_proxy) == 1);
+        raw(list7_proxy, 129, 23, 1, 1, 0);
+        raw(list7_proxy, 74, word(&wait_cell), 7, 1, 1);
+        EXPECT(xs::list_proxy_part_count(list7_proxy) == 2);
+        EXPECT(hr_of(raw(list7_proxy, 9)) == S_OK);
+        // Older layout: slot 60 routes to CopyMemoryToMemoryX instead of EndEvent (PC 58).
+        Mock* old_dev_mock = nullptr;
+        void* old_dev = make_device(old_dev_mock, 11, true);
+        EXPECT(old_dev != nullptr);
+        void* old_queue = nullptr;
+        void* old_fence = nullptr;
+        void* old_alloc = nullptr;
+        void* old_list = nullptr;
+        const IID fence_iid = __uuidof(ID3D12Fence);
+        EXPECT(hr_of(raw(old_dev, 8, word(&qdesc), word(&queue_iid), word(&old_queue))) == S_OK);
+        EXPECT(hr_of(raw(old_dev, 36, 0, 0, word(&fence_iid), word(&old_fence))) == S_OK);
+        EXPECT(hr_of(raw(old_dev, 9, 0, word(&alloc_iid), word(&old_alloc))) == S_OK);
+        EXPECT(hr_of(raw(old_dev, 73, word(&desc), word(old_alloc), 0, word(&list_iid), word(&old_list))) == S_OK);
+        // A non-fence call at queue slot 16 (GetTimestampFrequency) detects kConsoleLayoutOlder on old_dev.
+        UINT64 freq = 0;
+        EXPECT(hr_of(raw(old_queue, 16, word(&freq))) == S_OK);
+        Mock* old_real_list = reinterpret_cast<Mock*>(xs::command_list_proxy_real_list(old_list));
+        cap = {};
+        raw(old_list, 60, 0x200000, 0x300000, 0x100, 0);
+        EXPECT(cap.calls == 1 && cap.list == reinterpret_cast<ID3D12GraphicsCommandList*>(old_real_list) &&
+               cap.dst == 0x200000 && cap.src == 0x300000 && cap.size == 0x100);
+        EXPECT(old_real_list->calls[58] == 0);
+        xs::set_copy_memory_hook(nullptr);
+        // Console slot 142 (0x470, OMSetSampleMaskX) in the newer/default layout:
+        //   - forwards 64-bit mask to the list hook,
+        //   - does NOT mark part_has_work on its own, and replays onto the next part after a cut,
+        //   - LEONIDA_SAMPLE_MASK=0 ignores slot 142,
+        //   - older console layout does NOT route slot 142 to OMSetSampleMaskX.
+        {
+            static struct SampleMaskCapture {
+                unsigned calls = 0;
+                ID3D12GraphicsCommandList* list = nullptr;
+                std::uint64_t mask = 0;
+            } sm;
+            sm = {};
+            xs::set_sample_mask_hook([](ID3D12GraphicsCommandList* l, std::uint64_t mask) -> bool {
+                ++sm.calls;
+                sm.list = l;
+                sm.mask = mask;
+                return true;
+            });
+            SetEnvironmentVariableW(L"LEONIDA_SAMPLE_MASK", nullptr);
+            xs::refresh_sample_mask_env();
+
+            EXPECT(hr_of(raw(list7_proxy, 139, word(allocator), 0)) == S_OK && xs::list_proxy_part_count(list7_proxy) == 1);
+            raw(list7_proxy, 142, 0x0000000100000001ull, 0, 0, 0);
+            EXPECT(sm.calls == 1 && sm.list == reinterpret_cast<ID3D12GraphicsCommandList*>(real_list7) &&
+                   sm.mask == 0x0000000100000001ull);
+            // State-only call: a wait right after slot 142 alone does not cut the list.
+            volatile std::uint64_t wait_cell2 = 1;
+            raw(list7_proxy, 74, word(&wait_cell2), 7, 1, 1);
+            EXPECT(xs::list_proxy_part_count(list7_proxy) == 1);
+            // After real work (DispatchMesh slot 129) + wait, the cut replays sample_mask onto the new part!
+            raw(list7_proxy, 129, 4, 1, 1, 0);
+            raw(list7_proxy, 74, word(&wait_cell2), 7, 1, 1);
+            EXPECT(xs::list_proxy_part_count(list7_proxy) == 2);
+            EXPECT(sm.calls == 2 && sm.mask == 0x0000000100000001ull &&
+                   sm.list != reinterpret_cast<ID3D12GraphicsCommandList*>(real_list7));
+            EXPECT(hr_of(raw(list7_proxy, 9)) == S_OK);
+
+            // LEONIDA_SAMPLE_MASK=0 disables slot 142 completely.
+            SetEnvironmentVariableW(L"LEONIDA_SAMPLE_MASK", L"0");
+            xs::refresh_sample_mask_env();
+            const unsigned before_off = sm.calls;
+            raw(list7_proxy, 142, 0x0001000000010000ull, 0, 0, 0);
+            EXPECT(sm.calls == before_off);
+            // Any value other than "0" (including unset) leaves slot 142 enabled.
+            SetEnvironmentVariableW(L"LEONIDA_SAMPLE_MASK", L"1");
+            xs::refresh_sample_mask_env();
+            raw(list7_proxy, 142, 0x0001000000010000ull, 0, 0, 0);
+            EXPECT(sm.calls == before_off + 1 && sm.mask == 0x0001000000010000ull);
+            SetEnvironmentVariableW(L"LEONIDA_SAMPLE_MASK", nullptr);
+            xs::refresh_sample_mask_env();
+
+            // Older console layout does NOT forward slot 142 to OMSetSampleMaskX.
+            const unsigned before_old = sm.calls;
+            raw(old_list, 142, 0x0000000100000001ull, 0, 0, 0);
+            EXPECT(sm.calls == before_old);
+
+            xs::set_sample_mask_hook(nullptr);
+        }
+        // Console pipeline sync slots 131 (SyncTopOfPipeX, +0x418) and 132 (SyncBottomOfPipeX, +0x420) in the newer
+        // layout (slots 129 and 130 in the older layout):
+        //   - emit a global aliasing barrier (PC slot 26 ResourceBarrier with null before/after on mock lists),
+        //   - forward (slot, flags, control, address, size) through the pipeline-sync test hook when installed,
+        //   - keep slot 129 as DispatchMesh (PC slot 79) and slot 130 unforwarded in the newer layout,
+        //   - route slots 129 and 130 (NOT 131/132) to pipeline sync in the older layout,
+        //   - ignore pipeline sync cleanly on bundles (barriers are forbidden inside bundles).
+        {
+            EXPECT(hr_of(raw(list7_proxy, 139, word(allocator), 0)) == S_OK && xs::list_proxy_part_count(list7_proxy) == 1);
+            // 1. Without a hook: fallback emits a global aliasing ResourceBarrier (PC slot 26) on the real list.
+            const std::uint64_t rb_before = real_list7->calls[26];
+            raw(list7_proxy, 131, 0xc3c0ull, 0x80020000ull, 0x1000ull, 0x2000ull);
+            EXPECT(real_list7->calls[26] == rb_before + 1 && real_list7->args[26][0] == 1);
+            raw(list7_proxy, 132, 0x700000ull, 0ull, 0ull, 0ull);
+            EXPECT(real_list7->calls[26] == rb_before + 2 && real_list7->args[26][0] == 1);
+            // Slot 130 in newer layout is NOT a pipeline sync.
+            raw(list7_proxy, 130, 1, 2, 3, 4);
+            EXPECT(real_list7->calls[26] == rb_before + 2);
+            // Slot 129 in newer layout stays DispatchMesh (PC slot 79).
+            const std::uint64_t dm_before = real_list7->calls[79];
+            raw(list7_proxy, 129, 7, 1, 1, 0);
+            EXPECT(real_list7->calls[79] == dm_before + 1 && real_list7->calls[26] == rb_before + 2);
+            // Older layout: slots 129 and 130 emit global ResourceBarrier (NOT DispatchMesh); slots 131/132 do not.
+            const std::uint64_t old_rb_before = old_real_list->calls[26];
+            const std::uint64_t old_dm_before = old_real_list->calls[79];
+            raw(old_list, 129, 0xc3c0ull, 0x80020000ull, 0x3000ull, 0x4000ull);
+            raw(old_list, 130, 0x700000ull, 0ull, 0ull, 0ull);
+            EXPECT(old_real_list->calls[26] == old_rb_before + 2 && old_real_list->calls[79] == old_dm_before);
+            raw(old_list, 131, 1, 2, 3, 4);
+            raw(old_list, 132, 1, 2, 3, 4);
+            EXPECT(old_real_list->calls[26] == old_rb_before + 2);
+
+            // 2. With hook installed: verify exact arguments, layout routing, and bundle suppression.
+            static struct SyncCapture {
+                unsigned calls = 0;
+                ID3D12GraphicsCommandList* list = nullptr;
+                unsigned slot = 0;
+                std::uint64_t flags = 0, control = 0, address = 0, size = 0;
+            } sc;
+            sc = {};
+            xs::set_pipeline_sync_hook([](ID3D12GraphicsCommandList* l, unsigned s, std::uint64_t f, std::uint64_t c,
+                                          std::uint64_t a, std::uint64_t sz) -> bool {
+                ++sc.calls;
+                sc.list = l;
+                sc.slot = s;
+                sc.flags = f;
+                sc.control = c;
+                sc.address = a;
+                sc.size = sz;
+                return true;
+            });
+            raw(list7_proxy, 131, 0xc3c0ull, 0x80020000ull, 0x1111ull, 0x2222ull);
+            EXPECT(sc.calls == 1 && sc.list == reinterpret_cast<ID3D12GraphicsCommandList*>(real_list7) &&
+                   sc.slot == 131 && sc.flags == 0xc3c0ull && sc.control == 0x80020000ull &&
+                   sc.address == 0x1111ull && sc.size == 0x2222ull);
+            raw(list7_proxy, 132, 0x700000ull, 0x55ull, 0ull, 0ull);
+            EXPECT(sc.calls == 2 && sc.slot == 132 && sc.flags == 0x700000ull && sc.control == 0x55ull);
+            raw(old_list, 129, 0x11ull, 0x22ull, 0x33ull, 0x44ull);
+            EXPECT(sc.calls == 3 && sc.list == reinterpret_cast<ID3D12GraphicsCommandList*>(old_real_list) &&
+                   sc.slot == 129 && sc.flags == 0x11ull && sc.control == 0x22ull &&
+                   sc.address == 0x33ull && sc.size == 0x44ull);
+            raw(old_list, 130, 0x55ull, 0x66ull, 0x77ull, 0x88ull);
+            EXPECT(sc.calls == 4 && sc.slot == 130 && sc.flags == 0x55ull && sc.control == 0x66ull);
+            // Bundle ignores slots 131 & 132 cleanly.
+            void* sync_bundle = nullptr;
+            EXPECT(hr_of(raw(device, 12, 0, D3D12_COMMAND_LIST_TYPE_BUNDLE, word(allocator), 0, word(&list_iid),
+                             word(&sync_bundle))) == S_OK);
+            Mock* const sync_bundle_real = mock_device->last_child;
+            raw(sync_bundle, 131, 0xc3c0ull, 0x80020000ull, 0, 0);
+            raw(sync_bundle, 132, 0x700000ull, 0, 0, 0);
+            EXPECT(sc.calls == 4 && sync_bundle_real->calls[26] == 0);
+            EXPECT(release(sync_bundle) == 0);
+
+            // List cut after work + wait: sync on the new part hits the new real list cleanly.
+            volatile std::uint64_t wait_cell3 = 1;
+            raw(list7_proxy, 74, word(&wait_cell3), 7, 1, 1);  // cuts after DispatchMesh above
+            EXPECT(xs::list_proxy_part_count(list7_proxy) == 2);
+            raw(list7_proxy, 131, 0xaaull, 0xbbull, 0, 0);
+            EXPECT(sc.calls == 5 && sc.list != reinterpret_cast<ID3D12GraphicsCommandList*>(real_list7) &&
+                   sc.slot == 131);
+            EXPECT(hr_of(raw(list7_proxy, 9)) == S_OK);
+            xs::set_pipeline_sync_hook(nullptr);
+        }
+        EXPECT(release(old_list) == 0 && release(old_alloc) == 0 && release(old_fence) == 0 &&
+               release(old_queue) == 0 && release(old_dev) == 0);
     }
     EXPECT(release(list7_proxy) == 0 && real_list7->refs == 0);
 

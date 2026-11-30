@@ -3,6 +3,7 @@
 // Every function is resolved through rt::shims::find under the DLL and name an import uses, so the test runs against
 // the table the runtime installs rather than a private copy. It works on folders it creates in %TEMP%: a package
 // folder that stands in for the game install, an overlay folder, and a "GAME:" path in each variant.
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <aclapi.h>
@@ -327,7 +328,7 @@ int main() {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() / ("leonida_file_system_" + std::to_string(GetCurrentProcessId()) +
+        testfiles::temp_dir() / ("leonida_file_system_" + std::to_string(GetCurrentProcessId()) +
                                                   "_" + std::to_string(now.QuadPart));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
@@ -1500,10 +1501,10 @@ void run_checks(const std::filesystem::path& root) {
                                         L"GAME:\\.gta6rt-deleted\\data\\gone.txt", L"GAME:\\.gta6rt-copy\\x.bin",
                                         L"GAME:\\.gta6rt-temp"}) {
             SetLastError(0);
-            const HANDLE h = create_w(reserved, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            check(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME,
+            const HANDLE refused = create_w(reserved, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            check(refused == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME,
                   "an explicit GAME: path into a reserved overlay folder is refused (CreateFileW)");
-            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+            if (refused != INVALID_HANDLE_VALUE) ::CloseHandle(refused);
             SetLastError(0);
             check(attributes_w(reserved) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_INVALID_NAME,
                   "and has no attributes (GetFileAttributesW)");

@@ -147,6 +147,8 @@ class RunGameWineSafetyTests(unittest.TestCase):
             _write_lf(sbin / "flock", "#!/usr/bin/env bash\nexit 0\n", executable=True)
             _write_lf(sbin / "pkill", "#!/usr/bin/env bash\nexit 0\n", executable=True)
             _write_lf(sbin / "timeout", "#!/usr/bin/env bash\nshift 3\n\"$@\"\n", executable=True)
+            # --visible probes DISPLAY with xdpyinfo when the host has one; the fake :99 must not depend on that.
+            _write_lf(sbin / "xdpyinfo", "#!/usr/bin/env bash\nexit 0\n", executable=True)
             _write_lf(
                 sbin / "python3",
                 "#!/usr/bin/env bash\n"

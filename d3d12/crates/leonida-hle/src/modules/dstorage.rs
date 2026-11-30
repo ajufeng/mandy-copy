@@ -1420,9 +1420,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // (The parts of a request a timeline tells apart: `LEONIDA_TIMELINE`.)
+    let reading = leonida_gpu::timeline::span("streaming: reading the source");
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    drop(reading);
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
+        let _inflating = leonida_gpu::timeline::span("streaming: inflating");
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
@@ -1431,10 +1435,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        Some(tables) => {
+            let _unpacking = leonida_gpu::timeline::span("streaming: unpacking BCPack");
+            bcpack_dump(bc, &source, out.len());
+            bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
+        None => {
+            let _inflating = leonida_gpu::timeline::span("streaming: inflating");
+            inflate(&source, out).map_err(|hr| fail(hr, "zlib"))
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1497,6 +1508,28 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// Leonida: with `LEONIDA_BCPACK_DUMP=<folder>`, the first 400 BCPack streams of each BC format
+/// are written there as they come (`bc<n>-<k>.bin`: the format and the unpacked size as two
+/// little-endian u32, then the stream), to compare decoders on the PC that runs the title. They
+/// are the title's own data: they stay on that PC, never in the repository.
+fn bcpack_dump(bc: u8, source: &[u8], unpacked: usize) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static COUNTS: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("LEONIDA_BCPACK_DUMP").map(std::path::PathBuf::from)) else {
+        return;
+    };
+    let n = COUNTS[usize::from(bc & 7)].fetch_add(1, Ordering::Relaxed);
+    if n >= 400 {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(8 + source.len());
+    bytes.extend_from_slice(&u32::from(bc).to_le_bytes());
+    bytes.extend_from_slice(&(unpacked as u32).to_le_bytes());
+    bytes.extend_from_slice(source);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("bc{bc}-{n:04}.bin")), bytes);
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If

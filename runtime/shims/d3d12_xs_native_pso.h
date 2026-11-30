@@ -78,7 +78,7 @@ inline void fill_blend_state(const np::FixedState& s, D3D12_BLEND_DESC& out) {
 
 // The depth, stencil and raster state of blob A's registers (RT-SLOT57-DEPTH-RASTER). Without them, or for a state
 // this path cannot express (np::d3d12_depth_raster), the defaults below stay, as before: depth ALWAYS with writes
-// where there is a DSV, no stencil, no culling, depth clip on. Depth bias is not decoded and stays 0.
+// where there is a DSV, no stencil, no culling, depth clip on, depth bias 0.
 inline void fill_depth_raster_state(const np::FixedState& s, D3D12_GRAPHICS_PIPELINE_STATE_DESC& pc) {
     const auto dr = s.depth_raster ? np::d3d12_depth_raster(*s.depth_raster) : std::nullopt;
     if (!dr) {
@@ -97,6 +97,9 @@ inline void fill_depth_raster_state(const np::FixedState& s, D3D12_GRAPHICS_PIPE
     r.FillMode = D3D12_FILL_MODE_SOLID;
     r.CullMode = static_cast<D3D12_CULL_MODE>(state.cull);
     r.FrontCounterClockwise = state.front_ccw;
+    r.DepthBias = static_cast<INT>(state.depth_bias);
+    r.DepthBiasClamp = state.depth_bias_clamp;
+    r.SlopeScaledDepthBias = state.slope_scaled_depth_bias;
     r.DepthClipEnable = state.depth_clip;
     auto& ds = pc.DepthStencilState;
     ds.DepthEnable = state.depth_enable;

@@ -52,9 +52,19 @@ class MeshLdsNeedTests(unittest.TestCase):
         self.assertEqual(lds_dwords("ds_write2_b32", "v0, v0", 255, group_shared=0), 256)
 
     def test_b64_offsets_count_qwords(self):
-        # offset1:112 st64 b64 = 112 * 64 * 8 = 57,344 B + 8: past 32 KiB, so the array grows to 64 KiB
-        self.assertEqual(lds_dwords("ds_write2st64_b64", "v[2:3], v[2:3]", 112), 16384)
-        # offset1:255 b64 ends at byte 2,047 + 1: 512 dwords
+        # offset1:112 st64 b64 = 112 * 64 * 8 = 57,344 B + 8: need is 14,338 dwords (past 32 KiB).
+        # With LDS_BOUNDS=True (default), a declared 32 KiB allocation stays at 8,192 dwords and bounds-checks;
+        # with --no-lds-bounds (LDS_BOUNDS=False), the array grows to 64 KiB.
+        self.assertEqual(lds_dwords("ds_write2st64_b64", "v[2:3], v[2:3]", 112), 8192)
+        self.assertEqual(rdna2spirv.translate.last_gen.lds_bound, 8192)
+        self.assertEqual(rdna2spirv.translate.last_gen.lds_need, 14338)
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            self.assertEqual(lds_dwords("ds_write2st64_b64", "v[2:3], v[2:3]", 112), 16384)
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
+        # offset1:255 b64 ends at byte 2,047 + 1: 512 dwords (group_shared=0 keeps the offset-driven size)
         self.assertEqual(lds_dwords("ds_write2_b64", "v[2:3], v[2:3]", 255, group_shared=0), 512)
 
 

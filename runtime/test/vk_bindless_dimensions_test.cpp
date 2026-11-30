@@ -404,6 +404,50 @@ int main() {
         return 77;
     }
 
+    // The limits above are only the sampled-image ones; the sizing also answers to the resource and set limits (an
+    // Apple Paravirtual device under MoltenVK stops at the 256 defaults). Whether the device holds live_images + 1 of
+    // each of the three beside what the sizing gave the rest is asked of those limits and of
+    // vkGetDescriptorSetLayoutSupport, as size_bindings' fits() does, not read back from the counts under test.
+    const auto& limits = properties.properties.limits;
+    BindlessFeatures wanted = features;
+    const std::uint32_t storage = wanted.counts[bindless::storage_binding(ImageDimension::dim_2d, 0)];
+    for (const ImageDimension dimension :
+         {ImageDimension::dim_1d, ImageDimension::dim_2d_array, ImageDimension::dim_3d}) {
+        auto& sampled = wanted.counts[bindless::sampled_binding(dimension)];
+        sampled = std::max(sampled, live_images + 1);
+        // A storage array holds the 2D storage count up to its dimension's images, as size_bindings' apply(true).
+        const std::uint32_t held = std::min(storage, sampled);
+        for (std::uint32_t c = 0; c < 3; ++c) wanted.counts[bindless::storage_binding(dimension, c)] = held;
+        if (bindless::r32ui_binding(dimension) != bindless::no_binding)
+            wanted.counts[bindless::r32ui_binding(dimension)] = held;
+    }
+    std::uint64_t sampled = 0, stored = 0, resources = 0, all = 0;
+    for (std::uint32_t b = 0; b < bindless::binding_count; ++b) {
+        if (!bindless::binding_enabled(b, wanted)) continue;
+        const VkDescriptorType type = bindless::bindings[b].type;
+        all += wanted.counts[b];
+        if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) sampled += wanted.counts[b];
+        if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) stored += wanted.counts[b];
+        if (type != VK_DESCRIPTOR_TYPE_SAMPLER) resources += wanted.counts[b];
+    }
+    const std::uint32_t storage_limit = std::min(v12.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                                                 v12.maxDescriptorSetUpdateAfterBindStorageImages);
+    const std::uint32_t resource_limit =
+        v12.maxPerStageUpdateAfterBindResources -
+        std::min(v12.maxPerStageUpdateAfterBindResources, std::min(limits.maxColorAttachments, 8u));
+    const auto within = [](std::uint64_t n, std::uint32_t limit) { return n + bindless::growth_headroom <= limit; };
+    if (!within(sampled, sampled_limit) || !within(stored, storage_limit) || !within(resources, resource_limit) ||
+        all > v12.maxUpdateAfterBindDescriptorsInAllPools ||
+        (all > v11.maxPerSetDescriptors && !layout_supported(wanted))) {
+        std::printf("unsupported: the device's resource and set limits hold fewer than %u images of each dimension\n",
+                    live_images + 1);
+        return 77;
+    }
+    // The device holds them, so the sizing must have given them (the 4096 1D and 3D cap this test is for).
+    for (const ImageDimension dimension :
+         {ImageDimension::dim_1d, ImageDimension::dim_2d_array, ImageDimension::dim_3d})
+        EXPECT(features.counts[bindless::sampled_binding(dimension)] > live_images);
+
     const std::vector<std::uint32_t> code = load_spirv(LEONIDA_TEST_BINDLESS_DIMENSIONS_SPV);
     EXPECT(!code.empty());
     const std::uint32_t max_layers = properties.properties.limits.maxImageArrayLayers;

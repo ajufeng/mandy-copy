@@ -343,7 +343,7 @@ def _make_fake_spirv_tools(dis_name="spirv-dis", asm_name="spirv-as"):
     """Return a subprocess.run replacement backed by the synthetic SPIR-V binary codec."""
     calls: list[list[str]] = []
 
-    def fake_run(cmd, check=False, capture_output=False, text=False, input=None, errors=None):
+    def fake_run(cmd, check=False, capture_output=False, text=False, input=None, errors=None, encoding=None):
         calls.append(list(cmd))
         exe = cmd[0]
         if exe == dis_name:
@@ -378,15 +378,15 @@ def _make_fake_spirv_tools(dis_name="spirv-dis", asm_name="spirv-as"):
 class TestCapacities(unittest.TestCase):
     def test_default_bindless_header_all_entries_and_cross_check(self):
         counts = m.capacities()
-        expected = [4096, 1024, 1, 1024, 1024] + [256] * 24
+        expected = [4096, 1024, 1, 1024, 1024] + [256] * 24 + [1024]
         self.assertEqual(counts, expected)
-        self.assertEqual(len(counts), 29)
-        self.assertEqual(sum(counts), 13313)
+        self.assertEqual(len(counts), 30)
+        self.assertEqual(sum(counts), 14337)
 
         with open(m.BINDLESS_H, encoding="utf-8") as f:
             hdr = f.read()
-        self.assertIn("inline constexpr std::uint32_t binding_count = 29;", hdr)
-        self.assertIn("inline constexpr std::array<Binding, 29> bindings =", hdr)
+        self.assertIn("inline constexpr std::uint32_t binding_count = 30;", hdr)
+        self.assertIn("inline constexpr std::array<Binding, 30> bindings =", hdr)
 
     def test_custom_header_parsing_variants(self):
         cases = [
@@ -465,13 +465,13 @@ class TestMetalIds(unittest.TestCase):
     def test_vulkan_bindless_ids_contiguous_and_non_overlapping(self):
         counts = m.capacities()
         ids = m.metal_ids(counts)
-        self.assertEqual(len(ids), 29)
+        self.assertEqual(len(ids), 30)
         self.assertEqual(ids[0], 0)
         self.assertEqual(ids[:6], [0, 4096, 5120, 5121, 6145, 7169])
         self.assertEqual(ids[8], 7937)
         self.assertEqual(ids[20], 11009)
         self.assertEqual(ids[25], 12289)
-        self.assertEqual(ids[26:], [12545, 12801, 13057])
+        self.assertEqual(ids[26:], [12545, 12801, 13057, 13313])
         for b in range(len(counts) - 1):
             self.assertEqual(ids[b + 1], ids[b] + counts[b])
         self.assertEqual(ids[-1] + counts[-1], sum(counts))
@@ -481,7 +481,7 @@ class TestMetalIds(unittest.TestCase):
             if b > 0:
                 self.assertGreater(ids[b], ids[b - 1] + counts[b - 1] - 1)
             seen_total += counts[b]
-        self.assertEqual(seen_total, 13313)
+        self.assertEqual(seen_total, 14337)
 
 
 class TestRewrite(unittest.TestCase):
@@ -691,7 +691,7 @@ OpDecorate %orphan Binding 1
         self.assertEqual(m.rewrite(plain, [4]), plain)
 
     def test_out_of_bounds_set0_binding_raises_system_exit(self):
-        for b, counts in ((2, [10, 20]), (29, m.capacities()), (100, m.capacities())):
+        for b, counts in ((2, [10, 20]), (30, m.capacities()), (100, m.capacities())):
             with self.subTest(binding=b, count_len=len(counts)):
                 text = f"OpDecorate %bad DescriptorSet 0\nOpDecorate %bad Binding {b}\n"
                 with self.assertRaises(SystemExit) as ctx:
@@ -699,7 +699,7 @@ OpDecorate %orphan Binding 1
                 self.assertIn("%bad", str(ctx.exception))
                 self.assertIn(f"binding {b}", str(ctx.exception))
 
-    def test_missing_uint32_type_raises_when_runtime_array_rewritten(self):
+    def test_missing_uint32_type_is_declared_before_the_array_length(self):
         base = """\
 OpDecorate %images DescriptorSet 0
 OpDecorate %images Binding 0
@@ -716,9 +716,9 @@ OpDecorate %images Binding 0
             ("unsigned_64", "%u64 = OpTypeInt 64 0"),
         ):
             with self.subTest(case=label):
-                with self.assertRaises(SystemExit) as ctx:
-                    m.rewrite(base.format(int_decl=int_decl), [4096])
-                self.assertIn("no 32-bit uint type", str(ctx.exception))
+                out = m.rewrite(base.format(int_decl=int_decl), [4096])
+                self.assertEqual(out.count("%msl_uint = OpTypeInt 32 0"), 1)
+                self.assertLess(out.index("%msl_uint = OpTypeInt 32 0"), out.index("%msl_cap_b0 = OpConstant %msl_uint 4096"))
 
 
 class TestMainAndCli(unittest.TestCase):
@@ -739,7 +739,7 @@ class TestMainAndCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
         lines = out.splitlines()
-        self.assertEqual(len(lines), 29)
+        self.assertEqual(len(lines), 30)
         self.assertEqual(lines[0], "binding  0:  4096 descriptors at IDs 0..4095")
         self.assertEqual(lines[1], "binding  1:  1024 descriptors at IDs 4096..5119")
         self.assertEqual(lines[2], "binding  2:     1 descriptors at IDs 5120..5120")
@@ -802,7 +802,7 @@ class TestMainAndCli(unittest.TestCase):
         )
         self.assertEqual(r_layout.returncode, 0, r_layout.stderr)
         self.assertEqual(r_layout.stderr, "")
-        self.assertEqual(len(r_layout.stdout.splitlines()), 29)
+        self.assertEqual(len(r_layout.stdout.splitlines()), 30)
         self.assertEqual(r_layout.stdout.splitlines()[0], "binding  0:  4096 descriptors at IDs 0..4095")
 
         for args in ([], ["only_one.spv"], ["a.spv", "b.spv", "c.spv"]):
@@ -904,7 +904,7 @@ class TestMainAndCli(unittest.TestCase):
                 disasm = header_text + "OpCapability Shader\n"
                 seen_cmds = []
 
-                def run_stub(cmd, check=False, capture_output=False, text=False, input=None, errors=None):
+                def run_stub(cmd, check=False, capture_output=False, text=False, input=None, errors=None, encoding=None):
                     seen_cmds.append((list(cmd), check, capture_output, text, input))
                     if len(seen_cmds) == 1:
                         return subprocess.CompletedProcess(cmd, 0, disasm, "")
@@ -1026,7 +1026,7 @@ class TestMainAndCli(unittest.TestCase):
                             runpy.run_path(TOOL_PATH, run_name="__main__")
                 self.assertEqual(ctx.exception.code, 0)
                 self.assertEqual(err_stream.getvalue(), "")
-                self.assertEqual(len(out_stream.getvalue().splitlines()), 29)
+                self.assertEqual(len(out_stream.getvalue().splitlines()), 30)
 
         err_stream = io.StringIO()
         with warnings.catch_warnings():

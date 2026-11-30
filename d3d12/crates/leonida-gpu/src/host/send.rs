@@ -170,7 +170,8 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
-/// microseconds of taking them out of the CPU sides.
+/// microseconds of taking them out of the CPU sides (with [`take_beside`],
+/// and of waiting for the copies given to the kept threads: [`Own::settle`]).
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
@@ -180,8 +181,73 @@ struct Copy {
     pairs: (u64, u32),
 }
 
+/// Whether the long copies of [`take`] run on the kept threads while the
+/// thread that prepares the submission records the list that sends them,
+/// and are waited for before that list is closed ([`Own::settle`];
+/// `LEONIDA_SEND_TAKE_BESIDE=0`: waited for in `take`, as before; `check`:
+/// the bytes are compared with where they came from when they are waited
+/// for, which reads upload memory and is slow; `LEONIDA_AB` can name it).
+///
+/// The list names offsets only, and until it is closed nothing reads the
+/// memory or writes the CPU sides the bytes come from: the card reads the
+/// memory when the list runs, the copies at their place in the lists and
+/// the next submission's refreshes come after `Host::card_before`, and a
+/// landing leaves out what was taken for a later send. A take of less than
+/// 512 KiB is copied at once (`crate::shadow::copy_all_beside`).
+///
+/// Here `take` was 2.4 to 2.6 ms a frame of the submitting thread for 18 to
+/// 32 MB (medians over the frame lines of runs d8-lprof to d12-bkab that
+/// sent more than 5 MB); `copy_all` copies a take of up to 4 MiB on that
+/// thread alone. After ReZOnGithub/VIctory-lap 003e55a (GPL-3.0-or-later):
+/// there "17.6 MB a frame at the boat, 1.9 to 2.1 ms a frame of the thread
+/// that prepares submissions", and A/B run ab_g12 (boat phases): "frame
+/// median -0.52 +-0.32 ms, mean -0.45 +-0.39; the preparing thread's time
+/// in the take 2.1 -> 0.5 ms a frame, its work 33.5 -> 32.5"; with `check`,
+/// run sm10: "3,351 takes, 2,513 MB, 0 that differed". Here (Series X, RTX
+/// 4060 Ti, 2026-11-29): `check` moving, 21,883 takes of 49,572 MB compared, 0
+/// that differed; in turns of 4 s with three other switches the submitting
+/// thread worked -0.54 +-0.33 ms a frame standing, the frame's mean -0.82
+/// +-0.54 standing and its median -1.41 +-1.51 moving.
+fn take_beside() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SEND_TAKE_BESIDE") {
+        return u8::from(on);
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LEONIDA_SEND_TAKE_BESIDE").as_deref() {
+        Ok("0") => 0,
+        Ok("check") => 2,
+        _ => 1,
+    })
+}
+
+/// `LEONIDA_SEND_TAKE_BESIDE=check`, since the start: takes compared when
+/// they were waited for, bytes compared, and takes that were not the bytes
+/// they came from (must be 0).
+static BESIDE_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn beside_line() -> Option<String> {
+    (take_beside() == 2).then(|| {
+        format!(
+            "submissions' own bytes copied beside (LEONIDA_SEND_TAKE_BESIDE=check), since the start: {} takes compared when waited for, {} MB, {} that differed (must be 0)",
+            BESIDE_CHECK[0].load(Ordering::Relaxed),
+            BESIDE_CHECK[1].load(Ordering::Relaxed) >> 20,
+            BESIDE_CHECK[2].load(Ordering::Relaxed)
+        )
+    })
+}
+
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    /// The long copies into the memory, while they are not waited for
+    /// ([`take_beside`]). (First: dropped, it waits, before the memory
+    /// goes.)
+    beside: Option<crate::shadow::Beside>,
+    /// With `LEONIDA_SEND_TAKE_BESIDE=check`: those copies (from, to,
+    /// bytes).
+    moved: Vec<(usize, usize, usize)>,
     memory: Memory,
     copies: Vec<Copy>,
 }
@@ -248,12 +314,50 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    let mode = take_beside();
+    let moved = if mode == 2 { moves.clone() } else { Vec::new() };
+    let beside = if mode == 0 {
+        crate::shadow::copy_all(moves);
+        None
+    } else {
+        Some(crate::shadow::copy_all_beside(moves))
+    };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { beside, moved, memory, copies })
 }
 
 impl Own {
+    /// The bytes are all in the memory when this returns ([`take_beside`]):
+    /// called before anything reads the memory, the card included (the list
+    /// that sends them goes to the queue), and before the CPU sides they
+    /// came from are written again.
+    pub(super) fn settle(&self) {
+        let Some(beside) = &self.beside else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        beside.join();
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if !self.moved.is_empty() {
+            let mut bytes = 0;
+            let same = self.moved.iter().all(|&(src, dst, len)| {
+                bytes += len as u64;
+                // SAFETY: both sides of a copy of `take`: a copy's CPU side
+                // (the caller holds the copy) and the memory; no one writes
+                // either now.
+                unsafe { std::slice::from_raw_parts(src as *const u8, len) == std::slice::from_raw_parts(dst as *const u8, len) }
+            });
+            BESIDE_CHECK[0].fetch_add(1, Ordering::Relaxed);
+            BESIDE_CHECK[1].fetch_add(bytes, Ordering::Relaxed);
+            if !same {
+                let n = BESIDE_CHECK[2].fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(n, "a submission's own bytes, copied beside, are not the bytes they came from when waited for (LEONIDA_SEND_TAKE_BESIDE=check)");
+                }
+            }
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -322,7 +426,9 @@ impl Own {
         }
     }
 
-    /// The memory, to be kept until the submission has run.
+    /// The memory, to be kept until the submission has run. (The copies
+    /// given to the kept threads are waited for before it returns, if
+    /// [`Own::settle`] has not.)
     pub(super) fn memory(self) -> Memory {
         self.memory
     }

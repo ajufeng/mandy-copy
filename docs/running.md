@@ -37,6 +37,18 @@ Paths are placeholders: `<checkout>` is the repository, `<build>` the folder wit
   runs used `LEONIDA_SKIP_COMPUTE=<name>,<name>,...` with those programs' names (picked by module size from
   `<work>/shaders/spirv/library/index.json`), which drops their dispatches at play, and `LEONIDA_RT_AS=off`, which
   drops acceleration-structure builds. The picture then lacks what they draw.
+- **The DirectStorage predictor profile.** The runtime decodes the title's BCPack textures with a profile fitted from
+  the local package, `<work>/shaders/bcpack/history.bcph` ([directstorage.md](directstorage.md)). The runtime stage
+  of `make_game.py` regenerates it when the fitter changes; a runtime built without that stage (`cmake` or
+  `scripts/build_runtime.ps1` directly) keeps the old one. Since `2a491668a` the fitter fills the BC7 history fields
+  of packed mip tails, whose missing values made the story load's tail requests fail with `missing-endpoint`
+  (`E_DSTORAGE_DECOMPRESSION_ERROR`; [#2019](https://github.com/ubiquitarianism/leonida/issues/2019),
+  [#2396](https://github.com/ubiquitarianism/leonida/issues/2396)). With an older profile, run
+  `python -I tools/build_dstorage_history.py <package> --out <work>/shaders/bcpack/history.bcph --trainer <build>/bcpack_history_train.exe`
+  once (about 11 minutes here). The runtime's load line then reports 4,406 of 6,144 BC7 endpoint fields (4,228
+  before). On an RTX 4070 SUPER (Windows 11, NVIDIA 621.01), with the old profile, 7-8 such errors a run and the
+  story load did not finish in 1,800 s (2 runs); with the new one, none, and the run reached the opening sequence
+  (1 run) ([reported by others](https://github.com/ubiquitarianism/leonida/issues/1608#issuecomment-7226672676)).
 
 ## Recommended variables (all platforms)
 
@@ -57,6 +69,19 @@ better fault diagnostics on current `main`:
 | `LEONIDA_DEVICE_FAULT=1`, `LEONIDA_DEVICE_MARKERS=1` | unset | Enables device-loss/stall reports and (on AMD / `VK_AMD_buffer_marker`) per-draw/dispatch GPU markers to pinpoint hangs. |
 | `LEONIDA_TITLE_HUD=1` or `LEONIDA_DEV_OVERLAY=1` | unset | Live frame rate, frame time, submission phases, pipeline-compile counts and VRAM/RAM usage on screen. |
 | `LEONIDA_GPU_LATENCY=1`, `LEONIDA_MEM_PROBE=30` | unset | Periodic per-queue GPU latency (every 10 s) and VRAM breakdown by consumer (every 30 s) in the runtime log. |
+| `LEONIDA_TIMELINE=<path.json>`, `LEONIDA_TIMELINE_STALL_MS=<ms>`, `LEONIDA_TIMELINE_AT=<s>` | unset / unset / `60` | Native Rust D3D12 (`d3d12/`, diagnostics build): arms on the first title present after `LEONIDA_TIMELINE_AT` seconds (`0` for immediate arming), keeps a bounded 65,536-event rolling history, and on the first consecutive title-present interval `>= LEONIDA_TIMELINE_STALL_MS` writes one fresh local Chrome trace `.json` and sibling `.txt` summary off the present path without overwriting existing files (requires a `.json` extension; omits GPU execution timestamps, stack sampling and thread-cycle snapshots; leave `LEONIDA_TIMELINE_STALL_MS` unset for timed mode). |
+
+Example for capturing a recovering hitch in the Windows D3D12 diagnostics build (keep output files local, outside the repository):
+
+```powershell
+$traceDir = Join-Path $env:LOCALAPPDATA 'Leonida\traces'
+New-Item -ItemType Directory -Force -Path $traceDir | Out-Null
+.\scripts\play-d3d12.ps1 -Game '<package>' -Log -More @{
+    LEONIDA_TIMELINE          = Join-Path $traceDir 'stall-01.json'
+    LEONIDA_TIMELINE_STALL_MS = '250'
+    LEONIDA_TIMELINE_AT       = '90'
+}
+```
 
 ## Linux, Wine, AMD RX 7900 XTX (RADV)
 
@@ -90,7 +115,7 @@ reasons behind each step: [linux_proton.md](linux_proton.md#amd-on-linux-what-go
   | `LEONIDA_RT_AS=off`, `LEONIDA_SKIP_COMPUTE=<list>` | the large ray-tracing programs, left out at play as in our longest runs ([above](#settings-every-platform-needs)) |
   | `LEONIDA_TITLE_WATCHDOG=0`, `LEONIDA_TITLE_WATCHDOG_KICK=<trap RVA>,<kick RVA>` | the title's hang watchdog ([above](#settings-every-platform-needs)) |
   | `LEONIDA_DEVICE_TYPE=6`, `LEONIDA_MAP_READBACK=1`, `LEONIDA_FRAME_PACING=1`, `LEONIDA_PRESENT_NO_TEAR=1` | taken over from the NVIDIA report below; their effect on AMD was not measured one by one |
-  | `LEONIDA_ARENA_MB=4095`, `LEONIDA_TITLE_WINDOWS_MB=4096`, `LEONIDA_GEOMETRY_MB=6144` | room for the title's buffers in the world |
+  | `LEONIDA_ARENA_MB=4095`, `LEONIDA_TITLE_WINDOWS_MB=4096`, `LEONIDA_GEOMETRY_MB=6144` | room for the title's buffers in the world (with sparse binding the arena's size is address range; memory is bound as it is used) |
   | `LEONIDA_SHADOW_ALIAS_MS=5000`, `LEONIDA_CONSOLE_FIX_US=0` | carried from earlier boot runs; their effect here was not measured one by one |
   | `LEONIDA_DEVICE_FAULT=1`, `LEONIDA_DEVICE_MARKERS=1` | device-loss/stall report plus `VK_AMD_buffer_marker` draw/dispatch attribution if the GPU hangs |
   | `LEONIDA_GPU_LATENCY=1`, `LEONIDA_MEM_PROBE=30`, `LEONIDA_TITLE_HUD=1`, `LEONIDA_DEV_OVERLAY=1` | optional live telemetry and overlays |
@@ -185,3 +210,8 @@ with the fields of these sections: machine (OS, GPU, driver, RAM), the commit, h
 pre-compile, the OS and driver settings, every `LEONIDA_*` variable that differs from the defaults (never the
 watchdog's RVA values), and how far the run got with its frame rate. Keep logs, traces and screenshots on your machine
 ([linux_proton.md](linux_proton.md#reporting-a-result)).
+
+For a run of the D3D12 runtime (`d3d12/`), `python -I tools/d3d12_run_fps.py <log>` reads the frame lines of the
+launcher's log and gives the frame rate overall and by draws a frame. Two runs never show the same scenes for the same
+time, so their plain medians do not compare: `--compare <log B>` puts an A and a B side by side per bucket of draws.
+It prints numbers only, never a log line.

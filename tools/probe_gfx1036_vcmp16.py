@@ -6,7 +6,6 @@
 Usage:
   powershell -File C:\\Leonida-worktrees\\with-gpu-lock.ps1 "cd C:\\Leonida-worktrees\\w4-cmp16-opsel; python scripts/probe_gfx1036_vcmp16.py"
 """
-import math
 import os
 import struct
 import subprocess
@@ -19,7 +18,6 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "semantic"))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from support import STUB_DXBC, rdna2spirv
-import spirv_mini_interp as si
 
 VK_COMPUTE_TEST = os.path.join(ROOT, "runtime", "build", "vk_compute_test.exe")
 

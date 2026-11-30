@@ -57,6 +57,9 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// The line's thread stands with this in the line: what it waits for of
+    /// it is to come first (`crate::list::thin::hurry_on`).
+    fn hurry(&self) {}
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -265,6 +268,9 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        // The count of askings at which what is in the line was last hurried
+        // (`crate::list::thin::hurry_on`).
+        let mut hurried_at = u64::MAX;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -272,6 +278,14 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        // What it stands at is mostly a list not translated
+                        // yet, or a value that one of them writes: those in
+                        // the line go first (once for what the line holds
+                        // now).
+                        if hurried_at != state.asked && crate::list::thin::hurry_on() {
+                            hurried_at = state.asked;
+                            state.items.iter().for_each(|e| e.what.hurry());
+                        }
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
@@ -458,13 +472,20 @@ enum Job {
     /// Page mappings the title asked for before what follows ([`alias_later`]): the line stands
     /// here until the thread that maps has done them (their number).
     Alias(u64),
-    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in,
+    /// and when the title presented it.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         super::Shown,
+        Instant,
     ),
 }
+
+/// Since the last line: how long presents stood in the line from the title's call to ours (microseconds, summed),
+/// the longest, and how many: the latency the line adds between the title and the screen. After
+/// voidopcode/vilocity c04fdd7 (GPL-3.0), which measures the same from its title's present to its own.
+static PRESENT_WAIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
 // in the line and then, once it is taken out, by our thread alone (the flights
@@ -514,6 +535,12 @@ impl Work for Job {
             Ask::Lists(recordings) => recordings.iter().for_each(|r| r.wait()),
             &Ask::Alias(number) => alias_wait(number),
             _ => {}
+        }
+    }
+
+    fn hurry(&self) {
+        if let Job::Lists(_, recordings) = self {
+            recordings.iter().for_each(|r| r.hurry());
         }
     }
 
@@ -680,7 +707,11 @@ impl Work for Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Present(texture, overlay, shown) => {
+            Job::Present(texture, overlay, shown, presented) => {
+                let waited = presented.elapsed().as_micros() as u64;
+                PRESENT_WAIT[0].fetch_add(waited, Relaxed);
+                PRESENT_WAIT[1].fetch_max(waited, Relaxed);
+                PRESENT_WAIT[2].fetch_add(1, Relaxed);
                 // A frame none of whose submissions came behind the list
                 // ahead of it: that goes now, so that what it uploads is there
                 // for the next; and the next frame's is recorded from here on.
@@ -1035,7 +1066,7 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    LANE.push(this as usize, [Job::Present(texture, overlay, shown, Instant::now())]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
@@ -1072,6 +1103,14 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    let [sum, most, count] = [0, 1, 2].map(|i| PRESENT_WAIT[i].swap(0, Relaxed));
+    if count > 0 {
+        tracing::info!(
+            "frames waited from the title's present to ours: {:.1} ms on average, the longest {:.1} ms ({count} presents)",
+            sum as f64 / count as f64 / 1000.0,
+            most as f64 / 1000.0
+        );
+    }
 }
 
 #[cfg(test)]

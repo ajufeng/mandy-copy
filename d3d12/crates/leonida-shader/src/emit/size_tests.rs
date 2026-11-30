@@ -402,7 +402,8 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
 /// translation, and the store passes the bits as they are). All-ones, which is "no number"
 /// read as a float, was made 0: a mask with every bit set came out empty. What a float
 /// instruction made is still scrubbed, and so are the bits a GPU's arithmetic gives for "no
-/// number" and the infinities, wherever they come from.
+/// number", wherever they come from. An infinity stays one, as on the console
+/// (`LEONIDA_NAN_SCRUB_STORE_INF`, after voidopcode/vilocity 767369a).
 #[test]
 fn the_nan_scrub_keeps_the_integer_bits_an_image_store_writes() {
     // v2 = `value` (two words), stored to texel (0, 0) of the image in the table's first entry
@@ -435,11 +436,11 @@ fn the_nan_scrub_keeps_the_integer_bits_an_image_store_writes() {
         (0x7F80_0001, 0x7F80_0001),
         (0x1234_5678, 0x1234_5678),
         // the patterns arithmetic makes, taken for what a float computation left: "no
-        // number" is 0, an infinity the largest finite half-float of its sign
+        // number" is 0; an infinity stays one
         (0x7FFF_FFFF, 0),
         (0xFFC0_0000, 0),
-        (0x7F80_0000, 0x477F_E000),
-        (0xFF80_0000, 0xC77F_E000),
+        (0x7F80_0000, 0x7F80_0000),
+        (0xFF80_0000, 0xFF80_0000),
     ];
     let shaders: Vec<_> = integers.iter().map(|&(bits, _)| program(&moved(bits))).collect();
     // a float image: 0 x infinity, made by a float instruction, is no number on any card
@@ -450,8 +451,9 @@ fn the_nan_scrub_keeps_the_integer_bits_an_image_store_writes() {
         0x1004_0F06, // v_mul_f32 v2, v6, v7
     ]);
     // 2 x an infinity of either sign, made by a float instruction: (the infinity, what the
-    // texel holds), then the same with `LEONIDA_NAN_SCRUB_INF=0` (0, as before), computed and
-    // as bits moved in
+    // texel holds): kept; with `LEONIDA_NAN_SCRUB_STORE_INF=0` the largest finite half-float of
+    // its sign, as a colour's (as before), and with `LEONIDA_NAN_SCRUB_INF=0` as well 0 (as
+    // before that), computed and as bits moved in
     let twice = |infinity: u32| {
         program(&[
             0x7E0C_02FF, // v_mov_b32 v6, 2.0
@@ -461,12 +463,15 @@ fn the_nan_scrub_keeps_the_integer_bits_an_image_store_writes() {
             0x1004_0F06, // v_mul_f32 v2, v6, v7
         ])
     };
-    let mut infinities: Vec<_> =
-        [(0x7F80_0000u32, 0x477F_E000u32), (0xFF80_0000, 0xC77F_E000)].map(|(i, want)| (twice(i), i, want)).into();
+    let mut infinities: Vec<_> = [0x7F80_0000u32, 0xFF80_0000].map(|i| (twice(i), i, i)).into();
+    let kept = lower::TEST_NAN_SCRUB_STORE_INF.replace(Some(false));
+    infinities.extend([(0x7F80_0000u32, 0x477F_E000u32), (0xFF80_0000, 0xC77F_E000)].map(|(i, want)| (twice(i), i, want)));
+    infinities.push((program(&moved(0x7F80_0000)), 0x7F80_0000, 0x477F_E000));
     let held = lower::TEST_NAN_SCRUB_INF.replace(Some(false));
     infinities.push((twice(0x7F80_0000), 0x7F80_0000, 0));
     infinities.push((program(&moved(0xFF80_0000)), 0xFF80_0000, 0));
     lower::TEST_NAN_SCRUB_INF.set(held);
+    lower::TEST_NAN_SCRUB_STORE_INF.set(kept);
     // `LEONIDA_NAN_SCRUB=2`: every image store as a float, all-ones too
     lower::TEST_NAN_SCRUB.set(Some(2));
     let all = program(&moved(0xFFFF_FFFF));

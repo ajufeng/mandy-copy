@@ -1,10 +1,13 @@
 """tools/pc_prompt_glyphs.py: pictures made here are traced into shapes that draw back to the same pictures, lines
 that repeat are defined once, and the movie written from them reads back as what was traced. No artwork and no
 game file: every picture is drawn by the tool's own rasteriser or written pixel by pixel below."""
+import io
 import math
 import os
+import re
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 
@@ -245,6 +248,90 @@ class Movie(unittest.TestCase):
         self.assertLess(pc.budget(base), 400)
         with self.assertRaises(ValueError):
             pc.build_over(base, self.glyphs)
+
+
+KBM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "d3d12", "crates", "leonida-hle", "src",
+                   "modules", "gameinput", "kbm.rs")
+# The slot of each pad input of the runtime's keyboard table (docs/prompt_glyphs.md, "N to button").
+SLOT_OF = {"A": 30, "B": 31, "X": 32, "Y": 33, "LEFT_SHOULDER": 34, "RIGHT_SHOULDER": 36, "LEFT_STICK": 16,
+           "RIGHT_STICK": 25, "MENU": 38, "VIEW": 39, "UP": 4, "DOWN": 5, "LEFT": 6, "RIGHT": 7,
+           "LeftTrigger": 35, "RightTrigger": 37}
+# What the built-in set calls each key of that table.
+KEY_LABEL = {"VK_SPACE": "SPACE", "VK_LCONTROL": "CTRL", "VK_LSHIFT": "SHIFT", "VK_TAB": "TAB", "VK_ESCAPE": "ESC",
+             "VK_ENTER_EXIT": "F", "VK_UP": pc.UP, "VK_DOWN": pc.DOWN, "VK_LEFT": pc.LEFT, "VK_RIGHT": pc.RIGHT,
+             "VK_MOUSE_LEFT": "left", "VK_MOUSE_RIGHT": "right"}
+
+
+class Builtin(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pictures = pc.builtin()
+        cls.glyphs = pc.trace(cls.pictures)
+        cls.movie = pc.build(cls.glyphs, pc.MOVIE_SIZE)
+
+    def test_every_slot_has_a_picture_at_the_tracer_s_size(self):
+        self.assertEqual(sorted(pc.BUILTIN), N)
+        self.assertEqual(sorted(self.pictures), N)
+        for n, (w, h, rgba) in self.pictures.items():
+            self.assertEqual((w, h, len(rgba)), (264, 264, 264 * 264 * 4), n)
+            self.assertTrue(any(rgba[3::4]), n)
+        # One drawing for the slots that show the same thing.
+        self.assertIs(self.pictures[17], self.pictures[58])
+        self.assertIs(self.pictures[21], self.pictures[59])
+
+    def test_each_picture_fits_the_xbox_glyph_it_stands_in_for(self):
+        for n, picture in self.pictures.items():
+            inside_all, covered, xbox = pc.footprint(n, *picture)
+            self.assertTrue(inside_all, "N %d leaves the Xbox glyph's outline" % n)
+            self.assertLessEqual(covered, xbox, n)
+            self.assertGreater(covered, 0.15 * xbox, n)
+
+    def test_the_labels_are_the_keys_of_the_runtime_s_on_foot_table(self):
+        with open(KBM, encoding="utf-8") as f:
+            source = f.read()
+        bound = {}
+        for table in ("SHARED", "FOOT_ONLY"):
+            body = source.split("const %s: &[Bind] = &[" % table, 1)[1].split("];", 1)[0]
+            for key, to in re.findall(r"\((VK_\w+|b'.'), To::(\w+(?:\(\w+\))?)\)", body):
+                pad = to[len("Button("):-1] if to.startswith("Button(") else to
+                label = KEY_LABEL.get(key, key[2:-1] if key.startswith("b'") else key)
+                bound.setdefault(pad, set()).add(label)
+        for pad, slot in SLOT_OF.items():
+            kind, *what = pc.BUILTIN[slot]
+            label = what[0]
+            self.assertIn(label, bound.get(pad, ()), "N %d (%s) shows %r, the table has %s"
+                          % (slot, pad, label, sorted(bound.get(pad, ()))))
+        # The sticks: W/A/S/D and the mouse.
+        for slot in (12, 13, 14, 15, 17, 18, 19, 20, 58):
+            self.assertTrue(set(str(pc.BUILTIN[slot][1:])) & set("WASD"), slot)
+        for slot in (21, 22, 23, 24, 26, 27, 28, 29, 59):
+            self.assertEqual(pc.BUILTIN[slot][0], "mouse", slot)
+
+    def test_the_padded_movie_is_the_title_s_length_and_draws_back_to_the_pictures(self):
+        data = self.movie
+        self.assertEqual(len(data), pc.MOVIE_SIZE)
+        self.assertEqual(len(data), 28148)
+        self.assertEqual(data[:4], b"GFX*")
+        self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data))
+        self.assertLessEqual(pc.used(data), 15226, "fits where the title's own drawings were")
+        placed = pc.read_movie(data)
+        self.assertEqual(sorted(placed), N)
+        for n in N:
+            w, h, rgba = self.pictures[n]
+            total, bad, worst, opaque = pc.difference(pc.draw(placed[n], w, self.glyphs.scale), rgba)
+            self.assertLess(total, 0.01 * opaque, n)
+            self.assertLessEqual(bad, 2, n)
+
+    def test_the_command_line_builds_the_built_in_set_without_glyphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "pc_prompt_glyphs.gfx")
+            was, sys.stdout = sys.stdout, io.StringIO()
+            try:
+                pc.main(["--pad-inflated", str(pc.MOVIE_SIZE), "--out", out, "--quiet"])
+            finally:
+                sys.stdout = was
+            with open(out, "rb") as f:
+                self.assertEqual(f.read(), self.movie)
 
 
 if __name__ == "__main__":

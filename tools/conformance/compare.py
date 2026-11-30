@@ -67,6 +67,11 @@ MAX_SANE_COORDINATE = 1_000_000
 UNSAFE_FILE_NAME_CHARACTERS = '<>:"/\\|?*'
 
 
+def escaped_path(path):
+    """A path printable even when it contains a lone surrogate or non-ASCII text."""
+    return ascii(str(path))[1:-1]
+
+
 class ToolError(Exception):
     """A problem the operator can act on: bad input, or a comparison that cannot run."""
 
@@ -134,6 +139,11 @@ def read_file_bytes(path, description):
     try:
         with open(path, "rb") as file_handle:
             return file_handle.read()
+    except UnicodeEncodeError as error:
+        raise ToolError(
+            f"cannot read {description} '{escaped_path(path)}': the filesystem encoding cannot represent "
+            f"the path ({error}). Check the file name"
+        )
     except OSError as error:
         raise ToolError(
             f"cannot read {description} '{path}': {error.strerror or error}. "
@@ -844,7 +854,10 @@ def command_expect(arguments):
     scene_outcomes = [
         verify_scene(scene, image_directory) for scene in manifest.scenes
     ]
-    return EXIT_PASSED if print_expect_report(scene_outcomes) else EXIT_FAILED
+    passed = print_expect_report(scene_outcomes)
+    if any(outcome.image_problem for outcome in scene_outcomes):
+        return EXIT_ERROR
+    return EXIT_PASSED if passed else EXIT_FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -1521,7 +1534,7 @@ def step_expect_missing_and_invalid(directory):
     exit_code, output = run_and_capture(
         command_expect, argparse.Namespace(manifest=missing_manifest_path, dir=None)
     )
-    require_equal("expect exit code for a missing image", exit_code, EXIT_FAILED)
+    require_equal("expect exit code for a missing image", exit_code, EXIT_ERROR)
     require_true("missing image message names the file", "absent.png" in output)
     require_true(
         "missing image message says what to check",
@@ -1736,21 +1749,27 @@ def command_selftest(arguments):
             f"selftest cannot create a temporary directory: {error}. "
             f"Check that %TEMP% is writable"
         )
-    print(f"selftest: fixtures in {working_directory}")
+    keep_fixtures = False
     try:
-        run_selftest_steps(working_directory)
-    except SelftestMismatch as mismatch:
-        print(f"FAIL  {mismatch}")
-        print(f"fixtures kept for inspection: {working_directory}")
-        return EXIT_FAILED
-    except ToolError as error:
-        # A broken fixture is a failed selftest, not a usage error: the tool ran.
-        print(f"FAIL  selftest could not complete: {error}")
-        print(f"fixtures kept for inspection: {working_directory}")
-        return EXIT_FAILED
-    shutil.rmtree(working_directory, ignore_errors=True)
-    print("selftest passed")
-    return EXIT_PASSED
+        print(f"selftest: fixtures in {working_directory}")
+        try:
+            run_selftest_steps(working_directory)
+        except SelftestMismatch as mismatch:
+            keep_fixtures = True
+            print(f"FAIL  {mismatch}")
+            print(f"fixtures kept for inspection: {working_directory}")
+            return EXIT_FAILED
+        except ToolError as error:
+            # A broken fixture is a failed selftest, not a usage error: the tool ran.
+            keep_fixtures = True
+            print(f"FAIL  selftest could not complete: {error}")
+            print(f"fixtures kept for inspection: {working_directory}")
+            return EXIT_FAILED
+        print("selftest passed")
+        return EXIT_PASSED
+    finally:
+        if not keep_fixtures:
+            shutil.rmtree(working_directory, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1891,6 +1910,29 @@ def build_argument_parser():
     return parser
 
 
+def sanitized_traceback_text():
+    """Format the active traceback with checkout paths shortened and its summary on one line."""
+    text = traceback.format_exc()
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    roots = {root, root.replace(os.sep, "/"), root.replace(os.sep, "\\")}
+    for prefix in roots:
+        text = text.replace(prefix + os.sep, "<repo>" + os.sep)
+        text = text.replace(prefix + "/", "<repo>/")
+        text = text.replace(prefix + "\\", "<repo>\\")
+    lines = text.rstrip().splitlines()
+    if lines:
+        lines[-1] = " ".join(lines[-1].split())
+    return "\n".join(lines) + "\n"
+
+
+def print_unexpected_traceback():
+    """Print a traceback, sanitized by default and raw when explicitly requested."""
+    if os.environ.get("LEONIDA_COMPARE_RAW_TRACEBACK"):
+        traceback.print_exc()
+    else:
+        print(sanitized_traceback_text(), end="", file=sys.stderr)
+
+
 def main(argv=None):
     """Parse arguments, run one mode and translate failures into exit codes.
 
@@ -1905,7 +1947,7 @@ def main(argv=None):
         print(f"error: {error}", file=sys.stderr)
         return EXIT_ERROR
     except Exception:  # noqa: BLE001 - deliberate: report and exit 2, never mask as a mismatch
-        traceback.print_exc()
+        print_unexpected_traceback()
         print("error: unexpected failure; this is a bug in compare.py, not a pixel mismatch",
               file=sys.stderr)
         return EXIT_ERROR

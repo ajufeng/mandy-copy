@@ -53,7 +53,7 @@ public:
         if (image.first_mip + image.mip_count > d.MipLevels) return false;
         if (image.type == g::ImageType::image_3d)
             return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && image.depth == d.DepthOrArraySize;
-        const auto dimension = image.type == g::ImageType::image_1d
+        const auto dimension = (image.type == g::ImageType::image_1d || image.type == g::ImageType::image_1d_array)
                                    ? D3D12_RESOURCE_DIMENSION_TEXTURE1D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         return d.Dimension == dimension && image.first_layer + image.layer_count <= d.DepthOrArraySize;
     }

@@ -25,8 +25,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # `correctness` checks workflow syntax, expressions, shellcheck, and dependabot.yml;
-      # switch to `default` once all workflows declare timeouts and concurrency.
+      # `default` checks workflow syntax, expressions, shellcheck, dependabot.yml,
+      # pinned actions, permissions, timeouts, and concurrency.
       - uses: jdx/jactionlint@72c00452809bcca05b8bc12acdcf15dd7a9c1c5e # v2.6.0
         with:
-          profile: correctness
+          profile: default
