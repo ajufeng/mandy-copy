@@ -32,7 +32,7 @@ pub const LEVEL_SUBMIT_SNAPSHOT: u8 = 3;
 pub const LEVEL_RESOURCE_REGISTRY: u8 = 4;
 /// Level 5: AddressSpace structural RwLock (xmem map/unmap/alias, FrameMeta).
 pub const LEVEL_ADDRESS_SPACE: u8 = 5;
-/// Level 6 (Leaf ONLY): protect_stripes[64] (acquired strictly in ascending stripe order).
+/// Level 6 (Leaf ONLY): `protect_stripes[64]` (acquired strictly in ascending stripe order).
 pub const LEVEL_PROTECT_STRIPE: u8 = 6;
 
 /// Controls whether a lock hierarchy violation inside a [`VehContextGuard`] aborts the

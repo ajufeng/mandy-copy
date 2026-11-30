@@ -127,17 +127,27 @@ impl Drop for AllocTracker {
 /// Runtime benchmark configuration parsed from CLI arguments.
 #[derive(Clone, Debug, Default)]
 pub struct BenchConfig {
+    pub suites: Option<Vec<String>>,
     pub filter: Option<String>,
     pub json_out: Option<String>,
     pub markdown: bool,
     pub quick: bool,
+    pub smoke: bool,
     pub no_gpu: bool,
     pub iters_override: Option<usize>,
 }
 
 impl BenchConfig {
-    /// Returns `true` if a benchmark `(suite, name)` matches the active `--filter`.
+    /// Returns `true` if a benchmark `(suite, name)` matches the active `--suite` and `--filter`.
     pub fn matches(&self, suite: &str, name: &str) -> bool {
+        if let Some(ref target_suites) = self.suites {
+            let matched = target_suites
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(suite));
+            if !matched {
+                return false;
+            }
+        }
         let Some(ref pat) = self.filter else {
             return true;
         };
@@ -147,15 +157,18 @@ impl BenchConfig {
             || format!("{suite}/{name}").to_ascii_lowercase().contains(&p)
     }
 
-    /// Computes effective `(warmup, iterations)` respecting `--quick` and `--iters`.
+    /// Computes effective `(warmup, iterations)` respecting `--smoke`, `--quick`, and `--iters`.
     pub fn resolve_counts(&self, default_warmup: usize, default_iters: usize) -> (usize, usize) {
-        let warmup = if self.quick {
+        let warmup = if self.smoke {
+            default_warmup.min(1)
+        } else if self.quick {
             default_warmup.min(2)
         } else {
             default_warmup
         };
         let iters = match self.iters_override {
             Some(n) => n.max(1),
+            None if self.smoke => 2,
             None if self.quick => (default_iters / 10).clamp(3, 15),
             None => default_iters.max(1),
         };
@@ -548,6 +561,20 @@ where
         samples.push(elapsed_ns);
     }
     SampleStats::from_samples(samples, unit_divisor)
+}
+
+/// Formats binary throughput (`1024^2` MiB / `1024^3` GiB) from `bytes` and `mean_ns`,
+/// selecting `GiB/s` when `>= 1.0 GiB/s` and `MiB/s` otherwise.
+pub fn binary_bandwidth(bytes: usize, mean_ns: f64) -> Throughput {
+    if mean_ns <= 0.0 {
+        return Throughput::MiBPerSec(0.0);
+    }
+    let mib_s = (bytes as f64 / (1024.0 * 1024.0)) * 1e9 / mean_ns;
+    if mib_s >= 1024.0 {
+        Throughput::GiBPerSec(mib_s / 1024.0)
+    } else {
+        Throughput::MiBPerSec(mib_s)
+    }
 }
 
 /// Formats nanosecond latency concisely (`ns`, `us`, `ms`, `s`).

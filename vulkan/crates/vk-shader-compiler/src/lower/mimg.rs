@@ -1,6 +1,6 @@
 //! `MIMG` texture instruction lowering:
-//! - Dispatches `image_sample*` / `image_gather4*` to [`super::mimg_sample`],
-//!   `image_atomic_*` to [`super::mimg_atomic`], and `image_bvh*_intersect_ray` to [`super::bvh`].
+//! - Dispatches `image_sample*` / `image_gather4*` to `super::mimg_sample`,
+//!   `image_atomic_*` to `super::mimg_atomic`, and `image_bvh*_intersect_ray` to `super::bvh`.
 //! - Lowers `image_load*` / `image_load_mip*` / `image_msaa_load`, `image_store*` /
 //!   `image_store_mip*` (including partial `dmask` RMW), `image_get_resinfo`, and `image_get_lod`.
 

@@ -1,6 +1,6 @@
 //! Async-signal-safe Linux `SIGSEGV(SA_SIGINFO | SA_ONSTACK)` write-fault guard.
 //!
-//! Strict async-signal-safety invariants enforced inside [`sigsegv_trampoline`]:
+//! Strict async-signal-safety invariants enforced inside `sigsegv_trampoline`:
 //! - **Zero** heap allocations (`malloc`/`Box`/`Vec`/`String`).
 //! - **Zero** mutexes or `parking_lot` locks (only lock-free `AtomicUsize`/`AtomicPtr` loads
 //!   and `vk_memory`'s Level 6 `ProtectStripeLock` + raw `mprotect(2)`).

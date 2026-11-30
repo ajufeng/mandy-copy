@@ -2,7 +2,7 @@
 //!
 //! When an Xbox `WaitValue32/64` appears mid-list after prior GPU work (or non-state commands
 //! such as `DebugMarker`), Vulkan cannot pause a single recorded command buffer mid-flight on an
-//! arbitrary GPU/CPU memory value. Instead, [`SegmentSplitter`] partitions the command stream
+//! arbitrary GPU/CPU memory value. Instead, `SegmentSplitter` partitions the command stream
 //! into executable [`Segment`]s at each `WaitValue` boundary, hoisting the wait predicate into
 //! [`Segment::entry_wait`] and attaching a zero-allocation arena-backed [`StateSnapshot`] so
 //! replay accurately restores active pipelines, Xbox `OMSetSampleMaskX` ordering, root data,

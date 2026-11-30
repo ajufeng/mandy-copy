@@ -20,7 +20,7 @@ use crate::error::PresentError;
 use crate::surface::{SurfaceColorSpace, SurfaceExtent};
 
 
-/// Configuration for [`SwapchainManager`].
+/// Configuration for [`crate::SwapchainManager`].
 #[derive(Clone, Copy, Debug)]
 pub struct SwapchainConfig {
     /// Prefer `FIFO` (vsync) over `MAILBOX` / `IMMEDIATE`.
@@ -41,7 +41,7 @@ impl Default for SwapchainConfig {
     }
 }
 
-/// Current lifecycle state of [`SwapchainManager`].
+/// Current lifecycle state of [`crate::SwapchainManager`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapchainState {
     /// Active swapchain or headless offscreen target is ready for acquire/present.

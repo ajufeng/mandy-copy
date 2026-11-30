@@ -475,7 +475,7 @@ impl<T> GateEngine<T> {
     /// Pumps all currently runnable operations across all 5 queues without blocking.
     ///
     /// If zero operations are runnable and at least one gate is held, evaluates the unmet
-    /// release conditions via [`Self::try_release_unmet`].
+    /// release conditions via `Self::try_release_unmet`.
     pub fn pump(
         &mut self,
         now: Instant,

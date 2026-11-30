@@ -65,7 +65,7 @@ impl FrameEventKind {
     }
 }
 
-/// Flags passed to [`FramePacer::wait_frame_event`].
+/// Flags passed to [`crate::FramePacer::wait_frame_event`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameWaitFlags(pub u32);
 
@@ -84,7 +84,7 @@ impl FrameWaitFlags {
     }
 }
 
-/// Bitmask of frame statistic types requested from [`FramePacer::get_frame_statistics`].
+/// Bitmask of frame statistic types requested from [`crate::FramePacer::get_frame_statistics`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameStatMask(pub u32);
 
@@ -170,7 +170,7 @@ pub enum PacerStatus {
     DeviceLost,
 }
 
-/// Outcome of [`FramePacer::wait_frame_event`].
+/// Outcome of [`crate::FramePacer::wait_frame_event`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameWaitOutcome {
     /// Result status.
@@ -179,7 +179,7 @@ pub struct FrameWaitOutcome {
     pub token: Option<u64>,
 }
 
-/// Token validation classification returned by [`FramePacer::check_present_token`].
+/// Token validation classification returned by [`crate::FramePacer::check_present_token`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenIssue {
     /// Valid monotonic token.
@@ -260,7 +260,7 @@ pub struct PresentWaitStats {
     pub ema_wait_latency_us: f64,
 }
 
-/// Injectable monotonic microsecond clock for [`FramePacer`].
+/// Injectable monotonic microsecond clock for [`crate::FramePacer`].
 pub trait Clock: Send + Sync {
     /// Current monotonic timestamp in microseconds.
     fn now_us(&self) -> u64;

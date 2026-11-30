@@ -282,7 +282,7 @@ impl QueueHandle {
     }
 }
 
-/// Collection of all 5 logical queue handles for a [`VulkanDevice`].
+/// Collection of all 5 logical queue handles for a [`crate::VulkanDevice`].
 #[derive(Clone, Debug)]
 pub struct DeviceQueues {
     /// Primary graphics + compute + transfer queue.

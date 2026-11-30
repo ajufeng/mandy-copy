@@ -10,7 +10,7 @@ use crate::va_map::{PAGE_SIZE, align_down_page};
 
 /// OS page-protection and `MEM_PRIVATE` write-watch interface.
 ///
-/// Production Windows builds use [`Win32PageProtectOps`]; Linux and Layer 1 tests use
+/// Production Windows builds use `Win32PageProtectOps`; Linux and Layer 1 tests use
 /// [`VirtualPageProtectOps`] (or a future Linux `mprotect`/`PAGEMAP_SCAN` PAL backend).
 pub trait PageProtectOps: Send + Sync {
     /// Protects `[va, va + byte_len)` as read-only (`PAGE_READONLY` or `PAGE_EXECUTE_READ`).

@@ -23,7 +23,7 @@ pub const COMPOSE_FLAG_LINEAR_INPUT: u32 = 1 << 5;
 /// Push-constant flag: input SDR plane uses pure gamma 2.2 instead of piecewise sRGB.
 pub const COMPOSE_FLAG_GAMMA22_INPUT: u32 = 1 << 6;
 
-/// Output transfer function applied by [`PresentComposer`].
+/// Output transfer function applied by [`crate::PresentComposer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum TransferFunction {
@@ -102,7 +102,7 @@ impl TexelRect {
     }
 }
 
-/// Description of one input color plane for [`PresentComposer`].
+/// Description of one input color plane for [`crate::PresentComposer`].
 #[derive(Clone, Copy, Debug)]
 pub struct PlaneDesc {
     /// Underlying Vulkan image handle (used for layout transitions if needed).

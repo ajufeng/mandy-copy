@@ -103,8 +103,7 @@ jobs:
         run: cargo clippy --manifest-path vulkan/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - name: Rustdoc (no warnings)
         env:
-          # Allow pre-existing broken/private intra-doc links in untouched crates until a dedicated doc-link cleanup lands.
-          RUSTDOCFLAGS: "-D warnings -A rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links"
+          RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --manifest-path vulkan/Cargo.toml --locked --workspace --no-deps
       - name: CPU unit and integration tests (no GPU required)
         env:

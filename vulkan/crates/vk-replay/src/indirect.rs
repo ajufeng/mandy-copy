@@ -1,7 +1,7 @@
 //! `ExecuteIndirect` + GPU Argument Clamping (`indirect_clamp.comp`, plan §3.6 #2).
 //!
 //! Supports `Draw`, `DrawIndexed`, `Dispatch`, `DispatchMesh`, `*Count` variants, and
-//! [`IndirectRootArg`] overrides.
+//! `IndirectRootArg` overrides.
 //!
 //! Clamping runs **strictly outside dynamic rendering** with:
 //! 1. A pre-pass `sync2` barrier (`ALL_COMMANDS MEMORY_WRITE -> COMPUTE SHADER_READ`) ensuring

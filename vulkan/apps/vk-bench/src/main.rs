@@ -1,14 +1,16 @@
 //! Release-mode quantitative performance benchmark suite (`vk-bench`) for the `vulkan/` Rust crates.
 //!
-//! Measures all 22 workspace crates across 13 benchmark suites (10 subsystem groups: Command IR,
-//! Memory Coherence & OS PAL, Shader Recompiler Stack, Textures & Present, Scheduler & Pipelines,
-//! Xbox D3D12-X COM ABI, Vulkan Replay Engine, Diagnostics, Native Linux Win64 Execution, and
-//! End-to-End Runtime Integration Bridge) with Markdown and structured JSON output for
-//! longitudinal regression tracking.
+//! Measures all 22 workspace crates across 15 benchmark suites (Command IR, Memory Coherence & OS
+//! PAL, Shader Recompiler Stack, Textures & Present, GPU Async-Compute vs CPU Detile, Scheduler &
+//! Pipelines, Xbox D3D12-X COM ABI, Vulkan Replay Engine, Diagnostics, Native Linux Win64
+//! Execution & Wave 4B HLE, and End-to-End Runtime Integration Bridge) with Markdown and
+//! structured JSON output for longitudinal regression tracking.
 
 mod bench_bridge;
 mod bench_cmd_ir;
+mod bench_detile;
 mod bench_diag_linux;
+mod bench_linux_hle;
 mod bench_memory_pal;
 mod bench_replay_d3d12x;
 mod bench_sched_pipelines;
@@ -34,14 +36,83 @@ USAGE:
     vk-bench [OPTIONS]
 
 OPTIONS:
+    --suite <name[,...]>   Run only benchmarks in the specified suite(s) (exact match)
     --filter <substring>   Run only benchmarks whose suite or name contains <substring>
     --json <path|->        Emit structured JSON report to <path> (or stdout if '-')
     --markdown             Explicitly print Markdown table to stdout (default unless --json -)
     --quick                Short CI / validation mode with reduced iteration counts
+    --smoke                Fast VVL+SyncVal smoke pass across all suites (1 warmup, 2 iters)
     --no-gpu               Skip live Vulkan GPU benchmarks (CPU-only suites)
     --iters <n>            Override measured iteration count for every benchmark
     -h, --help             Print this help message"
     );
+}
+
+const KNOWN_SUITES: [&str; 15] = [
+    "cmd-ir",
+    "memory",
+    "os-pal",
+    "shader",
+    "textures",
+    "present",
+    "detile",
+    "scheduler",
+    "pipelines",
+    "d3d12x",
+    "replay",
+    "diag",
+    "linux-native",
+    "linux-hle",
+    "bridge",
+];
+
+fn next_flag_value<I>(
+    iter: &mut I,
+    flag: &str,
+    expect_desc: &str,
+    allow_single_dash: bool,
+) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = iter
+        .next()
+        .ok_or_else(|| format!("{flag} requires {expect_desc}"))?;
+    if val.is_empty() {
+        return Err(format!("{flag} value must not be empty"));
+    }
+    if val.starts_with('-') && !(allow_single_dash && val == "-") {
+        return Err(format!(
+            "{flag} expected {expect_desc}, got flag-like argument '{val}'"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_suite_list(raw: &str) -> Result<Vec<String>, String> {
+    let mut suites = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!(
+                "invalid --suite list '{raw}': empty suite name (valid suites: {})",
+                KNOWN_SUITES.join(", ")
+            ));
+        }
+        let Some(&canonical) = KNOWN_SUITES
+            .iter()
+            .find(|&&known| known.eq_ignore_ascii_case(token))
+        else {
+            return Err(format!(
+                "unknown --suite '{token}' (valid suites: {})",
+                KNOWN_SUITES.join(", ")
+            ));
+        };
+        if !suites.iter().any(|s| s == canonical) {
+            suites.push(canonical.to_owned());
+        }
+    }
+    Ok(suites)
 }
 
 fn parse_args<I>(args: I) -> Result<Option<BenchConfig>, String>
@@ -54,24 +125,38 @@ where
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--quick" => cfg.quick = true,
+            "--smoke" => {
+                cfg.quick = true;
+                cfg.smoke = true;
+            }
             "--no-gpu" => cfg.no_gpu = true,
             "--markdown" => cfg.markdown = true,
+            "--suite" => {
+                if cfg.suites.is_some() {
+                    return Err("duplicate --suite flag (use comma-separated names)".to_owned());
+                }
+                let val = next_flag_value(&mut iter, "--suite", "a suite name", false)?;
+                cfg.suites = Some(parse_suite_list(&val)?);
+            }
             "--filter" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "--filter requires a substring argument".to_owned())?;
+                if cfg.filter.is_some() {
+                    return Err("duplicate --filter flag".to_owned());
+                }
+                let val = next_flag_value(&mut iter, "--filter", "a substring argument", false)?;
                 cfg.filter = Some(val);
             }
             "--json" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "--json requires a file path or '-'".to_owned())?;
+                if cfg.json_out.is_some() {
+                    return Err("duplicate --json flag".to_owned());
+                }
+                let val = next_flag_value(&mut iter, "--json", "a file path or '-'", true)?;
                 cfg.json_out = Some(val);
             }
             "--iters" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--iters requires a positive integer".to_owned())?;
+                if cfg.iters_override.is_some() {
+                    return Err("duplicate --iters flag".to_owned());
+                }
+                let raw = next_flag_value(&mut iter, "--iters", "a positive integer", false)?;
                 let n = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --iters value '{raw}'"))?;
@@ -88,7 +173,7 @@ where
     Ok(Some(cfg))
 }
 
-/// Returns `true` if at least one GPU benchmark matches `cfg`'s active `--filter`.
+/// Returns `true` if at least one GPU benchmark matches `cfg`'s active `--suite` / `--filter`.
 fn needs_gpu(cfg: &BenchConfig) -> bool {
     const GPU_BENCHMARKS: [(&str, &str); 9] = [
         ("textures", "gpu_multi_mip_upload_minlod"),
@@ -101,9 +186,10 @@ fn needs_gpu(cfg: &BenchConfig) -> bool {
         ("bridge", "gpu_e2e_d3d12x_frame_loop"),
         ("bridge", "gpu_e2e_rdna2_compute_dispatch"),
     ];
-    GPU_BENCHMARKS
-        .iter()
-        .any(|&(suite, name)| cfg.matches(suite, name))
+    bench_detile::needs_gpu(cfg)
+        || GPU_BENCHMARKS
+            .iter()
+            .any(|&(suite, name)| cfg.matches(suite, name))
 }
 
 fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
@@ -125,9 +211,11 @@ fn run_all(cfg: &BenchConfig) -> Result<BenchReport, String> {
     bench_memory_pal::run(cfg, &mut report.results);
     bench_shader::run(cfg, &mut report.results);
     bench_textures_present::run(cfg, gpu.as_ref(), &mut report.results);
+    bench_detile::run(cfg, gpu.as_ref(), &mut report.results);
     bench_sched_pipelines::run(cfg, gpu.as_ref(), &mut report.results);
     bench_replay_d3d12x::run(cfg, gpu.as_ref(), &mut report.results);
     bench_diag_linux::run(cfg, &mut report.results);
+    bench_linux_hle::run(cfg, &mut report.results);
 
     // Shut down and verify the shared `GpuContext` BEFORE `bench_bridge::run` boots its own
     // `VulkanRuntimeHost`, ensuring at most one live `VulkanDevice` on the GPU at a time and
@@ -204,12 +292,15 @@ mod tests {
     fn cli_parser_handles_all_flags() {
         let cfg = parse_args(
             [
+                "--suite",
+                "shader,detile",
                 "--filter",
                 "shader",
                 "--json",
                 "-",
                 "--markdown",
                 "--quick",
+                "--smoke",
                 "--no-gpu",
                 "--iters",
                 "7",
@@ -219,10 +310,15 @@ mod tests {
         )
         .expect("parse args")
         .expect("config");
+        assert_eq!(
+            cfg.suites.as_deref(),
+            Some(&["shader".to_owned(), "detile".to_owned()][..])
+        );
         assert_eq!(cfg.filter.as_deref(), Some("shader"));
         assert_eq!(cfg.json_out.as_deref(), Some("-"));
         assert!(cfg.markdown);
         assert!(cfg.quick);
+        assert!(cfg.smoke);
         assert!(cfg.no_gpu);
         assert_eq!(cfg.iters_override, Some(7));
         assert!(cfg.matches("shader", "compile_cs_lds_bda"));
@@ -231,9 +327,35 @@ mod tests {
 
     #[test]
     fn cli_parser_rejects_invalid_inputs() {
-        assert!(parse_args(["--iters".into(), "0".into()]).is_err());
-        assert!(parse_args(["--unknown".into()]).is_err());
-        assert!(parse_args(["--help".into()]).unwrap().is_none());
+        let parse = |args: &[&str]| parse_args(args.iter().map(|s| (*s).to_owned()));
+
+        // Missing or invalid values
+        assert!(parse(&["--iters", "0"]).is_err());
+        assert!(parse(&["--suite"]).is_err());
+        assert!(parse(&["--unknown"]).is_err());
+        assert!(parse(&["--help"]).unwrap().is_none());
+
+        // Unknown / empty / trailing-comma `--suite`
+        assert!(parse(&["--suite", "nonexistent"]).is_err());
+        assert!(parse(&["--suite", ""]).is_err());
+        assert!(parse(&["--suite", "detile,"]).is_err());
+        assert!(parse(&["--suite", ",detile"]).is_err());
+
+        // Duplicate value flags
+        assert!(parse(&["--suite", "detile", "--suite", "linux-hle"]).is_err());
+        assert!(parse(&["--filter", "a", "--filter", "b"]).is_err());
+        assert!(parse(&["--json", "-", "--json", "out.json"]).is_err());
+        assert!(parse(&["--iters", "2", "--iters", "3"]).is_err());
+
+        // Flag swallowing (`starts_with('-')`), while preserving `--json -`
+        assert!(parse(&["--suite", "--smoke"]).is_err());
+        assert!(parse(&["--filter", "--no-gpu"]).is_err());
+        assert!(parse(&["--json", "--smoke"]).is_err());
+        assert!(parse(&["--iters", "--quick"]).is_err());
+        assert_eq!(
+            parse(&["--json", "-"]).unwrap().unwrap().json_out.as_deref(),
+            Some("-")
+        );
     }
 
     #[test]
@@ -250,6 +372,8 @@ mod tests {
             "d3d12x/",
             "diag",
             "linux-native",
+            "linux-hle",
+            "detile/cpu_",
         ] {
             let cfg = BenchConfig {
                 filter: Some(cpu_filter.to_owned()),
@@ -265,6 +389,7 @@ mod tests {
             "gpu_",
             "pipelines",
             "textures",
+            "detile",
             "present",
             "bridge",
             "d3d12x",
@@ -392,6 +517,34 @@ mod tests {
             linux_native_count, 3,
             "expected all 3 linux-native rows in quick CPU report"
         );
+        let linux_hle_rows: Vec<_> = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "linux-hle")
+            .collect();
+        assert_eq!(
+            linux_hle_rows.len(),
+            7,
+            "expected all 7 Wave 4B linux-hle rows in quick CPU report"
+        );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(
+            linux_hle_rows.iter().all(|r| r.iterations == 2),
+            "all 7 linux-hle rows must execute on Linux x86-64"
+        );
+        let detile_cpu_count = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "detile" && r.name.starts_with("cpu_") && r.iterations == 2)
+            .count();
+        let detile_gpu_skipped = report
+            .results
+            .iter()
+            .filter(|r| r.suite == "detile" && r.name.starts_with("gpu_") && r.iterations == 0)
+            .count();
+        assert_eq!(detile_cpu_count, 4, "expected 4 CPU detile rows");
+        assert_eq!(detile_gpu_skipped, 4, "expected 4 skipped GPU detile rows under no_gpu: true");
+
         let bridge_rows: Vec<_> = report
             .results
             .iter()
@@ -401,6 +554,15 @@ mod tests {
         assert!(
             bridge_rows.iter().all(|r| r.iterations == 0),
             "bridge GPU rows must be skipped (iterations == 0) under no_gpu: true"
+        );
+
+        // Verify every emitted suite matches `KNOWN_SUITES` (1:1 parity, zero drift).
+        let emitted_suites: std::collections::BTreeSet<&str> =
+            report.results.iter().map(|r| r.suite.as_str()).collect();
+        let known_suites: std::collections::BTreeSet<&str> = KNOWN_SUITES.into_iter().collect();
+        assert_eq!(
+            emitted_suites, known_suites,
+            "KNOWN_SUITES must match every suite emitted by run_all"
         );
 
         // Verify Markdown and JSON outputs are well-formed.

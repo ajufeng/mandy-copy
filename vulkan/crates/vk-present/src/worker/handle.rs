@@ -38,7 +38,7 @@ impl Default for PresentWorkerConfig {
     }
 }
 
-/// Snapshot of [`PresentWorker`] runtime and WSI statistics.
+/// Snapshot of [`crate::PresentWorker`] runtime and WSI statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentWorkerStats {
     /// Current swapchain lifecycle state.
@@ -112,7 +112,7 @@ impl SharedWorkerState {
     }
 }
 
-/// Cloneable `Send + Sync` control handle to a running [`PresentWorker`].
+/// Cloneable `Send + Sync` control handle to a running [`crate::PresentWorker`].
 #[derive(Clone)]
 pub struct PresentHandle {
     pub(super) tx: Sender<WorkerMsg>,

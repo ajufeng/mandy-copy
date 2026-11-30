@@ -27,7 +27,7 @@ pub(super) struct TokenRecord {
     pub(super) displayed: bool,
 }
 
-/// Internal mutex-guarded state of [`FramePacer`] (exposed only as opaque type for [`Clock::wait`]).
+/// Internal mutex-guarded state of [`crate::FramePacer`] (exposed only as opaque type for [`crate::Clock::wait`]).
 pub struct PacerInner {
     pub(super) shutdown: bool,
     pub(super) device_lost: bool,

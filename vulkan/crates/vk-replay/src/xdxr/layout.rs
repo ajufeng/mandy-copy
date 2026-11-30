@@ -145,7 +145,7 @@ impl XdxrLayout {
     }
 }
 
-/// One triangle geometry input for [`XdxrBuilder::record_blas`].
+/// One triangle geometry input for [`super::XdxrBuilder::record_blas`].
 #[derive(Clone, Copy, Debug)]
 pub struct XdxrTriangles {
     pub vertices_bda: u64,
@@ -176,7 +176,7 @@ impl Default for XdxrTriangles {
     }
 }
 
-/// Optional BLAS VA translation table for [`XdxrBuilder::record_tlas`].
+/// Optional BLAS VA translation table for [`super::XdxrBuilder::record_tlas`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XdxrBlasTable {
     pub translate: bool,

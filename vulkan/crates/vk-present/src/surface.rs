@@ -5,7 +5,7 @@
 //!   and supports offscreen frame capture readback for CI and validation suites.
 //! - [`WaylandSurfaceHost`] (`#[cfg(target_os = "linux")]`): Strictly `VK_KHR_wayland_surface`
 //!   using raw `wl_display` / `wl_surface` pointers.
-//! - [`Win32SurfaceHost`] (`#[cfg(windows)]`): Strictly `VK_KHR_win32_surface` using raw
+//! - `Win32SurfaceHost` (`#[cfg(windows)]`): Strictly `VK_KHR_win32_surface` using raw
 //!   `HINSTANCE` / `HWND` handles.
 
 use std::ffi::{CStr, c_void};

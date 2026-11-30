@@ -8,7 +8,7 @@
 //!      or `TailUbo128` Set 1 Binding 0 offset `24` (dword 6), extending/synthesizing `%pc_tail`
 //!      or `%tail_ubo` if missing.
 //! 2. **`OpSpecConstant`-parameterized `D24`/`D16` depth quantization & bias (`key.depth24_export`)**:
-//!    - Delegated to [`crate::specialize_depth`].
+//!    - Delegated to `crate::specialize_depth`.
 //! 3. **`--hdr-clamp` (`SpecId 3 = 65504.0`) & `--nan-scrub`**:
 //!    - Rewrites every float MRT `Output` store (`Location 0..8`) to scrub `NaN -> 0.0` and/or
 //!      clamp components to `[-hdr_max, hdr_max]`.
