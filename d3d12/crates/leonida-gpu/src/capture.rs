@@ -222,6 +222,22 @@ pub(crate) fn recording(n: u64) -> bool {
     ON.load(Relaxed)
 }
 
+/// Leonida: while every presented frame is saved ([`recording`]), the time each was presented: a line
+/// "<frame> <microseconds since 1970>" in `frames-times.txt` of the capture folder. With the log's line for a
+/// scripted key ("scripted keys from the file changed") it gives the time from a key to the first frame that
+/// shows it (the series tools' `latency.py`).
+pub(crate) fn note_present(n: u64) {
+    if !recording(n) {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(folder.join("frames-times.txt")) {
+        let _ = writeln!(file, "{n} {us}");
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);

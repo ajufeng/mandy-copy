@@ -87,7 +87,7 @@ def build(root):
 
 
 def test_feature_scan():
-    """Runs under pytest (CI's translator-tests job) and as a plain script."""
+    """Runs under pytest (CI's linux-python-and-viewer job) and as a plain script."""
     with tempfile.TemporaryDirectory() as tmp:
         sh, index = build(tmp)
         d = F.scan_dxbc(os.path.join(sh, "dxbc"), index)

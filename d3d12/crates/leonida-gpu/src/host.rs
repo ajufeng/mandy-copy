@@ -12923,6 +12923,9 @@ impl Host {
             // menus are laid over it.
             #[cfg(feature = "diagnostics")]
             let shot = trainer::shot(trainer_work);
+            // (A recorded frame's present time, for the time from a key to the frame that shows it.)
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_present(frame);
             #[cfg(feature = "diagnostics")]
             let capture = (crate::capture::wanted(frame) || shot.is_some())
                 .then(|| {

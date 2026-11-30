@@ -1841,6 +1841,11 @@ mod host {
                 _ => None,
             })
             .collect();
+        // The moment the title can first see a change (the log's own time): with the frames' present times
+        // (`frames-times.txt` of a recording) it gives the time from a key to the first frame that shows it.
+        if last.as_ref().is_none_or(|(_, was)| *was != keys) {
+            tracing::info!(keys = ?keys, "scripted keys from the file changed");
+        }
         *last = Some((Instant::now(), keys.clone()));
         keys
     }

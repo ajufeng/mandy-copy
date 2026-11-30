@@ -3,8 +3,8 @@
 Several semantic tests assemble and validate the translator's output and skip when `spirv-as` / `spirv-val` are not on
 PATH: test_fma_khr, test_bary_fallback, test_image_coherent and others. A GitHub runner has neither tool, so without
 an install step those tests report "skipped" and the job stays green. The `semantic-tests` job in
-.github/workflows/ci.yml installs SPIRV-Tools on its Linux leg and sets LEONIDA_REQUIRE_SPIRV_TOOLS=1 there; this test
-turns a missing or broken tool into a red job. Without the variable (a developer's machine, the Windows leg) it skips.
+.github/workflows/ci.yml installs SPIRV-Tools and sets LEONIDA_REQUIRE_SPIRV_TOOLS=1; this test
+turns a missing or broken tool into a red job. Without the variable (a developer's machine) it skips.
 tests/test_ci_registration.py checks that ci.yml keeps doing both.
 """
 import os

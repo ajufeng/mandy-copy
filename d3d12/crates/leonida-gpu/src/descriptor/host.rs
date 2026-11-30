@@ -3716,12 +3716,13 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        let bias = take_twin_bias();
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_stride(index, if kept.is_some() { with_twin_bias(view_stride_word(view), bias) } else { 0 });
         self.keep(index, kept.flatten());
     }
 
@@ -3755,8 +3756,10 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)));
+                // (The twin's bias goes with the record's copies.)
+                let stride_word = with_twin_bias(view_stride_word(&view), take_twin_bias());
+                let kept = kept?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3771,10 +3774,11 @@ impl HostHeap {
             if made.twin && twins {
                 self.copy_listed(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                self.write_stride(index, made.stride_word);
             } else {
                 self.clear_twin(index);
+                self.write_stride(index, with_twin_bias(made.stride_word, 0));
             }
-            self.write_stride(index, made.stride_word);
             self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
@@ -4480,6 +4484,7 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let bias = take_twin_bias();
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4487,6 +4492,10 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            if kept.is_some() && bias != 0 {
+                // (`note_buffer` wrote the word without it.)
+                self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
+            }
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -4943,8 +4952,61 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
-/// these that could not be moved there (null).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// these that could not be moved there (null), and those of these kept from
+/// the 16 bytes before them with a bias instead ([`twin_bias`]).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether the raw twin of a buffer view that does not begin on 16 bytes is
+/// kept, made from the multiple of 16 before the view, with the bytes it
+/// begins early by in bits 24..27 of the slot's stride word
+/// (`leonida_shader::emit::VIEW_BIAS_MASK`), which translated programs add to
+/// their offsets through it. Where [`move_raw`] cannot move it (always, on an
+/// RX 6800: its CPU descriptors hold no hardware descriptor) it was null, and
+/// the programs that read it (the vegetation's data) read zeros: flicker.
+/// Read once; `LEONIDA_TWIN_BIAS=0`: null, as before (programs then add a
+/// bias of 0).
+fn twin_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_TWIN_BIAS").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// The bias of the raw twin this thread made last ([`twin_bias`]; 0:
+    /// none, or it begins with its view): set by [`buffer_srv`] and
+    /// [`buffer_uav`], taken by the maker of the slot with
+    /// [`take_twin_bias`]. (Plain data: no destructor.)
+    static TWIN_BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`TWIN_BIAS`], cleared.
+fn take_twin_bias() -> u32 {
+    TWIN_BIAS.with(|b| b.replace(0))
+}
+
+/// The stride word `word` of a slot whose twin begins `bias` bytes before
+/// its view (`leonida_shader::emit::VIEW_BIAS_MASK`).
+fn with_twin_bias(word: u32, bias: u32) -> u32 {
+    use leonida_shader::emit::{VIEW_BIAS_MASK, VIEW_BIAS_SHIFT};
+    (word & !VIEW_BIAS_MASK) | ((bias << VIEW_BIAS_SHIFT) & VIEW_BIAS_MASK)
+}
+
+/// For a raw twin at `twin` showing from `start` (GPU address) `bytes`,
+/// `by` bytes before its view ([`twin_window`]): moved to the view
+/// ([`move_raw`]) where it can be, else kept with a bias ([`twin_bias`]),
+/// else made null.
+fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if by == 0 || (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, bytes, by)) {
+        return;
+    }
+    if twin_bias() && by < 16 && by < bytes {
+        TWINS[3].fetch_add(1, Relaxed);
+        TWIN_BIAS.with(|b| b.set(by));
+    } else {
+        TWINS[2].fetch_add(1, Relaxed);
+        null_buffer_view(twin);
+    }
+}
 
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
@@ -5096,10 +5158,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5220,10 +5279,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
+            settle_twin(twin, start, count.saturating_mul(4), by);
         } else {
             null_buffer_view(twin);
         }
@@ -5440,6 +5496,8 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    // (What a twin made here begins before its view by: [`take_twin_bias`].)
+    let _ = take_twin_bias();
     let host = host()?;
     let device = &host.device;
     match view {
@@ -6227,6 +6285,9 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
 }
+
+#[cfg(test)]
+mod listed_raw_tests;
 
 #[cfg(test)]
 mod tests {

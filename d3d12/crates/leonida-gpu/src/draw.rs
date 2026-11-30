@@ -326,9 +326,10 @@ pub(crate) fn passes_ahead_where_sent() -> bool {
 /// ([`passes_ahead`]; 0: none yet), and its slots: the biggest a draw has had
 /// set, as elsewhere (`crate::descriptor::lent_heap`).
 static AHEAD_HEAP: std::sync::Mutex<(usize, u32)> = std::sync::Mutex::new((0, 0));
-/// Held while a list ahead of a frame is recorded: a heap that is let go waits
-/// for it ([`view_heap_gone`]).
-static AHEAD_RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held (shared) while a list ahead of a frame is recorded: a heap that is let
+/// go waits for it ([`view_heap_gone`]). Shared, as the two halves of a split
+/// recording ([`AheadPart`]) hold it at once.
+static AHEAD_RECORDING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// A shader has picked a buffer from [`AHEAD_HEAP`] by index: the lists ahead
 /// of frames have the buffers' pass from now on.
 static AHEAD_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -409,7 +410,39 @@ pub(crate) fn view_heap_gone(at: usize) {
             *theirs = (0, 0);
         }
     }
-    drop(AHEAD_RECORDING.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(AHEAD_RECORDING.write().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Which passes a list ahead of a frame records ([`record_passes_ahead_part`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AheadPart {
+    /// Both, the buffers' then the textures', in one list (as before).
+    All,
+    /// The heap's buffer views alone.
+    Buffers,
+    /// The textures picked by index alone.
+    Textures,
+}
+
+/// Leonida: `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two
+/// threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of
+/// one after the other into one list. The line's thread stood 8-13 ms a frame for that list on an
+/// RX 6800 (2026-11-29, run ab-01: recorded in 10.6-14.2 ms, of it 6-10 the buffer views and 4-16
+/// the textures): with the two beside each other it waits for the longer one alone. The two touch
+/// different state (the buffer views' sweep and copies, the texture slots' queue and uploads), as
+/// lists that make both passes for themselves on the translating threads already do at once.
+/// `LEONIDA_AB` can switch it.
+pub(crate) fn ahead_split() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AHEAD_SPLIT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("LEONIDA_AHEAD_SPLIT");
+        tracing::info!(on, "the list ahead of a frame recorded as two lists by two threads at once (LEONIDA_AHEAD_SPLIT)");
+        on
+    })
 }
 
 /// Records into `list`, a list of ours that is sent ahead of a frame's first
@@ -419,7 +452,19 @@ pub(crate) fn view_heap_gone(at: usize) {
 /// has had a view heap set yet, or that heap is gone).
 pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     let began = std::time::Instant::now();
-    let _recording = AHEAD_RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    let recorded = record_passes_ahead_part(list, AheadPart::All);
+    if recorded {
+        AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    recorded
+}
+
+/// [`record_passes_ahead`] for one `part` of it (no counts in [`AHEAD_STATS`]: the caller of
+/// a split recording makes them once for both).
+pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart) -> bool {
+    let began = std::time::Instant::now();
+    let _recording = AHEAD_RECORDING.read().unwrap_or_else(|e| e.into_inner());
     let at = AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0;
     // (It stays from here on: `view_heap_gone` waits for this recording.)
     if at == 0 || crate::descriptor::with_heap(at, |_| ()).is_none() {
@@ -431,8 +476,9 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     };
     let frame = crate::frame::current();
     let buffers = AHEAD_BUFFERS.load(Ordering::Relaxed) && host.strides_gpu().is_some();
+    let do_buffers = buffers && part != AheadPart::Textures;
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
-    if buffers {
+    if do_buffers {
         for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
             shadow.refresh(list, from, to - from);
         }
@@ -445,7 +491,8 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     // buffers' pass, the early one's before any shader picks a buffer.
     let (early_ms, _) = early_budgets();
     let textures = buffers || early_ms > 0;
-    if textures {
+    let do_textures = textures && part != AheadPart::Buffers;
+    if do_textures {
         if !buffers {
             EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
             PASS_BUDGET.set(Some((early_ms, 64 << 20, false)));
@@ -455,23 +502,21 @@ pub(crate) fn record_passes_ahead(list: &HostList) -> bool {
     }
     stage.end();
     #[cfg(feature = "diagnostics")]
-    if buffers {
+    if buffers && do_textures {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    if buffers {
+    if do_buffers {
         HEAP_BUFFER_MICROS.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     // What the lists that ask may now leave to these: unless the heap is
     // another's by now.
     if AHEAD_HEAP.lock().unwrap_or_else(|e| e.into_inner()).0 == at {
-        for (did, made) in AHEAD_DID.iter().zip([buffers, textures]) {
+        for (did, made) in AHEAD_DID.iter().zip([do_buffers, do_textures]) {
             if made {
                 did.store(frame + 1, Ordering::Relaxed);
             }
         }
     }
-    AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
-    AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
 }
 
