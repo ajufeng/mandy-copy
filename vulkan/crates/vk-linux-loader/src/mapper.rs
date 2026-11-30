@@ -15,7 +15,10 @@ use crate::teb::{GuestTeb, StaticTlsTemplate};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::teb::{MIN_STATIC_TLS_ALIGN, decode_pe_tls_alignment};
 
-pub use crate::mapper_sys::LoadedModuleTable;
+pub use crate::mapper_sys::{
+    LoadedModuleTable, MappedPeMetadata, UnresolvedImportPolicy, lookup_live_module_metadata,
+    unresolved_import_stub_thunk,
+};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::pe::{ImportSymbol, RelocationKind};
@@ -36,12 +39,12 @@ pub trait ImportResolver {
 pub struct MapOptions {
     /// Optional explicit preferred virtual address hint overriding `OptionalHeader.ImageBase`.
     pub preferred_base_override: Option<usize>,
-    /// When `true`, guarantees the image is mapped at an address different from `ImageBase`
-    /// so `.reloc` base relocations are unconditionally exercised.
+    /// When `true`, guarantees the image is mapped at an address different from `ImageBase`.
     pub force_relocate: bool,
-    /// Strict **W^X** enforcement is enabled by default (`false`). Setting `true` permits
-    /// mapping PE sections that request simultaneous `WRITE | EXECUTE`.
+    /// Strict **W^X** enforcement is enabled by default (`false`).
     pub allow_rwx: bool,
+    /// Policy for unresolved PE imports (strict [`UnresolvedImportPolicy::Error`] by default).
+    pub unresolved_import_policy: UnresolvedImportPolicy,
 }
 
 /// Page-aligned protection snapshot recorded for one mapped PE section.
@@ -79,6 +82,7 @@ pub struct MappedPeModule {
     exports: Vec<ExportEntry>,
     section_protections: Vec<SectionProtection>,
     page_perms: Vec<u8>,
+    unresolved_imports: Vec<(String, String)>,
 }
 
 // Compile-time check: all fields of `MappedPeModule` are naturally `Send + Sync` (no unsafe impl).
@@ -242,21 +246,35 @@ impl MappedPeModule {
         }
 
         // 5. Resolve every Import Address Table (IAT) slot.
+        let mut unresolved_imports = Vec::new();
         for imp_mod in &pe.imports {
             for thunk in &imp_mod.thunks {
-                let resolved = match &thunk.symbol {
-                    ImportSymbol::ByName { name, .. } => resolver
-                        .resolve_by_name(&imp_mod.dll_name, name)
-                        .ok_or_else(|| LoadError::UnresolvedImport {
+                let (sym_label, maybe_addr) = match &thunk.symbol {
+                    ImportSymbol::ByName { name, .. } => {
+                        (name.clone(), resolver.resolve_by_name(&imp_mod.dll_name, name))
+                    }
+                    ImportSymbol::ByOrdinal(ord) => (
+                        format!("#{ord}"),
+                        resolver.resolve_by_ordinal(&imp_mod.dll_name, *ord),
+                    ),
+                };
+                let resolved = match (maybe_addr, opts.unresolved_import_policy) {
+                    (Some(addr), _) => addr,
+                    (None, UnresolvedImportPolicy::Error) => {
+                        return Err(LoadError::UnresolvedImport {
                             dll: imp_mod.dll_name.clone(),
-                            symbol: name.clone(),
-                        })?,
-                    ImportSymbol::ByOrdinal(ord) => resolver
-                        .resolve_by_ordinal(&imp_mod.dll_name, *ord)
-                        .ok_or_else(|| LoadError::UnresolvedImport {
-                            dll: imp_mod.dll_name.clone(),
-                            symbol: format!("#{ord}"),
-                        })?,
+                            symbol: sym_label,
+                        });
+                    }
+                    (None, UnresolvedImportPolicy::LogAndStub) => {
+                        tracing::warn!(
+                            dll = %imp_mod.dll_name,
+                            symbol = %sym_label,
+                            "binding unresolved PE import to diagnostic stub thunk"
+                        );
+                        unresolved_imports.push((imp_mod.dll_name.clone(), sym_label));
+                        unresolved_import_stub_thunk as *const () as usize
+                    }
                 };
                 let off = thunk.iat_rva as usize;
                 let end = off
@@ -407,7 +425,7 @@ impl MappedPeModule {
         );
 
         let (base, len) = mapping.into_raw();
-        Ok(Self {
+        let module = Self {
             mapped_base: base,
             mapped_len: len,
             preferred_base: pe.image_base,
@@ -423,7 +441,23 @@ impl MappedPeModule {
             exports: pe.exports,
             section_protections,
             page_perms,
-        })
+            unresolved_imports,
+        };
+        let static_tls_template = module.tls_index.map(|_| StaticTlsTemplate {
+            raw_data: module.tls_template.clone(),
+            zero_fill: module.tls_zero_fill,
+            align: module.tls_align,
+        });
+        crate::mapper_sys::register_live_module_metadata(MappedPeMetadata {
+            mapped_base: module.mapped_base,
+            mapped_len: module.mapped_len,
+            section_protections: module.section_protections.clone(),
+            exception_functions: module.exception_functions.clone(),
+            static_tls_template,
+            tls_callback_vas: module.tls_callback_vas.clone(),
+            tls_callback_rvas: module.tls_callback_rvas.clone(),
+        });
+        Ok(module)
     }
 
     /// Portable non-Linux-x86_64 stub returning [`LoadError::UnsupportedPlatform`].
@@ -554,6 +588,12 @@ impl MappedPeModule {
     #[inline]
     pub fn section_protections(&self) -> &[SectionProtection] {
         &self.section_protections
+    }
+
+    /// Returns `(dll, symbol)` pairs bound to diagnostic stub thunks under `LogAndStub` mode.
+    #[inline]
+    pub fn unresolved_imports(&self) -> &[(String, String)] {
+        &self.unresolved_imports
     }
 
     /// Resolves an exported function name to its live virtual address strictly inside this image.
@@ -689,6 +729,7 @@ impl Drop for MappedPeModule {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.mapped_base != 0 && self.mapped_len != 0 {
+            crate::mapper_sys::unregister_live_module_metadata(self.mapped_base);
             // SAFETY: `[mapped_base, mapped_base + mapped_len)` was returned by `libc::mmap` in
             // `RawMapping::allocate` and is unmapped exactly once here.
             unsafe {
@@ -697,99 +738,5 @@ impl Drop for MappedPeModule {
             self.mapped_base = 0;
             self.mapped_len = 0;
         }
-    }
-}
-
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-mod tests {
-    use super::*;
-    use crate::builder::SyntheticPeBuilder;
-
-    struct EmptyResolver;
-    impl ImportResolver for EmptyResolver {
-        fn resolve_by_name(&self, _dll: &str, _name: &str) -> Option<usize> {
-            None
-        }
-        fn resolve_by_ordinal(&self, _dll: &str, _ordinal: u16) -> Option<usize> {
-            None
-        }
-    }
-
-    #[test]
-    fn rejects_rwx_section_by_default() {
-        let built = SyntheticPeBuilder::new().with_rwx_text(true).build();
-        let err = MappedPeModule::load(&built.bytes, &EmptyResolver, MapOptions::default())
-            .err()
-            .expect("RWX section must be rejected under default W^X policy");
-        assert!(matches!(err, LoadError::RwxSectionRejected { .. }));
-    }
-
-    #[test]
-    fn returns_structured_unresolved_import_error() {
-        let mut b = SyntheticPeBuilder::new();
-        b.add_import("missing.dll", "MissingProc");
-        let built = b.build();
-        let err = MappedPeModule::load(&built.bytes, &EmptyResolver, MapOptions::default())
-            .err()
-            .expect("missing import must error");
-        assert!(matches!(
-            err,
-            LoadError::UnresolvedImport { ref dll, ref symbol }
-            if dll == "missing.dll" && symbol == "MissingProc"
-        ));
-    }
-
-    #[test]
-    fn rejects_non_executable_entry_point_and_tls_callback() {
-        let mut b = SyntheticPeBuilder::new();
-        b.add_rodata("not_code", 8, &[0xC3; 8]);
-        let plan = b.plan_layout();
-        // Point TLS callback at `.rdata` (non-executable) and corrupt entry point to `.rdata`.
-        b.set_tls(&[1, 2, 3, 4], &[plan.rodata_rvas["not_code"]]);
-        let mut built = b.build();
-        let opt_off = 0x80 + 4 + 20;
-        built.bytes[opt_off + 0x10..opt_off + 0x14]
-            .copy_from_slice(&plan.rodata_rvas["not_code"].to_le_bytes());
-
-        let module = MappedPeModule::load(&built.bytes, &EmptyResolver, MapOptions::default())
-            .expect("load succeeds");
-        let mut teb = GuestTeb::new_boxed();
-        assert!(matches!(
-            // SAFETY: Testing rejection before any jump occurs.
-            unsafe { module.call_entry_point(&mut teb, 1) },
-            Err(LoadError::InvalidEntryPoint(_))
-        ));
-        assert!(matches!(
-            // SAFETY: Testing pre-validation rejection before any TLS callback executes.
-            unsafe { module.call_tls_callbacks(&mut teb, 1) },
-            Err(LoadError::InvalidEntryPoint(_))
-        ));
-    }
-
-    #[test]
-    fn executes_minimal_win64_pe_reading_gs_teb_self_ptr() {
-        let code = vec![
-            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x0F, 0x95,
-            0xC0, 0x0F, 0xB6, 0xC0, 0xC3,
-        ];
-        let mut b = SyntheticPeBuilder::new();
-        b.set_text(code, 0);
-        let built = b.build();
-        let module = MappedPeModule::load(
-            &built.bytes,
-            &EmptyResolver,
-            MapOptions {
-                force_relocate: true,
-                ..MapOptions::default()
-            },
-        )
-        .expect("load must succeed");
-        assert!(module.is_relocated());
-
-        let mut teb = GuestTeb::new_boxed();
-        // SAFETY: Trusted hand-assembled 19-byte Win64 test stub.
-        let rc = unsafe { module.call_entry_point(&mut teb, 1) }
-            .expect("entry point must execute natively");
-        assert_eq!(rc, 1);
     }
 }

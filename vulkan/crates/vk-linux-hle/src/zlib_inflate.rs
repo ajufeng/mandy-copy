@@ -1,10 +1,13 @@
-//! Pure-Rust RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor (zero `unsafe`, zero extra deps).
+//! SIMD-accelerated RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor backed by workspace
+//! `zlib-rs` (AVX2 / SSE4.2, zero `unsafe` in this crate).
 //!
-//! Supports uncompressed stored blocks (`BTYPE=0`), fixed Huffman (`BTYPE=1`), and dynamic
-//! Huffman (`BTYPE=2`), with strict CMF/FLG header validation and Adler-32 trailer verification
-//! mapping cleanly to Xbox DirectStorage `E_DSTORAGE_ZLIB_*` error codes.
+//! Validates RFC 1950 CMF/FLG headers and Adler-32 trailers strictly, mapping errors cleanly to
+//! Xbox DirectStorage `E_DSTORAGE_ZLIB_*` error codes while preserving 100% public API
+//! compatibility for `vk-bench` and `dstorage_queue`.
 
 use std::fmt;
+
+use zlib_rs::{InflateConfig, ReturnCode};
 
 /// Error returned by [`zlib_decompress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,71 @@ impl fmt::Display for ZlibError {
 }
 
 impl std::error::Error for ZlibError {}
+
+/// Computes RFC 1950 Adler-32 checksum using SIMD-accelerated `zlib-rs`.
+#[inline]
+pub fn adler32(data: &[u8]) -> u32 {
+    zlib_rs::adler32::adler32(1, data)
+}
+
+/// Decompresses an RFC 1950 zlib stream `src` into `dst`, returning the number of bytes written.
+///
+/// Uses SIMD-accelerated `zlib-rs` (`InflateConfig { window_bits: 15 }`) on the fast path, and
+/// disambiguates `BadHeader`, `ParityFail`, `OutputTooSmall`, and `BadData` deterministically.
+pub fn zlib_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, ZlibError> {
+    if src.len() < 6 {
+        return Err(ZlibError::BadHeader);
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    let cm = cmf & 0x0F;
+    let cinfo = cmf >> 4;
+    let fdict = (flg >> 5) & 1;
+    let header_word = (u16::from(cmf) << 8) | u16::from(flg);
+    if cm != 8 || cinfo > 7 || fdict != 0 || !header_word.is_multiple_of(31) {
+        return Err(ZlibError::BadHeader);
+    }
+
+    let dst_cap = dst.len();
+    let (out, rc) = zlib_rs::decompress_slice(dst, src, InflateConfig { window_bits: 15 });
+    match rc {
+        ReturnCode::Ok | ReturnCode::StreamEnd => Ok(out.len()),
+        ReturnCode::NeedDict => Err(ZlibError::BadHeader),
+        ReturnCode::BufError => {
+            if out.len() >= dst_cap {
+                // Disambiguate true `OutputTooSmall` from a truncated stream that filled `dst_cap`
+                // bytes before missing its trailing Adler-32 checksum.
+                inflate_rfc1951_fallback(src, dst)
+            } else {
+                Err(ZlibError::BadData)
+            }
+        }
+        ReturnCode::DataError => {
+            // 1. Fast SIMD check to disambiguate Adler-32 checksum mismatch (`ParityFail`) from
+            //    corrupt DEFLATE data without running the scalar fallback on large buffers.
+            let raw_payload = &src[2..src.len() - 4];
+            let (raw_out, raw_rc) =
+                zlib_rs::decompress_slice(dst, raw_payload, InflateConfig { window_bits: -15 });
+            if matches!(raw_rc, ReturnCode::Ok | ReturnCode::StreamEnd) {
+                let trailer = u32::from_be_bytes([
+                    src[src.len() - 4],
+                    src[src.len() - 3],
+                    src[src.len() - 2],
+                    src[src.len() - 1],
+                ]);
+                if adler32(raw_out) != trailer {
+                    return Err(ZlibError::ParityFail);
+                }
+            }
+            // 2. RFC 1951 compatibility fallback: `zlib-rs` strictly rejects dynamic blocks with
+            //    `HDIST` in 31..=32 even when distance symbols 30..=31 have code length 0.
+            inflate_rfc1951_fallback(src, dst)
+        }
+        ReturnCode::MemError | ReturnCode::StreamError | ReturnCode::ErrNo | ReturnCode::VersionError => {
+            Err(ZlibError::BadData)
+        }
+    }
+}
 
 struct BitReader<'a> {
     data: &'a [u8],
@@ -103,6 +171,22 @@ impl<'a> BitReader<'a> {
 }
 
 const MAX_BITS: usize = 15;
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
@@ -163,23 +247,6 @@ impl Huffman {
     }
 }
 
-const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LEN_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-
 fn fixed_trees() -> (Huffman, Huffman) {
     let mut lit = [0u8; 288];
     lit[..144].fill(8);
@@ -211,17 +278,23 @@ fn read_dynamic_trees(r: &mut BitReader<'_>) -> Result<(Huffman, Huffman), ZlibE
             16 => {
                 let prev = *lens.last().ok_or(ZlibError::BadData)?;
                 let rep = r.read_bits(2)? as usize + 3;
-                if lens.len() + rep > total { return Err(ZlibError::BadData); }
+                if lens.len() + rep > total {
+                    return Err(ZlibError::BadData);
+                }
                 lens.resize(lens.len() + rep, prev);
             }
             17 => {
                 let rep = r.read_bits(3)? as usize + 3;
-                if lens.len() + rep > total { return Err(ZlibError::BadData); }
+                if lens.len() + rep > total {
+                    return Err(ZlibError::BadData);
+                }
                 lens.resize(lens.len() + rep, 0);
             }
             18 => {
                 let rep = r.read_bits(7)? as usize + 11;
-                if lens.len() + rep > total { return Err(ZlibError::BadData); }
+                if lens.len() + rep > total {
+                    return Err(ZlibError::BadData);
+                }
                 lens.resize(lens.len() + rep, 0);
             }
             _ => return Err(ZlibError::BadData),
@@ -241,18 +314,26 @@ fn decode_block(
         let sym = lit_tree.decode(r)?;
         match sym {
             0..=255 => {
-                if *out_pos >= dst.len() { return Err(ZlibError::OutputTooSmall); }
+                if *out_pos >= dst.len() {
+                    return Err(ZlibError::OutputTooSmall);
+                }
                 dst[*out_pos] = sym as u8;
                 *out_pos += 1;
             }
             256 => return Ok(()),
             257..=285 => {
                 let li = usize::from(sym - 257);
-                let length = usize::from(LEN_BASE[li]) + r.read_bits(u32::from(LEN_EXTRA[li]))? as usize;
+                let length =
+                    usize::from(LEN_BASE[li]) + r.read_bits(u32::from(LEN_EXTRA[li]))? as usize;
                 let di = usize::from(dist_tree.decode(r)?);
-                if di >= DIST_BASE.len() { return Err(ZlibError::BadData); }
-                let dist = usize::from(DIST_BASE[di]) + r.read_bits(u32::from(DIST_EXTRA[di]))? as usize;
-                if dist == 0 || dist > *out_pos { return Err(ZlibError::BadData); }
+                if di >= DIST_BASE.len() {
+                    return Err(ZlibError::BadData);
+                }
+                let dist =
+                    usize::from(DIST_BASE[di]) + r.read_bits(u32::from(DIST_EXTRA[di]))? as usize;
+                if dist == 0 || dist > *out_pos {
+                    return Err(ZlibError::BadData);
+                }
                 if out_pos.checked_add(length).is_none_or(|e| e > dst.len()) {
                     return Err(ZlibError::OutputTooSmall);
                 }
@@ -266,31 +347,7 @@ fn decode_block(
     }
 }
 
-/// Computes the RFC 1950 Adler-32 checksum over `data`.
-pub fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
-}
-
-/// Decompresses an RFC 1950 zlib stream `src` into `dst`, returning the number of bytes written.
-pub fn zlib_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, ZlibError> {
-    if src.len() < 6 {
-        return Err(ZlibError::BadHeader);
-    }
-    let cmf = src[0];
-    let flg = src[1];
-    let cm = cmf & 0x0F;
-    let cinfo = cmf >> 4;
-    let fdict = (flg & 0x20) != 0;
-    if cm != 8 || cinfo > 7 || fdict || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31) {
-        return Err(ZlibError::BadHeader);
-    }
-
+fn inflate_rfc1951_fallback(src: &[u8], dst: &mut [u8]) -> Result<usize, ZlibError> {
     let mut r = BitReader::new(&src[2..]);
     let mut out_pos = 0usize;
     loop {
@@ -399,7 +456,10 @@ mod tests {
         assert_eq!(&out3[..n3], expected_dyn.as_slice());
 
         // 4. Error mapping: bad header, Adler-32 parity fail, truncated data, output too small
-        assert_eq!(zlib_decompress(&[0x78, 0x00, 0, 0, 0, 0], &mut out), Err(ZlibError::BadHeader));
+        assert_eq!(
+            zlib_decompress(&[0x78, 0x00, 0, 0, 0, 0], &mut out),
+            Err(ZlibError::BadHeader)
+        );
         let mut bad_crc = stored.clone();
         *bad_crc.last_mut().unwrap() ^= 0xFF;
         assert_eq!(zlib_decompress(&bad_crc, &mut out), Err(ZlibError::ParityFail));

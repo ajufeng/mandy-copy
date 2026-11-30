@@ -14,16 +14,19 @@ use std::time::{Duration, Instant};
 
 use vk_os_pal::{
     MAX_WAIT_OBJECTS, NtWaitResult, PAGE_GRANULARITY, VirtualMemoryPal, WaitResult,
-    wait_on_address_u64, wake_by_address_all, wake_by_address_single,
+    wait_on_address_u64, wake_by_address_all,
 };
 
 use crate::abi::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
-    MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, checked_ref, checked_slice, checked_write, hle_ffi_guard, win32_prot_to_pal,
+    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COMMIT, MEM_DECOMMIT, MEM_LARGE_PAGES, MEM_RELEASE,
+    MEM_RESERVE, MEM_TOP_DOWN, MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, checked_ref, checked_slice, checked_write,
+    hle_ffi_guard, win32_prot_to_pal,
 };
 use crate::host_state::{HandleEntry, current_tid_u32, with_active_host};
+use crate::threads::check_suspend_checkpoint;
+use crate::win32_sync::SRW_EXCLUSIVE_BIT;
 
 pub use crate::host_state::{ActiveHleGuard, HleHostState};
 pub use crate::kernelbase_sys::{
@@ -69,8 +72,11 @@ pub unsafe extern "win64" fn VirtualAlloc(
 ) -> *mut c_void {
     hle_ffi_guard(ptr::null_mut(), || {
         with_active_host(ptr::null_mut(), |host| {
-            let valid_mask = MEM_COMMIT | MEM_RESERVE;
-            if (fl_allocation_type & !valid_mask) != 0 || (fl_allocation_type & valid_mask) == 0 {
+            let action_mask = MEM_COMMIT | MEM_RESERVE;
+            let mod_mask = MEM_TOP_DOWN | MEM_LARGE_PAGES;
+            if (fl_allocation_type & !(action_mask | mod_mask)) != 0
+                || (fl_allocation_type & action_mask) == 0
+            {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return ptr::null_mut();
             }
@@ -347,6 +353,7 @@ pub extern "win64" fn ResetEvent(h_event: usize) -> i32 {
 /// Waits on either an NT event handle or a Win64 guest thread handle (`CreateThread`).
 pub extern "win64" fn WaitForSingleObject(h_handle: usize, dw_milliseconds: u32) -> u32 {
     hle_ffi_guard(WAIT_FAILED, || {
+        check_suspend_checkpoint();
         with_active_host(WAIT_FAILED, |host| {
             let Some(ev) = host.handles.lock().get_waitable(h_handle) else {
                 host.set_last_error(ERROR_INVALID_HANDLE);
@@ -378,6 +385,7 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(
     dw_milliseconds: u32,
 ) -> u32 {
     hle_ffi_guard(WAIT_FAILED, || {
+        check_suspend_checkpoint();
         with_active_host(WAIT_FAILED, |host| {
             let count = n_count as usize;
             if count == 0 || count > MAX_WAIT_OBJECTS {
@@ -450,6 +458,7 @@ pub unsafe extern "win64" fn WaitOnAddress(
     dw_milliseconds: u32,
 ) -> i32 {
     hle_ffi_guard(FALSE, || {
+        check_suspend_checkpoint();
         if address.is_null()
             || compare_address.is_null()
             || !matches!(address_size, 1 | 2 | 4 | 8)
@@ -538,7 +547,7 @@ pub unsafe extern "win64" fn AcquireSRWLockExclusive(srw_lock: *mut u64) {
         };
         loop {
             if word
-                .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange_weak(0, SRW_EXCLUSIVE_BIT, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
                 return;
@@ -562,7 +571,7 @@ pub unsafe extern "win64" fn ReleaseSRWLockExclusive(srw_lock: *mut u64) {
             return;
         };
         word.store(0, Ordering::Release);
-        wake_by_address_single(word);
+        wake_by_address_all(word);
     });
 }
 

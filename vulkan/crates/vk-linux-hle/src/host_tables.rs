@@ -5,10 +5,223 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use vk_os_pal::NtSyncObject;
+use vk_memory::WritePolicy;
+use vk_os_pal::{
+    HostVirtualMemory, NtSyncObject, PAGE_GRANULARITY, PageProt, SectionBacking, VirtualMemoryPal,
+};
 
 use crate::abi::ERROR_SUCCESS;
 use crate::threads::GuestThreadRecord;
+
+/// Per-64 KiB granule bookkeeping for one `VirtualAlloc` reservation/commit region.
+#[derive(Clone, Debug)]
+pub struct VmemRegion {
+    /// 64 KiB-aligned base virtual address.
+    pub base: usize,
+    /// Total mapped byte length (64 KiB multiple via `HostVirtualMemory`).
+    pub size: usize,
+    /// Initial Win32 `PAGE_*` protection recorded at allocation time.
+    pub allocation_protect: u32,
+    /// Per-64 KiB granule commit state (`true` = `MEM_COMMIT`, `false` = `MEM_RESERVE`).
+    pub granule_committed: Vec<bool>,
+    /// Per-64 KiB granule active Win32 `PAGE_*` protection.
+    pub granule_protect: Vec<u32>,
+    /// `true` when created via `commit_private`, `false` when created via `reserve_placeholder`.
+    pub is_private_commit: bool,
+}
+
+impl VmemRegion {
+    /// Converts `[addr, addr + len)` inside this region into inclusive granule indices
+    /// `start_idx..end_idx`, returning `None` on overflow or out-of-bounds.
+    pub fn granule_range(&self, addr: usize, len: usize) -> Option<(usize, usize)> {
+        if len == 0 || addr < self.base {
+            return None;
+        }
+        let req_end = addr.checked_add(len)?;
+        let reg_end = self.base.checked_add(self.size)?;
+        if req_end > reg_end {
+            return None;
+        }
+        let start_idx = (addr - self.base) / PAGE_GRANULARITY;
+        let end_off = req_end - self.base;
+        let end_idx = end_off.div_ceil(PAGE_GRANULARITY);
+        if end_idx > self.granule_committed.len() {
+            return None;
+        }
+        Some((start_idx, end_idx))
+    }
+}
+
+/// One heap allocation returned by `XMemAlloc`.
+pub struct XMemHeapBlock {
+    pub ptr: *mut u8,
+    pub layout: std::alloc::Layout,
+}
+
+// SAFETY: `XMemHeapBlock` owns a disjoint global-allocator buffer freed exclusively under lock / Drop.
+unsafe impl Send for XMemHeapBlock {}
+
+/// State of one 64 KiB slot inside an `XMemVirtualAlloc` reserved region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XMemSlotState {
+    /// Unmapped 64 KiB placeholder (`PROT_NONE`).
+    Placeholder,
+    /// Active mapped 64 KiB view of a physical page ID.
+    Mapped { page_id: u64, prot: PageProt },
+}
+
+/// Bookkeeping for one 64 KiB-granularity `XMemVirtualAlloc` reservation.
+#[derive(Debug)]
+pub struct XMemVirtualRegion {
+    pub base_va: usize,
+    pub page_count: usize,
+    pub slots: Vec<XMemSlotState>,
+    /// Whether the placeholder has been split into individual 64 KiB sub-placeholders.
+    pub split_into_granules: bool,
+    /// Reservation identifier recorded in attached [`vk_memory::AddressSpace`] leaves.
+    pub reservation_id: u32,
+    /// Write policy derived from Xbox allocation flags (`MEM_GRAPHICS` -> `GpuPreferred`).
+    pub write_policy: WritePolicy,
+    /// Physical page IDs internally allocated by `XMemVirtualAlloc(MEM_COMMIT)` (owned by region).
+    pub owned_pages: Vec<u64>,
+}
+
+/// 64 KiB physical page backing stored inside a `vk_os_pal::SectionBacking` (`memfd_create`).
+pub struct PhysicalPageEntry {
+    pub section: Arc<SectionBacking>,
+    pub offset: u64,
+}
+
+/// Physical 64 KiB page pool backed by `vk_os_pal::SectionBacking` (`memfd_create` on Linux).
+///
+/// Recycles freed 64 KiB slots via an internal free list and punches holes with
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux so freed physical pages
+/// release RAM back to the OS and zero-fill cleanly on reuse.
+pub struct XMemPhysicalPool {
+    next_page_id: u64,
+    pages: FxHashMap<u64, PhysicalPageEntry>,
+    free_slots: Vec<PhysicalPageEntry>,
+    chunks: Vec<Arc<SectionBacking>>,
+    chunk_cursor: usize,
+}
+
+impl XMemPhysicalPool {
+    const CHUNK_PAGES: usize = 64; // 4 MiB per lazy `memfd_create` chunk
+    /// Default physical pool ceiling: 16 GiB at 64 KiB/page (allocated lazily on demand).
+    pub const MAX_PAGES: usize = 262_144;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            next_page_id: 1,
+            pages: FxHashMap::default(),
+            free_slots: Vec::new(),
+            chunks: Vec::new(),
+            chunk_cursor: Self::CHUNK_PAGES,
+        }
+    }
+
+    /// Allocates one 64 KiB physical page backed by `SectionBacking` (`memfd_create`), reusing
+    /// recycled free-list slots before growing new 4 MiB backing chunks.
+    pub fn alloc_page(&mut self, vmem: &HostVirtualMemory) -> Result<u64, vk_os_pal::PalError> {
+        if self.pages.len() >= Self::MAX_PAGES {
+            return Err(vk_os_pal::PalError::InvalidArgument {
+                detail: "XMemPhysicalPool capacity ceiling exceeded",
+            });
+        }
+        let entry = if let Some(slot) = self.free_slots.pop() {
+            slot
+        } else {
+            if self.chunk_cursor >= Self::CHUNK_PAGES {
+                let chunk = Arc::new(vmem.create_section(Self::CHUNK_PAGES * PAGE_GRANULARITY)?);
+                self.chunks.push(chunk);
+                self.chunk_cursor = 0;
+            }
+            let section = Arc::clone(self.chunks.last().expect("chunk just pushed"));
+            let offset = (self.chunk_cursor as u64) * (PAGE_GRANULARITY as u64);
+            self.chunk_cursor += 1;
+            PhysicalPageEntry { section, offset }
+        };
+
+        let Some(next) = self.next_page_id.checked_add(1) else {
+            return Err(vk_os_pal::PalError::InvalidArgument {
+                detail: "XMemPhysicalPool page ID space exhausted",
+            });
+        };
+        let id = self.next_page_id;
+        self.next_page_id = next;
+        self.pages.insert(id, entry);
+        Ok(id)
+    }
+
+    /// Looks up a physical page entry by ID.
+    pub fn get(&self, page_id: u64) -> Option<&PhysicalPageEntry> {
+        self.pages.get(&page_id)
+    }
+
+    /// Frees a physical page ID from the pool, punching a 64 KiB hole in the backing `memfd`
+    /// on Linux to release physical RAM and guarantee zero-fill before recycling onto `free_slots`.
+    pub fn free_page(&mut self, page_id: u64) -> bool {
+        let Some(entry) = self.pages.remove(&page_id) else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let fd = entry.section.as_raw_fd();
+            // SAFETY: `fd` is a live `memfd_create` descriptor owned by `entry.section`, and
+            // `[entry.offset, entry.offset + 65536)` is a valid 64 KiB slot inside that chunk.
+            let rc = unsafe {
+                libc::fallocate(
+                    fd,
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    entry.offset as libc::off_t,
+                    PAGE_GRANULARITY as libc::off_t,
+                )
+            };
+            let zeroed = if rc == 0 {
+                true
+            } else {
+                // Fallback when hole-punch is unsupported: explicitly zero-fill all 64 KiB via
+                // `pwrite` before recycling; if writing fails, retire the slot without recycling.
+                let zeros = [0u8; 4096];
+                let mut written = 0usize;
+                let mut ok = true;
+                while written < PAGE_GRANULARITY {
+                    let chunk = (PAGE_GRANULARITY - written).min(zeros.len());
+                    // SAFETY: `zeros` is a valid stack buffer of `chunk` bytes and `fd` is live.
+                    let n = unsafe {
+                        libc::pwrite(
+                            fd,
+                            zeros.as_ptr().cast(),
+                            chunk,
+                            (entry.offset + written as u64) as libc::off_t,
+                        )
+                    };
+                    if n <= 0 {
+                        ok = false;
+                        break;
+                    }
+                    written += n as usize;
+                }
+                ok
+            };
+            if zeroed {
+                self.free_slots.push(entry);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Non-Linux hosts cannot punch holes via `fallocate`; retire the slot instead of
+            // recycling potentially non-zero backing bytes.
+            let _ = entry;
+        }
+        true
+    }
+
+    /// Returns `(live_pages, free_list_slots, backing_chunk_count)` for diagnostics/testing.
+    pub fn stats(&self) -> (usize, usize, usize) {
+        (self.pages.len(), self.free_slots.len(), self.chunks.len())
+    }
+}
 
 /// Default synthetic `HMODULE` returned by `GetModuleHandleW(NULL)` when no explicit main
 /// executable image has been registered yet.
@@ -23,6 +236,8 @@ pub enum HandleEntry {
     Event(Arc<NtSyncObject>),
     /// Read-only sandboxed VFS file handle.
     File(Arc<Mutex<File>>),
+    /// Writable overlay VFS file handle (only created when an explicit writable overlay is set).
+    WritableFile(Arc<Mutex<File>>),
     /// Guest Win64 thread handle created by `CreateThread`.
     Thread(Arc<GuestThreadRecord>),
 }
@@ -76,6 +291,20 @@ impl HandleTable {
     pub fn get_file(&self, handle: usize) -> Option<Arc<Mutex<File>>> {
         match self.entries.get(&handle) {
             Some(HandleEntry::File(f)) => Some(Arc::clone(f)),
+            _ => None,
+        }
+    }
+
+    pub fn get_writable_file(&self, handle: usize) -> Option<Arc<Mutex<File>>> {
+        match self.entries.get(&handle) {
+            Some(HandleEntry::WritableFile(f)) => Some(Arc::clone(f)),
+            _ => None,
+        }
+    }
+
+    pub fn get_any_file(&self, handle: usize) -> Option<Arc<Mutex<File>>> {
+        match self.entries.get(&handle) {
+            Some(HandleEntry::File(f) | HandleEntry::WritableFile(f)) => Some(Arc::clone(f)),
             _ => None,
         }
     }

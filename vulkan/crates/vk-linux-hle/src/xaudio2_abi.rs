@@ -7,11 +7,19 @@ use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use vk_d3d12x::{Guid, HResult};
 use vk_os_pal::AudioSink;
 
+use crate::abi::{checked_ref, hle_ffi_guard};
+use crate::host_state::current_tid_u32;
 use crate::pipewire_audio::PipeWireAudioSink;
+use crate::threads::enter_host_frame;
+pub use crate::xaudio2_codecs::{
+    KSDATAFORMAT_SUBTYPE_OPUS, KSDATAFORMAT_SUBTYPE_XMA2, WAVE_FORMAT_OPUS, WAVE_FORMAT_OPUS_ALT,
+    WAVE_FORMAT_XMA2, XMA2_PACKET_BYTES, XMA2_SAMPLES_PER_FRAME, Xma2WaveFormatEx,
+};
+use crate::xaudio2_codecs::{decode_opus_to_stereo, decode_xma2_to_stereo};
 
 /// `IXAudio2` 2.9 COM interface GUID (`{2B02E3CF-2E0B-4EC3-BE45-1B2A3FE7210D}`).
 pub const IID_IXAUDIO2: Guid = Guid {
@@ -174,6 +182,8 @@ pub(crate) enum SampleEncoding {
     PcmI16,
     PcmI32,
     IeeeF32,
+    Xma2 { samples_encoded: u32 },
+    Opus,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +205,32 @@ pub(crate) fn parse_wave_format(p_fmt: *const WaveFormatEx) -> Option<SourceForm
     if channels == 0 || channels > 8 || !(8_000..=384_000).contains(&rate) {
         return None;
     }
+    match tag {
+        WAVE_FORMAT_XMA2 => {
+            let samples_encoded = if wfx.cb_size >= 34 {
+                // SAFETY: `cb_size >= 34` indicates a full 52-byte `XMA2WAVEFORMATEX` header.
+                let xma2 = unsafe { ptr::read_unaligned(p_fmt.cast::<Xma2WaveFormatEx>()) };
+                xma2.samples_encoded
+            } else {
+                0
+            };
+            return Some(SourceFormat {
+                channels,
+                sample_rate: rate,
+                bits_per_sample: if bits == 0 { 16 } else { bits },
+                encoding: SampleEncoding::Xma2 { samples_encoded },
+            });
+        }
+        WAVE_FORMAT_OPUS | WAVE_FORMAT_OPUS_ALT => {
+            return Some(SourceFormat {
+                channels,
+                sample_rate: rate,
+                bits_per_sample: if bits == 0 { 16 } else { bits },
+                encoding: SampleEncoding::Opus,
+            });
+        }
+        _ => {}
+    }
     let is_float = match tag {
         WAVE_FORMAT_PCM => false,
         WAVE_FORMAT_IEEE_FLOAT => true,
@@ -206,6 +242,20 @@ pub(crate) fn parse_wave_format(p_fmt: *const WaveFormatEx) -> Option<SourceForm
                 true
             } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
                 false
+            } else if sub == KSDATAFORMAT_SUBTYPE_XMA2 {
+                return Some(SourceFormat {
+                    channels,
+                    sample_rate: rate,
+                    bits_per_sample: if bits == 0 { 16 } else { bits },
+                    encoding: SampleEncoding::Xma2 { samples_encoded: 0 },
+                });
+            } else if sub == KSDATAFORMAT_SUBTYPE_OPUS {
+                return Some(SourceFormat {
+                    channels,
+                    sample_rate: rate,
+                    bits_per_sample: if bits == 0 { 16 } else { bits },
+                    encoding: SampleEncoding::Opus,
+                });
             } else {
                 return None;
             }
@@ -228,6 +278,15 @@ pub(crate) fn parse_wave_format(p_fmt: *const WaveFormatEx) -> Option<SourceForm
 }
 
 pub(crate) fn decode_buffer_to_stereo(bytes: &[u8], fmt: SourceFormat) -> Vec<[f32; 2]> {
+    match fmt.encoding {
+        SampleEncoding::Xma2 { samples_encoded } => {
+            return decode_xma2_to_stereo(bytes, fmt.channels, samples_encoded);
+        }
+        SampleEncoding::Opus => {
+            return decode_opus_to_stereo(bytes, fmt.channels, fmt.sample_rate);
+        }
+        _ => {}
+    }
     let bps = usize::from(fmt.bits_per_sample / 8);
     let ch = usize::from(fmt.channels);
     let frame_bytes = bps * ch;
@@ -250,6 +309,7 @@ pub(crate) fn decode_buffer_to_stereo(bytes: &[u8], fmt: SourceFormat) -> Vec<[f
                 let v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
                 if v.is_finite() { v } else { 0.0 }
             }
+            SampleEncoding::Xma2 { .. } | SampleEncoding::Opus => 0.0,
         }
     };
     for f in 0..n_frames {
@@ -261,6 +321,148 @@ pub(crate) fn decode_buffer_to_stereo(bytes: &[u8], fmt: SourceFormat) -> Vec<[f
     out
 }
 
+/// Win64 `IXAudio2VoiceCallback` vtable layout (7 `extern "win64"` slots; no `IUnknown`).
+#[repr(C)]
+pub struct XAudio2VoiceCallbackVtable {
+    pub on_voice_processing_pass_start: unsafe extern "win64" fn(*mut c_void, u32),
+    pub on_voice_processing_pass_end: unsafe extern "win64" fn(*mut c_void),
+    pub on_stream_end: unsafe extern "win64" fn(*mut c_void),
+    pub on_buffer_start: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub on_buffer_end: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub on_loop_end: unsafe extern "win64" fn(*mut c_void, *mut c_void),
+    pub on_voice_error: unsafe extern "win64" fn(*mut c_void, *mut c_void, HResult),
+}
+
+struct VoiceGateState {
+    destroyed: bool,
+    active_tids: Vec<u32>,
+}
+
+/// Synchronizes `IXAudio2SourceVoice::DestroyVoice` with in-flight `IXAudio2VoiceCallback`
+/// dispatch on the mixer thread so destroyed voices cannot fire callbacks after `DestroyVoice`
+/// returns (while remaining deadlock-free across overlapping threads or self-destroy).
+pub(crate) struct VoiceCallbackGate {
+    state: Mutex<VoiceGateState>,
+    cv: Condvar,
+}
+
+impl VoiceCallbackGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(VoiceGateState {
+                destroyed: false,
+                active_tids: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn try_enter(self: &Arc<Self>, tid: u32) -> Option<VoiceCallbackGuard> {
+        let mut st = self.state.lock();
+        if st.destroyed {
+            return None;
+        }
+        st.active_tids.push(tid);
+        Some(VoiceCallbackGuard {
+            gate: Arc::clone(self),
+            tid,
+        })
+    }
+
+    pub(crate) fn mark_destroyed_and_wait(&self, tid: u32) {
+        let mut st = self.state.lock();
+        st.destroyed = true;
+        while st.active_tids.iter().any(|&t| t != tid) {
+            self.cv.wait(&mut st);
+        }
+    }
+}
+
+struct VoiceCallbackGuard {
+    gate: Arc<VoiceCallbackGate>,
+    tid: u32,
+}
+
+impl Drop for VoiceCallbackGuard {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock();
+        if let Some(pos) = st.active_tids.iter().rposition(|&t| t == self.tid) {
+            st.active_tids.swap_remove(pos);
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QueuedVoiceCallback {
+    pub gate: Arc<VoiceCallbackGate>,
+    pub event: VoiceCallbackEvent,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VoiceCallbackEvent {
+    BufferStart { cb: usize, ctx: usize },
+    LoopEnd { cb: usize, ctx: usize },
+    BufferEnd { cb: usize, ctx: usize },
+    StreamEnd { cb: usize },
+}
+
+/// Invokes a batch of deferred `IXAudio2VoiceCallback` notifications strictly outside all voice
+/// mutexes and inside a [`crate::threads::HostFrameGuard`] + [`hle_ffi_guard`].
+pub(crate) fn dispatch_voice_callbacks(events: &[QueuedVoiceCallback]) {
+    if events.is_empty() {
+        return;
+    }
+    let _host_frame = enter_host_frame();
+    let tid = current_tid_u32();
+    for item in events {
+        let Some(_cb_guard) = item.gate.try_enter(tid) else {
+            continue;
+        };
+        let ev = item.event;
+        hle_ffi_guard((), || {
+            let cb_addr = match ev {
+                VoiceCallbackEvent::BufferStart { cb, .. }
+                | VoiceCallbackEvent::LoopEnd { cb, .. }
+                | VoiceCallbackEvent::BufferEnd { cb, .. }
+                | VoiceCallbackEvent::StreamEnd { cb } => cb,
+            };
+            if cb_addr == 0 {
+                return;
+            }
+            let obj = cb_addr as *mut c_void;
+            // SAFETY: Validated non-null and pointer-aligned by `checked_ref`.
+            let Some(&vtbl_ptr) =
+                (unsafe { checked_ref(obj as *const *const XAudio2VoiceCallbackVtable) })
+            else {
+                return;
+            };
+            // SAFETY: Validated non-null and aligned by `checked_ref`.
+            let Some(vtbl) = (unsafe { checked_ref(vtbl_ptr) }) else {
+                return;
+            };
+            match ev {
+                VoiceCallbackEvent::BufferStart { ctx, .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnBufferStart` outside locks.
+                    unsafe { (vtbl.on_buffer_start)(obj, ctx as *mut c_void) };
+                }
+                VoiceCallbackEvent::LoopEnd { ctx, .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnLoopEnd` outside locks.
+                    unsafe { (vtbl.on_loop_end)(obj, ctx as *mut c_void) };
+                }
+                VoiceCallbackEvent::BufferEnd { ctx, .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnBufferEnd` outside locks.
+                    unsafe { (vtbl.on_buffer_end)(obj, ctx as *mut c_void) };
+                }
+                VoiceCallbackEvent::StreamEnd { .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnStreamEnd` outside locks.
+                    unsafe { (vtbl.on_stream_end)(obj) };
+                }
+            }
+        });
+    }
+}
+
 pub(crate) struct QueuedBuffer {
     pub frames: Vec<[f32; 2]>,
     pub cursor: f64,
@@ -269,6 +471,8 @@ pub(crate) struct QueuedBuffer {
     pub loop_end: usize,
     pub loops_remaining: u32,
     pub context: usize,
+    pub flags: u32,
+    pub started_notified: bool,
 }
 
 pub(crate) struct SourceVoiceState {
@@ -279,14 +483,24 @@ pub(crate) struct SourceVoiceState {
     pub max_frequency_ratio: f32,
     pub samples_played: u64,
     pub queue: VecDeque<QueuedBuffer>,
+    pub callback_ptr: usize,
+    pub callback_gate: Arc<VoiceCallbackGate>,
     pub destroyed: bool,
 }
 
 impl SourceVoiceState {
-    pub(crate) fn mix_into(&mut self, accum: &mut [[f32; 2]], master_rate: u32, master_vol: f32) {
+    pub(crate) fn mix_into(
+        &mut self,
+        accum: &mut [[f32; 2]],
+        master_rate: u32,
+        master_vol: f32,
+        cb_events: &mut Vec<QueuedVoiceCallback>,
+    ) {
         if !self.playing || self.destroyed || self.queue.is_empty() {
             return;
         }
+        let cb = self.callback_ptr;
+        let gate = &self.callback_gate;
         let gain = self.volume * master_vol;
         let step = (f64::from(self.fmt.sample_rate) * f64::from(self.frequency_ratio))
             / f64::from(master_rate.max(1));
@@ -294,9 +508,39 @@ impl SourceVoiceState {
         for dst in accum.iter_mut() {
             let buf = loop {
                 match self.queue.front_mut() {
-                    Some(b) if !b.frames.is_empty() && b.cursor < b.end_frame as f64 => break b,
+                    Some(b) if !b.frames.is_empty() && b.cursor < b.end_frame as f64 => {
+                        if !b.started_notified {
+                            b.started_notified = true;
+                            if cb != 0 {
+                                cb_events.push(QueuedVoiceCallback {
+                                    gate: Arc::clone(gate),
+                                    event: VoiceCallbackEvent::BufferStart {
+                                        cb,
+                                        ctx: b.context,
+                                    },
+                                });
+                            }
+                        }
+                        break b;
+                    }
                     Some(_) => {
-                        self.queue.pop_front();
+                        if let Some(done) = self.queue.pop_front()
+                            && cb != 0
+                        {
+                            cb_events.push(QueuedVoiceCallback {
+                                gate: Arc::clone(gate),
+                                event: VoiceCallbackEvent::BufferEnd {
+                                    cb,
+                                    ctx: done.context,
+                                },
+                            });
+                            if (done.flags & XAUDIO2_END_OF_STREAM) != 0 {
+                                cb_events.push(QueuedVoiceCallback {
+                                    gate: Arc::clone(gate),
+                                    event: VoiceCallbackEvent::StreamEnd { cb },
+                                });
+                            }
+                        }
                     }
                     None => return,
                 }
@@ -318,8 +562,32 @@ impl SourceVoiceState {
                 if buf.loops_remaining != XAUDIO2_LOOP_INFINITE {
                     buf.loops_remaining -= 1;
                 }
-            } else if buf.cursor >= buf.end_frame as f64 {
-                self.queue.pop_front();
+                if cb != 0 {
+                    cb_events.push(QueuedVoiceCallback {
+                        gate: Arc::clone(gate),
+                        event: VoiceCallbackEvent::LoopEnd {
+                            cb,
+                            ctx: buf.context,
+                        },
+                    });
+                }
+            } else if buf.cursor >= buf.end_frame as f64
+                && let Some(done) = self.queue.pop_front()
+                && cb != 0
+            {
+                cb_events.push(QueuedVoiceCallback {
+                    gate: Arc::clone(gate),
+                    event: VoiceCallbackEvent::BufferEnd {
+                        cb,
+                        ctx: done.context,
+                    },
+                });
+                if (done.flags & XAUDIO2_END_OF_STREAM) != 0 {
+                    cb_events.push(QueuedVoiceCallback {
+                        gate: Arc::clone(gate),
+                        event: VoiceCallbackEvent::StreamEnd { cb },
+                    });
+                }
             }
         }
     }
@@ -354,8 +622,9 @@ impl XAudio2EngineShared {
         })
     }
 
-    /// Software-mixes `frames` stereo `f32` frames from all active source voices and pushes the
-    /// result into the attached lock-free [`PipeWireAudioSink`] ring buffer.
+    /// Software-mixes `frames` stereo `f32` frames from all active source voices, pushes the
+    /// result into the attached lock-free [`PipeWireAudioSink`] ring buffer, and dispatches any
+    /// triggered `IXAudio2VoiceCallback` notifications strictly outside all voice locks.
     pub fn mix_frames(&self, frames: usize) -> usize {
         if frames == 0 {
             return 0;
@@ -369,14 +638,17 @@ impl XAudio2EngineShared {
             return 0;
         }
         let mut accum = vec![[0.0f32; 2]; frames];
+        let mut cb_events = Vec::new();
         for v in &voices {
-            v.lock().mix_into(&mut accum, master_rate, master_vol);
+            v.lock().mix_into(&mut accum, master_rate, master_vol, &mut cb_events);
         }
         let mut interleaved = Vec::with_capacity(frames * 2);
         for pair in accum {
             interleaved.push(pair[0].clamp(-1.0, 1.0));
             interleaved.push(pair[1].clamp(-1.0, 1.0));
         }
-        self.sink.lock().write_interleaved_f32(&interleaved).unwrap_or(0)
+        let written = self.sink.lock().write_interleaved_f32(&interleaved).unwrap_or(0);
+        dispatch_voice_callbacks(&cb_events);
+        written
     }
 }

@@ -107,6 +107,92 @@ impl SandboxedVfs {
             _ => ERROR_ACCESS_DENIED,
         })
     }
+
+    /// Resolves an existing file OR directory strictly inside [`Self::root`] (allowing the root
+    /// itself when `raw_guest_path` is `"."`, `""` after drive strip, etc.).
+    pub fn resolve_existing_entry(&self, raw_guest_path: &str) -> Result<PathBuf, u32> {
+        let candidate = self.join_jailed_relative(raw_guest_path, true)?;
+        let canonical = match fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ERROR_FILE_NOT_FOUND),
+            Err(_) => return Err(ERROR_ACCESS_DENIED),
+        };
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        Ok(canonical)
+    }
+
+    /// Resolves a writable file path strictly inside [`Self::root`] (verifying the existing
+    /// parent directory canonicalizes inside [`Self::root`] and defeating symlink escapes).
+    pub fn resolve_writable_file(&self, raw_guest_path: &str) -> Result<PathBuf, u32> {
+        let candidate = self.join_jailed_relative(raw_guest_path, false)?;
+        let parent = candidate.parent().ok_or(ERROR_ACCESS_DENIED)?;
+        let file_name = candidate.file_name().ok_or(ERROR_ACCESS_DENIED)?;
+        let canonical_parent = match fs::canonicalize(parent) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ERROR_FILE_NOT_FOUND),
+            Err(_) => return Err(ERROR_ACCESS_DENIED),
+        };
+        if !canonical_parent.starts_with(&self.canonical_root) || !canonical_parent.is_dir() {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let target = canonical_parent.join(file_name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(ERROR_ACCESS_DENIED);
+                }
+                let canonical_target = fs::canonicalize(&target).map_err(|_| ERROR_ACCESS_DENIED)?;
+                if !canonical_target.starts_with(&self.canonical_root)
+                    || canonical_target == self.canonical_root
+                    || canonical_target.is_dir()
+                {
+                    return Err(ERROR_ACCESS_DENIED);
+                }
+                Ok(canonical_target)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(target),
+            Err(_) => Err(ERROR_ACCESS_DENIED),
+        }
+    }
+
+    fn join_jailed_relative(&self, raw_guest_path: &str, allow_root: bool) -> Result<PathBuf, u32> {
+        if raw_guest_path.is_empty() || raw_guest_path.contains('\0') {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if raw_guest_path.starts_with('/') || raw_guest_path.starts_with("\\\\") {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let normalized = raw_guest_path.replace('\\', "/");
+        let relative_str = strip_single_drive_prefix(&normalized)?;
+        if relative_str.contains(':') {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let mut candidate = self.canonical_root.clone();
+        let mut depth = 0usize;
+        for part in relative_str.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                return Err(ERROR_ACCESS_DENIED);
+            }
+            let p = Path::new(part);
+            let mut comps = p.components();
+            match (comps.next(), comps.next()) {
+                (Some(Component::Normal(seg)), None) => {
+                    candidate.push(seg);
+                    depth += 1;
+                }
+                _ => return Err(ERROR_ACCESS_DENIED),
+            }
+        }
+        if depth == 0 && !allow_root {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        Ok(candidate)
+    }
 }
 
 fn strip_single_drive_prefix(path: &str) -> Result<&str, u32> {

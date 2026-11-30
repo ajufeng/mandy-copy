@@ -479,16 +479,19 @@ dependencies = [
 name = "vk-linux-hle"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "libc",
  "parking_lot",
  "rustc-hash",
  "thiserror",
  "tracing",
+ "vk-backend",
  "vk-d3d12x",
  "vk-linux-loader",
  "vk-memory",
  "vk-os-pal",
  "vk-present",
+ "zlib-rs",
 ]
 
 [[package]]

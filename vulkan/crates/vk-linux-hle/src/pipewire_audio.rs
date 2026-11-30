@@ -308,9 +308,8 @@ mod linux_pw {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::mem::{align_of, offset_of, size_of};
     use std::ptr;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
-    use parking_lot::Mutex;
     use vk_os_pal::AudioFormat;
 
     use super::AudioRingBuffer;
@@ -412,7 +411,6 @@ mod linux_pw {
     };
 
     type FnPwInit = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char);
-    type FnPwDeinit = unsafe extern "C" fn();
     type FnThreadLoopNew = unsafe extern "C" fn(*const c_char, *const c_void) -> *mut c_void;
     type FnThreadLoopDestroy = unsafe extern "C" fn(*mut c_void);
     type FnThreadLoopGetLoop = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -433,13 +431,12 @@ mod linux_pw {
     type FnStreamDequeue = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
     type FnStreamQueue = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 
-    static PW_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+    /// Process-wide PipeWire library handle initialized at most once (`pw_init`) and never
+    /// torn down per stream instance so overlapping `PipeWireAudioSink` lifetimes remain sound.
+    static GLOBAL_PW_LIB: OnceLock<Option<PwLib>> = OnceLock::new();
 
     struct PwLib {
-        dl_handle: *mut c_void,
-        pw_init: FnPwInit,
-        pw_deinit: Option<FnPwDeinit>,
-        initialized: bool,
+        _dl_handle: *mut c_void,
         thread_loop_new: FnThreadLoopNew,
         thread_loop_destroy: FnThreadLoopDestroy,
         thread_loop_get_loop: FnThreadLoopGetLoop,
@@ -457,9 +454,19 @@ mod linux_pw {
         stream_queue_buffer: FnStreamQueue,
     }
 
+    // SAFETY: `PwLib` stores immutable `dlsym` function pointers and an immutable `dlopen`
+    // handle held for the lifetime of the process inside `GLOBAL_PW_LIB`.
+    unsafe impl Send for PwLib {}
+    // SAFETY: All PipeWire function pointers are safe to invoke concurrently across independent
+    // thread loops once process-global `pw_init` has completed inside `OnceLock::get_or_init`.
+    unsafe impl Sync for PwLib {}
+
     impl PwLib {
+        fn global() -> Option<&'static Self> {
+            GLOBAL_PW_LIB.get_or_init(Self::load_and_init).as_ref()
+        }
+
         fn load_and_init() -> Option<Self> {
-            let _lock = PW_LIFECYCLE_LOCK.lock();
             // SAFETY: Local-scope dynamic load of `libpipewire-0.3.so.0`.
             let handle = unsafe {
                 libc::dlopen(c"libpipewire-0.3.so.0".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL)
@@ -472,14 +479,12 @@ mod linux_pw {
                 let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
                 if p.is_null() { None } else { Some(p) }
             };
-            let mut loaded = (|| -> Option<Self> {
-                // SAFETY: All symbols match `pipewire/stream.h` and `pipewire/thread-loop.h`.
+            let loaded = (|| -> Option<(FnPwInit, Self)> {
+                // SAFETY: All symbols match PipeWire's stream and thread-loop C ABI.
                 unsafe {
-                    Some(Self {
-                        dl_handle: handle,
-                        pw_init: std::mem::transmute::<*mut c_void, FnPwInit>(sym(c"pw_init")?),
-                        pw_deinit: sym(c"pw_deinit").map(|p| std::mem::transmute::<*mut c_void, FnPwDeinit>(p)),
-                        initialized: false,
+                    let pw_init = std::mem::transmute::<*mut c_void, FnPwInit>(sym(c"pw_init")?);
+                    let lib = Self {
+                        _dl_handle: handle,
                         thread_loop_new: std::mem::transmute::<*mut c_void, FnThreadLoopNew>(sym(c"pw_thread_loop_new")?),
                         thread_loop_destroy: std::mem::transmute::<*mut c_void, FnThreadLoopDestroy>(sym(c"pw_thread_loop_destroy")?),
                         thread_loop_get_loop: std::mem::transmute::<*mut c_void, FnThreadLoopGetLoop>(sym(c"pw_thread_loop_get_loop")?),
@@ -495,39 +500,22 @@ mod linux_pw {
                         stream_set_active: std::mem::transmute::<*mut c_void, FnStreamSetActive>(sym(c"pw_stream_set_active")?),
                         stream_dequeue_buffer: std::mem::transmute::<*mut c_void, FnStreamDequeue>(sym(c"pw_stream_dequeue_buffer")?),
                         stream_queue_buffer: std::mem::transmute::<*mut c_void, FnStreamQueue>(sym(c"pw_stream_queue_buffer")?),
-                    })
+                    };
+                    Some((pw_init, lib))
                 }
             })();
             match loaded {
-                Some(ref mut lib) => {
-                    // SAFETY: Serialized by `PW_LIFECYCLE_LOCK`; paired with `pw_deinit` on Drop.
-                    unsafe { (lib.pw_init)(ptr::null_mut(), ptr::null_mut()); }
-                    lib.initialized = true;
+                Some((pw_init, lib)) => {
+                    // SAFETY: Called exactly once per process inside `OnceLock::get_or_init`;
+                    // intentionally never followed by per-instance `pw_deinit`/`dlclose`.
+                    unsafe { pw_init(ptr::null_mut(), ptr::null_mut()); }
+                    Some(lib)
                 }
                 None => {
                     // SAFETY: `handle` is non-null and unused when lookup fails.
                     unsafe { libc::dlclose(handle); }
+                    None
                 }
-            }
-            loaded
-        }
-    }
-
-    impl Drop for PwLib {
-        fn drop(&mut self) {
-            let _lock = PW_LIFECYCLE_LOCK.lock();
-            if self.initialized {
-                if let Some(deinit) = self.pw_deinit {
-                    // SAFETY: All PipeWire objects created with this `PwLib` are already destroyed;
-                    // `pw_deinit` pairs with `pw_init` before `dlclose`.
-                    unsafe { deinit(); }
-                }
-                self.initialized = false;
-            }
-            if !self.dl_handle.is_null() {
-                // SAFETY: Stream and thread loop were stopped and destroyed before `PwLib::drop`.
-                unsafe { libc::dlclose(self.dl_handle); }
-                self.dl_handle = ptr::null_mut();
             }
         }
     }
@@ -634,7 +622,7 @@ mod linux_pw {
         // Owning raw pointer (`Box::into_raw`) so moving `LivePipeWireStream` never violates
         // `Box` `noalias` invariants while the PipeWire RT thread reads `*ctx`.
         ctx: *mut PwCallbackCtx,
-        lib: PwLib,
+        lib: &'static PwLib,
     }
 
     // SAFETY: `LivePipeWireStream` exclusively owns its PipeWire thread loop, stream, and raw
@@ -643,7 +631,7 @@ mod linux_pw {
 
     impl LivePipeWireStream {
         pub(super) fn connect(format: AudioFormat, ring: Arc<AudioRingBuffer>) -> Option<Self> {
-            let lib = PwLib::load_and_init()?;
+            let lib = PwLib::global()?;
             // SAFETY: Creating named PipeWire thread loop with default properties.
             let thread_loop = unsafe { (lib.thread_loop_new)(c"leonida-audio".as_ptr(), ptr::null()) };
             if thread_loop.is_null() {
@@ -740,16 +728,18 @@ mod linux_pw {
     impl Drop for LivePipeWireStream {
         fn drop(&mut self) {
             // SAFETY: Disconnect and destroy stream under loop lock, stop and destroy thread loop,
-            // THEN reclaim `ctx` before `self.lib` (`pw_deinit` + `dlclose`) drops.
+            // THEN reclaim `ctx`. The process-wide `OnceLock<Option<PwLib>>` remains live.
             unsafe {
-                (self.lib.thread_loop_lock)(self.thread_loop);
+                if !self.thread_loop.is_null() {
+                    (self.lib.thread_loop_lock)(self.thread_loop);
+                }
                 if !self.stream.is_null() {
                     let _ = (self.lib.stream_disconnect)(self.stream);
                     (self.lib.stream_destroy)(self.stream);
                     self.stream = ptr::null_mut();
                 }
-                (self.lib.thread_loop_unlock)(self.thread_loop);
                 if !self.thread_loop.is_null() {
+                    (self.lib.thread_loop_unlock)(self.thread_loop);
                     (self.lib.thread_loop_stop)(self.thread_loop);
                     (self.lib.thread_loop_destroy)(self.thread_loop);
                     self.thread_loop = ptr::null_mut();

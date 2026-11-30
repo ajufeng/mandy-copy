@@ -20,14 +20,19 @@ use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::gameinput_abi::E_NOTIMPL;
 use crate::host_state::{HleHostState, with_active_host};
 pub use crate::xaudio2_abi::{
-    IID_IXAUDIO2, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
-    WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WaveFormatEx, WaveFormatExtensible,
-    XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE, XAUDIO2_E_INVALID_CALL,
-    XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_BUFFER_BYTES,
-    XAUDIO2_MAX_QUEUED_BUFFERS, XAudio2Buffer, XAudio2EngineShared, XAudio2PerformanceData,
-    XAudio2VoiceDetails, XAudio2VoiceState,
+    IID_IXAUDIO2, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_OPUS,
+    KSDATAFORMAT_SUBTYPE_PCM, KSDATAFORMAT_SUBTYPE_XMA2, WAVE_FORMAT_EXTENSIBLE,
+    WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_OPUS, WAVE_FORMAT_PCM, WAVE_FORMAT_XMA2, WaveFormatEx,
+    WaveFormatExtensible, XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE,
+    XAUDIO2_E_INVALID_CALL, XAUDIO2_END_OF_STREAM, XAUDIO2_LOOP_INFINITE,
+    XAUDIO2_MAX_BUFFER_BYTES, XAUDIO2_MAX_QUEUED_BUFFERS, XAudio2Buffer, XAudio2EngineShared,
+    XAudio2PerformanceData, XAudio2VoiceCallbackVtable, XAudio2VoiceDetails, XAudio2VoiceState,
+    Xma2WaveFormatEx,
 };
-use crate::xaudio2_abi::{QueuedBuffer, SourceVoiceState, decode_buffer_to_stereo, parse_wave_format};
+use crate::xaudio2_abi::{
+    QueuedBuffer, QueuedVoiceCallback, SampleEncoding, SourceVoiceState, VoiceCallbackEvent,
+    VoiceCallbackGate, decode_buffer_to_stereo, dispatch_voice_callbacks, parse_wave_format,
+};
 
 /// Drives software mixing for every live `IXAudio2` engine registered on `host`.
 pub fn mix_host_xaudio2_frames(host: &HleHostState, frames: usize) -> usize {
@@ -235,8 +240,15 @@ unsafe extern "win64" fn sv_destroy_voice(this: *mut SourceVoiceObject) {
         if !this.is_null() && this.is_aligned() {
             // SAFETY: Allocated via `Box::into_raw` in `CreateSourceVoice`; freed once here.
             let boxed = unsafe { Box::from_raw(this) };
-            boxed.state.lock().destroyed = true;
+            let gate = {
+                let mut st = boxed.state.lock();
+                st.destroyed = true;
+                Arc::clone(&st.callback_gate)
+            };
             boxed.engine.inner.lock().voices.retain(|v| !Arc::ptr_eq(v, &boxed.state));
+            // Wait for any in-flight mixer callback for this voice to finish (deadlock-free if
+            // called from inside this voice's own callback).
+            gate.mark_destroyed_and_wait(crate::host_state::current_tid_u32());
         }
     });
 }
@@ -336,6 +348,8 @@ unsafe extern "win64" fn sv_submit_source_buffer(
             loop_end,
             loops_remaining,
             context: desc.p_context as usize,
+            flags: desc.flags,
+            started_notified: false,
         });
         S_OK
     })
@@ -347,7 +361,21 @@ unsafe extern "win64" fn sv_flush_source_buffers(this: *mut SourceVoiceObject) -
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.state.lock().queue.clear();
+        let events: Vec<QueuedVoiceCallback> = {
+            let mut st = obj.state.lock();
+            let cb = st.callback_ptr;
+            let gate = Arc::clone(&st.callback_gate);
+            st.queue
+                .drain(..)
+                .filter_map(|b| {
+                    (cb != 0).then(|| QueuedVoiceCallback {
+                        gate: Arc::clone(&gate),
+                        event: VoiceCallbackEvent::BufferEnd { cb, ctx: b.context },
+                    })
+                })
+                .collect()
+        };
+        dispatch_voice_callbacks(&events);
         S_OK
     })
 }
@@ -476,7 +504,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
     p_source_format: *const WaveFormatEx,
     _flags: u32,
     max_frequency_ratio: f32,
-    _p_callback: *mut c_void,
+    p_callback: *mut c_void,
     _p_send_list: *const c_void,
     _p_effect_chain: *const c_void,
 ) -> HResult {
@@ -505,6 +533,8 @@ unsafe extern "win64" fn xa2_create_source_voice(
             max_frequency_ratio: max_ratio,
             samples_played: 0,
             queue: VecDeque::new(),
+            callback_ptr: p_callback as usize,
+            callback_gate: VoiceCallbackGate::new(),
             destroyed: false,
         }));
         obj.inner.engine.inner.lock().voices.push(Arc::clone(&state));
@@ -628,10 +658,22 @@ unsafe extern "win64" fn xa2_get_perf_data(
         if let Some(obj) = unsafe { checked_ref(this) } {
             let eng = obj.inner.engine.inner.lock();
             let total = eng.voices.len() as u32;
-            let active = eng.voices.iter().filter(|v| v.lock().playing).count() as u32;
+            let mut active = 0u32;
+            let mut active_xma = 0u32;
+            for v in &eng.voices {
+                let st = v.lock();
+                if st.playing {
+                    active += 1;
+                    if matches!(st.fmt.encoding, SampleEncoding::Xma2 { .. }) {
+                        active_xma += 1;
+                    }
+                }
+            }
             let data = XAudio2PerformanceData {
                 active_source_voice_count: active,
                 total_source_voice_count: total,
+                active_xma_source_voices: active_xma,
+                active_xma_streams: active_xma,
                 ..XAudio2PerformanceData::default()
             };
             // SAFETY: `p_perf` is non-null; `write_unaligned` honors `packed(1)`.

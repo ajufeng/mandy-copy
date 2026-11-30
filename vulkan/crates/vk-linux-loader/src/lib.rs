@@ -19,7 +19,11 @@ pub use error::{LoadError, PeError};
 pub use image_set::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH, PeImageSet,
 };
-pub use mapper::{ImportResolver, LoadedModuleTable, MapOptions, MappedPeModule, SectionProtection};
+pub use mapper::{
+    ImportResolver, LoadedModuleTable, MapOptions, MappedPeMetadata, MappedPeModule,
+    SectionProtection, UnresolvedImportPolicy, lookup_live_module_metadata,
+    unresolved_import_stub_thunk,
+};
 pub use pe::{
     BaseRelocation, DIR_BASERELOC, DIR_EXCEPTION, DIR_EXPORT, DIR_IMPORT, DIR_TLS, DOS_MAGIC,
     DataDirectory, ExportEntry, IMAGE_FILE_MACHINE_AMD64, IMAGE_NUMBEROF_DIRECTORY_ENTRIES,

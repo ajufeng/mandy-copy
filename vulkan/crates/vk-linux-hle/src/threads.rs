@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
@@ -41,6 +42,7 @@ pub struct GuestThreadRecord {
     pub(crate) exit_code: AtomicU32,
     pub(crate) finished: AtomicBool,
     pub(crate) cancelled: AtomicBool,
+    suspend_count_atomic: AtomicU32,
     suspend_state: Mutex<u32>,
     resume_cv: Condvar,
     description: Mutex<String>,
@@ -55,6 +57,7 @@ impl GuestThreadRecord {
             exit_code: AtomicU32::new(STILL_ACTIVE),
             finished: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
+            suspend_count_atomic: AtomicU32::new(initial_suspend_count),
             suspend_state: Mutex::new(initial_suspend_count),
             resume_cv: Condvar::new(),
             description: Mutex::new(String::new()),
@@ -80,6 +83,7 @@ impl GuestThreadRecord {
         {
             let mut count = self.suspend_state.lock();
             *count = 0;
+            self.suspend_count_atomic.store(0, Ordering::Release);
             self.resume_cv.notify_all();
         }
         if let Some(handle) = self.join_handle.lock().take()
@@ -105,6 +109,7 @@ impl GuestThreadRecord {
         let prev = *count;
         if *count > 0 {
             *count -= 1;
+            self.suspend_count_atomic.store(*count, Ordering::Release);
             if *count == 0 {
                 self.resume_cv.notify_all();
             }
@@ -125,7 +130,13 @@ impl GuestThreadRecord {
             return Err(ERROR_SIGNAL_REFUSED);
         }
         *count = prev + 1;
+        self.suspend_count_atomic.store(*count, Ordering::Release);
         Ok(prev)
+    }
+
+    #[inline]
+    fn is_suspend_requested(&self) -> bool {
+        self.suspend_count_atomic.load(Ordering::Acquire) > 0
     }
 
     fn mark_finished(&self, code: u32) {
@@ -144,6 +155,65 @@ struct GuestExitJumpBuf {
 thread_local! {
     static CURRENT_GUEST_EXIT_BUF: Cell<*mut GuestExitJumpBuf> = const { Cell::new(std::ptr::null_mut()) };
     static CURRENT_GUEST_RECORD: Cell<*const GuestThreadRecord> = const { Cell::new(std::ptr::null()) };
+    static HOST_FRAME_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static PENDING_GUEST_EXIT: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// RAII guard marking an active re-entrant Rust host frame on the calling thread.
+///
+/// While [`host_frame_depth`] is greater than zero, [`ExitThread`] NEVER `longjmp`s across
+/// live Rust `Drop`/`Mutex` guards; instead it records a deferred exit code recoverable via
+/// [`take_pending_guest_exit`] so all Rust RAII frames unwind cleanly without leaking locks.
+pub struct HostFrameGuard {
+    _not_send: PhantomData<*mut ()>,
+}
+
+/// Marks entry into a Rust host frame that may re-enter guest Win64 code (e.g. TLS callbacks,
+/// `XTaskQueue` dispatch, `IXAudio2VoiceCallback`, or SEH/VEH handlers).
+#[inline]
+pub fn enter_host_frame() -> HostFrameGuard {
+    HOST_FRAME_DEPTH.set(HOST_FRAME_DEPTH.get().saturating_add(1));
+    HostFrameGuard {
+        _not_send: PhantomData,
+    }
+}
+
+impl Drop for HostFrameGuard {
+    #[inline]
+    fn drop(&mut self) {
+        HOST_FRAME_DEPTH.set(HOST_FRAME_DEPTH.get().saturating_sub(1));
+    }
+}
+
+/// Returns the current re-entrant Rust host-frame nesting depth on the calling thread.
+#[inline]
+pub fn host_frame_depth() -> u32 {
+    HOST_FRAME_DEPTH.get()
+}
+
+/// Takes and clears any deferred guest [`ExitThread`] exit code recorded while inside a
+/// [`HostFrameGuard`].
+#[inline]
+pub fn take_pending_guest_exit() -> Option<u32> {
+    PENDING_GUEST_EXIT.take()
+}
+
+/// Cooperative thread suspension checkpoint invoked at Win32 wait/yield/shim boundaries.
+///
+/// Zero-cost lock-free fast path when no suspension is pending (`suspend_count_atomic == 0`);
+/// when another thread has called [`SuspendThread`] on this guest thread, blocks cleanly until
+/// [`ResumeThread`] brings the suspend count back to `0` (or host teardown cancels the thread).
+#[inline]
+pub fn check_suspend_checkpoint() {
+    let rec_ptr = CURRENT_GUEST_RECORD.get();
+    if !rec_ptr.is_null() {
+        // SAFETY: `rec_ptr` is installed by `ThreadExitSlotGuard` for the live `Arc<GuestThreadRecord>`
+        // owned on this thread's stack frame.
+        let rec = unsafe { &*rec_ptr };
+        if rec.is_suspend_requested() {
+            let _ = rec.wait_while_suspended();
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -222,26 +292,30 @@ impl Drop for ThreadExitSlotGuard {
 /// `start_addr` must be a valid executable `extern "win64" fn(*mut c_void) -> u32` function
 /// pointer; caller must have already installed any desired `GS:` guest TEB and `ActiveHleGuard`.
 pub unsafe fn call_guest_with_exit_trap(start_addr: usize, param: *mut c_void) -> u32 {
+    let _ = take_pending_guest_exit();
     let jmp_buf = UnsafeCell::new(GuestExitJumpBuf::default());
     let jmp_buf_ptr = jmp_buf.get();
     let cur_rec = CURRENT_GUEST_RECORD.get();
     let _slot_guard = ThreadExitSlotGuard::install(jmp_buf_ptr, cur_rec);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        // SAFETY: `jmp_buf_ptr` derives from a single `UnsafeCell::get()` mutable provenance
-        // shared exclusively with `CURRENT_GUEST_EXIT_BUF` for the duration of this call;
-        // caller guarantees `start_addr` is an executable `extern "win64"` entry point.
-        unsafe { vk_linux_hle_enter_guest_thread(start_addr, param, jmp_buf_ptr) }
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        let _ = jmp_buf_ptr;
-        // SAFETY: Caller guarantees `start_addr` is a valid `extern "win64"` function pointer.
-        let start_fn: unsafe extern "win64" fn(*mut c_void) -> u32 =
-            unsafe { std::mem::transmute(start_addr) };
-        // SAFETY: Invoking validated Win64 function pointer on non-Linux host.
-        unsafe { start_fn(param) }
-    }
+    let code = {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            // SAFETY: `jmp_buf_ptr` derives from a single `UnsafeCell::get()` mutable provenance
+            // shared exclusively with `CURRENT_GUEST_EXIT_BUF` for the duration of this call;
+            // caller guarantees `start_addr` is an executable `extern "win64"` entry point.
+            unsafe { vk_linux_hle_enter_guest_thread(start_addr, param, jmp_buf_ptr) }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = jmp_buf_ptr;
+            // SAFETY: Caller guarantees `start_addr` is a valid `extern "win64"` function pointer.
+            let start_fn: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                unsafe { std::mem::transmute(start_addr) };
+            // SAFETY: Invoking validated Win64 function pointer on non-Linux host.
+            unsafe { start_fn(param) }
+        }
+    };
+    take_pending_guest_exit().unwrap_or(code)
 }
 
 struct GuestThreadLaunch {
@@ -253,20 +327,44 @@ struct GuestThreadLaunch {
     pid: u64,
     tls_templates: Vec<StaticTlsTemplate>,
     modules: Vec<Arc<MappedPeModule>>,
+    main_tls_callbacks: Vec<(usize, u64)>,
     tid_ready: Arc<(Mutex<Option<u32>>, Condvar)>,
 }
 
 fn invoke_module_tls_callbacks(
     modules: &[Arc<MappedPeModule>],
+    main_tls_callbacks: &[(usize, u64)],
     ctx: &mut GuestThreadContext,
     reason: u32,
 ) {
+    let _host_frame = enter_host_frame();
     for module in modules {
         if module.tls_callback_rvas().is_empty() {
             continue;
         }
         // SAFETY: Loaded modules in `PeImageSet` have validated executable Win64 TLS callbacks.
         let _ = unsafe { module.call_tls_callbacks(ctx.teb_mut(), reason) };
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if modules.is_empty() && !main_tls_callbacks.is_empty() {
+        let teb = ctx.teb_mut();
+        if teb.self_ptr == 0 {
+            teb.init_self_ptr();
+        }
+        if let Ok(_gs) = vk_os_pal::ScopedGuestGs::enter(teb) {
+            for &(base, cb_va) in main_tls_callbacks {
+                // SAFETY: `cb_va` was pre-validated executable in `MappedPeModule::load` and
+                // belongs to the live main module registered via `register_main_module`.
+                let cb: unsafe extern "win64" fn(usize, u32, usize) =
+                    unsafe { std::mem::transmute(cb_va as usize) };
+                // SAFETY: Invoking pre-validated Win64 TLS callback under active `ScopedGuestGs`.
+                unsafe { cb(base, reason, 0) };
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = main_tls_callbacks;
     }
 }
 
@@ -280,6 +378,7 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
         pid,
         tls_templates,
         modules,
+        main_tls_callbacks,
         tid_ready,
     } = launch;
 
@@ -310,7 +409,8 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
 
     // Run `DLL_THREAD_ATTACH` TLS callbacks across all loaded modules before entering the guest
     // start routine (note: `call_tls_callbacks` installs `ScopedGuestGs` internally).
-    invoke_module_tls_callbacks(&modules, &mut ctx, DLL_THREAD_ATTACH);
+    let _ = take_pending_guest_exit();
+    invoke_module_tls_callbacks(&modules, &main_tls_callbacks, &mut ctx, DLL_THREAD_ATTACH);
 
     // Single `UnsafeCell::get()` raw mutable pointer shared by both `CURRENT_GUEST_EXIT_BUF` and
     // `vk_linux_hle_enter_guest_thread` (zero Stacked Borrows aliasing conflict).
@@ -318,7 +418,9 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
     let jmp_buf_ptr = jmp_buf.get();
     let _slot_guard = ThreadExitSlotGuard::install(jmp_buf_ptr, Arc::as_ptr(&record));
 
-    let exit_code = {
+    let exit_code = if let Some(early_exit) = take_pending_guest_exit() {
+        early_exit
+    } else {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             match vk_os_pal::ScopedGuestGs::enter(ctx.teb_mut()) {
@@ -326,13 +428,14 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
                     // SAFETY: `start_addr` was supplied by guest `CreateThread` as an executable
                     // `extern "win64" fn(*mut c_void) -> u32`; `jmp_buf_ptr` comes from `UnsafeCell`
                     // with single mutable provenance; `_gs` keeps `GS:` pointed at `ctx.teb()`.
-                    unsafe {
+                    let code = unsafe {
                         vk_linux_hle_enter_guest_thread(
                             start_addr,
                             param_addr as *mut c_void,
                             jmp_buf_ptr,
                         )
-                    }
+                    };
+                    take_pending_guest_exit().unwrap_or(code)
                 }
                 Err(err) => {
                     tracing::error!(?err, "CreateThread failed to enter ScopedGuestGs");
@@ -347,13 +450,28 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
             let start_fn: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 unsafe { std::mem::transmute(start_addr) };
             // SAFETY: Executing guest start routine on non-Linux host.
-            unsafe { start_fn(param_addr as *mut c_void) }
+            let code = unsafe { start_fn(param_addr as *mut c_void) };
+            take_pending_guest_exit().unwrap_or(code)
         }
     };
 
     drop(_slot_guard);
+    // Run per-thread FLS destructors (outside locks under `HostFrameGuard` + guest `GS:`) and
+    // prune this thread's FLS values before `DLL_THREAD_DETACH`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if let Ok(_gs) = vk_os_pal::ScopedGuestGs::enter(ctx.teb_mut()) {
+            crate::win32_sync::run_thread_fls_destructors(tid);
+        } else {
+            crate::win32_sync::run_thread_fls_destructors(tid);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        crate::win32_sync::run_thread_fls_destructors(tid);
+    }
     // Run `DLL_THREAD_DETACH` TLS callbacks before tearing down `GuestThreadContext`.
-    invoke_module_tls_callbacks(&modules, &mut ctx, DLL_THREAD_DETACH);
+    invoke_module_tls_callbacks(&modules, &main_tls_callbacks, &mut ctx, DLL_THREAD_DETACH);
 
     record.mark_finished(exit_code);
 }
@@ -424,6 +542,20 @@ pub unsafe extern "win64" fn CreateThread(
                 .as_ref()
                 .map(|t| t.snapshot_modules())
                 .unwrap_or_default();
+            let main_tls_callbacks = if modules.is_empty() {
+                host.main_module_meta
+                    .lock()
+                    .as_ref()
+                    .map(|m| {
+                        m.tls_callback_vas
+                            .iter()
+                            .map(|&va| (m.mapped_base, va))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let host_weak = Arc::downgrade(host);
             let param_addr = lp_parameter as usize;
             let tid_ready = Arc::new((Mutex::new(None::<u32>), Condvar::new()));
@@ -443,6 +575,7 @@ pub unsafe extern "win64" fn CreateThread(
                 pid,
                 tls_templates,
                 modules,
+                main_tls_callbacks,
                 tid_ready: Arc::clone(&tid_ready),
             };
             let Ok(join_handle) = builder.spawn(move || {
@@ -491,11 +624,24 @@ pub extern "win64" fn ExitThread(dw_exit_code: u32) {
         rec.exit_code.store(dw_exit_code, Ordering::Release);
     }
 
+    // Never `longjmp` across live Rust host frames (`Drop` guards / `Mutex` locks).
+    // Record the deferred exit code and return so host RAII unwinds cleanly.
+    if HOST_FRAME_DEPTH.get() > 0 {
+        PENDING_GUEST_EXIT.set(Some(dw_exit_code));
+        tracing::debug!(
+            exit_code = dw_exit_code,
+            depth = HOST_FRAME_DEPTH.get(),
+            "ExitThread deferred across active re-entrant Rust host frame"
+        );
+        return;
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if !jmp_buf.is_null() {
         CURRENT_GUEST_EXIT_BUF.set(std::ptr::null_mut());
         // SAFETY: `jmp_buf` was populated by `vk_linux_hle_enter_guest_thread` from the single
-        // `UnsafeCell` provenance on this exact thread; zero Rust values with `Drop` are live here.
+        // `UnsafeCell` provenance on this exact thread; `HOST_FRAME_DEPTH == 0` guarantees zero
+        // intermediate Rust `Drop` / `Mutex` frames are skipped.
         unsafe { vk_linux_hle_exit_guest_thread(jmp_buf, dw_exit_code) };
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

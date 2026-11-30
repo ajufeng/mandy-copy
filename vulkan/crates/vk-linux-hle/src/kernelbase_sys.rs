@@ -221,20 +221,88 @@ pub unsafe extern "win64" fn CreateFileW(
 ) -> usize {
     hle_ffi_guard(INVALID_HANDLE_VALUE, || {
         with_active_host(INVALID_HANDLE_VALUE, |host| {
-            let Some(vfs) = host.vfs.as_ref() else {
-                host.set_last_error(ERROR_ACCESS_DENIED);
-                return INVALID_HANDLE_VALUE;
-            };
-            if (dw_desired_access & !READ_ONLY_ACCESS_MASK) != 0
-                || dw_creation_disposition != OPEN_EXISTING
-            {
-                host.set_last_error(ERROR_ACCESS_DENIED);
-                return INVALID_HANDLE_VALUE;
-            }
+            let wants_write = (dw_desired_access & !READ_ONLY_ACCESS_MASK) != 0
+                || dw_creation_disposition != OPEN_EXISTING;
             // SAFETY: Bounded UTF-16LE read with null/alignment validation.
             let Some(raw_path) = (unsafe { read_utf16_z(lp_file_name, MAX_GUEST_PATH_UNITS) })
             else {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_HANDLE_VALUE;
+            };
+            if wants_write {
+                let overlay = host.fs_extra.lock().writable_overlay.clone();
+                let Some(ov) = overlay else {
+                    host.set_last_error(ERROR_ACCESS_DENIED);
+                    return INVALID_HANDLE_VALUE;
+                };
+                let target = match ov.resolve_writable_file(&raw_path) {
+                    Ok(p) => p,
+                    Err(code) => {
+                        host.set_last_error(code);
+                        return INVALID_HANDLE_VALUE;
+                    }
+                };
+                let existed = target.symlink_metadata().is_ok();
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true).write(true);
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                match dw_creation_disposition {
+                    crate::abi::CREATE_NEW => {
+                        opts.create_new(true);
+                    }
+                    crate::abi::CREATE_ALWAYS => {
+                        opts.create(true).truncate(true);
+                    }
+                    OPEN_EXISTING => {}
+                    crate::abi::OPEN_ALWAYS => {
+                        opts.create(true);
+                    }
+                    crate::abi::TRUNCATE_EXISTING => {
+                        opts.truncate(true);
+                    }
+                    _ => {
+                        host.set_last_error(ERROR_INVALID_PARAMETER);
+                        return INVALID_HANDLE_VALUE;
+                    }
+                }
+                return match opts.open(&target) {
+                    Ok(file) => {
+                        let status = if existed
+                            && matches!(
+                                dw_creation_disposition,
+                                crate::abi::CREATE_ALWAYS | crate::abi::OPEN_ALWAYS
+                            )
+                        {
+                            crate::abi::ERROR_ALREADY_EXISTS
+                        } else {
+                            ERROR_SUCCESS
+                        };
+                        host.set_last_error(status);
+                        host.handles.lock().insert(HandleEntry::WritableFile(Arc::new(
+                            parking_lot::Mutex::new(file),
+                        )))
+                    }
+                    Err(err) => {
+                        host.set_last_error(crate::win32_fs_crt::map_io_err_win32(&err));
+                        INVALID_HANDLE_VALUE
+                    }
+                };
+            }
+            if let Some(ov) = host.fs_extra.lock().writable_overlay.clone()
+                && let Ok(file) = ov.open_read_only(&raw_path)
+            {
+                host.set_last_error(ERROR_SUCCESS);
+                return host
+                    .handles
+                    .lock()
+                    .insert(HandleEntry::File(Arc::new(parking_lot::Mutex::new(file))));
+            }
+            let Some(vfs) = host.vfs.as_ref() else {
+                host.set_last_error(ERROR_ACCESS_DENIED);
                 return INVALID_HANDLE_VALUE;
             };
             match vfs.open_read_only(&raw_path) {
@@ -278,7 +346,7 @@ pub unsafe extern "win64" fn ReadFile(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            let Some(file_arc) = host.handles.lock().get_file(h_file) else {
+            let Some(file_arc) = host.handles.lock().get_any_file(h_file) else {
                 host.set_last_error(ERROR_INVALID_HANDLE);
                 return FALSE;
             };
@@ -317,7 +385,7 @@ pub unsafe extern "win64" fn GetFileSizeEx(h_file: usize, lp_file_size: *mut i64
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             };
-            let Some(file_arc) = host.handles.lock().get_file(h_file) else {
+            let Some(file_arc) = host.handles.lock().get_any_file(h_file) else {
                 host.set_last_error(ERROR_INVALID_HANDLE);
                 return FALSE;
             };

@@ -1,13 +1,76 @@
 //! OS mapping helpers and thread-safe `.pdata` runtime-function registry for [`crate::mapper`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::error::LoadError;
-use crate::mapper::{ImportResolver, MappedPeModule};
+use crate::mapper::{ImportResolver, MappedPeModule, SectionProtection};
 use crate::pe::RuntimeFunction;
+use crate::teb::StaticTlsTemplate;
+
+/// Policy controlling how [`MappedPeModule::load`] handles unresolved PE imports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnresolvedImportPolicy {
+    /// Strict default: fail PE loading on the first unresolved import.
+    #[default]
+    Error,
+    /// Opt-in diagnostic bring-up mode: log each unresolved import and bind its IAT slot to
+    /// [`unresolved_import_stub_thunk`] (`extern "win64" fn() -> usize` returning `0`) so initial
+    /// PE bring-up can report all missing imports without crashing at load time.
+    LogAndStub,
+}
+
+/// Safe `extern "win64"` diagnostic stub thunk bound to unresolved IAT slots when
+/// [`UnresolvedImportPolicy::LogAndStub`] is enabled. Returns `0` (`NULL` / `FALSE` / `S_OK`).
+pub extern "win64" fn unresolved_import_stub_thunk() -> usize {
+    0
+}
+
+/// Lightweight metadata snapshot of a live [`MappedPeModule`] registered automatically while the
+/// image is mapped and removed cleanly in [`MappedPeModule::drop`].
+#[derive(Clone, Debug)]
+pub struct MappedPeMetadata {
+    /// Mapped image base virtual address.
+    pub mapped_base: usize,
+    /// Page-aligned mapped byte length.
+    pub mapped_len: usize,
+    /// Page-aligned section protections applied to the image.
+    pub section_protections: Vec<SectionProtection>,
+    /// Parsed `.pdata` exception function entries.
+    pub exception_functions: Vec<RuntimeFunction>,
+    /// Optional `.tls` template metadata for child thread creation.
+    pub static_tls_template: Option<StaticTlsTemplate>,
+    /// Relocated absolute TLS callback addresses (pre-validated executable RVAs).
+    pub tls_callback_vas: Vec<u64>,
+    /// TLS callback RVAs inside the image.
+    pub tls_callback_rvas: Vec<u32>,
+}
+
+fn live_metadata_registry() -> &'static RwLock<FxHashMap<usize, MappedPeMetadata>> {
+    static REGISTRY: OnceLock<RwLock<FxHashMap<usize, MappedPeMetadata>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn register_live_module_metadata(meta: MappedPeMetadata) {
+    live_metadata_registry()
+        .write()
+        .insert(meta.mapped_base, meta);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn unregister_live_module_metadata(mapped_base: usize) {
+    live_metadata_registry().write().remove(&mapped_base);
+}
+
+/// Looks up the live [`MappedPeMetadata`] for a mapped PE base address, if that [`MappedPeModule`]
+/// is currently mapped in this process.
+pub fn lookup_live_module_metadata(mapped_base: usize) -> Option<MappedPeMetadata> {
+    live_metadata_registry().read().get(&mapped_base).cloned()
+}
 
 const MAX_FORWARDER_DEPTH: usize = 16;
 

@@ -7,8 +7,9 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::Arc;
 
-use vk_linux_loader::RuntimeFunction;
+use vk_linux_loader::{RuntimeFunction, SectionProtection};
 use vk_os_pal::PAGE_GRANULARITY;
 
 use crate::abi::{
@@ -34,16 +35,71 @@ pub struct RegisteredFunctionTable {
     pub guest_table_addr: usize,
     /// Image/JIT base address relative to which `RuntimeFunction` RVAs are measured.
     pub base_address: u64,
-    /// Heap-stable copy of the registered `RUNTIME_FUNCTION` entries.
-    pub entries: Box<[RuntimeFunction]>,
+    /// Arena-pinned immutable slice of `RUNTIME_FUNCTION` entries.
+    ///
+    /// Also retained inside `HleHostState::unwind_arena` until host teardown (after all guest
+    /// threads join) so concurrent [`RtlDeleteFunctionTable`] can never free an entry while
+    /// another thread dereferences a pointer returned by [`RtlLookupFunctionEntry`].
+    pub entries: Arc<[RuntimeFunction]>,
 }
 
-/// Heap-stable cache of static `.pdata` entries from mapped PE modules so
+/// Arena-pinned cache of static `.pdata` entries from mapped PE modules so
 /// [`RtlLookupFunctionEntry`] can return a valid stable `*const RuntimeFunction`.
 pub struct StaticPdataEntry {
     pub base_address: u64,
     pub mapped_len: usize,
-    pub entries: Box<[RuntimeFunction]>,
+    pub entries: Arc<[RuntimeFunction]>,
+}
+
+fn query_image_sections_mbi(
+    page_base: usize,
+    mapped_base: usize,
+    mapped_len: usize,
+    sections: &[SectionProtection],
+) -> MemoryBasicInformation {
+    const PAGE_4K: usize = 0x1000;
+    let prot_for_rva = |rva: usize| -> u32 {
+        let mut found = false;
+        let (mut r, mut w, mut x) = (false, false, false);
+        for s in sections {
+            let start = s.virtual_address as usize;
+            let end = start.saturating_add(s.mapped_len);
+            if rva >= start && rva < end {
+                found = true;
+                r |= s.read;
+                w |= s.write;
+                x |= s.execute;
+            }
+        }
+        if !found {
+            return PAGE_READONLY;
+        }
+        match (r, w, x) {
+            (_, true, true) => PAGE_EXECUTE_READWRITE,
+            (_, false, true) => PAGE_EXECUTE_READ,
+            (_, true, false) => PAGE_READWRITE,
+            (true, false, false) => PAGE_READONLY,
+            (false, false, false) => PAGE_NOACCESS,
+        }
+    };
+    let start_rva = page_base - mapped_base;
+    let protect = prot_for_rva(start_rva);
+    let mut end_rva = start_rva.saturating_add(PAGE_4K).min(mapped_len);
+    while end_rva < mapped_len && prot_for_rva(end_rva) == protect {
+        end_rva = end_rva.saturating_add(PAGE_4K).min(mapped_len);
+    }
+    MemoryBasicInformation {
+        base_address: page_base,
+        allocation_base: mapped_base,
+        allocation_protect: PAGE_EXECUTE_READ,
+        partition_id: 0,
+        _pad0: 0,
+        region_size: end_rva.saturating_sub(start_rva),
+        state: MEM_COMMIT,
+        protect,
+        mem_type: MEM_IMAGE,
+        _pad1: 0,
+    }
 }
 
 impl HleHostState {
@@ -87,48 +143,24 @@ impl HleHostState {
         if let Some(table) = self.loaded_modules.lock().as_ref()
             && let Some(module) = table.lookup_by_addr(addr)
         {
-            let prot_for_rva = |rva: usize| -> u32 {
-                let mut found = false;
-                let (mut r, mut w, mut x) = (false, false, false);
-                for s in module.section_protections() {
-                    let start = s.virtual_address as usize;
-                    let end = start.saturating_add(s.mapped_len);
-                    if rva >= start && rva < end {
-                        found = true;
-                        r |= s.read;
-                        w |= s.write;
-                        x |= s.execute;
-                    }
-                }
-                if !found {
-                    return PAGE_READONLY;
-                }
-                match (r, w, x) {
-                    (_, true, true) => PAGE_EXECUTE_READWRITE,
-                    (_, false, true) => PAGE_EXECUTE_READ,
-                    (_, true, false) => PAGE_READWRITE,
-                    (true, false, false) => PAGE_READONLY,
-                    (false, false, false) => PAGE_NOACCESS,
-                }
-            };
-            let start_rva = page_base - module.mapped_base();
-            let protect = prot_for_rva(start_rva);
-            let mut end_rva = start_rva.saturating_add(PAGE_4K).min(module.mapped_len());
-            while end_rva < module.mapped_len() && prot_for_rva(end_rva) == protect {
-                end_rva = end_rva.saturating_add(PAGE_4K).min(module.mapped_len());
-            }
-            return MemoryBasicInformation {
-                base_address: page_base,
-                allocation_base: module.mapped_base(),
-                allocation_protect: PAGE_EXECUTE_READ,
-                partition_id: 0,
-                _pad0: 0,
-                region_size: end_rva.saturating_sub(start_rva),
-                state: MEM_COMMIT,
-                protect,
-                mem_type: MEM_IMAGE,
-                _pad1: 0,
-            };
+            return query_image_sections_mbi(
+                page_base,
+                module.mapped_base(),
+                module.mapped_len(),
+                module.section_protections(),
+            );
+        }
+
+        if let Some(meta) = self.main_module_meta.lock().as_ref()
+            && addr >= meta.mapped_base
+            && addr < meta.mapped_base.saturating_add(meta.mapped_len)
+        {
+            return query_image_sections_mbi(
+                page_base,
+                meta.mapped_base,
+                meta.mapped_len,
+                &meta.section_protections,
+            );
         }
 
         MemoryBasicInformation {
@@ -169,7 +201,10 @@ pub unsafe extern "win64" fn RtlAddFunctionTable(
                 return 0;
             };
             let guest_table_addr = function_table as usize;
-            let entries: Box<[RuntimeFunction]> = slice.to_vec().into_boxed_slice();
+            let entries: Arc<[RuntimeFunction]> = Arc::from(slice);
+            // Retain an immutable clone in the append-only host unwind arena so pointers returned
+            // by concurrent `RtlLookupFunctionEntry` calls remain valid even after deletion.
+            host.unwind_arena.lock().push(Arc::clone(&entries));
             let mut tables = host.unwind_tables.lock();
             tables.retain(|t| t.guest_table_addr != guest_table_addr);
             tables.push(RegisteredFunctionTable {
@@ -223,9 +258,11 @@ pub unsafe extern "win64" fn RtlLookupFunctionEntry(
                             if rva >= rf.begin_rva && rva < rf.end_rva {
                                 // SAFETY: `checked_write` validates non-null and alignment.
                                 unsafe { checked_write(image_base, tbl.base_address) };
-                                // Return pointer to our heap-stable copy (guaranteed valid while
-                                // table remains registered).
-                                return &tbl.entries[idx] as *const RuntimeFunction;
+                                // Return pointer into the append-only `Arc<[RuntimeFunction]>`
+                                // pinned in `host.unwind_arena` (valid across concurrent deletes
+                                // until `HleHostState::drop` joins all guest threads).
+                                // SAFETY: `idx < tbl.entries.len()`.
+                                return unsafe { tbl.entries.as_ptr().add(idx) };
                             }
                         }
                     }
@@ -244,7 +281,8 @@ pub unsafe extern "win64" fn RtlLookupFunctionEntry(
                             if rva >= rf.begin_rva && rva < rf.end_rva {
                                 // SAFETY: `checked_write` validates non-null and alignment.
                                 unsafe { checked_write(image_base, tbl.base_address) };
-                                return &tbl.entries[idx] as *const RuntimeFunction;
+                                // SAFETY: `idx < tbl.entries.len()`; slice pinned in `unwind_arena`.
+                                return unsafe { tbl.entries.as_ptr().add(idx) };
                             }
                         }
                     }

@@ -36,13 +36,17 @@ pub(crate) struct QueuedItem {
 
 struct ActiveCallbackGuard<'a> {
     port: &'a PortInner,
+    _host_frame: crate::threads::HostFrameGuard,
 }
 
 impl<'a> ActiveCallbackGuard<'a> {
     fn enter(port: &'a PortInner) -> Self {
         let mut active = port.active_callbacks.lock();
         *active = active.saturating_add(1);
-        Self { port }
+        Self {
+            port,
+            _host_frame: crate::threads::enter_host_frame(),
+        }
     }
 }
 
@@ -369,6 +373,7 @@ impl TaskQueueObject {
             self.work.drain_and_wait_idle();
             self.completion.drain_and_wait_idle();
             if let Some(cb) = callback {
+                let _host_frame = crate::threads::enter_host_frame();
                 // SAFETY: All workers & in-flight callbacks have completed; guest supplied valid cb.
                 unsafe { cb(context) };
             }
@@ -395,6 +400,7 @@ impl TaskQueueObject {
                 q.work.drain_and_wait_idle();
                 q.completion.drain_and_wait_idle();
                 if let Some(cb) = callback {
+                    let _host_frame = crate::threads::enter_host_frame();
                     // SAFETY: All callbacks & workers have drained; guest supplied valid cb.
                     unsafe { cb(ctx_addr as *mut c_void) };
                 }

@@ -264,17 +264,69 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &BcPackTables) -> Resu
         .try_reserve_exact(total_records)
         .map_err(|_| BcPackError("out of memory allocating BCPack record buffer"))?;
     records.resize(total_records, 0u8);
+    decode_with_scratch_inner(bc, src, dst, tables, widths, per, blocks, block, &mut records)
+}
+
+/// Decodes a BCPack stream reusing a caller-owned `scratch` buffer to avoid per-request heap
+/// allocations on streaming worker threads.
+pub fn decode_with_scratch(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcPackTables,
+    scratch: &mut Vec<u8>,
+) -> Result<(), BcPackError> {
+    let block: usize = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(BcPackError("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(BcPackError("output length is not a positive multiple of the BC block size"));
+    }
+    let blocks = dst.len() / block;
+    let (widths, per): (&[u8], usize) = match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    };
+    let stride = widths.len() * per;
+    let total_records = blocks
+        .checked_mul(stride)
+        .ok_or(BcPackError("record buffer size overflow"))?;
+    scratch.clear();
+    scratch
+        .try_reserve(total_records)
+        .map_err(|_| BcPackError("out of memory allocating BCPack record buffer"))?;
+    scratch.resize(total_records, 0u8);
+    decode_with_scratch_inner(bc, src, dst, tables, widths, per, blocks, block, scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_with_scratch_inner(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &BcPackTables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    block: usize,
+    records: &mut [u8],
+) -> Result<(), BcPackError> {
+    let stride = widths.len() * per;
     let mut next = src.iter().copied();
-    decode_lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
+    decode_lanes(tables, widths, per, blocks, |_| next.next(), records)?;
     match bc {
-        1 => decode_plain(records, out, &tables.bc1, &BC1, |s| bc1_res(tables, s), bc1_pack),
-        3 => decode_plain(records, out, &tables.bc3, &BC3, |s| bc3_res(tables, s), bc3_pack),
-        4 => decode_plain(records, out, &tables.bc4, &BC4, |s| bc4_res(tables, s), bc4_pack),
-        5 => decode_plain(records, out, &tables.bc5, &BC5, |s| bc5_res(tables, s), bc5_pack),
-        6 => decode_bc6(records, out, &tables.bc6),
-        _ => decode_bc7(records, out, tables),
+        1 => decode_plain(records, stride, dst, block, &tables.bc1, &BC1, |s| bc1_res(tables, s), bc1_pack),
+        3 => decode_plain(records, stride, dst, block, &tables.bc3, &BC3, |s| bc3_res(tables, s), bc3_pack),
+        4 => decode_plain(records, stride, dst, block, &tables.bc4, &BC4, |s| bc4_res(tables, s), bc4_pack),
+        5 => decode_plain(records, stride, dst, block, &tables.bc5, &BC5, |s| bc5_res(tables, s), bc5_pack),
+        6 => decode_bc6(records, stride, dst, &tables.bc6),
+        _ => decode_bc7(records, stride, dst, tables),
     }
 }
 
@@ -282,6 +334,65 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &BcPackTables) -> Resu
 pub fn decode_builtin(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<(), BcPackError> {
     let tables = BcPackTables::builtin_cached()?;
     decode(bc, src, dst, tables)
+}
+
+/// Convenience wrapper decoding with the cached built-in tables and a reusable scratch buffer.
+pub fn decode_builtin_with_scratch(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> Result<(), BcPackError> {
+    let tables = BcPackTables::builtin_cached()?;
+    decode_with_scratch(bc, src, dst, tables, scratch)
+}
+
+/// Decodes multiple independent BCPack chunks in parallel across scoped worker threads.
+pub fn decode_chunks_parallel(
+    bc: u8,
+    chunks: &mut [(&[u8], &mut [u8])],
+    tables: &BcPackTables,
+) -> Result<(), BcPackError> {
+    if chunks.len() <= 1 {
+        if let Some((src, dst)) = chunks.first_mut() {
+            return decode(bc, src, dst, tables);
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+        .min(chunks.len());
+    let per_worker = chunks.len().div_ceil(workers);
+    let results: Vec<Result<(), BcPackError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in chunks.chunks_mut(per_worker) {
+            handles.push(scope.spawn(move || {
+                let mut scratch = Vec::new();
+                for (src, dst) in slice.iter_mut() {
+                    decode_with_scratch(bc, src, dst, tables, &mut scratch)?;
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Err(BcPackError("BCPack worker panicked"))))
+            .collect()
+    });
+    for r in results {
+        r?;
+    }
+    Ok(())
+}
+
+/// Convenience wrapper for [`decode_chunks_parallel`] using the cached built-in tables.
+pub fn decode_chunks_parallel_builtin(
+    bc: u8,
+    chunks: &mut [(&[u8], &mut [u8])],
+) -> Result<(), BcPackError> {
+    let tables = BcPackTables::builtin_cached()?;
+    decode_chunks_parallel(bc, chunks, tables)
 }
 
 #[derive(Clone, Copy, Default)]

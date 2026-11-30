@@ -12,152 +12,43 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use vk_linux_loader::{LoadedModuleTable, PeImageSet, StaticTlsTemplate};
-use vk_memory::{PAGE_SIZE_USIZE, SectionView};
+use vk_linux_loader::{
+    LoadedModuleTable, MappedPeMetadata, MappedPeModule, PeImageSet, RuntimeFunction,
+    StaticTlsTemplate, lookup_live_module_metadata,
+};
+use vk_memory::{
+    AddressSpace, GuestPageNumber, MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC,
+    MAP_FLAG_RESERVATION_HEAD, MAX_GUEST_VA, PAGE_SIZE_USIZE, SectionView, WritePolicy,
+};
 use vk_os_pal::{
     AudioFormat, AudioSink, HostVirtualMemory, NtSyncDriver, PAGE_GRANULARITY, PageProt,
-    SectionBacking, VirtualMemoryPal, map_section_shadow_view,
+    VirtualMemoryPal, map_section_shadow_view,
 };
 
 use crate::abi::{
     ConsoleDeviceType, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    HleError, MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, win32_prot_to_pal,
+    HleError, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, MEM_TOP_DOWN, PAGE_NOACCESS,
+    PAGE_READWRITE, win32_prot_to_pal,
 };
 use crate::dstorage::DStorageStatusArrayShared;
 use crate::dstorage_queue::QueueShared;
 use crate::gameinput_evdev::EvdevGamepadManager;
 use crate::ntdll::{RegisteredFunctionTable, StaticPdataEntry};
 use crate::pipewire_audio::PipeWireAudioSink;
+use crate::seh_unwind::VehRegistry;
 use crate::threads::GuestThreadRecord;
 use crate::vfs::SandboxedVfs;
+use crate::win32_fs_crt::HostFsExtra;
+use crate::win32_heap::HostHeapTable;
+use crate::win32_sync::HostSyncState;
 use crate::xaudio2::{XAudio2EngineShared, mix_host_xaudio2_frames};
 use crate::xgameruntime::TaskQueueTable;
 
 pub use crate::host_tables::{
-    DEFAULT_MAIN_MODULE_HANDLE, HandleEntry, HandleTable, ModuleTable, ProcLookupFn, TlsState,
-    normalize_dll_name,
+    DEFAULT_MAIN_MODULE_HANDLE, HandleEntry, HandleTable, ModuleTable, PhysicalPageEntry,
+    ProcLookupFn, TlsState, VmemRegion, XMemHeapBlock, XMemPhysicalPool, XMemSlotState,
+    XMemVirtualRegion, normalize_dll_name,
 };
-
-/// Per-64 KiB granule bookkeeping for one `VirtualAlloc` reservation/commit region.
-#[derive(Clone, Debug)]
-pub struct VmemRegion {
-    /// 64 KiB-aligned base virtual address.
-    pub base: usize,
-    /// Total mapped byte length (64 KiB multiple via `HostVirtualMemory`).
-    pub size: usize,
-    /// Initial Win32 `PAGE_*` protection recorded at allocation time.
-    pub allocation_protect: u32,
-    /// Per-64 KiB granule commit state (`true` = `MEM_COMMIT`, `false` = `MEM_RESERVE`).
-    pub granule_committed: Vec<bool>,
-    /// Per-64 KiB granule active Win32 `PAGE_*` protection.
-    pub granule_protect: Vec<u32>,
-    /// `true` when created via `commit_private`, `false` when created via `reserve_placeholder`.
-    pub is_private_commit: bool,
-}
-
-impl VmemRegion {
-    /// Converts `[addr, addr + len)` inside this region into inclusive granule indices
-    /// `start_idx..end_idx`, returning `None` on overflow or out-of-bounds.
-    pub fn granule_range(&self, addr: usize, len: usize) -> Option<(usize, usize)> {
-        if len == 0 || addr < self.base {
-            return None;
-        }
-        let req_end = addr.checked_add(len)?;
-        let reg_end = self.base.checked_add(self.size)?;
-        if req_end > reg_end {
-            return None;
-        }
-        let start_idx = (addr - self.base) / PAGE_GRANULARITY;
-        let end_off = req_end - self.base;
-        let end_idx = end_off.div_ceil(PAGE_GRANULARITY);
-        if end_idx > self.granule_committed.len() {
-            return None;
-        }
-        Some((start_idx, end_idx))
-    }
-}
-
-/// One heap allocation returned by `XMemAlloc`.
-pub struct XMemHeapBlock {
-    pub ptr: *mut u8,
-    pub layout: std::alloc::Layout,
-}
-
-// SAFETY: `XMemHeapBlock` owns a disjoint global-allocator buffer freed exclusively under lock / Drop.
-unsafe impl Send for XMemHeapBlock {}
-
-/// State of one 64 KiB slot inside an `XMemVirtualAlloc` reserved region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum XMemSlotState {
-    /// Unmapped 64 KiB placeholder (`PROT_NONE`).
-    Placeholder,
-    /// Active mapped 64 KiB view of a physical page ID.
-    Mapped { page_id: u64, prot: PageProt },
-}
-
-/// Bookkeeping for one 64 KiB-granularity `XMemVirtualAlloc` reservation.
-#[derive(Debug)]
-pub struct XMemVirtualRegion {
-    pub base_va: usize,
-    pub page_count: usize,
-    pub slots: Vec<XMemSlotState>,
-    /// Whether the placeholder has been split into individual 64 KiB sub-placeholders.
-    pub split_into_granules: bool,
-}
-
-/// 64 KiB physical page backing stored inside a `vk_os_pal::SectionBacking` (`memfd_create`).
-pub struct PhysicalPageEntry {
-    pub section: Arc<SectionBacking>,
-    pub offset: u64,
-}
-
-/// Physical 64 KiB page pool backed by `vk_os_pal::SectionBacking` (`memfd_create` on Linux).
-pub struct XMemPhysicalPool {
-    next_page_id: u64,
-    pages: FxHashMap<u64, PhysicalPageEntry>,
-    chunks: Vec<Arc<SectionBacking>>,
-    chunk_cursor: usize,
-}
-
-impl XMemPhysicalPool {
-    const CHUNK_PAGES: usize = 64; // 4 MiB per `memfd_create` chunk
-
-    fn new() -> Self {
-        Self {
-            next_page_id: 1,
-            pages: FxHashMap::default(),
-            chunks: Vec::new(),
-            chunk_cursor: Self::CHUNK_PAGES,
-        }
-    }
-
-    /// Allocates one 64 KiB physical page backed by `SectionBacking` (`memfd_create`).
-    pub fn alloc_page(&mut self, vmem: &HostVirtualMemory) -> Result<u64, vk_os_pal::PalError> {
-        if self.chunk_cursor >= Self::CHUNK_PAGES {
-            let chunk = Arc::new(vmem.create_section(Self::CHUNK_PAGES * PAGE_GRANULARITY)?);
-            self.chunks.push(chunk);
-            self.chunk_cursor = 0;
-        }
-        let section = Arc::clone(self.chunks.last().expect("chunk just pushed"));
-        let offset = (self.chunk_cursor as u64) * (PAGE_GRANULARITY as u64);
-        self.chunk_cursor += 1;
-
-        let id = self.next_page_id;
-        self.next_page_id = self.next_page_id.saturating_add(1);
-        self.pages.insert(id, PhysicalPageEntry { section, offset });
-        Ok(id)
-    }
-
-    /// Looks up a physical page entry by ID.
-    pub fn get(&self, page_id: u64) -> Option<&PhysicalPageEntry> {
-        self.pages.get(&page_id)
-    }
-
-    /// Frees a physical page ID from the pool.
-    pub fn free_page(&mut self, page_id: u64) -> bool {
-        self.pages.remove(&page_id).is_some()
-    }
-}
 
 /// Scoped native Linux x86-64 HLE host state.
 ///
@@ -172,14 +63,19 @@ pub struct HleHostState {
     pub(crate) xmem_heap: Mutex<FxHashMap<usize, XMemHeapBlock>>,
     pub(crate) xmem_virtual: Mutex<FxHashMap<usize, XMemVirtualRegion>>,
     pub(crate) xmem_phys: Mutex<XMemPhysicalPool>,
+    pub(crate) address_space: Mutex<Option<Arc<AddressSpace>>>,
+    pub(crate) next_xmem_reservation_id: AtomicU32,
     pub(crate) tls: Mutex<TlsState>,
     pub(crate) modules: Mutex<ModuleTable>,
     pub(crate) loaded_modules: Mutex<Option<Arc<LoadedModuleTable>>>,
+    pub(crate) main_module_meta: Mutex<Option<MappedPeMetadata>>,
+    pub(crate) main_module_name: Mutex<String>,
     pub(crate) static_tls_templates: Mutex<Vec<StaticTlsTemplate>>,
     pub(crate) threads: Mutex<Vec<Arc<GuestThreadRecord>>>,
     pub(crate) thread_descriptions: Mutex<FxHashMap<u32, String>>,
     pub(crate) unwind_tables: Mutex<Vec<RegisteredFunctionTable>>,
     pub(crate) static_pdata: Mutex<Vec<StaticPdataEntry>>,
+    pub(crate) unwind_arena: Mutex<Vec<Arc<[RuntimeFunction]>>>,
     pub(crate) console_device_type: AtomicU32,
     pub(crate) task_queues: Mutex<TaskQueueTable>,
     pub(crate) dstorage_files: Mutex<FxHashMap<usize, Arc<Mutex<Option<File>>>>>,
@@ -188,6 +84,10 @@ pub struct HleHostState {
     pub(crate) input: Arc<Mutex<EvdevGamepadManager>>,
     pub(crate) audio_sink: Arc<Mutex<PipeWireAudioSink>>,
     pub(crate) xaudio2_engines: Mutex<Vec<Weak<XAudio2EngineShared>>>,
+    pub(crate) heap: Mutex<HostHeapTable>,
+    pub(crate) sync: Mutex<HostSyncState>,
+    pub(crate) veh: Mutex<VehRegistry>,
+    pub(crate) fs_extra: Mutex<HostFsExtra>,
     pub(crate) vfs: Option<SandboxedVfs>,
     pub(crate) process_id: u32,
 }
@@ -218,14 +118,19 @@ impl HleHostState {
             xmem_heap: Mutex::new(FxHashMap::default()),
             xmem_virtual: Mutex::new(FxHashMap::default()),
             xmem_phys: Mutex::new(XMemPhysicalPool::new()),
+            address_space: Mutex::new(None),
+            next_xmem_reservation_id: AtomicU32::new(1),
             tls: Mutex::new(TlsState::new()),
             modules: Mutex::new(modules),
             loaded_modules: Mutex::new(None),
+            main_module_meta: Mutex::new(None),
+            main_module_name: Mutex::new(String::from("guest.exe")),
             static_tls_templates: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
             thread_descriptions: Mutex::new(FxHashMap::default()),
             unwind_tables: Mutex::new(Vec::new()),
             static_pdata: Mutex::new(Vec::new()),
+            unwind_arena: Mutex::new(Vec::new()),
             console_device_type: AtomicU32::new(ConsoleDeviceType::XboxSeriesX as u32),
             task_queues: Mutex::new(TaskQueueTable::new()),
             dstorage_files: Mutex::new(FxHashMap::default()),
@@ -236,6 +141,10 @@ impl HleHostState {
                 AudioFormat::stereo_48khz(),
             ))),
             xaudio2_engines: Mutex::new(Vec::new()),
+            heap: Mutex::new(HostHeapTable::new()),
+            sync: Mutex::new(HostSyncState::new()),
+            veh: Mutex::new(VehRegistry::new()),
+            fs_extra: Mutex::new(HostFsExtra::new()),
             vfs,
             process_id: std::process::id(),
         })
@@ -282,34 +191,83 @@ impl HleHostState {
     }
 
     /// Registers the main guest PE executable returned by `GetModuleHandleW(NULL)`.
+    ///
+    /// When `base` corresponds to a live [`MappedPeModule`], automatically populates
+    /// `static_pdata`, `static_tls_templates`, and `main_module_meta` so `RtlLookupFunctionEntry`,
+    /// `NtQueryVirtualMemory`, and `CreateThread` TLS callbacks work seamlessly for the main image.
     pub fn register_main_module(&self, name: &str, base: usize) -> usize {
-        self.modules.lock().set_main_module(name, base)
+        *self.main_module_name.lock() = name.to_string();
+        let handle = self.modules.lock().set_main_module(name, base);
+        if let Some(meta) = lookup_live_module_metadata(base) {
+            if !meta.exception_functions.is_empty() {
+                let entries: Arc<[RuntimeFunction]> = Arc::from(meta.exception_functions.as_slice());
+                self.unwind_arena.lock().push(Arc::clone(&entries));
+                let mut pdata = self.static_pdata.lock();
+                pdata.retain(|e| e.base_address != base as u64);
+                pdata.push(StaticPdataEntry {
+                    base_address: base as u64,
+                    mapped_len: meta.mapped_len,
+                    entries,
+                });
+            }
+            if let Some(ref tpl) = meta.static_tls_template {
+                let mut tpls = self.static_tls_templates.lock();
+                if tpls.is_empty() {
+                    tpls.push(tpl.clone());
+                } else {
+                    tpls[0] = tpl.clone();
+                }
+            }
+            *self.main_module_meta.lock() = Some(meta);
+        } else {
+            *self.main_module_meta.lock() = None;
+        }
+        handle
+    }
+
+    /// Registers a main [`MappedPeModule`] directly into `loaded_modules`, `static_tls_templates`,
+    /// `static_pdata`, and `modules`.
+    pub fn register_main_pe_module(&self, name: &str, module: Arc<MappedPeModule>) -> usize {
+        let base = module.mapped_base();
+        let handle = self.register_main_module(name, base);
+        let table = {
+            let mut guard = self.loaded_modules.lock();
+            Arc::clone(guard.get_or_insert_with(|| Arc::new(LoadedModuleTable::new())))
+        };
+        table.register_named(name, module);
+        handle
     }
 
     /// Registers an entire [`PeImageSet`] so child threads spawned via `CreateThread` inherit
     /// multi-DLL static TLS templates, `GetModuleHandleW` / `GetProcAddress` resolve sibling
     /// modules, and `RtlLookupFunctionEntry` / `NtQueryVirtualMemory` observe every mapped image.
     pub fn register_image_set(&self, image_set: &PeImageSet) {
+        *self.main_module_meta.lock() = None;
         *self.loaded_modules.lock() = Some(Arc::clone(image_set.module_table()));
         *self.static_tls_templates.lock() = image_set.tls_templates().to_vec();
         let mut pdata = self.static_pdata.lock();
         pdata.clear();
+        let mut arena = self.unwind_arena.lock();
         let mut mods = self.modules.lock();
         let main_base = image_set.main_module().map(|m| m.mapped_base());
         for (name, module) in image_set.modules() {
             if Some(module.mapped_base()) == main_base {
+                *self.main_module_name.lock() = name.clone();
                 mods.set_main_module(&name, module.mapped_base());
             } else {
                 mods.register(&name, Some(module.mapped_base()));
             }
             if !module.exception_functions().is_empty() {
+                let entries: Arc<[RuntimeFunction]> = Arc::from(module.exception_functions());
+                arena.push(Arc::clone(&entries));
                 pdata.push(StaticPdataEntry {
                     base_address: module.mapped_base() as u64,
                     mapped_len: module.mapped_len(),
-                    entries: module.exception_functions().to_vec().into_boxed_slice(),
+                    entries,
                 });
             }
         }
+        drop(arena);
         let table = Arc::clone(image_set.module_table());
         mods.set_proc_lookup(Arc::new(move |dll, name| {
             let hle = crate::resolver::LinuxHleResolver::new();
@@ -317,6 +275,124 @@ impl HleHostState {
                 .resolve_export_with_fallback(dll, name, Some(&hle))
                 .or_else(|| hle.resolve_export_by_name(dll, name))
         }));
+    }
+
+    /// Attaches a unified [`vk_memory::AddressSpace`] so `XMemVirtualAlloc`,
+    /// `XMemMapPhysicalPages`, `XMemUnmapPhysicalPages`, and `XMemFree` register and unmap
+    /// CPU-mapped 64 KiB physical regions coherently with GPU address tracking.
+    pub fn attach_address_space(&self, space: Arc<AddressSpace>) {
+        *self.address_space.lock() = Some(space);
+    }
+
+    /// Returns the attached [`vk_memory::AddressSpace`], if any.
+    pub fn address_space(&self) -> Option<Arc<AddressSpace>> {
+        self.address_space.lock().clone()
+    }
+
+    /// Returns `(live_pages, free_list_slots, backing_chunk_count)` for `XMemPhysicalPool`.
+    pub fn xmem_physical_pool_stats(&self) -> (usize, usize, usize) {
+        self.xmem_phys.lock().stats()
+    }
+
+    /// Configures a jailed writable overlay directory for `CreateFileW` write opens and `WriteFile`.
+    pub fn set_writable_overlay_root(&self, root_dir: impl AsRef<Path>) -> Result<(), HleError> {
+        let vfs = SandboxedVfs::new(root_dir)?;
+        self.fs_extra.lock().writable_overlay = Some(vfs);
+        Ok(())
+    }
+
+    /// Sets the command line string returned by `GetCommandLineA` and `GetCommandLineW`.
+    pub fn set_command_line(&self, cmd: &str) {
+        self.fs_extra.lock().set_command_line(cmd);
+    }
+
+    /// Returns the guest exit code recorded by `ExitProcess`, if called.
+    pub fn exit_process_code(&self) -> Option<u32> {
+        self.fs_extra.lock().exit_process_code
+    }
+
+    /// Returns bytes written by guest code to stdout (`WriteFile(STD_OUTPUT_HANDLE)` / `puts` / `fwrite`).
+    pub fn captured_stdout(&self) -> Vec<u8> {
+        self.fs_extra.lock().stdout_capture.clone()
+    }
+
+    /// Returns bytes written by guest code to stderr (`WriteFile(STD_ERROR_HANDLE)`).
+    pub fn captured_stderr(&self) -> Vec<u8> {
+        self.fs_extra.lock().stderr_capture.clone()
+    }
+
+    pub(crate) fn next_xmem_reservation_id(&self) -> u32 {
+        self.next_xmem_reservation_id
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1)
+    }
+
+    /// Synchronizes a mapped 64 KiB `XMem` physical page slot into the attached [`AddressSpace`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_xmem_map_to_address_space(
+        &self,
+        target_va: usize,
+        page_id: u64,
+        entry: &PhysicalPageEntry,
+        prot: PageProt,
+        reservation_id: u32,
+        is_head: bool,
+        write_policy: WritePolicy,
+    ) {
+        let Some(space) = self.address_space.lock().clone() else {
+            return;
+        };
+        let va_u64 = target_va as u64;
+        if va_u64 >= MAX_GUEST_VA {
+            return;
+        }
+        let Ok(page_u32) = u32::try_from(page_id) else {
+            return;
+        };
+        let gpn = GuestPageNumber(page_u32);
+        let handle = match space.lookup_guest_page(gpn) {
+            Some(h) => h,
+            None => {
+                let Ok(shadow) =
+                    map_section_shadow_view(&entry.section, entry.offset, PAGE_SIZE_USIZE)
+                else {
+                    return;
+                };
+                match space.allocate_guest_page(gpn, shadow, write_policy) {
+                    Ok(h) => h,
+                    Err(_) => return,
+                }
+            }
+        };
+        let mut flags = MAP_FLAG_IS_MEM_MAPPED;
+        if matches!(prot, PageProt::ExecuteRead | PageProt::ExecuteReadWrite) {
+            flags |= MAP_FLAG_ORIG_EXEC;
+        }
+        if is_head {
+            flags |= MAP_FLAG_RESERVATION_HEAD;
+        }
+        let _ = space.map_va(va_u64, handle, reservation_id, flags);
+    }
+
+    /// Unmaps a 64 KiB `XMem` VA slot from the attached [`AddressSpace`], if present.
+    pub(crate) fn sync_xmem_unmap_from_address_space(&self, target_va: usize) {
+        let Some(space) = self.address_space.lock().clone() else {
+            return;
+        };
+        let va_u64 = target_va as u64;
+        if va_u64 < MAX_GUEST_VA {
+            let _ = space.unmap_va(va_u64);
+        }
+    }
+
+    /// Detaches a freed physical page ID from the attached [`AddressSpace`], if present.
+    pub(crate) fn sync_xmem_free_page_in_address_space(&self, page_id: u64) {
+        let Some(space) = self.address_space.lock().clone() else {
+            return;
+        };
+        if let Ok(page_u32) = u32::try_from(page_id) {
+            let _ = space.free_guest_page(GuestPageNumber(page_u32));
+        }
     }
 
     /// Configures the reported Xbox console model (`XboxSeriesX` or `XboxSeriesS`).
@@ -397,8 +473,12 @@ impl HleHostState {
         alloc_type: u32,
         protect: u32,
     ) -> Result<usize, u32> {
-        let valid_mask = MEM_COMMIT | MEM_RESERVE;
-        if size == 0 || (alloc_type & !valid_mask) != 0 || (alloc_type & valid_mask) == 0 {
+        let action_mask = MEM_COMMIT | MEM_RESERVE;
+        let mod_mask = MEM_TOP_DOWN | MEM_LARGE_PAGES;
+        if size == 0
+            || (alloc_type & !(action_mask | mod_mask)) != 0
+            || (alloc_type & action_mask) == 0
+        {
             return Err(ERROR_INVALID_PARAMETER);
         }
         let Some(aligned_len) = align_up_64k(size) else {
@@ -544,6 +624,7 @@ impl Drop for HleHostState {
 
         let xregions: Vec<XMemVirtualRegion> =
             self.xmem_virtual.get_mut().drain().map(|(_, v)| v).collect();
+        let opt_space = self.address_space.get_mut().clone();
         for reg in xregions {
             if !reg.split_into_granules && reg.slots.iter().all(|s| *s == XMemSlotState::Placeholder)
             {
@@ -556,6 +637,12 @@ impl Drop for HleHostState {
             } else {
                 for (i, slot) in reg.slots.iter().enumerate() {
                     let va = reg.base_va + i * PAGE_GRANULARITY;
+                    if matches!(*slot, XMemSlotState::Mapped { .. })
+                        && let Some(ref space) = opt_space
+                        && (va as u64) < MAX_GUEST_VA
+                    {
+                        let _ = space.unmap_va(va as u64);
+                    }
                     // SAFETY: Each 64 KiB slot belongs exclusively to this `XMemVirtualRegion`.
                     unsafe {
                         match *slot {
@@ -568,6 +655,14 @@ impl Drop for HleHostState {
                         }
                     }
                 }
+            }
+            for id in reg.owned_pages {
+                if let Some(ref space) = opt_space
+                    && let Ok(page_u32) = u32::try_from(id)
+                {
+                    let _ = space.free_guest_page(GuestPageNumber(page_u32));
+                }
+                let _ = self.xmem_phys.get_mut().free_page(id);
             }
         }
 

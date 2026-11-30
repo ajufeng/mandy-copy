@@ -6,8 +6,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CString, c_void};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
@@ -15,16 +13,15 @@ use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex};
 use vk_d3d12x::{
-    ComClass, ComObject, E_FAIL, E_INVALIDARG, E_NOTIMPL, Guid, HResult, RawVtable, S_OK,
-    VtableSlot, com_add_ref, com_query_interface, com_release,
+    ComClass, ComObject, E_FAIL, E_INVALIDARG, Guid, HResult, RawVtable, S_OK, VtableSlot,
+    com_add_ref, com_query_interface, com_release,
 };
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard, read_ascii_z};
-use crate::bcpack;
 use crate::dstorage::{DStorageStatusArrayShared, DStorageStatusArrayXObject, RetainedFence};
 use crate::dstorage_abi::*;
+use crate::dstorage_worker::{CapturedRequest, WorkerScratch, execute_request};
 use crate::host_state::{HandleEntry, HleHostState};
-use crate::zlib_inflate::{self, ZlibError};
 
 /// Vtable type for `IDStorageQueueX` / `X1` / `X2` (14 slots).
 pub type DStorageQueueVtable = RawVtable<14>;
@@ -97,21 +94,11 @@ enum QueuedCommand {
     },
 }
 
-struct CapturedRequest {
-    options: DStorageRequestOptions,
-    dest_addr: usize,
-    dest_size: usize,
-    file: Option<Arc<Mutex<Option<File>>>>,
-    file_offset: u64,
-    source_addr: usize,
-    source_size: usize,
-    intermediate_size: usize,
-    cancellation_tag: u64,
-}
-
 struct QueueMutableState {
     staged: Vec<QueuedCommand>,
     submitted: VecDeque<QueuedCommand>,
+    in_flight_requests: usize,
+    barrier_pending: bool,
     batch_hr: HResult,
     error_record: DStorageErrorRecord,
     shutdown: bool,
@@ -125,8 +112,9 @@ pub(crate) struct QueueShared {
     counted_closed: AtomicBool,
     state: Mutex<QueueMutableState>,
     wake_cv: Condvar,
+    barrier_cv: Condvar,
     closed: AtomicBool,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl QueueShared {
@@ -135,16 +123,17 @@ impl QueueShared {
         {
             let mut st = self.state.lock();
             st.shutdown = true;
-            // Drop unsubmitted staged commands (releasing any RetainedFence references cleanly).
             st.staged.clear();
             self.wake_cv.notify_all();
+            self.barrier_cv.notify_all();
         }
-        if let Some(handle) = self.worker.lock().take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
+        let handles = std::mem::take(&mut *self.workers.lock());
+        let cur_id = thread::current().id();
+        for handle in handles {
+            if handle.thread().id() != cur_id {
+                let _ = handle.join();
+            }
         }
-        // Drain any residual submitted commands (e.g. if shutdown raced) cleanly.
         self.state.lock().submitted.clear();
         if !self.counted_closed.swap(true, Ordering::AcqRel) {
             self.live_queue_count.fetch_sub(1, Ordering::AcqRel);
@@ -170,14 +159,9 @@ impl QueueShared {
         }
     }
 
-    fn execute_command(&self, cmd: QueuedCommand) {
+    fn execute_barrier(&self, cmd: QueuedCommand) {
         match cmd {
-            QueuedCommand::Request(req) => {
-                let hr = execute_request(&req, self.desc.source_type);
-                if hr != S_OK {
-                    self.record_failure(hr, DSTORAGE_COMMAND_TYPE_REQUEST);
-                }
-            }
+            QueuedCommand::Request(_) => {}
             QueuedCommand::Status { array, index } => {
                 let hr = {
                     let mut st = self.state.lock();
@@ -201,6 +185,59 @@ impl QueueShared {
                 } else {
                     self.record_failure(E_INVALIDARG, DSTORAGE_COMMAND_TYPE_EVENT);
                 }
+            }
+        }
+    }
+
+    fn worker_loop(&self) {
+        let mut scratch = WorkerScratch::default();
+        loop {
+            let next_cmd = {
+                let mut st = self.state.lock();
+                loop {
+                    if !st.barrier_pending {
+                        match st.submitted.front() {
+                            Some(QueuedCommand::Request(_)) => {
+                                st.in_flight_requests += 1;
+                                break st.submitted.pop_front();
+                            }
+                            Some(_) => {
+                                st.barrier_pending = true;
+                                let barrier = st.submitted.pop_front();
+                                while st.in_flight_requests > 0 {
+                                    self.barrier_cv.wait(&mut st);
+                                }
+                                break barrier;
+                            }
+                            None => {}
+                        }
+                    }
+                    if st.shutdown && st.submitted.is_empty() {
+                        break None;
+                    }
+                    self.wake_cv.wait(&mut st);
+                }
+            };
+            match next_cmd {
+                Some(QueuedCommand::Request(req)) => {
+                    let hr = execute_request(&req, self.desc.source_type, &mut scratch);
+                    scratch.trim_oversized();
+                    if hr != S_OK {
+                        self.record_failure(hr, DSTORAGE_COMMAND_TYPE_REQUEST);
+                    }
+                    let mut st = self.state.lock();
+                    st.in_flight_requests -= 1;
+                    if st.in_flight_requests == 0 {
+                        self.barrier_cv.notify_all();
+                    }
+                }
+                Some(barrier) => {
+                    self.execute_barrier(barrier);
+                    let mut st = self.state.lock();
+                    st.barrier_pending = false;
+                    self.wake_cv.notify_all();
+                }
+                None => break,
             }
         }
     }
@@ -233,51 +270,41 @@ impl DStorageQueueInner {
             state: Mutex::new(QueueMutableState {
                 staged: Vec::new(),
                 submitted: VecDeque::new(),
+                in_flight_requests: 0,
+                barrier_pending: false,
                 batch_hr: S_OK,
                 error_record: DStorageErrorRecord::default(),
                 shutdown: false,
             }),
             wake_cv: Condvar::new(),
+            barrier_cv: Condvar::new(),
             closed: AtomicBool::new(false),
-            worker: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
         });
 
-        let worker_shared = Arc::clone(&shared);
-        let handle = match thread::Builder::new()
-            .name("leonida-dstorage-worker".to_string())
-            .spawn(move || {
-                loop {
-                    let cmd = {
-                        let mut st = worker_shared.state.lock();
-                        loop {
-                            if let Some(c) = st.submitted.pop_front() {
-                                break Some(c);
-                            }
-                            if st.shutdown {
-                                break None;
-                            }
-                            worker_shared.wake_cv.wait(&mut st);
-                        }
-                    };
-                    match cmd {
-                        Some(c) => worker_shared.execute_command(c),
-                        None => break,
+        let pool_size = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        let mut handles = Vec::with_capacity(pool_size);
+        for idx in 0..pool_size {
+            let worker_shared = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name(format!("leonida-dstorage-w{idx}"))
+                .spawn(move || worker_shared.worker_loop())
+            {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    *shared.workers.lock() = handles;
+                    shared.shutdown_and_join();
+                    if error_event_handle != 0 {
+                        let _ = host.handles.lock().remove(error_event_handle);
                     }
+                    return Err(E_FAIL);
                 }
-            }) {
-            Ok(h) => h,
-            Err(_) => {
-                if !shared.counted_closed.swap(true, Ordering::AcqRel) {
-                    live_queue_count.fetch_sub(1, Ordering::AcqRel);
-                }
-                if error_event_handle != 0 {
-                    let _ = host.handles.lock().remove(error_event_handle);
-                }
-                return Err(E_FAIL);
             }
-        };
+        }
 
-        *shared.worker.lock() = Some(handle);
+        *shared.workers.lock() = handles;
         {
             let mut list = host.dstorage_queues.lock();
             list.retain(|w| w.strong_count() > 0);
@@ -306,128 +333,6 @@ impl ComClass for DStorageQueueInner {
         IID_IDSTORAGE_QUEUE_X1,
         IID_IDSTORAGE_QUEUE_X2,
     ];
-}
-
-fn execute_request(req: &CapturedRequest, queue_source_type: u64) -> HResult {
-    if (req.options.as_u64 & DSTORAGE_OPT_RESERVED_MASK) != 0 {
-        return E_DSTORAGE_RESERVED_FIELDS;
-    }
-    if (req.options.as_u64 & (DSTORAGE_OPT_DEST_PAGES | DSTORAGE_OPT_SOURCE_PAGES)) != 0 {
-        return E_NOTIMPL;
-    }
-    if (req.options.as_u64 & DSTORAGE_OPT_SWIZZLE_MASK) != 0 {
-        return E_DSTORAGE_INVALID_SWIZZLE_MODE;
-    }
-    if req.options.source_type() != queue_source_type {
-        return E_DSTORAGE_INVALID_SOURCE_TYPE;
-    }
-    if req.dest_addr == 0 || req.dest_size == 0 {
-        return E_DSTORAGE_INVALID_DESTINATION_SIZE;
-    }
-    if (req.source_size as u64).saturating_add(req.dest_size as u64) > DSTORAGE_MAX_REQUEST_SIZE {
-        return E_DSTORAGE_REQUEST_TOO_LARGE;
-    }
-
-    let bc_mode = req.options.bcpack_mode();
-    if bc_mode != DSTORAGE_BCPACK_MODE_NONE
-        && !matches!(
-            bc_mode,
-            DSTORAGE_BCPACK_MODE_BC1
-                | DSTORAGE_BCPACK_MODE_BC3
-                | DSTORAGE_BCPACK_MODE_BC4
-                | DSTORAGE_BCPACK_MODE_BC5
-                | DSTORAGE_BCPACK_MODE_BC6H
-                | DSTORAGE_BCPACK_MODE_BC7
-        )
-    {
-        return E_DSTORAGE_INVALID_BCPACK_MODE;
-    }
-
-    let mut src_buf = vec![0u8; req.source_size];
-    if queue_source_type == DSTORAGE_REQUEST_SOURCE_FILE {
-        let Some(ref file_arc) = req.file else {
-            return E_DSTORAGE_INVALID_FILE_HANDLE;
-        };
-        let mut guard = file_arc.lock();
-        let Some(file) = guard.as_mut() else {
-            return E_DSTORAGE_FILE_NOT_OPEN;
-        };
-        let Ok(meta) = file.metadata() else {
-            return E_DSTORAGE_FILE_NOT_OPEN;
-        };
-        let Some(end_off) = req.file_offset.checked_add(req.source_size as u64) else {
-            return E_DSTORAGE_INVALID_FILE_OFFSET;
-        };
-        if end_off > meta.len() {
-            return E_DSTORAGE_END_OF_FILE;
-        }
-        if file.seek(SeekFrom::Start(req.file_offset)).is_err() {
-            return E_DSTORAGE_INVALID_FILE_OFFSET;
-        }
-        if file.read_exact(&mut src_buf).is_err() {
-            return E_DSTORAGE_END_OF_FILE;
-        }
-    } else {
-        if req.source_addr == 0 {
-            return E_INVALIDARG;
-        }
-        // SAFETY: Caller supplied readable guest source buffer `[source_addr, source_addr + source_size)`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                req.source_addr as *const u8,
-                src_buf.as_mut_ptr(),
-                req.source_size,
-            );
-        }
-    }
-
-    // SAFETY: Caller supplied writable guest destination buffer `[dest_addr, dest_addr + dest_size)`.
-    let dst = unsafe { std::slice::from_raw_parts_mut(req.dest_addr as *mut u8, req.dest_size) };
-    let use_zlib = req.options.zlib();
-    let use_bc = bc_mode != DSTORAGE_BCPACK_MODE_NONE;
-
-    match (use_zlib, use_bc) {
-        (false, false) => {
-            if req.source_size != req.dest_size {
-                return E_DSTORAGE_INVALID_DESTINATION_SIZE;
-            }
-            dst.copy_from_slice(&src_buf);
-            S_OK
-        }
-        (true, false) => match zlib_inflate::zlib_decompress(&src_buf, dst) {
-            Ok(_) => S_OK,
-            Err(ZlibError::BadHeader) => E_DSTORAGE_ZLIB_BAD_HEADER,
-            Err(ZlibError::BadData) => E_DSTORAGE_ZLIB_BAD_DATA,
-            Err(ZlibError::ParityFail) => E_DSTORAGE_ZLIB_PARITY_FAIL,
-            Err(ZlibError::OutputTooSmall) => E_DSTORAGE_INVALID_DESTINATION_SIZE,
-        },
-        (false, true) => match bcpack::decode_builtin(bc_mode as u8, &src_buf, dst) {
-            Ok(()) => S_OK,
-            Err(_) => E_DSTORAGE_DECOMPRESSION_ERROR,
-        },
-        (true, true) => {
-            let inter_len = if req.intermediate_size != 0 {
-                req.intermediate_size
-            } else {
-                req.dest_size
-            };
-            if inter_len == 0 || (inter_len as u64) > DSTORAGE_MAX_REQUEST_SIZE {
-                return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
-            }
-            let mut inter = vec![0u8; inter_len];
-            let inflated = match zlib_inflate::zlib_decompress(&src_buf, &mut inter) {
-                Ok(n) => n,
-                Err(ZlibError::BadHeader) => return E_DSTORAGE_ZLIB_BAD_HEADER,
-                Err(ZlibError::BadData) => return E_DSTORAGE_ZLIB_BAD_DATA,
-                Err(ZlibError::ParityFail) => return E_DSTORAGE_ZLIB_PARITY_FAIL,
-                Err(ZlibError::OutputTooSmall) => return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE,
-            };
-            match bcpack::decode_builtin(bc_mode as u8, &inter[..inflated], dst) {
-                Ok(()) => S_OK,
-                Err(_) => E_DSTORAGE_DECOMPRESSION_ERROR,
-            }
-        }
-    }
 }
 
 unsafe extern "win64" fn queue_enqueue_request(

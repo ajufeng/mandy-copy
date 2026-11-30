@@ -1,7 +1,21 @@
 //! BC1, BC3, BC4, BC5, BC6H, and BC7 block reconstruction & bitstream packing for
 //! [`crate::bcpack`] (100% safe Rust, zero `unsafe`).
 
+use std::thread;
+
 use crate::bcpack::{Bc6Ep, Bc6Ix, Bc7Ep, Bc7Ix, BcPackError, BcPackTables, HISTORY, Plain};
+
+/// Minimum block count above which bit-packing fans out across parallel worker chunks.
+const PARALLEL_PACK_THRESHOLD: usize = 512;
+
+fn parallel_worker_count(blocks: usize) -> usize {
+    if blocks < PARALLEL_PACK_THRESHOLD {
+        return 1;
+    }
+    thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+}
 
 fn references(s: &[u8], paired: bool) -> (usize, usize) {
     let interleave = |a: u8, b: u8| {
@@ -51,17 +65,45 @@ pub(crate) const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 pub(crate) const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 pub(crate) const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
-pub(crate) fn decode_plain<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_plain(
+    records: &[u8],
+    stride: usize,
+    out: &mut [u8],
+    block_bytes: usize,
     dict: &[Plain],
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), BcPackError> {
+    let blocks = out.len() / block_bytes;
+    let workers = parallel_worker_count(blocks);
     let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    if workers <= 1 {
+        for (i, (s, block)) in records
+            .chunks_exact(stride)
+            .zip(out.chunks_exact_mut(block_bytes))
+            .enumerate()
+        {
+            let (ep_ref, ix_ref) = references(s, w.paired);
+            let ep_r = &pick(i, ep_ref, &history, dict, &zero).ep;
+            let ix_r = &pick(i, ix_ref, &history, dict, &zero).ix;
+            let mut v = residual(s);
+            for ((v, r), bits) in v.ep.iter_mut().zip(ep_r).zip(w.ep) {
+                *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+            }
+            for ((v, r), bits) in v.ix.iter_mut().zip(ix_r).zip(w.ix) {
+                *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+            }
+            history[i % HISTORY] = v;
+            pack(&v, block);
+        }
+        return Ok(());
+    }
+
+    let mut resolved = Vec::with_capacity(blocks);
+    for (i, s) in records.chunks_exact(stride).take(blocks).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
         let ep_r = &pick(i, ep_ref, &history, dict, &zero).ep;
         let ix_r = &pick(i, ix_ref, &history, dict, &zero).ix;
@@ -73,8 +115,22 @@ pub(crate) fn decode_plain<'a>(
             *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
         }
         history[i % HISTORY] = v;
-        pack(&v, block);
+        resolved.push(v);
     }
+
+    let chunk_blocks = blocks.div_ceil(workers);
+    thread::scope(|scope| {
+        for (res_chunk, out_chunk) in resolved
+            .chunks(chunk_blocks)
+            .zip(out.chunks_mut(chunk_blocks * block_bytes))
+        {
+            scope.spawn(move || {
+                for (v, blk) in res_chunk.iter().zip(out_chunk.chunks_exact_mut(block_bytes)) {
+                    pack(v, blk);
+                }
+            });
+        }
+    });
     Ok(())
 }
 
@@ -228,14 +284,23 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
-pub(crate) fn decode_bc7<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+pub(crate) fn decode_bc7(
+    records: &[u8],
+    stride: usize,
+    out: &mut [u8],
     t: &BcPackTables,
 ) -> Result<(), BcPackError> {
+    let blocks = out.len() / 16;
+    let workers = parallel_worker_count(blocks);
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    let mut resolved = if workers > 1 {
+        Vec::with_capacity(blocks)
+    } else {
+        Vec::new()
+    };
+    let mut out_iter = out.as_chunks_mut::<16>().0.iter_mut();
+    for (i, s) in records.chunks_exact(stride).take(blocks).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -282,7 +347,30 @@ pub(crate) fn decode_bc7<'a>(
             }
         }
         history[i % HISTORY] = (ep, ix);
-        bc7_pack(&ep, &ix, prec, block);
+        if workers <= 1 {
+            if let Some(block) = out_iter.next() {
+                bc7_pack(&ep, &ix, prec, block);
+            }
+        } else {
+            resolved.push((ep, ix, prec));
+        }
+    }
+    if workers > 1 {
+        let chunk_blocks = blocks.div_ceil(workers);
+        thread::scope(|scope| {
+            for (res_chunk, out_chunk) in resolved
+                .chunks(chunk_blocks)
+                .zip(out.chunks_mut(chunk_blocks * 16))
+            {
+                scope.spawn(move || {
+                    for ((ep, ix, prec), blk) in
+                        res_chunk.iter().zip(out_chunk.as_chunks_mut::<16>().0.iter_mut())
+                    {
+                        bc7_pack(ep, ix, *prec, blk);
+                    }
+                });
+            }
+        });
     }
     Ok(())
 }
@@ -375,11 +463,41 @@ const BC6_LAYOUT: [&[Run]; 15] = [
 
 fn bc6_index_bits(mode: u8) -> u8 { match mode { 1..=10 => 3, 11..=14 => 4, _ => 0 } }
 
-pub(crate) fn decode_bc6<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+fn bc6_pack(ep: &Bc6Ep, ix: &Bc6Ix, mode: u8, part: u8, out: &mut [u8]) {
+    let two = mode < 11;
+    let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+    let bits = bc6_index_bits(mode);
+    let field = |k: usize, c: usize| {
+        let sh = if k == 0 { shift[0] } else { shift[1 + c] };
+        u64::from((ep.e[k][c] ^ 0x8000) >> sh)
+    };
+    let mut w = Bits::default();
+    let (code, n) = BC6_CODE[usize::from(mode)];
+    w.put(code, n);
+    for run in BC6_LAYOUT[usize::from(mode)] {
+        if run.ch == 3 {
+            w.put(part.into(), 5);
+        } else {
+            w.put(field(run.ep.into(), run.ch.into()) >> run.first, run.len.into());
+        }
+    }
+    let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
+    for (p, &v) in ix.ix.iter().enumerate() {
+        let short = p == 0 || p == usize::from(anchor);
+        let v = (v as u16).wrapping_add(1 << (bits - 1));
+        w.put(v.into(), u32::from(bits) - u32::from(short));
+    }
+    out.copy_from_slice(&w.v.to_le_bytes());
+}
+
+pub(crate) fn decode_bc6(
+    records: &[u8],
+    stride: usize,
+    out: &mut [u8],
     dict: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), BcPackError> {
+    let blocks = out.len() / 16;
+    let workers = parallel_worker_count(blocks);
     let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (Bc6Ep::default(), Bc6Ix { mode: 11, ..Default::default() });
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
@@ -388,7 +506,13 @@ pub(crate) fn decode_bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    let mut resolved = if workers > 1 {
+        Vec::with_capacity(blocks)
+    } else {
+        Vec::new()
+    };
+    let mut out_iter = out.as_chunks_mut::<16>().0.iter_mut();
+    for (i, s) in records.chunks_exact(stride).take(blocks).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) { return Err(BcPackError("BC6H mode out of range")); }
@@ -426,28 +550,31 @@ pub(crate) fn decode_bc6<'a>(
             }
         }
         history[i % HISTORY] = (ep, ix);
-        let field = |k: usize, c: usize| {
-            let sh = if k == 0 { shift[0] } else { shift[1 + c] };
-            u64::from((ep.e[k][c] ^ 0x8000) >> sh)
-        };
-        let mut w = Bits::default();
-        let (code, n) = BC6_CODE[usize::from(mode)];
-        w.put(code, n);
         let part = s[31] & 31;
-        for run in BC6_LAYOUT[usize::from(mode)] {
-            if run.ch == 3 {
-                w.put(part.into(), 5);
-            } else {
-                w.put(field(run.ep.into(), run.ch.into()) >> run.first, run.len.into());
+        if workers <= 1 {
+            if let Some(block) = out_iter.next() {
+                bc6_pack(&ep, &ix, mode, part, block);
             }
+        } else {
+            resolved.push((ep, ix, mode, part));
         }
-        let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-        for (p, &v) in ix.ix.iter().enumerate() {
-            let short = p == 0 || p == usize::from(anchor);
-            let v = (v as u16).wrapping_add(1 << (bits - 1));
-            w.put(v.into(), u32::from(bits) - u32::from(short));
-        }
-        block.copy_from_slice(&w.v.to_le_bytes());
+    }
+    if workers > 1 {
+        let chunk_blocks = blocks.div_ceil(workers);
+        thread::scope(|scope| {
+            for (res_chunk, out_chunk) in resolved
+                .chunks(chunk_blocks)
+                .zip(out.chunks_mut(chunk_blocks * 16))
+            {
+                scope.spawn(move || {
+                    for ((ep, ix, mode, part), blk) in
+                        res_chunk.iter().zip(out_chunk.as_chunks_mut::<16>().0.iter_mut())
+                    {
+                        bc6_pack(ep, ix, *mode, *part, blk);
+                    }
+                });
+            }
+        });
     }
     Ok(())
 }

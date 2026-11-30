@@ -1,9 +1,14 @@
 //! [`LinuxHleResolver`] implementing [`vk_linux_loader::ImportResolver`] to bind PE32+
 //! imports (`kernelbase`, `kernel32`, `ntdll`, `xmem`, `d3d12_x`, `dstorage`, `dstorage_xs`,
-//! `xgameruntime`, `xboxbvhbuilder`) directly to native `extern "win64"` Rust shims.
+//! `xgameruntime`, `xboxbvhbuilder`, `xinput*`, `gameinput`, `xaudio2*`, `ucrtbase`,
+//! `api-ms-win-crt-*`, `vcruntime140`, `bcrypt`, offline `ws2_32` / `winhttp`) directly to native
+//! `extern "win64"` Rust shims, with optional [`UnresolvedImportPolicy::LogAndStub`] bring-up mode.
 
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use vk_linux_loader::ImportResolver;
+use vk_linux_loader::{ImportResolver, UnresolvedImportPolicy, unresolved_import_stub_thunk};
 
 use crate::d3d12_bridge;
 use crate::dstorage;
@@ -11,7 +16,12 @@ use crate::gameinput_evdev;
 use crate::host_state::normalize_dll_name;
 use crate::kernelbase;
 use crate::ntdll;
+use crate::seh_unwind;
 use crate::threads;
+use crate::win32_crt;
+use crate::win32_fs_crt;
+use crate::win32_heap;
+use crate::win32_sync;
 use crate::xaudio2;
 use crate::xgameruntime;
 use crate::xmem;
@@ -23,16 +33,29 @@ pub use crate::xgameruntime::XGameRuntimeInitialize as xgame_runtime_initialize;
 /// `xgameruntime!XGameRuntimeUninitialize` (`extern "win64"`).
 pub use crate::xgameruntime::XGameRuntimeUninitialize as xgame_runtime_uninitialize;
 
-/// Native Linux x86-64 PE import resolver binding Win32/Xbox DLLs to `extern "win64"` HLE shims.
+/// Native Linux x86-64 PE import resolver binding Win32/Xbox/UCRT DLLs to `extern "win64"` shims.
 #[derive(Default)]
 pub struct LinuxHleResolver {
     overrides: FxHashMap<(String, String), usize>,
+    unresolved_policy: UnresolvedImportPolicy,
+    unresolved_log: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl LinuxHleResolver {
-    /// Creates a new [`LinuxHleResolver`] with all built-in `extern "win64"` HLE shims.
+    /// Creates a new [`LinuxHleResolver`] with strict default [`UnresolvedImportPolicy::Error`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures how unresolved imports are handled (`Error` strict default vs `LogAndStub`).
+    pub fn with_unresolved_policy(mut self, policy: UnresolvedImportPolicy) -> Self {
+        self.unresolved_policy = policy;
+        self
+    }
+
+    /// Returns all `(dll, symbol)` pairs bound to diagnostic stub thunks under `LogAndStub` mode.
+    pub fn unresolved_imports(&self) -> Vec<(String, String)> {
+        self.unresolved_log.lock().clone()
     }
 
     /// Registers a custom `extern "win64"` override for `(dll, symbol)`.
@@ -50,33 +73,50 @@ impl LinuxHleResolver {
             return Some(addr);
         }
 
-        match norm_dll.as_str() {
-            "kernelbase"
-            | "kernel32"
-            | "api-ms-win-core-synch-l1-2-0"
-            | "api-ms-win-core-synch-l1-1-0"
-            | "api-ms-win-core-memory-l1-1-0"
-            | "api-ms-win-core-profile-l1-1-0"
-            | "api-ms-win-core-processthreads-l1-1-0"
-            | "api-ms-win-core-processthreads-l1-1-1"
-            | "api-ms-win-core-file-l1-1-0"
-            | "api-ms-win-core-handle-l1-1-0"
-            | "api-ms-win-core-libraryloader-l1-2-0"
-            | "api-ms-win-core-libraryloader-l1-1-0"
-            | "api-ms-win-core-errorhandling-l1-1-0"
-            | "api-ms-win-core-sysinfo-l1-1-0"
-            | "api-ms-win-core-sysinfo-l1-2-0" => resolve_kernelbase(name),
-            "ntdll" => resolve_ntdll(name),
-            "xmem" => resolve_xmem(name),
-            "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
-            "dstorage" | "dstorage_xs" => resolve_dstorage(name),
-            "xgameruntime" => resolve_xgameruntime(name),
-            "xboxbvhbuilder" => resolve_bvh_builder(name),
-            "xinput1_4" | "xinput9_1_0" | "xinput1_3" => resolve_xinput(name),
-            "gameinput" => resolve_gameinput(name),
-            "xaudio2_9" | "xaudio2_9redist" => resolve_xaudio2(name),
-            _ => None,
+        let found = if norm_dll == "kernelbase"
+            || norm_dll == "kernel32"
+            || norm_dll.starts_with("api-ms-win-core-")
+        {
+            resolve_kernelbase(name)
+        } else if norm_dll == "ucrtbase"
+            || norm_dll == "vcruntime140"
+            || norm_dll == "vcruntime140_1"
+            || norm_dll.starts_with("api-ms-win-crt-")
+        {
+            resolve_crt(name)
+        } else {
+            match norm_dll.as_str() {
+                "ntdll" => resolve_ntdll(name),
+                "xmem" => resolve_xmem(name),
+                "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
+                "dstorage" | "dstorage_xs" => resolve_dstorage(name),
+                "xgameruntime" => resolve_xgameruntime(name),
+                "xboxbvhbuilder" => resolve_bvh_builder(name),
+                "xinput1_4" | "xinput9_1_0" | "xinput1_3" => resolve_xinput(name),
+                "gameinput" => resolve_gameinput(name),
+                "xaudio2_9" | "xaudio2_9redist" => resolve_xaudio2(name),
+                "bcrypt" | "bcryptprimitives" => resolve_bcrypt(name),
+                "ws2_32" => resolve_ws2_32(name),
+                "winhttp" => resolve_winhttp(name),
+                _ => None,
+            }
+        };
+
+        if found.is_some() {
+            return found;
         }
+        if self.unresolved_policy == UnresolvedImportPolicy::LogAndStub {
+            tracing::warn!(
+                dll = %dll,
+                symbol = %name,
+                "LinuxHleResolver binding unresolved import to diagnostic stub thunk"
+            );
+            self.unresolved_log
+                .lock()
+                .push((dll.to_string(), name.to_string()));
+            return Some(unresolved_import_stub_thunk as *const () as usize);
+        }
+        None
     }
 }
 
@@ -87,7 +127,7 @@ impl ImportResolver for LinuxHleResolver {
 
     fn resolve_by_ordinal(&self, dll: &str, ordinal: u16) -> Option<usize> {
         let norm_dll = normalize_dll_name(dll);
-        match (norm_dll.as_str(), ordinal) {
+        let found = match (norm_dll.as_str(), ordinal) {
             ("gameinput", 1) => Some(gameinput_evdev::GameInputCreate as *const () as usize),
             ("xaudio2_9" | "xaudio2_9redist", 1) => {
                 Some(xaudio2::XAudio2Create as *const () as usize)
@@ -102,16 +142,40 @@ impl ImportResolver for LinuxHleResolver {
                 Some(gameinput_evdev::XInputGetCapabilities as *const () as usize)
             }
             _ => None,
+        };
+        if found.is_some() {
+            return found;
         }
+        if self.unresolved_policy == UnresolvedImportPolicy::LogAndStub {
+            let sym = format!("#{ordinal}");
+            tracing::warn!(
+                dll = %dll,
+                symbol = %sym,
+                "LinuxHleResolver binding unresolved ordinal import to diagnostic stub thunk"
+            );
+            self.unresolved_log.lock().push((dll.to_string(), sym));
+            return Some(unresolved_import_stub_thunk as *const () as usize);
+        }
+        None
     }
 }
 
 fn resolve_kernelbase(name: &str) -> Option<usize> {
     let addr = match name {
+        // Virtual memory
         "VirtualAlloc" => kernelbase::VirtualAlloc as *const () as usize,
         "VirtualFree" => kernelbase::VirtualFree as *const () as usize,
         "VirtualProtect" => kernelbase::VirtualProtect as *const () as usize,
         "VirtualQuery" => kernelbase::VirtualQuery as *const () as usize,
+        // Heap
+        "GetProcessHeap" => win32_heap::GetProcessHeap as *const () as usize,
+        "HeapCreate" => win32_heap::HeapCreate as *const () as usize,
+        "HeapDestroy" => win32_heap::HeapDestroy as *const () as usize,
+        "HeapAlloc" => win32_heap::HeapAlloc as *const () as usize,
+        "HeapReAlloc" => win32_heap::HeapReAlloc as *const () as usize,
+        "HeapFree" => win32_heap::HeapFree as *const () as usize,
+        "HeapSize" => win32_heap::HeapSize as *const () as usize,
+        // Events, WaitOnAddress, SRWLock, CriticalSection, ConditionVariable
         "CreateEventW" => kernelbase::CreateEventW as *const () as usize,
         "SetEvent" => kernelbase::SetEvent as *const () as usize,
         "ResetEvent" => kernelbase::ResetEvent as *const () as usize,
@@ -123,7 +187,30 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "WakeByAddressAll" => kernelbase::WakeByAddressAll as *const () as usize,
         "InitializeSRWLock" => kernelbase::InitializeSRWLock as *const () as usize,
         "AcquireSRWLockExclusive" => kernelbase::AcquireSRWLockExclusive as *const () as usize,
+        "TryAcquireSRWLockExclusive" => win32_sync::TryAcquireSRWLockExclusive as *const () as usize,
         "ReleaseSRWLockExclusive" => kernelbase::ReleaseSRWLockExclusive as *const () as usize,
+        "AcquireSRWLockShared" => win32_sync::AcquireSRWLockShared as *const () as usize,
+        "TryAcquireSRWLockShared" => win32_sync::TryAcquireSRWLockShared as *const () as usize,
+        "ReleaseSRWLockShared" => win32_sync::ReleaseSRWLockShared as *const () as usize,
+        "InitializeCriticalSection" => win32_sync::InitializeCriticalSection as *const () as usize,
+        "InitializeCriticalSectionAndSpinCount" => {
+            win32_sync::InitializeCriticalSectionAndSpinCount as *const () as usize
+        }
+        "InitializeCriticalSectionEx" => {
+            win32_sync::InitializeCriticalSectionEx as *const () as usize
+        }
+        "EnterCriticalSection" => win32_sync::EnterCriticalSection as *const () as usize,
+        "TryEnterCriticalSection" => win32_sync::TryEnterCriticalSection as *const () as usize,
+        "LeaveCriticalSection" => win32_sync::LeaveCriticalSection as *const () as usize,
+        "DeleteCriticalSection" => win32_sync::DeleteCriticalSection as *const () as usize,
+        "InitializeConditionVariable" => {
+            win32_sync::InitializeConditionVariable as *const () as usize
+        }
+        "SleepConditionVariableCS" => win32_sync::SleepConditionVariableCS as *const () as usize,
+        "SleepConditionVariableSRW" => win32_sync::SleepConditionVariableSRW as *const () as usize,
+        "WakeConditionVariable" => win32_sync::WakeConditionVariable as *const () as usize,
+        "WakeAllConditionVariable" => win32_sync::WakeAllConditionVariable as *const () as usize,
+        // Time, IDs, TLS, FLS, Errors, Sleep
         "QueryPerformanceCounter" => kernelbase::QueryPerformanceCounter as *const () as usize,
         "QueryPerformanceFrequency" => kernelbase::QueryPerformanceFrequency as *const () as usize,
         "GetCurrentThreadId" => kernelbase::GetCurrentThreadId as *const () as usize,
@@ -132,13 +219,40 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "TlsGetValue" => kernelbase::TlsGetValue as *const () as usize,
         "TlsSetValue" => kernelbase::TlsSetValue as *const () as usize,
         "TlsFree" => kernelbase::TlsFree as *const () as usize,
+        "FlsAlloc" => win32_sync::FlsAlloc as *const () as usize,
+        "FlsGetValue" => win32_sync::FlsGetValue as *const () as usize,
+        "FlsSetValue" => win32_sync::FlsSetValue as *const () as usize,
+        "FlsFree" => win32_sync::FlsFree as *const () as usize,
+        "Sleep" => win32_sync::Sleep as *const () as usize,
+        "SleepEx" => win32_sync::SleepEx as *const () as usize,
+        "SwitchToThread" => win32_sync::SwitchToThread as *const () as usize,
         "GetLastError" => kernelbase::GetLastError as *const () as usize,
         "SetLastError" => kernelbase::SetLastError as *const () as usize,
+        // Modules, Process Startup, File I/O, Encoding
         "GetModuleHandleW" => kernelbase::GetModuleHandleW as *const () as usize,
         "GetProcAddress" => kernelbase::GetProcAddress as *const () as usize,
+        "GetStartupInfoW" => win32_fs_crt::GetStartupInfoW as *const () as usize,
+        "GetCommandLineA" => win32_fs_crt::GetCommandLineA as *const () as usize,
+        "GetCommandLineW" => win32_fs_crt::GetCommandLineW as *const () as usize,
+        "GetEnvironmentStringsW" => win32_fs_crt::GetEnvironmentStringsW as *const () as usize,
+        "FreeEnvironmentStringsW" => win32_fs_crt::FreeEnvironmentStringsW as *const () as usize,
+        "GetModuleFileNameA" => win32_fs_crt::GetModuleFileNameA as *const () as usize,
+        "GetModuleFileNameW" => win32_fs_crt::GetModuleFileNameW as *const () as usize,
+        "GetStdHandle" => win32_fs_crt::GetStdHandle as *const () as usize,
+        "ExitProcess" => win32_fs_crt::ExitProcess as *const () as usize,
         "CreateFileW" => kernelbase::CreateFileW as *const () as usize,
         "ReadFile" => kernelbase::ReadFile as *const () as usize,
+        "WriteFile" => win32_fs_crt::WriteFile as *const () as usize,
+        "SetFilePointerEx" => win32_fs_crt::SetFilePointerEx as *const () as usize,
         "GetFileSizeEx" => kernelbase::GetFileSizeEx as *const () as usize,
+        "GetFileAttributesW" => win32_fs_crt::GetFileAttributesW as *const () as usize,
+        "GetFileAttributesExW" => win32_fs_crt::GetFileAttributesExW as *const () as usize,
+        "FindFirstFileW" => win32_fs_crt::FindFirstFileW as *const () as usize,
+        "FindNextFileW" => win32_fs_crt::FindNextFileW as *const () as usize,
+        "FindClose" => win32_fs_crt::FindClose as *const () as usize,
+        "MultiByteToWideChar" => win32_fs_crt::MultiByteToWideChar as *const () as usize,
+        "WideCharToMultiByte" => win32_fs_crt::WideCharToMultiByte as *const () as usize,
+        // Threads
         "CreateThread" => threads::CreateThread as *const () as usize,
         "ExitThread" => threads::ExitThread as *const () as usize,
         "GetExitCodeThread" => threads::GetExitCodeThread as *const () as usize,
@@ -146,11 +260,22 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "SuspendThread" => threads::SuspendThread as *const () as usize,
         "GetCurrentThread" => threads::GetCurrentThread as *const () as usize,
         "SetThreadDescription" => threads::SetThreadDescription as *const () as usize,
+        // System & SEH / VEH
         "GetSystemInfo" => ntdll::GetSystemInfo as *const () as usize,
         "GlobalMemoryStatusEx" => ntdll::GlobalMemoryStatusEx as *const () as usize,
         "RtlAddFunctionTable" => ntdll::RtlAddFunctionTable as *const () as usize,
         "RtlDeleteFunctionTable" => ntdll::RtlDeleteFunctionTable as *const () as usize,
         "RtlLookupFunctionEntry" => ntdll::RtlLookupFunctionEntry as *const () as usize,
+        "AddVectoredExceptionHandler" => {
+            seh_unwind::AddVectoredExceptionHandler as *const () as usize
+        }
+        "RemoveVectoredExceptionHandler" => {
+            seh_unwind::RemoveVectoredExceptionHandler as *const () as usize
+        }
+        "RaiseException" => seh_unwind::RaiseException as *const () as usize,
+        "RtlCaptureContext" => seh_unwind::RtlCaptureContext as *const () as usize,
+        "RtlVirtualUnwind" => seh_unwind::RtlVirtualUnwind as *const () as usize,
+        "RtlUnwindEx" => seh_unwind::RtlUnwindEx as *const () as usize,
         _ => return None,
     };
     Some(addr)
@@ -162,6 +287,140 @@ fn resolve_ntdll(name: &str) -> Option<usize> {
         "RtlAddFunctionTable" => ntdll::RtlAddFunctionTable as *const () as usize,
         "RtlDeleteFunctionTable" => ntdll::RtlDeleteFunctionTable as *const () as usize,
         "RtlLookupFunctionEntry" => ntdll::RtlLookupFunctionEntry as *const () as usize,
+        "RtlAddVectoredExceptionHandler" => {
+            seh_unwind::AddVectoredExceptionHandler as *const () as usize
+        }
+        "RtlRemoveVectoredExceptionHandler" => {
+            seh_unwind::RemoveVectoredExceptionHandler as *const () as usize
+        }
+        "RtlCaptureContext" => seh_unwind::RtlCaptureContext as *const () as usize,
+        "RtlVirtualUnwind" => seh_unwind::RtlVirtualUnwind as *const () as usize,
+        "RtlUnwindEx" => seh_unwind::RtlUnwindEx as *const () as usize,
+        "RtlInitializeCriticalSection" => {
+            win32_sync::InitializeCriticalSection as *const () as usize
+        }
+        "RtlEnterCriticalSection" => win32_sync::EnterCriticalSection as *const () as usize,
+        "RtlTryEnterCriticalSection" => win32_sync::TryEnterCriticalSection as *const () as usize,
+        "RtlLeaveCriticalSection" => win32_sync::LeaveCriticalSection as *const () as usize,
+        "RtlDeleteCriticalSection" => win32_sync::DeleteCriticalSection as *const () as usize,
+        "RtlInitializeSRWLock" => kernelbase::InitializeSRWLock as *const () as usize,
+        "RtlAcquireSRWLockExclusive" => kernelbase::AcquireSRWLockExclusive as *const () as usize,
+        "RtlReleaseSRWLockExclusive" => kernelbase::ReleaseSRWLockExclusive as *const () as usize,
+        "RtlAcquireSRWLockShared" => win32_sync::AcquireSRWLockShared as *const () as usize,
+        "RtlReleaseSRWLockShared" => win32_sync::ReleaseSRWLockShared as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_crt(name: &str) -> Option<usize> {
+    let addr = match name {
+        "malloc" => win32_crt::crt_malloc as *const () as usize,
+        "calloc" => win32_crt::crt_calloc as *const () as usize,
+        "realloc" => win32_crt::crt_realloc as *const () as usize,
+        "free" => win32_crt::crt_free as *const () as usize,
+        "_aligned_malloc" => win32_crt::crt_aligned_malloc as *const () as usize,
+        "_aligned_free" => win32_crt::crt_aligned_free as *const () as usize,
+        "_msize" => win32_crt::crt_msize as *const () as usize,
+        "memcpy" => win32_crt::crt_memcpy as *const () as usize,
+        "memmove" => win32_crt::crt_memmove as *const () as usize,
+        "memset" => win32_crt::crt_memset as *const () as usize,
+        "memcmp" => win32_crt::crt_memcmp as *const () as usize,
+        "strlen" => win32_crt::crt_strlen as *const () as usize,
+        "strnlen" => win32_crt::crt_strnlen as *const () as usize,
+        "strcmp" => win32_crt::crt_strcmp as *const () as usize,
+        "strncmp" => win32_crt::crt_strncmp as *const () as usize,
+        "wcslen" => win32_crt::crt_wcslen as *const () as usize,
+        "wcscmp" => win32_crt::crt_wcscmp as *const () as usize,
+        "_initterm" => win32_crt::crt_initterm as *const () as usize,
+        "_initterm_e" => win32_crt::crt_initterm_e as *const () as usize,
+        "_initialize_onexit_table" => win32_crt::crt_initialize_onexit_table as *const () as usize,
+        "_register_onexit_function" => win32_crt::crt_register_onexit_function as *const () as usize,
+        "_execute_onexit_table" => win32_crt::crt_execute_onexit_table as *const () as usize,
+        "_crt_atexit" | "atexit" => win32_crt::crt_atexit as *const () as usize,
+        "_cexit" | "_c_exit" => win32_crt::crt_noop as *const () as usize,
+        "_set_app_type"
+        | "_configure_narrow_argv"
+        | "_configure_wide_argv"
+        | "_initialize_narrow_environment"
+        | "_initialize_wide_environment" => win32_crt::crt_return_zero as *const () as usize,
+        "exit" | "_exit" => win32_crt::crt_exit as *const () as usize,
+        "abort" | "terminate" => win32_crt::crt_abort as *const () as usize,
+        "_errno" => win32_crt::crt_errno as *const () as usize,
+        "__p___argc" => win32_crt::crt_p_argc as *const () as usize,
+        "__p___argv" => win32_crt::crt_p_argv as *const () as usize,
+        "__acrt_iob_func" => win32_crt::crt_acrt_iob_func as *const () as usize,
+        "_seh_filter_exe" | "_seh_filter_dll" => win32_crt::crt_seh_filter as *const () as usize,
+        "puts" => win32_crt::crt_puts as *const () as usize,
+        "fwrite" => win32_crt::crt_fwrite as *const () as usize,
+        "fflush" => win32_crt::crt_fflush as *const () as usize,
+        "_time64" => win32_crt::crt_time64 as *const () as usize,
+        "sin" => win32_crt::crt_sin as *const () as usize,
+        "cos" => win32_crt::crt_cos as *const () as usize,
+        "tan" => win32_crt::crt_tan as *const () as usize,
+        "asin" => win32_crt::crt_asin as *const () as usize,
+        "acos" => win32_crt::crt_acos as *const () as usize,
+        "atan" => win32_crt::crt_atan as *const () as usize,
+        "atan2" => win32_crt::crt_atan2 as *const () as usize,
+        "sqrt" => win32_crt::crt_sqrt as *const () as usize,
+        "pow" => win32_crt::crt_pow as *const () as usize,
+        "exp" => win32_crt::crt_exp as *const () as usize,
+        "log" => win32_crt::crt_log as *const () as usize,
+        "log10" => win32_crt::crt_log10 as *const () as usize,
+        "floor" => win32_crt::crt_floor as *const () as usize,
+        "ceil" => win32_crt::crt_ceil as *const () as usize,
+        "fmod" => win32_crt::crt_fmod as *const () as usize,
+        "fabs" => win32_crt::crt_fabs as *const () as usize,
+        "sinf" => win32_crt::crt_sinf as *const () as usize,
+        "cosf" => win32_crt::crt_cosf as *const () as usize,
+        "tanf" => win32_crt::crt_tanf as *const () as usize,
+        "sqrtf" => win32_crt::crt_sqrtf as *const () as usize,
+        "powf" => win32_crt::crt_powf as *const () as usize,
+        "expf" => win32_crt::crt_expf as *const () as usize,
+        "logf" => win32_crt::crt_logf as *const () as usize,
+        "floorf" => win32_crt::crt_floorf as *const () as usize,
+        "ceilf" => win32_crt::crt_ceilf as *const () as usize,
+        "fmodf" => win32_crt::crt_fmodf as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_bcrypt(name: &str) -> Option<usize> {
+    match name {
+        "BCryptGenRandom" => Some(win32_fs_crt::BCryptGenRandom as *const () as usize),
+        _ => None,
+    }
+}
+
+fn resolve_ws2_32(name: &str) -> Option<usize> {
+    let addr = match name {
+        "WSAStartup" => win32_crt::WSAStartup as *const () as usize,
+        "WSACleanup" => win32_crt::WSACleanup as *const () as usize,
+        "WSAGetLastError" => win32_crt::WSAGetLastError as *const () as usize,
+        "socket" => win32_crt::ws2_socket as *const () as usize,
+        "connect" | "send" | "recv" | "sendto" | "recvfrom" | "select" | "ioctlsocket"
+        | "setsockopt" | "getsockopt" => win32_crt::ws2_socket_error as *const () as usize,
+        "closesocket" => win32_crt::ws2_closesocket as *const () as usize,
+        "getaddrinfo" => win32_crt::ws2_getaddrinfo as *const () as usize,
+        "freeaddrinfo" => win32_crt::ws2_freeaddrinfo as *const () as usize,
+        "htons" => win32_crt::ws2_htons as *const () as usize,
+        "htonl" => win32_crt::ws2_htonl as *const () as usize,
+        "ntohs" => win32_crt::ws2_ntohs as *const () as usize,
+        "ntohl" => win32_crt::ws2_ntohl as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_winhttp(name: &str) -> Option<usize> {
+    let addr = match name {
+        "WinHttpOpen" | "WinHttpConnect" | "WinHttpOpenRequest" => {
+            win32_crt::winhttp_open_offline as *const () as usize
+        }
+        "WinHttpSendRequest" | "WinHttpReceiveResponse" | "WinHttpQueryHeaders"
+        | "WinHttpReadData" => win32_crt::winhttp_fail_offline as *const () as usize,
+        "WinHttpCloseHandle" => win32_crt::winhttp_close_handle as *const () as usize,
         _ => return None,
     };
     Some(addr)
@@ -276,10 +535,29 @@ mod tests {
         let r = LinuxHleResolver::new();
         assert!(r.resolve_by_name("KERNELBASE.DLL", "QueryPerformanceCounter").is_some());
         assert!(r.resolve_by_name("kernel32", "CreateEventW").is_some());
+        assert!(r.resolve_by_name("kernel32", "HeapAlloc").is_some());
+        assert!(r.resolve_by_name("kernel32", "InitializeCriticalSection").is_some());
+        assert!(r.resolve_by_name("kernel32", "FlsAlloc").is_some());
+        assert!(r.resolve_by_name("kernel32", "RaiseException").is_some());
+        assert!(r.resolve_by_name("ntdll", "RtlVirtualUnwind").is_some());
+        assert!(r.resolve_by_name("ntdll", "RtlUnwindEx").is_some());
+        assert!(r.resolve_by_name("ucrtbase.dll", "malloc").is_some());
+        assert!(r.resolve_by_name("api-ms-win-crt-math-l1-1-0.dll", "sin").is_some());
+        assert!(r.resolve_by_name("bcrypt.dll", "BCryptGenRandom").is_some());
+        assert!(r.resolve_by_name("ws2_32.dll", "WSAStartup").is_some());
+        assert!(r.resolve_by_name("winhttp.dll", "WinHttpOpen").is_some());
         assert!(r.resolve_by_name("XMEM.dll", "XMemMapPhysicalPages").is_some());
         assert!(r.resolve_by_name("D3D12_X.DLL", "D3D12XboxCreateDevice").is_some());
         assert!(r.resolve_by_name("d3d12_xs", "D3D12XboxCreateDevice").is_some());
         assert!(r.resolve_by_name("xgameruntime.dll", "XSystemGetDeviceType").is_some());
         assert!(r.resolve_by_name("unknown.dll", "Missing").is_none());
+
+        let stub_r = LinuxHleResolver::new()
+            .with_unresolved_policy(UnresolvedImportPolicy::LogAndStub);
+        assert!(stub_r.resolve_by_name("unknown.dll", "MissingBringupFn").is_some());
+        assert_eq!(
+            stub_r.unresolved_imports(),
+            vec![("unknown.dll".to_string(), "MissingBringupFn".to_string())]
+        );
     }
 }

@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ash = { workspace = true }
+vk-backend = { workspace = true }
 vk-d3d12x = { workspace = true }
 vk-linux-loader = { workspace = true }
 vk-memory = { workspace = true }
@@ -19,6 +21,7 @@ parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+zlib-rs = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }

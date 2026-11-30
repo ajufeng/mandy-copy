@@ -15,6 +15,7 @@ pub mod d3d12_bridge;
 pub mod dstorage;
 pub mod dstorage_abi;
 mod dstorage_queue;
+mod dstorage_worker;
 pub mod gameinput_abi;
 mod gameinput_com;
 pub mod gameinput_evdev;
@@ -22,17 +23,28 @@ pub mod host_state;
 mod host_tables;
 pub mod kernelbase;
 mod kernelbase_sys;
+pub mod media_runtime;
 pub mod ntdll;
 pub mod pipewire_audio;
 pub mod resolver;
+mod seh_abi;
+pub mod seh_unwind;
 pub mod threads;
 pub mod vfs;
+pub mod win32_crt;
+mod win32_encoding;
+pub mod win32_fs_crt;
+pub mod win32_heap;
+pub mod win32_sync;
+#[cfg(target_os = "linux")]
+mod wayland_client;
 #[cfg(target_os = "linux")]
 mod wayland_ffi;
 pub mod wayland_pipewire;
 pub mod wayland_window;
 pub mod xaudio2;
 pub mod xaudio2_abi;
+pub mod xaudio2_codecs;
 pub mod xgameruntime;
 pub mod xmem;
 mod xtaskqueue;
@@ -46,10 +58,11 @@ pub use abi::{
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_PROC_NOT_FOUND, ERROR_SIGNAL_REFUSED,
     ERROR_SUCCESS, ERROR_TIMEOUT, FALSE, FILE_APPEND_DATA, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_READ_EA, FILE_WRITE_DATA, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HleError, INFINITE,
-    INVALID_HANDLE_VALUE, MAXIMUM_ALLOWED, MAXIMUM_SUSPEND_COUNT, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MemoryBasicInformation,
-    MemoryStatusEx, OPEN_EXISTING, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, READ_CONTROL, READ_ONLY_ACCESS_MASK,
+    INVALID_HANDLE_VALUE, MAXIMUM_ALLOWED, MAXIMUM_SUSPEND_COUNT, MEM_4MB_PAGES, MEM_COMMIT,
+    MEM_DECOMMIT, MEM_FREE, MEM_GRAPHICS, MEM_IMAGE, MEM_LARGE_PAGES, MEM_PRIVATE, MEM_RELEASE,
+    MEM_RESERVE, MEM_TOP_DOWN, MemoryBasicInformation, MemoryStatusEx, OPEN_EXISTING,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, READ_CONTROL, READ_ONLY_ACCESS_MASK,
     STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STILL_ACTIVE, SYNCHRONIZE, SystemInfo,
     TLS_OUT_OF_INDEXES, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -68,5 +81,6 @@ pub use wayland_pipewire::{
     PipeWireAudioAdapter, PipeWireBackendKind, WaylandRuntimeProbe, WaylandSurfaceAdapter,
     WaylandSurfaceMode, probe_wayland_runtime,
 };
-pub use wayland_window::{WaylandWindow, WaylandWindowConfig};
+pub use media_runtime::{HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
+pub use wayland_window::{KeepAliveSurfaceHost, WaylandWindow, WaylandWindowConfig};
 pub use xaudio2::mix_host_xaudio2_frames;

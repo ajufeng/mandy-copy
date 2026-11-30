@@ -46,7 +46,7 @@ pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 /// Win32 `TLS_OUT_OF_INDEXES`.
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
-/// Win32 memory allocation / free flags.
+/// Win32 / Xbox memory allocation / free flags.
 pub const MEM_COMMIT: u32 = 0x0000_1000;
 pub const MEM_RESERVE: u32 = 0x0000_2000;
 pub const MEM_DECOMMIT: u32 = 0x0000_4000;
@@ -54,8 +54,16 @@ pub const MEM_RELEASE: u32 = 0x0000_8000;
 pub const MEM_FREE: u32 = 0x0001_0000;
 /// Win32 `MEM_PRIVATE` memory type.
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
+/// Win32 `MEM_TOP_DOWN` allocation hint.
+pub const MEM_TOP_DOWN: u32 = 0x0010_0000;
 /// Win32 `MEM_IMAGE` memory type.
 pub const MEM_IMAGE: u32 = 0x0100_0000;
+/// Xbox `MEM_GRAPHICS` unified GPU-visible memory hint (`0x1000_0000`).
+pub const MEM_GRAPHICS: u32 = 0x1000_0000;
+/// Win32 / Xbox `MEM_LARGE_PAGES` (`0x2000_0000`).
+pub const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+/// Xbox `MEM_4MB_PAGES` (`0x8000_0000`).
+pub const MEM_4MB_PAGES: u32 = 0x8000_0000;
 
 /// Win32 thread creation flag: start suspended (`CREATE_SUSPENDED`).
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -132,6 +140,8 @@ pub const PAGE_EXECUTE_READ: u32 = 0x20;
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 pub const PAGE_GUARD: u32 = 0x100;
+pub const PAGE_NOCACHE: u32 = 0x200;
+pub const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// Win32 file access and creation disposition flags.
 pub const GENERIC_READ: u32 = 0x8000_0000;
@@ -164,12 +174,27 @@ pub const ERROR_PATH_NOT_FOUND: u32 = 3;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+pub const ERROR_INVALID_DATA: u32 = 13;
+pub const ERROR_NO_MORE_FILES: u32 = 18;
 pub const ERROR_NOT_SUPPORTED: u32 = 50;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub const ERROR_PROC_NOT_FOUND: u32 = 127;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 pub const ERROR_TIMEOUT: u32 = 1460;
+
+/// Win32 standard console/stream pseudo-handles.
+pub const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+pub const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+pub const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+/// Win32 `INVALID_FILE_ATTRIBUTES` (`0xFFFF_FFFF`).
+pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+/// Win32 `FILE_ATTRIBUTE_DIRECTORY`.
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+/// Win32 `FILE_ATTRIBUTE_NORMAL`.
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
 /// Windows x86-64 `MEMORY_BASIC_INFORMATION` (48 bytes).
 #[repr(C)]
@@ -269,14 +294,23 @@ pub fn hle_ffi_guard<R>(default: R, f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Converts an exact Win32 `PAGE_*` protection constant into [`vk_os_pal::PageProt`].
+/// Converts a Win32/Xbox `PAGE_*` protection constant into [`vk_os_pal::PageProt`].
 ///
-/// Rejects unknown/unsupported modifier bits (including `PAGE_GUARD` and arbitrary upper bits)
-/// and enforces strict **W^X** (`PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` are rejected
-/// unless `allow_rwx` is explicitly `true`).
+/// Accepts `PAGE_NOCACHE` (`0x200`) and `PAGE_WRITECOMBINE` (`0x400`) cache-attribute modifiers
+/// (mutually exclusive and invalid with `PAGE_NOACCESS`), rejects `PAGE_GUARD` and unknown upper
+/// bits, and enforces strict **W^X** (`PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` are
+/// rejected unless `allow_rwx` is explicitly `true`).
 #[inline]
 pub const fn win32_prot_to_pal_checked(protect: u32, allow_rwx: bool) -> Option<PageProt> {
-    match protect {
+    let cache_mods = protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    if cache_mods == (PAGE_NOCACHE | PAGE_WRITECOMBINE) {
+        return None;
+    }
+    let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    if base == PAGE_NOACCESS && cache_mods != 0 {
+        return None;
+    }
+    match base {
         PAGE_NOACCESS => Some(PageProt::NoAccess),
         PAGE_READONLY => Some(PageProt::ReadOnly),
         PAGE_READWRITE | PAGE_WRITECOPY => Some(PageProt::ReadWrite),
