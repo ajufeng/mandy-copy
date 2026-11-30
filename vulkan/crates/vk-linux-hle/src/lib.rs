@@ -45,6 +45,7 @@ pub mod wayland_window;
 pub mod xaudio2;
 pub mod xaudio2_abi;
 pub mod xaudio2_codecs;
+mod xbox_shims_dispatch;
 pub mod xgameruntime;
 pub mod xmem;
 mod xtaskqueue;

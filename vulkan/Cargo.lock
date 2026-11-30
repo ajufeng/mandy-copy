@@ -491,6 +491,7 @@ dependencies = [
  "vk-memory",
  "vk-os-pal",
  "vk-present",
+ "vk-textures",
  "zlib-rs",
 ]
 

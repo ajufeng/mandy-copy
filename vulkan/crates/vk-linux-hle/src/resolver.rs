@@ -102,6 +102,7 @@ impl LinuxHleResolver {
             }
         };
 
+        let found = found.or_else(|| crate::xbox_shims_dispatch::resolve_xbox_ext(&norm_dll, name));
         if found.is_some() {
             return found;
         }
