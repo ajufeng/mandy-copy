@@ -40,8 +40,8 @@ sudo apt install git python3 \
 Then, with your own copy of the game already readable on disk:
 
 ```sh
-git clone --recursive https://github.com/ubiquitarianism/leonida
-cd leonida
+git clone --recursive https://github.com/ProjectLeonida/mandy
+cd mandy
 ./Build.sh --find        # list the copies found: the home folder, Downloads, Documents, /mnt, /media/<user>, ...
 ./Build.sh --check       # check your copy, build nothing
 ./Build.sh               # build into ~/Documents/Leonida
@@ -83,6 +83,16 @@ Runtime workflow. The stage writes `<out>/gta6rt.sh`, which starts `gta6rt.exe` 
 (for Proton, its `files/bin/wine`); README, *Running the loader on Linux*, has the commands.
 [testing.md](testing.md#the-windows-runtime-on-linux-under-wine-or-proton) has the test runs under Wine and Proton
 and what fails there.
+
+On Apple Silicon, set `LEONIDA_CX_BOTTLE` to the name of an existing CrossOver bottle to use the same launcher:
+
+```sh
+LEONIDA_CX_BOTTLE=Leonida ./gta6rt.sh --dry-run
+```
+
+Run this from the packaged output directory. The launcher uses CrossOver in `/Applications` by default. Set `WINE`
+to the CrossOver `bin/wine` path if the app is installed elsewhere. It enables Rosetta's AVX advertisement by default
+for this mode and honours an explicit `ROSETTA_ADVERTISE_AVX` value.
 
 For XMA2 audio, `runtime/CMakeLists.txt` builds `runtime/xma_decoder` for `x86_64-pc-windows-msvc` when `cargo` is on
 `PATH`. Distribution Rust packages typically omit the Windows MSVC standard library, which leaves XMA voices silent

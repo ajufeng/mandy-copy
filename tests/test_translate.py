@@ -142,7 +142,7 @@ def test_translation_is_deterministic(make_shader):
 
 def test_unsupported_instruction_is_reported_not_guessed(make_shader):
     """Anything outside the supported set must raise Unsupported rather than emit a wrong program."""
-    shader = make_shader(program("v_mov_b32 v1, 1.0\nv_sat_pk_u8_i16 v0, v1"))
+    shader = make_shader(program("v_mov_b32 v1, 1.0\nv_mullit_f32 v0, v1, v1, v1"))
     with pytest.raises(rdna2spirv.Unsupported):
         shader.translate()
 
@@ -313,7 +313,9 @@ def test_cs_store_packed_atomic_pointers(make_shader):
         access = defs[ptr].split()
         assert access[:2] == ["OpAccessChain", "%_ptr_PSB_uint"]
         _, _, base, index = access
-        assert defs[base].startswith("OpConvertUToPtr %_ptr_PSB_arr ")
+        # The array pointer is the address bitcast from a (low, high) uint pair (lower_addr64), or, with
+        # --int64-addresses, OpConvertUToPtr of the 64-bit value.
+        assert defs[base].startswith(("OpBitcast %_ptr_PSB_arr ", "OpConvertUToPtr %_ptr_PSB_arr "))
         assert defs[index] == "OpConstant %uint 0"
 
 

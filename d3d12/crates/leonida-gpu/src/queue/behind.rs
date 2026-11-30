@@ -57,6 +57,9 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// The line's thread stands with this in the line: what it waits for of
+    /// it is to come first (`crate::list::thin::hurry_on`).
+    fn hurry(&self) {}
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -265,6 +268,9 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        // The count of askings at which what is in the line was last hurried
+        // (`crate::list::thin::hurry_on`).
+        let mut hurried_at = u64::MAX;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -272,6 +278,14 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        // What it stands at is mostly a list not translated
+                        // yet, or a value that one of them writes: those in
+                        // the line go first (once for what the line holds
+                        // now).
+                        if hurried_at != state.asked && crate::list::thin::hurry_on() {
+                            hurried_at = state.asked;
+                            state.items.iter().for_each(|e| e.what.hurry());
+                        }
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
@@ -514,6 +528,12 @@ impl Work for Job {
             Ask::Lists(recordings) => recordings.iter().for_each(|r| r.wait()),
             &Ask::Alias(number) => alias_wait(number),
             _ => {}
+        }
+    }
+
+    fn hurry(&self) {
+        if let Job::Lists(_, recordings) = self {
+            recordings.iter().for_each(|r| r.hurry());
         }
     }
 

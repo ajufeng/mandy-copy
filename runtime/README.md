@@ -101,6 +101,25 @@ The thunk keeps the Win64 argument registers and the return address intact (it i
 reaches a shared stub that saves them, so a floating-point caller still reads 0.0 from xmm0 and a debugger can unwind
 through it.
 
+### Guest asserts: `LEONIDA_SKIP_ASSERTS`
+
+A title's assert ends in an `int3`. Without a debugger that breakpoint is unhandled and the run ends there.
+`LEONIDA_SKIP_ASSERTS=N` (a decimal number, 1 to 1000000; diagnostic, off by default) makes `--init` and `--run`
+install a vectored exception handler ([src/assert_skip.h](src/assert_skip.h)) before any image code runs. It steps
+over up to N `int3` (the byte 0xCC) at addresses in no host module, the mapped images and code a title wrote
+itself, and prints one line for each:
+
+```
+[rt] LEONIDA_SKIP_ASSERTS: int3 at game.exe+0x1234 stepped over (1 of 3)
+```
+
+After N it says so once (`3 int3 stepped over; the one at ... is not`) and the next `int3` ends the run as before. An
+`int3` in a host module (gta6rt, its shims, a system DLL) is never stepped over. Unset, empty or `0` installs
+nothing; any other value is reported and treated as `0`. No `--trace` is needed; with one, each skip is also an
+`int3_skipped` event and the trace's own handler records the breakpoint and its stack first. `LEONIDA_SKIP_INT3`
+(with `--trace`) is the older switch: it steps over every guest `int3` without a limit and logs each address once;
+while a trace is open it runs first. Each skipped address is a finding, not a fix: a correct run reaches none.
+
 ### Compat modules: `LEONIDA_COMPAT_DIR`
 
 Opt-in. When `LEONIDA_COMPAT_DIR` names a folder, an import whose DLL is a file in that folder (matched by file name,
@@ -172,6 +191,15 @@ line at startup naming what the host lacks, and one the first time each instruct
 them the CPU runs them and the handler never sees them. Each emulated instruction costs an exception round trip, so a
 hot loop of them is slow; patching such a site in place is a later step. `cpu_emulation_test` runs every form for
 real: natively on a Zen host, through the handler on an Intel one.
+
+Pre-Haswell `AVX1 + SSE4.2` hosts (Intel Sandy Bridge and Ivy Bridge) also lack VEX-encoded `BMI1`/`BMI2`, `MOVBE`,
+`LZCNT`, `F16C`, `FMA3`, and `AVX2`: `src/bmi_emulation.h` and `src/avx2_emulation.h` emulate them on `#UD`, while
+`Loader::protect_sections` compiles verified `>=5`-byte `BMI1`, `BMI2`, `MOVBE`, `FMA3` and `AVX2` sites ahead of time
+into in-place `AVX1` VEX rewrites or near native `AVX1`/`x86-64` stubs (`src/isa_jit_patch.h`, disabled with
+`LEONIDA_ISA_PATCH=0`; `LEONIDA_ISA_FUSE_4B=1` opts in to forward-fusing 4-byte `0xC5` `AVX2` sites across unmarked
+instruction boundaries) and patches `.pdata` and leaf `TZCNT`/`LZCNT` sites (`F3 0F BC`/`F3 0F BD`, which otherwise
+execute without faulting as `BSF`/`BSR`) to stubs or `#UD` traps (`LEONIDA_LZCNT_PATCH=0` disables the `LZCNT`/`TZCNT`
+rewrite).
 
 `module_names` checks native and mapped renamed DLLs, distinct Unicode identities, basename cache
 reuse, existing ACP aliases, the wide and case-insensitive lookups, export execution, and path errors. On native Windows with Python available,
@@ -312,6 +340,11 @@ Current limits, by design:
   `LEONIDA_INPUT_SCRIPT` set one scripted pad driven by the script alone, so a headless or CI build can get past the
   title's first prompt ([docs/gameinput.md](../docs/gameinput.md#scripted-input-without-sdl3)).
 
+- `bcrypt.dll` — `BCryptGenRandom` (`shims/bcrypt_rng.cpp`): delegates to host
+  `BCryptGenRandom` or `SystemFunction036` (RtlGenRandom). For reproducible diagnostics and testing, setting
+  `LEONIDA_RNG_SEED` to a 64-bit integer seed (decimal or `0x` hex) switches the RNG to a deterministic splitmix64
+  generator.
+
 ### What `xgameruntime.dll` reports: environment overrides
 
 The `xgameruntime` shim (`shims/xgameruntime.cpp`) answers the title's questions about the console and its package
@@ -404,6 +437,7 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_SHADOW_ALIAS_MS` | `0` | The shortest time, in milliseconds, between two copies of the title-memory pages that XMem maps at two addresses into the slot-133 shadows and title windows: pages a write reached since they were guarded at every address, or every time while they can't be (a page pinned for a kernel write). `0` copies them at every submission; a larger value lets a GPU read of them be up to that many milliseconds behind the title's writes. |
 | `LEONIDA_SHADOW_KEEP` | on | The slot-133 shadows and title windows copy a page only in the 256-byte pieces where the title's bytes changed since the last copy, so what a shader stored in the copy stays, also on pages copied without a sign that the title wrote them (aliased while they can't be guarded at every address, unguarded, pinned). A title writing the same bytes again to reset such a value is not seen. `0` copies those pages whole, as before, overwriting the GPU's writes. |
 | `LEONIDA_REFRESH_PER_FRAME` | `0` | Trades correctness for speed. `1`: the slot-133 shadows, title windows and geometry copies are brought up to date only by the first submission after each present, not by every submission; `2`: the console descriptor heaps too. A GPU read of them can then be a frame behind the title's writes (wrong pixels). `0` refreshes all of them at every submission. |
+| `LEONIDA_CLWB_PATCH` | on | Rewrites trapping `CLWB` instructions in title code in place to `CLFLUSHOPT` (or a same-length `NOP` when the host CPU lacks `CLFLUSHOPT`) on the first `#UD` fault instead of trapping on every execution (`src/cpu_emulation.h`). `0` keeps emulating every `CLWB` through the exception handler. |
 | `LEONIDA_GEOMETRY_ASYNC` | unset | Trades correctness for speed. `1` refreshes the geometry copies (`shims/d3d12_geometry_views.h`) on a worker thread of the layer, started at submission and not waited for, instead of on the title's submitting thread. A draw may read a copy the worker is still writing: wrong vertices for a frame. |
 | `LEONIDA_GEOMETRY_WHOLE_VIEWS` | unset | A geometry copy that is already filled copies only the 64 KiB tiles of title memory written since the last refresh (`shims/d3d12_geometry_views.h`). Any value other than `0` copies every view over a written tile whole, as before. |
 | `LEONIDA_GEOMETRY_HOST` | unset | Where the geometry copies (`shims/d3d12_geometry_views.h`, under `LEONIDA_GEOMETRY_MB`) live. Unset or `0`: device-local memory through the BAR while the driver gives it (several GB of VRAM in a world run). `1`: system memory outside VRAM, write-back where the device offers a cached host type; `2`: system memory, write-combined. The GPU then reads every vertex and index of a copy over the bus, which can cost frame time in geometry-heavy passes. A device whose host-visible memory is all device-local (an integrated GPU) keeps its types. The choice is logged once and in the `geometry buffers` line. |
@@ -690,7 +724,7 @@ from the ANSI code page.
 | `xmem_attributes` | the first `XMemAlloc`, `XMemFree`, `XMemAllocDefault`, `XMemFreeDefault` and `XMemVirtualAlloc` for each distinct raw attribute word (not every allocation) | `api`, `attributes`, `size` (not for the frees), `caller` (module+RVA) |
 | `xmem_physical_pages` | the first `XMemAllocatePhysicalPages` for each distinct attribute word | `api`, `attributes`, `pages`, `caller` |
 | `file_open_failed` | a guest `CreateFileW`/`CreateFile2` that fails (at most 256 events) | `api`, `path` (as the title passed it), `error` (Win32), `caller` (module+RVA) |
-| `int3_skipped` | with `LEONIDA_SKIP_INT3` set when the trace opens: first int3 at each address, which is then stepped over (after 4096 distinct addresses, a new one is logged each time it is hit) | `at` (module+RVA) |
+| `int3_skipped` | with `LEONIDA_SKIP_INT3` set when the trace opens: first int3 at each address, which is then stepped over (after 4096 distinct addresses, a new one is logged each time it is hit); with `LEONIDA_SKIP_ASSERTS` (below): every int3 it steps over | `at` (module+RVA); `skip` (the count, `LEONIDA_SKIP_ASSERTS` only) |
 | `debug_string` | `OutputDebugStringA/W` with no debugger attached | `text` |
 | `exception` | any exception, before handlers run | `code`, `at`, `access`/`address` for access violations, `cpp` for C++ throws, `stack` (up to 16 frames) |
 | `exit` / `error` | `--run` returns, or the loader throws | `code` / `what` |
@@ -698,7 +732,7 @@ from the ANSI code page.
 Every line also has `seq` and `t` (seconds since the trace opened). Addresses are `module+0xRVA` for mapped images,
 `host:name.dll+0xRVA` for host modules. The exception handler only records: it returns `EXCEPTION_CONTINUE_SEARCH`,
 so the process behaves the same with or without the trace (except under the diagnostic `LEONIDA_SKIP_INT3`, which
-steps over int3). It works with any `LEONIDA_UNIMPLEMENTED` policy.
+steps over int3; `LEONIDA_SKIP_ASSERTS` steps over int3 with or without the trace). It works with any `LEONIDA_UNIMPLEMENTED` policy.
 
 The file can quote what the game prints, so it stays on your machine. In issues and pull requests, share counts or
 lines from synthetic fixtures only.

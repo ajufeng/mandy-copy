@@ -28,8 +28,15 @@ DllMain/TLS results, exceptions with their stack frames, the exit, and the D3D12
 per method. When `XboxPresentation` logs its teardown `[rt] present: pacing summary ...` line (BL-6), the D3D12
 summary also reports the frame count, interval count, target interval, mean and drift against target, `p50`/`p95`/`p99`
 frame times, and `p50`/`p95`/`p99` origin-to-present latencies (and includes the numeric `frame_pacing` object in
-`--json` and `--counts-only`). The remaining `[rt]` lines in the same stderr log carry the device parameters, feature
-ids and warnings; the summary leaves them as a count, so grep `^\[rt\]` for those.
+`--json` and `--counts-only`).
+
+The same report counts shader translation lookup failures by stage. For builds with `LEONIDA_STUB_PIPELINES`,
+the highest logged creation milestone gives a lower bound on stub pipelines created. The runtime can create a
+pipeline without ever drawing with it. If the presenter logged capture measurements, the report counts black and
+nonblack readbacks. On older builds, a positive mean establishes color, while three rounded zero means leave the
+capture inconclusive. A successful `PresentX` call alone gives no pixel measurement. To share just the counters,
+run `python -I tools/boot_trace.py --d3d12 d3d12.log --counts-only`. For device parameters, feature IDs and other
+warnings, inspect the original stderr locally.
 
 For `xmem_physical_pages`, the shim records the first request for each distinct attribute word. The text and
 JSON summaries list the API, raw attribute word, requested page count and caller for the first `--limit`
@@ -102,6 +109,10 @@ Useful switches:
   read when the trace opens.
   Diagnostic only: a correct run reaches none, so each skipped address is a finding, not a fix. A failed guest file
   open is always traced as `file_open_failed` (path, error, caller) when `--trace` is on.
+* `LEONIDA_SKIP_ASSERTS=N` steps over up to N int3 in guest code, with or without `--trace`, and prints each one
+  as `[rt] LEONIDA_SKIP_ASSERTS: int3 at <module>+0x... stepped over (k of N)`; the next one after N ends the run as
+  before. An int3 in a host module is never stepped over. The same caveat: each skipped address is a finding
+  ([runtime/README.md](../runtime/README.md), "Guest asserts").
 * `LEONIDA_STUB_PIPELINES=1` creates a pipeline whose translated shader is missing (no shader library, or no entry
   for its program) as a stub instead of failing `CreateGraphicsPipelineState` / `CreateComputePipelineState`.
   A graphics pipeline with a vertex stage (MVP-GPU-04) is a real Vulkan pipeline built from the built-in stages in
@@ -126,6 +137,13 @@ Useful switches:
   diagnostic).
 * `LEONIDA_DEVICE_FAULT=1` enables Vulkan device-loss diagnostics and checkpoints where available. The first
   observed loss prints a `[rt] device-fault:` report to stderr.
+* `LEONIDA_IO_TRACE=<file>` writes one line for every read the title asks for (`runtime/shims/io_trace.h`):
+  - `ds`: a DirectStorage request, with its file, file offset, source and destination sizes, zlib and BCPack, and the
+    request's name;
+  - `rf`: a ReadFile, ReadFileEx or ReadFileScatter on a disk file, with its path, offset and size.
+
+  Each line starts with the local time, as the `mem-probe` lines do. Each line is flushed at once and the file can be
+  read while the game runs, so the last reads before a crash or a device loss name what the title was loading.
 * `LEONIDA_TITLE_HUD=1` shows live counters in the title bar of the window the title presents in
   (`runtime/shims/title_hud.h`). It updates twice a second with:
   - the frame rate and the average and worst frame time from PresentX, or, when no frame came in that half
@@ -251,7 +269,7 @@ order. It maps each question to the event to look for; it does not answer them.
 
 | # | Question | Signal in the first trace |
 |---|---|---|
-| 1 | `D3D12XboxCreateDevice` 24-word params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the 24 words as an `[rt]` line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags |
+| 1 | `D3D12XboxCreateDevice` 0x50-byte params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the twenty dwords as an `[rt]` line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags. The struct is 0x50 bytes (20 dwords), not 24 words: at the single retail call site it is a stack local of a `0x228` frame whose saved `xmm6` begins at `+0x200`, and three 32-byte stores zero it up to `+0x4F`. Only `+0x00 = 0x00020004`, `+0x08 = 0x00100000`, `+0x28 = 1` and `+0x3C = 0x20` are fixed; `+0x20` and `+0x24` carry two bytes of launch state and `+0x30`-`+0x4F` stay zero. Adapter is null, the IID is `{5405C344-D457-444E-B4DD-2366E45AEE39}` |
 | 2 | Xbox device/heap/queue/command-list slots | queue, fence and allocator method names in the D3D12 trace; device slots past the PC vtable print an `[rt] d3d12_xs: device slot …` line instead and record nothing; compare with the SDK vtable |
 | 3 | Root signature → `s0..s31` | `CreateRootSignature`, `SetGraphicsRootSignature`, then the shader's user-SGPR reads; mask `0x03000000` on a copy |
 | 4 | Descriptor bytes and heap increments | first `CreateShaderResourceView`/`CreateSampler` and the first draw; dump the heap bytes and compare with the T#/S# parser |
@@ -264,7 +282,7 @@ order. It maps each question to the event to look for; it does not answer them.
 | 11 | `CheckFeatureSupport` answers | the call's `ok`/`failed` and the `[rt]` feature-id line; the answer itself is not logged yet |
 | 12 | Async compute / copy queues | queue creation and cross-queue fences |
 | 13 | 144-byte push constants | device creation `[rt]` line; `push_constants_need_fallback` when the device reports fewer |
-| 14 | Two code-base stages in one PSO | PSO creation log; the index metadata (`uses_code_base`) |
+| 14 | Two code-base stages in one PSO | answered without a trace: the pipeline library pairs the stages, and `tools/pso_code_base_pairs.py` counts 0 of 25,471 (`uses_code_base` per stage comes from the index metadata) |
 | 15 | `ExecuteIndirect` signatures | `CreateCommandSignature` and `ExecuteIndirect` calls |
 | 16 | UAV counters and typed buffer formats | UAV descs and V# format logs; formats outside `Gen.FORMATS` read 0 |
 | 17 | Upload/readback resources reaching shaders | `CreateCommittedResource` heap types and the VB/IB/descriptor that points at one |

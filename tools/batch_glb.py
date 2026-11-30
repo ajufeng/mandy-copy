@@ -7,12 +7,14 @@ that cannot be read or decoded is left out of that model and reported (one
 line each, counted in the summary), never dropped silently; a model that
 fails to convert is named with its error. Exit status is 1 only when a
 model failed. A missing input folder or an output path that cannot be created
-exits 2.
+exits 2. If two OBJ names map to the same GLB, the batch exits 2 before writing any model.
 
 Usage:
     python -I tools/batch_glb.py <in_dir> <out_dir> [--jobs N] [--up z|y] [--textures <dir>]
 Usage: `python -I tools/batch_glb.py --help` lists the options.
 
+PNG is preferred when PNG and DDS share a stem. If it cannot be loaded, its diagnostic is
+retained and the converter tries the matching DDS.
 A matched texture is also reported as unembedded when none of its primitives has UV coordinates.
 """
 from __future__ import annotations
@@ -20,9 +22,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import struct
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glb_writer
@@ -36,21 +42,62 @@ def _existing_texture_dir(value: str) -> str:
     return value
 
 
-def _build_texture_index(texture_dir: str | None) -> dict[str, str]:
-    """Index available texture files (.png and .dds) by lowercase basename without extension."""
-    if not texture_dir:
-        return {}
-    index: dict[str, str] = {}
-    for entry in os.scandir(texture_dir):
-        if not entry.is_file():
-            continue
-        lower = entry.name.lower()
-        if lower.endswith(".png") or lower.endswith(".dds"):
-            stem = os.path.splitext(lower)[0]
-            # Prefer png over dds if both exist
-            if stem not in index or lower.endswith(".png"):
-                index[stem] = entry.path
+def _build_texture_index(texture_dir: str | None) -> dict[str, list[str]]:
+    """Index files by lowercase stem, in PNG-before-DDS preference order."""
+    index: dict[str, list[str]] = {}
+    if texture_dir:
+        with os.scandir(texture_dir) as entries:
+            for entry in entries:
+                stem, ext = os.path.splitext(entry.name.lower())
+                if ext in (".png", ".dds") and entry.is_file():
+                    index.setdefault(stem, []).append(entry.path)
+        for paths in index.values():
+            paths.sort(key=lambda path: (not path.lower().endswith(".png"), path))
     return index
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _validate_png_bytes(data: bytes) -> str | None:
+    if not data:
+        return "the PNG file is empty"
+    if len(data) < 33 or not data.startswith(_PNG_SIGNATURE):
+        return "not a valid PNG header"
+    pos = len(_PNG_SIGNATURE)
+    chunk_idx = 0
+    saw_idat = False
+    while pos < len(data):
+        if pos + 12 > len(data):
+            return "truncated PNG chunk header"
+        length = struct.unpack_from(">I", data, pos)[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > len(data):
+            return f"truncated PNG {ctype.decode('ascii', 'replace')} chunk"
+        expected_crc = struct.unpack_from(">I", data, pos + 8 + length)[0]
+        actual_crc = zlib.crc32(data[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return f"bad CRC in PNG {ctype.decode('ascii', 'replace')} chunk"
+        if chunk_idx == 0:
+            if ctype != b"IHDR" or length != 13:
+                return "missing valid PNG IHDR chunk"
+            width, height = struct.unpack_from(">II", data, pos + 8)
+            if width <= 0 or height <= 0:
+                return "PNG IHDR has zero dimension"
+        elif ctype == b"IDAT":
+            saw_idat = True
+        elif ctype == b"IEND":
+            if length != 0:
+                return "non-empty PNG IEND chunk"
+            if chunk_end != len(data):
+                return "trailing data after PNG IEND"
+            if not saw_idat:
+                return "PNG has no IDAT chunk"
+            return None
+        pos = chunk_end
+        chunk_idx += 1
+    return "missing PNG IEND chunk"
 
 
 def _load_png_bytes(tex_path: str, max_size: int = 0) -> tuple[bytes | None, str]:
@@ -63,8 +110,9 @@ def _load_png_bytes(tex_path: str, max_size: int = 0) -> tuple[bytes | None, str
                 data = f.read()
         except OSError as exc:
             return None, str(exc)
-        if not data:
-            return None, "the PNG file is empty"
+        err = _validate_png_bytes(data)
+        if err:
+            return None, err
         return data, ""
     elif lower.endswith(".dds"):
         try:
@@ -77,23 +125,34 @@ def _load_png_bytes(tex_path: str, max_size: int = 0) -> tuple[bytes | None, str
     return None, "not a .png or .dds"
 
 
+class _TextureEntry:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.result: tuple[bytes | None, str] | None = None
+
+
 class TextureCache:
     """Thread-safe (bytes, reason) per texture path, so the batch decodes a broken DDS once even when two
     worker threads reach the same file at the same time (the pool runs one model per thread)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._entries: dict[str, tuple[bytes | None, str]] = {}
+        self._entries: dict[tuple[str, int], _TextureEntry] = {}
 
     def get_or_load(self, path: str, max_size: int = 0) -> tuple[bytes | None, str]:
+        key = (path, max_size)
         with self._lock:
-            if path not in self._entries:
-                self._entries[path] = _load_png_bytes(path, max_size=max_size)
-            return self._entries[path]
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = self._entries[key] = _TextureEntry()
+        with entry.lock:
+            if entry.result is None:
+                entry.result = _load_png_bytes(path, max_size=max_size)
+            return entry.result
 
 
 def convert_single(
-    args_tuple: tuple[str, str, str, dict[str, str], int, TextureCache],
+    args_tuple: tuple[str, str, str, dict[str, str | list[str]], int, TextureCache],
 ) -> tuple[bool, str, str, list[tuple[str, str]]]:
     in_path, out_path, up_axis, tex_index, max_tex_size, tex_cache = args_tuple
     dropped: list[tuple[str, str]] = []
@@ -124,13 +183,10 @@ def convert_single(
                     f"{clean_stem}_diff",
                 ])
 
-                found_path = None
-                for key in lookup_keys:
-                    if key in tex_index:
-                        found_path = tex_index[key]
-                        break
-
-                if found_path:
+                candidates = next((tex_index[key] for key in lookup_keys if key in tex_index), [])
+                if isinstance(candidates, str):
+                    candidates = [candidates]   # callers may supply a single path for each stem
+                for found_path in candidates:
                     png_bytes, why_not = tex_cache.get_or_load(found_path, max_size=max_tex_size)
                     if why_not and found_path not in dropped_seen:
                         dropped_seen.add(found_path)        # one line per texture per model, not per primitive
@@ -141,6 +197,7 @@ def convert_single(
                             "name": mat_name or clean_stem,
                             "png_bytes": png_bytes,
                         }
+                        break
             dropped.extend((path, "matching primitives have no texture coordinates")
                            for path, has_uv in texture_has_uv.items() if not has_uv)
 
@@ -148,6 +205,30 @@ def convert_single(
         return True, in_path, "", dropped
     except Exception as exc:
         return False, in_path, str(exc), dropped
+
+
+def _check_output_names(names: list[str], out_dir: str) -> None:
+    # os.replace publishes a directory entry. Probe similar stems on the destination
+    # volume so case-sensitive sources and case-insensitive outputs work together.
+    by_stem: dict[str, list[str]] = {}
+    for name in names:
+        stem = os.path.splitext(name)[0]
+        key = unicodedata.normalize("NFD", unicodedata.normalize("NFD", stem).upper().casefold())
+        by_stem.setdefault(key, []).append(name)
+    for group in by_stem.values():
+        if len(group) < 2:
+            continue
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".glb-name-") as probe:
+            written = []
+            for name in group:
+                path = os.path.join(probe, os.path.splitext(name)[0] + ".glb")
+                try:
+                    with open(path, "xb"):
+                        pass
+                except FileExistsError:
+                    previous = next(src for src, entry in written if os.path.samefile(entry, path))
+                    raise ValueError(f"{previous!r} and {name!r} map to the same GLB in {out_dir}") from None
+                written.append((name, path))
 
 
 def batch_convert(
@@ -166,10 +247,12 @@ def batch_convert(
         f for f in os.listdir(in_dir) if f.lower().endswith(".obj") and os.path.isfile(os.path.join(in_dir, f))
     ]
 
+    _check_output_names(obj_files, out_dir)
+
     tex_index = _build_texture_index(texture_dir)
     tex_cache = TextureCache()
 
-    tasks = [
+    tasks = (
         (
             os.path.join(in_dir, f),
             os.path.join(out_dir, os.path.splitext(f)[0] + ".glb"),
@@ -179,29 +262,43 @@ def batch_convert(
             tex_cache,
         )
         for f in obj_files
-    ]
+    )
 
-    total = len(tasks)
-    succeeded = 0
-    failed = 0
-    failures: list[tuple[str, str]] = []          # (model, error): counted and named
-    dropped_textures: list[tuple[str, str, str]] = []
-
+    total = len(obj_files)
+    failures = []
+    dropped_textures = []
+    reports = {}
     max_workers = jobs if jobs and jobs > 0 else (os.cpu_count() or 4)
-
+    remaining = enumerate(tasks)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for ok, path, err, dropped in executor.map(convert_single, tasks):
-            if ok:
-                succeeded += 1
-            else:
-                failed += 1
-                failures.append((path, err))
-            dropped_textures.extend((path, tex, why) for tex, why in dropped)
+        pending = {}
+        while True:
+            for _ in range(2 * max_workers - len(pending)):
+                item = next(remaining, None)
+                if item is None:
+                    break
+                index, task = item
+                pending[executor.submit(convert_single, task)] = index
+            if not pending:
+                break
+            ready, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in ready:
+                index = pending.pop(future)
+                ok, path, err, dropped = future.result()
+                if not ok or dropped:
+                    reports[index] = (ok, path, err, dropped)
+
+    # Workers finish out of order. Keep CLI diagnostics in input order.
+    for index in sorted(reports):
+        ok, path, err, dropped = reports[index]
+        if not ok:
+            failures.append((path, err))
+        dropped_textures.extend((path, tex, why) for tex, why in dropped)
 
     return {
         "total": total,
-        "succeeded": succeeded,
-        "failed": failed,
+        "succeeded": total - len(failures),
+        "failed": len(failures),
         "failures": failures,
         "dropped_textures": dropped_textures,
     }

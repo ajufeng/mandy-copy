@@ -1,4 +1,5 @@
 // Exercise checkpoint replacement and real filesystem errors without a Vulkan device.
+#include "test_temp_dir.h"
 #include "../src/pipeline_cache_file.h"
 
 #include <chrono>
@@ -45,6 +46,15 @@ static int test_checkpoint(const fs::path& dir) {
     CHECK(fs::create_directory(directory));
     CHECK(write_pipeline_cache_file(directory, "next", 4));
     CHECK(fs::is_directory(directory));
+
+    // Guard against empty path and null buffer with positive size
+    CHECK(write_pipeline_cache_file("", "data", 4) == std::make_error_code(std::errc::invalid_argument));
+    CHECK(write_pipeline_cache_file(cache, nullptr, 16) == std::make_error_code(std::errc::invalid_argument));
+    // Zero size with null pointer safely succeeds and writes empty file
+    const auto empty_file = dir / "empty.bin";
+    CHECK(!write_pipeline_cache_file(empty_file, nullptr, 0));
+    CHECK(contents(empty_file).empty());
+    fs::remove(empty_file);
 
 #ifdef _WIN32
     {
@@ -101,7 +111,7 @@ static int test_checkpoint(const fs::path& dir) {
 
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto dir = fs::temp_directory_path() / ("leonida_pipeline_cache_" + std::to_string(stamp));
+    const auto dir = testfiles::temp_dir() / ("leonida_pipeline_cache_" + std::to_string(stamp));
     CHECK(fs::create_directory(dir));
     const int result = test_checkpoint(dir);
     fs::remove_all(dir);

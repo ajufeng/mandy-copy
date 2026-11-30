@@ -3,6 +3,7 @@
 // Every function is resolved through rt::shims::find under the DLL and name an import uses, so the test runs against
 // the table the runtime installs rather than a private copy. It works on folders it creates in %TEMP%: a package
 // folder that stands in for the game install, an overlay folder, and a "GAME:" path in each variant.
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <aclapi.h>
@@ -327,7 +328,7 @@ int main() {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const std::filesystem::path root =
-        std::filesystem::temp_directory_path() / ("leonida_file_system_" + std::to_string(GetCurrentProcessId()) +
+        testfiles::temp_dir() / ("leonida_file_system_" + std::to_string(GetCurrentProcessId()) +
                                                   "_" + std::to_string(now.QuadPart));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
@@ -1434,6 +1435,26 @@ void run_checks(const std::filesystem::path& root) {
                   attributes_w(L"GAME:\\moved") == INVALID_FILE_ATTRIBUTES &&
                   std::filesystem::is_directory(own_t_folder(fresh)),
               "T:\\ cannot be moved");
+        // The T:\\ root is a drive root like GAME:\\ for every call that names a file, not its host folder: no
+        // attributes are set on it, and it is not deleted, write-opened or copied onto (kevincommits, #1608).
+        fresh = fresh_overlay();
+        attributes_w(L"T:\\");
+        SetLastError(0);
+        check(setattr_w(L"T:\\", FILE_ATTRIBUTE_HIDDEN) == FALSE && GetLastError() == ERROR_ACCESS_DENIED &&
+                  (::GetFileAttributesW(own_t_folder(fresh).c_str()) & FILE_ATTRIBUTE_HIDDEN) == 0,
+              "SetFileAttributesW(T:\\) is refused (ERROR_ACCESS_DENIED) and leaves the host folder alone");
+        SetLastError(0);
+        check(delete_w(L"T:\\") == FALSE && GetLastError() == ERROR_INVALID_NAME &&
+                  std::filesystem::is_directory(own_t_folder(fresh)),
+              "DeleteFileW(T:\\) is ERROR_INVALID_NAME, as for GAME:\\");
+        SetLastError(0);
+        HANDLE t_root_write = create_w(L"T:\\", GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
+        check(t_root_write == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME,
+              "a write-open of T:\\ is ERROR_INVALID_NAME, as for GAME:\\");
+        if (t_root_write != INVALID_HANDLE_VALUE) ::CloseHandle(t_root_write);
+        SetLastError(0);
+        check(copy_w(L"GAME:\\data\\hello.txt", L"T:\\", FALSE) == FALSE && GetLastError() == ERROR_INVALID_NAME,
+              "CopyFileW onto T:\\ is ERROR_INVALID_NAME, as onto GAME:\\");
         fresh_overlay();
         attributes_w(L"T:\\");
         SetLastError(0);
@@ -1480,10 +1501,10 @@ void run_checks(const std::filesystem::path& root) {
                                         L"GAME:\\.gta6rt-deleted\\data\\gone.txt", L"GAME:\\.gta6rt-copy\\x.bin",
                                         L"GAME:\\.gta6rt-temp"}) {
             SetLastError(0);
-            const HANDLE h = create_w(reserved, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            check(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME,
+            const HANDLE refused = create_w(reserved, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            check(refused == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME,
                   "an explicit GAME: path into a reserved overlay folder is refused (CreateFileW)");
-            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+            if (refused != INVALID_HANDLE_VALUE) ::CloseHandle(refused);
             SetLastError(0);
             check(attributes_w(reserved) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_INVALID_NAME,
                   "and has no attributes (GetFileAttributesW)");
@@ -1910,6 +1931,14 @@ void run_checks(const std::filesystem::path& root) {
               "listing long paths merges both roots and honors file and directory markers");
         check(attributes_w((guest_dir + L"legacy.bin").c_str()) == INVALID_FILE_ATTRIBUTES,
               "a read-only query respects the long file's delete marker");
+        // Recreating the removed folder takes its marker away through an extended-length path: the marker lies
+        // beyond MAX_PATH (kevincommits, #1608).
+        const DWORD recreated = mkdir_w((guest_dir + L"empty").c_str(), nullptr) != FALSE
+                                    ? attributes_w((guest_dir + L"empty").c_str()) : INVALID_FILE_ATTRIBUTES;
+        check(recreated != INVALID_FILE_ATTRIBUTES && (recreated & FILE_ATTRIBUTE_DIRECTORY) != 0,
+              "CreateDirectoryW recreates a removed folder whose marker is a path beyond MAX_PATH");
+        check(contains(list(first_w, next_w, find_close, (guest_dir + L"*").c_str()), L"empty"),
+              "the recreated long folder is listed again");
 
         // Compare the same merged listing against the short-path Win32 search, including the names
         // hidden by package deletion markers.

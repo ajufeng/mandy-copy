@@ -32,6 +32,11 @@ rdna2spirv = support.rdna2spirv
 wave64_emulate_opt = rdna2spirv.wave64_emulate_opt
 
 MASK32 = 0xFFFFFFFF
+
+
+def _buffer_pointer_in(text):
+    """A buffer address becoming a pointer: the uint-pair bitcast (rdna2spirv.lower_addr64) or OpConvertUToPtr."""
+    return "OpBitcast %_ptr_PSB" in text or "OpConvertUToPtr" in text
 VSHARP = [0, 0, 0xFFFFFFFF, 0x31016FAC]  # raw buffer covering all offsets
 
 
@@ -438,6 +443,28 @@ def run_emulated_workgroup(spvasm, local_size, push_constants=None, memory=None,
                 else:
                     p[0][p[1]] = new & MASK32
                 vals[res] = old
+            elif op in ("OpAtomicUMin", "OpAtomicUMax", "OpAtomicSMin", "OpAtomicSMax", "OpAtomicISub"):
+                # ds_min_u32 / ds_max_u32 / ds_min_i32 / ds_max_i32 / ds_sub_u32 and their buffer_atomic forms.
+                p = ptrs[a[1]]
+                old = (memory.get(p[1], 0) if p[0] == "psb" else p[0][p[1]]) & MASK32
+                v = vals[a[4]] & MASK32
+                s_old = old - (1 << 32) if old >> 31 else old
+                s_v = v - (1 << 32) if v >> 31 else v
+                if op == "OpAtomicUMin":
+                    new = min(old, v)
+                elif op == "OpAtomicUMax":
+                    new = max(old, v)
+                elif op == "OpAtomicSMin":
+                    new = old if s_old <= s_v else v
+                elif op == "OpAtomicSMax":
+                    new = old if s_old >= s_v else v
+                else:
+                    new = (old - v) & MASK32
+                if p[0] == "psb":
+                    memory[p[1]] = new
+                else:
+                    p[0][p[1]] = new
+                vals[res] = old
             elif op == "OpSelect":
                 vals[res] = vals[a[2]] if vals[a[1]] else vals[a[3]]
             elif op == "OpCopyObject":
@@ -455,6 +482,12 @@ def run_emulated_workgroup(spvasm, local_size, push_constants=None, memory=None,
             elif op == "OpUConvert":
                 bits = types[a[0]][1]
                 vals[res] = vals[a[1]] & ((1 << bits) - 1)
+            elif op == "OpBitcast" and a[0] in ptr_types:
+                # A (low, high) uint pair bitcast to a PhysicalStorageBuffer pointer (rdna2spirv.lower_addr64): the
+                # address OpConvertUToPtr of the 64-bit value would give.
+                lo, hi = vals[a[1]]
+                ptrs[res] = ("psb", (lo & MASK32) | ((hi & MASK32) << 32))
+                vals[res] = ptrs[res]
             elif op == "OpBitcast":
                 k = types[a[0]]
                 v = vals[a[1]]
@@ -1532,10 +1565,10 @@ class StructuredEmulationTests(unittest.TestCase):
             i3 = next(i for i, l in enumerate(lines) if l.strip().startswith("%blk3 = OpLabel"))
             blk2_to_end = lines[i2:]
             store_idx = next(i for i, l in enumerate(blk2_to_end)
-                             if "OpStore" in l and "OpConvertUToPtr" in "\n".join(blk2_to_end[max(0, i - 15):i]))
+                             if "OpStore" in l and _buffer_pointer_in("\n".join(blk2_to_end[max(0, i - 15):i])))
             i3_rel = i3 - i2
             load_idx = next(i for i, l in enumerate(blk2_to_end[i3_rel:], i3_rel)
-                            if "OpLoad %uint" in l and "OpConvertUToPtr" in "\n".join(blk2_to_end[max(0, i - 15):i]))
+                            if "OpLoad %uint" in l and _buffer_pointer_in("\n".join(blk2_to_end[max(0, i - 15):i])))
             self.assertTrue(any("OpControlBarrier" in l for l in blk2_to_end[store_idx:load_idx]),
                             f"missing OpControlBarrier between blk2 buffer_store and blk3 buffer_load ({expected_mode})")
             for rev in (False, True):

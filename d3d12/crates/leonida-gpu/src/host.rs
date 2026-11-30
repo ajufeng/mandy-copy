@@ -75,7 +75,87 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+///
+/// Several queues, each under its own lock and each in the order it was
+/// pushed to: a thread that retires takes one of them for good
+/// ([`retired_queue`]), and what finishes a submission looks through all of
+/// them ([`bury`]). With one queue under one lock the threads that record the
+/// title's lists, which let go of the resources of thousands of descriptor
+/// slots a frame each, wait for each other: a push is nanoseconds, but a
+/// thread that finds the lock taken sleeps until it is woken.
+/// `LEONIDA_RETIRE_QUEUES=0`: every thread takes the first, as before.
+/// (After KyleS98/VIctory-Neo 9165dd0.)
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_QUEUES] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_QUEUES];
+const RETIRED_QUEUES: usize = 32;
+
+/// The queue of [`RETIRED`] the calling thread pushes to.
+fn retired_queue() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        // (Plain data: nothing to run when the thread ends.)
+        static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    if !crate::toggled!("LEONIDA_RETIRE_QUEUES") {
+        return 0;
+    }
+    MINE.with(|mine| {
+        if mine.get() == usize::MAX {
+            mine.set(NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED_QUEUES);
+        }
+        mine.get()
+    })
+}
+
+/// Since the last frame line: objects kept for a running submission; pushes
+/// that found their queue's lock taken and the nanoseconds they waited for
+/// it, with every thread at the first queue and with a queue to each thread
+/// (all threads).
+#[cfg(feature = "diagnostics")]
+static RETIRE_WAITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Puts `entry` at the end of the calling thread's queue of [`RETIRED`].
+fn retired_push(entry: (u64, Retired)) {
+    let queue = retired_queue();
+    #[cfg(feature = "diagnostics")]
+    let mut retired = match RETIRED[queue].try_lock() {
+        Ok(retired) => retired,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // (Only a push that has to wait is timed: there are 20,000 a frame.)
+            let began = std::time::Instant::now();
+            let retired = RETIRED[queue].lock().unwrap_or_else(|e| e.into_inner());
+            let at = 1 + 2 * usize::from(crate::toggled!("LEONIDA_RETIRE_QUEUES"));
+            RETIRE_WAITS[at].fetch_add(1, Ordering::Relaxed);
+            RETIRE_WAITS[at + 1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            retired
+        }
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let mut retired = RETIRED[queue].lock().unwrap_or_else(|e| e.into_inner());
+    retired.push_back(entry);
+    #[cfg(feature = "diagnostics")]
+    RETIRE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The retired objects' line of the frame lines, per frame ([`RETIRE_WAITS`]).
+#[cfg(feature = "diagnostics")]
+fn retire_waits_line(frames: f64) {
+    let n: Vec<f64> = RETIRE_WAITS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if n.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "objects let go per frame that wait for a submission: {:.0}; their pushes that found the queue's lock taken, all threads: {:.1} waiting \
+         {:.3} ms with one queue, {:.1} waiting {:.3} ms with a queue to each thread (LEONIDA_RETIRE_QUEUES)",
+        n[0],
+        n[1],
+        n[2] / 1e6,
+        n[3],
+        n[4] / 1e6,
+    );
+}
+
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -273,7 +353,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                     None,
                     &mut made,
                 )?;
-                made.ok_or_else(windows::core::Error::empty)
+                let made = made.ok_or_else(windows::core::Error::empty)?;
+                #[cfg(feature = "diagnostics")]
+                crate::census::made(&made, "buffers of the wait for new memory");
+                Ok(made)
             };
             let from = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let to = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
@@ -470,10 +553,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    retired_push((started, Retired::Any(Box::new(object))));
 }
 
 /// [`retire`] for a resource.
@@ -486,7 +566,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired_push((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -504,24 +584,113 @@ fn bury_lag() -> u64 {
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// numbers of a queue come in order, but for threads that overtake each
+/// other: one of those is dropped a little later than it could be. Of every
+/// queue only what has its own number behind it is taken, so with several
+/// queues nothing goes sooner than with one; between objects of two queues
+/// the order of dropping is not that of their retiring (it never was for
+/// threads that overtook each other).
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let done = retired_take(&RETIRED, finished.saturating_sub(bury_lag()));
+    if done.is_empty() {
+        return;
+    }
+    // Let go of on the reaper thread ([`reaper`]), if there is one.
+    if let Some(tx) = reaper() {
+        let handed = done.len() as u64;
+        REAPING.fetch_add(handed, Ordering::Relaxed);
+        if let Err(std::sync::mpsc::SendError(Reaped::Objects(done))) = tx.send(Reaped::Objects(done)) {
+            REAPING.fetch_sub(handed, Ordering::Relaxed);
+            drop(done);
+        }
+    }
+}
+
+/// Takes out of `queues` what waited for submissions up to `finished`: of
+/// each queue its front, as far as the numbers there are not above
+/// `finished`. No queue's lock is held when what is returned is dropped.
+fn retired_take(queues: &[Mutex<std::collections::VecDeque<(u64, Retired)>>], finished: u64) -> Vec<(u64, Retired)> {
+    let mut done = Vec::new();
+    for queue in queues {
+        let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
+        if n != 0 {
+            done.extend(retired.drain(..n));
+        }
+    }
+    done
+}
+
+#[cfg(test)]
+mod retired_tests {
+    use super::{Retired, retired_queue, retired_take};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    /// Says its name when it is dropped.
+    struct Told(&'static str, Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for Told {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// Whatever queue an object waits in, it goes when the submission it
+    /// waited for is behind it and not before; one behind a later number in
+    /// its queue (a thread overtaken) goes with that one, later than it could.
+    #[test]
+    fn what_is_retired_in_several_queues_goes_after_its_own_submission() {
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let queues: [Mutex<VecDeque<(u64, Retired)>>; 3] = [const { Mutex::new(VecDeque::new()) }; 3];
+        let put = |queue: usize, at: u64, name: &'static str| {
+            queues[queue].lock().unwrap().push_back((at, Retired::Any(Box::new(Told(name, gone.clone())))));
+        };
+        put(0, 5, "a5");
+        put(0, 7, "a7");
+        put(1, 6, "b6");
+        put(1, 4, "b4 behind b6");
+        put(2, 9, "c9");
+        let names = |taken: Vec<(u64, Retired)>| {
+            drop(taken);
+            std::mem::take(&mut *gone.lock().unwrap())
+        };
+        assert!(names(retired_take(&queues, 3)).is_empty());
+        assert_eq!(names(retired_take(&queues, 5)), ["a5"]);
+        assert_eq!(names(retired_take(&queues, 6)), ["b6", "b4 behind b6"]);
+        assert!(names(retired_take(&queues, 8)) == ["a7"]);
+        assert_eq!(names(retired_take(&queues, 9)), ["c9"]);
+        assert!(queues.iter().all(|q| q.lock().unwrap().is_empty()));
+    }
+
+    /// A thread keeps the queue it took, and threads take them in turn.
+    #[test]
+    fn a_thread_keeps_its_queue() {
+        if std::env::var_os("LEONIDA_RETIRE_QUEUES").is_some_and(|v| v == "0") {
             return;
         }
-        retired.drain(..n).collect()
-    };
-    // Let go of on the reaper thread ([`reaper`]), if there is one.
-    if let Some(tx) = reaper()
-        && let Err(std::sync::mpsc::SendError(Reaped::Objects(done))) = tx.send(Reaped::Objects(done))
-    {
-        drop(done);
+        let mine = retired_queue();
+        assert_eq!(retired_queue(), mine);
+        let others: Vec<usize> = (0..4).map(|_| std::thread::spawn(|| (retired_queue(), retired_queue())).join().unwrap()).map(|(a, b)| {
+            assert_eq!(a, b);
+            a
+        }).collect();
+        assert!(others.iter().all(|&q| q < super::RETIRED_QUEUES));
+        assert!(others.windows(2).any(|w| w[0] != w[1]), "{others:?}");
     }
+}
+
+/// Objects handed to the reaper thread ([`reaper`]) that it has not dropped
+/// yet: its line is as long as what is handed to it, and what waits there
+/// holds its memory.
+static REAPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the memory lines: the objects let go that wait for the submissions
+/// that may use them ([`retire`], [`bury_lag`]), and those handed to the
+/// reaper thread and not dropped yet.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waiting_to_go() -> [u64; 2] {
+    let waiting: usize = RETIRED.iter().map(|queue| queue.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
+    [waiting as u64, REAPING.load(Ordering::Relaxed)]
 }
 
 /// Whether what the host is done with is let go of on a thread of its own
@@ -569,7 +738,13 @@ fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
                             }
                             Reaped::Objects(objects) => {
                                 let _reaping = crate::timeline::span("reaper: retired objects dropped");
+                                let handed = objects.len() as u64;
                                 drop(objects);
+                                REAPING.fetch_sub(handed, Ordering::Relaxed);
+                            }
+                            Reaped::Fronts(fronts) => {
+                                let _reaping = crate::timeline::span("reaper: lists' fronts dropped");
+                                drop(fronts);
                             }
                         }
                     }
@@ -581,15 +756,18 @@ fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
 }
 
 /// What goes to the reaper thread ([`reaper`]): landed flights' host lists
-/// ([`land`]), or retired objects whose submissions have run ([`bury`]).
+/// ([`land`]), retired objects whose submissions have run ([`bury`]), or a
+/// submission's lists' fronts once they are joined ([`fronts_let_go`]).
 enum Reaped {
     Lists(Vec<(Vec<crate::list::Detached>, Vec<usize>)>),
     Objects(Vec<(u64, Retired)>),
+    Fronts(Vec<ListFront>),
 }
 
 // SAFETY: the lists have run and nothing else names them; D3D12 objects
 // may be released and reset on any thread (as the line, which held them,
-// and [`Retired`]).
+// and [`Retired`]); lists' fronts are counted references to copies and
+// staging buffers, which any thread lets go of.
 unsafe impl Send for Reaped {}
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -720,6 +898,11 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Leonida: the card's idle microseconds since the start, as [`CARD_CLOCK_US`]'s first and never
+/// reset: `crate::ab` reads the card's idle and busy time a frame of each phase from it (where the
+/// frame stands at the submitting thread, a change on the card shows there and not in the frame).
+pub(crate) static CARD_IDLE_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -736,8 +919,8 @@ fn working(on: bool) -> bool {
     since != 0
 }
 
-/// [`WORKING`] as of now: microseconds worked so far.
-fn worked() -> u64 {
+/// [`WORKING`] as of now: microseconds worked so far (also `crate::ab`'s, per phase).
+pub(crate) fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
     WORKING[0].load(Ordering::Relaxed) + now
@@ -791,6 +974,111 @@ fn card_clock_watch(clock: &'static CardClock) {
             state.1 = Some((std::time::Instant::now(), worked()));
         }
     }
+}
+
+/// Leonida: a gate in the card's queue ([`Host::execute_gated`]): its fence, which the queue waits
+/// on in front of the lists that need what is done before it opens; the host's fence, by which the
+/// gate's thread sees the card get as far as the list of ours it follows; the last value given out
+/// and the last one opened; and the line of what to do before each value is set.
+struct Gate {
+    fence: ID3D12Fence,
+    main: ID3D12Fence,
+    given: std::sync::atomic::AtomicU64,
+    opened: std::sync::atomic::AtomicU64,
+    line: Mutex<std::collections::VecDeque<GateWork>>,
+    moved: std::sync::Condvar,
+}
+
+/// The gate ([`Host::gate`]), made at the first ask.
+static GATE: OnceLock<Option<Gate>> = OnceLock::new();
+
+/// Leonida: the gate's last value given out and not opened yet, 0 none: a list with a draw that
+/// needs what the gate's thread does first waits behind it ([`HostList::wait_gate`]).
+pub(crate) fn gate_pending() -> u64 {
+    let Some(Some(gate)) = GATE.get() else {
+        return 0;
+    };
+    let given = gate.given.load(Ordering::Acquire);
+    if gate.opened.load(Ordering::Acquire) >= given { 0 } else { given }
+}
+
+/// What the gate's thread is given: the host fence's value to wait for, the gate's value to set
+/// then, and what to do before it sets it.
+type GateWork = (u64, u64, Box<dyn FnOnce() + Send>);
+
+// SAFETY: fences (free-threaded) and a line behind a lock.
+unsafe impl Send for Gate {}
+// SAFETY: as above.
+unsafe impl Sync for Gate {}
+
+/// Gates opened, and the microseconds from the card reaching one to its opening (the most the
+/// lists behind it waited on the card), for the frame lines ([`gate_line`]).
+#[cfg(feature = "diagnostics")]
+static GATE_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The gate's thread: for each in turn, once the card has run everything up to its list, what it
+/// was given is done and the gate opened. A panic in it still opens the gate: the card would
+/// otherwise wait for good.
+fn gate_watch(gate: &'static Gate) {
+    // SAFETY: a plain event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    loop {
+        let (after, value, then) = {
+            let mut line = gate.line.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(next) = line.pop_front() {
+                    break next;
+                }
+                line = gate.moved.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // SAFETY: the host's fence and this thread's event.
+        unsafe {
+            if gate.main.GetCompletedValue() < after && gate.main.SetEventOnCompletion(after, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        let reached = std::time::Instant::now();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(then)).is_err() {
+            tracing::warn!("what was to be done before a gate in the card's queue opened panicked; the gate is opened");
+        }
+        // SAFETY: the gate's fence, set from here.
+        if let Err(e) = unsafe { gate.fence.Signal(value) } {
+            tracing::warn!(error = %e, "a gate in the card's queue could not be opened");
+        }
+        gate.opened.store(value, Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        {
+            GATE_US[0].fetch_add(1, Ordering::Relaxed);
+            GATE_US[1].fetch_add(reached.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Submissions with a list behind a gate: those that found it open, and those the card had to wait
+/// for at it ([`Host::wait_at_gate`]).
+#[cfg(feature = "diagnostics")]
+static GATE_FOUND: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The gates' line of the frame lines, per frame ([`GATE_US`], [`GATE_FOUND`]).
+#[cfg(feature = "diagnostics")]
+fn gate_line(frames: f64) {
+    let [opened, us] = [0, 1].map(|i| GATE_US[i].swap(0, Ordering::Relaxed));
+    let [open, shut] = [0, 1].map(|i| GATE_FOUND[i].swap(0, Ordering::Relaxed));
+    if opened + open + shut == 0 {
+        return;
+    }
+    tracing::info!(
+        "gates in the card's queue per frame (LEONIDA_BAKE_AHEAD): {:.2} opened, {:.3} ms on average from the card reaching \
+         the list they follow to the opening; submissions behind one {:.2} that found it open, {:.2} that made the card wait at it",
+        opened as f64 / frames,
+        us as f64 / 1e3 / opened.max(1) as f64,
+        open as f64 / frames,
+        shut as f64 / frames,
+    );
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -1292,7 +1580,9 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// With when it was made ([`now_ms`]): [`allocator_trim`] takes an old
+    /// one anew at the list's reset.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1311,7 +1601,7 @@ pub(crate) struct HostList {
     twins: Mutex<ByCopy<TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1338,6 +1628,17 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// How often the list was reset: what it keeps ([`HostList::keep_once`]) is kept until the next.
+    resets: std::sync::atomic::AtomicU64,
+    /// Leonida: the number of the copy of the picture without the interface the list recorded
+    /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
+    hudless: std::sync::atomic::AtomicU64,
+    /// Leonida: the G-buffer pass's depth, motion vectors and size the list bound last
+    /// (`crate::fg::gbuffer`); taken when the list is submitted.
+    gbuffer: Mutex<Option<(u64, u64, [u32; 2])>>,
+    /// Leonida: the gate in the card's queue the list waits behind ([`Host::execute_gated`]): the
+    /// highest value asked for, 0 none; taken when the list is submitted.
+    gate: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1352,6 +1653,15 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A host list's own prelude: its allocator with when it was made
+/// ([`now_ms`]), as the list's own ([`allocator_trim`]).
+type ListPrelude = (Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList);
+
+/// A prelude just made, as a host list keeps it.
+fn list_prelude((allocator, list): Prelude) -> ListPrelude {
+    (Mutex::new((allocator, now_ms())), list)
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -1418,17 +1728,13 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 "#;
 const PLANE_STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
 }
 "#;
 const PLANE_FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return twin.Load(int4(int2(p.xy), 0, 0));
 }
@@ -1538,10 +1844,28 @@ impl PlanePass {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         };
-        // SAFETY: the root signature is inside the pixel shader; the
-        // description points at live data and never releases its pointer.
+        // Wine's HLSL compiler leaves RootSignature attributes out of the bytecode.
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let parameter = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        // SAFETY: the range, root signature and bytecode live through the calls.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let root = plane_root_signature(device, &parameter)?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
@@ -1571,6 +1895,34 @@ impl PlanePass {
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
+    }
+}
+
+/// Serializes the single root parameter used by the plane pass or its test draw.
+///
+/// # Safety
+/// Any descriptor ranges referenced by the parameter must live through this call.
+pub(crate) unsafe fn plane_root_signature(
+    device: &ID3D12Device,
+    parameter: &D3D12_ROOT_PARAMETER1,
+) -> windows::core::Result<ID3D12RootSignature> {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: parameter,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob = None;
+    // SAFETY: the description borrows the live parameter and its ranges.
+    unsafe {
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
     }
 }
 
@@ -1866,6 +2218,10 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Indirect dispatches that asked for more groups in x than one dispatch runs, likewise: the
+/// most one asked for, and the groups that did not run for it (`crate::indirect`'s notes).
+static WIDE_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`LEONIDA_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -1970,6 +2326,9 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    /// Leonida: in the card's own memory, which the CPU maps ([`scratch_card`]); else upload
+    /// memory in the PC's.
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2050,6 +2409,46 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Leonida: scratch chunks in the card's memory no list holds ([`scratch_card`]), at most
+/// [`SPARE_CARD_MOST`] bytes of them.
+static SPARE_CARD: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The most bytes of chunks in the card's memory kept while no list holds them (as many as the
+/// submissions' own memory keeps there, `send::kept`).
+const SPARE_CARD_MOST: u64 = 256 << 20;
+
+/// Leonida: whether lists' scratch memory lies in the card's own memory, which the CPU maps and
+/// writes through the bus (`D3D12_HEAP_TYPE_GPU_UPLOAD`, a resizable BAR), instead of upload
+/// memory in the PC's: on where the card's budget is 9 GiB or more at the first ask (cards of 12 GB
+/// and up; it holds some hundreds of MB more of the card's memory, at most [`SPARE_CARD_MOST`] of
+/// them idle), `LEONIDA_SCRATCH_CARD=1` or `0` either way, `LEONIDA_AB` by turns.
+///
+/// What lists put there is read by the card at the head of a draw's work: the constant buffers
+/// of tables made afresh (some 23,000 a frame, 9 MB, `port_cbv.rs`), root constant buffers not on
+/// 256 bytes, the batch pass's job table, expanded vertices. In the PC's memory each first read
+/// of them crosses the bus. The card stood 96 % busy at 72 of its 165 W, and each draw more cost
+/// the frame some 2 us at either resolution (`docs/findings.md`): waiting, not working. The same
+/// bytes go to the same offsets; the CPU only writes this memory (`crate::safecopy` for the
+/// fills), and the list threads that write it have room (they wait 43 % of their time).
+///
+/// Measured (Series X, the title's dynamic resolution from 1080 lines, frame generation off, RTX
+/// 4060 Ti 16 GB on PCIe 4.0 x8, 2026-11-29), in turns of 4 s with three other switches: moving
+/// (133 phases) the card's busy time a frame -1.70 +-0.41 ms; standing (95 phases in 23 views)
+/// -0.92 +-0.44 ms, the frame's median -0.91 +-0.63 and mean -1.47 +-0.65 ms. No fault.
+fn scratch_card(host: &Host) -> bool {
+    const SWITCH: &str = "LEONIDA_SCRATCH_CARD";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var(SWITCH).as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => host.video_memory().is_some_and(|[budget, ..]| budget >= 9 << 30),
+    })
+}
 
 /// Whether a list's read-back buffers are kept, when the list is reset, for
 /// the next read backs of their sizes (`LEONIDA_READ_BACK_POOL=0`: each is
@@ -2194,18 +2593,253 @@ fn read_backs_line(frames: f64) {
     );
 }
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// Whether the scratch buffers of the batched clamps
+/// ([`HostList::batch_place`]) are shared by the lists
+/// (`LEONIDA_BATCH_SCRATCH_POOL=0`: a list keeps every one it ever took for
+/// as long as it lives, as before; `LEONIDA_AB` can name it).
+///
+/// Such a buffer is 64 KiB of the card's own memory and holds the clamped
+/// records of eight batches. A list took one more whenever a recording had
+/// more batches than its buffers held, and kept them all from recording to
+/// recording; host lists are reset and handed to the next recording that
+/// asks (`crate::list::recycle`), so in time every list held as many as the
+/// heaviest recording it ever served, and nothing counted them.
+///
+/// In the play session of 2026-11-27 (RTX 4060 Ti, some 1,100 indirect
+/// commands bounded a frame, 1,589 host lists alive) 50,000 card buffers of
+/// 60 KiB on average, 3.0 GB, were made after the world had loaded, fewer
+/// with every minute in one place and many again in the next, as marks of
+/// the most ever needed rise; the card's memory in use rose by as much in
+/// each 42 seconds, beside everything the memory lines count, until the card
+/// was full and textures were let go and made again for want of room. No
+/// line said which buffers those were (`crate::census` now does, by the line
+/// of the source that made them): that they were these is what their size,
+/// their number and the way they came say, not something counted.
+///
+/// With the switch a list gives its buffers to a table when it is reset
+/// ([`give_batches`]) and a recording takes one from there before one is
+/// made, as lists share their scratch chunks ([`scratch_pool`]): as many are
+/// alive as the lists recorded and not yet reset need, plus those kept.
+///
+/// Why a buffer in the table is nobody's, and in the state the next
+/// recording expects: a list is reset only after its last submission has
+/// finished, and every recording leaves the buffers it used in the common
+/// state when it closes ([`HostList::batches_common`]); one that was never
+/// closed or never sent ran no state change at all.
+fn batch_pool() -> bool {
+    crate::toggled!("LEONIDA_BATCH_SCRATCH_POOL")
+}
+
+/// The bytes of a scratch buffer of the batched clamps.
+const BATCH_SCRATCH: u64 = (BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT) as u64;
+
+/// The most such buffers kept while no list holds them: 64 MiB of the card's
+/// memory. What a reset gives back past that is let go, as all of a list's
+/// were when the list went.
+const SPARE_BATCHES_MOST: usize = 1024;
+
+/// A scratch buffer of the batched clamps no list holds.
+struct SpareBatch(ID3D12Resource);
+
+// SAFETY: a D3D12 resource (free-threaded) that nothing else names.
+unsafe impl Send for SpareBatch {}
+
+/// Those buffers ([`batch_pool`]).
+static SPARE_BATCHES: Mutex<Vec<SpareBatch>> = Mutex::new(Vec::new());
+
+/// Since the last frame-rate line: scratch buffers of the batched clamps
+/// made, taken from the table, kept there at a list's reset, and let go there
+/// (the table full).
+static BATCH_SCRATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// How many of `given` scratch buffers a table takes that holds `kept` of at
+/// most `most`; the rest is let go.
+fn batches_kept(kept: usize, given: usize, most: usize) -> usize {
+    given.min(most.saturating_sub(kept))
+}
+
+/// A list is done with the scratch buffers of its batched clamps (it was
+/// reset after its submissions ran): kept for the next recordings
+/// ([`batch_pool`]).
+fn give_batches(mut buffers: Vec<ID3D12Resource>) {
+    if buffers.is_empty() {
+        return;
+    }
+    {
+        let mut spare = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = batches_kept(spare.len(), buffers.len(), SPARE_BATCHES_MOST);
+        BATCH_SCRATCHES[2].fetch_add(kept as u64, Ordering::Relaxed);
+        BATCH_SCRATCHES[3].fetch_add((buffers.len() - kept) as u64, Ordering::Relaxed);
+        spare.extend(buffers.drain(..kept).map(SpareBatch));
+    }
+    // The rest is released outside the lock.
+    drop(buffers);
+}
+
+/// A scratch buffer for eight batches of clamped records, in the common
+/// state: one kept ([`SPARE_BATCHES`]) or a new one.
+fn take_batch_scratch() -> Option<ID3D12Resource> {
+    if batch_pool()
+        && let Some(SpareBatch(buffer)) = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        BATCH_SCRATCHES[1].fetch_add(1, Ordering::Relaxed);
+        return Some(buffer);
+    }
+    BATCH_SCRATCHES[0].fetch_add(1, Ordering::Relaxed);
+    let made = host()?.uav_buffer(BATCH_SCRATCH)?;
+    name(&made, || format!("indirect batches {BATCH_SCRATCH:#x}"));
+    Some(made)
+}
+
+/// Whether host command allocators are taken anew now and then
+/// (`LEONIDA_ALLOCATOR_TRIM=1`; off by default), and after how many seconds
+/// (`LEONIDA_ALLOCATOR_TRIM_S`, 30, 5 to 3600).
+///
+/// A D3D12 command allocator never gives back the memory of the most its
+/// list ever recorded into it: a list that once took a loading frame's
+/// commands keeps that for the run. In the play session of 2026-11-27 here
+/// 1,589 host lists alive stood for about 5.5 GB of the process's private
+/// memory; where the switch comes from, 1,600 allocators (host lists and
+/// their preludes) held about 2.3 GB.
+///
+/// With the switch a list's reset, and a prelude before it records again
+/// (the only moments its allocator holds nothing that runs), takes a new
+/// allocator when the one it has is that old, and the old one goes behind
+/// the submissions still running ([`retire`]). Host lists that waited idle
+/// for that long go too, with their allocators (`crate::list`'s pool: the
+/// lists a spike left over are at its bottom and are not reset again). A
+/// title's list that it does not reset keeps its allocator: only resets
+/// swap.
+///
+/// What it costs: a new allocator grows again as its list records, a few
+/// calls into the driver each time, for every list once in that many
+/// seconds. Off until a run says what the memory lines and the frame times
+/// make of it.
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA 64d4931 (`VICTORY_ALLOCATOR_TRIM`;
+/// there the memory stack by skornuta, skornuta/victory-memory-stack
+/// 57fb136, patches 13 and 17).
+pub(crate) fn allocator_trim() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(secs) = TEST_ALLOCATOR_TRIM.get() {
+        return Some(secs);
+    }
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("LEONIDA_ALLOCATOR_TRIM")
+            .is_some_and(|v| v == "1")
+            .then(|| allocator_trim_secs(std::env::var("LEONIDA_ALLOCATOR_TRIM_S").ok().as_deref()))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`allocator_trim`], for its thread only.
+    static TEST_ALLOCATOR_TRIM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`allocator_trim`]'s seconds for a value of `LEONIDA_ALLOCATOR_TRIM_S`.
+fn allocator_trim_secs(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600)
+}
+
+/// Whether an allocator made at `made` is taken anew at `now` (both
+/// [`now_ms`]) with a trim of `secs` seconds.
+fn allocator_old(made: u64, now: u64, secs: u64) -> bool {
+    now.saturating_sub(made) >= secs * 1000
+}
+
+/// Since the last frame-rate line: host lists' allocators and preludes'
+/// allocators taken anew, and idle host lists let go ([`allocator_trim`]).
+pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
+/// new one if it is old enough, and the old one is retired. Whether it was
+/// (the new one needs no reset). To be called only where the allocator's
+/// last commands have run. Without the switch: nothing, false.
+fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, which: usize) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if !allocator_old(*made, now, secs) {
+        return false;
+    }
+    // The old one serves on if no new one is to be had, and is asked about
+    // again that much later.
+    *made = now;
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let fresh: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    let Ok(fresh) = fresh else {
+        return false;
+    };
+    retire(std::mem::replace(allocator, fresh));
+    ALLOCATOR_TRIMS[which].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// For the frame-rate line: what [`allocator_trim`] did since the last one,
+/// if anything.
+fn allocator_trim_line() {
+    let t: Vec<u64> = ALLOCATOR_TRIMS.iter().map(|t| t.swap(0, Ordering::Relaxed)).collect();
+    if t.iter().all(|&n| n == 0) {
+        return;
+    }
+    tracing::info!(
+        "command allocators taken anew since the last line (LEONIDA_ALLOCATOR_TRIM=1): {} of host lists at their resets, {} of preludes; \
+         {} idle host lists let go",
+        t[0],
+        t[1],
+        t[2]
+    );
+}
+
+/// For the frame-rate line: what [`batch_pool`] did per frame, if a batch
+/// took a buffer or a list gave some back.
+fn batch_scratch_line(frames: f64) {
+    let b: Vec<u64> = BATCH_SCRATCHES.iter().map(|b| b.swap(0, Ordering::Relaxed)).collect();
+    if b.iter().all(|&n| n == 0) {
+        return;
+    }
+    let kept = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "scratch buffers of batched clamps per frame: {:.1} made, {:.1} taken from those kept; at their lists' resets {:.1} kept and \
+         {:.1} let go; {kept} kept now, {:.1} MB of the card's memory (LEONIDA_BATCH_SCRATCH_POOL=0: a list keeps all it ever took, \
+         as before; now {})",
+        b[0] as f64 / frames,
+        b[1] as f64 / frames,
+        b[2] as f64 / frames,
+        b[3] as f64 / frames,
+        (kept as u64 * BATCH_SCRATCH) as f64 / (1 << 20) as f64,
+        if batch_pool() { "on" } else { "off" }
+    );
+}
+
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`], or [`SPARE_CARD`] with
+/// [`scratch_card`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    let card = scratch_card(host) && host.mapped_card_memory();
+    let spare = if card { &SPARE_CARD } else { &SPARE };
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some(chunk) = spare.lock().unwrap_or_else(|e| e.into_inner()).take(size)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    // (In the PC's memory after all if the card's could not be had.)
+    let made = if card { host.mapped_card_buffer(size, false) } else { None };
+    let card = made.is_some();
+    let (buffer, data) = match made {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
+    };
+    name(&buffer, || if card { "list scratch in the card's memory".into() } else { "list scratch".into() });
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     // SAFETY: a live buffer.
@@ -2214,6 +2848,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        card,
     })
 }
 
@@ -2227,16 +2862,19 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare_card = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
+            let back = if !scratch_pool() {
+                Some(chunk)
+            } else if chunk.card {
+                spare_card.give(chunk, size, SPARE_CARD_MOST)
+            } else {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
                 };
                 spare.give(chunk, size, limit)
-            } else {
-                Some(chunk)
             };
             match back {
                 None => {
@@ -2647,6 +3285,48 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+/// Runs of addresses, joined where they meet or overlap.
+#[derive(Default)]
+pub(crate) struct Spans(std::collections::BTreeMap<u64, u64>);
+
+impl Spans {
+    /// Adds `[start, end)`.
+    pub(crate) fn add(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let (mut start, mut end) = (start, end);
+        // The run that begins before `start` and reaches it takes the new one in.
+        if let Some((&s, &e)) = self.0.range(..start).next_back()
+            && e >= start
+        {
+            if e >= end {
+                return;
+            }
+            start = s;
+        }
+        // Every run that begins inside (or right at the end) is joined to it.
+        let inside: Vec<u64> = self.0.range(start..=end).map(|(&s, _)| s).collect();
+        for s in inside {
+            if let Some(e) = self.0.remove(&s) {
+                end = end.max(e);
+            }
+        }
+        self.0.insert(start, end);
+    }
+
+    /// Whether any byte of `[start, end)` is in a run.
+    pub(crate) fn touches(&self, start: u64, end: u64) -> bool {
+        // (The runs do not overlap: only the last one that begins before `end` can reach in.)
+        end > start && self.0.range(..end).next_back().is_some_and(|(_, &e)| e > start)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+}
+
 #[derive(Default)]
 struct Deferred {
     /// Destination, source, bytes.
@@ -2660,6 +3340,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The resources [`HostList::keep_once`] kept, by address (the standard hash: COM objects' addresses are spread
+    /// badly by [`AddressHash`]).
+    kept_once: std::collections::HashSet<usize>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -2676,6 +3359,16 @@ struct Deferred {
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Last GPU source copied into each aliased host texture in this list.
     texture_aliases: ByCopy<usize>,
+    /// The title memory shaders of this list may write through buffer views
+    /// ([`HostList::shaders_write`]), since its reset.
+    shader_spans: Spans,
+    /// Of it, what was declared since the list's open batch of indirect records was opened
+    /// ([`HostList::batch_opened`]; `LEONIDA_INDIRECT_BATCH=4`).
+    batch_spans: Spans,
+    /// Diagnostics (`LEONIDA_BATCH_WHY=1`): the program bound now, and every range declared
+    /// since the batch was opened with the program it was declared for.
+    #[cfg(feature = "diagnostics")]
+    batch_writers: (std::sync::Arc<str>, Vec<(u64, u64, std::sync::Arc<str>)>),
     /// Of them, those the list's prelude copies into their host copies if
     /// the submission finds them changed ([`HostList::upload_in_prelude`]).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
@@ -2700,6 +3393,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// With [`list_fronts`]: what the list's steps say of its refreshes, made
+    /// when the list is closed ([`Fronts`]); the submission's refreshes in
+    /// front take them out ([`Batch::refresh_front`]).
+    fronts: Option<Box<Fronts>>,
 }
 
 impl Deferred {
@@ -3176,8 +3873,43 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Leonida: who runs lists synchronously (`Host::execute`, `Host::execute_sync_internal`): each such
+/// call settles everything in the air first ("a synchronous submission or present" among the settles),
+/// which on a tour stood the submitting thread 9 to 12 ms a frame for seconds at a time (2026-11-29).
+/// Counted by the call's place in the code, with the time the call took, for the frame-rate line.
+#[cfg(feature = "diagnostics")]
+mod sync_callers {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::Mutex;
+
+    static CALLS: Mutex<Option<HashMap<&'static Location<'static>, (u64, u64)>>> = Mutex::new(None);
+
+    pub(super) fn note(caller: &'static Location<'static>, took: std::time::Duration) {
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = calls.get_or_insert_with(HashMap::new).entry(caller).or_default();
+        e.0 += 1;
+        e.1 += took.as_micros() as u64;
+    }
+
+    /// The places that ran lists synchronously since the last line, by the time they took.
+    pub(super) fn line(frames: f64) {
+        let Some(calls) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let mut by: Vec<_> = calls.into_iter().collect();
+        by.sort_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+        let text: Vec<String> = by
+            .iter()
+            .take(6)
+            .map(|(at, (n, us))| format!("{}:{} {:.2}/frame {:.2} ms", at.file(), at.line(), *n as f64 / frames, *us as f64 / 1000.0 / frames))
+            .collect();
+        if !text.is_empty() {
+            tracing::info!("lists run synchronously per frame, by where they were run: {}", text.join("; "));
+        }
+    }
+}
+
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -3252,6 +3984,33 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
+/// Whether a shader's write went into `[at, at + len)` lately: into a 4 KiB page of them in the last 600
+/// frames, or with `LEONIDA_LANDED_EXACT=1` into those bytes, by cells of 8
+/// (`crate::watch::landed_lately_exact`: this span of 512 frames or the one before; `LEONIDA_AB` can name it).
+///
+/// Why the cells are kept: the title's constants lie beside a small buffer its shaders write (16 bytes apart at
+/// the save), and by pages they never are the title's own: three copies of 0xd0 to 0x230 bytes a frame each
+/// wait for every flight, 35 to 65 ms of the submitting thread's 110 ms a frame (2026-11-27).
+/// Off by default: in one run with the switch turned every 20 s the frame was no shorter with it (median
+/// 110.2 ms against 103.1 over 33 phases, while pipelines compiled and three builds ran beside the game), and
+/// the wait's own line named the copy's destination as written by a shader lately in both halves. A copy that
+/// waited is put into title memory by its landing, which is noted like a shader's write: once a destination
+/// is noted it stays so, whichever way the question is asked. That is the next thing to take apart.
+fn landed_lately(at: usize, len: usize) -> bool {
+    let exact = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("LEONIDA_LANDED_EXACT").is_some_and(|v| v == "1"));
+        #[cfg(feature = "diagnostics")]
+        let on = crate::ab::pick("LEONIDA_LANDED_EXACT").unwrap_or(on);
+        on
+    };
+    if exact {
+        crate::watch::landed_lately_exact(at, len)
+    } else {
+        crate::watch::landed_lately(at, len, 600)
+    }
+}
+
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
 /// (`LEONIDA_FILL_TITLE=1`; off by default).
@@ -3278,7 +4037,7 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     // Leonida: `LEONIDA_AB=<s>,LEONIDA_FILL_TITLE` turns it on and off by turns in one run.
     #[cfg(feature = "diagnostics")]
     let on = crate::ab::pick("LEONIDA_FILL_TITLE").unwrap_or(on);
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !landed_lately(src, len))
 }
 
 /// Whether a copy at its place in a list ([`place`]) into bytes that flights in the air have declared
@@ -3300,14 +4059,22 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
 /// What can go wrong: a flight in the air whose shader does write those bytes, for the first time in 600
 /// frames, lands after the copy was taken: title memory holds its bytes, not the copy's, until this
 /// submission lands (the card has them in the right order all along).
-fn placed_is_titles(dst: usize, len: usize) -> bool {
+///
+/// `declared`: whether a flight in the air declares the destination at all. Where none does, nothing in the air
+/// can write it, whatever landed there before: the copy is the title's own as far as the destination goes, and
+/// only its source is in question (`place::Placed::titles`). The title's ring is such a place: a shader's small
+/// buffer was there some frames ago, so "lately" always said yes, and three copies of 0xd0 to 0x230 bytes a
+/// frame each waited for every flight, 45 to 60 ms of the submitting thread's 105 ms a frame; the wait's own
+/// line said "a shader's write went into its destination, which no flight declares, lately" for 1,042 of
+/// 1,098 of them (2026-11-27). `LEONIDA_PLACED_UNDECLARED=0`: asked of every destination, as before.
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACED_TITLE").is_some_and(|v| v == "1"));
     // `LEONIDA_AB=<s>,LEONIDA_PLACED_TITLE` turns it on and off by turns in one run.
     #[cfg(feature = "diagnostics")]
     let on = crate::ab::pick("LEONIDA_PLACED_TITLE").unwrap_or(on);
-    on && len <= SMALL && !crate::watch::landed_lately(dst, len, 600)
+    on && len <= SMALL && (!declared && crate::toggled!("LEONIDA_PLACED_UNDECLARED") || !landed_lately(dst, len))
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -3456,8 +4223,12 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if written.is_empty() {
         return None;
     }
-    // Destinations of copies at their place, if a step reads them.
-    let mut placed: Vec<(usize, usize)> = Vec::new();
+    // Copies at their place that wait if a step reads their destination: each by its address in its list's
+    // steps, and that destination.
+    let mut placed: Vec<(usize, usize, usize)> = Vec::new();
+    // Diagnostics: and why each was not taken for the title's own.
+    #[cfg(feature = "diagnostics")]
+    let mut placed_why: Vec<(usize, usize, &'static str)> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
             match step {
@@ -3509,7 +4280,11 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 Step::Run(_) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
-                    place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
+                    place::Waits::ForReaders => {
+                        placed.push((std::ptr::from_ref::<place::Placed>(p) as usize, p.dst, p.dst + p.len));
+                        #[cfg(feature = "diagnostics")]
+                        placed_why.push((p.dst, p.dst + p.len, p.why_waits(written)));
+                    }
                     place::Waits::Yes => {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
@@ -3526,11 +4301,21 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if placed.is_empty() {
         return None;
     }
-    let (_kind, _at, _len) = place::reader(runs, placed)?;
+    // Only by a step behind the copy (`place::readers_in_order`): one ahead of it wants the bytes from before.
+    let in_order = place::readers_in_order();
+    let found = place::reader(runs, &placed, in_order, |_, _| false);
+    #[cfg(feature = "diagnostics")]
+    if count && in_order && found.is_none() && place::reader(runs, &placed, false, |_, _| false).is_some() {
+        place::AHEAD.fetch_add(1, Ordering::Relaxed);
+    }
+    let (_kind, _at, _len) = found?;
     // Named for the frame line (it was the one wait there with no name: 20-37 ms once a frame at the dock,
     // 2026-11-27).
     #[cfg(feature = "diagnostics")]
     if count {
+        if let Some(&(.., why)) = placed_why.iter().find(|w| w.0 < _at + _len && _at < w.1) {
+            refused(why);
+        }
         blame(_kind, written, _at, _len);
     }
     Some(WHY_READ)
@@ -3611,9 +4396,14 @@ fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
     let (parts, lists) = *MOST.get_or_init(|| (of("LEONIDA_JOIN_PARTS").unwrap_or(1).max(1), of("LEONIDA_JOIN_LISTS").unwrap_or(48).max(1)));
+    // Named in `LEONIDA_AB`: the parts asked for (8 when not asked) against
+    // `LEONIDA_JOIN_PARTS_AB` (1 when not set). ReZOnGithub/VIctory-lap
+    // f2c7109 measured 2 against 8 at -0.87 +-0.18 ms a frame there.
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("LEONIDA_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+        static OTHER: OnceLock<usize> = OnceLock::new();
+        let other = *OTHER.get_or_init(|| of("LEONIDA_JOIN_PARTS_AB").unwrap_or(1).max(1));
+        return (if on { if parts > 1 { parts } else { 8 } } else { other }, lists);
     }
     (parts, lists)
 }
@@ -3857,6 +4647,12 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Leonida: the number of the last submission the card has finished (for lists sent ahead with
+/// [`Host::execute_ahead`], which may be reset once it has).
+pub(crate) fn finished_submission() -> u64 {
+    FINISHED.load(Ordering::Acquire)
 }
 
 /// Whether a draw that finds no free dynamic descriptor slot waits for the
@@ -4455,12 +5251,44 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let ahead = place::AHEAD.swap(0, Ordering::Relaxed) as f64 / frames;
+            if ahead > 0.0 {
+                tracing::info!(
+                    "copies at their place whose bytes wait for flights, read on the CPU only ahead of them, per frame \
+                     (LEONIDA_PLACED_READERS; 0 holds these too): {ahead:.2} submissions not held for flights"
+                );
+            }
+        }
     }
     card_steps::log(frames);
     read_backs_line(frames);
+    batch_scratch_line(frames);
+    allocator_trim_line();
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::texture::alias_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::draw::dispatch_sizes_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::draw::indirect_runs_line(frames);
+    #[cfg(feature = "diagnostics")]
+    sync_callers::line(frames);
+    #[cfg(feature = "diagnostics")]
+    gate_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::draw::batch_why_line(frames);
     crate::watch::port_guard_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::watch::fault_asks_line(frames);
+    #[cfg(feature = "diagnostics")]
+    retire_waits_line(frames);
+    #[cfg(feature = "diagnostics")]
+    buffers_made::line();
+    #[cfg(feature = "diagnostics")]
+    crate::residency::line();
     crate::port_journal::line(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
@@ -4479,6 +5307,8 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod buffers_made;
 mod card_steps;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
@@ -4492,6 +5322,9 @@ mod trainer;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+// For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
+#[cfg(feature = "diagnostics")]
+pub(crate) use send::beside_line as send_beside_line;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4927,7 +5760,7 @@ impl Host {
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(self.make_prelude().map(list_prelude));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4953,7 +5786,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -4969,6 +5802,10 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: std::sync::atomic::AtomicU64::new(0),
+                hudless: std::sync::atomic::AtomicU64::new(0),
+                gbuffer: Mutex::new(None),
+                gate: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5013,7 +5850,9 @@ impl Host {
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let idle = since.elapsed().as_micros() as u64;
+            CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+            CARD_IDLE_TOTAL_US.fetch_add(idle, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
@@ -5169,6 +6008,14 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    // (`send::take`'s long copies run beside this recording,
+                    // which names offsets only; with the up-copy check they
+                    // are waited for first, as before.)
+                    if let Some(own) = &own
+                        && upcheck::on()
+                    {
+                        own.settle();
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -5246,6 +6093,14 @@ impl Host {
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
+                    }
+                    // The bytes the list sends are all there before it can
+                    // run (`send::take_beside`), and before the CPU sides
+                    // they come from are written again (the copies at their
+                    // place behind this, the next submission's refreshes).
+                    if let Some(own) = &own {
+                        let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
+                        own.settle();
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6023,18 +6878,28 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        #[cfg(feature = "diagnostics")]
+        let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false);
+        #[cfg(feature = "diagnostics")]
+        sync_callers::note(caller, began.elapsed());
     }
 
     /// Runs a closed internal upload-only host list synchronously without
     /// draining title queues (`queue::before_sync`), so it is deadlock-safe
     /// when invoked from `LEONIDA_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+        #[cfg(feature = "diagnostics")]
+        let (caller, began) = (std::panic::Location::caller(), std::time::Instant::now());
         let _ = self.submit(&[list], &[], false);
+        #[cfg(feature = "diagnostics")]
+        sync_callers::note(caller, began.elapsed());
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6129,16 +6994,120 @@ impl Host {
         land();
     }
 
+    /// Leonida: [`Host::execute_own`] of `list`, a closed list of ours (none: nothing to run), and a
+    /// gate in the card's queue for what needs `then` done first: `then` runs on the gate's thread
+    /// as soon as the card has run everything up to here ([`gate_watch`]), and the gate opens
+    /// behind it. A list that needs it waits behind the gate's value that comes back
+    /// ([`HostList::wait_gate`]): on the card, only if the gate is still shut when the list's
+    /// submission is sent ([`Host::wait_at_gate`]). For the decoration bake's uploaded slots
+    /// (`draw.rs`): the bake's draw picks them by index, so its list must see them, and no list
+    /// may see one before its upload has run; nothing in the air is settled for it. Without
+    /// [`late`] (or without a gate) the list runs and is waited for, or with no list the flights
+    /// in the air are settled, and `then` runs here (the value is 0). Also back: the list's
+    /// submission number (it is not reset before that has finished, [`finished_submission`]; 0
+    /// if it has run).
+    pub(crate) fn execute_gated(&self, list: Option<&HostList>, then: Box<dyn FnOnce() + Send>) -> (u64, u64) {
+        let Some(gate) = late().then(|| self.gate()).flatten() else {
+            match list {
+                Some(list) => self.execute_sync_internal(list),
+                None => settle_for_fence(),
+            }
+            then();
+            return (0, 0);
+        };
+        let value = std::cell::Cell::new(0);
+        let close = |after: u64| {
+            let given = gate.given.fetch_add(1, Ordering::AcqRel) + 1;
+            gate.line.lock().unwrap_or_else(|e| e.into_inner()).push_back((after, given, then));
+            gate.moved.notify_one();
+            value.set(given);
+        };
+        let number = match list {
+            Some(list) => self.execute_own_then(list, close),
+            None => {
+                let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                close(*submitted);
+                drop(submitted);
+                0
+            }
+        };
+        (number, value.get())
+    }
+
+    /// The card's queue waits at the gate ([`Host::execute_gated`]) until it has opened to `value`,
+    /// unless it has already: for a submission whose lists asked for it ([`HostList::wait_gate`]),
+    /// under the submission lock, before they are sent.
+    fn wait_at_gate(&self, value: u64) {
+        if value == 0 {
+            return;
+        }
+        let Some(Some(gate)) = GATE.get() else {
+            return;
+        };
+        // SAFETY: the gate's fence, a plain query.
+        if unsafe { gate.fence.GetCompletedValue() } >= value {
+            #[cfg(feature = "diagnostics")]
+            GATE_FOUND[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        GATE_FOUND[1].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: our queue and the gate's fence.
+        if let Err(e) = unsafe { self.queue.Wait(&gate.fence, value) } {
+            tracing::warn!(error = %e, "the card's queue could not wait at the gate: waited for it here instead");
+            while gate.opened.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// The gate in the card's queue ([`Host::execute_gated`]), made at the first ask with its
+    /// thread; none if either could not be made.
+    fn gate(&self) -> Option<&'static Gate> {
+        static WATCHED: OnceLock<bool> = OnceLock::new();
+        let gate = GATE
+            .get_or_init(|| {
+                // SAFETY: a plain fence on our device.
+                let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+                Some(Gate {
+                    fence,
+                    main: self.fence.clone(),
+                    given: std::sync::atomic::AtomicU64::new(0),
+                    opened: std::sync::atomic::AtomicU64::new(0),
+                    line: Mutex::new(std::collections::VecDeque::new()),
+                    moved: std::sync::Condvar::new(),
+                })
+            })
+            .as_ref()?;
+        let watched = *WATCHED.get_or_init(|| {
+            match std::thread::Builder::new().name("leonida-gate".into()).spawn(move || gate_watch(gate)) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "no thread for the gate in the card's queue: the bake's uploads are waited for");
+                    false
+                }
+            }
+        });
+        watched.then_some(gate)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late_free_present`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_then(list, |_| {})
+    }
+
+    /// [`Host::execute_own`], with `then` called under the submission lock right behind the list's
+    /// submission, given the host fence's value that follows it on the card.
+    fn execute_own_then(&self, list: &HostList, then: impl FnOnce(u64)) -> u64 {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
             return 0;
         };
+        then(*submitted);
         let number = sent.number;
         {
             let mut line = line();
@@ -6382,6 +7351,26 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Leonida: the copies of the picture without the interface these lists recorded, in
+        // submission order; the next present of their texture tags the first (`crate::fg`).
+        if crate::fg::hudless_wanted() {
+            for run in runs {
+                let id = run.take_hudless();
+                if id != 0 {
+                    crate::fg::hudless_submitted(id);
+                }
+            }
+        }
+        // Leonida: the G-buffer passes' depth and motion vectors these lists recorded, likewise: the
+        // presents served after this submission tag them, not those of a frame recorded since.
+        for run in runs {
+            if let Some((depth, motion, size)) = run.take_gbuffer() {
+                crate::fg::gbuffer_submitted(depth, motion, size);
+            }
+        }
+        // Leonida: the gate these lists wait behind (`Host::execute_gated`), asked of the card as
+        // they are sent.
+        let gated = runs.iter().map(|run| run.take_gate()).max().unwrap_or(0);
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6493,19 +7482,58 @@ impl Host {
                 ranges.extend(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
                 ranges
             } else {
-                let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len) = step
-                            && shadow.asked_ahead()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                let by_steps = || {
+                    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                    for list in runs {
+                        for step in &list.deferred().copies {
+                            if let Step::Refresh(shadow, address, len) = step
+                                && shadow.asked_ahead()
+                            {
+                                let span = spans
+                                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                    .or_insert((*address, *address + *len));
+                                *span = (span.0.min(*address), span.1.max(*address + *len));
+                            }
                         }
                     }
-                }
+                    spans
+                };
+                // (`list_fronts`: each list's refreshes per copy, found at its
+                // close; `None` if one of the lists has none kept.)
+                // (`check` asks every copy live, so that it compares what the steps give now.)
+                let live = list_fronts() == FrontsMode::Check;
+                let by_fronts = || {
+                    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                    for list in runs {
+                        let deferred = list.deferred();
+                        let fronts = deferred.fronts.as_ref()?;
+                        let copies = fronts.front.shadows.iter().zip(&fronts.asked).zip(&fronts.watched);
+                        for (((_, shadow), (from, to)), watched) in copies {
+                            if if live { shadow.asked_ahead() } else { *watched } {
+                                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
+                                *span = (span.0.min(*from), span.1.max(*to));
+                            }
+                        }
+                    }
+                    Some(spans)
+                };
+                let spans = match list_fronts() {
+                    FrontsMode::Off => by_steps(),
+                    FrontsMode::On => by_fronts().unwrap_or_else(by_steps),
+                    FrontsMode::Check => {
+                        let steps = by_steps();
+                        if let Some(fronts) = by_fronts() {
+                            FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                            if fronts.len() != steps.len() || fronts.iter().any(|(k, v)| steps.get(k) != Some(v)) {
+                                let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
+                                if n <= 8 || n.is_power_of_two() {
+                                    tracing::warn!(n, "a submission's lists' kept spans differ from their steps: what is asked about (LEONIDA_LIST_FRONTS=check)");
+                                }
+                            }
+                        }
+                        steps
+                    }
+                };
                 spans.into_values().collect()
             };
             #[cfg(feature = "diagnostics")]
@@ -6682,6 +7710,7 @@ impl Host {
             };
             let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            self.wait_at_gate(gated);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6745,6 +7774,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [lists];
         submitting(2, runs.len());
+        self.wait_at_gate(gated);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -7241,6 +8271,9 @@ impl HostList {
                         )
                         .ok()?;
                 }
+                if let Some(back) = &back {
+                    crate::census::made(back, "read-back buffers of lists' timestamps");
+                }
                 Some((heap?, back?))
             })
             .as_ref()
@@ -7287,6 +8320,14 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        // The steps are all there: what they refresh, found once, here, by
+        // the thread that closes the list ([`list_fronts`]).
+        if list_fronts_kept() {
+            let _fronts = crate::timeline::span("closing a host list: what its steps refresh");
+            let mut deferred = self.deferred();
+            let fronts = fronts_of(&deferred.copies);
+            deferred.fronts = Some(Box::new(fronts));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7301,6 +8342,15 @@ impl HostList {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+    }
+
+    /// Closes a list nothing was recorded into since its [`HostList::reset`] (`crate::list`'s pool of closed
+    /// lists): the host's `Close` alone, as what [`HostList::close`] does first has nothing to do in it.
+    pub(crate) fn close_empty(&self) {
+        // SAFETY: our list, open and empty.
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!("an empty host command list did not close ({e})"));
         }
     }
 
@@ -7330,10 +8380,14 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.hudless.store(0, Ordering::Relaxed);
+        *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.gate.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7352,11 +8406,25 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+        // The scratch buffers of its batched clamps, likewise: the next
+        // recording to ask takes them ([`batch_pool`]).
+        if batch_pool() {
+            let given = {
+                let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+                args.1 = 0;
+                std::mem::take(&mut args.0)
+            };
+            give_batches(given);
+        }
+        let reset = {
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let (allocator, made) = &mut *allocator;
+            // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew
+            // here, where it holds nothing that runs.)
+            let fresh = allocator_refresh(allocator, made, 0);
+            // SAFETY: the list is not executing; a fresh allocator is new
+            // and empty.
+            unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -7409,12 +8477,16 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
+                #[cfg(feature = "diagnostics")]
+                crate::texture::alias_source_moved(texture, wanted);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    #[cfg(feature = "diagnostics")]
+                    crate::texture::alias_source_moved(texture, wanted);
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -7620,13 +8692,35 @@ impl HostList {
         let existing = deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize);
         let renew = crate::toggled!("LEONIDA_BACK_RENEW");
         match crate::texback::again(existing.as_ref().map(|target| target.fresh()), renew) {
-            crate::texback::Again::Keep => {}
+            crate::texback::Again::Keep => {
+                // (Shaders may write any of its subresources: all go back,
+                // whatever a copy of this list wrote before.)
+                if let Some(entry) = existing {
+                    entry.also(None);
+                }
+            }
             crate::texback::Again::Renew => {
                 if let (Some(entry), Some(target)) = (existing, crate::texback::Target::new(resource)) {
                     *entry = target;
                 }
             }
             crate::texback::Again::Add => deferred.back_wanted.extend(crate::texback::Target::new(resource)),
+        }
+    }
+
+    /// A copy or resolve was recorded into title texture `resource`, one the
+    /// title fills, writing its subresource `sub` (all of them: `None`): the
+    /// list copies what it wrote back into title memory when it closes
+    /// ([`crate::texback`], `LEONIDA_COPY_BACK`).
+    pub(crate) fn texture_copied(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texback::copies_back() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if let Some(target) = deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize) {
+            target.also(sub);
+        } else if let Some(target) = crate::texback::Target::copied(resource, sub) {
+            deferred.back_wanted.push(target);
         }
     }
 
@@ -7760,15 +8854,21 @@ impl HostList {
         }
         let Some((allocator, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
+        // before the prelude records again.)
+        let fresh = allocator_refresh(allocator, made, 1);
+        let allocator = &*allocator;
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); the textures are live; a fresh allocator is new and empty.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7978,6 +9078,66 @@ impl HostList {
         }
     }
 
+    /// Shaders recorded in this list may write `[address, address + len)` of title memory
+    /// through a buffer view (`crate::shadow::Shadow::gpu_writes` says so of every view a
+    /// storing shader is bound for unordered access, before it decides what is copied back):
+    /// kept until the list is reset, for [`HostList::shaders_wrote`]. Only kept where it is
+    /// asked (`crate::draw::batch_spans`).
+    pub(crate) fn shaders_write(&self, address: u64, len: u64) {
+        let mut deferred = self.deferred();
+        let end = address.saturating_add(len);
+        deferred.shader_spans.add(address, end);
+        deferred.batch_spans.add(address, end);
+        #[cfg(feature = "diagnostics")]
+        if crate::draw::batch_why() && end > address {
+            let writer = deferred.batch_writers.0.clone();
+            if deferred.batch_writers.1.len() < 4096 {
+                deferred.batch_writers.1.push((address, end, writer));
+            }
+        }
+    }
+
+    /// A batch of indirect records was opened in this list: what its shaders may write is
+    /// kept anew from here ([`HostList::shaders_wrote_since`]).
+    pub(crate) fn batch_opened(&self) {
+        let mut deferred = self.deferred();
+        deferred.batch_spans = Spans::default();
+        #[cfg(feature = "diagnostics")]
+        deferred.batch_writers.1.clear();
+    }
+
+    /// Whether shaders this list was told of ([`HostList::shaders_write`]) since its open batch
+    /// was opened ([`HostList::batch_opened`]) may write any of `[address, address + len)` of
+    /// title memory: a record there has to be clamped behind them, in another batch.
+    pub(crate) fn shaders_wrote_since(&self, address: u64, len: u64) -> bool {
+        self.deferred().batch_spans.touches(address, address.saturating_add(len))
+    }
+
+    /// Diagnostics (`LEONIDA_BATCH_WHY=1`): the program whose views are declared from here on.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn batch_writer(&self, name: &str) {
+        let mut deferred = self.deferred();
+        if &*deferred.batch_writers.0 != name {
+            deferred.batch_writers.0 = name.into();
+        }
+    }
+
+    /// Diagnostics (`LEONIDA_BATCH_WHY=1`): the last range declared since the batch was opened
+    /// that reaches into `[address, address + len)`: its bytes and its program.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn batch_writer_of(&self, address: u64, len: u64) -> Option<(u64, u64, std::sync::Arc<str>)> {
+        let end = address.saturating_add(len);
+        let deferred = self.deferred();
+        let hit = deferred.batch_writers.1.iter().rev().find(|w| w.0 < end && address < w.1)?;
+        Some((hit.0, hit.1 - hit.0, hit.2.clone()))
+    }
+
+    /// Whether shaders recorded in this list so far may have written any of
+    /// `[address, address + len)` of title memory ([`HostList::shaders_write`]).
+    pub(crate) fn shaders_wrote(&self, address: u64, len: u64) -> bool {
+        self.deferred().shader_spans.touches(address, address.saturating_add(len))
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     /// Declared once until the list next writes title memory (but with
@@ -8116,7 +9276,10 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                let (widest, cut) = (words.add(5).read_volatile(), words.add(6).read_volatile());
+                WIDE_NOTES[0].fetch_max(u64::from(widest), Ordering::Relaxed);
+                WIDE_NOTES[1].fetch_add(u64::from(cut), Ordering::Relaxed);
+                for k in 0..7 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -8151,7 +9314,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -8192,7 +9355,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 24);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -8231,18 +9394,16 @@ impl HostList {
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
-    /// the list keeps from recording to recording, the batch's place in it
-    /// and the state the buffer is in. Every batch of a recording has a place
-    /// of its own: the executions before it may still read theirs.
+    /// the list keeps until it is reset ([`batch_pool`]; without it, from
+    /// recording to recording), the batch's place in it and the state the
+    /// buffer is in. Every batch of a recording has a place of its own: the
+    /// executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
-            args.0.push(made);
+            args.0.push(take_batch_scratch()?);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
@@ -8316,6 +9477,59 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many times (what its dynamic descriptor slots
+    /// show, `crate::descriptor::host::keep_by_list`): kept the first time. Whether this was the first.
+    /// How often the list was reset (what [`HostList::keep_once`] kept stays kept until this moves).
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred.kept.push(windows::core::IUnknown::from(resource.clone()));
+        true
+    }
+
+    /// Leonida: the list recorded copy `id` of the picture without the interface (`crate::fg`).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The copy [`HostList::mark_hudless`] noted, 0: none.
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// Leonida: the list bound the G-buffer pass's depth and motion vectors of `size`
+    /// (`crate::fg::gbuffer`).
+    pub(crate) fn mark_gbuffer(&self, depth: u64, motion: u64, size: [u32; 2]) {
+        *self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()) = Some((depth, motion, size));
+    }
+
+    /// What [`HostList::mark_gbuffer`] noted, taken (at submission).
+    fn take_gbuffer(&self) -> Option<(u64, u64, [u32; 2])> {
+        self.gbuffer.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Leonida: the list runs behind the gate's value `value` ([`Host::execute_gated`]); 0 asks for
+    /// nothing.
+    pub(crate) fn wait_gate(&self, value: u64) {
+        self.gate.fetch_max(value, Ordering::Relaxed);
+    }
+
+    /// What [`HostList::wait_gate`] asked for, taken (at submission).
+    fn take_gate(&self) -> u64 {
+        self.gate.swap(0, Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken (at submission).
+    fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -8792,6 +10006,125 @@ mod read_back_pool_tests {
 }
 
 #[cfg(test)]
+mod batch_scratch_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn the_table_of_batch_scratch_buffers_takes_what_it_has_room_for() {
+        assert_eq!(batches_kept(0, 5, 1024), 5);
+        assert_eq!(batches_kept(1020, 10, 1024), 4);
+        assert_eq!(batches_kept(1024, 3, 1024), 0);
+        // (Never more than it may hold, if it ever held more.)
+        assert_eq!(batches_kept(2000, 3, 1024), 0);
+        assert_eq!(batches_kept(7, 0, 1024), 0);
+        // A buffer holds eight batches of 256 records of 32 bytes.
+        assert_eq!(BATCH_SCRATCH, 65_536);
+    }
+
+    /// (`LEONIDA_ALLOCATOR_TRIM`) An allocator is taken anew once it is as
+    /// old as the switch's seconds, which are 30 unless said, 5 to 3600.
+    #[test]
+    fn an_allocator_is_old_after_the_trims_seconds() {
+        assert_eq!(allocator_trim_secs(None), 30);
+        assert_eq!(allocator_trim_secs(Some(" 120 ")), 120);
+        assert_eq!(allocator_trim_secs(Some("1")), 5);
+        assert_eq!(allocator_trim_secs(Some("86400")), 3600);
+        assert_eq!(allocator_trim_secs(Some("soon")), 30);
+        assert!(!allocator_old(1_000, 30_999, 30));
+        assert!(allocator_old(1_000, 31_000, 30));
+        // (A clock read before the allocator's making is not after it.)
+        assert!(!allocator_old(5_000, 1_000, 30));
+    }
+
+    /// (`LEONIDA_ALLOCATOR_TRIM`) A list reset while its allocator is not
+    /// old keeps it; reset once it is old, the list has a new one, records
+    /// into it, closes and is reset again as any list.
+    #[test]
+    fn a_reset_takes_an_old_allocator_anew() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; the allocator trim not tested");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let allocator = |l: &HostList| l.allocator.lock().unwrap().0.as_raw() as usize;
+        let first = allocator(&list);
+        TEST_ALLOCATOR_TRIM.set(Some(3600));
+        list.close();
+        list.reset();
+        assert_eq!(allocator(&list), first, "not old yet");
+        // (A trim of no seconds: every allocator is old.)
+        TEST_ALLOCATOR_TRIM.set(Some(0));
+        let trims = ALLOCATOR_TRIMS[0].load(Ordering::Relaxed);
+        list.close();
+        list.reset();
+        let second = allocator(&list);
+        assert_ne!(second, first, "a new allocator");
+        assert!(ALLOCATOR_TRIMS[0].load(Ordering::Relaxed) > trims);
+        // SAFETY: an open list.
+        unsafe { list.list.ClearState(None) };
+        list.close();
+        TEST_ALLOCATOR_TRIM.set(None);
+        list.reset();
+        assert_eq!(allocator(&list), second, "without the switch: the one it has");
+        list.close();
+        list.reset();
+    }
+
+    /// A list's scratch buffers of batched clamps are its own until it is
+    /// reset, and nobody's after: the list holds none, the table (or whoever
+    /// took them from it since: the table is the process's) holds them, and
+    /// the next recording starts from a buffer's first place, in the common
+    /// state.
+    #[test]
+    fn a_reset_list_gives_its_batch_scratch_buffers_back() {
+        use crate::indirect::batch::{JOBS, SLOT};
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; the table of batch scratch buffers not tested");
+            return;
+        };
+        if !batch_pool() {
+            return;
+        }
+        let list = host.new_list().unwrap();
+        // Nine batches: eight in one buffer, the ninth in the next.
+        let places: Vec<_> = (0..9).map(|_| list.batch_place().unwrap()).collect();
+        let raw = |i: usize| places[i].0.as_raw() as usize;
+        for i in 0..8 {
+            assert_eq!(raw(i), raw(0));
+            assert_eq!(places[i].1, i as u32 * JOBS * SLOT);
+            let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+            assert_eq!(places[i].2, state);
+        }
+        assert_ne!(raw(8), raw(0));
+        assert_eq!((places[8].1, places[8].2), (0, D3D12_RESOURCE_STATE_COMMON));
+        // SAFETY: a live buffer.
+        assert_eq!(unsafe { places[0].0.GetDesc() }.Width, BATCH_SCRATCH);
+        // While the list holds them, another list's batch gets another buffer.
+        let other = host.new_list().unwrap();
+        let theirs = other.batch_place().unwrap();
+        assert!(theirs.0.as_raw() as usize != raw(0) && theirs.0.as_raw() as usize != raw(8));
+        list.close();
+        list.reset();
+        {
+            let args = list.batch_args.lock().unwrap();
+            assert!(args.0.is_empty());
+            assert_eq!(args.1, 0);
+        }
+        // Not let go: something holds each beside the references here.
+        assert!(!sole(&places[0].0) && !sole(&places[8].0));
+        // The next recording of the list starts as its first did.
+        let again = list.batch_place().unwrap();
+        assert_eq!((again.1, again.2), (0, D3D12_RESOURCE_STATE_COMMON));
+        assert_ne!(again.0.as_raw(), theirs.0.as_raw());
+        list.close();
+        list.reset();
+        other.close();
+        other.reset();
+    }
+}
+
+#[cfg(test)]
 mod address_hash_tests {
     use super::AddressHash;
     use std::hash::{BuildHasher, BuildHasherDefault};
@@ -9233,6 +10566,176 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     spans
 }
 
+/// What a closed list's steps say of its refreshes, kept with them
+/// ([`list_fronts`]): its part of what a submission refreshes in front
+/// ([`ListFront`]), and per copy the span of all its refreshes, which is what
+/// the submission asks the write watch about.
+#[derive(Default)]
+struct Fronts {
+    front: ListFront,
+    /// The span of all the list's refreshes of each of `front.shadows`, in
+    /// their order.
+    asked: Vec<(usize, usize)>,
+    /// Whether each of `front.shadows` was asked about ahead
+    /// (`Shadow::asked_ahead`) when the list was closed: the submission's
+    /// asking takes it from here instead of asking every copy again (some
+    /// 20,000 a frame, 0.8 ms of the preparing thread in VIctory-lap's
+    /// profile n10). A copy watched only since is asked by its own refresh.
+    /// After ReZOnGithub/VIctory-lap 2a31a14 (GPL-3.0-or-later, as this).
+    watched: Vec<bool>,
+}
+
+/// A list's [`Fronts`], from its steps in one pass: [`list_front`]'s part,
+/// and the spans asked about beside it, with one counted reference per copy.
+fn fronts_of(steps: &[Step]) -> Fronts {
+    let textures = wide_textures();
+    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut last = usize::MAX;
+    let touches = steps.iter().filter_map(|step| match step {
+        Step::Refresh(shadow, from, len) => {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            // (Most come several times on end.)
+            let i = if shadows.get(last).is_some_and(|s| s.0 == key) {
+                last
+            } else {
+                *at.entry(key).or_insert_with(|| {
+                    shadows.push((key, shadow.clone()));
+                    asked.push((usize::MAX, 0));
+                    shadows.len() - 1
+                })
+            };
+            last = i;
+            let a = &mut asked[i];
+            *a = (a.0.min(*from), a.1.max(*from + *len));
+            Some(Touch::Refresh(key, *from, *from + *len))
+        }
+        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+        Step::Texture(staging) if textures => {
+            staged.push(staging.clone());
+            None
+        }
+        _ => None,
+    });
+    let copies = fold_touches(touches);
+    let watched = shadows.iter().map(|(_, shadow)| shadow.asked_ahead()).collect();
+    Fronts { front: ListFront { copies, shadows, textures: staged }, asked, watched }
+}
+
+/// Whether a list's steps are gone through for what they refresh once, when
+/// the list is closed, by the thread that closes it (`LEONIDA_LIST_FRONTS=0`:
+/// by the thread that prepares the submission, for every submission, as
+/// before; `check`: both, compared; `LEONIDA_AB` can turn it on and off while
+/// the title runs).
+///
+/// The submitting thread went over every step of a submission's lists twice
+/// before its first refresh, each time with a table of the copies made anew:
+/// for the spans it asks the write watch about ([`crate::watch::ask_once`])
+/// and for the spans refreshed in front of the steps ([`Batch::refresh_front`],
+/// taking each copy's reference again on the way). Both are sums of what each
+/// list's steps say by themselves ([`Fronts`]), which the thread that closes a
+/// list now finds (with `LEONIDA_THIN`, one of those that translate the
+/// title's lists); the submitting thread joins them. A list run again without
+/// a reset, or named twice by a submission, is gone through by its steps as
+/// before.
+///
+/// Ported from ReZOnGithub/VIctory-lap 0ced255 (GPL-3.0-or-later, as this).
+/// There a frame's lists have some 22,000 steps at the title's boat mission,
+/// gone through for the asking in 0.95 ms a frame (timeline n3) and for the
+/// front in 0.3 and 1.0 ms. `VICTORY_LIST_FRONTS=check` (run sm8, menus to the
+/// boat): 74,637 submissions compared, 0 that differed. A/B run ab_g10: frame
+/// median -0.68 +-0.14 ms, mean -1.01 +-0.33; that thread worked 37.3 -> 35.4
+/// ms a frame. Here (Series X, the title's dynamic resolution from 1080 lines,
+/// RTX 4060 Ti, 2026-11-29): `check` moving, 78,426 compared, 0 that differed;
+/// in turns of 4 s with three other switches, standing (95 phases in 23 views),
+/// the submitting thread worked -0.81 +-0.27 ms a frame, the frame's median
+/// -0.27 +-0.42.
+fn list_fronts() -> FrontsMode {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_LIST_FRONTS") {
+        return if on { FrontsMode::On } else { FrontsMode::Off };
+    }
+    static MODE: OnceLock<FrontsMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LEONIDA_LIST_FRONTS").as_deref() {
+        Ok("0") => FrontsMode::Off,
+        Ok("check") => FrontsMode::Check,
+        _ => FrontsMode::On,
+    })
+}
+
+/// What [`list_fronts`] asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontsMode {
+    /// Every submission goes through its lists' steps, as before.
+    Off,
+    /// The lists' [`Fronts`], kept at their close, where every list has them.
+    On,
+    /// Both, compared ([`FRONTS_CHECK`]): the asking goes by the steps, the
+    /// refreshes in front by what was kept.
+    Check,
+}
+
+/// Whether lists keep their [`Fronts`] at their close: [`list_fronts`], or an
+/// A/B run that may come to use them.
+fn list_fronts_kept() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("LEONIDA_LIST_FRONTS").is_some() {
+        return true;
+    }
+    list_fronts() != FrontsMode::Off
+}
+
+/// Since the start: submissions whose [`Fronts`] gave other spans than their
+/// steps (`LEONIDA_LIST_FRONTS=check`; must be 0), and those compared.
+static FRONTS_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line, with `LEONIDA_LIST_FRONTS=check`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fronts_line() -> Option<String> {
+    (list_fronts() == FrontsMode::Check).then(|| {
+        format!(
+            "lists' spans kept at their close against their steps (LEONIDA_LIST_FRONTS=check), since the start: {} comparisons, {} that differed (must be 0)",
+            FRONTS_CHECK[1].load(Ordering::Relaxed),
+            FRONTS_CHECK[0].load(Ordering::Relaxed)
+        )
+    })
+}
+
+/// Whether the lists' [`Fronts`] are joined without a table of their copies
+/// ([`join_fronts`]) and let go of on the reaper thread ([`fronts_let_go`]),
+/// not on the submitting thread (`LEONIDA_FRONTS_LEAN=0`: as before;
+/// `LEONIDA_AB` can turn it on and off while the title runs).
+///
+/// The join made a table of every list's copies, each a counted reference,
+/// only to give the joined spans their copies back. A span's key is the
+/// address of a copy one of the lists refreshes, which that list's `shadows`
+/// holds, so the reference is taken from the key. The lists' fronts, as many
+/// references again, go to the thread that resets landed lists and drops
+/// their steps ([`reaper`]; with `LEONIDA_REAPER=0` they are dropped here, as
+/// before).
+///
+/// Ported from ReZOnGithub/VIctory-lap 91ca3fd (GPL-3.0-or-later, as this),
+/// where the table had some 20,000 entries a frame at the boat, each a counted
+/// reference, and the fronts went to a dropping thread of their own. Measured
+/// there: `VICTORY_LIST_FRONTS=check` (run sm9): 81,162 submissions compared,
+/// 0 that differed. A/B run ab_g11 (boat phases): frame median -0.57 +-0.17
+/// ms, mean -1.27 +-0.37. Here, as [`list_fronts`]'s: the submitting thread
+/// worked -0.68 +-0.27 ms a frame standing, the frame's median -0.66 +-0.43.
+fn fronts_lean() -> bool {
+    crate::toggled!("LEONIDA_FRONTS_LEAN")
+}
+
+/// Lets go of a submission's lists' fronts once they are joined, on the reaper
+/// thread ([`reaper`]; here without one).
+fn fronts_let_go(fronts: Vec<ListFront>) {
+    if let Some(tx) = reaper() {
+        // (Given back, and dropped here, if the thread is gone.)
+        let _ = tx.send(Reaped::Fronts(fronts));
+    }
+}
+
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
@@ -9327,8 +10830,10 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
                 spans.len() - 1
             });
             // What the list refreshes before it writes the copy counts unless
-            // an earlier list of this part gave the copy to shaders.
-            if given[i] != part && from < to {
+            // an earlier list of this part gave the copy to shaders. (A refresh
+            // of no bytes too, as `front_spans` takes it: it widens the span.
+            // A copy only written has none, `usize::MAX, 0`.)
+            if given[i] != part && from <= to {
                 (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
             }
             if written {
@@ -9340,8 +10845,36 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
+/// [`join_keys`] of the lists' parts. One list's part is its own join (each
+/// copy is in it once): its spans as they are, no table asked (after
+/// ReZOnGithub/VIctory-lap 9ea4cac, GPL-3.0-or-later, as this).
+fn joined_keys(fronts: &[ListFront], parts: &[usize]) -> Vec<(usize, usize, usize)> {
+    match fronts {
+        [one] => one.copies.iter().filter(|c| c.1 < c.2).map(|c| (c.0, c.1, c.2)).collect(),
+        _ => join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts),
+    }
+}
+
 /// [`join_keys`] of the lists' parts, with their copies.
 fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if fronts_lean() {
+        return joined_keys(fronts, parts)
+            .into_iter()
+            .map(|(key, from, to)| {
+                let at = key as *const crate::shadow::Shadow;
+                // SAFETY: a key with a span is the address of a copy that one
+                // of the lists refreshes (`fold_touches` and `join_keys` make
+                // spans of refreshes only), which that list's `shadows` holds
+                // while `fronts` is borrowed: one more reference to it is
+                // counted, and taken.
+                let shadow = unsafe {
+                    std::sync::Arc::increment_strong_count(at);
+                    std::sync::Arc::from_raw(at)
+                };
+                (shadow, from, to)
+            })
+            .collect();
+    }
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
     for front in fronts {
         for (key, shadow) in &front.shadows {
@@ -9356,7 +10889,7 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{ListFront, Touch, fold_touches, front_spans, join_keys, joined_keys};
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -9387,8 +10920,10 @@ mod front_tests {
                         mine.push(Touch::Write(key));
                         whole.push(Touch::Write(key));
                     } else {
+                        // (Refreshes of no bytes too: `Shadow::refresh` clamps
+                        // a range to the copy's end.)
                         let from = next(100);
-                        let to = from + 1 + next(50);
+                        let to = from + next(51);
                         mine.push(Touch::Refresh(key, from, to));
                         whole.push(Touch::Refresh(key, from, to));
                     }
@@ -9398,6 +10933,10 @@ mod front_tests {
             let want = front_spans(whole.into_iter());
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
+            // And as the lists' kept parts are joined (`joined_keys`): one
+            // list's part as it is, more joined.
+            let fronts: Vec<ListFront> = folds.iter().map(|f| ListFront { copies: f.clone(), ..ListFront::default() }).collect();
+            assert_eq!(joined_keys(&fronts, &parts), want, "lists {lists}, parts {parts:?}");
         }
     }
 }
@@ -9696,6 +11235,57 @@ impl Batch {
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
+        // `list_fronts`: each list's part, made when it was closed; not if
+        // a list is named twice (its part is taken out of it once).
+        let mode = list_fronts();
+        let kept_fronts: Option<Vec<ListFront>> = (mode != FrontsMode::Off && runs.iter().enumerate().all(|(n, a)| !runs[..n].iter().any(|b| std::ptr::eq(*a, *b))))
+            // (Taken out whole: a list run again without a reset has none
+            // kept then, and is gone through by its steps.)
+            .then(|| runs.iter().map(|list| list.deferred().fronts.take().map(|f| f.front)).collect())
+            .flatten();
+        if let Some(fronts) = kept_fronts {
+            if mode == FrontsMode::Check {
+                // What the steps give, as below, span for span.
+                let mut touches = Vec::new();
+                for (n, list) in runs.iter().enumerate() {
+                    if parts.contains(&n) {
+                        touches.push(Touch::Part);
+                    }
+                    for step in &list.deferred().copies {
+                        match step {
+                            Step::Refresh(shadow, at, len) => touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len)),
+                            Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                            _ => {}
+                        }
+                    }
+                }
+                let by_steps = front_spans(touches.into_iter());
+                let by_fronts = joined_keys(&fronts, parts);
+                FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                if by_steps != by_fronts {
+                    let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        tracing::warn!(n, steps = by_steps.len(), kept = by_fronts.len(), "a submission's lists' kept spans differ from their steps: what is refreshed in front (LEONIDA_LIST_FRONTS=check)");
+                    }
+                }
+            }
+            planning.next("refreshes in front: the spans");
+            for front in &fronts {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+            let spans = join_fronts(&fronts, parts);
+            if fronts_lean() {
+                // (Some 20,000 counted references a frame there: let go of
+                // beside, `fronts_lean`.)
+                fronts_let_go(fronts);
+            }
+            self.refresh_spans(spans, due, planning);
+            return;
+        }
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
         if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
@@ -10408,6 +11998,7 @@ impl Host {
     /// A buffer of at least `size` bytes the card writes and we read (a read
     /// back), in the state copies into it need: one a list was done with, if
     /// one of its size is kept ([`read_back_pool`]), else a new one.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         if !read_back_pool() {
             return self.new_read_back_buffer(size);
@@ -10423,6 +12014,7 @@ impl Host {
 
     /// A new buffer of `size` bytes in read-back memory, in the state copies
     /// into it need.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     fn new_read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         BACKS[0].fetch_add(1, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10454,6 +12046,10 @@ impl Host {
                 &mut buffer,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(b) = &buffer {
+            crate::census::made_at(b, "read-back buffers", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -10463,9 +12059,18 @@ impl Host {
         }
     }
 
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        // A small one is placed in a block (`LEONIDA_SMALL_BUFFER_POOL`).
+        if let Some(placed) = crate::pool::small::buffer(&self.device, crate::pool::small::UPLOAD, size) {
+            #[cfg(feature = "diagnostics")]
+            buffers_made::made(buffers_made::UPLOAD, size, true, began, std::panic::Location::caller());
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -10503,11 +12108,17 @@ impl Host {
                 })
         };
         #[cfg(feature = "diagnostics")]
+        if let Some(b) = &buffer {
+            crate::census::made_at(b, "upload buffers", std::panic::Location::caller());
+        }
+        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        #[cfg(feature = "diagnostics")]
+        buffers_made::made(buffers_made::UPLOAD, size, false, began, std::panic::Location::caller());
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -10521,7 +12132,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -10578,6 +12189,47 @@ struct Presenter {
     trainer: trainer::Overlay,
     /// What the Lua mods draw (`leonida-lua`): the same overlay, with a place of its own.
     lua: trainer::Overlay,
+    /// The swap chain was made to show a frame as soon as it is presented ([`tearing`]): its
+    /// flags, kept for `ResizeBuffers`, which may not change them.
+    tearing: bool,
+    /// Presents ask for that; off for the rest of the run once such a present is refused.
+    presents_tearing: bool,
+}
+
+/// Whether the swap chain shows a frame as soon as it is presented, not at the screen's next
+/// refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`): `LEONIDA_TEARING=1`, where the system has
+/// it; off by default (unset or `0`: presents wait for the refresh, as before). On a G-SYNC or
+/// FreeSync screen nothing tears; on another a frame may.
+///
+/// From trustno1-coder/VIctory-NVIDIA 8fc2254 (trustno1-coder; `VICTORY_TEARING`, on there),
+/// GPL-3.0. Its account: a window in front, which Windows shows without its compositor
+/// ("independent flip"), had each frame wait for a refresh with two buffers, frame times
+/// rounded up to whole refreshes, about 2 frames a second fewer than the same window behind
+/// another; and on an RTX 5070 at 1440p presents of this kind were not shown (a white window),
+/// which is why a refused one ends them for the run. Off here until it has run in the game:
+/// not measured on this tree, nor tried with Streamline's swap chain (`crate::fg`).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    if !crate::switch::on("LEONIDA_TEARING") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            std::mem::size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
@@ -10662,6 +12314,13 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
+        let wide = WIDE_NOTES[0].swap(0, Ordering::Relaxed);
+        let wide_cut = WIDE_NOTES[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        if wide > 0 {
+            tracing::info!(
+                "indirect dispatches: the most groups in x one asked for {wide}, more than the card is given (65535, or 2^20 where it runs them: indirect.rs, widest); {wide_cut:.0} groups a frame did not run for it"
+            );
+        }
         crate::shadow::exact_line(frames);
         crate::draw::list_alias_line(frames);
         crate::descriptor::sync_line(frames);
@@ -10677,11 +12336,15 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let [ro_declared, ro_left] =
+                [0, 1].map(|i| crate::shadow::GPU_RO_DECLARED[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if passes + compares + wc_left + ro_declared > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (LEONIDA_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (LEONIDA_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (LEONIDA_WC_NO_BACK); \
+                     {ro_declared:.1} MB declared written in memory the console has the GPU read only, {ro_left:.1} MB of it \
+                     left out (LEONIDA_GPU_READ_ONLY_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -10699,10 +12362,14 @@ impl Meter {
             let [changes, waiting, held] =
                 [0, 1, 2].map(|i| crate::watch::REMAP_TIMES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let longest = crate::watch::REMAP_TIMES[3].swap(0, Ordering::Relaxed) as f64 / 1000.0;
+            let [named, passed, stood] =
+                [0, 1, 2].map(|i| crate::watch::SPAN_READS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if changes > 0.0 {
                 tracing::info!(
                     "the runtime's changes of mapping per frame: {changes:.1}, {:.2} ms waiting for reads in place to end, \
-                     {:.2} ms holding title memory still (longest {longest:.2} ms)",
+                     {:.2} ms holding title memory still (longest {longest:.2} ms); of {named:.0} reads in place that named \
+                     their range, {passed:.1} went on beside a change of other memory and {stood:.1} waited for one of \
+                     their own (LEONIDA_REMAP_SPANS=0: all wait for every change)",
                     waiting / 1000.0,
                     held / 1000.0
                 );
@@ -10775,6 +12442,38 @@ impl Meter {
                 );
             }
             tracing::info!(
+                "slot writes past the lock of placed texture views (LEONIDA_SPANS_QUICK), since the start: {} of {}; \
+                 notes that left the texture queue's lock alone (LEONIDA_QUEUE_MARKS): {} slot records, {} table reads, \
+                 {} stale views",
+                crate::descriptor::host::SPANS_QUICK[0].load(Ordering::Relaxed),
+                crate::descriptor::host::SPANS_QUICK[0].load(Ordering::Relaxed)
+                    + crate::descriptor::host::SPANS_QUICK[1].load(Ordering::Relaxed),
+                crate::descriptor::host::QUEUE_SPARED[0].load(Ordering::Relaxed),
+                crate::descriptor::host::QUEUE_SPARED[1].load(Ordering::Relaxed),
+                crate::descriptor::host::QUEUE_SPARED[2].load(Ordering::Relaxed)
+            );
+            tracing::info!(
+                "views of table entries this thread had read (LEONIDA_VIEW_CACHE), since the start: {} answered so, {} read \
+                 under the lock; entries of tables read in place found brought up to date in their list \
+                 (LEONIDA_ENTRY_ONCE): {} of {}; placed textures found again with nothing in their memory \
+                 (LEONIDA_ALIAS_QUICK): {} of {}; tables made afresh found again by what they hold \
+                 (LEONIDA_CONTENT_TABLES): {} at their place, {} at another; host lists given to the title's lists \
+                 at their submission closed already (LEONIDA_CLOSED_AHEAD): {}, closed by the line's thread: {}; \
+                 dynamic slots whose resource their list keeps (LEONIDA_KEEP_BY_LIST): {}, {} of them its first",
+                crate::descriptor::VIEW_CACHE_COUNTS[0].load(Ordering::Relaxed),
+                crate::descriptor::VIEW_CACHE_COUNTS[1].load(Ordering::Relaxed),
+                crate::draw::ENTRY_ONCE[1].load(Ordering::Relaxed),
+                crate::draw::ENTRY_ONCE[0].load(Ordering::Relaxed) + crate::draw::ENTRY_ONCE[1].load(Ordering::Relaxed),
+                crate::resource::ALIAS_QUICK[0].load(Ordering::Relaxed),
+                crate::resource::ALIAS_QUICK[0].load(Ordering::Relaxed) + crate::resource::ALIAS_QUICK[1].load(Ordering::Relaxed),
+                crate::draw::CONTENT_TABLES[0].load(Ordering::Relaxed),
+                crate::draw::CONTENT_TABLES[1].load(Ordering::Relaxed),
+                crate::list::CLOSED_TAKEN[0].load(Ordering::Relaxed),
+                crate::list::CLOSED_TAKEN[1].load(Ordering::Relaxed),
+                crate::descriptor::host::KEEP_BY_LIST[0].load(Ordering::Relaxed),
+                crate::descriptor::host::KEEP_BY_LIST[1].load(Ordering::Relaxed)
+            );
+            tracing::info!(
                 "slots of textures made while lists sent before them ran, shown once those had run (LEONIDA_SHOW_NEW_LATER={}), since the start: {}",
                 u8::from(crate::descriptor::host::show_new_later()),
                 crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
@@ -10846,7 +12545,7 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect, of both per frame: {drop_reasons}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                 texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -10864,6 +12563,7 @@ impl Meter {
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[2].load(Ordering::Relaxed)
                 ),
+                rawcuts = crate::descriptor::host::raw_cuts_line(),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
@@ -10952,6 +12652,28 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        // Leonida: whether the title presents the interface on a plane of its own (what frame generation could be
+        // given as the interface, apart from the scene), said each time that changes, a few times at most.
+        {
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let now = if overlay.is_some() { 2 } else { 1 };
+            if LAST.swap(now, Ordering::Relaxed) != now && SAID.fetch_add(1, Ordering::Relaxed) < 6 {
+                match overlay {
+                    Some((over, _)) => {
+                        // SAFETY: a live overlay resource.
+                        let d = unsafe { over.GetDesc() };
+                        tracing::info!(
+                            frame,
+                            scene = ?(desc.Width, desc.Height, desc.Format.0),
+                            interface = ?(d.Width, d.Height, d.Format.0),
+                            "presents: the interface on a plane of its own over the scene"
+                        );
+                    }
+                    None => tracing::info!(frame, scene = ?(desc.Width, desc.Height, desc.Format.0), "presents: one plane"),
+                }
+            }
+        }
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
@@ -11006,10 +12728,12 @@ impl Host {
         if (p.width, p.height, p.format) != (placed.width, placed.height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Leonida: FSR 3 frame generation's context goes with the buffers (made again at the next upscale).
+            crate::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, placed.width, placed.height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, placed.width, placed.height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -11199,6 +12923,9 @@ impl Host {
             // menus are laid over it.
             #[cfg(feature = "diagnostics")]
             let shot = trainer::shot(trainer_work);
+            // (A recorded frame's present time, for the time from a key to the frame that shows it.)
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_present(frame);
             #[cfg(feature = "diagnostics")]
             let capture = (crate::capture::wanted(frame) || shot.is_some())
                 .then(|| {
@@ -11263,6 +12990,18 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
+            // last on the list before `Present`. Series S's base plane is the colour without the interface.
+            let hudless = (composed && whole).then_some((texture, state_u32));
+            crate::fsr::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [placed.width, placed.height],
+                format,
+                hudless,
+                &|t: &ID3D12Resource| copy.keep(t),
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -11294,11 +13033,28 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Leonida: held to a fraction of the recent mean interval (`LEONIDA_PRESENT_SMOOTH`).
+            crate::smooth::hold();
+            // Leonida: for the A/B phase lines, when each frame is handed over to be shown.
+            #[cfg(feature = "diagnostics")]
+            crate::ab::shown();
             // Leonida: with bars, frame generation is told where in the buffer the picture is.
             crate::fg::picture_box((!whole).then_some([placed.left, placed.top, width, height]));
-            crate::fg::present_start();
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            crate::fg::present_end();
+            // (With one plane, the texture whose copy without the interface is tagged.)
+            crate::fg::present_start(frame, (!composed).then_some(texture));
+            if p.presents_tearing {
+                // ([`tearing`]: shown at once; a refused one ends that for the run.)
+                let shown = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                if shown.is_err() {
+                    tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                    p.presents_tearing = false;
+                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                }
+            } else {
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+            crate::smooth::presented();
+            crate::fg::present_end(frame);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -11333,6 +13089,10 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = tearing(&factory);
+            if tearing {
+                tracing::info!("swap chain: frames shown as soon as presented (LEONIDA_TEARING=1)");
+            }
             // LOCAL (11/26): with `LEONIDA_FRAME_GEN`, Streamline's proxy factory (crate::fg).
             let factory = crate::fg::start(&self.device, factory);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -11346,11 +13106,17 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Leonida: with `LEONIDA_FSR_FRAMEGEN=1` (and no Streamline swap chain), FidelityFX's frame interpolation
+            // swap chain (crate::fsr); as before if it cannot be made.
+            let swap_chain = match crate::fsr::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                Some(swap_chain) => swap_chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -11370,6 +13136,8 @@ impl Host {
                 menu: menu::Menu::new(),
                 trainer: trainer::Overlay::new(height),
                 lua: trainer::Overlay::idle(),
+                tearing,
+                presents_tearing: tearing,
             })
         }
     }
@@ -11525,9 +13293,18 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // A small one is placed in a block (`LEONIDA_SMALL_BUFFER_POOL`).
+        if let Some(placed) = crate::pool::small::buffer(&self.device, crate::pool::small::SHARED, size) {
+            #[cfg(feature = "diagnostics")]
+            buffers_made::made(buffers_made::SHARED, size, true, began, std::panic::Location::caller());
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -11569,11 +13346,17 @@ impl Host {
                 })
         };
         #[cfg(feature = "diagnostics")]
+        if let Some(b) = &buffer {
+            crate::census::made_at(b, "shared buffers", std::panic::Location::caller());
+        }
+        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
         }
+        #[cfg(feature = "diagnostics")]
+        buffers_made::made(buffers_made::SHARED, size, false, began, std::panic::Location::caller());
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -11609,6 +13392,7 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
@@ -11657,6 +13441,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(b) = &buffer {
+            crate::census::made_at(b, "card buffers the CPU maps", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -11668,6 +13456,7 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -11703,6 +13492,7 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
+            crate::census::made_at(b, "card buffers", std::panic::Location::caller());
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
@@ -12780,6 +14570,66 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Leonida: a list behind the gate in the card's queue (`Host::execute_gated`,
+    /// `HostList::wait_gate`) runs only after what the gate's thread was given has been done,
+    /// however long that takes: the work writes a word into upload memory 30 ms after it is given
+    /// (the card has long reached the gate by then), and the list behind the gate copies the word
+    /// out. Without the gate the copy reads the 0 that was there before: `TEST_NO_GATE=1` leaves the
+    /// list's wait out, and the test fails (as it did on an RTX 4060 Ti, 2026-11-29).
+    #[test]
+    #[ignore = "wants LEONIDA_LATE_WAIT=3 and a process of its own"]
+    fn a_list_behind_the_gate_reads_what_was_done_before_it_opened() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(late(), "set LEONIDA_LATE_WAIT=3");
+        let (slow_from, slow_to) = (host.uav_buffer(64 << 20).unwrap(), host.uav_buffer(64 << 20).unwrap());
+        for round in 1..=4u32 {
+            let (upload, data) = host.upload_buffer(4096).unwrap();
+            let (out, read) = host.shared_buffer(4096).unwrap();
+            // SAFETY: inside the mappings.
+            unsafe {
+                data.cast::<u32>().write_volatile(0);
+                read.cast::<u32>().write_volatile(1);
+            }
+            // A list of ours that keeps the card busy a little, as the bake's uploads do.
+            let a = host.new_list().unwrap();
+            // SAFETY: an open list; live buffers.
+            unsafe {
+                for _ in 0..4 {
+                    a.list.CopyBufferRegion(&slow_to, 0, &slow_from, 0, 64 << 20);
+                }
+            }
+            a.close();
+            let at = data as usize;
+            let then = Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                // SAFETY: the upload memory lives until the round's end, after the settle below.
+                unsafe { (at as *mut u32).write_volatile(0xC0DE_0000 | round) };
+            });
+            let (number, value) = host.execute_gated(Some(&a), then);
+            assert!(number > 0 && value > 0, "sent ahead with a gate, round {round}");
+            // The list that needs it: the word copied out, behind the gate.
+            let b = host.new_list().unwrap();
+            b.wait_gate(if std::env::var_os("TEST_NO_GATE").is_some() { 0 } else { value });
+            // SAFETY: an open list; live buffers.
+            unsafe { b.list.CopyBufferRegion(&out, 0, &upload, 0, 4) };
+            b.close();
+            let last = host.execute_own(&b);
+            settle_now(WHY_SYNC);
+            assert!(FINISHED.load(Ordering::Acquire) >= last);
+            // SAFETY: the mapping, written by the list, which has landed.
+            let got = unsafe { read.cast::<u32>().read_volatile() };
+            assert_eq!(got, 0xC0DE_0000 | round, "the word the gate's work wrote, round {round}");
+            drop((a, b, upload, out));
+        }
     }
 }
 

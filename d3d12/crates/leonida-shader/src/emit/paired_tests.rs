@@ -187,9 +187,41 @@ fn the_lds_operations_the_paired_form_takes() {
     assert!(lower::supports_paired_lds("ds_add_u32"));
     assert!(lower::supports_paired_lds("ds_or_b32"));
     assert!(lower::supports_paired_lds("ds_read2_b32"));
-    assert!(!lower::supports_paired_lds("ds_add_rtn_u32"));
+    // (the decal heap's relocations: pairs 64 dwords apart, a counter and a compare-and-store
+    // with the old value back)
+    assert!(lower::supports_paired_lds("ds_read2st64_b32"));
+    assert!(lower::supports_paired_lds("ds_write2st64_b32"));
+    assert!(lower::supports_paired_lds("ds_add_rtn_u32"));
+    assert!(lower::supports_paired_lds("ds_cmpst_rtn_b32"));
+    assert!(!lower::supports_paired_lds("ds_cmpst_b32"));
     assert!(!lower::supports_paired_lds("ds_add_f32"));
+    assert!(!lower::supports_paired_lds("ds_add_rtn_f32"));
     assert!(!lower::supports_paired_lds("ds_read_b64"));
+}
+
+/// Two console waves (128 threads) whose way branches on a root constant: with the group's
+/// barrier where both ways meet again, every wave passes it once and the paired form takes the
+/// program (`emit::barriers_on_every_way`, the decal heap's relocations); with the barrier inside
+/// one way, a wave that went the other way would never meet it, and the form is refused.
+#[test]
+fn a_barrier_every_way_passes_lets_several_waves_pair() {
+    // s_cmp_eq_u32 s0, 0; s_cbranch_scc1 over the next dword
+    let (cmp, skip) = (0xBF00_0000 | 6 << 16 | k(0) << 8, sopp(5, 1));
+    let (set, barrier, end) = (vop1(1, 1, k(1)), sopp(10, 0), sopp(1, 0));
+    let try_paired = |body: &[u32]| {
+        let native = program(body, 128, false);
+        let p = crate::spill::build(&native).expect("build");
+        let bytes = dxbc::build(&[]);
+        let c = dxbc::Container::parse(&bytes).expect("container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::paired(&c, &native, &p, false);
+        lower::TEST_HOST_WAVE.set(was);
+        shader.map(|(_, wave)| wave)
+    };
+    // the barrier after the join: on every way to the end
+    assert_eq!(try_paired(&[cmp, skip, set, barrier, end]).ok(), Some(Some(32)));
+    // the barrier on one way only
+    assert!(try_paired(&[cmp, skip, barrier, set, end]).is_err());
 }
 
 /// One console wave of 64 threads. Lane t goes round a loop `(t & s0) + 1` times, adding
@@ -701,4 +733,51 @@ fn the_paired_form_before_the_approximate_ones_when_asked() {
         let mut copy = shaders[1].dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
+}
+
+/// A program asked for by name ([`super::with_forms_for`], what `leonida-gpu`'s
+/// `LEONIDA_PAIRED_FOR` does): the water's tile program
+/// ([`super::water_tests::tile_program`]), which another exact form takes by default, takes the
+/// paired form before every other, as with [`PairedLanes::First`] for every program; the
+/// choice ends with the call. Asked for the wave-wide form instead, the form taken is the
+/// default's (an exact form came first). (No card: which form translates the program. What the
+/// paired form computes for it is `the_water_tile_program_in_the_paired_form_first`.)
+/// After edsuuu/VI-BR-PORT cf3394b.
+#[test]
+fn a_program_named_takes_the_paired_form_first() {
+    let native = super::water_tests::tile_program(0, false, true);
+    let p = crate::spill::build(&native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = dxbc::build(&[]);
+    let c = dxbc::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let emit = |mode: PairedLanes, forms: super::FormsFor| {
+        let was_mode = super::TEST_PAIRED_LANES.replace(Some(mode));
+        let taken = super::TEST_PAIRED_TAKEN.get();
+        let shader = super::with_forms_for(forms, || super::emit(&c, &native, &p, &st, &io, &res)).expect("emit");
+        super::TEST_PAIRED_LANES.set(was_mode);
+        (shader.dxil, super::TEST_PAIRED_TAKEN.get() - taken)
+    };
+    let none = super::FormsFor::default();
+    let named = super::FormsFor { paired_first: true, ..Default::default() };
+    let wide = super::FormsFor { wide: true, ..Default::default() };
+    let (default, taken) = emit(PairedLanes::BeforeWide, none);
+    assert_eq!(taken, 0);
+    let (first, taken) = emit(PairedLanes::First, none);
+    assert_eq!(taken, 1);
+    assert_ne!(first, default);
+    // named: the paired form, whatever the switch says
+    for mode in [PairedLanes::BeforeWide, PairedLanes::Off] {
+        let (by_name, taken) = emit(mode, named);
+        assert_eq!(taken, 1, "{mode:?}");
+        assert_eq!(by_name, first, "{mode:?}");
+    }
+    // the choice ended with the call
+    assert_eq!(emit(PairedLanes::BeforeWide, none), (default.clone(), 0));
+    // named for the wave-wide form: this program's exact form still comes first
+    assert_eq!(emit(PairedLanes::BeforeWide, wide), (default, 0));
+    lower::TEST_HOST_WAVE.set(was);
 }

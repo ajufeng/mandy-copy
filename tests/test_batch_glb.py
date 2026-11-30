@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
@@ -41,6 +42,42 @@ def _create_minimal_bc1_dds(color: int = 0xF800) -> bytes:
 
 
 class TestBatchGlb(unittest.TestCase):
+    def test_colliding_stems_leave_all_outputs_untouched(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as root:
+            source, output = Path(root) / "in", Path(root) / "out"
+            source.mkdir()
+            output.mkdir()
+            names = ["safe.obj", "car.obj", "car.OBJ"]
+            for name in names:
+                (source / name).write_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            (output / "car.glb").write_bytes(b"previous export")
+            # Simulate a case-sensitive source listing on volumes where the last two names alias.
+            with mock.patch.object(batch_glb.os, "listdir", return_value=names):
+                with self.assertRaisesRegex(ValueError, r"car\.obj.*car\.OBJ|car\.OBJ.*car\.obj"):
+                    batch_glb.batch_convert(str(source), str(output), jobs=2)
+            self.assertEqual((output / "car.glb").read_bytes(), b"previous export")
+            self.assertFalse((output / "safe.glb").exists())
+
+    def test_case_distinct_outputs_follow_the_destination_volume(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            source, output = Path(root) / "in", Path(root) / "out"
+            source.mkdir()
+            output.mkdir()
+            # Different extension spellings alone already collide. Here the stems differ too.
+            for name in ("Car.obj", "car.obj"):
+                (source / name).write_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            from unittest import mock
+            with mock.patch.object(batch_glb.os, "listdir", return_value=["Car.obj", "car.obj"]):
+                if (source / "CAR.obj").exists():
+                    with self.assertRaisesRegex(ValueError, "same GLB"):
+                        batch_glb.batch_convert(str(source), str(output))
+                else:
+                    stats = batch_glb.batch_convert(str(source), str(output))
+                    self.assertEqual(stats["succeeded"], 2)
+                    self.assertFalse((output / "Car.glb").samefile(output / "car.glb"))
+
     def test_cli_reports_directory_setup_errors(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             missing = os.path.join(root, "missing")
@@ -150,6 +187,37 @@ class TestBatchGlb(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("converted 1/1 models", result.stdout)
+
+    def test_bounds_pending_models_and_preserves_report_order(self) -> None:
+        futures = batch_glb.concurrent.futures
+        outstanding = 0
+        peak = 0
+
+        class CountedFuture(futures.Future):
+            def result(self, timeout=None):
+                nonlocal outstanding
+                outstanding -= 1
+                return super().result(timeout)
+
+        class Pool(futures.Executor):
+            def submit(self, fn, task):
+                nonlocal outstanding, peak
+                outstanding += 1
+                peak = max(peak, outstanding)
+                future = CountedFuture()
+                future.set_result((False, task[0], "error", [("texture", "reason")]))
+                return future
+
+        with tempfile.TemporaryDirectory() as root:
+            for i in range(25):
+                (Path(root) / f"{i:02}.obj").touch()
+            order = [os.path.join(root, name) for name in os.listdir(root)]
+            with mock.patch.object(futures, "ThreadPoolExecutor", return_value=Pool()):
+                stats = batch_glb.batch_convert(root, root, jobs=2)
+        self.assertLessEqual(peak, 4)
+        self.assertEqual(stats["failed"], len(order))
+        self.assertEqual([path for path, _ in stats["failures"]], order)
+        self.assertEqual([path for path, _, _ in stats["dropped_textures"]], order)
 
     def test_batch_convert_synthetic(self) -> None:
         with tempfile.TemporaryDirectory() as in_dir, tempfile.TemporaryDirectory() as out_dir:
@@ -268,6 +336,31 @@ class TestBatchGlb(unittest.TestCase):
                                                      "matching primitives have no texture coordinates")]
                     self.assertEqual(stats["dropped_textures"], expected)
 
+    def test_preferred_png_and_same_stem_dds_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, out, textures = root / "in", root / "out", root / "textures"
+            source.mkdir()
+            textures.mkdir()
+            (source / "car.obj").write_bytes(
+                b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+                b"usemtl paint\nf 1/1 2/2 3/3\n")
+            dds = _create_minimal_bc1_dds()
+            fallback = dds_png.dds_to_png_bytes(dds)
+            preferred = dds_png.dds_to_png_bytes(_create_minimal_bc1_dds(0x001F))
+            (textures / "paint.dds").write_bytes(dds)
+            for label, png, expected, dropped in (
+                ("valid_png", preferred, preferred, []),
+                ("empty_png", b"", fallback, ["paint.png"]),
+                ("truncated_png", preferred[:24], fallback, ["paint.png"]),
+            ):
+                with self.subTest(case=label):
+                    (textures / "paint.png").write_bytes(png)
+                    stats = batch_glb.batch_convert(str(source), str(out), texture_dir=str(textures))
+                    self.assertEqual(stats["succeeded"], 1)
+                    self.assertIn(expected, (out / "car.glb").read_bytes())
+                    self.assertEqual([Path(p).name for _, p, _ in stats["dropped_textures"]], dropped)
+
     def test_batch_convert_with_dds_texture(self) -> None:
         with tempfile.TemporaryDirectory() as in_dir, \
              tempfile.TemporaryDirectory() as out_dir, \
@@ -337,6 +430,35 @@ class TestBatchGlb(unittest.TestCase):
             self.assertTrue(all("synthetic decode failure" in d[2] for d in drops))
             with open(os.path.join(out_dir, "car_body.glb"), "rb") as f:
                 self.assertNotIn(b"image/png", f.read())     # no texture, and it says so
+
+    def test_distinct_texture_decodes_can_overlap(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        cache = batch_glb.TextureCache()
+        rendezvous = threading.Barrier(2, timeout=5)
+
+        def load(path, max_size):
+            rendezvous.wait()
+            return path.encode(), ""
+
+        with mock.patch.object(batch_glb, "_load_png_bytes", side_effect=load):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(cache.get_or_load, ["a.dds", "b.dds"])),
+                                 [(b"a.dds", ""), (b"b.dds", "")])
+
+    def test_cached_decode_uses_the_requested_size_and_retries_exceptions(self) -> None:
+        from unittest import mock
+
+        cache = batch_glb.TextureCache()
+        with mock.patch.object(batch_glb, "_load_png_bytes",
+                               side_effect=[RuntimeError("interrupted"), (b"full", ""), (b"small", "")]) as load:
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                cache.get_or_load("a.dds")
+            self.assertEqual(cache.get_or_load("a.dds"), (b"full", ""))
+            self.assertEqual(cache.get_or_load("a.dds", 64), (b"small", ""))
+            self.assertEqual(cache.get_or_load("a.dds"), (b"full", ""))
+            self.assertEqual(load.call_count, 3)
 
     def test_broken_dds_shared_by_two_models_is_decoded_once_across_workers(self) -> None:
         with tempfile.TemporaryDirectory() as in_dir, \

@@ -1011,7 +1011,9 @@ impl View {
 /// resource objects (freed with the resource), samplers (as many as there
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// buffers, however often it moves them; without the padding the title
+/// leaves unwritten, which made nearly every view a shape of its own:
+/// [`normal_placed`]).
 /// `LEONIDA_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
     /// Each entry's view and generation.
@@ -1182,6 +1184,8 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                // (A reused entry keeps the generation `forget` gave it.)
+                view_generation_set(i, self.list[i as usize].1);
                 i
             }
         };
@@ -1229,6 +1233,132 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether [`view_at`] answers from what this thread read before: table entries from [`VIEW_CACHED`] while their
+/// generation in [`VIEW_GENERATIONS`] is still the one read, and the shapes of placed views from [`SHAPES_SEEN`].
+/// Every slot a draw reads through a table in place, and every view of placed memory, took the [`VIEWS`] read lock:
+/// two changes of one count that all the list threads change, `view_at` 2.2 % of their samples on its own (profile
+/// `listdrs`, 2026-11-29). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later): the cache of table entries checked by
+/// generation and the shapes per thread (242d0c6). Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B.
+fn view_cache() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked!("LEONIDA_VIEW_CACHE")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("LEONIDA_VIEW_CACHE"))
+    }
+}
+
+/// Table entries whose generation [`VIEW_GENERATIONS`] mirrors.
+const VIEW_GENERATIONS_HELD: usize = 1 << 20;
+
+/// The generation of each of the first [`VIEW_GENERATIONS_HELD`] table entries ([`Views::list`]), read without the
+/// lock by [`view_cached`]. Fixed in size, so it never moves while read. Stored under the write lock wherever an
+/// entry's generation is set: [`Views::entry`] when it makes or reuses one, [`forget`] when it gives one a new
+/// generation. Kept whether the cache is on or not, so that [`view_cache`] can change by turns. 0: no entry.
+static VIEW_GENERATIONS: std::sync::LazyLock<Box<[std::sync::atomic::AtomicU32]>> =
+    std::sync::LazyLock::new(|| (0..VIEW_GENERATIONS_HELD).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+
+/// Entry `i` has `generation` now (with the [`VIEWS`] write lock held).
+fn view_generation_set(i: u32, generation: u32) {
+    if let Some(at) = VIEW_GENERATIONS.get(i as usize) {
+        at.store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Entries of the per-thread cache of table entries (direct-mapped by entry).
+const VIEW_CACHE_SLOTS: usize = 8192;
+
+thread_local! {
+    /// Table entries [`view_at`] read on this thread: (entry, generation, view). Right while the entry's generation
+    /// in [`VIEW_GENERATIONS`] is still the one kept: an entry's view changes only when it is used again, after
+    /// [`forget`] gave it a new generation.
+    static VIEW_CACHED: std::cell::RefCell<Vec<Option<(u32, u32, View)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The shapes of placed views this thread read ([`Views::shapes`]), by their number: a shape never changes or
+    /// goes once it has a number.
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's answers from the cache and reads under the lock, not yet in [`VIEW_CACHE_COUNTS`].
+    static VIEW_CACHE_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The views [`view_at`] answered from this thread's cache, and those it read under the lock with the cache on,
+/// since the start (added 1,024 at a time).
+pub(crate) static VIEW_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn view_cache_counted(hit: bool) {
+    VIEW_CACHE_LOCAL.with(|local| {
+        let (mut hits, mut misses) = local.get();
+        if hit {
+            hits += 1;
+        } else {
+            misses += 1;
+        }
+        if hits + misses >= 1024 {
+            use std::sync::atomic::Ordering::Relaxed;
+            VIEW_CACHE_COUNTS[0].fetch_add(u64::from(hits), Relaxed);
+            VIEW_CACHE_COUNTS[1].fetch_add(u64::from(misses), Relaxed);
+            (hits, misses) = (0, 0);
+        }
+        local.set((hits, misses));
+    });
+}
+
+/// The view this thread read for entry `i` at `generation`, if it kept it and `generation` is still the entry's.
+fn view_cached(i: u32, generation: u32) -> Option<View> {
+    let current = VIEW_GENERATIONS
+        .get(i as usize)
+        .is_some_and(|g| g.load(std::sync::atomic::Ordering::Acquire) == generation);
+    if !current {
+        return None;
+    }
+    VIEW_CACHED.with_borrow(|c| match c.get(i as usize % VIEW_CACHE_SLOTS) {
+        Some(Some((at, g, view))) if *at == i && *g == generation => Some(view.clone()),
+        _ => None,
+    })
+}
+
+/// This thread read entry `i` at `generation` as `view` under the lock just now.
+fn view_remember(i: u32, generation: u32, view: &View) {
+    if i as usize >= VIEW_GENERATIONS_HELD {
+        return;
+    }
+    VIEW_CACHED.with_borrow_mut(|c| {
+        if c.is_empty() {
+            c.resize(VIEW_CACHE_SLOTS, None);
+        }
+        c[i as usize % VIEW_CACHE_SLOTS] = Some((i, generation, view.clone()));
+    });
+}
+
+/// The view of placed memory the record words name ([`placed_words`]), its shape from this thread's
+/// [`SHAPES_SEEN`] once read.
+fn placed_at(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
+    let (unordered, resource, rest) = match seen {
+        Some(shape) => shape,
+        None => {
+            let shape = *views_read().shapes.get(number)?;
+            SHAPES_SEEN.with_borrow_mut(|s| {
+                if s.len() <= number {
+                    s.resize(number + 1, None);
+                }
+                s[number] = Some(shape);
+            });
+            shape
+        }
+    };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// Which of six kinds [`kept`] counts a view under: [`KIND_CONSTANT`],
@@ -1501,6 +1631,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        view_generation_set(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1510,13 +1641,28 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    let cache = view_cache();
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if cache && let Some(view) = view_cached(i, generation) {
+                view_cache_counted(true);
+                return Some(view);
+            }
+            let found = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())
+            };
+            if cache {
+                view_cache_counted(false);
+                if let Some(view) = &found {
+                    view_remember(i, generation, view);
+                }
+            }
+            found
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if cache => placed_at(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
@@ -1591,6 +1737,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = if placed_normal() { normal_placed(false, resource, desc) } else { (resource, desc) };
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1602,8 +1749,81 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = if placed_normal() { normal_placed(true, resource, desc) } else { (resource, desc) };
         record(handle, View::Placed(true, resource, desc));
     }
+}
+
+/// Whether a placed view is kept without the bytes of its descriptions that no view reads
+/// ([`normal_placed`]). On by default; `LEONIDA_PLACED_NORMAL=0` keeps them as the title gave
+/// them, as before.
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACED_NORMAL").is_none_or(|v| v != "0"))
+}
+
+/// A placed view's two descriptions with the words no view reads set to zero: the padding of
+/// the resource description (word 1, before the 64-bit alignment, and word 13, after the
+/// flags), the padding of a shader resource view's description (word 3: the union that
+/// follows starts on 8 bytes), and the union's words past the member of the view's dimension
+/// (`D3D12_BUFFER_SRV`, `D3D12_TEX2D_SRV` and the like say how many words each uses; an
+/// unknown dimension keeps them all). Words 10 and on (the address and the console's own
+/// fields) are kept.
+///
+/// The title leaves those words as its stack held them, so the same view was a shape of its
+/// own nearly every time it was written ([`Shape`], which the [`Views`] were meant to hold as
+/// many of as the title has kinds of textures and buffers), and a record of its own, which
+/// the host takes for another view and makes its slot again. Measured in the fork this is
+/// from, not here: of a million shapes word 3 held 131,392 values and word 9 36,413 (its run
+/// vt-shapes); the 4,194,304 shapes the records can name were full after 20 minutes on the
+/// water, every placed view written after that was a table entry that nothing lets go (5.6
+/// million, 3.3 GB), and the frame time doubled (its run leak1).
+///
+/// From trustno1-coder/VIctory-NVIDIA 64d4931 (trustno1-coder, GPL-3.0), which has it from
+/// its pull request 58 (regiumlepidi: 4eead67, 144aca0, 8bff6c2). Not taken: its fold of a
+/// buffer view's first element into the address (`VICTORY_PLACED_FOLD`, off there: clothing
+/// changed to other variants for single frames with it), and its cap on the table entries of
+/// views without a resource (`VICTORY_OWNERLESS_VIEWS`).
+fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    // Where the union starts, and the words of it the dimension's member uses.
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D.
+        let used = match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        };
+        (2, used)
+    } else {
+        desc[3] = 0;
+        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D,
+        // cube, cube array, acceleration structure.
+        let used = match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        };
+        (4, used)
+    };
+    desc[(start + used).min(10)..10].fill(0);
+    (resource, desc)
 }
 
 /// Device method.
@@ -2106,13 +2326,19 @@ mod tests {
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // (As a placed view is kept: without its padding, `normal_placed`.)
+        let kept = |unordered: bool, desc: [u32; 16]| {
+            let (r, d) = if placed_normal() { normal_placed(unordered, resource, desc) } else { (resource, desc) };
+            View::Placed(unordered, r, d)
+        };
+        let View::Placed(_, kept_resource, _) = kept(false, desc) else { unreachable!() };
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == kept_resource,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept_resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2120,18 +2346,18 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(kept(false, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(kept(true, desc)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(kept(false, desc)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
@@ -2143,6 +2369,89 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// A placed view's resource description is keyed without its two padding words (1, after
+    /// the dimension and before the 64-bit alignment; 13, after the flags: the 56 bytes of
+    /// `D3D12_RESOURCE_DESC`) and with every field: descriptions that differ in the padding
+    /// alone are one key, descriptions that differ in a field are two (`normal_placed`). The
+    /// key of naixue2233/Yuk1-nvdia-gta6 67a30b2 (GPL-3.0; MystifiedSky/VIctory-NVIDIA-Improved
+    /// 4eead67, pull request 58), the same words this tree already left out.
+    #[test]
+    fn placed_keys_leave_out_the_padding_and_keep_every_field() {
+        let view = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x7775_0000, 0xd, 0, 0, 0, 0];
+        let texture = |pad: [u32; 2]| -> [u32; 14] { [3, pad[0], 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, pad[1]] };
+        for unordered in [false, true] {
+            let key = |resource| normal_placed(unordered, resource, view);
+            let plain = key(texture([0, 0]));
+            assert_eq!(key(texture([0xaaaa_aaaa, 0xbbbb_bbbb])), plain, "the padding is no field");
+            assert_eq!(key(texture([0x1234_5678, 0])), plain);
+            assert_eq!(key(texture([0, 0x1234_5678])), plain);
+            // dimension, alignment, width, height, depth and levels, format, samples, layout, flags
+            for word in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+                let mut other = texture([0, 0]);
+                other[word] ^= 0x10;
+                assert_ne!(key(other), plain, "word {word} is a field");
+            }
+        }
+    }
+
+    /// Placed views that differ only in words no view reads (the resource description's
+    /// padding, a shader resource view's padding word, the union's words past the member of
+    /// the view's dimension) are one shape and one record; a word the view's kind uses still
+    /// tells them apart (`normal_placed`). After the tests of trustno1-coder/VIctory-NVIDIA
+    /// 64d4931 and its pull request 58 (GPL-3.0).
+    #[test]
+    fn placed_views_that_differ_in_padding_alone_are_one_record() {
+        if !inline() || !placed_normal() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // SAFETY: the handle is a slot of 32 bytes above.
+        let words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
+        // A raw buffer view of 17 dwords (format 0x27, the raw flag) of a buffer 0x1_0000
+        // bytes wide, at one of seven first elements; padding as a stack might leave it.
+        let buffer = |junk: u32| -> [u32; 14] { [1, junk, 0, 0, 0x1_0000, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, junk ^ 0x5a5a] };
+        let view_of = |junk: u32, first: u32| -> [u32; 16] {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[0x27, 1, 0x1688, junk, first, 0, 17, 0, 1, junk.rotate_left(7)]);
+            (d[10], d[11], d[12]) = (0x7771_0000, 0xd, 0x16);
+            d
+        };
+        let kept: [u32; 14] = [1, 0, 0, 0, 0x1_0000, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut seen = Vec::new();
+        for n in 0..500u32 {
+            let junk = n.wrapping_mul(0x9e37_79b9) | 1;
+            create_placed_srv(null, &buffer(junk), &view_of(junk.wrapping_mul(0x85eb_ca6b), n % 7), at);
+            let Some(View::Placed(false, r, d)) = view(at) else { panic!("a placed view") };
+            assert_eq!((r, d[3], d[4], d[6], d[8], d[9]), (kept, 0, n % 7, 17, 1, 0));
+            assert_eq!((d[10], d[11], d[12]), (0x7771_0000, 0xd, 0x16), "the address and the console's words stay");
+            seen.push(words(at));
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 7, "one record for each first element, whatever the padding");
+        // An unordered buffer view uses seven words of its union (2 to 8): word 9 goes; word
+        // 3 is the high half of its first element and stays.
+        let mut unordered = [0u32; 16];
+        unordered[..10].copy_from_slice(&[0, 1, 16, 5, 64, 16, 0, 0, 0, 0xdead_beef]);
+        (unordered[10], unordered[11]) = (0x7772_0000, 0xd);
+        create_placed_uav(null, &buffer(3), &unordered, at);
+        unordered[9] = 0;
+        assert_eq!(view(at), Some(View::Placed(true, kept, unordered)));
+        // A 2D texture's shader resource view uses four (4 to 7): words 3, 8 and 9 go.
+        let texture = |junk: u32| -> [u32; 14] { [3, junk, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, junk] };
+        let mut sampled = [28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x7773_0000, 0xd, 0, 0, 0, 0];
+        create_placed_srv(null, &texture(9), &sampled, at);
+        (sampled[3], sampled[8], sampled[9]) = (0, 0, 0);
+        assert_eq!(view(at), Some(View::Placed(false, texture(0), sampled)));
+        // A dimension not known here keeps every word of the union.
+        let mut odd = [28, 99, 0x1688, 0x77, 1, 2, 3, 4, 5, 6, 0x7774_0000, 0xd, 0, 0, 0, 0];
+        create_placed_srv(null, &texture(9), &odd, at);
+        odd[3] = 0;
+        assert_eq!(view(at), Some(View::Placed(false, texture(0), odd)));
     }
 
     /// A released resource's views go stale; the same view of a new
@@ -2162,6 +2471,51 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    /// A view a thread kept for a table entry answers only while the entry's generation is the one it kept: once
+    /// the resource is released, and when the entry is used again for another view, the old view is never the
+    /// answer (`LEONIDA_VIEW_CACHE`). Placed views' shapes are kept per thread and stay right.
+    #[test]
+    fn kept_views_go_stale_with_their_entry() {
+        let null = std::ptr::null();
+        let slots = [0u64; 2 * 4];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        let old = 0x7778_0000usize;
+        create_srv(null, old as This, std::ptr::null(), a);
+        let [_, i, generation] = record_at(a).expect("a record");
+        let view = view_at(i, generation).expect("a view");
+        view_remember(i, generation, &view);
+        assert_eq!(view_cached(i, generation), Some(View::Shader(old, None)));
+        forget(old);
+        assert_eq!(view_cached(i, generation), None, "stale once released");
+        assert_eq!(view_at(i, generation), None);
+        let new = 0x7779_0000usize;
+        create_srv(null, new as This, std::ptr::null(), b);
+        let [_, j, newer] = record_at(b).expect("a record");
+        // (The tests share the table: another may have taken the freed entry first.)
+        if j == i {
+            assert_ne!(newer, generation, "a used entry has a new generation");
+        }
+        assert_eq!(view_cached(i, generation), None, "the old words find nothing");
+        assert_eq!(view_cached(j, newer), None, "not read on this thread yet");
+        view_remember(j, newer, &view_at(j, newer).expect("a view"));
+        assert_eq!(view_cached(j, newer), Some(View::Shader(new, None)));
+        forget(new);
+        assert_eq!(view_cached(j, newer), None);
+        if inline() {
+            // A placed view, twice from this thread's shapes: the same as under the lock, at either address.
+            let texture: [u32; 14] = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, 28, 1, 0, 0, 0, 0];
+            for address in [0x7775_0000u32, 0x7776_0000] {
+                let sampled = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, address, 0xd, 0, 0, 0, 0];
+                create_placed_srv(null, &texture, &sampled, a);
+                let [_, i, generation] = record_at(a).expect("a record");
+                let locked = views_read().placed_of(i, generation);
+                assert!(locked.is_some());
+                assert_eq!(placed_at(i, generation), locked);
+                assert_eq!(placed_at(i, generation), locked, "from the shape this thread kept");
+            }
+        }
     }
 
     /// The title places its shader-visible heap in its own memory

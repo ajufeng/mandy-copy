@@ -434,6 +434,7 @@ inline constexpr unsigned console_to_pc_list_slot(unsigned slot) {
     if (slot == 61) return 59;                 // ExecuteIndirect (Package)
     // Slot 85 is CopyTextureRegionX in the newer console layout; in the older one the tail sits two slots earlier
     // (list_tail_slot_name), and 85 is another method. The retail title has not been seen calling 85.
+    if (slot == 80) return 14;                 // DispatchX(x, y, z, flags) -> PC Dispatch
     if (slot == 85) return 16;                 // CopyTextureRegionX -> CopyTextureRegion
     if (slot == 139) return 10;                // Reset(allocator, pso), as the retail title calls it (measured, Pipodi)
     if (slot == 146) return 80;                // D3D12_BARRIER_GROUP (Package; PC GCL7)
@@ -518,6 +519,16 @@ void set_reference_settler(ReferenceSettler settle);
 // counts. Calls made before that are not counted (the counter stays 0); they set only the first-call flags.
 std::uint64_t device_slot_hits(unsigned slot);
 bool device_slot_first_call_seen(unsigned slot);
+// For a slot that enters the proxy's generic branch (no compile-time handler of its own; Xbox slots routed at run
+// time and slots refused past the PC table included): the caller of its first call since the last
+// reset_device_proxy_stats, named by the formatter below, the same text the first-call log line shows; "" before
+// one. Diagnostic only: the first-call flag is set before the caller is stored, so a concurrent reader can see
+// device_slot_first_call_seen true with this still "".
+std::string device_slot_first_caller(unsigned slot);
+// Names a caller address in the first-call log line and device_slot_first_caller. gta6rt sets
+// rt::shims::module_offset (module+offset); with none set (the default, and in tests) the address is shown in hex.
+using CallerFormatter = std::string (*)(std::uint64_t address);
+void set_device_slot_caller_formatter(CallerFormatter formatter);
 std::uint64_t heap_slot_hits(unsigned slot);
 bool heap_slot_first_call_seen(unsigned slot);
 void reset_device_proxy_stats();

@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -85,6 +86,9 @@ W64G_COUNTS = Counter()   # tiers of the wave64 VS/PS/GS translated so far, for 
 # barycentrics, so .y/.z are AMD's i/j as with BaryCoordKHR.
 BARY_FALLBACK = False
 SHADER_CLOCK = False
+# --int64-addresses: keep 64-bit integer address arithmetic (Int64) instead of lowering it to 32-bit pairs; see
+# lower_addr64.
+ADDR_PAIR = True
 FMA_KHR = False          # --fma khr: fused multiply-adds are OpFmaKHR (SPV_KHR_fma, VK_KHR_shader_fma), not GLSL Fma
 FMA_EXACT = False        # --fma exact: fused multiply-adds are emulated from single-rounded f32 ops (Gen.fma_exact)
 # --texel-offset-fallback: image_sample*_o without VK_KHR_maintenance8. The run-time texel offset is folded into the
@@ -455,6 +459,7 @@ class Gen:
         self.param_max = -1         # VS/MS: the highest exp paramN (--f16-interp-fallback keeps halves above it)
         self.f16_half_outs = {}     # VS/MS, --f16-interp-fallback: param n -> its two decoded-half output names
         self.ij_capture = {}        # computed-I/J pairs: pair key -> the I float id the p1 loaded (SHADER-177)
+        self.ij_deriv = {}          # PS without PerVertexKHR: (input_name, comp) -> tag for quad-derivative IJ
         self.uses_psb = False
         self.uses_active = False
         self.vm_latch = False      # PS: EXEC can change after a `vm` or color export, so EXEC at those is kept
@@ -1115,6 +1120,17 @@ class Gen:
     def unless_rtz(self, is_z, v):
         r = self.tmp()
         self.emit(f"{r} = OpSelect %uint {is_z} {self.cu(0)} {v}")
+        return r
+
+    def f16_round(self, f):
+        """f32 ``f`` -> the f32 nearest f16 value (round to nearest even), i.e. the value an f16 word holds.
+
+        Used for the interpolation's P10/P20 deltas, which the SPI rounds to f16 (SHADER-468). The bits come from
+        f16_bits, so no driver can fold the round trip away (#512, #513), and UnpackHalf2x16 of integer-built bits
+        is exact for every f16 including the denormals and inf."""
+        v2, r = self.tmp(), self.tmp()
+        self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {self.f16_bits(f)}")
+        self.emit(f"{r} = OpCompositeExtract %float {v2} 0")
         return r
 
     def f16_omod(self, h, mods):
@@ -1994,9 +2010,10 @@ class Gen:
         lane-local VALU instructions goes inside one `if (active)` and writes its VGPRs directly: the driver
         then predicates it with its own EXEC, instead of keeping the old and new value of every register live for
         an OpSelect per write. Only in a shader that may write EXEC (elsewhere %active stays true and the driver
-        folds the selects away), and not under --wave64-emulate, whose rounds split blocks at instruction
-        boundaries."""
-        local = [self.exec_changes and not self.emulate and self.lane_local(i) for i in seq]
+        folds the selects away). Under --wave64-emulate a round ends a segment only at a cross-lane exchange, a
+        barrier or a memory-ordering point (x_split), and a lane-local instruction is none of these, so a run sits
+        inside one segment; insns checks that no x_split happened inside it."""
+        local = [self.exec_changes and self.lane_local(i) for i in seq]
         i = 0
         while i < len(seq):
             j = i
@@ -2012,10 +2029,16 @@ class Gen:
             self.emit(f"OpBranchConditional {act} {do} {end}")
             self.emit(f"{do} = OpLabel")
             self.active_run = True
+            marks = len(self.x_marks)
             for ins in seq[i:j]:
                 start = len(self.body)
                 self.insn(ins)
                 self.check_lane_local(ins, self.body[start:])
+                if len(self.x_marks) != marks:   # a segment boundary would cut the `if (active)` in two
+                    # An internal invariant, not an unsupported pattern: lane_local() admitted an instruction that
+                    # ends a segment. The corpus loop counts it as a translator error for this one shader.
+                    raise AssertionError(f"internal: {ins['op']} split an emulated wave64 round inside an active "
+                                         "run (lane_local admitted a segment boundary)")
             self.active_run = False
             self.emit(f"OpBranch {end}")
             self.emit(f"{end} = OpLabel")
@@ -2083,7 +2106,10 @@ class Gen:
             self.emit(f"OpStore %vcc_hi {self.load_reg('sgpr', s['r'] + 1)}")
             return
         if d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
-            self.emit(f"OpStore %vcc {self.mask_src(s)}")
+            m = self.mask_src(s)
+            self.emit(f"OpStore %vcc {m}")
+            if self.wave64 and d["t"] == "vcc":
+                self.emit(f"OpStore %vcc_hi {m}")
             return
         if d["k"] != "sgpr" or d.get("n") != 2:
             raise Unsupported("s_mov_b64 destination")
@@ -2137,13 +2163,10 @@ class Gen:
         elif ty in ("u16", "i16"):
             sel, _ = self.opsel_bits(mods, 2)
             x, y = self.src_u(srcs[0]), self.src_u(srcs[1])
-            xs, ys = self.tmp(), self.tmp()
-            f = "OpBitFieldSExtract" if ty == "i16" else "OpBitFieldUExtract"
-            self.emit(f"{xs} = {f} %uint {x} {self.cu(16 if sel[0] else 0)} {self.cu(16)}")
-            self.emit(f"{ys} = {f} %uint {y} {self.cu(16 if sel[1] else 0)} {self.cu(16)}")
-            x, y = xs, ys
             if ty == "i16":
-                x, y = self.as_int(x), self.as_int(y)
+                x, y = self.i16_half(x, sel[0]), self.i16_half(y, sel[1])
+            else:
+                x, y = self.u16_half(x, sel[0]), self.u16_half(y, sel[1])
             s = ty == "i16"
             ops = {"lt": "OpSLessThan" if s else "OpULessThan", "le": "OpSLessThanEqual" if s else "OpULessThanEqual",
                    "gt": "OpSGreaterThan" if s else "OpUGreaterThan",
@@ -3807,6 +3830,7 @@ class Gen:
         if any(m in mods for m in ("lds", "tfe", "d16")):
             raise Unsupported(op + " form")
         d16 = "_d16_" in op
+        d16_hi = "_d16_hi_" in op           # buffer_load_format_d16_hi_x: the one result goes to the high half
         ncomp = len(op.rsplit("_", 1)[1])
         vd = a[0]
         addr, d3, in_b, step = self.buffer_address(a, mods, elem="fmt", fixed_fmt=fixed_fmt)
@@ -3996,10 +4020,17 @@ class Gen:
                 il = int_half(lo)
                 r = self.tmp()
                 if i + 1 == len(outs):
-                    # For d16_x and d16_xyz the unaddressed high half keeps its previous bits.
+                    # For d16_x and d16_xyz the unaddressed high half keeps its previous bits; d16_hi_x writes
+                    # the high half and keeps the low one.
                     fl = self.d16_norm_f16(lo, is_norm, is_f32)
                     self.emit(f"{r} = OpSelect %uint {is_int_fmt} {il} {fl}")
-                    self.write_lo16(dest, r)
+                    if d16_hi:
+                        ins = self.tmp()
+                        self.emit(f"{ins} = OpBitFieldInsert %uint {self.load_reg('vgpr', dest['r'])} {r} "
+                                  f"{self.cu(16)} {self.cu(16)}")
+                        self.dst(dest, ins)
+                    else:
+                        self.write_lo16(dest, r)
                     continue
                 hi = outs[i + 1]
                 ph = self.tmp()
@@ -4779,7 +4810,8 @@ class Gen:
                 comps, icomps = [], []
                 for i in range(n):
                     r = regs[i // 2]
-                    iv = self.u16_half(r, i % 2)
+                    # buffer_store_format_d16_hi_x stores the high half of the one register
+                    iv = self.u16_half(r, 1 if "_d16_hi_" in op else i % 2)
                     v2, f = self.tmp(), self.tmp()
                     self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {iv}")
                     self.emit(f"{f} = OpCompositeExtract %float {v2} 0")
@@ -4860,7 +4892,8 @@ class Gen:
             unorm_view = [red, unorm_rgba[1], blue, unorm_rgba[3]]
             signed_ic = ic
             if d16:
-                signed_ic = [self.int_bits(self.i16_half(regs[i // 2], i % 2)) for i in range(n)]
+                signed_ic = [self.int_bits(self.i16_half(regs[i // 2], 1 if "_d16_hi_" in op else i % 2))
+                             for i in range(n)]
                 signed_ic = signed_ic + [self.cu(0)] * (4 - len(signed_ic))
             # MUBUF 2-component stores infer COMP_SWAP from V# DST_SEL_X/Y/Z (measured natively on gfx1036 across
             # all 1,296 valid DST_SEL tuples, wave32 and wave64): XY01 -> (x, y), YX01 -> (y, x), XYZW -> (x, w),
@@ -5369,6 +5402,13 @@ class Gen:
             self.emit(f"{val} = OpGroupNonUniformShuffle %uint {self.cu(3)} {old} {fi}")
         self.dst(a[0], val)
 
+    LDS_WORDS = {"b32": 1, "b64": 2, "b96": 3, "b128": 4}
+
+    def lds_pair_byte_offsets(self, op, mods):
+        words = self.LDS_WORDS[op.rsplit("_", 1)[1]]
+        unit = 4 * words * (64 if "st64" in op else 1)
+        return tuple(self.mod_int(mods, key, 0) * unit for key in ("offset0", "offset1"))
+
     def lds_op(self, op, a, mods):
         """LDS (GFX10 DS encoding). Addresses are bytes. offset:N is bytes; read2/write2 offset0/offset1 count
         data-size units (x64 for st64). Writes and atomics run only in active lanes; results land in VGPRs through
@@ -5387,7 +5427,6 @@ class Gen:
         self.emit(f"{lbl_do} = OpLabel")
         off = self.mod_int(mods, "offset", 0)
         sc, sem = self.cu(2), self.cu(0)
-        sizes = {"b32": 1, "b64": 2, "b96": 3, "b128": 4}
         if op in ("ds_read_addtid_b32", "ds_write_addtid_b32"):
             if "gds" in mods or not 0 <= off <= 0xFFFF:
                 raise Unsupported(op + " addressing")
@@ -5406,12 +5445,12 @@ class Gen:
                 self.lds_store(addr, off, self.src_u(a[0]))
         elif op in ("ds_read_b32", "ds_read_b64", "ds_read_b96", "ds_read_b128"):
             addr = self.src_u(a[1])
-            for k in range(sizes[op.rsplit("_", 1)[1]]):
+            for k in range(self.LDS_WORDS[op.rsplit("_", 1)[1]]):
                 v = self.lds_load(addr, off + 4 * k)
                 self.dst({"k": "vgpr", "r": a[0]["r"] + k, "n": 1}, v)
         elif op in ("ds_write_b32", "ds_write_b64", "ds_write_b96", "ds_write_b128"):
             addr = self.src_u(a[0])
-            for k in range(sizes[op.rsplit("_", 1)[1]]):
+            for k in range(self.LDS_WORDS[op.rsplit("_", 1)[1]]):
                 v = self.load_reg("vgpr", a[1]["r"] + k)
                 self.lds_store(addr, off + 4 * k, v)
         elif op in ("ds_read2_b32", "ds_read2st64_b32", "ds_write2_b32", "ds_write2st64_b32",
@@ -5420,8 +5459,7 @@ class Gen:
             # times 64 for st64. A b64 element is two consecutive dwords (low first): read2_b64 fills
             # v[d:d+3], write2_b64 takes two VGPR pairs.
             words = 2 if op.endswith("_b64") else 1
-            unit = 4 * words * (64 if "st64" in op else 1)
-            offs = (self.mod_int(mods, "offset0", 0) * unit, self.mod_int(mods, "offset1", 0) * unit)
+            offs = self.lds_pair_byte_offsets(op, mods)
             if op.startswith("ds_read2"):
                 addr = self.src_u(a[1])
                 vals = []
@@ -5431,17 +5469,23 @@ class Gen:
                 for k, v in enumerate(vals):         # every load before the first write (vdst may alias vaddr)
                     self.dst({"k": "vgpr", "r": a[0]["r"] + k, "n": 1}, v)
             else:
+                if len(a) != 3:
+                    raise Unsupported(op + " operands")
                 addr = self.src_u(a[0])
                 for k, o in enumerate(offs):
                     data = a[1 + k]
-                    for w in range(words):
-                        if words == 1:
-                            v = self.src_u(data)
-                        elif data["k"] == "vgpr" and data.get("n") == 2:
+                    # Validate both operands. Equal offsets store only DATA0 (RDNA2 ISA §10.4.3).
+                    duplicate = k == 1 and o == offs[0]
+                    if words == 1:
+                        v = self.src_u(data)
+                        if not duplicate:
+                            self.lds_store(addr, o, v)
+                    elif data["k"] != "vgpr" or data.get("n") != 2:
+                        raise Unsupported(op + " data")
+                    elif not duplicate:
+                        for w in range(words):
                             v = self.load_reg("vgpr", data["r"] + w)
-                        else:
-                            raise Unsupported(op + " data")
-                        self.lds_store(addr, o + 4 * w, v)
+                            self.lds_store(addr, o + 4 * w, v)
         elif op in ("ds_read_u16", "ds_read_i16", "ds_read_u8", "ds_read_i8", "ds_read_u16_d16_hi", "ds_read_u16_d16",
                     "ds_read_u8_d16", "ds_read_u8_d16_hi", "ds_read_i8_d16", "ds_read_i8_d16_hi"):
             bits = 16 if "16" in op.split("_")[2] else 8
@@ -6326,9 +6370,15 @@ class Gen:
             # Redirect absent source lanes before the shuffle: even a masked undefined result is undefined.
             self.emit(f"{ex} = OpGroupNonUniformBallotBitExtract %bool %c3 {bal} {src}")
             self.emit(f"{safe_src} = OpSelect %uint {ex} {src} {self_lane}")
+            # Both shuffles are stored (SHADER-PERMUTE-EAGER). Each is used once, and so is every link of the
+            # chain, so SPIRV-Cross would write the 32 steps as one nested ternary, hit31 ? data31 : (hit30 ? ...),
+            # under the EXEC ternary of the write: a lane that takes an outer arm, or is off, would run none of the
+            # shuffles inside it, and the lanes that read from it get 0 or a stale word (Apple M5, MoltenVK 1.4.2).
             self.emit(f"{shv} = OpGroupNonUniformShuffle %uint %c3 {tp} {safe_src}")
+            shv = self.eager("%uint", shv)
             self.emit(f"{v} = OpSelect %uint {ex} {shv} {self.cu(0)}")
             self.emit(f"{shd} = OpGroupNonUniformShuffle %uint %c3 {dat} {safe_src}")
+            shd = self.eager("%uint", shd)
             self.emit(f"{hit} = OpIEqual %bool {v} {mine}")
             self.emit(f"{nxt} = OpSelect %uint {hit} {shd} {acc}")
             acc = nxt
@@ -6428,7 +6478,7 @@ class Gen:
     @staticmethod
     def _maskable_b32(x):
         return x["k"] in ("sgpr", "imm") or (
-            x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") == "null")
+            x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") in ("null", "m0", "scc", "src_scc"))
         )
 
     def _mask_b32_dst_half(self, d, srcs):
@@ -6519,7 +6569,7 @@ class Gen:
         # lane_masks merges a mask on one path with plain data on another by dropping the register,
         # so "not in cur_masks" does not prove it is data on every path. Keep a conservative set.
         self.ever_mask = {r for m in self.lane_masks.values() for r in m if isinstance(r, int)}
-        slots = lane_masks.parked(blocks[0], self.lane_masks)
+        slots = lane_masks.parked(blocks[0], self.lane_masks, wave64=self.wave64)
         self.parked = {slot: self.SGPRS + i for i, slot in enumerate(slots)}
 
     def mask_half(self, a):
@@ -6632,12 +6682,16 @@ class Gen:
             if key is not None:
                 self.x_mcache[key] = res
             return res
+        # The gather is stored to a variable of its own (eager, SHADER-529): a reader that writes a VGPR, v_mbcnt, is
+        # an OpSelect on the lane's EXEC, and SPIRV-Cross (MoltenVK) inlines a single-use gather into that ternary's
+        # taken arm. A lane that is off then never runs the subgroup op, and its bit is missing from the mask the
+        # other lanes count (SHADER-WAVEMASK-EAGER; Apple M5, MoltenVK 1.4.2, tools/crosslane_fuzz.py).
         if self.wave32_fragment:
             ballot = self.tmp()
             self.emit(f"{ballot} = OpGroupNonUniformBallot %v4uint_bal {self.cu(3)} {mine}")
             word = self.wave32_ballot_word(ballot)
             self.uses_ballot = True
-            return word, self.cu(0)
+            return self.eager("%uint", word), self.cu(0)
         self.uses_wave_bits = True
         lane = self.wave_lane()
         low, sh, bit, b, lo_in, hi_in, lo, hi = (self.tmp() for _ in range(8))
@@ -6649,7 +6703,7 @@ class Gen:
         self.emit(f"{hi_in} = OpSelect %uint {low} {self.cu(0)} {b}")
         self.emit(f"{lo} = OpGroupNonUniformBitwiseOr %uint {self.cu(3)} Reduce {lo_in}")
         self.emit(f"{hi} = OpGroupNonUniformBitwiseOr %uint {self.cu(3)} Reduce {hi_in}")
-        return lo, hi
+        return self.eager("%uint", lo), self.eager("%uint", hi)
 
     def quad_any(self, v):
         """This lane's value after whole-quad mode: all ones if any of the 4 lanes of its quad (4n .. 4n+3 of the
@@ -6728,6 +6782,8 @@ class Gen:
                 self.emit(f"{cur} = OpLoad %uint %vcc")
                 self.emit(f"{new} = OpSelect %uint {inh} {v} {cur}")
                 self.emit(f"OpStore %vcc {new}")
+                if h:
+                    self.emit(f"OpStore %vcc_hi {new}")
             return
         self.mask_dst(d, v)
 
@@ -6749,6 +6805,25 @@ class Gen:
         self.emit(f"{z} = OpSelect %uint {any_} {self.cu(1)} {self.cu(0)}")
         self.emit(f"OpStore %scc {z}")
 
+    def _wqm_dst_is_lane_mask(self, d):
+        """True when a plain-data s_wqm write to `d` produces a register tracked as a lane mask."""
+        if d["k"] != "special":
+            return False
+        t = d.get("t", "")
+        if t.startswith("exec"):
+            return True
+        if t not in ("vcc", "vcc_lo", "vcc_hi") or self.cur_ins is None:
+            return False
+        st = dict(self.cur_masks)
+        for x in self.cur_ins["args"][1:]:
+            if x.get("k") == "sgpr" and x.get("n", 1) == 1:
+                r = x["r"]
+                if r not in st and self.sgpr_imm.get(r) in (0, 0xFFFFFFFF):
+                    st[r] = lane_masks.EITHER
+        lane_masks.step(st, self.cur_ins, self.wave64)
+        key = "vcc_hi" if (not self.wave64 and t == "vcc_hi") else "vcc"
+        return st.get(key) in lane_masks.MASK_KINDS
+
     def wqm(self, op, a):
         """s_wqm_b32 / s_wqm_b64: D = every quad (4 consecutive bits) of S0 that has a bit set becomes 1111;
         SCC = D != 0. A lane mask is one bit per lane here (this lane's), so the quad's bits are gathered with
@@ -6768,6 +6843,13 @@ class Gen:
             words = [self.load_reg("sgpr", src["r"]), self.load_reg("sgpr", src["r"] + 1)]
         elif op.endswith("b64") and src["k"] == "imm":
             words = [self.cu(src["v"] & 0xFFFFFFFF), self.cu((src["v"] >> 32) & 0xFFFFFFFF)]
+        elif op.endswith("b64") and src["k"] == "special" and src.get("t") == "vcc":
+            lo, hi = self.tmp(), self.tmp()
+            self.emit(f"{lo} = OpLoad %uint %vcc")
+            self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            words = [lo, hi]
+        elif op.endswith("b64") and src["k"] == "special" and src.get("t") == "null":
+            words = [self.cu(0), self.cu(0)]
         else:
             words = [self.src_u(src)] + ([self.cu(0)] if op.endswith("b64") else [])
         res = [self.wqm_word(w) for w in words]
@@ -6776,21 +6858,29 @@ class Gen:
             self.store_reg("sgpr", d["r"], res[0])
             if len(res) == 2:
                 self.store_reg("sgpr", d["r"] + 1, res[1])
-        elif not self.wave64 and d["k"] == "special" and d.get("t") == "vcc_hi":
-            self.emit(f"OpStore %vcc_hi {res[0]}")
+        elif d["k"] == "special" and d.get("t") == "null":
+            pass
+        elif d["k"] == "special" and d.get("t") == "m0":
+            self.emit(f"OpStore %m0 {res[0]}")
+        elif d["k"] == "special" and d.get("t") in ("vcc", "vcc_lo", "vcc_hi") and not self._wqm_dst_is_lane_mask(d):
+            if d["t"] == "vcc_hi":
+                self.emit(f"OpStore %vcc_hi {res[0]}")
+            else:
+                self.emit(f"OpStore %vcc {res[0]}")
+                if len(res) == 2:
+                    self.emit(f"OpStore %vcc_hi {res[1]}")
         else:
-            # EXEC / VCC filled from data: this lane takes its own bit of the result.
+            # EXEC / mask-valued VCC filled from data: this lane takes its own bit of the result.
             lane = self.wave_lane()
-            sh, b, pick = self.tmp(), self.tmp(), self.tmp()
-            self.emit(f"{sh} = OpBitwiseAnd %uint {lane} {self.cu(31)}")
             word = res[0]
             if len(res) == 2:
                 hi, word = self.tmp(), self.tmp()
                 self.emit(f"{hi} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
                 self.emit(f"{word} = OpSelect %uint {hi} {res[1]} {res[0]}")
-            self.emit(f"{b} = OpBitFieldUExtract %uint {word} {sh} {self.cu(1)}")
-            self.emit(f"{pick} = OpSelect %uint {self.tmp_bool_nz(b)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
+            pick = self._scalar_word_lane_bit(word, lane)
             self.put_mask(d, pick, half)
+            if self.wave64 and d["k"] == "special" and d.get("t") == "vcc_hi":
+                self.emit(f"OpStore %vcc_hi {res[0]}")
         nz = res[0]
         if len(res) == 2:
             nz = self.tmp()
@@ -6855,9 +6945,27 @@ class Gen:
             self.emit(f"{v} = OpLoad %uint %vcc_hi")
             return v if self.holds_lane_mask(a) else self._scalar_word_lane_bit(v)
         if a["k"] == "special" and a["t"] in ("vcc", "vcc_lo", "vcc_hi"):
-            v = self.tmp()
-            self.emit(f"{v} = OpLoad %uint %vcc")
-            return v if not self.wave32_vcc_pointer or self.holds_lane_mask(a) else self._scalar_word_lane_bit(v)
+            if self.holds_lane_mask(a):
+                v = self.tmp()
+                self.emit(f"{v} = OpLoad %uint %vcc")
+                return v
+            lane = self.wave_lane()
+            if a["t"] == "vcc_hi":
+                # Wave64 32-bit vcc_hi holding plain data: lane L takes bit (L & 31) of %vcc_hi.
+                v = self.tmp()
+                self.emit(f"{v} = OpLoad %uint %vcc_hi")
+                return self._scalar_word_lane_bit(v, lane)
+            word = self.tmp()
+            self.emit(f"{word} = OpLoad %uint %vcc")
+            if a["t"] == "vcc" and wide and self.wave64:
+                # Wave64 64-bit VCC holding plain data: lanes 0..31 read %vcc and 32..63 read %vcc_hi,
+                # matching the SGPR-pair fallback above. A missed lane mask keeps 0 / ~0 in both halves.
+                hi, up, sel = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+                self.emit(f"{up} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
+                self.emit(f"{sel} = OpSelect %uint {up} {hi} {word}")
+                word = sel
+            return self._scalar_word_lane_bit(word, lane)
         if a["k"] == "special" and a["t"] in ("exec", "exec_lo", "exec_hi"):
             return self.exec_value()
         if a["k"] == "imm":
@@ -6881,6 +6989,17 @@ class Gen:
             self.emit(f"{bit} = OpBitwiseAnd %uint {shr} {self.cu(1)}")
             self.emit(f"{r} = OpSelect %uint {self.tmp_bool_nz(bit)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
             return r
+        if a["k"] == "special" and a.get("t") in ("m0", "scc", "src_scc"):
+            v = self.src_u(a)
+            if wide and self.wave64:
+                lane = self.wave_lane()
+                hi = self.tmp()
+                self.emit(f"{hi} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
+                bit = self._scalar_word_lane_bit(v, lane)
+                r = self.tmp()
+                self.emit(f"{r} = OpSelect %uint {hi} {self.cu(0)} {bit}")
+                return r
+            return self._scalar_word_lane_bit(v)
         raise Unsupported("mask operand")
 
     def is_mask_op(self, x):
@@ -7005,6 +7124,8 @@ class Gen:
                 self.store_reg("sgpr", d["r"] + 1, v)
         elif d["k"] == "special" and d["t"] in ("vcc", "vcc_lo"):
             self.emit(f"OpStore %vcc {v}")
+            if self.wave64 and d["t"] == "vcc":
+                self.emit(f"OpStore %vcc_hi {v}")
         elif d["k"] == "special" and d["t"] == "vcc_hi" and not self.wave64:
             self.emit(f"OpStore %vcc_hi {v}")
         else:
@@ -7037,6 +7158,15 @@ class Gen:
     def clamp_f16(self, v, mods):
         # f16 destination under default MODE (denorm16_64=3): omod ignored by silicon, clamp kept.
         return self.clamp_mods(v, mods, allow_omod=False)
+
+    def clamp_f16_bits(self, h):
+        """Apply DX10 clamp to an already rounded half in the low 16 bits of a %uint."""
+        zero, capped, out = self.tmp(), self.tmp(), self.tmp()
+        # As unsigned words, all negative halves (including -0) and all positive NaNs exceed +inf.
+        self.emit(f"{zero} = OpUGreaterThan %bool {h} {self.cu(0x7C00)}")
+        self.emit(f"{capped} = OpExtInst %uint %glsl UMin {h} {self.cu(0x3C00)}")
+        self.emit(f"{out} = OpSelect %uint {zero} {self.cu(0)} {capped}")
+        return out
 
     def _validate_unary_f16(self, op, raw_op, a, mods):
         """Validate operands, encoding suffix, and modifiers for unary f16 VOP1/VOP3/SDWA ops."""
@@ -7239,9 +7369,12 @@ class Gen:
         return v
 
     def clamp_mods_f64(self, v, mods):
-        """clamp_mods for a %double result (VOP3 f64 arithmetic): omod scales first, then clamp to [0, 1]. As
-        for f32 the clamp is GLSL.std.450 FClamp, so a NaN result and the sign of a -0 result are left to the
-        driver (the hardware, with DX10_CLAMP set, gives +0 for NaN)."""
+        """clamp_mods for a %double result: omod scales first, then clamp to [0, 1]. As for f32 the clamp is
+        GLSL.std.450 FClamp, so a NaN result and the sign of a -0 result are left to the driver (the hardware,
+        with DX10_CLAMP set, gives +0 for NaN). The f64 VALU arithmetic and rounding ops hand this only `clamp`:
+        on RDNA2 the omod of those ops does nothing while f64 denormals are kept, the MODE this translator
+        assumes, as the "v_add_f64 output modifiers" row records. A caller whose own row measured an omod keeps
+        passing it."""
         for m in mods:
             if m in ("mul:2", "mul:4", "div:2"):
                 g = self.tmp()
@@ -7603,9 +7736,17 @@ class Gen:
         off, width = self.SDWA_SEL[a["sdwa_sel"]]
         if width == 32:
             return v
+        if off == 16 and width == 16:
+            return self.as_uint(self.i16_half(v, 1)) if a.get("sext") else self.u16_half(v, 1)
         r = self.tmp()
-        f = "OpBitFieldSExtract" if a.get("sext") else "OpBitFieldUExtract"
-        self.emit(f"{r} = {f} %uint {v} {self.cu(off)} {self.cu(width)}")
+        if a.get("sext"):
+            # Sign-extend with two shifts, not OpBitFieldSExtract: an NVIDIA driver (RTX 4050 Laptop, 621.01) converts
+            # the extracted field as signed under v_cvt_f32_u32 (docs/design.md, "SDWA sext source"). Same value.
+            up = self.tmp()
+            self.emit(f"{up} = OpShiftLeftLogical %uint {v} {self.cu(32 - off - width)}")
+            self.emit(f"{r} = OpShiftRightArithmetic %uint {up} {self.cu(32 - width)}")
+            return r
+        self.emit(f"{r} = OpBitFieldUExtract %uint {v} {self.cu(off)} {self.cu(width)}")
         return r
 
     def sdwa_dst(self, d, val):
@@ -7889,13 +8030,16 @@ class Gen:
         zero = self.cu(0)
         src0 = self.tmp()
         self.emit(f"{src0} = OpSelect %uint {src_ok} {shuffled} {zero}")
-        src0 = self.modify(src0, src)
+        if base_op(ins["op"]) == "v_cvt_f32_f16":
+            # Pass the modifiers through the lane select so the conversion applies them to the half source.
+            args[first] = {**src, "k": "ssa", "v": src0}
+        else:
+            args[first] = {"k": "ssa", "v": self.modify(src0, src)}
         if dpp8 is not None or bound:
             write = enabled
         else:
             write = self.tmp()
             self.emit(f"{write} = OpLogicalAnd %bool {enabled} {src_ok}")
-        args[first] = {"k": "ssa", "v": src0}
         if compare:
             # Every lane is enabled and an invalid source reads 0 (checked above), so the compare's own EXEC guard
             # is the only one: the mask write is the plain compare's (for v_cmpx, EXEC's).
@@ -8142,10 +8286,7 @@ class Gen:
             x = self.src_f(a[1])
             h = self.f16_omod(self.f16_res(x), mods)
             if "clamp" in mods:
-                v2, f = self.tmp(), self.tmp()
-                self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {h}")
-                self.emit(f"{f} = OpCompositeExtract %float {v2} 0")
-                h = self.f16_bits(self.clamp_mods(f, ["clamp"]))     # exact: the clamped value is an f16
+                h = self.clamp_f16_bits(h)
             self.write_lo16(a[0], h)
         elif op == "s_mulk_i32":
             v = a[1]["v"] & 0xFFFF
@@ -8208,12 +8349,15 @@ class Gen:
             self.emit(f"{first} = OpSelect %uint {any_} {lsb} {self.cu(0)}")
             self.emit(f"{r} = OpGroupNonUniformShuffle %uint {self.cu(3)} {v} {first}")
             self.dst(a[0], r)
+        elif op in ("image_gather4_c_lz", "image_gather4_c_lz_o"):
+            self.image_op(op, a, mods)
         elif op in ("image_sample_o", "image_sample_lz_o", "image_sample_l_o", "image_sample_b_o",
                     "image_sample_c_lz_o", "image_sample_c_o", "image_sample_c_b_o", "image_sample_cl_o", "image_sample_b_cl_o",
                     "image_sample_c_cl_o", "image_sample_c_b_cl_o") or                 op in ("image_sample", "image_sample_lz", "image_sample_l", "image_sample_b", "image_sample_c_lz",
                     "image_sample_c_l", "image_sample_c", "image_sample_c_b", "image_sample_cl", "image_sample_b_cl", "image_sample_c_cl",
                     "image_sample_c_b_cl",
-                    "image_sample_d", "image_sample_d_cl", "image_load", "image_gather4_lz", "image_gather4_l",
+                    "image_sample_d", "image_sample_d_cl", "image_sample_d_g16", "image_sample_d_cl_g16",
+                    "image_load", "image_gather4_lz", "image_gather4_l",
                     "image_gather4_lz_o", "image_gather4_l_o") or op in self.GATHER4_LOD_OPS:
             self.image_op(op, a, mods)
         elif op in ("v_sin_f16", "v_cos_f16"):
@@ -8236,7 +8380,7 @@ class Gen:
             # rather than saturating to 0xFFFF, and max/min results are unchanged). neg_lo/neg_hi are float-only.
             # Constant operands are treated as 32-bit dwords: op_sel=0 selects bits [15:0], op_sel=1 selects [31:16]
             # (measured on gfx1036). Positive inlines zero-extend, negative inlines sign-extend, 32-bit literals
-            # retain their full dword; OpBitField*Extract at 16*sl[i] lowers this directly.
+            # retain their full dword; u16_half/i16_half lowers this without OpBitField{S,U}Extract at offset 16.
             def bits(name, default):
                 m = next((m for m in mods if m.startswith(name + ":")), None)
                 return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
@@ -8250,14 +8394,10 @@ class Gen:
             signed = op.endswith("i16")
             clamp = "clamp" in mods and kind in ("add", "sub", "mad")
             srcs = [self.src_u(t) for t in a[1:1 + ns]]
-            ext = "OpBitFieldSExtract" if signed else "OpBitFieldUExtract"
             halves = []
             for sl in (sel, selhi):
-                v = []
-                for i in range(ns):
-                    e = self.tmp()
-                    self.emit(f"{e} = {ext} %uint {srcs[i]} {self.cu(16 * sl[i])} {self.cu(16)}")
-                    v.append(e)
+                v = [self.as_uint(self.i16_half(srcs[i], sl[i])) if signed else self.u16_half(srcs[i], sl[i])
+                     for i in range(ns)]
                 r = self.tmp()
                 if kind in ("add", "sub"):
                     self.emit(f"{r} = {'OpIAdd' if kind == 'add' else 'OpISub'} %uint {v[0]} {v[1]}")
@@ -8436,7 +8576,10 @@ class Gen:
             self.emit(f"{p1} = OpFMul %float {a1} {b1}")
             self.emit(f"{s} = OpFAdd %float {p0} {p1}")
             self.emit(f"{r} = OpFAdd %float {s} {acc}")
-            r = self.clamp_mods(r, ["clamp"] if "clamp" in mods else [])
+            # Measured natively on AMD RDNA2 (gfx1036 across all ieee/dx10_clamp/denorm MODEs):
+            # VOP3P v_dot2_f32_f16 ignores its clamp bit (hardware no-op: +3.0, -3.0, +inf, NaN stay unclamped).
+            if op == "v_dot2c_f32_f16" and "clamp" in mods:
+                r = self.clamp_mods(r, ["clamp"])
             self.dst(a[0], self.tou(r))
         elif op in ("v_pk_lshlrev_b16", "v_pk_lshrrev_b16", "v_pk_ashrrev_i16"):
             # Packed 16-bit shifts (VOP3P): result half h = src1 half (op_sel / op_sel_hi) shifted by src0 half & 15.
@@ -8706,9 +8849,12 @@ class Gen:
                 self.emit(f"{rel} = OpCopyObject %uint {lane}")
             else:
                 self.emit(f"{rel} = OpISub %uint {lane} {self.cu(32)}")
-            # bits below `rel`, clamped to [0, 32]
+            # bits below `rel`, clamped to [0, 32] (mask shift count to < 32 so OpShiftLeftLogical
+            # never executes SPIR-V UB on the discarded side of OpSelect).
+            rel_s = self.tmp()
             self.emit(f"{inrange} = OpULessThan %bool {rel} {self.cu(32)}")
-            self.emit(f"{one} = OpShiftLeftLogical %uint {self.cu(1)} {rel}")
+            self.emit(f"{rel_s} = OpBitwiseAnd %uint {rel} {self.cu(31)}")
+            self.emit(f"{one} = OpShiftLeftLogical %uint {self.cu(1)} {rel_s}")
             self.emit(f"{m1} = OpISub %uint {one} {self.cu(1)}")
             big = self.tmp()
             # lo: lanes >= 32 count all 32 bits; hi: lanes < 32 count none (rel wraps above 32).
@@ -8768,6 +8914,13 @@ class Gen:
                 lo, hi = self.load_reg("sgpr", a[1]["r"]), self.load_reg("sgpr", a[1]["r"] + 1)
             elif op.endswith("b64") and a[1]["k"] == "imm":
                 lo, hi = self.src64_data(a[1], op)      # a constant's own 64 bits, as s_ff1_i32_b64 reads them
+            elif op.endswith("b64") and a[1]["k"] == "special" and a[1].get("t") == "vcc":
+                # Plain 64-bit scalar data in VCC (not a lane mask): read both %vcc and %vcc_hi, as bitcmp does.
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif op.endswith("b64") and a[1]["k"] == "special" and a[1].get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             else:
                 lo, hi = (self.mask_src(a[1]), self.cu(0)) if op.endswith("b64") else (self.src_u(a[1]), self.cu(0))
             if "bcnt0" in op:
@@ -8844,6 +8997,12 @@ class Gen:
                 if op != "s_flbit_i32_b64" or not self.wave64:
                     raise Unsupported(op + " of a lane mask")
                 lo, hi = self.wave_mask(x)
+            elif x["k"] == "special" and x.get("t") == "vcc":
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif x["k"] == "special" and x.get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             elif x["k"] == "sgpr" and x.get("n") == 2:
                 lo, hi = self.load_reg("sgpr", x["r"]), self.load_reg("sgpr", x["r"] + 1)
             elif x["k"] == "imm":
@@ -8886,6 +9045,12 @@ class Gen:
                 # A 64-bit constant's own 64 bits (inline negative constants sign-extend, literals zero-extend),
                 # matching s_bcnt0/1_i32_b64 and src64_data.
                 lo, hi = self.src64_data(a[1], op)
+            elif a[1]["k"] == "special" and a[1].get("t") == "vcc":
+                lo, hi = self.tmp(), self.tmp()
+                self.emit(f"{lo} = OpLoad %uint %vcc")
+                self.emit(f"{hi} = OpLoad %uint %vcc_hi")
+            elif a[1]["k"] == "special" and a[1].get("t") == "null":
+                lo, hi = self.cu(0), self.cu(0)
             elif a[1]["k"] != "sgpr" or a[1].get("n") != 2:
                 lo, hi = self.mask_src(a[1]), self.cu(0)
             else:
@@ -9010,11 +9175,14 @@ class Gen:
             special_high = emit_u(f"OpSelect %uint {is_nan} {high} {subnormal_high}")
             out = [emit_u(f"OpSelect %uint {special} {special_low} {rounded[0]}"),
                    emit_u(f"OpSelect %uint {special} {special_high} {rounded[1]}")]
-            if mods:
-                # The output modifiers work on the double: the same scale/clamp path as before, on the selected value.
+            # Only clamp: measured on the same gfx1036 part, mul:2/mul:4/div:2 on these four do nothing while
+            # f64 denormals are kept, and clamp applies (v_trunc/ceil/rndne_f64 -> 1.0 and -> 0.0).
+            clamp_only = [m for m in mods if m == "clamp"]
+            if clamp_only:
+                # The clamp works on the double: the same path as before, on the selected value.
                 chosen_pair = emit_u(f"OpCompositeConstruct %v2uint_d {out[0]} {out[1]}")
                 chosen = emit_u(f"OpBitcast %double {chosen_pair}")
-                modified = emit_u(f"OpBitcast %v2uint_d {self.clamp_mods_f64(chosen, mods)}")
+                modified = emit_u(f"OpBitcast %v2uint_d {self.clamp_mods_f64(chosen, clamp_only)}")
                 out = [emit_u(f"OpCompositeExtract %uint {modified} {index}") for index in range(2)]
             for index in range(2):
                 self.dst({"k": "vgpr", "r": dst["r"] + index, "n": 1}, out[index])
@@ -9046,7 +9214,8 @@ class Gen:
                     r = self.tmp()
                     self.emit(f"{r} = OpFAdd %double {x} {y}")
                     if self.round_mode:
-                        # MODE rounds the sum itself; clamp/omod then apply to the rounded value, as on the hardware.
+                        # MODE rounds the sum itself; the mods are applied to the rounded value at the shared site
+                        # below, which passes only `clamp`.
                         m2, mlo, mhi, n2, rd = (self.tmp() for _ in range(5))
                         self.emit(f"{m2} = OpBitcast %v2uint_d {r}")
                         self.emit(f"{mlo} = OpCompositeExtract %uint {m2} 0")
@@ -9067,8 +9236,14 @@ class Gen:
                     x = f64(a[1])
                     r = self.tmp()
                     self.emit(f"{r} = OpExtInst %double %glsl Sqrt {x}")
-                # VOP3 f64 ops carry HasClamp and HasOMod (LLVM VOPProfile, f64 is a modifier type).
-                self.dst_f64(a[0], r, mods, op)
+                # VOP3 f64 ops carry HasClamp and HasOMod (LLVM VOPProfile, f64 is a modifier type). The omod is
+                # dropped here because RDNA2 ignores it: measured with tools/hw_oracle raw wave32 and wave64
+                # kernels on a gfx1036 iGPU, mul:2/mul:4/div:2 of v_add_f64, v_rcp_f64, v_rsq_f64 and v_sqrt_f64
+                # apply only with MODE.IEEE off and f64 denormals flushed, and never while denormals are kept
+                # (IEEE on or off); clamp applies in every one of those runs. Same for the four rounding ops
+                # above. The measurements are written up in the "v_add_f64 output modifiers" row of docs/design.md;
+                # this is SHADER-721, the binary64 counterpart of the f16 #1970.
+                self.dst_f64(a[0], r, [m for m in mods if m == "clamp"], op)
         elif op in ("v_cmp_class_f64", "v_cmpx_class_f64"):
             self.cmp_class_f64(op, a, exec_only=op == "v_cmpx_class_f64", mods=mods)
         elif op in ("image_bvh_intersect_ray", "image_bvh64_intersect_ray"):
@@ -9181,7 +9356,7 @@ class Gen:
                 # shuffle would index a lane the 32-lane subgroup of a VS/PS/GS may not have (lane >= 32).
                 self.dst(a[0], self.src_u(a[1]))
                 return
-            slot = lane_masks.lane_slot(a[1], a[2])
+            slot = lane_masks.lane_slot(a[1], a[2], wave64=self.wave64)
             if slot in self.cur_masks:
                 # A lane mask parked there by v_writelane (a saved EXEC, when the shader ran out of SGPRs): this
                 # lane's bit comes back, from the slot the write kept it in. The shuffle would hand every lane
@@ -9204,7 +9379,7 @@ class Gen:
             self.dst(a[0], r)
         elif op == "v_writelane_b32":
             # vD[lane] = sS: only the named lane changes (independent of EXEC, as on hardware).
-            slot = lane_masks.lane_slot(a[0], a[2])
+            slot = lane_masks.lane_slot(a[0], a[2], wave64=self.wave64)
             if slot and slot[1:] in self.w64_scalar_spills:
                 self.store_reg("sgpr", self.parked[slot[1:]], self.src_u(a[1]))
                 return
@@ -9229,7 +9404,8 @@ class Gen:
         elif op.startswith("buffer_store_dword") or op in ("buffer_store_format_x", "buffer_store_format_xy",
                                                             "buffer_store_format_xyz", "buffer_store_format_xyzw",
                                                             "buffer_store_format_d16_x", "buffer_store_format_d16_xy",
-                                                            "buffer_store_format_d16_xyz", "buffer_store_format_d16_xyzw"):
+                                                            "buffer_store_format_d16_xyz", "buffer_store_format_d16_xyzw",
+                                                            "buffer_store_format_d16_hi_x"):
             self.buffer_store(op, a, mods)
         elif op in ("v_permlanex16_b32", "v_permlane16_b32"):
             # Lane l reads lane sel[l & 15] of (x16: the other 16-lane half of its row; plain: the same half).
@@ -9317,7 +9493,7 @@ class Gen:
             self.buffer_load_sub(op, a, mods)
         elif op in ("buffer_load_format_x", "buffer_load_format_xy", "buffer_load_format_xyz",
                     "buffer_load_format_xyzw", "buffer_load_format_d16_x", "buffer_load_format_d16_xy",
-                    "buffer_load_format_d16_xyz", "buffer_load_format_d16_xyzw"):
+                    "buffer_load_format_d16_xyz", "buffer_load_format_d16_xyzw", "buffer_load_format_d16_hi_x"):
             self.buffer_load_format(op, a, mods)
         elif op in ("tbuffer_load_format_x", "tbuffer_load_format_xy", "tbuffer_load_format_xyz",
                     "tbuffer_load_format_xyzw", "tbuffer_load_format_d16_x", "tbuffer_load_format_d16_xy",
@@ -10068,8 +10244,7 @@ class Gen:
                     self.emit(f"{t2} = OpShiftLeftLogical %uint {x_hi} {self.cu(32 - 8 * k)}")
                     self.emit(f"{win} = OpBitwiseOr %uint {t1} {t2}")
                 acc_w = c_lo if k < 2 else c_hi
-                total = self.tmp()
-                self.emit(f"{total} = OpBitFieldUExtract %uint {acc_w} {self.cu(16 * (k % 2))} {self.cu(16)}")
+                total = self.u16_half(acc_w, k % 2)
                 for off in (0, 8, 16, 24):
                     xb, yb, hi_, lo_, d, t = (self.tmp() for _ in range(6))
                     self.emit(f"{xb} = OpBitFieldUExtract %uint {win} {self.cu(off)} {self.cu(8)}")
@@ -10110,6 +10285,8 @@ class Gen:
             for off in range(0, 32, width):
                 if width == 32:
                     xa, ya = x, y
+                elif width == 16:
+                    xa, ya = self.u16_half(x, off // 16), self.u16_half(y, off // 16)
                 else:
                     xa, ya = self.tmp(), self.tmp()
                     self.emit(f"{xa} = OpBitFieldUExtract %uint {x} {self.cu(off)} {self.cu(width)}")
@@ -10599,21 +10776,8 @@ class Gen:
                 self.emit(f"{r4} = OpSelect %uint {nan1} {s1} {r3}")
                 self.emit(f"{r5} = OpSelect %uint {nan2} {s2} {r4}")
                 if has_clamp:
-                    v2f, fv = self.tmp(), self.tmp()
-                    self.emit(f"{v2f} = OpExtInst %v2float %glsl UnpackHalf2x16 {r5}")
-                    self.emit(f"{fv} = OpCompositeExtract %float {v2f} 0")
-                    self.f16_out(a[0], self.clamp_f16(fv, mods), dhi)
-                elif not dhi:
-                    self.write_lo16(a[0], r5)
-                else:
-                    if a[0]["k"] != "vgpr":
-                        raise Unsupported("op_sel destination")
-                    old, keep, sh16, v = (self.tmp() for _ in range(4))
-                    self.emit(f"{old} = OpCopyObject %uint {self.load_reg('vgpr', a[0]['r'])}")
-                    self.emit(f"{keep} = OpBitwiseAnd %uint {old} {self.cu(0xFFFF)}")
-                    self.emit(f"{sh16} = OpShiftLeftLogical %uint {r5} {self.cu(16)}")
-                    self.emit(f"{v} = OpBitwiseOr %uint {keep} {sh16}")
-                    self.dst(a[0], v)
+                    r5 = self.clamp_f16_bits(r5)
+                self.write_half16(a[0], r5, dhi)
             else:
                 d = a[0]
                 if d["k"] != "vgpr" or d.get("n") != 2:
@@ -11214,7 +11378,7 @@ class Gen:
             # 16-bit <-> f16 conversions of the low half (op_sel:[src,dst] picks the high half of the source / of the
             # destination); the other half of the destination is kept, as for the other 16-bit-result ops. f16 -> int
             # truncates toward zero, saturates to the 16-bit range (an f16 infinity too) and gives 0 for NaN, as the
-            # 32-bit conversions do (docs/design.md, "Float-to-int saturation"); output modifiers stay rejected on it.
+            # 32-bit conversions do (docs/design.md, "Float-to-int saturation"); clamp and omod are accepted as no-ops (below).
             # int -> f16 applies clamp_mods (mul:/div: then [0, 1] clamp) and rounds like every f16 result (f16_out).
             sel, dhi = self.opsel_bits(mods, 1)
             if op in ("v_cvt_f16_u16", "v_cvt_f16_i16"):
@@ -11229,7 +11393,25 @@ class Gen:
                 f = self.clamp_f16(f, mods)
                 self.f16_out(a[0], f, dhi)
             else:
-                if any(m == "clamp" or m.startswith(("mul:", "div:")) for m in mods):
+                # Measured natively on RDNA2 (gfx1036 across all 4 HW_REG_MODE configs 0x1c0/0x100/0x3c0/0x200):
+                # VOP3 clamp and mul:2/mul:4/div:2 (and SDWA clamp) are hardware no-ops on these integer-destination
+                # conversions, matching v_cvt_norm_{i16,u16}_f16. Keep rejecting unknown modifiers and invalid forms.
+                raw_op = ins["op"]
+                if raw_op.endswith("_sdwa"):
+                    bad_mod = any(
+                        m != "clamp" and m.split(":", 1)[0] not in ("src0_sel", "dst_sel", "dst_unused")
+                        for m in mods
+                    )
+                elif raw_op.endswith("_dpp"):
+                    bad_mod = bool(self.non_dpp_mods(raw_op, mods))
+                elif raw_op.endswith("_e32"):
+                    bad_mod = bool(mods)
+                else:
+                    bad_mod = any(
+                        m not in ("clamp", "mul:2", "mul:4", "div:2") and not m.startswith("op_sel:")
+                        for m in mods
+                    )
+                if bad_mod:
                     raise Unsupported(op + " output modifier")
                 x = self.f16_in(a[1], sel[0])
                 nan, xs, tr, cl, conv, lo = (self.tmp() for _ in range(6))
@@ -11449,27 +11631,31 @@ class Gen:
             lo = self.tmp()
             self.emit(f"{lo} = OpBitwiseAnd %uint {r} {self.cu(0xFFFF)}")
             if "clamp" in mods and op in ("v_frexp_mant_f16", "v_ldexp_f16"):
-                s15, e16, frac16, is_exp31, is_nan, is_zero_out, gt_one, c1, clamped_lo = \
-                    (self.tmp() for _ in range(9))
-                self.emit(f"{s15} = OpBitFieldUExtract %uint {lo} {self.cu(15)} {self.cu(1)}")
-                is_neg = self.tmp_bool_nz(s15)
-                self.emit(f"{e16} = OpBitFieldUExtract %uint {lo} {self.cu(10)} {self.cu(5)}")
-                self.emit(f"{is_exp31} = OpIEqual %bool {e16} {self.cu(31)}")
-                self.emit(f"{frac16} = OpBitwiseAnd %uint {lo} {self.cu(0x3FF)}")
-                has_frac = self.tmp_bool_nz(frac16)
-                self.emit(f"{is_nan} = OpLogicalAnd %bool {is_exp31} {has_frac}")
-                self.emit(f"{is_zero_out} = OpLogicalOr %bool {is_neg} {is_nan}")
-                self.emit(f"{gt_one} = OpUGreaterThan %bool {lo} {self.cu(0x3C00)}")
-                self.emit(f"{c1} = OpSelect %uint {gt_one} {self.cu(0x3C00)} {lo}")
-                self.emit(f"{clamped_lo} = OpSelect %uint {is_zero_out} {self.cu(0)} {c1}")
-                lo = clamped_lo
+                lo = self.clamp_f16_bits(lo)
             self.write_half16(a[0], lo, dhi)
         elif op == "v_cvt_f32_f16":
-            u = self.src_h(a[1])
-            v2, f = self.tmp(), self.tmp()
-            self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {u}")
-            self.emit(f"{f} = OpCompositeExtract %float {v2} 0")
-            self.dst(a[0], self.tou(self.clamp_mods(self.modify_f(f, a[1]), mods)))
+            f, h, const_nan = self.f16_in_bits(a[1])
+            v = self.tou(self.clamp_mods(f, mods))
+            if const_nan is not False:
+                # Under IEEE=0 the conversion preserves the modified sign and full payload, including the
+                # quiet bit (tools/f32_fuzz.py). Keep these bits out of the driver's float arithmetic.
+                nan_bits = self.cu(0)
+                if "clamp" not in mods:
+                    sign, sign32, mant, mant32, base, nan_bits = (self.tmp() for _ in range(6))
+                    self.emit(f"{sign} = OpBitwiseAnd %uint {h} {self.cu(0x8000)}")
+                    self.emit(f"{sign32} = OpShiftLeftLogical %uint {sign} {self.cu(16)}")
+                    self.emit(f"{mant} = OpBitwiseAnd %uint {h} {self.cu(0x3FF)}")
+                    self.emit(f"{mant32} = OpShiftLeftLogical %uint {mant} {self.cu(13)}")
+                    self.emit(f"{base} = OpBitwiseOr %uint {sign32} {self.cu(0x7F800000)}")
+                    self.emit(f"{nan_bits} = OpBitwiseOr %uint {base} {mant32}")
+                if const_nan:
+                    v = nan_bits
+                else:
+                    is_nan = self._f16_half_nan(h)
+                    out = self.tmp()
+                    self.emit(f"{out} = OpSelect %uint {is_nan} {nan_bits} {v}")
+                    v = out
+            self.dst(a[0], v)
         elif op in ("v_interp_p1_f32", "v_interp_p2_f32", "v_interp_mov_f32"):
             # Single-lane model: the barycentric p1/p2 pair yields the interpolated attribute, and the mov of P0
             # the provoking vertex's value. An input only ever read through the mov is declared Flat: such
@@ -11855,8 +12041,13 @@ class Gen:
                 # VOP3 clamp applies to the f16 result (ACO: dst(F16); llvm-mc takes clamp but no omod on this op).
                 # Until 2026-11-22 it was dropped. A partial write like the other f16 results: the high half of vdst is
                 # kept (SHADER-430, measured on gfx1036 with tools/hw_oracle: a preset 0xdead high half survived every
-                # case). It used to be zeroed.
-                self.write_lo16(a[0], self.f16_res(self.clamp_f16(f, mods)))
+                # case). It used to be zeroed. The narrow is always toward zero: MODE.FP_ROUND decides the rounding
+                # of an f16 VALU result, and every AMD compiler sets that field to toward zero around this pair
+                # (LLVM's SIModeRegister: "f16 interpolation instructions need double precision round to zero"; the
+                # Windows driver's ISA shows s_round_mode 0x000c around v_interp_p1ll_f16 / v_interp_p2_f16 on
+                # gfx1036), so f16_res's MODE read is bypassed. Measured: toward zero explains 65,536 of 65,536
+                # samples, nearest even 39,607 (SHADER-468).
+                self.write_lo16(a[0], self.f16_bits(self.clamp_f16(f, mods), rtz=True))
             else:   # p1ll/p1lv produce the f32 intermediate consumed by p2_f16
                 self.dst(a[0], self.tou(f))
         elif op in SOPC_CMP32_OPS:
@@ -11955,6 +12146,35 @@ class Gen:
             self.emit(f"{sh} = OpShiftLeftLogical %uint {halves[1]} {self.cu(16)}")
             self.emit(f"{r} = OpBitwiseOr %uint {halves[0]} {sh}")
             self.dst(a[0], r)
+        elif op == "v_sat_pk_u8_i16":
+            # D.b16 = {sat_u8(S0.i16 hi), sat_u8(S0.i16 lo)}: each signed 16-bit lane of S0 saturates to
+            # an unsigned byte and packs into the low 16 bits of D (AMD machine-readable ISA semantics).
+            # On GFX10 the 16-bit result keeps the destination's high half, as v_cvt_f16_f32 (Mesa ACO
+            # instr_is_16bit); under _sdwa the dst_sel/dst_unused rule decides instead. neg/abs on the
+            # integer source, clamp and omod are refused rather than guessed.
+            if a[1].get("neg") or a[1].get("abs"):
+                raise Unsupported(op + " modifiers")
+            if ins["op"].endswith("_sdwa"):
+                bad_mod = any(
+                    m.split(":", 1)[0] not in ("src0_sel", "dst_sel", "dst_unused") for m in mods)
+            elif ins["op"].endswith("_dpp"):
+                bad_mod = bool(self.non_dpp_mods(ins["op"], mods))
+            else:
+                bad_mod = bool(mods)
+            if bad_mod:
+                raise Unsupported(op + " modifiers")
+            x = self.src_u(a[1])
+            bytes_ = []
+            for half in range(2):
+                s, b = self.tmp(), self.tmp()
+                self.emit(f"{s} = OpExtInst %int %glsl SClamp {self.i16_half(x, half)} "
+                          f"{self.as_int(self.cu(0))} {self.as_int(self.cu(0xFF))}")
+                self.emit(f"{b} = OpBitcast %uint {s}")
+                bytes_.append(b)
+            sh, r = self.tmp(), self.tmp()
+            self.emit(f"{sh} = OpShiftLeftLogical %uint {bytes_[1]} {self.cu(8)}")
+            self.emit(f"{r} = OpBitwiseOr %uint {bytes_[0]} {sh}")
+            self.write_lo16(a[0], r)
         elif op in ("v_cvt_pknorm_i16_f32", "v_cvt_pknorm_u16_f32"):
             # D = {norm16(S1), norm16(S0)}: each f32 clamped to [-1, 1] (i16) or [0, 1] (u16), scaled by 32767 or
             # 65535 and rounded to nearest even. Mesa ACO emits these for NIR pack_snorm_2x16 / pack_unorm_2x16,
@@ -12127,6 +12347,8 @@ class Gen:
                 r = self.round_f32_flushed(F1[op], x)
             else:
                 self.emit(f"{r} = OpExtInst %float %glsl {F1[op]} {x}")
+                if op == "v_exp_f32":
+                    r = self.flush_f32(r)
             self.dst(a[0], self.tou(self.clamp_mods(r, mods)))
         elif op in ("v_frexp_mant_f32", "v_frexp_exp_i32_f32", "v_ldexp_f32"):
             # Bit-exact on the binary32 word (no float arithmetic). A normal input has biased exponent 1..254;
@@ -12846,12 +13068,9 @@ class Gen:
             # (u16) or [0x80000000, 0x7fffffff] (i16), before that shift.
             sel, dhi = self.opsel_bits(mods, 3)
             signed = op == "v_mad_i32_i16"
-            ext = "OpBitFieldSExtract" if signed else "OpBitFieldUExtract"
-            hs = []
-            for i, src in enumerate(a[1:3]):
-                h = self.tmp()
-                self.emit(f"{h} = {ext} %uint {self.src_u(src)} {self.cu(16 * sel[i])} {self.cu(16)}")
-                hs.append(h)
+            hs = [self.as_uint(self.i16_half(self.src_u(src), sel[i])) if signed
+                  else self.u16_half(self.src_u(src), sel[i])
+                  for i, src in enumerate(a[1:3])]
             c = self.src_u(a[3])
             if sel[2]:
                 c2 = self.tmp()
@@ -13576,6 +13795,54 @@ class Gen:
         self.emit(f"{res} = OpSelect %float {passed} %f1 %f0")
         return res
 
+    def emit_gather4_c_lz(self, op, mods, dim, si, coords, f, ncoord, is3d, dmask, vdata, d16):
+        """image_gather4_c_lz[_o]: the depth-compare gather at the base level, as OpImageDrefGather (docs/design.md,
+        "image_gather4_c_lz"). Address order after the optional offset dword: z-compare, s, t, [slice] (GFX10 MIMG:
+        offset, bias, zcompare, derivatives, coordinates, LOD; there is no LOD here). The four results are the four
+        comparisons in gather order, the compare function comes from the sampler as for image_sample_c_lz.
+        Sources agree (docs/design.md): LLVM's AMDGPUSampleVariant address order and llvm-mc's dword counts; Mesa ACO's
+        visit_tex selects exactly these two opcodes for a shadow tg4 at level zero, pushes offset, compare, coordinates,
+        keeps the compare whole under a16, and sets dmask 1 for every shadow gather (hence the dmask refusal)."""
+        if is3d or dim not in ("dim:SQ_RSRC_IMG_2D", "dim:SQ_RSRC_IMG_2D_ARRAY", "dim:SQ_RSRC_IMG_CUBE"):
+            raise Unsupported(op + " " + dim.split("SQ_RSRC_IMG_")[-1])
+        if dmask != 1:
+            # A Dref gather compares the depth channel only; another component mask would need the view's swizzle.
+            raise Unsupported(op + " dmask other than 0x1")
+        if any(m not in (dim, "dmask:0x1", "dmask:1", "a16", "d16") for m in mods):
+            raise Unsupported(op + " modifier (only dim, dmask:0x1, a16 and d16 are translated)")
+        offset = ""
+        if op.endswith("_o"):
+            # first address dword: signed 6-bit texel offsets x [5:0], y [13:8], as for image_gather4_lz_o
+            parts = []
+            for k in range(2):
+                u, i = self.tmp(), self.tmp()
+                self.emit(f"{u} = OpBitFieldSExtract %uint {coords[0]} {self.cu(8 * k)} {self.cu(6)}")
+                self.emit(f"{i} = OpBitcast %int {u}")
+                parts.append(i)
+            goff = self.tmp()
+            self.emit(f"{goff} = OpCompositeConstruct %v2int {parts[0]} {parts[1]}")
+            f = f[1:]
+            offset = f" Offset {goff}"
+            self.uses_img_offset = True
+        if len(f) < 1 + ncoord:
+            raise Unsupported(op + " coords")
+        ref, f = f[0], f[1:]
+        if dim == "dim:SQ_RSRC_IMG_CUBE":
+            f = self.cube_coords(f)
+        uv = self.tmp()
+        if ncoord == 3:          # 2D array (or cube as a 6-layer array): the layer is the third coordinate
+            self.emit(f"{uv} = OpCompositeConstruct %v3float {f[0]} {f[1]} {f[2]}")
+        else:
+            self.emit(f"{uv} = OpCompositeConstruct %v2float {f[0]} {f[1]}")
+        res = self.tmp()
+        self.emit(f"{res} = OpImageDrefGather %v4float {si} {uv} {ref}{offset}")
+        taps = []
+        for c in range(4):
+            tap = self.tmp()
+            self.emit(f"{tap} = OpCompositeExtract %float {res} {c}")
+            taps.append(tap)
+        self.store_gather_taps(vdata["r"], taps, d16)
+
     def emit_gather4_lod(self, op, a, mods, dim, img, img_idx, si, coords, f, ncoord, is3d, dmask, vdata, a16, d16):
         """Translate image_gather4_{c_l,cl,c_cl,b,b_cl,c_b,c_b_cl}[_o] via 2x2 OpImageFetch footprint.
         Address order: [offset (_o)], [bias (_b)], [z_compare (_c)], s, t, [slice (2D_ARRAY)], [lod (_l) | clamp (_cl)]."""
@@ -13898,7 +14165,40 @@ class Gen:
         self.emit(f"{layer} = OpFSub %float {f[2]} {d}")
         return [s, t, layer] + f[3:]
 
+    def g16_gradients(self, op, words, grad_width):
+        """The address words of a _g16 sample with its packed f16 gradients widened to one f32 word per component.
+
+        GFX10 G16 packs dP/dx and dP/dy separately, two halves per VGPR, low half first, each axis padded to a whole
+        VGPR: 1D (dx/dh, -), (dx/dv, -); 2D (dx/dh, dy/dh), (dx/dv, dy/dv); 3D (dx/dh, dy/dh), (dz/dh, -),
+        (dx/dv, dy/dv), (dz/dv, -). That is LLVM's layout (SIISelLowering.cpp packImage16bitOpsToDwords, its comment
+        and code) and Mesa ACO's (aco_select_nir.cpp packs ddx and ddy with one emit_pack_v1 call each,
+        aco_isel_helpers.cpp emit_pack_v1 pairs halves low first and pads the last). Each half is widened with
+        UnpackHalf2x16, as the a16 coordinates are. Only the gradients change: the words before them and the
+        coordinates after them are returned as they are."""
+        if op not in ("image_sample_d", "image_sample_d_cl"):
+            raise Unsupported(op + "_g16")
+        per_axis = (grad_width + 1) // 2
+        if len(words) < 2 * per_axis:
+            raise Unsupported(op + "_g16 coords")
+        grads = []
+        for axis in range(2):
+            halves = []
+            for w in words[axis * per_axis:(axis + 1) * per_axis]:
+                v2 = self.tmp()
+                self.emit(f"{v2} = OpExtInst %v2float %glsl UnpackHalf2x16 {w}")
+                for k in (0, 1):
+                    h = self.tmp()
+                    self.emit(f"{h} = OpCompositeExtract %float {v2} {k}")
+                    halves.append(self.tou(h))
+            grads += halves[:grad_width]           # the pad half of an odd component count is dropped
+        return grads + words[2 * per_axis:]
+
     def image_op(self, op, a, mods):
+        # _g16 (SHADER-SAMPLE-G16): the same sample as the form without the suffix, with 16-bit gradients packed two
+        # per VGPR (expanded by g16_gradients below); everything else, a16 included, is decided independently.
+        g16 = op.endswith("_g16")
+        if g16:
+            op = op[:-4]
         a16 = "a16" in mods
         d16 = "d16" in mods
         dim = next((m for m in mods if m.startswith("dim:")), "dim:SQ_RSRC_IMG_2D")
@@ -13960,6 +14260,8 @@ class Gen:
             self.dynamic_sampled_access(ip, f"%{iptr}", iarr, img_idx)
             self.emit(f"{img} = OpLoad %{itype} {ip}")
         coords = [self.load_reg("vgpr", r) for r in addr]
+        if g16:
+            coords = self.g16_gradients(op, coords, grad_width)
         if a16:
             # GFX10 A16 packs only the coordinates, and the LOD or clamp after them, as f16 pairs (low half first).
             # The extra arguments before them keep a whole VGPR each, and so do non-G16 gradients (LLVM AMDGPU
@@ -14035,6 +14337,9 @@ class Gen:
             f = [self.tof(c) for c in coords]
             if op in self.GATHER4_LOD_OPS:
                 self.emit_gather4_lod(op, a, mods, dim, img, img_idx, si, coords, f, ncoord, is3d, dmask, vdata, a16, d16)
+                return
+            if op in ("image_gather4_c_lz", "image_gather4_c_lz_o"):
+                self.emit_gather4_c_lz(op, mods, dim, si, coords, f, ncoord, is3d, dmask, vdata, d16)
                 return
             goff = None
             if op in ("image_gather4_lz_o", "image_gather4_l_o"):
@@ -14745,13 +15050,11 @@ class Gen:
                 if (dmask >> c) & 1:
                     ri, hi = pos >> 1, pos & 1
                     reg = d16_regs[ri]
-                    fc, uc, sc = self.tmp(), self.tmp(), self.tmp()
+                    fc = self.tmp()
                     self.emit(f"{fc} = OpCompositeExtract %float {f_pairs[ri]} {hi}")
-                    self.emit(f"{uc} = OpBitFieldUExtract %uint {reg} {self.cu(16 * hi)} {self.cu(16)}")
-                    self.emit(f"{sc} = OpBitFieldSExtract %uint {reg} {self.cu(16 * hi)} {self.cu(16)}")
                     fv.append(fc)
-                    uv.append(uc)
-                    sv.append(self.as_int(sc))
+                    uv.append(self.u16_half(reg, hi))
+                    sv.append(self.i16_half(reg, hi))
                     pos += 1
                 else:
                     fv.append(self.tof(self.cu(0)))
@@ -15153,6 +15456,38 @@ class Gen:
         self.emit(f"{t} = OpBitcast %float {u}")
         return t
 
+    # shortcut: --f16-interp-fallback has no PerVertexKHR inputs, so computed (i, j) reconstructs P(i, j) from the
+    # smooth input P_c and 1-pixel OpDPdxFine / OpDPdyFine differences of (%bary.y, %bary.z, P). Binary32 rasterizer
+    # quantization on (%bary, P) (~0.5*ulp(P_c) + |P10|*0.5*ulp(I_c) + |P20|*0.5*ulp(J_c)) is amplified by the pixel
+    # step (1 + 2*|alpha| + 2*|beta|, ~|i - I_c| / |dI/dx| up to the primitive's pixel span), and det == 0 (including
+    # line primitives where J is constant across the quad) returns P_c instead of extrapolating along one axis.
+    def ij_quad_eval(self, name, comp, ij):
+        """Approximate P(i, j) = P0 + i*(P1 - P0) + j*(P2 - P0) without PerVertexKHR inputs (--f16-interp-fallback).
+        In real arithmetic perspective-correct BaryCoordKHR (%bary) makes smooth P affine in (I, J) across a 2x2 quad,
+        but binary32 quad finite differences scale input rounding by (|alpha| + |beta|) pixels and fall back to P_c on
+        a zero/subnormal/non-finite determinant. %entry precomputes the uniform 2x2 Jacobian and (P_c, dPdxFine,
+        dPdyFine) so sites inside non-uniform branches or loops execute pure scalar ALU with no derivative ops."""
+        key = (name, comp)
+        tag = self.ij_deriv.setdefault(key, len(self.ij_deriv))
+        i, j = ij
+        di, dj, na0, na1, na, alp, nb0, nb1, nb, bet, mx, s, my, r0, r = (self.tmp() for _ in range(15))
+        self.emit(f"{di} = OpFSub %float {i} %ij_ic")
+        self.emit(f"{dj} = OpFSub %float {j} %ij_jc")
+        self.emit(f"{na0} = OpFMul %float {di} %ij_djy")
+        self.emit(f"{na1} = OpFMul %float {dj} %ij_diy")
+        self.emit(f"{na} = OpFSub %float {na0} {na1}")
+        self.emit(f"{alp} = OpFMul %float {na} %ij_idet")
+        self.emit(f"{nb0} = OpFMul %float %ij_dix {dj}")
+        self.emit(f"{nb1} = OpFMul %float %ij_djx {di}")
+        self.emit(f"{nb} = OpFSub %float {nb0} {nb1}")
+        self.emit(f"{bet} = OpFMul %float {nb} %ij_idet")
+        self.emit(f"{mx} = OpFMul %float {alp} %ijx_{tag}")
+        self.emit(f"{s} = OpFAdd %float %ijc_{tag} {mx}")
+        self.emit(f"{my} = OpFMul %float {bet} %ijy_{tag}")
+        self.emit(f"{r0} = OpFAdd %float {s} {my}")
+        self.emit(f"{r} = OpSelect %float %ij_nz {r0} %ijc_{tag}")
+        return r
+
     def attribute(self, n, comp, flat=False, half=None, ij=None, vertex_delta=None):
         """Component `comp` of fragment input attribute n (declared as a vec4 Input at Location n).
 
@@ -15165,11 +15500,15 @@ class Gen:
 
         --f16-interp-fallback: an f16 read (`half` 0/1) of an attribute in f16_halves is component `comp` of the smooth
         input at f16_half_location(n, half), which the producer fills with that half decoded to f32 (F16_HALVES).
-        Other reads of such an attribute take the raw word as on any location (smooth, or flat = provoking vertex)."""
+        Other reads of such an attribute take the raw word as on any location (smooth, or flat = provoking vertex).
+        Without per_vertex (--f16-interp-fallback), a computed-I/J read (`ij` not None) evaluates
+        P(i, j) from the smooth input's %entry quad derivatives through `ij_quad_eval`."""
         if half is not None and n in self.f16_halves:
             name = f"%in_f16h{n}_{half}"
             self.inputs.setdefault(name, None)  # resolved in assemble() once every raw attribute is known
             self.interpolated.add(name)
+            if ij is not None:
+                return self.ij_quad_eval(name, comp, ij)
             p, v = self.tmp(), self.tmp()
             self.emit(f"{p} = OpAccessChain %_ptr_Input_float {name} {self.cu(comp)}")
             self.emit(f"{v} = OpLoad %float {p}")
@@ -15179,6 +15518,8 @@ class Gen:
         if not flat:
             self.interpolated.add(name)
         if n not in self.per_vertex:
+            if ij is not None:
+                return self.ij_quad_eval(name, comp, ij)
             p, v = self.tmp(), self.tmp()
             self.emit(f"{p} = OpAccessChain %_ptr_Input_float {name} {self.cu(comp)}")
             self.emit(f"{v} = OpLoad %float {p}")
@@ -15212,6 +15553,12 @@ class Gen:
         d1, d2, m1, m2, s, r = (self.tmp() for _ in range(6))
         self.emit(f"{d1} = OpFSub %float {pv[1]} {pv[0]}")
         self.emit(f"{d2} = OpFSub %float {pv[2]} {pv[0]}")
+        if half is not None:
+            # The SPI writes P10/P20 for a 16-bit channel as per-half f16 differences (SHADER-468: measured on
+            # gfx1036, an f16 delta overflows to inf where the f32 difference does not), so each delta is rounded
+            # to f16 before it is weighted. The weights and the sum stay f32 (measured: an exact f32 sum explains
+            # 65,536 of 65,536 samples, an f16 sum 57,583).
+            d1, d2 = self.f16_round(d1), self.f16_round(d2)
         self.emit(f"{m1} = OpFMul %float {d1} {i}")
         self.emit(f"{s} = OpFAdd %float {pv[0]} {m1}")
         self.emit(f"{m2} = OpFMul %float {d2} {j}")
@@ -15338,6 +15685,11 @@ class Gen:
         self.emit(f"{i} = OpBitcast %int {u}")
         return i
 
+    def as_uint(self, i):
+        u = self.tmp()
+        self.emit(f"{u} = OpBitcast %uint {i}")
+        return u
+
     # ---- legacy (merged ES/GS) geometry shader on LDS rings ----
     # Inputs: input vertex i sits at the dword offset the system VGPRs give (v0 lo/hi, v1 lo); the entry sets them
     # to 64*i, so an LDS read at byte address A + offset is vertex A >> 8, dword ((offset/4) mod 64) = 4*reg + comp
@@ -15359,11 +15711,11 @@ class Gen:
 
     def gs_ds(self, op, a, mods):
         nreg = self.gs["nreg"]
-        if op in ("ds_read_b32", "ds_read_b64", "ds_read2_b32", "ds_read_b128", "ds_read_b96"):
-            if op == "ds_read2_b32":
-                dws = [self.mod_int(mods, "offset0", 0), self.mod_int(mods, "offset1", 0)]
+        if op in ("ds_read_b32", "ds_read_b64", "ds_read_b96", "ds_read_b128", "ds_read2_b32", "ds_read2st64_b32"):
+            if op in ("ds_read2_b32", "ds_read2st64_b32"):
+                dws = [offset // 4 for offset in self.lds_pair_byte_offsets(op, mods)]
             else:
-                n = {"ds_read_b32": 1, "ds_read_b64": 2, "ds_read_b96": 3, "ds_read_b128": 4}[op]
+                n = self.LDS_WORDS[op.rsplit("_", 1)[1]]
                 base = self.mod_int(mods, "offset", 0)
                 if base % 4:
                     raise Unsupported("gs lds read alignment")
@@ -15372,13 +15724,18 @@ class Gen:
             vtx = self.tmp()
             self.emit(f"{vtx} = OpShiftRightLogical %uint {addr} {self.cu(8)}")
             for k, dw in enumerate(dws):
-                dw %= self.GS_VTX_DW
+                vertex_delta, dw = divmod(dw, self.GS_VTX_DW)
+                vertex = vtx
+                # A 64-dword stride walks the ES/GS input vertices at a fixed component.
+                if op == "ds_read2st64_b32" and vertex_delta:
+                    vertex = self.tmp()
+                    self.emit(f"{vertex} = OpIAdd %uint {vtx} {self.cu(vertex_delta)}")
                 reg, comp = dw // 4, dw % 4
                 regs = {r: sv for r, sv in self.gs["in"]}
                 if reg in regs:
                     var = "%gs_in_pos" if regs[reg] == 1 else f"%gs_in{reg}"
                     pp, v4, c = self.tmp(), self.tmp(), self.tmp()
-                    self.emit(f"{pp} = OpAccessChain %_ptr_Input_v4 {var} {vtx}")
+                    self.emit(f"{pp} = OpAccessChain %_ptr_Input_v4 {var} {vertex}")
                     self.emit(f"{v4} = OpLoad %v4float {pp}")
                     self.emit(f"{c} = OpCompositeExtract %float {v4} {comp}")
                     val = self.tou(c)
@@ -15386,14 +15743,16 @@ class Gen:
                     val = self.cu(0)
                 self.dst({"k": "vgpr", "r": a[0]["r"] + k, "n": 1}, val)
             return
-        if op in ("ds_write_b32", "ds_write2_b32", "ds_write_b64"):
-            if op == "ds_write2_b32":
-                items = [(self.mod_int(mods, "offset0", 0), a[1]), (self.mod_int(mods, "offset1", 0), a[2])]
-            elif op == "ds_write_b64":
-                base = self.mod_int(mods, "offset", 0) // 4
-                items = [(base, {"k": "vgpr", "r": a[1]["r"], "n": 1}), (base + 1, {"k": "vgpr", "r": a[1]["r"] + 1, "n": 1})]
-            else:
+        if op in ("ds_write_b32", "ds_write_b64", "ds_write_b96", "ds_write_b128", "ds_write2_b32", "ds_write2st64_b32"):
+            if op in ("ds_write2_b32", "ds_write2st64_b32"):
+                offsets = self.lds_pair_byte_offsets(op, mods)
+                items = [(offsets[0] // 4, a[1]), (offsets[1] // 4, a[2])]
+            elif op == "ds_write_b32":
                 items = [(self.mod_int(mods, "offset", 0) // 4, a[1])]
+            else:
+                base = self.mod_int(mods, "offset", 0) // 4
+                n = self.LDS_WORDS[op.rsplit("_", 1)[1]]
+                items = [(base + k, {"k": "vgpr", "r": a[1]["r"] + k, "n": 1}) for k in range(n)]
             for dw, src in items:
                 slot, rem = divmod(dw, 4 * nreg)
                 if slot >= self.gs["maxv"]:
@@ -16065,7 +16424,8 @@ def ms_prim_count(c, maxp):
 
 
 def mesh_compute_epilogue(gen):
-    """--mesh-compute: the mesh epilogue as buffer stores. Same barrier and counts as the mesh path; then lane 0
+    """--mesh-compute: the mesh epilogue as buffer stores, as lines (assemble indents them; ms_serial_epilogue
+    repeats the writes per pass). Same barrier and counts as the mesh path; then lane 0
     writes the header, lane i < vertex count its vertex and lane i < primitive count its primitive, at the offsets
     of gen.msc_layout in this workgroup's slot (linear workgroup index x + y*nx + z*nx*ny)."""
     c, lay = gen.cu, gen.msc_layout
@@ -16159,7 +16519,7 @@ def mesh_compute_epilogue(gen):
     for i, w in enumerate(("%mi0", "%mi1", "%mi2", "%mnb")):
         store(at("%mpb", 4 * i), w)
     L += ["OpBranch %msc_pend", "%msc_pend = OpLabel"]
-    return "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L)
+    return L
 
 
 def float_literal(bits):
@@ -16241,8 +16601,8 @@ def ms_serial_passes(gen, fn, lists):
 
 def ms_serial_epilogue(gen, lines, exports):
     """--mesh-serial-waves: the mesh epilogue for passes. `lines` is the epilogue of one invocation: the barrier,
-    the counts and OpSetMeshOutputsEXT, then (from the load of `%local_index` on) the writes of what the invocation
-    exported. The first part stays as it is, once; the writes are repeated per pass w with the pass's twins of the
+    the counts and OpSetMeshOutputsEXT (or, with --mesh-compute, mesh_compute_epilogue's barrier and counts), then
+    (from the load of `%local_index` on) the writes of what the invocation exported. The first part stays as it is, once; the writes are repeated per pass w with the pass's twins of the
     export variables and the output index real index + 64 * w, every id of the block renamed per pass."""
     cut = lines.index("%mli = OpLoad %uint %local_index")
     once, writes = lines[:cut], lines[cut + 1:]
@@ -16275,6 +16635,7 @@ def assemble(gen):
         gen.msc_layout = mesh_compute_layout(gen.ms["maxv"], gen.ms["maxp"], gen.clip_count if gen.uses_clip else 0,
                                              gen.cull_count if gen.uses_cull else 0, gen.ms_params)
         # Built here, before any constant is emitted, so every constant it asks for gets declared.
+        # --mesh-serial-waves: the constants of each pass's output index too (_translate asked for them).
         gen.msc_epilogue = mesh_compute_epilogue(gen)
     # --pc-tail-ubo: the uniform block exists only when the shader reads the tail (after the epilogue, which reads it).
     gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or msc)
@@ -16346,7 +16707,7 @@ def assemble(gen):
         if gen.uses_viewport:
             iface += ["%out_viewport"]
     iface += [f"%vin{reg}" for reg, _ in gen.vertex_inputs] + ["%user_data"] + (["%pc_tail"] if gen.uses_pc_tail else [])
-    bary = any(str(c).startswith("bary") for c in gen.frag_inputs.values()) or bool(gen.per_vertex)
+    bary = any(str(c).startswith("bary") for c in gen.frag_inputs.values()) or bool(gen.per_vertex) or bool(gen.ij_deriv)
     # --bary-fallback: %bary is a plain input at the lowest location no attribute uses, so no capability or
     # extension. Lowest free, not one past the highest: a PS whose only input is attr30 would otherwise put it at 31,
     # past what drivers with 128 input components accept (#804 review).
@@ -16378,6 +16739,8 @@ def assemble(gen):
         (["ImageQuery"] if gen.uses_query else []) + (["Sampled1D"] if gen.uses_tex_1d else []) + \
         (["MinLod"] if gen.uses_minlod else []) + (["ImageGatherExtended"] if gen.uses_img_offset else []) + \
         (["FragmentBarycentricKHR"] if bary_builtin else [])
+    if gen.ij_deriv:
+        caps.append("DerivativeControl")
     if gen.uses_vote:
         caps += [c for c in ("GroupNonUniform", "GroupNonUniformVote") if c not in caps]
     if gen.uses_ballot or gen.uses_bcast_first:
@@ -16448,7 +16811,7 @@ def assemble(gen):
         hdr += ["OpExecutionMode %main Triangles", "OpExecutionMode %main Invocations 1",
                 "OpExecutionMode %main OutputTriangleStrip", f"OpExecutionMode %main OutputVertices {gen.gs['maxv']}"]
     if msc:
-        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*gen.ms["size"]))
+        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])))
     elif ms:
         hdr += ["OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])),
                 f"OpExecutionMode %main OutputVertices {gen.ms['maxv']}",
@@ -17073,6 +17436,34 @@ def assemble(gen):
                 continue
             fn += [f"%fc{c} = OpCompositeExtract %float %fc {c}", f"%fcu{c} = OpBitcast %uint %fc{c}",
                    f"%fcp{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", f"OpStore %fcp{c} %fcu{c}"]
+    elif gen.ij_deriv:
+        fn += ["%bc = OpLoad %v3float %bary"]
+    if gen.ij_deriv:
+        # Uniform %entry screen-quad barycentric Jacobian for computed-I/J pairs without PerVertexKHR (shortcut: see
+        # Gen.ij_quad_eval for finite-difference error amplification proportional to pixel step and det == 0 -> P_c).
+        # Test IEEE-754 normal range (0x00800000 <= |det|_bits < 0x7F800000) on integer bits so +-0, subnormals,
+        # +-inf and NaNs fall back cleanly to P_c without OpFDiv-by-zero or MoltenVK OpFOrdNotEqual NaN hazards.
+        fn += ["%ij_ic = OpCompositeExtract %float %bc 1",
+               "%ij_jc = OpCompositeExtract %float %bc 2",
+               "%ij_dix = OpDPdxFine %float %ij_ic",
+               "%ij_diy = OpDPdyFine %float %ij_ic",
+               "%ij_djx = OpDPdxFine %float %ij_jc",
+               "%ij_djy = OpDPdyFine %float %ij_jc",
+               "%ij_ad = OpFMul %float %ij_dix %ij_djy",
+               "%ij_bc_m = OpFMul %float %ij_diy %ij_djx",
+               "%ij_det = OpFSub %float %ij_ad %ij_bc_m",
+               "%ij_du = OpBitcast %uint %ij_det",
+               f"%ij_dabs = OpBitwiseAnd %uint %ij_du {gen.cu(0x7FFFFFFF)}",
+               f"%ij_dlo = OpUGreaterThanEqual %bool %ij_dabs {gen.cu(0x00800000)}",
+               f"%ij_dhi = OpULessThan %bool %ij_dabs {gen.cu(0x7F800000)}",
+               "%ij_nz = OpLogicalAnd %bool %ij_dlo %ij_dhi",
+               "%ij_sdet = OpSelect %float %ij_nz %ij_det %f1",
+               "%ij_idet = OpFDiv %float %f1 %ij_sdet"]
+        for (iname, icomp), tag in sorted(gen.ij_deriv.items(), key=lambda kv: kv[1]):
+            fn += [f"%ijp_{tag} = OpAccessChain %_ptr_Input_float {iname} {gen.cu(icomp)}",
+                   f"%ijc_{tag} = OpLoad %float %ijp_{tag}",
+                   f"%ijx_{tag} = OpDPdxFine %float %ijc_{tag}",
+                   f"%ijy_{tag} = OpDPdyFine %float %ijc_{tag}"]
     for reg, ctype in gen.vertex_inputs:
         vt = {1: "%v4uint_in", 2: "%v4int_in"}.get(ctype, "%v4float")
         st = {1: "%uint", 2: "%int"}.get(ctype, "%float")
@@ -17239,12 +17630,15 @@ def assemble(gen):
     if pops:
         fn.append("OpBeginInvocationInterlockEXT")   # end of the entry block: uniform, executed once
     serial_close, serial_exports = [], []
-    if ms and not msc and gen.ms_serial:
+    if ms and gen.ms_serial:
         fn, serial_close, serial_exports = ms_serial_passes(gen, fn, (hdr, dec, gvars))
     out = hdr + dec + types + gvars + helpers + fn
     end_lock = "         OpEndInvocationInterlockEXT\n" if pops else ""
     if msc:
-        end_lock = gen.msc_epilogue + end_lock
+        # The slot writes of one invocation; with passes, once per pass from its twins (ms_serial_epilogue). Lane 0
+        # of pass 0 is then the only one that writes the header: a later pass's index starts at 64.
+        L = ms_serial_epilogue(gen, gen.msc_epilogue, serial_exports) if gen.ms_serial else gen.msc_epilogue
+        end_lock = "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L) + end_lock
     elif ms:
         # All invocations reach the end: wait for the ALLOC_REQ write, declare the counts once (uniform), then each
         # thread writes the vertex and primitive it exported (index = LocalInvocationIndex).
@@ -17354,9 +17748,241 @@ def assemble(gen):
     if serial_close:
         gen.body = list(gen.body) + [("         " + l if " = OpLabel" not in l else l) for l in serial_close]
     insert_late_constants(gen, out, written)
-    return split_big_switch(no_contraction(dedupe_types(
-        "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) +
-        "\n" + "\n".join(gen.body) + "\n" + tail)))
+    text = "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) + \
+        "\n" + "\n".join(gen.body) + "\n" + tail
+    if ADDR_PAIR:
+        text = lower_addr64(text)
+    return split_big_switch(no_contraction(dedupe_types(text)))
+
+
+# ---- 64-bit addresses without Int64 ----
+# Every PhysicalStorageBuffer address the generator builds is one idiom: widen a 32-bit word (OpUConvert), shift a
+# high word left by 32, OR, add or subtract (64-bit constants included), AND a mask, take a word back (narrow to
+# 32 bits, or shift right by 32), sign-extend a dword (the signed offset of a global_* access) and shift it right
+# arithmetically by 32, shift by 1..31 either way (host_addr's 48-bit sign extension: left and then arithmetically
+# right by 16), compare two such values (the NUM_RECORDS bound), convert to a pointer. A shader
+# whose only 64-bit integers are that idiom doesn't need the Int64 capability (Vulkan shaderInt64, which Intel's
+# drivers lack, #313): lower_addr64 rewrites it to (low, high) pairs of 32-bit words, OpIAddCarry / OpISubBorrow
+# carrying into the high word, compares high word first, and bitcasts the pair (a uvec2) to the pointer, as
+# GL_EXT_buffer_reference_uvec2 does. A 64-bit multiply (the swizzled buffer offset's index * stride) and a left
+# shift by a 32-bit value (its element-size log) are lowered too. A shader with any other 64-bit integer use (a right
+# shift by a variable amount, a 64-bit OpPhi or variable) is left exactly as it was and keeps Int64.
+# --int64-addresses turns the lowering off.
+_A64_PRODUCERS = ("OpUConvert", "OpShiftLeftLogical", "OpShiftRightLogical", "OpBitwiseOr", "OpBitwiseAnd", "OpIAdd",
+                  "OpISub", "OpSConvert", "OpBitcast", "OpShiftRightArithmetic", "OpIMul")
+# 64-bit compares of two addresses: high words first, then the low words.
+_A64_CMP = {"OpULessThan": ("OpULessThan", False), "OpULessThanEqual": ("OpULessThanEqual", False),
+            "OpUGreaterThan": ("OpULessThan", True), "OpUGreaterThanEqual": ("OpULessThanEqual", True),
+            "OpIEqual": None, "OpINotEqual": None}
+_A64_ID = re.compile(r"%[\w.]+")
+
+
+def lower_addr64(text):
+    lines = text.split("\n")
+    t64, c64, c32, prod, conv, cmp, narrow, rtype = set(), {}, {}, {}, {}, {}, {}, {}
+    for line in lines:
+        w = line.split()
+        if len(w) < 3 or w[1] != "=":
+            continue
+        res, op, args = w[0], w[2], w[3:]
+        if args:
+            rtype[res] = args[0]                        # the result type of every typed instruction
+        if op == "OpTypeInt" and args[:1] == ["64"]:
+            t64.add(res)
+        elif op == "OpConstant" and args and args[0] in t64:
+            c64[res] = int(args[1]) & 0xFFFFFFFFFFFFFFFF
+        elif op == "OpConstant" and args[:1] == ["%uint"] and len(args) == 2:
+            c32[res] = int(args[1]) & 0xFFFFFFFF        # a shift amount may be a 32-bit constant
+        elif op in _A64_PRODUCERS and args and args[0] in t64:
+            prod[res] = (op, args[1:])
+        elif op == "OpUConvert" and args[:1] == ["%uint"] and len(args) == 2:
+            narrow[res] = args[1]                       # a 64-bit value's low word (kept only if it is one)
+        elif op == "OpConvertUToPtr":
+            conv[res] = args
+        elif op in _A64_CMP and args[:1] == ["%bool"] and len(args) == 3:
+            cmp[res] = (op, args[1:])
+    if not t64:
+        return text
+    v64 = set(c64) | set(prod)
+    # a shift's amount: a 64-bit or 32-bit constant of 1..32 (the 48-bit sign extension of host_addr shifts by 16), or
+    # for a left shift any 32-bit value (the swizzled buffer offset shifts by the element size's log, a V# field)
+    shift = {r: v for r, v in {**c32, **c64}.items() if 1 <= v <= 32}
+    narrow = {r: v for r, v in narrow.items() if v in v64}
+    for res, (op, a) in list(cmp.items()):       # a compare of two 64-bit values; any other compare is left alone
+        if a[0] not in v64 and a[1] not in v64:
+            del cmp[res]
+        elif a[0] not in v64 or a[1] not in v64:
+            return text
+    for res, (op, a) in prod.items():            # the idiom, exactly
+        ok = (op in ("OpUConvert", "OpSConvert") and len(a) == 1 and a[0] not in v64 and
+              rtype.get(a[0]) in ("%uint", "%int")) or \
+             (op == "OpBitcast" and len(a) == 1 and a[0] in v64) or \
+             (op in ("OpShiftLeftLogical", "OpShiftRightLogical", "OpShiftRightArithmetic") and len(a) == 2 and
+              a[0] in v64 and a[1] in shift) or \
+             (op == "OpShiftLeftLogical" and len(a) == 2 and a[0] in v64 and a[1] not in v64 and
+              rtype.get(a[1]) == "%uint") or \
+             (op in ("OpBitwiseOr", "OpBitwiseAnd", "OpIAdd", "OpISub", "OpIMul") and len(a) == 2 and a[0] in v64 and
+              a[1] in v64)
+        if not ok:
+            return text
+    for line in lines:                           # any other mention of a 64-bit type or value: keep Int64
+        w = line.split()
+        res = w[0] if len(w) >= 3 and w[1] == "=" else None
+        if res in t64 or res in c64 or res in prod or res in conv or res in cmp or res in narrow:
+            continue
+        if any(tok in t64 or tok in v64 for tok in _A64_ID.findall(line)):
+            return text
+    uc, pair, out, n = {}, {}, [], 0
+
+    def const(v):
+        if v not in uc:
+            uc[v] = f"%a64c_{v:x}"
+        return uc[v]
+    for cid, v in c64.items():
+        pair[cid] = (const(v & 0xFFFFFFFF), const(v >> 32))
+    for line in lines:
+        w = line.split()
+        res = w[0] if len(w) >= 3 and w[1] == "=" else None
+        if res in t64 or res in c64 or line.strip() == "OpCapability Int64":
+            continue
+        if res in prod:
+            op, a = prod[res]
+            if op == "OpUConvert":
+                pair[res] = (a[0], const(0))
+            elif op == "OpBitcast":                      # between the 64-bit integer types: the same words
+                pair[res] = pair[a[0]]
+            elif op == "OpShiftLeftLogical" and a[1] not in shift:
+                # A left shift by a 32-bit value k (0..63 matter; SPIR-V leaves a shift by 32 or more undefined, so
+                # each word's shift stays under 32): k & 31 on both words with the bits that cross, then the words
+                # move up one if k >= 32.
+                n += 1
+                (xl, xh), k, p = pair[a[0]], a[1], f"%a64_{n}"
+                out += [f"         {p}k = OpBitwiseAnd %uint {k} {const(31)}",
+                        f"         {p}r = OpISub %uint {const(31)} {p}k",
+                        f"         {p}l = OpShiftLeftLogical %uint {xl} {p}k",
+                        f"         {p}a = OpShiftLeftLogical %uint {xh} {p}k",
+                        f"         {p}b = OpShiftRightLogical %uint {xl} {p}r",     # lo >> (31 - k) >> 1: 0 when k = 0
+                        f"         {p}c = OpShiftRightLogical %uint {p}b {const(1)}",
+                        f"         {p}h = OpBitwiseOr %uint {p}a {p}c",
+                        f"         {p}g = OpUGreaterThanEqual %bool {k} {const(32)}",
+                        f"         {p}L = OpSelect %uint {p}g {const(0)} {p}l",
+                        f"         {p}H = OpSelect %uint {p}g {p}l {p}h"]
+                pair[res] = (p + "L", p + "H")
+            elif op == "OpIMul":
+                # The low 64 bits of the product: the low words' full product (its high word from the four 16-bit
+                # half products, with plain 32-bit multiplies, so the test interpreters can run it too), plus each
+                # low word times the other's high word into the high word (the rest lies above 64 bits).
+                n += 1
+                (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+                h16, c16 = const(0xFFFF), const(16)
+                out += [f"         {p}l = OpIMul %uint {xl} {yl}",
+                        f"         {p}x0 = OpBitwiseAnd %uint {xl} {h16}", f"         {p}x1 = OpShiftRightLogical %uint {xl} {c16}",
+                        f"         {p}y0 = OpBitwiseAnd %uint {yl} {h16}", f"         {p}y1 = OpShiftRightLogical %uint {yl} {c16}",
+                        f"         {p}p00 = OpIMul %uint {p}x0 {p}y0", f"         {p}p01 = OpIMul %uint {p}x0 {p}y1",
+                        f"         {p}p10 = OpIMul %uint {p}x1 {p}y0", f"         {p}p11 = OpIMul %uint {p}x1 {p}y1",
+                        f"         {p}m0 = OpShiftRightLogical %uint {p}p00 {c16}",
+                        f"         {p}m1 = OpBitwiseAnd %uint {p}p01 {h16}", f"         {p}m2 = OpBitwiseAnd %uint {p}p10 {h16}",
+                        f"         {p}m3 = OpIAdd %uint {p}m0 {p}m1", f"         {p}m = OpIAdd %uint {p}m3 {p}m2",
+                        f"         {p}c0 = OpShiftRightLogical %uint {p}p01 {c16}", f"         {p}c1 = OpShiftRightLogical %uint {p}p10 {c16}",
+                        f"         {p}c2 = OpShiftRightLogical %uint {p}m {c16}",
+                        f"         {p}c3 = OpIAdd %uint {p}p11 {p}c0", f"         {p}c4 = OpIAdd %uint {p}c3 {p}c1",
+                        f"         {p}c = OpIAdd %uint {p}c4 {p}c2",
+                        f"         {p}a = OpIMul %uint {xl} {yh}",
+                        f"         {p}b = OpIMul %uint {xh} {yl}",
+                        f"         {p}d = OpIAdd %uint {p}c {p}a",
+                        f"         {p}h = OpIAdd %uint {p}d {p}b"]
+                pair[res] = (p + "l", p + "h")
+            elif op == "OpShiftLeftLogical" and shift[a[1]] == 32:
+                pair[res] = (const(0), pair[a[0]][0])
+            elif op == "OpShiftRightLogical" and shift[a[1]] == 32:
+                pair[res] = (pair[a[0]][1], const(0))
+            elif op == "OpSConvert" or (op == "OpShiftRightArithmetic" and shift[a[1]] == 32):
+                # A sign-extended dword (a 32-bit value widened, or the arithmetic shift by 32, which keeps the high
+                # word and sign-extends it): the high word is the sign, the value shifted right arithmetically by 31.
+                n += 1
+                p = f"%a64_{n}"
+                if op == "OpSConvert":
+                    low = a[0]
+                    if rtype.get(low) == "%int":
+                        out.append(f"         {p}l = OpBitcast %uint {low}")
+                        low, signed = p + "l", a[0]
+                    else:
+                        out.append(f"         {p}i = OpBitcast %int {low}")
+                        signed = p + "i"
+                else:
+                    low = pair[a[0]][1]
+                    out.append(f"         {p}i = OpBitcast %int {low}")
+                    signed = p + "i"
+                out += [f"         {p}s = OpShiftRightArithmetic %int {signed} {const(31)}",
+                        f"         {p}h = OpBitcast %uint {p}s"]
+                pair[res] = (low, p + "h")
+            elif op in ("OpShiftLeftLogical", "OpShiftRightLogical", "OpShiftRightArithmetic"):
+                # A shift by k of 1..31: each word takes the bits the other word shifts across (32 - k of them).
+                n += 1
+                (xl, xh), k, p = pair[a[0]], shift[a[1]], f"%a64_{n}"
+                if op == "OpShiftLeftLogical":
+                    out += [f"         {p}l = OpShiftLeftLogical %uint {xl} {const(k)}",
+                            f"         {p}a = OpShiftLeftLogical %uint {xh} {const(k)}",
+                            f"         {p}b = OpShiftRightLogical %uint {xl} {const(32 - k)}",
+                            f"         {p}h = OpBitwiseOr %uint {p}a {p}b"]
+                else:
+                    out += [f"         {p}a = OpShiftRightLogical %uint {xl} {const(k)}",
+                            f"         {p}b = OpShiftLeftLogical %uint {xh} {const(32 - k)}",
+                            f"         {p}l = OpBitwiseOr %uint {p}a {p}b"]
+                    if op == "OpShiftRightLogical":
+                        out.append(f"         {p}h = OpShiftRightLogical %uint {xh} {const(k)}")
+                    else:
+                        out += [f"         {p}i = OpBitcast %int {xh}",
+                                f"         {p}s = OpShiftRightArithmetic %int {p}i {const(k)}",
+                                f"         {p}h = OpBitcast %uint {p}s"]
+                pair[res] = (p + "l", p + "h")
+            else:
+                n += 1
+                (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+                if op in ("OpBitwiseOr", "OpBitwiseAnd"):
+                    out += [f"         {p}l = {op} %uint {xl} {yl}", f"         {p}h = {op} %uint {xh} {yh}"]
+                else:       # the low words with the carry / borrow out, then the high words with it
+                    wide, high = ("OpIAddCarry", "OpIAdd") if op == "OpIAdd" else ("OpISubBorrow", "OpISub")
+                    out += [f"         {p}s = {wide} %umul {xl} {yl}",
+                            f"         {p}l = OpCompositeExtract %uint {p}s 0",
+                            f"         {p}c = OpCompositeExtract %uint {p}s 1",
+                            f"         {p}g = {high} %uint {xh} {yh}",
+                            f"         {p}h = {high} %uint {p}g {p}c"]
+                pair[res] = (p + "l", p + "h")
+            continue
+        if res in narrow:
+            out.append(f"         {res} = OpCopyObject %uint {pair[narrow[res]][0]}")
+            continue
+        if res in cmp:
+            n += 1
+            op, a = cmp[res]
+            (xl, xh), (yl, yh), p = pair[a[0]], pair[a[1]], f"%a64_{n}"
+            if _A64_CMP[op] is None:
+                out += [f"         {p}h = OpIEqual %bool {xh} {yh}", f"         {p}l = OpIEqual %bool {xl} {yl}",
+                        f"         {p}e = OpLogicalAnd %bool {p}h {p}l"]
+                out.append(f"         {res} = OpLogicalNot %bool {p}e" if op == "OpINotEqual" else
+                           f"         {res} = OpCopyObject %bool {p}e")
+            else:
+                lo_op, swap = _A64_CMP[op]
+                if swap:
+                    (xl, xh), (yl, yh) = (yl, yh), (xl, xh)
+                out += [f"         {p}h = OpULessThan %bool {xh} {yh}", f"         {p}e = OpIEqual %bool {xh} {yh}",
+                        f"         {p}l = {lo_op} %bool {xl} {yl}", f"         {p}a = OpLogicalAnd %bool {p}e {p}l",
+                        f"         {res} = OpLogicalOr %bool {p}h {p}a"]
+            continue
+        if res in conv and conv[res][1] in pair:
+            n += 1
+            (xl, xh), p = pair[conv[res][1]], f"%a64_{n}"
+            out += [f"         {p}v = OpCompositeConstruct %v2uint_a {xl} {xh}",
+                    f"         {res} = OpBitcast {conv[res][0]} {p}v"]
+            continue
+        out.append(line)
+    # The pair type and the 32-bit constants the rewrite used, declared right after %uint (constants are made as the
+    # body is rewritten, so they go in once it is done).
+    at = next(i for i, l in enumerate(out) if l.strip() == "%uint = OpTypeInt 32 0") + 1
+    out[at:at] = ["%v2uint_a = OpTypeVector %uint 2"] + \
+        [f"{name} = OpConstant %uint {v}" for v, name in sorted(uc.items())]
+    return "\n".join(out)
 
 
 # SPIR-V caps an instruction at 65,535 words. The dispatch loop's OpSwitch has one (literal, label) pair per block,
@@ -17436,17 +18062,25 @@ _STAGES = None
 
 
 def stage_of(name, path):
-    """Shader stage from the carve index (the DXIL program header in each container), not the name."""
+    """Shader stage from the carve index (the DXIL program header in each container), not the name.
+
+    A successful index read is cached for the process lifetime; the index is assumed immutable once read.
+    """
     global _STAGES
     if _STAGES is None:
-        import json
-        idx = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(path))), "index.json")
         _STAGES = {}
+    idx = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(path))), "index.json")
+    key = os.path.normcase(os.path.realpath(idx))
+    stages = _STAGES.get(key)
+    if stages is None:
+        import json
+        stages = {}
         if os.path.isfile(idx):
             with open(idx, encoding="utf-8") as f:
                 for e in json.load(f):
-                    _STAGES[e["file"][:-5]] = e["stage"]
-    return _STAGES.get(name) or (name[:2].lower() if name[2:3] == "_" else "?")
+                    stages[e["file"][:-5]] = e["stage"]
+            _STAGES[key] = stages
+    return stages.get(name) or (name[:2].lower() if name[2:3] == "_" else "?")
 
 
 # Wave64 markers in the instruction text. Besides EXEC/VCC forms, 64-bit lane-mask SOP1/SOP2 ops
@@ -17651,7 +18285,8 @@ def read_before_write_vgprs(insns):
             elif x["k"] == "vlist":
                 regs += x["r"]
         if (base_op(op) in DST_ALSO_READ or
-                (op.startswith(("global_load_", "buffer_load_")) and "_d16" in op and "format" not in op)) and \
+                (op.startswith(("global_load_", "buffer_load_")) and "_d16" in op and "format" not in op) or
+                op == "buffer_load_format_d16_hi_x") and \
                 a[0]["k"] == "vgpr":   # d16 keeps a half
             regs.append(a[0]["r"])
         lane_read = base_op(op) == "v_readlane_b32"
@@ -17693,11 +18328,13 @@ def interp_ij_analysis(insns, g):
     keeping its bit-identical .spv. Refused here (Unsupported, naming the pattern): a computed pair
     whose ops are not in one basic block (the captured I would not dominate the p2), whose shared
     partial register -- the f32 vdst, or the f16 p2's fourth operand naming the p1's vdst -- is written
-    between the ops, or read between them by anything but a p2's partial operand, any computed site
-    under --bary-fallback or --f16-interp-fallback (neither has PerVertexKHR inputs), and a computed v_interp_*_f32 on a 16-bit-flagged
-    interpolant (which half the 32-bit op reads is not established). Over the corpus all of these are
-    empty: 213 PS hold computed pairs, every pair sits in one block, and no partial is touched
-    between the ops.
+    between the ops, or read between them by anything but a p2's partial operand, any computed pair under
+    --bary-fallback (no PerVertexKHR inputs), and a computed v_interp_*_f32 on a 16-bit-flagged interpolant
+    (which half the 32-bit op reads is not established). Under --f16-interp-fallback (without --bary-fallback),
+    Gen.ij_quad_eval approximates P(i, j) from the smooth input via its %entry 2x2 screen-quad barycentric Jacobian
+    instead of refusing (shortcut: see Gen.ij_quad_eval). Over the corpus all refused classes are empty under
+    --f16-interp-fallback: 213 PS hold candidate pairs (207 reaching), every pair sits in one block, and no partial
+    is touched between the ops.
 
     Returns the set of attribute numbers the computed pairs need in g.per_vertex."""
     P1 = ("v_interp_p1_f32", "v_interp_p1ll_f16", "v_interp_p1lv_f16")
@@ -17896,9 +18533,6 @@ def interp_ij_analysis(insns, g):
         attrs.add(s["attr"])
     if attrs and BARY_FALLBACK:
         raise Unsupported("computed I/J pair under --bary-fallback: no PerVertexKHR inputs")
-    if attrs and F16_HALVES:
-        # --f16-interp-fallback reads decoded halves from the producer: no per-vertex inputs either
-        raise Unsupported("computed I/J pair under --f16-interp-fallback: no PerVertexKHR inputs")
     return attrs
 
 
@@ -18517,6 +19151,33 @@ def fspx_wave_size(path, name):
     return None if not isinstance(wave32, bool) else (32 if wave32 else 64)
 
 
+def lower_final_halts(insns):
+    """Lower supported s_sethalt forms in place in the instruction stream, preserving their PCs.
+
+    s_sethalt sets the wave's HALT bit to SIMM16[0] (RDNA2 ISA, SOPP): 1 stops issuing instructions until a debugger
+    or the host clears it, 0 lets it run. Nothing clears it in a translated dispatch, so a halt right before
+    s_endpgm ends the wave exactly where the s_endpgm would, after the same memory writes, and s_sethalt 0 does
+    nothing. A halt with more code after it would hang the wave on the console, which an invocation cannot do;
+    that one is refused.
+    """
+    out = []
+    for k, ins in enumerate(insns):
+        if base_op(ins["op"]) != "s_sethalt":
+            out.append(ins)
+            continue
+        a = ins["args"]
+        value = a[0].get("v") if a and a[0].get("k") == "imm" else None
+        if not isinstance(value, int):
+            raise Unsupported("s_sethalt without an immediate")
+        nxt = insns[k + 1]["op"] if k + 1 < len(insns) else None
+        halts = value & 1
+        if halts and nxt != "s_endpgm":
+            raise Unsupported("s_sethalt 1 before more code")
+        # A branch can target this PC, and the PC can also be its fall-through block's leader.
+        out.append({**ins, "op": "s_endpgm" if halts else "s_nop", "args": [], "mods": ""})
+    return out
+
+
 def fssm_wave_size(path, name):
     """32 or 64 from the FSSM header flags, or None when the program has no FSSM blob."""
     try:
@@ -18688,6 +19349,7 @@ def _translate(path):
             raise Unsupported("reachable instruction with normalized encoding")
     else:
         check_printed_encodings(path, info)
+    insns = lower_final_halts(insns)
     g = Gen(stage, hoist_reg_ptrs=True, cache_active=True)
     g.vcc_scalar_pointer = any(i["op"].startswith("s_load_dword") and len(i["args"]) >= 2 and
                                i["args"][1].get("t") == "vcc" for i in insns)
@@ -18946,7 +19608,7 @@ def _translate(path):
         size = (g.cs or g.ms)["size"]
         g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
         threads = size[0] * size[1] * size[2]
-        if (MESH_SERIAL_WAVES and stage == "ms" and not MESH_COMPUTE and threads > 64 and threads % 64 == 0
+        if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
                 and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
             # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
             # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
@@ -18962,8 +19624,11 @@ def _translate(path):
     if stage == "ps":
         g.v_interp_copy = interp_copy_sources(insns)   # before v_interp runs: I/J guards (SHADER-177)
         # SHADER-177: annotate v_interp sites whose I/J operand is a computed pair, and let those
-        # attributes be read per-vertex (attribute() weights them with the operand values).
-        g.per_vertex |= interp_ij_analysis(insns, g)
+        # attributes be read per-vertex when PerVertexKHR is available; under --f16-interp-fallback
+        # (without --bary-fallback), Gen.ij_quad_eval evaluates them from smooth inputs + %entry fine derivatives.
+        ij_attrs = interp_ij_analysis(insns, g)
+        if not F16_HALVES:
+            g.per_vertex |= ij_attrs
         if any("ij" in i for i in insns):
             # Computed v_interp sites load their I/J VGPRs at runtime; no_bary above stripped all
             # v_interp sources, so an untouched (or conditionally/EXEC-masked written) v0/v1 still
@@ -20173,6 +20838,22 @@ def _run_spirv_tool(cmd, **kwargs):
         raise
 
 
+def _clean_stale_spirv_temps(out):
+    """Remove leftover .spirv-*.tmp staging files in `out` when no shard is running."""
+    if not os.path.isdir(out):
+        return
+    try:
+        with os.scandir(out) as entries:
+            for entry in entries:
+                if entry.name.startswith(".spirv-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 # Keep resource bindings, specialization constants and stage interfaces used by the runtime linker.
 # Avoid the generic -O/-Os pipelines: they inline the shared typed-buffer and descriptor helpers.
 COMPACT_PASSES = ("--preserve-interface", "--preserve-bindings", "--preserve-spec-constants",
@@ -20315,6 +20996,8 @@ def main():
                     help="wave64 vertex, pixel and geometry shaders that are not exact on 32-wide subgroups (tier C of "
                          "tools/wave64_halves.py): warn = count them in the summary and mark them in the index, "
                          "error = refuse them (Unsupported), off = skip the analysis")
+    ap.add_argument("--int64-addresses", action="store_true",
+                    help="keep 64-bit integer address arithmetic (Int64 / shaderInt64) instead of lowering it to 32-bit pairs")
     ap.add_argument("--bary-fallback", action="store_true",
                     help="pixel shaders that read raw barycentrics take them from an ordinary interpolated input "
                          "(metadata: bary_fallback_input) instead of BaryCoordKHR, for devices without "
@@ -20374,6 +21057,13 @@ def main():
     ap.add_argument("--opt", action="store_true",
                     help="run basic-block SPIR-V peephole optimization (tools/spirv_opt.py: register store-to-load "
                          "forwarding, OpAccessChain CSE, dead-store elimination, OpSelect/CopyObject folding, DCE)")
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(128 + signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except ValueError:
+            pass
     a = ap.parse_args()
     # A file at --out (or one above it) can never become a folder. Refuse it here, before
     # --merge publishes an index or os.makedirs raises a traceback. Same check as #1607's
@@ -20397,7 +21087,7 @@ def main():
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global MESH_SERIAL_WAVES
-    global PC_TAIL_UBO, ADDRESS_GUARD
+    global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
     ADDRESS_GUARD = a.address_guard
     global FMA_EXACT
@@ -20410,6 +21100,7 @@ def main():
     WAVE64_EMULATE = a.wave64_emulate
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback
+    ADDR_PAIR = not a.int64_addresses
     TEXEL_OFFSET_FALLBACK = a.texel_offset_fallback
     MESH_COMPUTE = a.mesh_compute
     MESH_SERIAL_WAVES = a.mesh_serial_waves
@@ -20434,6 +21125,7 @@ def main():
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, merged)
         write_index(os.path.join(a.out, "index.json"), merged)
+        _clean_stale_spirv_temps(a.out)
         print(f"merged {len(merged)} entries")
         return 0
     single_file = os.path.isfile(a.src) and a.src.endswith(".s")
@@ -20568,6 +21260,7 @@ def main():
     if shard is None or not missing_inputs:
         write_index(idx_path, old)
     if shard is None:
+        _clean_stale_spirv_temps(a.out)
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, old)
     status_label = "assembled (spirv-val skipped)" if a.no_validate else "pass spirv-val"

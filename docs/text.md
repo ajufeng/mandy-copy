@@ -1,8 +1,8 @@
 # Text: string tables and dialogue subtitles
 
 **Status: decoded.** Every string table the descriptor search finds in `data.rpf`, `story000.rpf` and
-`shared_minigame000.rpf` is read, and every dialogue line is joined to its subtitles. Labels are stored only as
-hashes. Dialogue labels are named by the conversation data; other labels are named only when a dictionary holds them.
+`shared_minigame000.rpf` is read, and dialogue records are joined to their available GXT subtitles. Labels are stored
+only as hashes. Dialogue labels are named by the conversation data; other labels are named only when a dictionary holds them.
 The tables have no language field, so the language is a guess (below).
 
 Measured on the Xbox Series 1.0.2.1 package on 2026-11-22. The outputs quote game text, so they are local work
@@ -163,6 +163,22 @@ keys reuse another mission's lines, so a key's root and its labels' prefix can d
 
 About 7-12% of lines have no text in a given language: the label's hash is in none of that language's tables.
 
+### Captions drawn into video frames
+
+Some [Bink clips](movies.md) also contain English dialogue captions drawn into the image. A read-only audit of
+533 clips on Xbox Series 1.0.2.1 sampled video frames every 0.5 seconds and confirmed visible dialogue captions
+in 16 clips. A second pass on those clips sampled every two native frames (about 67 ms at 30 fps), for 3,929
+OCR samples. Visual review joined successive cards belonging to the same line and separated dialogue from overlays.
+
+The review reconstructed 81 complete caption occurrences. When compared with a local snapshot of 579,495
+English GXT entries, 42 were known text or reviewed variants, and 39 distinct complete lines across 13 clips
+had no corresponding text in that snapshot. The same 533 clips passed an independent final-frame check on the
+librempeg decoder. [Decoder revision and validation](https://github.com/librempeg/librempeg/pull/218#issuecomment-7146636607)
+
+Record the Bink stream identity, the source frame number used as evidence, and the first and last frames where
+the caption was observed. Derive clip-relative time from the source frame timing. The sampling interval limits
+the precision of the observed bounds. A GXT key or audio wave association requires independent evidence.
+
 ## Tables and label names
 
 `--labels` takes word lists or a `hashdict.py` JSON. Each table is then grouped by the longest `_`-prefix (up to three
@@ -187,11 +203,27 @@ keys and their text sit in different archives.
 | `--dialogue` | `wave`, `key`, `label`, `speaker`, `text_<lang>` per language |
 | `--tables` | `source`, `offset`, `lang`, `guess` (the per-table guess), `archive` (nested archive offset), `group`, `strings`, `resolved` |
 | `--strings` | `source`, `offset`, `lang`, `hash`, `label`, `text` |
+| `--native-speakers` | `source`, `offset`, `conversation_offset`, `turn_offset`, `line_offset`, `speaker_slot`, `character_hash`, `cue`, `label`, `subtitle_hash` |
 
 Standard library only. The four archives above take about 2 minutes on one core from a carve.
 
 `tools/opus_tags.py` writes the `--dialogue` rows into the exported Ogg Opus files as `LABEL`, `SPEAKER` and
 `SUBTITLE` comments (see [audio.md](audio.md#tags-names-and-subtitles)).
+
+## Native PSIN speaker report
+
+Add `--native-speakers <temp>/speakers.csv` to read conversation occurrences from complete PSIN resources.
+`offset` is the resource location in the input, and the conversation, turn and line offsets are relative to the
+resource. The report keeps repeated cue/label pairs as distinct occurrences. `subtitle_hash` is the lowercase
+JOAAT of the line label and can be joined to the localized tables. `cue` is the native cue and carries no inferred
+wave number or AWC address.
+
+The `0xEDAF33B4` conversation has participant (`0x1638FDAA`) and turn (`0x06A04D25`) arrays at `+0x10` and `+0x20`.
+The turn's source slot at `+0x18` selects the participant whose slot is at `+0x04`. That participant's `+0x00`
+value supplies `character_hash`. The turn's line array references `0x7622C7F9` records with cue and subtitle label
+strings at `+0x00` and `+0x08`. The reader checks the LSCH layout and bounds each array within its typed block.
+An absent or duplicate slot, or a zero participant hash, leaves `character_hash` empty. The legacy `speaker`
+suffix is still available in `--dialogue`. Keep these CSV exports on the machine that reads the game data.
 
 ## Open questions
 

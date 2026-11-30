@@ -1226,6 +1226,57 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Copies of memory given to the kept threads and not waited for yet
+/// ([`copy_all_beside`]). Dropped, it waits.
+pub(crate) struct Beside(Option<Left>);
+
+impl Beside {
+    /// Returns when the copies are done; this thread runs what is left of
+    /// the queue meanwhile. Done already, it returns at once: what else is
+    /// queued is left to the threads that queued it (the thread that
+    /// prepares submissions joins here, and the frame waits for it).
+    pub(crate) fn join(&self) {
+        let Some(left) = &self.0 else {
+            return;
+        };
+        if *left.0.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+            return;
+        }
+        wide_help(workers(), left);
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Bytes from which [`copy_all_beside`] gives its copies to the kept
+/// threads: less is copied by the caller, sooner than a thread is woken.
+const BESIDE_LEAST: usize = 512 << 10;
+
+/// [`copy_all`], not waited for: the copies go to the kept threads, all of
+/// them (the caller helps only when it joins), and are done when what is
+/// returned has been joined (or dropped). Until then the caller keeps both
+/// sides of every copy as they are. (After ReZOnGithub/VIctory-lap 003e55a,
+/// for the bytes a submission sends up: `crate::host`'s `send::take`.)
+pub(crate) fn copy_all_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes < BESIDE_LEAST {
+        for (src, dst, len) in copies {
+            // SAFETY: the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        return Beside(None);
+    }
+    let jobs = copy_jobs(copies);
+    let workers = workers();
+    let _wide = crate::timeline::span("work given to threads, not waited for");
+    let others = jobs.len();
+    Beside(Some(wide_queue(workers, jobs, others)))
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
@@ -2133,8 +2184,22 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let job_count = jobs.len();
-    let left = Arc::new((Mutex::new(job_count), std::sync::Condvar::new()));
+    // The calling thread also drains the queue. Wake helpers only for the
+    // jobs it can share; a busy helper checks for more work before sleeping.
+    let others = jobs.len() - 1;
+    let left = wide_queue(workers, jobs, others);
+    wide_help(workers, &left);
+}
+
+/// What is left of jobs given to the kept threads ([`wide_queue`]): how
+/// many, and the word that none is.
+type Left = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+/// The first half of [`wide`]: `jobs` queued, each counting itself done in
+/// what is returned, and kept threads woken for `others` of them (no more
+/// of them than work now: `wide_half`).
+fn wide_queue(workers: &'static Workers, jobs: Vec<Job>, others: usize) -> Left {
+    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -2150,10 +2215,7 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    // The calling thread also drains the queue. Wake helpers only for the
-    // jobs it can share; a busy helper checks for more work before sleeping.
-    // (No more of them than work now: `wide_half`.)
-    let helpers = (job_count - 1).min(wide_threads());
+    let helpers = others.min(wide_threads());
     if helpers >= workers.thread_count {
         workers.more.notify_all();
     } else {
@@ -2161,6 +2223,12 @@ fn wide(jobs: Vec<Job>) {
             workers.more.notify_one();
         }
     }
+    left
+}
+
+/// The second half of [`wide`]: this thread runs queued jobs while there are
+/// any, then waits until all of `left`'s are done.
+fn wide_help(workers: &'static Workers, left: &Left) {
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -2397,7 +2465,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, helpers_for, wide};
+    use super::{BESIDE_LEAST, Job, PIECE, WIDE_JOB, copy_all_beside, copy_jobs, find_pieces, helpers_for, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2454,6 +2522,33 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+    }
+
+    /// Copies given to the kept threads are all made once joined, joined
+    /// again at once, and made as well when dropped unjoined; under
+    /// [`BESIDE_LEAST`] before the call returns.
+    #[test]
+    fn copies_beside_are_made_when_joined_or_dropped() {
+        let len = 2 * WIDE_JOB + 4321;
+        let src: Vec<u8> = (0..len).map(|i| (i * 13 + i / 511) as u8).collect();
+        let cuts = [0, 7, 4096, WIDE_JOB + 1, len];
+        for join in [true, false] {
+            let mut dst = vec![0u8; len];
+            let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+            let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+            let beside = copy_all_beside(copies);
+            if join {
+                beside.join();
+                beside.join();
+            }
+            drop(beside);
+            assert!(src == dst, "joined: {join}");
+        }
+        let short = BESIDE_LEAST - 1;
+        let mut dst = vec![0u8; short];
+        let beside = copy_all_beside(vec![(src.as_ptr() as usize, dst.as_mut_ptr() as usize, short)]);
+        assert!(src[..short] == dst[..]);
+        drop(beside);
     }
 
     /// The pieces found on several threads are the ones a walk piece by
@@ -2673,15 +2768,71 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// write-combined and GPU read-only regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    if all.is_empty() {
+    for list in [&WRITE_COMBINED, &GPU_READ_ONLY] {
+        let mut all = list.write().unwrap_or_else(|e| e.into_inner());
+        if all.is_empty() {
+            continue;
+        }
+        all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    }
+    ANY_GPU_READ_ONLY.store(!GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+}
+
+// Leonida: title memory the console has the GPU read only.
+
+/// Title memory whose console protection gives the GPU access but not to write
+/// (`PAGE_GRAPHICS_NOACCESS`, `_READONLY`, `_EXECUTE`, `_EXECUTE_READ`; the title's 32-bit graphics heap has
+/// three such parts: 10 MB, 1 MB and its 27 MB of command and argument memory), as `[start, end)`
+/// ([`title_memory_gpu_read_only`]).
+static GPU_READ_ONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Whether [`GPU_READ_ONLY`] holds anything (looked at before its lock).
+static ANY_GPU_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title asked for `[at, at + len)` with the GPU reading it only: on the console no shader writes
+/// there (a write would fault).
+pub fn title_memory_gpu_read_only(at: usize, len: usize) {
+    if len == 0 {
         return;
     }
-    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+    all.sort_unstable();
+    ANY_GPU_READ_ONLY.store(true, Ordering::Relaxed);
 }
+
+/// The parts of `[start, end)` that lie in GPU read-only title memory, in order and cut to it.
+fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
+    if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || start >= end {
+        return Vec::new();
+    }
+    let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().filter(|&&(from, to)| from < end && to > start).map(|&(from, to)| (from.max(start), to.min(end))).collect()
+}
+
+/// Whether shader writes declared over GPU read-only title memory are left out of the copy-back
+/// (`LEONIDA_GPU_READ_ONLY_NO_BACK`, on unless `0`; `LEONIDA_AB` switches it by turns): the console
+/// cannot have a shader write there, so those bytes are not kept, compared, fetched or landed. Standing
+/// at the waterside (2026-11-29, RTX 4060 Ti): 1,340 MB a frame were declared written there (the views
+/// bound for unordered access reach over the 32-bit heap's read-only parts), and in turns of 3 s (23
+/// phases) the frame was 0.76 +-0.72 ms shorter with them left out (means 1.29 +-0.79). What it risks: the
+/// title changing a part's protection later (`VirtualProtect` may change the GPU bits; the runtime does
+/// not see it), after which writes there would not come back.
+fn gpu_ro_no_back() -> bool {
+    const SWITCH: &str = "LEONIDA_GPU_READ_ONLY_NO_BACK";
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(SWITCH) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(SWITCH).is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line: bytes shaders were declared to write in GPU read-only title memory,
+/// and of them those left out of the copy-back ([`gpu_ro_no_back`]).
+pub(crate) static GPU_RO_DECLARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
@@ -2993,6 +3144,7 @@ fn under_wide() -> bool {
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
+    crate::watch::landing_cells_whole(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
@@ -3519,6 +3671,22 @@ mod write_combined_tests {
         write_combined_freed(other, 0);
         assert!(!is_write_combined(other as u64, 0x1000), "the allocation released");
     }
+
+    /// A declared range is cut into the parts that lie in GPU read-only title memory, in order and
+    /// clipped to the range; none outside them, none once let go.
+    #[test]
+    fn gpu_read_only_parts_of_a_range() {
+        use super::{gpu_read_only_parts, title_memory_gpu_read_only};
+        let base = 0x7e00_0000_0000u64;
+        title_memory_gpu_read_only(base as usize + 0x3000, 0x2000);
+        title_memory_gpu_read_only(base as usize, 0x1000);
+        assert_eq!(gpu_read_only_parts(base + 0x800, base + 0x4000), [(base + 0x800, base + 0x1000), (base + 0x3000, base + 0x4000)]);
+        assert_eq!(gpu_read_only_parts(base + 0x1000, base + 0x3000), [], "between them");
+        assert_eq!(gpu_read_only_parts(base + 0x4000, base + 0x4000), [], "an empty range");
+        write_combined_freed(base as usize + 0x3000, 0);
+        assert_eq!(gpu_read_only_parts(base, base + 0x8000), [(base, base + 0x1000)], "the second let go");
+        write_combined_freed(base as usize, 0);
+    }
 }
 
 #[cfg(test)]
@@ -3879,6 +4047,11 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (For indirect batches that end by what was written, `LEONIDA_INDIRECT_BATCH=3` and `4`:
+        // the list keeps every range its shaders may write, whatever is done about copying it back.)
+        if crate::draw::batch_spans() {
+            list.shaders_write(address, len.min(self.left(address)));
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3901,6 +4074,27 @@ impl Shadow {
         if self.elide_skip() {
             self.elide_skipped(len);
             return;
+        }
+        // Leonida: parts the console has the GPU read only cannot have been written there
+        // (`title_memory_gpu_read_only`, `LEONIDA_GPU_READ_ONLY_NO_BACK`): counted, and left out with the switch.
+        let read_only = gpu_read_only_parts(address, address + len);
+        if !read_only.is_empty() {
+            let bytes: u64 = read_only.iter().map(|&(from, to)| to - from).sum();
+            GPU_RO_DECLARED[0].fetch_add(bytes, Ordering::Relaxed);
+            if gpu_ro_no_back() {
+                GPU_RO_DECLARED[1].fetch_add(bytes, Ordering::Relaxed);
+                let mut at = address;
+                for (from, to) in read_only {
+                    if from > at {
+                        list.defer_gpu_write(self, at as usize, (from - at) as usize);
+                    }
+                    at = at.max(to);
+                }
+                if at < address + len {
+                    list.defer_gpu_write(self, at as usize, (address + len - at) as usize);
+                }
+                return;
+            }
         }
         list.defer_gpu_write(self, address as usize, len as usize);
     }

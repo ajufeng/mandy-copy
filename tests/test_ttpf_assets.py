@@ -225,6 +225,63 @@ class TextureAssets(unittest.TestCase):
                 self.assertEqual(self.row_after_export(), row)
                 self.assertEqual(original.read_bytes(), original_bytes)
 
+    def test_legacy_history_changes_do_not_invalidate_a_standalone_export(self):
+        build_bc1_bcpack_pool(self.pool, ref_dists=[250] + [0] * 1023)
+        self.legacy()
+        self.build()
+        row = self.row_after_export()
+        original = self.folder / row["File"]
+        expected = original.read_bytes()
+        manifest = self.catalog.read_bytes()
+        history = self.work / "bcpack-history.json"
+        for text in ('{"bc1":{"confirmed":{"6":[0,0,0,0,0,0]}}}', '{bad json'):
+            with self.subTest(history=text):
+                history.write_text(text, encoding="utf-8", newline="\n")
+                with mock.patch.object(ttpf_assets.ttpf, "Pool", side_effect=AssertionError("unexpected reopen")):
+                    self.build()
+                self.assertEqual(self.catalog.read_bytes(), manifest)
+                self.assertEqual(original.read_bytes(), expected)
+        history.unlink()
+        with mock.patch.object(ttpf_assets.ttpf, "Pool", side_effect=AssertionError("unexpected reopen")):
+            self.build()
+        self.assertEqual(self.catalog.read_bytes(), manifest)
+        self.assertEqual(original.read_bytes(), expected)
+
+    def test_invalid_legacy_history_does_not_block_a_partial_pool_upgrade(self):
+        previous = self.upgrade()
+        (self.work / "bcpack-history.json").write_text(
+            '{"bc1":{"confirmed":{"6":[32,0,0,0,0,0]}}}', encoding="utf-8", newline="\n")
+        self.build()
+        row = self.row_after_export()
+        self.assertEqual((row["Mips"], row["BaseMipLevel"]), (5, 0))
+        self.assertNotIn("BCPackLimitation", row)
+        self.assertTrue((self.folder / row["File"]).read_bytes().startswith(b"DDS "))
+        self.assertFalse(previous.exists())
+
+    def test_out_of_range_legacy_bptc_history_cannot_change_standalone_bytes(self):
+        self.upgrade()
+        self.build()
+        row = self.row_after_export()
+        output = self.folder / row["File"]
+        expected, manifest = output.read_bytes(), self.catalog.read_bytes()
+        bc7_depth = {"historyEndpointBits": {"0": [8] * 24}, "historyEndpointConfirmedBits": {"0": [8] * 24}}
+        bc6h_class = {"endpointClass": {"0": 3}}
+        cases = {
+            "BC7 confirmed above known": {"bc7": bc7_depth | {"historyEndpoints": {"0": [0] * 24},
+                                                              "historyEndpointConfirmedBits": {"0": [9] * 24}}},
+            "BC7 confirmed row without values": {"bc7": bc7_depth},
+            "BC6H endpoint value out of range": {"bc6h": bc6h_class | {
+                "endpointHistory": {"0": [[0, 1024, 0, 0]] * 3}}},
+            "BC6H confirmed row without values": {"bc6h": bc6h_class},
+        }
+        for case, data in cases.items():
+            with self.subTest(case):
+                (self.work / "bcpack-history.json").write_text(json.dumps(data), encoding="utf-8", newline="\n")
+                with mock.patch.object(ttpf_assets.ttpf, "Pool", side_effect=AssertionError("unexpected reopen")):
+                    self.build()
+                self.assertEqual(self.catalog.read_bytes(), manifest)
+                self.assertEqual(output.read_bytes(), expected)
+
     @unittest.skipUnless(os.environ.get("RPF9DUMP_DLL"), "requires the built rpf9dump")
     def test_new_base_and_pack_pools(self):
         dll = Path(os.environ["RPF9DUMP_DLL"]).resolve()
@@ -391,6 +448,24 @@ class CompletePoolEarlyReturn(unittest.TestCase):
                              (0, 0))
         pool.assert_not_called()
 
+
+    def test_a_current_row_is_reused_when_the_pool_pass_is_not_stamped(self):
+        pool = mock.Mock(chunks=[(0,)], virtual_size=64)
+        pool.descriptor.return_value = {"base": 0, "dimension": 1, "format": 71, "mips": 1}
+        pool.span.return_value = 8
+        pool.codecs.return_value = ttpf_assets.bcpack.SUPPORTED_REBUILD_CODECS
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            current = out / "000000_bcpack_v1-current.dds"
+            current.write_bytes(b"already complete")
+            row = synthetic_row(Index=0, File=current.name, BCPackDecoder="v1-current", BCPackLimitation="stale")
+            manifest = {"Textures": [row]}
+            with mock.patch.object(ttpf_assets.ttpf, "Pool", return_value=pool), \
+                    mock.patch.object(ttpf_assets.ttpf, "analyze", side_effect=AssertionError("unexpected decode")):
+                self.assertEqual(ttpf_assets.complete_pool("synthetic", out, manifest, ("v1-current", None)), (0, 0))
+            self.assertEqual(current.read_bytes(), b"already complete")
+            self.assertNotIn("BCPackLimitation", row)
+            self.assertEqual(json.loads((out / "manifest.json").read_bytes())["BCPackPass"], "v1-current")
 
     def test_a_pool_uses_the_supplied_stamp_without_loading_a_calibrated_decoder(self):
         # The assets stage has already hashed the fixed decoder sources once for this pass.

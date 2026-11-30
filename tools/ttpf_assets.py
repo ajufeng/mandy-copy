@@ -31,7 +31,7 @@ def decoder_digest():
 
 
 def strict_stamp():
-    # Ends in "-strict" (candidate() keeps such rows without a profile); its first 19 characters name the DDS.
+    # The fixed decoder, rather than a local history or calibration file, determines the export stamp.
     return f"v1-{decoder_digest()[:16]}-strict"
 
 
@@ -114,7 +114,7 @@ def finish_replaced(directory, manifest):
               "next to the full-chain files; the next build tries again", file=sys.stderr)
 
 
-def candidate(row, profile):
+def candidate(row, profiles):
     if row.get("DxgiFormat") not in ttpf.BC_FORMATS:
         return False
     if row.get("BCPackDecoder"):
@@ -126,12 +126,11 @@ def candidate(row, profile):
 def complete_pool(source, directory, manifest, settings):
     """Publish full chains next to ordinary DDS files, then switch the catalog to them."""
     stamp, _ = settings
-    profile = None
     directory = Path(directory)
     if manifest.get("BCPackPass") == stamp:
         finish_replaced(directory, manifest)
         return 0, 0
-    rows = [row for row in manifest["Textures"] if candidate(row, profile)]
+    rows = [row for row in manifest["Textures"] if candidate(row, None)]
     if not rows:
         return 0, 0
     written = blocked = 0
@@ -150,6 +149,11 @@ def complete_pool(source, directory, manifest, settings):
                 if not pool.codecs(base, span) & bcpack.SUPPORTED_REBUILD_CODECS:
                     continue
                 method = stamp
+                name = f"{index:06d}_bcpack_{method[:19]}.dds"
+                if row.get("BCPackDecoder") == method and row.get("File") == name and (directory / name).is_file():
+                    # Resume an interrupted pass without replacing files already written by this decoder.
+                    row.pop("BCPackLimitation", None)
+                    continue
                 analysis = ttpf.analyze(pool, index)
                 blob = ttpf.texture_dds(pool, analysis)
             except (ValueError, KeyError, IndexError, ttpf.BcpackRequired,
@@ -158,7 +162,6 @@ def complete_pool(source, directory, manifest, settings):
                 blocked += 1
                 continue
             # A distinct name keeps an existing lower-mip DDS usable until the manifest switches.
-            name = f"{index:06d}_bcpack_{method[:19]}.dds"
             publish(directory / name, blob)
             if isinstance(row.get("File"), str) and row["File"] != name:
                 superseded.add(row["File"])

@@ -145,37 +145,42 @@ correctness for every possible bit sequence.
 
 ## Branch refresh validation
 
-After merging `main` at `4a54aedcb`, the C++ BCPack CTest passed again, Rust
-reported 42 passed and five ignored, and the directly compiled DirectStorage
-test reported 546 checks and zero failures. The combined Python suite reported
-308 tests, four skips and no failures. The upstream DirectStorage generator
-CLI/atomic-write tests, documentation links and CTest registration tests passed
-(two, 17 and seven tests respectively). Shared-table generation and formatting
-checks on the changed Rust files also passed.
-The full translator regression passed: 507 files, 6,410 tests and zero failed
-files, using 12 workers.
+The current refresh merges `main` at `b8bd3711160b829d3b17d2e0faf468f1d405b4ee` with a normal
+merge, preserving the published decoder commits. It keeps main's current project status, runtime installer
+staging/rollback, crash-monitor target and unrelated DirectStorage I/O diagnostics. It also retains the merged
+CLI and generator path/atomic-write guards, pool manifest recovery/cleanup, and reuse of already-current rows.
+The five previously removed offline history tests are restored, including deterministic macOS path deduplication.
+Normal runtime installation still does not train a history file, and legacy profiles cannot affect exports.
 
-The new table generator now guards stdout encoding like the other CLI tools.
-The remaining eight failing tool/documentation test files were rerun on a
-separate, unmodified checkout of the same `main` commit: both checkouts reported
-the same ten failing tests, including the same ten unrelated tools missing
-stdout guards. These baseline failures were not skipped or disabled.
+Checks after this merge, on Windows x64 with MSVC 19.43 and Python 3.14:
 
-The module overview in `make_game.py` now describes standalone decoding rather
-than recommending a calibration profile, as requested in the independent
+- C++ BCPack CMake/CTest: 1,076 independent goldens on every supported CPU path, all 128 entropy models,
+  malformed-input guards and output canaries passed.
+- Rust `leonida-formats`: 42 passed, five existing ignored, zero failed.
+- Directly compiled DirectStorage shim: 552 synthetic checks, zero failures.
+- Combined decoder, offline research, assets/export, runtime installer, report-path, docs and CTest-registration
+  Python suites: 412 tests, 14 platform/tool-dependent skips, zero failures.
+- Full translator regression: 529 files, 6,526 tests; one file has two f16 interpolation failures. Both failures
+  reproduce with the same values on a separately extracted, unmodified `main` at `b8bd371116`. No translator
+  implementation or semantic fixture is changed by this PR.
+- Shared-table generation check, Python compilation, `make_game.py --help`, text line-ending checks,
+  repository game-data screening and Git whitespace checks passed.
+
+The broad portable runtime build encounters missing newer D3D12 barrier constants in the unmodified
+`d3d12_state_map_test` with this machine's Windows SDK 10.0.22621. The standalone BCPack target builds and
+passes independently, and the modified DirectStorage sources compile and pass their CPU test directly.
+No game launch, GPU image comparison or frame-rate benchmark was performed for this refresh.
+
+Independent results at the original decoder head remain available in the
+[Windows verification](https://github.com/ProjectLeonida/mandy/pull/2567#issuecomment-7236979028) and
 [Linux verification](https://github.com/ProjectLeonida/mandy/pull/2567#issuecomment-7237546991).
-Independent Windows build and DirectStorage results are recorded in the
-[Windows verification](https://github.com/ProjectLeonida/mandy/pull/2567#issuecomment-7236979028).
-Those are other contributors' results; the local refresh did not perform a GPU
-or game run.
+Those are other contributors' results, not GPU or game tests of this merge.
 
 ## Existing pull request overlap
 
-This proposal was prepared after reviewing the existing claims and pull
-requests. It is based directly on `main` and does not apply the following
-unmerged pull requests. They overlap or conflict with the replacement and need
-maintainer coordination; they are not implementation prerequisites. Their
-performance work is not claimed as applied by this branch.
+The original proposal reviewed the existing claims and related pull requests. Several have since merged into
+`main`; the current refresh reconciles their changes as recorded below. No unmerged proposal is a prerequisite,
+and legacy decoder performance work is not claimed as applied to the standalone implementation.
 
 | Existing work | Overlap with this local branch |
 | --- | --- |
@@ -183,16 +188,16 @@ performance work is not claimed as applied by this branch.
 | [#1103](https://github.com/ProjectLeonida/mandy/pull/1103) | BC1/3/4/5 calibrated sidecars built on #1044; the same production files are affected. |
 | [#1935](https://github.com/ProjectLeonida/mandy/pull/1935) | rANS advance-table performance/guards; this branch replaces the old C++ entropy path. Reviewed head: `1dc85d99fd6d3857cfe8f2b5dda6307f99039e8e`. |
 | [#1974](https://github.com/ProjectLeonida/mandy/pull/1974) | C++ BitWriter performance; the old rebuilder is replaced here. |
-| [#1715](https://github.com/ProjectLeonida/mandy/pull/1715) | Lenient lost-block handling; this branch retains decompression errors for malformed input. |
-| [#2512](https://github.com/ProjectLeonida/mandy/pull/2512) | Assets local-history reuse; the default assets pass no longer uses local history. |
-| [#2502](https://github.com/ProjectLeonida/mandy/pull/2502) | Predictor documentation; the production predictor description changes here. |
-| [#2236](https://github.com/ProjectLeonida/mandy/pull/2236), [#2148](https://github.com/ProjectLeonida/mandy/pull/2148), [#1538](https://github.com/ProjectLeonida/mandy/pull/1538) | History fitting/calibration tools; retained as explicit research, isolated from production. |
-| [#1422](https://github.com/ProjectLeonida/mandy/pull/1422), [#1811](https://github.com/ProjectLeonida/mandy/pull/1811) | CLI/table-generator hardening; this branch changes CLI history behavior and isolates the legacy generator import. |
+| [#1715](https://github.com/ProjectLeonida/mandy/pull/1715) | Merged into main. Fixed dictionaries replace the fitted/lost-predictor path; malformed streams still fail before publication. |
+| [#2512](https://github.com/ProjectLeonida/mandy/pull/2512) | Merged into main. Preserve source hashing, atomic publication, manifest recovery and row reuse; replace production history loading with fixed decoding and tests that legacy histories cannot affect output. |
+| [#2502](https://github.com/ProjectLeonida/mandy/pull/2502) | Merged into main. Running/build instructions now describe fixed dictionaries and no automatic profile training. |
+| [#2236](https://github.com/ProjectLeonida/mandy/pull/2236), [#2148](https://github.com/ProjectLeonida/mandy/pull/2148), [#1538](https://github.com/ProjectLeonida/mandy/pull/1538) | Merged into main. Keep slice/multilevel fitting, deterministic path deduplication and output guards in explicit offline research, with all history calibration tests restored. |
+| [#1422](https://github.com/ProjectLeonida/mandy/pull/1422), [#1811](https://github.com/ProjectLeonida/mandy/pull/1811) | Both merged into main. Preserve path alias/symlink checks, atomic writes and generator protections; CLI history is compatibility-only, and the offline generator imports the research decoder. |
 | [#1628](https://github.com/ProjectLeonida/mandy/pull/1628) | Shared generated runtime tables; production table generation is removed here. |
-| [#2427](https://github.com/ProjectLeonida/mandy/pull/2427), [#2434](https://github.com/ProjectLeonida/mandy/pull/2434) | Legacy format/table documentation and BC7 control research; current production behavior is documented separately here. |
+| [#2427](https://github.com/ProjectLeonida/mandy/pull/2427), [#2434](https://github.com/ProjectLeonida/mandy/pull/2434) | Both merged into main. Keep the research notes and distinguish current standalone production behavior. |
 
 No corresponding open Rust table-parser or BC2 decoder fix was identified in the
 reviewed pull requests. Coordination was read in
 [issue #1608](https://github.com/ProjectLeonida/mandy/issues/1608), with the
 submission claim linked above. The relevant open heads were checked again before
-submission; #1044, #1103, #1935, #1974 and #2512 remained open.
+submission; #1044, #1103, #1935, #1974 and #2512 were open then. The merged overlap statuses above describe the current refresh.

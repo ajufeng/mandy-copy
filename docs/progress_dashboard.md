@@ -42,9 +42,9 @@ are read directly; there is no need to re-save them as UTF-8.
 | Translator contract | the contract table in [design.md](design.md#translator-status-and-runtime-contract), each row classified by how it says it was confirmed | contract row |
 | Runtime imports | the measured tables in [runtime_imports.md](runtime_imports.md) | import |
 | Shader corpus | `--work <work>`: counts per stage from `<work>/shaders/dxbc/index.json` and `<work>/shaders/spirv/index.json` | shaders, aggregated per stage |
-| Pull requests into main | `--github`: every pull request into `main` of the main repository (`--repo`, default `ubiquitarianism/leonida`), grouped by the item ID its title names (`D3D-86: …`, `… (SHADER-339)`) | pull request |
+| Pull requests into main | `--github`: every pull request into `main` of the main repository (`--repo`, default `ProjectLeonida/mandy`), grouped by the item ID its title names (`D3D-86: …`, `… (SHADER-339)`) | pull request |
 | D3D12 layer | `--github`: the `D3D-` table of the D3D12 tracking issue, read through `gh` and checked against the merged and open pull requests. The issue is the open one whose title starts with "D3D12 → Vulkan layer", or the one `--d3d-issue N` names; when the repository has neither, the sources list says so and the panel stays empty (the number is not fixed: it was #313 in the original repository) | item |
-| CI on main | `--github`: the latest completed run of each workflow on `main` | workflow |
+| CI | `--github`: the latest observed run per workflow on `--ci-branch` (default `main`) plus repository-wide workflow configuration | workflow |
 
 Every run with `--github` reads the pull requests again, so a merge into `main` shows up on the next run as
 IMPLEMENTED, even before a tracking table (such as the D3D12 tracking issue's PR column) is edited. A pull request closed without merging is
@@ -58,6 +58,44 @@ Every run with `--github` also reads the open coordination issue and shows the s
 grabs", "Ready for review or a GPU test", "Needs a rebase on `main`") in the page header. With `--github --login
 <account>` the page also lists that account's claims in the coordination issue (and the issue it continues) and its 50
 latest pull requests. Nothing is posted: every `gh` call is a read.
+
+## CI results
+
+Pass `--ci-branch` to inspect another branch while keeping the pull-request panels on `main`.
+
+```powershell
+python -I tools/progress_dashboard.py --out ..\leonida_progress --github --ci-branch my-branch
+```
+
+The CI panel selects the newest observed run of each workflow, including incomplete runs. An older pass cannot
+hide a newer cancellation or authorization request. Workflows are matched by ID, so a rename does not split a
+workflow, and two workflows with the same name stay separate. Run details include the raw status and conclusion,
+GitHub's associated `headSha`, event, run ID, attempt, link, and suggested action. A pull request runner can check out
+a different merge commit. Rows without a run link to the workflow or repository Actions page.
+
+| CI state in JSON/details | Dashboard status | What to do |
+|---|---|---|
+| `passed` | VERIFIED | Inspect the linked successful run for its actual scope |
+| `failed` (`failure`, `timed_out`, `startup_failure`) | FAILED | Inspect failed jobs and steps; keep the failing gate |
+| `skipped` | UNKNOWN | Check conditions and prerequisites; no execution is established |
+| `cancelled` | UNKNOWN | Check cancellation or a superseding run before requesting a rerun |
+| `authorization_pending` (`action_required`) | BLOCKED | A maintainer reviews the external workflow before authorizing it |
+| `pending` (`queued`, `requested`, `waiting`, `pending`, `in_progress`) | UNKNOWN | Wait; inspect queue, concurrency and approval blockers |
+| `not_configured` | MISSING | The repository inventory explicitly reports a disabled/deleted workflow, or returns no workflows; a maintainer checks whether it should be enabled/restored |
+| `not_observed` | UNKNOWN | An active workflow has no run in the queried history; check branch/path/event triggers and a wider history |
+| `source_unavailable` | UNKNOWN | Check GitHub CLI authentication, read access and network, then refresh |
+| `neutral` or `unknown` | UNKNOWN | Inspect the metadata; neither establishes a passing check |
+
+Configuration and execution are separate evidence. A disabled workflow with an observed failure keeps that failure
+visible and records its disabled configuration too. A failed query never establishes a disabled workflow. No run
+in the history does **not** prove a path-filter skip, pending authorization, or missing configuration.
+
+The run query covers at most 40 runs on the selected branch across all events, and selects one latest run per
+workflow. Older events and runs may be absent. The separate repository-wide inventory includes disabled workflows,
+at most 1000 entries, and is not a branch-specific workflow or CTest inventory. Both limits and query errors appear
+under Sources. The panel reports workflow metadata. To check individual jobs, steps, test cases, or the commit that
+ran, follow the run link. GitHub queries are read-only, and reported CI failures do not change the dashboard
+generator's exit code.
 
 ## How a status is decided
 

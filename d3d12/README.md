@@ -9,6 +9,18 @@ It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIcto
 its own work on top; everything below this section is trustno1-coder/VIctory-NVIDIA's README as it came, with the
 project name changed where it named the program.
 
+## Where it stands (2026-11-29)
+
+On a Ryzen 5 7600X with a GeForce RTX 4060 Ti 16 GB, the Series X profile with a 2560x1440 output and the title's own
+dynamic resolution between 1080 and 1440 lines (`-Lowest 1080`, the default of `scripts/play-d3d12.ps1`;
+`LEONIDA_RENDER_SCALE_MIN`, the loader's `hooks.rs`) runs **16 to 18 frames a second** standing at the test save's
+spot (median frame 57.0 and 59.6 ms in two series, against 66.0 and 67.9 held at 1440 with `-Resolution 1440`); the
+title's choice sits at its 1080 floor there. The card is busy about 92% of the frame and the submit thread about
+56 ms: both limit it. A steady 30 rendered frames a second is not reached yet. On RTX 40 and 50 cards, DLSS frame generation is on by default when NVIDIA's
+files are there (`Get-NVIDIA-DLSS.cmd`): it shows twice the frames, held to 28 a second by Reflex
+(`LEONIDA_FG_LIMIT_FPS`) with presents paced evenly (`LEONIDA_PRESENT_SMOOTH`); `-NoFrameGen` turns it off. The
+measurements and what is still wrong in the picture are in the [top-level README](../README.md#where-it-stands).
+
 ## Leonida's picture fixes
 
 | What it fixes | Setting (default) | Where | Credit |
@@ -18,9 +30,29 @@ project name changed where it named the program.
 | Black skin, faces and clothes | `LEONIDA_PAGE_WRITES` (bits 1, 2 and 8): textures picked by index that were uploaded before DirectStorage or a plain read filled them are uploaded again | `crates/leonida-gpu/src/watch.rs` | fxceless/victory-fork `e4245f3` |
 | Skin that turns black later and stays so | `LEONIDA_HEAP_RECHECK_EVERY` (300 frames; 0 off): uploaded textures picked by index are looked at again on a slow beat after the first five looks | `crates/leonida-gpu/src/draw.rs` | fxceless/victory-fork, after RyanCase94 `920423a9` |
 | Black pixels where a NaN or infinity was scrubbed | `v_mac_legacy_f32` / `v_mad_legacy_f32` fused with flushed sources, as RDNA 2 runs them: a subnormal factor is a zero, so subnormal times infinity is no longer infinity (test `mad_legacy_takes_a_subnormal_factor_as_a_zero`) | `crates/leonida-shader/src/emit/lower.rs` | fxceless/victory-fork `f6a09d3` |
-| White glitter on floors, glowing windows and eyes | `LEONIDA_REFLECT_MOST` (off unless set since the renderer merged at `00698e1e8`, where it is unproven; 3 was the default before. It is not what posterizes some runs: those come out so with it off too): after `CS_UpdateHistory`, reflections are capped at a multiple of the room's light and colours far from grey pulled towards it; without rays they hold the sky of every miss | `crates/leonida-gpu/src/ambient.rs` | Leonida's own pass; the program and its view from lepotane/VIctory-leonida |
+| White glitter on floors, glowing windows and eyes (an oily white sheen on wooden floors indoors) | `LEONIDA_REFLECT_MOST` (0.5 in `scripts/play-nvidia.ps1` since 2026-11-28; off unless set from the renderer merge at `00698e1e8` until then, and it did not run at all on that renderer, which dispatches `CS_UpdateHistory` indirectly: the guard follows indirect dispatches too now. In Jason's house, on and off by turns in one run, the floors are wood and the eyes plain with it, and outdoors nothing changes. It is not what posterizes some runs: those come out so with it off too): after `CS_UpdateHistory`, reflections are capped at a multiple of the room's light and colours far from grey pulled towards it; without rays they hold the sky of every miss | `crates/leonida-gpu/src/ambient.rs` | Leonida's own pass; the program and its view from lepotane/VIctory-leonida |
+| Interiors nearly black (Jason's house, rooms lit by bounced light) | Always, 2026-11-28: the resolve of the title's diffuse light binds its depth's stencil plane where the stand-in looked for the depth, so the stand-in for the indirect light had not run since 2026-11-27 (the log said "missing depth SRV"); the depth plane of the same texture the dispatch reads elsewhere is taken now. `LEONIDA_AMBIENT_FLOOR=<level>` (off) also holds the estimate at least at a warm fill | `crates/leonida-gpu/src/draw.rs`, `crates/leonida-gpu/src/ambient.rs` | TaynanGT's `292adb5a8` in Fayberr/Victory-United; the floor from DoubleGhosty/cool_fox `98c3333` |
+| White specks all over rooms (the dust in the air) | `LEONIDA_AMBIENT_ALPHA` (4 in `scripts/play-nvidia.ps1` since 2026-11-28; unset or 0 off): the title lights glass, particles and the air's dust from a volume its own rays fill (`CS_GatherAlphaVBuffer` ... `CS_SpatialFilterAlpha`); with every ray missing it holds the open sky everywhere. Right after `CS_SpatialFilterAlpha` it is bounded by 4 times the light around, by the pass that bounds the air's light. Inside Jason's house, on and off by turns in one view: specks without, none with; outdoors the same either way | `crates/leonida-gpu/src/ambient.rs`, `crates/leonida-gpu/src/draw.rs` | KyleS98/VIctory-Neo `a6e85c6` |
+| Ghosting and blocky smears when the camera turns | The title's motion blur is left out unless `-MotionBlur` (`scripts/play-nvidia.ps1` adds its first pass, the downsample `CS_MotionBlurDownSample*`, four variants, to `LEONIDA_SKIP_PIPELINES`). It blurs by one frame's movement, so at 12-14 frames a second its smears are twice as long as at 30, and its tiles show as blocks of an older picture. Camera turns recorded at the waterside save: with it, smears at the end of every turn and blocky streaks on trees; without it, none and no stale blocks. Leaving out a later pass pastes stale tiles instead | `scripts/play-nvidia.ps1` | voidopcode/vilocity `a0aa988` |
+| Objects fading between levels of detail drawn twice (a likely cause of plants that flicker) | `LEONIDA_SAMPLE_MASK` (on; 0 ignores it as before): the title fades between an object's levels of detail with `OMSetSampleMaskX` (command list slot 142), the two levels drawn with complementary 2x2 masks; the slot was ignored, so both drew every pixel. Draws under a mask that leaves pixels out take a masked twin of their pipeline, whose pixel program discards at entry the pixels whose quad bit is clear (`USER_PIXEL_MASK`, a root constant) and loses early depth; the twin is made on first use. Unlike the fork, the masked program reads the position from the row the vertex or mesh stage writes it in (the fork's layout was refused by the RTX 4060 Ti). Two starts at the waterside save: masked pipelines made and used, no more refused pipelines than without it, nothing broken in the picture; that it ends the flicker is not confirmed yet | `crates/leonida-gpu/src/list.rs`, `draw.rs`, `pipeline/*.rs`, `crates/leonida-shader/src/emit/*.rs` | trustno1-coder/VIctory-NVIDIA `0938dd9` |
+| The interface ghosting and smearing in generated frames | `LEONIDA_FG_HUDLESS` (on while frame generation makes frames; 0 off): on Series X the title presents one plane with its interface drawn into it. Right before the title's draw that lays the interface on (one triangle of its interface composite pipeline), the plane is copied into one of two textures of ours, and the present after that list's submission tags the copy as the picture without the interface (Streamline `kBufferTypeHUDLessColor`), so frame generation keeps the interface out of what it moves. Costs one copy of the presented picture a frame and two textures of its size (about 30 MB at 2560x1440); nothing while frame generation is off. In the running title (2026-11-29, standing, 2x): 299 copies and 300 presents tagged in 300, none missing or overwritten (the log's "the picture without the interface" lines) | `crates/leonida-gpu/src/fg.rs`, `draw.rs`, `host.rs` | trustno1-coder/VIctory-NVIDIA `1d0fa87` |
+| A generated frame of garbage now and then | Always (frame generation on the G-buffer pass's depth and motion vectors): the title also fills a 960x960 pass that looks like its G-buffer (four or more targets, motion vectors among them, a depth of their size: a probe's), and whichever pass was recorded last was tagged, recorded at once on the thin threads before the present of the frame before was served (four switches in four seconds standing, 2026-11-29). Each list now carries the pass it bound to its submission, and a present tags the largest one submitted before it; a frame whose only such pass is under half the last one's area keeps the last | `crates/leonida-gpu/src/fg.rs`, `host.rs`, `draw.rs` | Leonida |
+| Garbage from compute programs that write past their shared memory | `LEONIDA_LDS_BOUNDS` (on; 0 off): a console program's LDS accesses are bounded by its own allocation, as on the console (a read past it gives 0, a write or atomic is dropped), so none reaches the words the translator keeps after it (the halves' counter, the exchange, the ticket) or a packed neighbour's slice; before, no access was bounded | `crates/leonida-shader/src/emit/lower.rs` (test `lds_accesses_past_the_allocation_are_dropped_and_read_zero`) | D33T0X/Native-Runtime `733b7cc`, `745db9a` (its `xlate`, GPL-3.0-or-later), whose runs had a program clearing 4,096 bytes of its 3,300 write into the exchange |
+| BC7 textures streamed through DirectStorage with their texels shifted, most of every stream | Always (`leonida-formats` `bcpack.rs`): the BC7 dictionary's entries are read as Microsoft's decoder reads them, all 32 index slots in order (the word that repeats an entry's widths is pixel 0's index); read with that word skipped, 2,101,646 of 2,866,176 blocks of 381 of the title's streams came out unlike that decoder's output, a wrong entry carrying on through every block predicted from it, and none now. Checked on this PC against the GDK's `BCPack.dll` with streams `LEONIDA_BCPACK_DUMP=<folder>` saves (they stay on the PC); BC1, BC3, BC5 and BC6 were alike already | `crates/leonida-formats/src/bcpack.rs` | trustno1-coder/VIctory-NVIDIA f9de61c5 |
+| Torn or flashing triangles where a refresh sends title memory's older bytes over what shaders wrote through views they pick from the heap (skinning) | `LEONIDA_PICKED_WRITES` (now 1; 0 off, 2 lands them too): the buffers found written that way are declared, so no refresh goes over them while a flight may write them. Free here in turns of 4 s standing (frame median -0.02 +-0.75 ms, card +0.06 +-0.45); it found 60 of 575 buffers so written | `crates/leonida-gpu/src/picked.rs` | aki-gta6/aki-runtime 975f161 (turned on there) |
+| Blocks of noise in a texture streamed into pages that held another's bytes, kept up to 30 frames after its own texels landed | `LEONIDA_PARTIAL_WRITTEN` (on; 0 off): a partly mapped texture is read again the frame after the guards see a write to it (every 30th frame otherwise). Free in turns of 4 s moving (frame median -0.45 +-1.58 ms, card -0.47 +-0.44) | `crates/leonida-gpu/src/texture.rs` | trustno1-coder/VIctory-NVIDIA dbba4ad7 (101Leafy) |
+| A texture the title paints through another view of its pages shown as it was up to 40 frames before | `LEONIDA_PAINTED_EVERY` (8 frames; 0 off): one a look found changed with nothing told of it is looked at on that beat for good, at its memory under any slot | `crates/leonida-gpu/src/draw.rs` | trustno1-coder/VIctory-NVIDIA cbf5d68d, 76db3ec3 (Chris James) |
+| A face in noise or black for a whole scene (a list recorded on another thread a moment before the decoration bake's copy into a make-up or stubble texture, and submitted after it, uploaded that texture from title memory over the copy) | `LEONIDA_UPLOAD_GUARD` (on; 0 off): a list's prelude leaves out its upload of a title texture from title memory when another list wrote that texture on the host GPU and was submitted before it; each such upload is warned of (`UPLOAD OVER HOST WRITE`, the first eight, then at powers of two). Not measured here; the fork saw the face broken "about one launch in three" before | `crates/leonida-gpu/src/texture.rs`, `crates/leonida-gpu/src/list.rs` | trustno1-coder/VIctory-NVIDIA e530c003 (aventureroestelar-source), with the check where 3f6ba011 (Ahyildiz) makes its own |
+| Cutscene faces with only their eyes and teeth (since `LEONIDA_LDS_BOUNDS`) | `LEONIDA_LDS_BOUNDS_EXEMPT` (unset: the face programs; `0` none): the face network's operations and the two programs that rebuild a face's normals from its blend shapes use group-shared memory past their header's size, so these 25 programs keep their LDS accesses unbounded; only they are translated again. Six of them run in the waterside tour | `crates/leonida-gpu/src/shader_cache.rs`, `crates/leonida-shader/src/emit/{mod,lower}.rs` | trustno1-coder/VIctory-NVIDIA 9eb44fa6 (Victorywillbeours222) |
+| Mesh programs whose loops lost their triangles on NVIDIA | `LEONIDA_MESH_LOOP_EXITS` (on; 0 off): a mesh loop closed by a plain jump stops at the iteration limit through its own exit, not a `ret` (one, even never taken, lost the group's shared memory and triangles on NVIDIA, where WARP drew them); and the half a 16-bit write keeps of a register with no value is zeros | `crates/leonida-shader/src/emit/lower.rs` (tests `a_mesh_loop_closed_by_a_jump_stops_at_its_own_exit`, `a_half_written_over_the_primitive_id_keeps_zeros`) | trustno1-coder/VIctory-NVIDIA 6bbb6bca |
+| Faces in blocks of colour, clothes in another texture's colours (the title streams a texture's small levels in by a copy on the GPU, then samples them through a view it places over that memory, whose host copy is made from title memory the copy never reached: the log's "HERO LEAD") | `LEONIDA_COPY_BACK` (on; 0 off): every copy and resolve into a texture the title fills goes back into title memory once its list has run, only the subresources it wrote and of them only the 4 KiB pages that change; such a write survives the title releasing the texture or making a view there, and only a change of mapping stops it | `crates/leonida-gpu/src/texback.rs`, `list.rs`, `host.rs` | voidopcode/vilocity ee93826 (clothes broken in three runs of the opening without it, none with) |
+| The decal heap never relocated (its relocation program dropped every frame), and white blotches once its blocks move | The paired form takes a group of several console waves that meet only at barriers each passes once (`emit::barriers_on_every_way`), with the LDS operations the relocations use (`ds_read2st64`/`ds_write2st64`, atomics with the old value back, `ds_cmpst_rtn_b32`); and a program named in `LEONIDA_PAIRED_FOR` takes the paired form before its own translation. The launcher names `CS_DefragHeap_ComputeRelocations` and the five programs that move the heap's blocks, which copy overlapping 1 KB blocks and in 32-lane halves stored over what the other half had not read yet. In the waterside tour (run d47) the relocations and the mover in use run, nothing else refused but two particle programs, no removed device | `crates/leonida-shader/src/emit/{mod,paired}.rs` (tests `a_barrier_every_way_passes_lets_several_waves_pair`, `the_lds_operations_the_paired_form_takes`), `scripts/play-nvidia.ps1` | voidopcode/vilocity add4873 |
+| Draws of programs kept unpacked in their container dropped (three of the title's text programs) | Always: a container's raw FSSM record (XDAT kind 0x0c) is read beside the zlib-packed one (0x0d); before, such a container had no program and its draws were dropped | `crates/leonida-shader/src/native.rs` | fuzeofficial (Marvisak/VIctory#3116 ef15cada), through Androtim/MiniVI 96e788c7 and trustno1-coder/VIctory-NVIDIA 87d73cb2 |
+| Rain particles never updated on NVIDIA (the pipeline of `weatherParticle:CS_BeginUpdate` refused) | Always: an atomic subtract on group-shared memory (`ds_sub_u32`, or an add of `0 - x`) is a compare-exchange loop, as NVIDIA's compiler stopped at an assertion on it (driver 621.40, "not enough memory resources"); the same old value back and the same dword after (tests `lds_subtracts_return_the_old_value_and_subtract`, `lds_subtracts_are_atomic_across_waves`, on the card and on WARP) | `crates/leonida-shader/src/emit/lower.rs`, `emit/paired.rs` | voidopcode/vilocity 5c8149f |
+| A black disc where the sun is, toward water | Always, with `LEONIDA_NAN_SCRUB=1` (the launcher sets it): the floats an image store writes keep an infinity, as on the console, and only NaN becomes 0 there (`LEONIDA_NAN_SCRUB_STORE_INF=0`: held at 65504 with its sign, as before). The water's plain transmission volumetrics (6871d6e4b3ac9a10, a10179ab7eda0dc3) store an infinity for "no surface along this ray"; held at 65504 it was a surface 65 km off, and toward the sun the light crossed that much volume and none was left. The colours a pixel program writes are held as before (test `the_nan_scrub_keeps_the_integer_bits_an_image_store_writes`) | `crates/leonida-shader/src/emit/lower.rs` | voidopcode/vilocity 767369a |
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
+| No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
 
 
 ## Shaders and pipelines are made before the title starts
@@ -212,7 +244,7 @@ below.
 | Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | `-Quality`: `LEONIDA_TEXTURE_NO_WAIT=0` |
 | Some views far too bright | Without rays the light probes keep the sky's light indoors, and the fog takes it too | Always: `LEONIDA_AMBIENT_AIR=1.5` (fog at most 1.5 times the light around), `LEONIDA_AMBIENT_MOST=2` (new, `ambient.rs`; was a fixed 4) |
 | The picture stops until you look away | A pipeline that takes longer than the wait was waited for again in every frame it was in view | Always: each pipeline is waited for once at most (`VICTORY_PIPELINE_WAIT_ONCE`, on; `pipeline/make.rs`; the problem of fxceless issue 1181) |
-| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `LEONIDA_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0 (an image store of 32 bits no float instruction made, which may be an integer's, loses only the NaN and infinity bit patterns a card's arithmetic gives; `LEONIDA_NAN_SCRUB=2` scrubs every image store as a float, as 1 did before); an infinity is held at 65504 with its sign instead of made 0, which had turned the brightest pixels black (`LEONIDA_NAN_SCRUB_INF=0`: 0 as before); NaN in the fog volume is cleared too |
+| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `LEONIDA_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0 (an image store of 32 bits no float instruction made, which may be an integer's, loses only the NaN and infinity bit patterns a card's arithmetic gives; `LEONIDA_NAN_SCRUB=2` scrubs every image store as a float, as 1 did before); an infinity is held at 65504 with its sign instead of made 0, which had turned the brightest pixels black (`LEONIDA_NAN_SCRUB_INF=0`: 0 as before), and an image store keeps it (`LEONIDA_NAN_SCRUB_STORE_INF`, vilocity 767369a); NaN in the fog volume is cleared too |
 
 Known faults left: the common room by its sunlit windows still goes beige and
 hazy (sky light in the fog); smearing when the camera moves fast at half scale
@@ -361,6 +393,16 @@ scripts\play-nvidia.ps1 -Exe <path of your copy's executable>
 The first start builds the layer by itself (`scripts\build-nvidia.ps1`: the
 `diag` profile with `diagnostics`).
 
+**On Windows 10, run `Get-D3D12.cmd` once.** Windows 10's own Direct3D 12 stops
+at shader model 6.5 and refuses every translated pipeline. `Get-D3D12.cmd`
+downloads Microsoft's newer runtime (the D3D12 Agility SDK 1.614.1, about 22
+MB, from nuget.org, checked against its SHA-256 and Microsoft's signature) into
+`target\diag\D3D12\`, and `leonida.exe` asks Windows for it
+(`apps\leonida\src\agility.rs`: it exports `D3D12SDKVersion`, set to the version
+of the `D3D12Core.dll` there, and `D3D12SDKPath`). Windows 11 needs nothing:
+where no such folder is there, the exe asks for Windows' own runtime.
+`scripts\play-nvidia.ps1` stops with this hint on Windows 10 without the folder.
+
 **For DLSS and DLSS frame generation, run `Get-NVIDIA-DLSS.cmd` once** (double
 click it, or `Get-NVIDIA-DLSS.cmd -NoStreamline` for DLSS alone). It downloads
 the few NVIDIA files they need, about 70 MB, from NVIDIA's own GitHub
@@ -382,6 +424,48 @@ NVIDIA App. `-NoSmoothMotion` runs `leonida.exe` itself; `-SeriesX` uses the
 Series X profile (sharper, much slower; DLSS there with `-Dlss`); `-Quality` gives fewer
 stretched bodies, slower; `-RayTracing` turns the title's real ray tracing on.
 The fork's own `scripts\play.ps1` is still there for AMD cards.
+
+### Keyboard and mouse
+
+The game itself only knows an Xbox controller, so the keyboard and mouse press that controller's buttons for you,
+laid out as in Grand Theft Auto V on PC. Click in the game's window once to give it the mouse (that click is not a
+shot); Esc pauses and frees the mouse again.
+
+| | on foot | in a vehicle |
+|---|---|---|
+| W A S D | move | W accelerate, S brake and reverse, A D steer |
+| mouse | look around | look around |
+| left mouse button | shoot | shoot from the vehicle |
+| right mouse button | aim | (nothing yet) |
+| Space | jump, climb | handbrake |
+| Left Shift | run | lean forward on a bike (also Num 8) |
+| Left Ctrl | crouch | lean back on a bike (also Num 5) |
+| F | get into a vehicle | get out |
+| E | interact | horn |
+| Q | take cover | radio |
+| R | reload, melee | (the same button) |
+| X, H | | duck, headlights |
+| Tab | weapon wheel (hold) | weapon wheel |
+| C | look behind | look behind |
+| M | map | map |
+| Esc or P | pause | pause |
+| arrow keys | phone (up) and its menus; down, left and right are the HUD, the radio and the partner menu | the same |
+| Enter, Backspace | accept, back (phone and menus) | the same |
+| Z | HUD and objective | the same |
+
+A key you were holding when you got in or out counts again once you have let it go and pressed it again: W held
+while climbing in does not drive off by itself, and a held mouse button does not start to fire.
+
+The runtime reads from the game whether you are in a vehicle. Where it cannot (another version of the game), the
+keys stay the on-foot ones and **Caps Lock** is the switch: press it once you sit in a vehicle for the driving keys,
+and again, or F to get out, for the on-foot keys. Without it a vehicle still drives the old way: left mouse button
+accelerates, right mouse button brakes. Should the runtime get it wrong, `-More @{LEONIDA_PLAYER_VEHICLE_AT='off'}`
+stops it reading and leaves the switch to Caps Lock.
+
+Not bound, because it is not known yet which controller button does it in this game: V (camera), G (grenade), the
+number keys and the mouse wheel (weapons), aiming from a vehicle. A controller keeps working beside the keyboard at
+all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
+details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
 ### Picking a resolution
 
@@ -512,6 +596,14 @@ commits taken from elsewhere name the commit and its author.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[ReZOnGithub/VIctory-lap](https://github.com/ReZOnGithub/VIctory-lap)** (GPL-3.0-or-later): a list's
+  fronts found once at its close and joined lean (0ced255, 91ca3fd, 9ea4cac), a submission's own bytes
+  copied beside its recording (003e55a), and what the submitting thread waits for translated first
+  (ac97e48); the views of tables read in place left as brought up to date while the list's epoch stands
+  (1d52e85, `LEONIDA_ENTRY_ONCE`, on), and, off unless asked for, the per-thread caches of views and placed
+  textures' answers (242d0c6) and a list keeping its dynamic slots' resources once (1641cb6).
+- **[crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN)** (GPL-3.0): tables made afresh
+  known by what they hold (its wave 15 notes; written anew here, `LEONIDA_CONTENT_TABLES`, off).
 - **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

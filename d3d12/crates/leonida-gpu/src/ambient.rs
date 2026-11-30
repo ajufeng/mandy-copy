@@ -55,6 +55,10 @@ pub(crate) enum Role {
     /// diffuse light). Without rays they hold the miss colour - sky - on
     /// every glossy texel: white glitter on floors, lit windows and eyes.
     Reflect,
+    /// Filters the light of transparent surfaces and particles, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
+    /// it). See [`alpha`].
+    Alpha,
 }
 
 /// The program's part in this, by its name in the container.
@@ -68,6 +72,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflect)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else {
         None
     }
@@ -84,6 +90,38 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where `CS_UpdateHistory` keeps the reflections (R32_UINT of R9G9B9E5):
 /// the place lepotane/VIctory-leonida measured.
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a volume of R11G11B10; its direction goes to (1, 16)), as
+/// KyleS98/VIctory-Neo a6e85c6 measured.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+
+/// Where the fork read the depth of the resolve its prison scene runs
+/// (`CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, `34fb51b8a0312e82`):
+/// that program reads the second channel of the view at [`DEPTH`], the
+/// stencil plane, and tests the view here against 0 for the sky.
+pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
+
+/// Whether the resolve's depth is looked for at [`TRUE_DEPTH`] first
+/// (`LEONIDA_AMBIENT_TRUE_DEPTH=1`; off by default: [`DEPTH`] alone, as
+/// before). With it, a resolve whose view there is a depth plane of the
+/// image's size gives the passes that one; any other keeps [`DEPTH`].
+///
+/// Why: where [`DEPTH`] holds the stencil plane, the fork's passes read no
+/// depth (every point 1,000 m away: no shade in creases, every cell weighed
+/// alike). Here the view must be a depth plane (`draw.rs`, `is_depth_srv`):
+/// a view that names the stencil plane as such (plane 1, or a stencil
+/// format) gets no stand-in at all, and the log says "no stand-in for the
+/// indirect light: missing depth SRV" once; one that does not is read as the
+/// fork read it. Read off one program by the fork, not measured here, and
+/// the fork keeps it off while it is tried (it changes the picture: the
+/// creases' shade starts to act), so it is off here too.
+///
+/// From edsuuu/VI-BR-PORT 783b2e1 (edsuuu; `VICTORY_AMBIENT_TRUE_DEPTH`),
+/// GPL-3.0.
+pub(crate) fn true_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -219,9 +257,13 @@ fn most() -> f32 {
 /// misses' sky and stale history are what made eyes and posters glow.
 ///
 /// Off unless asked for since the renderer changed (cool_fox's, with DLSS
-/// in place of the title's upscaler): it has not been shown to do what it
-/// is for there, and `CS_UpdateHistory` is not known to be only the
-/// reflections' program on that renderer. (It was first taken for the
+/// in place of the title's upscaler): it had not been shown to do what it
+/// is for there. It had not run there at all: the title dispatches
+/// `CS_UpdateHistory` indirectly, and the guard followed direct dispatches
+/// only (`draw.rs` follows both since 2026-11-28). Running, with 0.5, the
+/// oily white sheen of wooden floors indoors and the white glow of eyes are
+/// gone in Jason's house, and the water and sky outdoors look the same
+/// (on and off by turns in one run, rf2-rab1/rab2): the launcher sets 0.5. (It was first taken for the
 /// cause of the posterized picture of some runs: run n2 with it was
 /// posterized and run n3 without it was not. Runs n4 and p1, without it,
 /// were posterized too: that fault comes and goes by the run, whatever
@@ -238,6 +280,64 @@ fn reflect_most() -> f32 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("LEONIDA_REFLECT_MOST") {
         return if !on { 0.0 } else if set > 0.0 { set } else { 0.5 };
+    }
+    set
+}
+
+/// The least diffuse light the estimate gives
+/// (`LEONIDA_AMBIENT_FLOOR=<level>`, with `LEONIDA_AMBIENT` a number; unset
+/// or 0: no floor), a warm fill shaded in creases as the constant stand-in
+/// is. The estimate follows the light the visible surfaces send out, which
+/// is direct light only: a room lit mostly by light that bounced (Jason's
+/// house, every interior away from its windows and lamps) gets almost none,
+/// walls and ceilings near black. `LEONIDA_AB=<s>,LEONIDA_AMBIENT_FLOOR`
+/// turns it on (the value asked, or 0.4) and off by turns.
+///
+/// From DoubleGhosty/cool_fox 98c3333 (`VICTORY_AMBIENT_FLOOR`, 0.4 in its
+/// launcher), GPL-3.0-or-later.
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_FLOOR").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if v > 0.0 {
+            tracing::info!(floor = v, "the stand-in's estimate is held at least at a fill (LEONIDA_AMBIENT_FLOOR)");
+        }
+        v
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_FLOOR") {
+        return if !on { 0.0 } else if set > 0.0 { set } else { 0.4 };
+    }
+    set
+}
+
+/// The most light transparent surfaces and particles get from around them,
+/// as a multiple of the light around (`LEONIDA_AMBIENT_ALPHA=<multiple>`;
+/// unset or 0: what the title has). `LEONIDA_AB=<s>,LEONIDA_AMBIENT_ALPHA`
+/// turns it on (the value asked, or 4) and off by turns.
+///
+/// The title keeps that light in a volume before the eye (32x16 cells, 64
+/// deep; a mean and a direction a cell) from rays of its own
+/// (`CS_GatherAlphaVBuffer`, `CS_ShadeAlpha`, then a variance and a spatial
+/// filter). Without the structures its rays find the sky from everywhere,
+/// and the dust in a room's air is lit as under the open sky: white specks
+/// all over the picture (Jason's house). Bounded right after the last
+/// program that writes it, by the pass that bounds the air's light; under
+/// the sky the light around is of the sky's order and the bound changes
+/// little.
+///
+/// From KyleS98/VIctory-Neo a6e85c6 (`VICTORY_AMBIENT_ALPHA`, specks gone at
+/// 1 and at 4 in the story's first house), GPL-3.0-or-later.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_ALPHA").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_AMBIENT_ALPHA") {
+        return if !on { 0.0 } else if set > 0.0 { set } else { 4.0 };
     }
     set
 }
@@ -260,9 +360,9 @@ fn shade() -> [f32; 2] {
 const SOURCE: &str = r#"
 #if defined(PLACE) || defined(GATHER) || defined(RAISE)
 #define RESOLVE_DEPTH
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t0))"
 #else
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #endif
 #define CX 64
 #define CY 36
@@ -273,7 +373,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float unused;
-    float jump; float fresh; float dt;
+    float jump; float fresh; float dt; float lowest;
 };
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are.
@@ -388,6 +488,12 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    // A cell that holds no number (NaN) or an infinity (its exponent bits all set) is added up
+    // along every view ray through it, and the upscaler shows a NaN as black (a black sun, black
+    // or white patches). No comparison with a NaN holds, so the cap below let it through: such a
+    // cell is no light. After voidopcode/vilocity bf68945 (GPL-3.0), whose volume also carries
+    // what the air lets through; this one is colour alone.
+    if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) { scattered[at] = float3(0.0, 0.0, 0.0); return; }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -487,6 +593,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    // At least the floor (`LEONIDA_AMBIENT_FLOOR`), shaded in creases as the rest.
+    found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     // Ported from cocainebunnylaboratories/cblvictoryvi 1bf62e1 (after Belobug/VIctory-Belobug-AMD 81ebb7bd, GPL-3.0).
@@ -622,11 +731,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
         return false;
     }
     // The first two of each role (one count for all hid the later roles).
-    static SAID: Mutex<[u8; 4]> = Mutex::new([0; 4]);
+    static SAID: Mutex<[u8; 5]> = Mutex::new([0; 5]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         let n = &mut said[role as usize];
@@ -639,7 +751,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -648,11 +760,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let settle = settle();
     words[8] = follow(role, settle).to_bits();
     words[9] = most().to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = reflect_most().to_bits();
     words[12] = settle.map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle.map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    if role == Role::Resolve {
+        words[15] = floor().to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -662,7 +777,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // The depth is bound only where it is read: a table nobody sets is
         // undefined on some drivers.
         l.SetComputeRootSignature(if views.depth.is_some() { &pass.resolve_root } else { &pass.root });
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
         l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
@@ -680,7 +795,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
@@ -714,6 +831,8 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_UpdateHistory_1234"), Some(Role::Reflect));
+        assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

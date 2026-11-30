@@ -258,6 +258,7 @@ class RuntimePackagingTest(unittest.TestCase):
         make_game.runtime(self.game, self.out, {"expected_exe": image}, self.build, work=work)
         launcher = os.path.join(self.out, "gta6rt.sh")
         env = dict(os.environ, WINE=sys.executable)
+        env.pop("LEONIDA_CX_BOTTLE", None)
         env.pop("LEONIDA_D3D12", None)
         env.pop("LEONIDA_SHADERS", None)
         missing = subprocess.run([launcher, "--run"], cwd=self.root, env=env, capture_output=True, text=True)
@@ -278,6 +279,15 @@ class RuntimePackagingTest(unittest.TestCase):
         result = subprocess.check_output([launcher, "--run", "other.exe", "--", "two words"], cwd=self.root, env=env)
         self.assertEqual(json.loads(result)[:2], [real(self.root), ["--run", "other.exe", "--", "two words"]])
 
+        # A relative WINE names a file from the caller's folder, although the packaged modes start in the game's.
+        proton = os.path.join(self.root, "Proton 9.0", "files", "bin")
+        os.makedirs(proton)
+        os.symlink(sys.executable, os.path.join(proton, "wine"))
+        relative = dict(env, WINE=os.path.join("Proton 9.0", "files", "bin", "wine"))
+        result = subprocess.check_output([launcher, "--dry-run"], cwd=self.root, env=relative)
+        self.assertEqual(json.loads(result)[:2], [real(self.game), ["--dry-run", "./" + image, "--overlay",
+                                                                   "Z:" + real(self.out) + "/overlay"]])
+
         work = os.path.join(self.out, "Shader cache '$HOME'")
         make_game.runtime(self.game, self.out, {"expected_exe": image}, self.build, work=work)
         moved = self.out + " moved"
@@ -285,6 +295,49 @@ class RuntimePackagingTest(unittest.TestCase):
         env.pop("LEONIDA_SHADERS")
         result = subprocess.check_output([os.path.join(moved, "gta6rt.sh"), "--dry-run"], cwd=self.root, env=env)
         self.assertEqual(json.loads(result)[2], "Z:" + real(moved) + "/Shader cache '$HOME'/shaders/spirv")
+
+    @unittest.skipIf(os.name == "nt", "executes the generated POSIX launcher")
+    def test_crossover_launches_in_the_selected_bottle(self):
+        image = "Player's test.exe"
+        out = os.path.join(self.root, "CrossOver port")
+        self.write_artifact("gta6rt_tls_host.dll", b"")
+        make_game.runtime(self.game, out, {"expected_exe": image}, self.build)
+        with open(os.path.join(self.game, image), "wb"):
+            pass
+        fake_wine = os.path.join(self.root, "CrossOver Wine")
+        with open(fake_wine, "w", encoding="utf-8", newline="\n") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$ROSETTA_ADVERTISE_AVX" "$LEONIDA_D3D12" "$@"\n')
+        os.chmod(fake_wine, 0o755)
+        launcher = os.path.join(out, "gta6rt.sh")
+        env = dict(os.environ, WINE="./CrossOver Wine", LEONIDA_CX_BOTTLE="Test bottle")
+        env.pop("ROSETTA_ADVERTISE_AVX", None)
+        env.pop("LEONIDA_D3D12", None)
+        real_out = os.path.realpath(out)
+        common = ["--bottle", "Test bottle", "--cx-app", "Z:" + (real_out + "/gta6rt.exe").replace("/", "\\")]
+
+        result = subprocess.check_output([launcher, "--dry-run"], cwd=self.root, env=env, text=True)
+        self.assertEqual(result.splitlines(), [
+            "1", "vulkan", *common, "--workdir", os.path.realpath(self.game), "--no-gui", "--",
+            "--dry-run", "./" + image, "--overlay", "Z:" + real_out + "/overlay",
+        ])
+        env["ROSETTA_ADVERTISE_AVX"] = "0"
+        result = subprocess.check_output(
+            [launcher, "--run", "other.exe", "--", "two words"], cwd=self.root, env=env, text=True,
+        )
+        self.assertEqual(result.splitlines(), [
+            "0", "", *common, "--workdir", os.path.realpath(self.root), "--no-gui", "--",
+            "--run", "other.exe", "--", "two words",
+        ])
+
+    @unittest.skipIf(os.name == "nt", "executes the generated POSIX launcher")
+    def test_crossover_reports_missing_wine(self):
+        self.write_artifact("gta6rt_tls_host.dll", b"")
+        make_game.runtime(self.game, self.out, {"expected_exe": "game.exe"}, self.build)
+        env = dict(os.environ, WINE=os.path.join(self.root, "missing wine"), LEONIDA_CX_BOTTLE="Test bottle")
+        result = subprocess.run([os.path.join(self.out, "gta6rt.sh"), "--help"], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("CrossOver Wine not found", result.stderr)
 
     def test_runtime_records_shader_work_directory(self):
         self.write_artifact("gta6rt_tls_host.dll", b"TLS host")
@@ -457,9 +510,23 @@ class RuntimeBuildPackagingTest(unittest.TestCase):
                     mock.patch.object(make_game, "ROOT", root), \
                     mock.patch.object(make_game, "run") as run, mock.patch.object(make_game, "log"):
                 make_game.runtime(root, os.path.join(root, "out"), {"expected_exe": "game.exe"}, jobs=1)
-            command = run.call_args.args[0]
-            self.assertEqual(command[command.index("-File") + 1:],
-                             [os.path.join(root, "scripts", "build_runtime.ps1"), "-Jobs", "1"])
+                default = run.call_args.args[0]
+                make_game.runtime(root, os.path.join(root, "out"), {"expected_exe": "game.exe"}, jobs=1, sdl3=False)
+                without = run.call_args.args[0]
+            # INPUT-OUT-OF-THE-BOX: without -FetchSdl3 (and no installed SDL3) the GameInput shim is not built, and
+            # no controller, keyboard or mouse reaches the title.
+            script = os.path.join(root, "scripts", "build_runtime.ps1")
+            self.assertEqual(default[default.index("-File") + 1:], [script, "-Jobs", "1", "-FetchSdl3"])
+            self.assertEqual(without[without.index("-File") + 1:], [script, "-Jobs", "1"])
+
+    def test_no_sdl3_reaches_the_runtime_stage(self):
+        seen = {}
+        with mock.patch.object(make_game, "runtime", lambda *a, **k: seen.update(k)), \
+                mock.patch.object(make_game, "StageBoard"):
+            make_game.run_build_stages(["runtime"], game="g", work="w", out="o", v={}, wav=False, jobs=1,
+                                       runtime_build=None, emulate=False, keep_emulated=False, fallbacks=(),
+                                       overlap=False, sdl3=False)
+        self.assertIs(seen.get("sdl3"), False)
 
     def test_off_windows_copies_the_build_and_writes_a_wine_launcher(self):
         with tempfile.TemporaryDirectory() as root:

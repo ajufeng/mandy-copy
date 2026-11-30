@@ -159,6 +159,9 @@ fork's constant.
 | `LEONIDA_AMBIENT=constant:<level>` | the same light everywhere |
 | `LEONIDA_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `LEONIDA_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
+| `LEONIDA_AMBIENT_TRUE_DEPTH=1` | the resolve's depth is looked for at table offset 688 first (off: 464 alone). edsuuu/VI-BR-PORT 783b2e1 read off `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (`34fb51b8a0312e82`) that 464 is its stencil plane and 688 its depth. Not tried in the game |
+| (always) | where the view at 464 is the stencil plane, the depth plane of the same texture that the same dispatch reads elsewhere is taken (TaynanGT's 292adb5a8 in Fayberr/Victory-United). Before it, every run of 2026-11-27 07:27 on logged "missing depth SRV" for the resolve and never ran its stand-in: rooms lit by bounced light (Jason's house, every interior away from windows and lamps) kept the title's ray-less black |
+| `LEONIDA_AMBIENT_FLOOR=<level>` | the estimate is at least that warm fill, shaded in creases (unset or 0: no floor). DoubleGhosty/cool_fox 98c3333 (`VICTORY_AMBIENT_FLOOR`, 0.4) |
 
 It is off while the builder runs.
 

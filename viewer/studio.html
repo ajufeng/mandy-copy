@@ -564,6 +564,7 @@ function applyTranslations() {
 
 let allModels = [];
 let selectedModel = null;
+let shownModel = null;
 const modelPages = new Map();
 let allTextures = [];
 let activeCategory = 'ALL';
@@ -734,6 +735,7 @@ function disposeModel(root) {
 
 function loadModel(url, name, category, size) {
   const loadId = ++modelLoadId;
+  const requested = selectedModel;
   const bar = document.getElementById('loading-bar');
   bar.style.transform = 'scaleX(0.4)';
 
@@ -741,13 +743,16 @@ function loadModel(url, name, category, size) {
   loader.load(url, (gltf) => {
     if (loadId !== modelLoadId) return;
     bar.style.transform = 'scaleX(1)';
-    setTimeout(() => { bar.style.transform = 'scaleX(0)'; }, 250);
+    setTimeout(() => {
+      if (loadId === modelLoadId) bar.style.transform = 'scaleX(0)';
+    }, 250);
 
     if (currentMesh) {
       scene.remove(currentMesh);
       disposeModel(currentMesh);
     }
     currentMesh = gltf.scene;
+    shownModel = requested;
     scene.add(currentMesh);
 
     let verts = 0;
@@ -781,12 +786,20 @@ function loadModel(url, name, category, size) {
     camera.position.set(maxDim * 1.5, maxDim * 1.2, maxDim * 1.8);
     controls.target.set(0, 0, 0);
     controls.update();
+    controls.saveState();
   }, undefined, (err) => {
     if (loadId !== modelLoadId) return;
     bar.style.transform = 'scaleX(0)';
     console.error('Error loading model:', err);
+    // The viewport and the statistics still show the previous model (or none), so the list goes back to it.
+    selectModel(shownModel);
     alert('Не удалось загрузить 3D модель: ' + name);
   });
+}
+
+function selectModel(model) {
+  selectedModel = model;
+  document.querySelectorAll('.model-item').forEach(el => el.classList.toggle('active', el.model === model));
 }
 
 async function loadModels() {
@@ -897,6 +910,7 @@ function renderAccordionList() {
       pageRows.replaceChildren(...list.slice(start, end).map(m => {
         const item = document.createElement('div');
         item.className = 'model-item';
+        item.model = m;
         if (m === selectedModel) item.classList.add('active');
         item.innerHTML = `
           <div class="m-name">${escapeHtml(m.name)}</div>
@@ -906,9 +920,7 @@ function renderAccordionList() {
           </div>
         `;
         item.onclick = () => {
-          document.querySelectorAll('.model-item').forEach(el => el.classList.remove('active'));
-          selectedModel = m;
-          item.classList.add('active');
+          selectModel(m);
           loadModel(m.url, m.name, m.category, m.size);
         };
         return item;
@@ -1100,6 +1112,24 @@ async function openModal(texture) {
         updatePreview();
       };
       label.appendChild(input);
+      controls.appendChild(label);
+    }
+    if (info.faces && info.faces.length) {
+      const label = document.createElement('label');
+      label.textContent = currentLang === 'ru' ? 'Грань ' : 'Face ';
+      const select = document.createElement('select');
+      for (const face of info.faces) {
+        const option = document.createElement('option');
+        option.value = face;
+        option.textContent = (face[0] === 'p' ? '+' : '−') + face[1].toUpperCase();
+        select.appendChild(option);
+      }
+      indices.face = info.faces[0];
+      select.onchange = () => {
+        indices.face = select.value;
+        updatePreview();
+      };
+      label.appendChild(select);
       controls.appendChild(label);
     }
     if (['R16_FLOAT', 'RGBA16_FLOAT'].includes(info.format)) {

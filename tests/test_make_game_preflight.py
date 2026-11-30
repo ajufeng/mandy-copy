@@ -7,6 +7,7 @@ Tests use synthetic manifests, mock environments, and isolated temporary directo
 fast, and contain zero game data.
 """
 from collections import namedtuple
+import ctypes
 import functools
 import io
 import json
@@ -815,7 +816,7 @@ class PreflightPrerequisiteTest(PreflightTestBase):
             with mock.patch.object(make_game, "ROOT", tmp), \
                  mock.patch("shutil.which", return_value=None):
                 self.assert_fails(make_game.ensure_submodule,
-                                  match="git clone --recursive https://github.com/ubiquitarianism/leonida")
+                                  match="git clone --recursive https://github.com/ProjectLeonida/mandy")
 
     def test_ensure_submodule_zip_with_git_does_not_say_install_git(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -824,7 +825,7 @@ class PreflightPrerequisiteTest(PreflightTestBase):
                  mock.patch("shutil.which", return_value="/usr/bin/git"), \
                  mock.patch("subprocess.run", return_value=not_a_repo):
                 err = self.assert_fails(make_game.ensure_submodule,
-                                        match="git clone --recursive https://github.com/ubiquitarianism/leonida")
+                                        match="git clone --recursive https://github.com/ProjectLeonida/mandy")
                 self.assertNotIn("Install Git", err)
 
     def test_ensure_submodule_names_the_clone_command_the_readme_gives(self):
@@ -904,10 +905,55 @@ class GameDiscoveryTest(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(folders, [])
             return
-        self.assertEqual(len(folders), len(make_game.KNOWN_FOLDERS))
+        # Without KF_FLAG_DONT_VERIFY the shell reports a known folder only where it exists, so the result is exactly
+        # the unverified paths that are directories: a missing or unreachable folder drops out, and an empty result
+        # passes only on a machine where none of the three exists.
+        self.assertEqual(folders, [path for path in self.unverified_known_folders() if os.path.isdir(path)])
         for folder in folders:
             self.assertTrue(os.path.isabs(folder), folder)
         self.assertEqual(make_game.known_folders(), folders)   # the shell's buffers are freed, calls repeat cleanly
+
+    @staticmethod
+    def unverified_known_folders():
+        """Each of make_game.KNOWN_FOLDERS as SHGetKnownFolderPath reports it with KF_FLAG_DONT_VERIFY (0x4000):
+        the configured path, whether or not the folder is there."""
+        import uuid
+        from ctypes import wintypes
+        shell32, ole32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
+        get = shell32.SHGetKnownFolderPath
+        get.argtypes = [ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+        get.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        paths = []
+        for folder in make_game.KNOWN_FOLDERS:
+            path = ctypes.c_void_p()
+            try:
+                if get(uuid.UUID(folder).bytes_le, 0x4000, None, ctypes.byref(path)) == 0 and path.value:
+                    paths.append(ctypes.wstring_at(path.value))
+            finally:
+                ole32.CoTaskMemFree(path)
+        return paths
+
+    def test_known_folders_keeps_available_paths_when_a_lookup_fails(self):
+        expected = [r"C:\Redirected\Downloads", r"C:\Redirected\Documents"]
+        first, last = [ctypes.create_unicode_buffer(path) for path in expected]
+        addresses = [ctypes.addressof(first), None, ctypes.addressof(last)]
+        results = iter(addresses)
+
+        def get_path(_folder, _flags, _token, path):
+            address = next(results)
+            if address is None:
+                return -1
+            ctypes.cast(path, ctypes.POINTER(ctypes.c_void_p)).contents.value = address
+            return 0
+
+        shell32, ole32 = mock.Mock(), mock.Mock()
+        shell32.SHGetKnownFolderPath.side_effect = get_path
+        libraries = {"shell32": shell32, "ole32": ole32}
+        with mock.patch.object(ctypes, "WinDLL", side_effect=libraries.__getitem__, create=True), \
+             mock.patch.object(os, "name", "nt"):
+            self.assertEqual(make_game.known_folders(), expected)
+        self.assertEqual([call.args[0].value for call in ole32.CoTaskMemFree.call_args_list], addresses)
 
     def test_find_searches_below_rejected_folder_with_config(self):
         outer = os.path.join(self.desktop, "Backup")

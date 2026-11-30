@@ -4,6 +4,7 @@ python -I tests/test_make_game_translate_cleanup.py
 """
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,103 @@ class TranslateCleanupTests(unittest.TestCase):
         self.assertTrue(stubborn.terminated)
         self.assertTrue(stubborn.killed)
         self.assertIsNotNone(stubborn.poll())
+
+
+    def test_translate_abort_cleans_stale_spirv_temps_and_keeps_valid_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm = os.path.join(tmp, "disasm")
+            spirv = os.path.join(tmp, "spirv")
+            os.makedirs(disasm)
+            os.makedirs(spirv)
+            stale = os.path.join(spirv, ".spirv-leftover.tmp")
+            keep_spv = os.path.join(spirv, "cs_ok.spv")
+            keep_part = os.path.join(spirv, "index.part0.json")
+            for p, data in ((stale, b"tmp"), (keep_spv, b"spv"), (keep_part, b"{}")):
+                with open(p, "wb") as f:
+                    f.write(data)
+
+            p1 = FakeProc(running=True, poll_side_effect=KeyboardInterrupt)
+            with (
+                patch("make_game.log"),
+                patch("make_game.subprocess.Popen", return_value=p1),
+                patch("make_game.py"),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    make_game.translate(disasm, spirv, jobs=2)
+
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.isfile(keep_spv))
+
+
+class Rdna2SpirvToolCleanupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tools_dir = os.path.join(ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import rdna2spirv
+        cls.rdna2spirv = rdna2spirv
+
+    def test_assemble_spirv_removes_tmp_when_tool_interrupted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sa = os.path.join(tmp, "s.spvasm")
+            sv = os.path.join(tmp, "s.spv")
+            with open(sa, "w", encoding="utf-8") as f:
+                f.write("; dummy\n")
+
+            with patch.object(self.rdna2spirv, "_run_spirv_tool", side_effect=SystemExit(143)):
+                with self.assertRaises(SystemExit):
+                    self.rdna2spirv.assemble_spirv(sa, sv)
+
+            leftovers = [n for n in os.listdir(tmp) if n.startswith(".spirv-") and n.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+            self.assertFalse(os.path.exists(sv))
+
+    def test_merge_cleans_stale_spirv_temps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm = os.path.join(tmp, "disasm")
+            spirv = os.path.join(tmp, "spirv")
+            os.makedirs(disasm)
+            os.makedirs(spirv)
+            with open(os.path.join(spirv, "index.part0.json"), "w", encoding="utf-8") as f:
+                f.write('{"cs_ok": {"stage": "cs"}}')
+            with open(os.path.join(spirv, "shard0.json"), "w", encoding="utf-8") as f:
+                f.write('{"index": 0, "count": 1}')
+            stale = os.path.join(spirv, ".spirv-stale.tmp")
+            with open(stale, "wb") as f:
+                f.write(b"junk")
+
+            with patch.object(sys, "argv", ["rdna2spirv.py", disasm, "--out", spirv, "--merge"]):
+                rc = self.rdna2spirv.main()
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.isfile(os.path.join(spirv, "index.json")))
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM"), "SIGTERM not available on this platform")
+    def test_main_registers_sigterm_handler_that_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm = os.path.join(tmp, "disasm")
+            spirv = os.path.join(tmp, "spirv")
+            os.makedirs(disasm)
+            os.makedirs(spirv)
+            with open(os.path.join(spirv, "index.part0.json"), "w", encoding="utf-8") as f:
+                f.write('{"cs_ok": {"stage": "cs"}}')
+            with open(os.path.join(spirv, "shard0.json"), "w", encoding="utf-8") as f:
+                f.write('{"index": 0, "count": 1}')
+
+            orig_handler = signal.getsignal(signal.SIGTERM)
+            try:
+                with patch.object(sys, "argv", ["rdna2spirv.py", disasm, "--out", spirv, "--merge"]):
+                    rc = self.rdna2spirv.main()
+                self.assertEqual(rc, 0)
+                installed = signal.getsignal(signal.SIGTERM)
+                self.assertIsNot(installed, orig_handler)
+                with self.assertRaises(SystemExit) as ctx:
+                    installed(signal.SIGTERM, None)
+                self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+            finally:
+                signal.signal(signal.SIGTERM, orig_handler)
 
 
 if __name__ == "__main__":

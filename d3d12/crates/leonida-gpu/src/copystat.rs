@@ -751,13 +751,22 @@ fn log_memory() {
     if let Some(h) = crate::host::host() {
         h.log_video_memory("with the memory line");
     }
+    // What the device itself holds of it, counted where it is made and
+    // where the device lets it go (`crate::census`): beside the system's
+    // numbers above and the owners' below.
+    crate::census::log();
     // What else holds memory: the map, on a thread of its own, with every
-    // sixth line; and what the shader table and the pipeline library keep.
+    // sixth line (and with it what the view heap's slots keep alive, which
+    // asks every slot); and what the shader table and the pipeline library
+    // keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if memory_map() && LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
+    if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("leonida-memory-map".into()).spawn(|| {
-            log_memory_map();
+            if memory_map() {
+                log_memory_map();
+            }
+            crate::census::log_slots();
             WALKING.store(false, Relaxed);
         });
         if walk.is_err() {
@@ -801,7 +810,12 @@ fn log_memory() {
     );
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        tracing::info!(
+            "memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
+             small buffers (LEONIDA_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared \
+             buffers ({shared_held} MB held)"
+        );
     }
     // Textures the card had no room for are asked for again instead of
     // staying without a host copy for the run.
@@ -1185,6 +1199,9 @@ pub(crate) fn log(frames: f64) {
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
+    if let Some(line) = crate::host::send_beside_line() {
+        tracing::info!("{line}");
+    }
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
@@ -1275,6 +1292,9 @@ pub(crate) fn log(frames: f64) {
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames as f64)
     );
+    if let Some(line) = crate::host::fronts_line() {
+        tracing::info!("{line}");
+    }
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1396,7 +1416,12 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // (`LEONIDA_GPU_TIMING_KINDS=<n>`: so many of the heaviest are listed instead of forty.)
+    static LISTED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let listed = *LISTED.get_or_init(|| {
+        std::env::var("LEONIDA_GPU_TIMING_KINDS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(40)
+    });
+    for (what, (n, us, longest)) in by.into_iter().take(listed) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,

@@ -222,6 +222,22 @@ pub(crate) fn recording(n: u64) -> bool {
     ON.load(Relaxed)
 }
 
+/// Leonida: while every presented frame is saved ([`recording`]), the time each was presented: a line
+/// "<frame> <microseconds since 1970>" in `frames-times.txt` of the capture folder. With the log's line for a
+/// scripted key ("scripted keys from the file changed") it gives the time from a key to the first frame that
+/// shows it (the series tools' `latency.py`).
+pub(crate) fn note_present(n: u64) {
+    if !recording(n) {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(folder.join("frames-times.txt")) {
+        let _ = writeln!(file, "{n} {us}");
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
@@ -365,6 +381,7 @@ fn read_back_of(
             )
             .ok()?;
         let buffer = buffer?;
+        crate::census::made(&buffer, "read-back buffers of captures");
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -435,9 +452,32 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("LEONIDA_DUMP_TARGETS"))
 }
 
+/// The sizes of the targets saved (`LEONIDA_DUMP_SIZE=<w>x<h>[,<w>x<h>..]`; unset: every size): a frame
+/// renders some 380 targets, 61 of them at the screen's size, and saving all of them took 11 s a frame, so a
+/// run of frames around a fault lasting one frame could not be caught while the camera moved.
+fn dump_sizes() -> &'static [(u64, u32)] {
+    static SIZES: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    SIZES.get_or_init(|| {
+        std::env::var("LEONIDA_DUMP_SIZE")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| {
+                let (w, h) = s.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+            })
+            .collect()
+    })
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+        return;
+    }
+    let sizes = dump_sizes();
+    if !sizes.is_empty()
+        && !crate::resource::texture_kind(resource).is_some_and(|(w, h, _)| sizes.contains(&(w, h)))
+    {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1032,6 +1072,7 @@ pub(crate) fn probe(
             )
             .ok()?;
         let buffer = buffer?;
+        crate::census::made(&buffer, "read-back buffers of captures");
         for i in 0..GRID * GRID {
             let (x, y) = (
                 (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),
