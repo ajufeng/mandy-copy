@@ -104,6 +104,24 @@ const fn make_diag_unimpl_table<T: ComClass>() -> [VtableSlot; MAX_DIAG_VTABLE_S
 
 impl<const N: usize> VtableBuilder<N> {
     /// Starts a new vtable filled with per-slot [`unimplemented_vtable_slot`] thunks and standard
+    /// `IUnknown` slots 0–2 (without `ID3D12Object` slots 3–6) for COM interfaces inheriting
+    /// directly from `IUnknown` (e.g. `ID3DBlob`, `ID3D12StateObjectProperties`).
+    pub const fn new_iunknown<T: ComClass>() -> Self {
+        assert!(N <= MAX_DIAG_VTABLE_SLOTS);
+        let full = make_diag_unimpl_table::<T>();
+        let mut slots = [full[0]; N];
+        let mut i = 0;
+        while i < N {
+            slots[i] = full[i];
+            i += 1;
+        }
+        slots[0] = com_query_interface::<RawVtable<N>, T> as VtableSlot;
+        slots[1] = com_add_ref::<RawVtable<N>, T> as VtableSlot;
+        slots[2] = com_release::<RawVtable<N>, T> as VtableSlot;
+        Self { slots }
+    }
+
+    /// Starts a new vtable filled with per-slot [`unimplemented_vtable_slot`] thunks and standard
     /// `IUnknown` / `ID3D12Object` slots 0–6 for `ComObject<RawVtable<N>, T>`.
     pub const fn new_d3d12_object<T: ComClass>() -> Self {
         assert!(N <= MAX_DIAG_VTABLE_SLOTS);
@@ -213,9 +231,43 @@ pub mod device_slots {
     pub const WAIT_FRAME_EVENT_X: usize = 80;
     pub const GET_FRAME_STATISTICS_X: usize = 81;
     pub const CREATE_PIPELINE_STATE_STREAM: usize = 86;
+    pub const CREATE_STATE_OBJECT: usize = 101;
     pub const GET_RESOURCE_ALLOCATION_INFO_2: usize = 108;
     pub const CREATE_COMMITTED_RESOURCE_3: usize = 127;
+    pub const DEVICE_QUERY_X: usize = 132;
     pub const CREATE_PLACED_RESOURCE_AT_ADDRESS_X: usize = 133;
+}
+
+/// `ID3D12PipelineState` console slot indices (`docs/d3d12_command_objects.md:554-572`).
+pub mod pso_slots {
+    pub const TABLE_LEN: usize = 16;
+    pub const GET_DEVICE: usize = 7;
+    pub const GET_CACHED_BLOB: usize = 8;
+    /// Console compute scratch-size blob query returning a 4-byte zero `ID3DBlob`.
+    pub const GET_COMPUTE_SCRATCH_BLOB_X: usize = 11;
+}
+
+/// `ID3D12StateObject` slot indices.
+pub mod state_object_slots {
+    pub const TABLE_LEN: usize = 12;
+    pub const GET_DEVICE: usize = 7;
+}
+
+/// `ID3D12StateObjectProperties` slot indices (inherits directly from `IUnknown`,
+/// matching `ID3D12StateObjectPropertiesVtbl`: GetPipelineStackSize = 5, SetPipelineStackSize = 6).
+pub mod state_object_props_slots {
+    pub const TABLE_LEN: usize = 8;
+    pub const GET_SHADER_IDENTIFIER: usize = 3;
+    pub const GET_SHADER_STACK_SIZE: usize = 4;
+    pub const GET_PIPELINE_STACK_SIZE: usize = 5;
+    pub const SET_PIPELINE_STACK_SIZE: usize = 6;
+}
+
+/// `ID3DBlob` / `ID3D10Blob` slot indices (inherits directly from `IUnknown`).
+pub mod blob_slots {
+    pub const TABLE_LEN: usize = 8;
+    pub const GET_BUFFER_POINTER: usize = 3;
+    pub const GET_BUFFER_SIZE: usize = 4;
 }
 
 /// `ID3D12Fence` / `ID3D12Fence1` + Console Slot 12 indices.

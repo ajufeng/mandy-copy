@@ -39,8 +39,9 @@ pub mod types;
 pub mod xbox_types;
 
 pub use abi::{
-    ConsoleAbiEra, VtableBuilder, allocator_slots, device_slots, fence_slots, heap_mem_slots,
-    heap_slots, list_slots, queue_slots, resource_slots, vtable_fn,
+    ConsoleAbiEra, VtableBuilder, allocator_slots, blob_slots, device_slots, fence_slots,
+    heap_mem_slots, heap_slots, list_slots, pso_slots, queue_slots, resource_slots,
+    state_object_props_slots, state_object_slots, vtable_fn,
 };
 pub use bvh_builder::{
     BuildRaytracingAccelerationStructure, BuildRaytracingAccelerationStructureBatched2X,
@@ -71,17 +72,21 @@ pub use hooks::{
 };
 pub use fence::{FENCE_VTABLE, FenceVtable, FenceWaitHub, FenceXInner, FenceXObject};
 pub use list::{
-    ConsoleListInlineHeader, LIST_VTABLE_NEWER, LIST_VTABLE_OLDER, ListVtable, ListXInner,
-    ListXObject, ROOT_PARAM_STRIDE_DWORDS, list_vtable_for_era,
+    ConsoleListInlineHeader, DISPATCH_X_FLAG_THREAD_DIMENSIONS, LIST_VTABLE_NEWER,
+    LIST_VTABLE_OLDER, ListVtable, ListXInner, ListXObject, ROOT_PARAM_STRIDE_DWORDS,
+    list_vtable_for_era,
 };
 pub use objects::{
-    ALLOCATOR_VTABLE, AllocatorVtable, AllocatorXInner, AllocatorXObject, CMD_SIG_VTABLE,
-    CmdSigVtable, CmdSigXInner, CmdSigXObject, DEFAULT_UPLOAD_SLAB_BYTES, HEAP_MEM_VTABLE,
-    HEAP_VTABLE, HeapMemVtable, HeapMemXInner, HeapMemXObject, HeapVtable, HeapXInner, HeapXObject,
-    OwnedAlignedBuffer, PSO_VTABLE, PsoVtable, PsoXInner, PsoXObject, QUERY_HEAP_VTABLE,
-    QueryHeapVtable, QueryHeapXInner, QueryHeapXObject, RESOURCE_VTABLE, ROOT_SIG_VTABLE,
-    ResourceVtable, ResourceXInner, ResourceXObject, RootSigVtable, RootSigXInner, RootSigXObject,
-    UploadSlabPool, descriptor_increment_size,
+    ALLOCATOR_VTABLE, AllocatorVtable, AllocatorXInner, AllocatorXObject, BLOB_VTABLE, BlobVtable,
+    CMD_SIG_VTABLE, CmdSigVtable, CmdSigXInner, CmdSigXObject, D3dBlobXInner, D3dBlobXObject,
+    DEFAULT_UPLOAD_SLAB_BYTES, HEAP_MEM_VTABLE, HEAP_VTABLE, HeapMemVtable, HeapMemXInner,
+    HeapMemXObject, HeapVtable, HeapXInner, HeapXObject, OwnedAlignedBuffer, PSO_VTABLE, PsoVtable,
+    PsoXInner, PsoXObject, QUERY_HEAP_VTABLE, QueryHeapVtable, QueryHeapXInner, QueryHeapXObject,
+    RESOURCE_VTABLE, ROOT_SIG_VTABLE, ResourceVtable, ResourceXInner, ResourceXObject,
+    RootSigVtable, RootSigXInner, RootSigXObject, STATE_OBJECT_PROPS_VTABLE, STATE_OBJECT_VTABLE,
+    StateObjectPropertiesXInner, StateObjectPropertiesXObject, StateObjectPropsVtable,
+    StateObjectShared, StateObjectVtable, StateObjectXInner, StateObjectXObject, UploadSlabPool,
+    create_d3d_blob, descriptor_increment_size,
 };
 pub use queue::{
     QUEUE_VTABLE_NEWER, QUEUE_VTABLE_OLDER, QueueVtable, QueueXInner, QueueXObject,

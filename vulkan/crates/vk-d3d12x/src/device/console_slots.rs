@@ -2,13 +2,17 @@
 //! - Slot 26: `GetCustomHeapProperties` (C-ABI `sret` vs MSVC COM `sret`)
 //! - Slot 70: `CreatePlacedShaderResourceViewX` (placed memory SRV without an `ID3D12Resource`)
 //! - Slot 71: `CreatePlacedUnorderedAccessViewX` (placed memory UAV without an `ID3D12Resource`)
+//! - Slot 101: `CreateStateObject` (`ID3D12StateObject` + `ID3D12StateObjectProperties`)
 //! - Slot 108: `GetResourceAllocationInfo2` (C-ABI `sret` vs MSVC COM `sret`, 56-byte Xbox
 //!   `D3D12_RESOURCE_DESC` input stride, optional per-resource `D3D12_RESOURCE_ALLOCATION_INFO1`)
+//! - Slot 132: single-argument console device query
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use vk_textures::Gfx10ImageType;
 
+use crate::com::{ComObject, hand_out_com};
 use crate::d3d12_trace;
 use crate::device::descriptor_enc::{encode_tsharp, encode_vsharp};
 use crate::device::descriptors::commit_descriptor_write;
@@ -16,9 +20,11 @@ use crate::device::resource_layout::compute_single_allocation;
 use crate::device::{DeviceXObject, is_live_device_ptr};
 use crate::ffi::{checked_ref, checked_slice, checked_write, ffi_guard};
 use crate::hooks::DescriptorUpdate;
+use crate::objects::state_object::{STATE_OBJECT_VTABLE, StateObjectShared, StateObjectXInner};
 use crate::types::{
     D3d12CpuDescriptorHandle, D3d12HeapProperties, D3d12ResourceAllocationInfo, D3d12ResourceDesc,
-    D3d12ShaderResourceViewDesc, D3d12UnorderedAccessViewDesc,
+    D3d12ShaderResourceViewDesc, D3d12StateObjectDesc, D3d12UnorderedAccessViewDesc, E_FAIL,
+    E_INVALIDARG, Guid, HResult, S_OK,
 };
 
 /// `D3D12_RESOURCE_ALLOCATION_INFO1` (24 bytes).
@@ -429,5 +435,75 @@ pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info_2(
         // SAFETY: `checked_write` validates non-null and alignment.
         unsafe { checked_write(out, summary) };
         out
+    })
+}
+
+/// Slot 101: `CreateStateObject(p_desc, riid, ppv_out)` (`docs/d3d12_xs_surface.md:474,493-499`).
+///
+/// Validates `D3D12_STATE_OBJECT_DESC` (`state_object_type` in `{0=Collection,
+/// 3=RaytracingPipeline, 4=Executable}` and readable `p_subobjects` when `num_subobjects > 0`) and
+/// returns a clean-room `ID3D12StateObject` COM object supporting `ID3D12StateObjectProperties`.
+pub(crate) unsafe extern "win64" fn dev_create_state_object(
+    this: *mut DeviceXObject,
+    p_desc: *const D3d12StateObjectDesc,
+    riid: *const Guid,
+    ppv_out: *mut *mut c_void,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
+        // SAFETY: Validated for non-null and alignment.
+        let (Some(dev), Some(&desc)) =
+            (unsafe { checked_ref(this) }, unsafe { checked_ref(p_desc) })
+        else {
+            // SAFETY: Defensively zero `*ppv_out` on error when valid.
+            unsafe { checked_write(ppv_out, std::ptr::null_mut()) };
+            return E_INVALIDARG;
+        };
+        if !matches!(desc.state_object_type, 0 | 3 | 4) {
+            // SAFETY: Defensively zero `*ppv_out` on error when valid.
+            unsafe { checked_write(ppv_out, std::ptr::null_mut()) };
+            return E_INVALIDARG;
+        }
+        if desc.num_subobjects > 0
+            // SAFETY: Validated for non-null, alignment, and `isize::MAX` bounds.
+            && unsafe { checked_slice(desc.p_subobjects, desc.num_subobjects as usize) }.is_none()
+        {
+            // SAFETY: Defensively zero `*ppv_out` on error when valid.
+            unsafe { checked_write(ppv_out, std::ptr::null_mut()) };
+            return E_INVALIDARG;
+        }
+        d3d12_trace!(
+            "CreateStateObject(slot 101) type={} num_subobjects={}",
+            desc.state_object_type,
+            desc.num_subobjects
+        );
+        let shared = Arc::new(StateObjectShared::new(
+            Arc::clone(&dev.inner.state),
+            desc.state_object_type,
+            desc.num_subobjects,
+        ));
+        let inner = StateObjectXInner { shared };
+        // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
+        unsafe {
+            hand_out_com(
+                ComObject::new_boxed(&STATE_OBJECT_VTABLE, inner),
+                riid,
+                ppv_out,
+            )
+        }
+    })
+}
+
+/// Slot 132: Single-argument console device query (`docs/d3d12_xs_surface.md:477,535-538`).
+pub(crate) unsafe extern "win64" fn dev_query_x(
+    this: *mut DeviceXObject,
+    query_arg: u32,
+) -> HResult {
+    ffi_guard(E_FAIL, || {
+        // SAFETY: Validated for non-null and alignment.
+        let Some(_dev) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        d3d12_trace!("DeviceX::QueryX(slot 132) arg={query_arg} -> S_OK");
+        S_OK
     })
 }

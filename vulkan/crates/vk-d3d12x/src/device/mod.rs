@@ -397,14 +397,19 @@ unsafe extern "win64" fn dev_create_command_list(
             return E_INVALIDARG;
         };
         let state = Arc::clone(&dev.inner.state);
-        let pso_id = if initial_pso.is_null() {
-            None
+        let (pso_id, initial_compute_wg) = if initial_pso.is_null() {
+            (None, [1, 1, 1])
         } else {
             // SAFETY: Validated for non-null and alignment.
             let Some(pso) = (unsafe { checked_ref(initial_pso) }) else {
                 return E_INVALIDARG;
             };
-            Some(pso.inner.id)
+            let wg = if pso.inner.bind_point == vk_cmd_ir::PipelineBindPoint::Compute {
+                pso.inner.compute_workgroup_size
+            } else {
+                [1, 1, 1]
+            };
+            (Some(pso.inner.id), wg)
         };
         let alloc_ptr = allocator.cast::<AllocatorXObject>();
         let vtable = list_vtable_for_era(state.abi_era);
@@ -413,6 +418,7 @@ unsafe extern "win64" fn dev_create_command_list(
             Ok(i) => i,
             Err(hr) => return hr,
         };
+        inner.set_compute_workgroup_size(initial_compute_wg);
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(vtable, inner), riid, ppv_out) }
     })
@@ -703,7 +709,9 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::WAIT_FRAME_EVENT_X, features::dev_wait_frame_event_x as VtableSlot)
         .with_slot(device_slots::GET_FRAME_STATISTICS_X, features::dev_get_frame_statistics_x as VtableSlot)
         .with_slot(device_slots::CREATE_PIPELINE_STATE_STREAM, pipelines::dev_create_pipeline_state_stream as VtableSlot)
+        .with_slot(device_slots::CREATE_STATE_OBJECT, console_slots::dev_create_state_object as VtableSlot)
         .with_slot(device_slots::GET_RESOURCE_ALLOCATION_INFO_2, console_slots::dev_get_resource_allocation_info_2 as VtableSlot)
         .with_slot(device_slots::CREATE_COMMITTED_RESOURCE_3, resources::dev_create_committed_resource_3 as VtableSlot)
+        .with_slot(device_slots::DEVICE_QUERY_X, console_slots::dev_query_x as VtableSlot)
         .with_slot(device_slots::CREATE_PLACED_RESOURCE_AT_ADDRESS_X, resources::dev_create_placed_resource_at_address_x as VtableSlot)
         .build();

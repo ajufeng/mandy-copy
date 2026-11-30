@@ -37,6 +37,10 @@ use crate::types::{
 /// CBV/SRV/UAV views, root 32-bit constants, and indirect command signatures.
 pub const ROOT_PARAM_STRIDE_DWORDS: u32 = 4;
 
+/// Xbox `DispatchX` flag indicating `(x, y, z)` specify total thread dimensions rather than
+/// threadgroup counts (`D3D12XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS = 0x20`).
+pub const DISPATCH_X_FLAG_THREAD_DIMENSIONS: u32 = 0x20;
+
 /// Type alias for the `ListX` vtable (`160` slots).
 pub type ListVtable = RawVtable<{ list_slots::TABLE_LEN }>;
 /// Type alias for a `ListX` COM object.
@@ -118,6 +122,9 @@ pub struct ListXInner {
     /// Retired (never reset in place) on `ListX::Reset` so in-flight GPU uploads remain valid.
     pub fallback_uploads: Mutex<UploadSlabPool>,
     retired_fallback_uploads: Mutex<Vec<UploadSlabPool>>,
+    /// Bound compute PSO local workgroup size `[x, y, z]` used by `DispatchX` when
+    /// [`DISPATCH_X_FLAG_THREAD_DIMENSIONS`] (`0x20`) is set (defaults to `[1, 1, 1]`).
+    bound_compute_workgroup_size: Mutex<[u32; 3]>,
 }
 
 // Compile-time assertions verifying EVERY measured Xbox console inline header offset!
@@ -203,7 +210,14 @@ impl ListXInner {
             last_closed: Mutex::new(None),
             fallback_uploads: Mutex::new(UploadSlabPool::default()),
             retired_fallback_uploads: Mutex::new(Vec::new()),
+            bound_compute_workgroup_size: Mutex::new([1, 1, 1]),
         })
+    }
+
+    /// Updates the tracked bound compute workgroup size (sanitizing zero lanes to `1`).
+    #[inline]
+    pub(crate) fn set_compute_workgroup_size(&self, wg: [u32; 3]) {
+        *self.bound_compute_workgroup_size.lock() = [wg[0].max(1), wg[1].max(1), wg[2].max(1)];
     }
 
     /// Returns the most recently closed immutable [`RecordedCommandList`] snapshot, if any.
@@ -242,14 +256,19 @@ impl ListXInner {
     /// Rejects already-open lists with `E_FAIL`, clears stale `last_closed`, and NEVER resets the
     /// prior allocator's upload slabs (preserving in-flight GPU uploads until `AllocatorX::Reset`).
     pub(crate) fn reset(&self, allocator: *mut AllocatorXObject, pso: *mut PsoXObject) -> HResult {
-        let initial_pso = if pso.is_null() {
-            None
+        let (initial_pso, next_compute_wg) = if pso.is_null() {
+            (None, [1, 1, 1])
         } else {
             // SAFETY: Validated for non-null and alignment.
             let Some(p) = (unsafe { checked_ref(pso) }) else {
                 return E_INVALIDARG;
             };
-            Some(p.inner.id)
+            let wg = if p.inner.bind_point == PipelineBindPoint::Compute {
+                p.inner.compute_workgroup_size
+            } else {
+                [1, 1, 1]
+            };
+            (Some(p.inner.id), wg)
         };
         let new_alloc = if allocator.is_null() {
             None
@@ -293,6 +312,7 @@ impl ListXInner {
             }
         }
         *self.active_allocator.lock() = new_alloc;
+        self.set_compute_workgroup_size(next_compute_wg);
         S_OK
     }
 
@@ -309,6 +329,7 @@ impl ListXInner {
         let _ = rec.set_blend_factor([0.0; 4]);
         let _ = rec.set_stencil_ref(0);
         let _ = rec.set_depth_bounds(0.0, 1.0);
+        self.set_compute_workgroup_size([1, 1, 1]);
         // SAFETY: Validated for non-null and alignment.
         if let Some(p) = unsafe { checked_ref(pso) } {
             match p.inner.bind_point {
@@ -316,6 +337,7 @@ impl ListXInner {
                     let _ = rec.set_graphics_pipeline(p.inner.id);
                 }
                 PipelineBindPoint::Compute => {
+                    self.set_compute_workgroup_size(p.inner.compute_workgroup_size);
                     let _ = rec.set_compute_pipeline(p.inner.id);
                 }
             }
@@ -341,16 +363,36 @@ impl ListXInner {
         let Some(p) = (unsafe { checked_ref(pso) }) else {
             return;
         };
-        let (id, bind_point) = (p.inner.id, p.inner.bind_point);
+        let (id, bind_point, wg) = (p.inner.id, p.inner.bind_point, p.inner.compute_workgroup_size);
         let mut rec = self.recorder.lock();
         match bind_point {
             PipelineBindPoint::Graphics => {
                 let _ = rec.set_graphics_pipeline(id);
             }
             PipelineBindPoint::Compute => {
+                self.set_compute_workgroup_size(wg);
                 let _ = rec.set_compute_pipeline(id);
             }
         }
+    }
+
+    /// Records console `DispatchX(x, y, z, flags)` (Newer slot 80 / Older slot 78).
+    ///
+    /// When `flags & DISPATCH_X_FLAG_THREAD_DIMENSIONS (0x20) != 0`, `(x, y, z)` represent total
+    /// thread counts and are ceiling-divided (`div_ceil`) by the currently bound compute PSO's
+    /// local workgroup size (falling back to `[1, 1, 1]` when unknown).
+    pub(crate) fn record_dispatch_x(&self, x: u32, y: u32, z: u32, flags: u32) {
+        let (gx, gy, gz) = if (flags & DISPATCH_X_FLAG_THREAD_DIMENSIONS) != 0 {
+            let [wx, wy, wz] = *self.bound_compute_workgroup_size.lock();
+            (
+                x.div_ceil(wx.max(1)),
+                y.div_ceil(wy.max(1)),
+                z.div_ceil(wz.max(1)),
+            )
+        } else {
+            (x, y, z)
+        };
+        let _ = self.recorder.lock().dispatch(gx, gy, gz);
     }
 
     /// Records `SetDescriptorHeaps` (slot 32).

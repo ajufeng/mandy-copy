@@ -364,12 +364,14 @@ fn create_resource_object(
     }
 
     // Only allocate a fallback host buffer when no explicit VA, no XMem lease, AND no live Vulkan
-    // BDA or host map exists.
+    // BDA or host map exists (for buffers and CPU-accessible UPLOAD/READBACK/CUSTOM textures).
+    let cpu_accessible_heap = matches!(heap_properties.heap_type, 2 | 3)
+        || (heap_properties.heap_type == 4 && matches!(heap_properties.cpu_page_property, 2 | 3));
     if explicit_va.is_none()
         && xmem_lease_va.is_none()
         && !live_bda
         && live_mapped_ptr.is_none()
-        && desc.dimension == 1
+        && (desc.dimension == 1 || cpu_accessible_heap)
         && size_bytes <= 16 * 1024 * 1024
     {
         let Ok(sz) = usize::try_from(size_bytes) else {

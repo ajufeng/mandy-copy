@@ -659,7 +659,9 @@ pub struct D3d12XboxPageMappingBatch {
 
 pub use crate::xbox_types::{
     D3d12ConstantBufferViewDesc, D3d12SamplerDesc, D3d12ShaderResourceViewDesc,
-    D3d12UnorderedAccessViewDesc, D3d12XboxPresentParameters, D3d12XboxPresentPlaneParameters,
+    D3d12StateObjectDesc, D3d12StateSubobject, D3d12UnorderedAccessViewDesc,
+    D3d12XboxPresentParameters, D3d12XboxPresentPlaneParameters, IID_ID3D_BLOB,
+    IID_ID3D12_STATE_OBJECT, IID_ID3D12_STATE_OBJECT_PROPERTIES,
     XboxNativeComputePipelineStateDesc, XboxNativeGraphicsPipelineStateDesc,
 };
 

@@ -10,12 +10,20 @@
 //!   `host_mappable` guard for `Map`, and optional `vk_textures::TextureId` registration.
 
 pub mod execution;
+pub mod state_object;
+pub(crate) mod subresource_io;
 
 pub use execution::{
     ALLOCATOR_VTABLE, AllocatorVtable, AllocatorXInner, AllocatorXObject, CMD_SIG_VTABLE,
     CmdSigVtable, CmdSigXInner, CmdSigXObject, DEFAULT_UPLOAD_SLAB_BYTES, PSO_VTABLE, PsoVtable,
     PsoXInner, PsoXObject, QUERY_HEAP_VTABLE, QueryHeapVtable, QueryHeapXInner, QueryHeapXObject,
     ROOT_SIG_VTABLE, RootSigVtable, RootSigXInner, RootSigXObject, UploadSlabPool,
+};
+pub use state_object::{
+    BLOB_VTABLE, BlobVtable, D3dBlobXInner, D3dBlobXObject, STATE_OBJECT_PROPS_VTABLE,
+    STATE_OBJECT_VTABLE, StateObjectPropertiesXInner, StateObjectPropertiesXObject,
+    StateObjectPropsVtable, StateObjectShared, StateObjectVtable, StateObjectXInner,
+    StateObjectXObject, create_d3d_blob,
 };
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -488,33 +496,47 @@ unsafe extern "win64" fn resource_get_gpu_va(this: *mut ResourceXObject) -> D3d1
 
 unsafe extern "win64" fn resource_write_to_subresource(
     this: *mut ResourceXObject,
-    _dst_subresource: u32,
-    _dst_box: *const c_void,
+    dst_subresource: u32,
+    dst_box: *const c_void,
     src_data: *const c_void,
-    _src_row_pitch: u32,
-    _src_depth_pitch: u32,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
 ) -> HResult {
     ffi_guard(E_FAIL, || {
-        if this.is_null() || src_data.is_null() {
-            return E_INVALIDARG;
+        // SAFETY: All guest pointers are validated for null, alignment, and bounds inside `subresource_io`.
+        unsafe {
+            subresource_io::write_to_subresource_impl(
+                this,
+                dst_subresource,
+                dst_box,
+                src_data,
+                src_row_pitch,
+                src_depth_pitch,
+            )
         }
-        S_OK
     })
 }
 
 unsafe extern "win64" fn resource_read_from_subresource(
     this: *mut ResourceXObject,
     dst_data: *mut c_void,
-    _dst_row_pitch: u32,
-    _dst_depth_pitch: u32,
-    _src_subresource: u32,
-    _src_box: *const c_void,
+    dst_row_pitch: u32,
+    dst_depth_pitch: u32,
+    src_subresource: u32,
+    src_box: *const c_void,
 ) -> HResult {
     ffi_guard(E_FAIL, || {
-        if this.is_null() || dst_data.is_null() {
-            return E_INVALIDARG;
+        // SAFETY: All guest pointers are validated for null, alignment, and bounds inside `subresource_io`.
+        unsafe {
+            subresource_io::read_from_subresource_impl(
+                this,
+                dst_data,
+                dst_row_pitch,
+                dst_depth_pitch,
+                src_subresource,
+                src_box,
+            )
         }
-        S_OK
     })
 }
 

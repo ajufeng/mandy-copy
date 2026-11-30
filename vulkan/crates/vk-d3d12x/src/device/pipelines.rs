@@ -10,7 +10,93 @@ use std::sync::Arc;
 
 use vk_cmd_ir::PipelineBindPoint;
 use vk_pipelines::BlobAPsoState;
-use vk_rdna_decode::{decode_blob_a_blend, decode_blob_a_depth_raster};
+use vk_rdna_decode::{ShaderStage, decode_blob_a_blend, decode_blob_a_depth_raster, parse_programs};
+
+/// Default compute local workgroup size fallback when shader metadata is absent or unrecognized.
+pub(crate) const DEFAULT_COMPUTE_WORKGROUP_SIZE: [u32; 3] = [1, 1, 1];
+
+/// SPIR-V binary magic word (`0x07230203`).
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+/// SPIR-V `OpExecutionMode` opcode (`16`).
+const SPIRV_OP_EXECUTION_MODE: u32 = 16;
+/// SPIR-V `ExecutionMode::LocalSize` operand (`17`).
+const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+/// Extracts a valid non-zero compute local workgroup size `[x, y, z]` from a shader blob
+/// (supporting raw SPIR-V `OpExecutionMode LocalSize`, DXBC with `PSV0`/`FSSM`/`FSPX`/`XBCH`,
+/// bare `FSSM`, and bare `FSPX`).
+fn extract_compute_workgroup_size(blob: &[u8]) -> Option<[u32; 3]> {
+    if blob.is_empty() {
+        return None;
+    }
+    // 1. Raw SPIR-V binary (`OpExecutionMode <id> LocalSize <x> <y> <z>`).
+    if blob.len() >= 20
+        && blob.len().is_multiple_of(4)
+        && u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) == SPIRV_MAGIC
+    {
+        let word_count = blob.len() / 4;
+        let read_word = |idx: usize| -> u32 {
+            let off = idx * 4;
+            u32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]])
+        };
+        let mut pos = 5usize;
+        while pos < word_count {
+            let header = read_word(pos);
+            let wc = (header >> 16) as usize;
+            let op = header & 0xFFFF;
+            if wc == 0 || pos + wc > word_count {
+                break;
+            }
+            if op == SPIRV_OP_EXECUTION_MODE
+                && wc >= 6
+                && read_word(pos + 2) == SPIRV_EXEC_MODE_LOCAL_SIZE
+            {
+                let wg = [read_word(pos + 3), read_word(pos + 4), read_word(pos + 5)];
+                if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
+                    return Some(wg);
+                }
+            }
+            pos += wc;
+        }
+    }
+    // 2. DXBC (`PSV0`/`FSSM`/`FSPX`/`XBCH`), bare `FSSM`, or bare `FSPX`.
+    if let Ok(programs) = parse_programs(blob) {
+        if let Some(cs) = programs
+            .iter()
+            .find(|p| p.stage == ShaderStage::Cs && p.num_threads.iter().all(|&t| t > 0))
+        {
+            return Some(cs.num_threads);
+        }
+        if let Some(any) = programs
+            .iter()
+            .find(|p| p.num_threads.iter().all(|&t| t > 0))
+        {
+            return Some(any.num_threads);
+        }
+    }
+    None
+}
+
+/// Extracts compute local workgroup size `[x, y, z]` from a raw slot-67 `kind0` FSPX compute
+/// packet (`[u16; 3]` at byte offset `0x0C..0x12`), falling back to [`extract_compute_workgroup_size`].
+fn extract_kind0_workgroup_size(kind0: &[u8]) -> Option<[u32; 3]> {
+    if let Some(wg) = extract_compute_workgroup_size(kind0) {
+        return Some(wg);
+    }
+    if kind0.len() >= 0x1C {
+        let x = u32::from(u16::from_le_bytes([kind0[0x0C], kind0[0x0D]]));
+        let y = u32::from(u16::from_le_bytes([kind0[0x0E], kind0[0x0F]]));
+        let z = u32::from(u16::from_le_bytes([kind0[0x10], kind0[0x11]]));
+        if (1..=1024).contains(&x)
+            && (1..=1024).contains(&y)
+            && (1..=1024).contains(&z)
+            && x.saturating_mul(y).saturating_mul(z) <= 1024
+        {
+            return Some([x, y, z]);
+        }
+    }
+    None
+}
 
 use crate::com::{ComObject, hand_out_com};
 use crate::device::DeviceXObject;
@@ -92,6 +178,7 @@ pub(crate) unsafe extern "win64" fn dev_create_graphics_pso(
             blend_regs: None,
             depth_raster_regs: None,
             serialized_blob: Vec::new(),
+            compute_workgroup_size: DEFAULT_COMPUTE_WORKGROUP_SIZE,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
@@ -114,14 +201,18 @@ pub(crate) unsafe extern "win64" fn dev_create_compute_pso(
         };
         let state = Arc::clone(&dev.inner.state);
         let id = state.alloc_pipeline_id();
-        if let Some(ref hook) = state.pipeline_hook {
-            // SAFETY: Guest descriptor carries a valid CS bytecode pointer when length > 0.
-            let cs = unsafe { extract_shader_bytecode(desc.cs) };
-            if cs.is_some() {
-                let mut req = GuestComputePsoRequest::new(id);
-                req.cs = cs;
-                hook.on_create_compute_pso(req);
-            }
+        // SAFETY: Guest descriptor carries a valid CS bytecode pointer when length > 0.
+        let cs = unsafe { extract_shader_bytecode(desc.cs) };
+        let compute_workgroup_size = cs
+            .as_deref()
+            .and_then(extract_compute_workgroup_size)
+            .unwrap_or(DEFAULT_COMPUTE_WORKGROUP_SIZE);
+        if let Some(ref hook) = state.pipeline_hook
+            && cs.is_some()
+        {
+            let mut req = GuestComputePsoRequest::new(id);
+            req.cs = cs;
+            hook.on_create_compute_pso(req);
         }
         let inner = PsoXInner {
             inline_record: [0; 8],
@@ -132,6 +223,7 @@ pub(crate) unsafe extern "win64" fn dev_create_compute_pso(
             blend_regs: None,
             depth_raster_regs: None,
             serialized_blob: Vec::new(),
+            compute_workgroup_size,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
@@ -279,6 +371,11 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
         let id = state.alloc_pipeline_id();
         // SAFETY: `bytes` was validated above; embedded shader pointers follow D3D12 stream ABI.
         let (bind_point, cs_req, gfx_req) = unsafe { parse_pso_subobject_stream(bytes, id) };
+        let compute_workgroup_size = cs_req
+            .as_ref()
+            .and_then(|req| req.cs.as_deref())
+            .and_then(extract_compute_workgroup_size)
+            .unwrap_or(DEFAULT_COMPUTE_WORKGROUP_SIZE);
         if let Some(ref hook) = state.pipeline_hook {
             if let Some(req) = cs_req {
                 hook.on_create_compute_pso(req);
@@ -295,6 +392,7 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
             blend_regs: None,
             depth_raster_regs: None,
             serialized_blob: Vec::new(),
+            compute_workgroup_size,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
@@ -368,6 +466,7 @@ pub(crate) unsafe extern "win64" fn dev_create_derived_pso(
             blend_regs: base_obj.inner.blend_regs,
             depth_raster_regs: base_obj.inner.depth_raster_regs,
             serialized_blob: base_obj.inner.serialized_blob.clone(),
+            compute_workgroup_size: base_obj.inner.compute_workgroup_size,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
@@ -492,6 +591,7 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
             blend_regs,
             depth_raster_regs,
             serialized_blob: state_blob.to_vec(),
+            compute_workgroup_size: DEFAULT_COMPUTE_WORKGROUP_SIZE,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }
@@ -531,6 +631,9 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_compute_pso_x(
             return E_INVALIDARG;
         }
         let primary = if !kind0.is_empty() { kind0 } else { kind1 };
+        let compute_workgroup_size = extract_kind0_workgroup_size(kind0)
+            .or_else(|| extract_compute_workgroup_size(kind1))
+            .unwrap_or(DEFAULT_COMPUTE_WORKGROUP_SIZE);
         let state = Arc::clone(&dev.inner.state);
         let id = state.alloc_pipeline_id();
         if let Some(ref hook) = state.pipeline_hook {
@@ -550,6 +653,7 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_compute_pso_x(
             blend_regs: None,
             depth_raster_regs: None,
             serialized_blob: primary.to_vec(),
+            compute_workgroup_size,
         };
         // SAFETY: Guest supplies valid `riid` and `ppv_out` COM out-parameters.
         unsafe { hand_out_com(ComObject::new_boxed(&PSO_VTABLE, inner), riid, ppv_out) }

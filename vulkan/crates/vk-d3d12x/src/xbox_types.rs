@@ -5,7 +5,68 @@
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 
-use crate::types::D3d12Rect;
+use crate::types::{D3d12Rect, Guid};
+
+/// `ID3D12StateObject` (`47016943-fca8-4594-93ea-af258b55346d`).
+pub const IID_ID3D12_STATE_OBJECT: Guid = Guid::new(
+    0x4701_6943,
+    0xfca8,
+    0x4594,
+    [0x93, 0xea, 0xaf, 0x25, 0x8b, 0x55, 0x34, 0x6d],
+);
+/// `ID3D12StateObjectProperties` (`de5fa827-9bf9-4f26-89ff-d7f56fde3860`).
+pub const IID_ID3D12_STATE_OBJECT_PROPERTIES: Guid = Guid::new(
+    0xde5f_a827,
+    0x9bf9,
+    0x4f26,
+    [0x89, 0xff, 0xd7, 0xf5, 0x6f, 0xde, 0x38, 0x60],
+);
+/// `ID3DBlob` / `ID3D10Blob` (`8ba5fb08-5195-40e2-ac58-0d989c3a0102`).
+pub const IID_ID3D_BLOB: Guid = Guid::new(
+    0x8ba5_fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
+
+/// `D3D12_STATE_SUBOBJECT` (16 bytes on Win64/Xbox).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3d12StateSubobject {
+    pub subobject_type: u32,
+    pub _pad: u32,
+    pub p_desc: *const c_void,
+}
+
+impl Default for D3d12StateSubobject {
+    fn default() -> Self {
+        Self {
+            subobject_type: 0,
+            _pad: 0,
+            p_desc: std::ptr::null(),
+        }
+    }
+}
+
+/// `D3D12_STATE_OBJECT_DESC` (16 bytes on Win64/Xbox, passed to `DeviceX::CreateStateObject`
+/// at slot 101).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3d12StateObjectDesc {
+    pub state_object_type: u32,
+    pub num_subobjects: u32,
+    pub p_subobjects: *const D3d12StateSubobject,
+}
+
+impl Default for D3d12StateObjectDesc {
+    fn default() -> Self {
+        Self {
+            state_object_type: 0,
+            num_subobjects: 0,
+            p_subobjects: std::ptr::null(),
+        }
+    }
+}
 
 /// Retail Xbox `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (`0x48` = 72 bytes, matching
 /// `runtime/shims/xbox_present.h:74-87`).
@@ -267,4 +328,12 @@ const _: () = {
     assert!(offset_of!(XboxNativeComputePipelineStateDesc, kind0_size) == 0x10);
     assert!(offset_of!(XboxNativeComputePipelineStateDesc, p_kind7) == 0x38);
     assert!(offset_of!(XboxNativeComputePipelineStateDesc, kind7_size) == 0x40);
+
+    assert!(size_of::<D3d12StateSubobject>() == 16);
+    assert!(offset_of!(D3d12StateSubobject, subobject_type) == 0);
+    assert!(offset_of!(D3d12StateSubobject, p_desc) == 8);
+    assert!(size_of::<D3d12StateObjectDesc>() == 16);
+    assert!(offset_of!(D3d12StateObjectDesc, state_object_type) == 0);
+    assert!(offset_of!(D3d12StateObjectDesc, num_subobjects) == 4);
+    assert!(offset_of!(D3d12StateObjectDesc, p_subobjects) == 8);
 };

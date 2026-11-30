@@ -29,12 +29,12 @@ unsafe extern "win64" fn list_dispatch_x(
     x: u32,
     y: u32,
     z: u32,
-    _flags: u32,
+    flags: u32,
 ) {
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
         if let Some(obj) = unsafe { checked_ref(this) } {
-            let _ = obj.inner.recorder.lock().dispatch(x, y, z);
+            obj.inner.record_dispatch_x(x, y, z, flags);
         }
     });
 }

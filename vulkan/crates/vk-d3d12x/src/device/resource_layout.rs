@@ -287,6 +287,21 @@ pub(crate) fn effective_mip_levels(desc: &D3d12ResourceDesc) -> u32 {
     (32 - max_dim.leading_zeros()).clamp(1, 16)
 }
 
+/// Resolves the GFX10 [`SwizzleMode`] for a texture [`D3d12ResourceDesc`], matching
+/// [`compute_single_allocation`] so resource sizing and CPU subresource copy/swizzle agree.
+#[inline]
+pub(crate) fn resolve_swizzle_mode(desc: &D3d12ResourceDesc, dim: SurfaceDimension) -> Option<SwizzleMode> {
+    match desc.layout {
+        0 if dim == SurfaceDimension::Tex1d => Some(SwizzleMode::Linear),
+        0 if (desc.flags & 2) != 0 => Some(SwizzleMode::Sw64KbZX),
+        0 if (desc.flags & 1) != 0 => Some(SwizzleMode::Sw64KbRX),
+        0 => Some(SwizzleMode::Sw4KbS),
+        1 => Some(SwizzleMode::Linear),
+        l if (l & !0xFF) == 0x100 => SwizzleMode::from_raw(l & 0xFF),
+        _ => None,
+    }
+}
+
 pub(crate) fn compute_single_allocation(desc: &D3d12ResourceDesc) -> Option<D3d12ResourceAllocationInfo> {
     const KIB_64: u64 = 64 * 1024;
     const MIB_4: u64 = 4 * 1024 * 1024;
@@ -313,15 +328,7 @@ pub(crate) fn compute_single_allocation(desc: &D3d12ResourceDesc) -> Option<D3d1
         _ => return None,
     };
     let eff_mips = effective_mip_levels(desc);
-    let swizzle_opt = match desc.layout {
-        0 if dim == SurfaceDimension::Tex1d => Some(SwizzleMode::Linear),
-        0 if (desc.flags & 2) != 0 => Some(SwizzleMode::Sw64KbZX),
-        0 if (desc.flags & 1) != 0 => Some(SwizzleMode::Sw64KbRX),
-        0 => Some(SwizzleMode::Sw4KbS),
-        1 => Some(SwizzleMode::Linear),
-        l if (l & !0xFF) == 0x100 => SwizzleMode::from_raw(l & 0xFF),
-        _ => None,
-    };
+    let swizzle_opt = resolve_swizzle_mode(desc, dim);
 
     if let Some(swizzle) = swizzle_opt
         && (elem_bytes as u32).is_power_of_two()
