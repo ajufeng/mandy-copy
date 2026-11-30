@@ -77,6 +77,7 @@ import leonida_tui  # noqa: E402
 from shader_stage_manifest import shader_stems  # noqa: E402
 from replace_retry import replace as replace_retry  # noqa: E402
 from stale_build import newer_sources  # noqa: E402
+import vulkan_rs_build  # noqa: E402
 
 VERSIONS = os.path.join(ROOT, "game")
 STAGES = ["check", "shaders", "assets", "runtime", "pipelines"]
@@ -932,9 +933,10 @@ def shader_asset_jobs(stages: list, jobs: int, overlap: bool) -> int:
 
 def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | None = None, *,
               emulate: bool = False, keep_emulated: bool = False,
-              fallbacks: tuple[str, ...] = (), jobs: int = 1, overlap: bool = True) -> None:
+              fallbacks: tuple[str, ...] = (), jobs: int = 1, overlap: bool = True,
+              runtime_kind: str = "cpp", shader_compiler: str = "python") -> None:
     """Find every missing prerequisite before a long build starts, and list them all at once."""
-    if "runtime" in stages and runtime_build:
+    if runtime_kind == "cpp" and "runtime" in stages and runtime_build:
         absent = [n for n in RUNTIME_FILES if not os.path.isfile(os.path.join(runtime_build, n))]
         if absent:
             fail(f"--runtime-build: {runtime_build} has no {' or '.join(absent)}")
@@ -951,14 +953,20 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
         for t in ("spirv-as", "spirv-val"):
             if not shutil.which(t):
                 missing.append(f"{t}: " + spirv_tools_hint())
+        if shader_compiler == "rust":
+            missing.extend(vulkan_rs_build.preflight_missing(ROOT))
     if "assets" in stages:
         if not dotnet_sdk_ok():
             missing.append(".NET 8 SDK (the .NET runtime alone can't build rpf9dump): "
                            "https://dotnet.microsoft.com/download/dotnet/8.0")
-    if os.name == "nt" and "runtime" in stages and not runtime_build and not visual_cpp_tools_ok():
-        missing.append("Visual Studio 2022 with 'Desktop development with C++'")
-    if os.name != "nt" and not runtime_build and any(s in WINDOWS_ONLY for s in stages):
-        missing.extend(f"{s} (for the runtime stage, or pass --runtime-build)" for s in cross_build_missing())
+    if runtime_kind == "vulkan-rs":
+        if "runtime" in stages:
+            missing.extend(vulkan_rs_build.preflight_missing(ROOT))
+    else:
+        if os.name == "nt" and "runtime" in stages and not runtime_build and not visual_cpp_tools_ok():
+            missing.append("Visual Studio 2022 with 'Desktop development with C++'")
+        if os.name != "nt" and not runtime_build and any(s in WINDOWS_ONLY for s in stages):
+            missing.extend(f"{s} (for the runtime stage, or pass --runtime-build)" for s in cross_build_missing())
     # The pipelines stage needs a checker the runtime stage builds (on Windows only with VULKAN_SDK set).
     # Without this check a build with shaders and pipelines spends hours before failing at the very end.
     if "pipelines" in stages and not pipeline_check_exe(runtime_build):
@@ -967,12 +975,12 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
                 missing.append("CMake 3.24 or newer, a C++20 compiler and the Vulkan headers, to build "
                                "vk_pipeline_check for the pipelines stage")
         else:
-            runtime_building = "runtime" in stages and not runtime_build
+            runtime_building = runtime_kind == "cpp" and "runtime" in stages and not runtime_build
             if not runtime_building or not os.environ.get("VULKAN_SDK"):
                 missing.append(pipeline_check_prerequisite(runtime_building))
     if missing:
         fail("Install these first, then run the build again:\n  - " + "\n  - ".join(dict.fromkeys(missing)))
-    if os.name == "nt" and "runtime" in stages and not runtime_build and not os.environ.get("VULKAN_SDK"):
+    if runtime_kind == "cpp" and os.name == "nt" and "runtime" in stages and not runtime_build and not os.environ.get("VULKAN_SDK"):
         log("warning: VULKAN_SDK is not set, so the runtime may be built without the Vulkan D3D12 device and "
             "LEONIDA_D3D12=vulkan would then be ignored. Install the Vulkan SDK (https://vulkan.lunarg.com/), "
             "reopen the terminal and run the build again to get it.")
@@ -987,8 +995,9 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
     os.makedirs(work, exist_ok=True)
     free_gb = shutil.disk_usage(work).free / 2**30
     need_gb = sum(need.values())
+    reusable_extra = {"shader_compiler": shader_compiler} if shader_compiler != "python" else {}
     if free_gb < need_gb and need.get("shaders") and shader_outputs_reusable(
-        work, emulate, keep_emulated, fallbacks, jobs=shader_asset_jobs(stages, jobs, overlap)
+        work, emulate, keep_emulated, fallbacks, jobs=shader_asset_jobs(stages, jobs, overlap), **reusable_extra
     ):
         log(f"preflight: the shaders in {work} can be reused; not counting their {need['shaders']} GB")
         need_gb -= need["shaders"]
@@ -1010,7 +1019,7 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
             hint = " To prepare the loader without exporting assets, use --stages check,shaders,runtime."
         fail(f"{free_gb:.0f} GB free on the drive of {work}, about {need_gb} GB is needed. "
              "Free some space or choose another drive with --work." + hint)
-    if os.name != "nt" and not runtime_build and any(s in WINDOWS_ONLY for s in stages):
+    if runtime_kind == "cpp" and os.name != "nt" and not runtime_build and any(s in WINDOWS_ONLY for s in stages):
         cross_configure()
     if "pipelines" in stages and os.name != "nt":
         checker = pipeline_check_exe()
@@ -1284,23 +1293,44 @@ def disassembly_status(dxbc: str, signature: str) -> tuple[bool, bool, set[str]]
     return bool(done) and listings == expected, True, expected
 
 
+def _clear_translation_shards(spirv: str) -> None:
+    """Remove Python shard plan and partial index files so switching compilers cannot merge stale parts."""
+    if not os.path.isdir(spirv):
+        return
+    drop(os.path.join(spirv, SHARD_PLAN))
+    for name in os.listdir(spirv):
+        if (name.startswith("index.part") and name.endswith(".json")) or re.fullmatch(r"shard\d+\.json", name):
+            drop(os.path.join(spirv, name))
+
+
 def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool,
-                            fallbacks: tuple[str, ...] = (), *, jobs: int = 1) -> bool:
+                            fallbacks: tuple[str, ...] = (), *, jobs: int = 1,
+                            shader_compiler: str = "python") -> bool:
     """Check whether the shader stage can resume without carving, unpacking or translating again."""
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
     spirv = os.path.join(sh, "spirv")
     if not all(os.path.isfile(os.path.join(dxbc, name)) for name in ("index.json", "fssm_index.json", "disasm.done")):
         return False
+    if read_shader_setting(os.path.join(spirv, "shader_compiler.txt"), default="python") != shader_compiler:
+        return False
+    if shader_compiler == "rust":
+        staged_cli = vulkan_rs_build.staged_binary_path(work, vulkan_rs_build.BIN_VK_SPV_CLI)
+        expected_sources = vulkan_rs_build.rust_compiler_fingerprint(ROOT, cli_exe=staged_cli)
+    else:
+        expected_sources = translation_sources_digest()
     had = read_shader_setting(os.path.join(spirv, "wave64_emulate.txt"), default="off")
-    if (had != requested_shader_mode(had, emulate, keep_emulated)
+    if (not expected_sources
+            or had != requested_shader_mode(had, emulate, keep_emulated)
             or read_shader_setting(os.path.join(spirv, "translator_flags.txt")) != translator_flags_setting(fallbacks)
-            or read_shader_setting(os.path.join(spirv, "translation_sources.sha256")) != translation_sources_digest()
+            or read_shader_setting(os.path.join(spirv, "translation_sources.sha256")) != expected_sources
             or not disassembly_status(dxbc, llvm_mc_signature())[0]):
         return False
     try:
         return bool(read_translation_index(os.path.join(spirv, "index.json")))  # An empty merge discards its plan.
     except (FileNotFoundError, ValueError):
+        if shader_compiler == "rust":
+            return False
         # Rebuilding only the merged index needs no space for a second translation.
         plan = translation_plan(jobs, had == "on", fallbacks)
         return matching_shard_plan(spirv, plan) and not pending_shards(spirv, jobs)
@@ -1330,7 +1360,8 @@ def read_translation_index(index: str) -> dict:
 
 
 def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulated: bool = False,
-            fallbacks: tuple[str, ...] = ()) -> None:
+            fallbacks: tuple[str, ...] = (), *, shader_compiler: str = "python",
+            cargo_offline: bool = False) -> None:
     src = os.path.join(game, "shaders.rpf")
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1387,8 +1418,12 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     # it (from before the file existed), with an unreadable one or with another one is translated again; carving, unpacking and
     # disassembly stay current.
     sources_file = os.path.join(spirv, "translation_sources.sha256")
-    sources = translation_sources_digest()
-    if os.path.isfile(translated) and read_shader_setting(sources_file) != sources:
+    if shader_compiler == "rust":
+        staged_cli = vulkan_rs_build.staged_binary_path(work, vulkan_rs_build.BIN_VK_SPV_CLI)
+        sources = vulkan_rs_build.rust_compiler_fingerprint(ROOT, cli_exe=staged_cli)
+    else:
+        sources = translation_sources_digest()
+    if os.path.isfile(translated) and (not sources or read_shader_setting(sources_file) != sources):
         log("shaders: no matching translator fingerprint for the existing shaders: translating again")
         drop(translated)
     # The translation depends on --wave64-emulate, so the mode it was made with is kept beside it. A folder from
@@ -1417,6 +1452,14 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log(f"shaders: the fallback flags are now {want_flags or 'none'} (the shaders were translated with "
             f"{had_flags or 'none'}): translating again")
         drop(translated)
+    compiler_file = os.path.join(spirv, "shader_compiler.txt")
+    had_compiler = read_shader_setting(compiler_file, default="python")
+    if had_compiler != shader_compiler:
+        if os.path.isfile(translated):
+            log(f"shaders: shader compiler is now {shader_compiler} (existing shaders were built with "
+                f"{had_compiler}): translating again")
+            drop(translated)
+        _clear_translation_shards(spirv)
     if os.path.isfile(translated):
         try:
             empty = not read_translation_index(translated)
@@ -1432,22 +1475,48 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
                 log("shaders: the saved translated index names no shaders: translating again")
                 drop(translated, shard_plan)
     if not os.path.isfile(translated):
-        need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
-        need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
-        if "--compact-spirv" in fallbacks:
-            need("spirv-opt", "Install SPIRV-Tools with spirv-opt to use --compact-spirv.")
-        log(f"shaders: translating RDNA2 to SPIR-V on {jobs} processes (the longest step)")
-        # The mode and the translator's digest go down before the translation starts, while there is no index.json:
-        # a stop at any point then leaves either no index (translated again) or an index with the right mode and
-        # digest, never a guessed one. rdna2spirv.py --merge writes index.json last, after the stubs.
-        os.makedirs(spirv, exist_ok=True)
-        with open(mode_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(want + "\n")
-        with open(flags_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(want_flags + "\n")
-        with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(sources + "\n")
-        translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
+        if shader_compiler == "rust":
+            need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
+            os.makedirs(spirv, exist_ok=True)
+            _clear_translation_shards(spirv)
+            try:
+                cli_exe = vulkan_rs_build.ensure_vk_spv_cli(
+                    ROOT, work, offline=cargo_offline, jobs=jobs, log_fn=log
+                )
+                rust_sources = vulkan_rs_build.rust_compiler_fingerprint(ROOT, cli_exe=cli_exe)
+                with open(mode_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(want + "\n")
+                with open(flags_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(want_flags + "\n")
+                with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(rust_sources + "\n")
+                with open(compiler_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("rust\n")
+                vulkan_rs_build.compile_shaders_rust(
+                    disasm, spirv, cli_exe, jobs=jobs,
+                    validate=True, emulate=emulate,
+                    fallbacks=fallbacks, log_fn=log,
+                )
+            except (vulkan_rs_build.VulkanRsBuildError, OSError, ValueError) as exc:
+                fail(str(exc))
+        else:
+            need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
+            need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
+            if "--compact-spirv" in fallbacks:
+                need("spirv-opt", "Install SPIRV-Tools with spirv-opt to use --compact-spirv.")
+            log(f"shaders: translating RDNA2 to SPIR-V on {jobs} processes (the longest step)")
+            # The mode and the translator's digest go down before the translation starts, while there is no index.json:
+            # a stop at any point then leaves either no index (translated again) or an index with the right mode and
+            # digest, never a guessed one. rdna2spirv.py --merge writes index.json last, after the stubs.
+            os.makedirs(spirv, exist_ok=True)
+            drop(compiler_file)
+            with open(mode_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(want + "\n")
+            with open(flags_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(want_flags + "\n")
+            with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(sources + "\n")
+            translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
     verify_translation_completeness(dxbc, spirv)
     native_pso_hashes(dxbc, spirv)
     fspx_shaders(game, work, signature, emulate=emulate, fallbacks=fallbacks)
@@ -2884,7 +2953,25 @@ def publish(stage: str, out: str, names: list) -> None:
 
 
 def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, jobs: int = 1,
-            *, work: str | None = None, sdl3: bool = True) -> None:
+            *, work: str | None = None, sdl3: bool = True, runtime_kind: str = "cpp",
+            shader_compiler: str = "python", cargo_offline: bool = False) -> None:
+    if runtime_kind == "vulkan-rs":
+        effective_work = work or os.path.join(out, "work")
+        try:
+            vulkan_rs_build.run_vulkan_rs_runtime_stage(
+                repo_root=ROOT,
+                game_dir=game,
+                out_dir=out,
+                work_dir=effective_work,
+                expected_exe=v["expected_exe"],
+                jobs=jobs,
+                offline=cargo_offline,
+                shader_compiler=shader_compiler,
+                log_fn=log,
+            )
+        except (vulkan_rs_build.VulkanRsBuildError, OSError, ValueError) as exc:
+            fail(str(exc))
+        return
     destinations = [*RUNTIME_FILES, "game_path.txt"]
     if work is not None:
         destinations.append("shader_path.txt")
@@ -3299,7 +3386,9 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True) -> None:
+                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True,
+                     runtime_kind: str = "cpp", shader_compiler: str = "python",
+                     cargo_offline: bool = False) -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     split = shader_asset_jobs(stages, jobs, overlap)
@@ -3307,13 +3396,22 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
     progress = StageBoard([s for s in ("shaders", "assets", "runtime", "pipelines") if s in stages])
 
     def fn_shaders():
-        shaders(game, work, split, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks)
+        if shader_compiler == "python":
+            shaders(game, work, split, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks)
+        else:
+            shaders(game, work, split, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks,
+                    shader_compiler=shader_compiler, cargo_offline=cargo_offline)
 
     def fn_assets():
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
 
     def fn_runtime():
-        runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3)
+        if runtime_kind == "cpp":
+            runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3)
+        else:
+            runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3,
+                    runtime_kind=runtime_kind, shader_compiler=shader_compiler,
+                    cargo_offline=cargo_offline)
 
     def fn_pipelines():
         pipelines(work, out, jobs, runtime_build=runtime_build)
@@ -3485,12 +3583,25 @@ def main() -> int:
                     help="keep s0..s31 in 128 push-constant bytes and move heap/code base to a set-1 uniform "
                          "block; on by itself when the runtime's GPU reports maxPushConstantsSize below what "
                          "the shaders need (144, or 152 with --mesh-compute)")
+    ap.add_argument("--runtime", choices=vulkan_rs_build.RUNTIME_CHOICES, default="cpp",
+                    help="runtime backend to build and stage (default: cpp; opt-in: vulkan-rs builds the "
+                         "native Rust Vulkan runtime leonida-vk and vk-spv-cli into <work>/vulkan-rs/)")
+    ap.add_argument("--shader-compiler", choices=vulkan_rs_build.SHADER_COMPILER_CHOICES, default=None,
+                    help="shader translator backend for the shaders stage (default: python; defaults to "
+                         "rust when --runtime vulkan-rs is selected)")
+    ap.add_argument("--cargo-offline", action="store_true",
+                    help="pass --offline to cargo when building --runtime vulkan-rs or --shader-compiler rust "
+                         "(also enabled by LEONIDA_CARGO_OFFLINE=1 or CARGO_NET_OFFLINE=true)")
     ap.add_argument("--no-tui", action="store_true",
                     help="plain console logs (default when stdout is not a TTY); skip the LEONIDA setup screen "
                          "and per-stage log view")
     a = ap.parse_args()
     if a.loop_limit is not None and not 0 <= a.loop_limit <= 0xffffffff:
         ap.error("--loop-limit must be in 0..4294967295")
+    if a.runtime == "vulkan-rs" and a.runtime_build:
+        ap.error("--runtime-build only applies to --runtime cpp")
+    shader_compiler = vulkan_rs_build.resolve_shader_compiler(a.runtime, a.shader_compiler)
+    cargo_offline = vulkan_rs_build.cargo_offline_enabled(a.cargo_offline)
     stages = STAGES
     if a.stages is not None:
         stages = [s.strip() for s in a.stages.split(",") if s.strip()]
@@ -3545,7 +3656,11 @@ def main() -> int:
         if inside:
             fail("--out and --work must be outside the game folder.")
     runtime_build = os.path.abspath(a.runtime_build) if a.runtime_build else None
-    if a.stages is None and os.name != "nt" and not runtime_build:
+    if a.stages is None and a.runtime == "vulkan-rs":
+        stages = [s for s in stages if s != "pipelines"]
+        log("pipelines: left out by default for --runtime vulkan-rs (uses C++ vk_pipeline_check; "
+            "run leonida-vk warm or pass --stages pipelines with vk_pipeline_check available)")
+    if a.stages is None and os.name != "nt" and not runtime_build and a.runtime == "cpp":
         lacking = cross_build_missing()
         if lacking:
             stages = [s for s in stages if s not in WINDOWS_ONLY]
@@ -3621,26 +3736,32 @@ def main() -> int:
         cfg = leonida_tui.run_setup(a.jobs, default_overlap=True)
         a.jobs = leonida_tui.clamp_jobs(cfg.jobs)
         overlap = cfg.overlap
+    preflight_extra = {}
+    if a.runtime != "cpp" or shader_compiler != "python":
+        preflight_extra = {"runtime_kind": a.runtime, "shader_compiler": shader_compiler}
     preflight(stages, work, a.wav, runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-              fallbacks=fallbacks, jobs=a.jobs, overlap=overlap)
+              fallbacks=fallbacks, jobs=a.jobs, overlap=overlap, **preflight_extra)
     if not a.out and icloud_documents():
         for note in icloud_default_notes():
             log(note)
     log(f"building into {out} (work files in {work})")
     t0 = time.time()
     build_stages = [s for s in ("shaders", "assets", "runtime", "pipelines") if s in stages]
+    rs_extra = {}
+    if a.runtime != "cpp" or shader_compiler != "python":
+        rs_extra = {"runtime_kind": a.runtime, "shader_compiler": shader_compiler, "cargo_offline": cargo_offline}
     if use_tui and build_stages:
         log_dir = os.path.join(work, "logs")
         with leonida_tui.LeonidaBoard(build_stages, log_dir) as tui_board:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3, **rs_extra)
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
         run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                          runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                         fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+                         fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3, **rs_extra)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 
