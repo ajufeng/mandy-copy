@@ -18,11 +18,13 @@ use vk_linux_hle::xaudio2::{
     WAVE_FORMAT_PCM, WaveFormatEx, XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE,
     XAudio2Buffer, XAudio2Create,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_hle::{HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
 use vk_linux_hle::{
     ERROR_SUCCESS, EvdevInputEvent, HleHostState, PipeWireSinkMode, S_OK, WaylandWindow,
 };
 #[cfg(target_os = "linux")]
-use vk_os_pal::AudioSink;
+use vk_os_pal::{AudioSink, PalMutex};
 use vk_os_pal::{AudioFormat, InputSource, WindowEvent, WindowExtent, WindowHost};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use vk_present::SurfaceExtent;
@@ -79,11 +81,15 @@ pub struct InteractiveBackends {
 
 /// Linux interactive Wayland + `evdev` + PipeWire session owner (clean stub on non-Linux).
 pub struct InteractiveSession {
-    // Field order: `surface_host` drops strictly BEFORE `window` so Wayland handles stay valid.
+    // Field order enforces strict zero-UAF teardown:
+    // 1. `media_runtime` stops & joins background Wayland/evdev + XAudio2 threads first.
+    // 2. `surface_host` drops strictly BEFORE `window` so Wayland handles stay valid.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    media_runtime: Option<HostMediaRuntime>,
     #[cfg(target_os = "linux")]
     surface_host: Option<Arc<dyn SurfaceHost>>,
     #[cfg(target_os = "linux")]
-    window: WaylandWindow,
+    window: Arc<PalMutex<WaylandWindow>>,
     #[cfg(target_os = "linux")]
     initial_events: Vec<WindowEvent>,
     #[cfg(target_os = "linux")]
@@ -125,8 +131,10 @@ impl InteractiveSession {
         window.poll_events(&mut initial_events);
 
         Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            media_runtime: None,
             surface_host: Some(surface_host),
-            window,
+            window: Arc::new(PalMutex::new(window)),
             initial_events,
             no_audio: cfg.no_audio,
             #[cfg(target_arch = "x86_64")]
@@ -168,6 +176,7 @@ impl InteractiveSession {
             return Ok(host);
         }
         self.window
+            .lock()
             .build_present_surface_host()
             .map_err(|e| format!("failed to construct presentation SurfaceHost: {e}"))
     }
@@ -241,12 +250,40 @@ impl InteractiveSession {
         }
     }
 
-    /// Pumps post-execution Wayland window events into `host_state`'s input manager, mixes any
-    /// active `IXAudio2` voices into the SPSC audio ring, and stops the audio sink cleanly.
+    /// Starts Wave 6C's live [`HostMediaRuntime`] background threads (Wayland event pump +
+    /// `evdev` gamepad polling + continuous 48 kHz `XAudio2` -> PipeWire mixing) while guest code
+    /// executes.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn start_media_runtime(&mut self, host_state: &Arc<HleHostState>) {
+        let _ = self.stop_media_runtime();
+        let runtime = HostMediaRuntime::start(
+            host_state,
+            Some(Arc::clone(&self.window)),
+            HostMediaConfig::default(),
+        );
+        self.media_runtime = Some(runtime);
+    }
+
+    /// Stops and joins the live [`HostMediaRuntime`] background threads immediately, returning
+    /// their activity counters (idempotent).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn stop_media_runtime(&mut self) -> HostMediaStatsSnapshot {
+        if let Some(mut runtime) = self.media_runtime.take() {
+            runtime.stop();
+            runtime.stats()
+        } else {
+            HostMediaStatsSnapshot::default()
+        }
+    }
+
+    /// Stops any live [`HostMediaRuntime`], pumps trailing post-execution Wayland window events
+    /// into `host_state`'s input manager, mixes any remaining `IXAudio2` frames into the SPSC
+    /// audio ring, and stops the audio sink cleanly.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn pump_and_stop(&mut self, host_state: &HleHostState) {
+        let _ = self.stop_media_runtime();
         let mut events = Vec::new();
-        self.window.poll_events(&mut events);
+        self.window.lock().poll_events(&mut events);
         {
             let mut mgr = host_state.input_manager().lock();
             for ev in &events {

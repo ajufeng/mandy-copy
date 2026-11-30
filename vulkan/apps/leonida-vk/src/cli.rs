@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
+use vk_linux_loader::UnresolvedImportPolicy;
 
 /// Package version reported by `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,11 +36,12 @@ COMMANDS:
 
     run <PE_PATH> [--headless | --window] [--width <PX>] [--height <PX>]
         [--title <TITLE>] [--no-audio] [--execute] [--vfs-root <DIR>]
+        [--unresolved-imports <error|log-and-stub>] [--no-sidecars]
         [--crash-dir <DIR>] [--json]
         Parse a Windows/Xbox x64 PE32+ executable via vk-linux-loader, probe
         the host Vulkan/PAL runtime, wire Wayland/evdev/PipeWire interactive
         host backends on Linux, and (with --execute on Linux x86-64) map and
-        execute the guest PE natively with vk-linux-hle and zero Wine.
+        execute the guest PE + sidecar DLLs natively with vk-linux-hle and zero Wine.
 
     diag [--json]
         Inspect active LEONIDA_VK_* diagnostic, bisection, strategy override,
@@ -99,6 +101,10 @@ pub enum CliCommand {
         execute: bool,
         /// Optional read-only canonicalized VFS root jail for guest file I/O.
         vfs_root: Option<PathBuf>,
+        /// Policy for unresolved PE imports (`error` strict default vs `log-and-stub`).
+        unresolved_imports: UnresolvedImportPolicy,
+        /// Disable automatic sidecar DLL discovery & loading from `--vfs-root` and PE directory.
+        no_sidecars: bool,
         /// Optional directory for atomic `CrashBundle` capture on failure.
         crash_dir: Option<PathBuf>,
         /// Emit structured JSON instead of human-readable text.
@@ -331,6 +337,30 @@ fn parse_warm(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliEr
     })
 }
 
+fn parse_unresolved_import_policy(
+    slot: &mut Option<UnresolvedImportPolicy>,
+    raw_value: String,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::DuplicateFlag("--unresolved-imports"));
+    }
+    if raw_value.is_empty() || raw_value.starts_with('-') {
+        return Err(CliError::MissingValue("--unresolved-imports"));
+    }
+    let parsed = match raw_value.as_str() {
+        "error" => UnresolvedImportPolicy::Error,
+        "log-and-stub" => UnresolvedImportPolicy::LogAndStub,
+        _ => {
+            return Err(CliError::InvalidValue {
+                flag: "--unresolved-imports",
+                value: raw_value,
+            });
+        }
+    };
+    *slot = Some(parsed);
+    Ok(())
+}
+
 fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut pe_path: Option<PathBuf> = None;
     let mut headless = false;
@@ -341,9 +371,15 @@ fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliErr
     let mut no_audio = false;
     let mut execute = false;
     let mut vfs_root: Option<PathBuf> = None;
+    let mut unresolved_imports: Option<UnresolvedImportPolicy> = None;
+    let mut no_sidecars = false;
     let mut crash_dir: Option<PathBuf> = None;
     let mut json = false;
     while let Some(arg) = it.next() {
+        if let Some(val) = arg.strip_prefix("--unresolved-imports=") {
+            parse_unresolved_import_policy(&mut unresolved_imports, val.to_owned())?;
+            continue;
+        }
         match arg.as_str() {
             "--headless" => set_bool_flag(&mut headless, "--headless")?,
             "--window" => set_bool_flag(&mut window, "--window")?,
@@ -353,6 +389,16 @@ fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliErr
             "--no-audio" => set_bool_flag(&mut no_audio, "--no-audio")?,
             "--execute" => set_bool_flag(&mut execute, "--execute")?,
             "--vfs-root" => take_unique_path_value(&mut vfs_root, it, "--vfs-root")?,
+            "--unresolved-imports" => {
+                if unresolved_imports.is_some() {
+                    return Err(CliError::DuplicateFlag("--unresolved-imports"));
+                }
+                let v = it
+                    .next()
+                    .ok_or(CliError::MissingValue("--unresolved-imports"))?;
+                parse_unresolved_import_policy(&mut unresolved_imports, v)?;
+            }
+            "--no-sidecars" => set_bool_flag(&mut no_sidecars, "--no-sidecars")?,
             "--crash-dir" => take_unique_path_value(&mut crash_dir, it, "--crash-dir")?,
             "--json" => set_bool_flag(&mut json, "--json")?,
             "-h" | "--help" => return Ok(CliCommand::Help),
@@ -382,388 +428,13 @@ fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliErr
         no_audio,
         execute,
         vfs_root,
+        unresolved_imports: unresolved_imports.unwrap_or(UnresolvedImportPolicy::Error),
+        no_sidecars,
         crash_dir,
         json,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_all_subcommands() {
-        assert_eq!(parse_args(["--help"]).unwrap(), CliCommand::Help);
-        assert_eq!(parse_args(["--version"]).unwrap(), CliCommand::Version);
-        assert_eq!(
-            parse_args(["probe", "--json"]).unwrap(),
-            CliCommand::Probe { json: true }
-        );
-        assert_eq!(
-            parse_args(["diag", "--json"]).unwrap(),
-            CliCommand::Diag { json: true }
-        );
-        assert_eq!(
-            parse_args(["diag"]).unwrap(),
-            CliCommand::Diag { json: false }
-        );
-        assert_eq!(
-            parse_args(["self-test"]).unwrap(),
-            CliCommand::SelfTest {
-                crash_dir: None,
-                json: false,
-            }
-        );
-        assert_eq!(
-            parse_args(["self-test", "--crash-dir", "/tmp/crash", "--json"]).unwrap(),
-            CliCommand::SelfTest {
-                crash_dir: Some(PathBuf::from("/tmp/crash")),
-                json: true,
-            }
-        );
-        assert_eq!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/spv",
-                "--cache-dir",
-                "/tmp/cache",
-                "--no-gpl",
-                "--workers",
-                "4",
-                "--json"
-            ])
-            .unwrap(),
-            CliCommand::Warm {
-                spirv_dir: PathBuf::from("/tmp/spv"),
-                cache_dir: PathBuf::from("/tmp/cache"),
-                json: true,
-                enable_gpl: false,
-                workers: Some(4),
-            }
-        );
-        assert_eq!(
-            parse_args([
-                "run",
-                "game.exe",
-                "--headless",
-                "--execute",
-                "--vfs-root",
-                "/tmp/vfs",
-                "--crash-dir",
-                "/tmp/crashes",
-                "--json",
-            ])
-            .unwrap(),
-            CliCommand::Run {
-                pe_path: PathBuf::from("game.exe"),
-                headless: true,
-                window: false,
-                width: None,
-                height: None,
-                title: None,
-                no_audio: false,
-                execute: true,
-                vfs_root: Some(PathBuf::from("/tmp/vfs")),
-                crash_dir: Some(PathBuf::from("/tmp/crashes")),
-                json: true,
-            }
-        );
-        assert_eq!(
-            parse_args([
-                "run",
-                "game.exe",
-                "--window",
-                "--width",
-                "1920",
-                "--height",
-                "1080",
-                "--title",
-                "Leonida Interactive",
-                "--no-audio",
-                "--json",
-            ])
-            .unwrap(),
-            CliCommand::Run {
-                pe_path: PathBuf::from("game.exe"),
-                headless: false,
-                window: true,
-                width: Some(1920),
-                height: Some(1080),
-                title: Some("Leonida Interactive".to_owned()),
-                no_audio: true,
-                execute: false,
-                vfs_root: None,
-                crash_dir: None,
-                json: true,
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_args_and_flag_swallowing() {
-        assert!(parse_args::<[&str; 0], &str>([]).is_err());
-        assert!(parse_args(["unknown"]).is_err());
-        assert!(parse_args(["warm", "--spirv-dir", "/tmp"]).is_err());
-        assert!(parse_args(["run"]).is_err());
-        assert!(matches!(
-            parse_args(["run", ""]),
-            Err(CliError::MissingValue("<pe-path>"))
-        ));
-        assert!(parse_args(["diag", "--bogus"]).is_err());
-
-        // Existing warm flag-swallowing checks.
-        assert!(matches!(
-            parse_args(["warm", "--spirv-dir", "/tmp/s", "--cache-dir", "--json"]),
-            Err(CliError::MissingValue("--cache-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["warm", "--spirv-dir", "--cache-dir", "/tmp/c"]),
-            Err(CliError::MissingValue("--spirv-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["warm", "--spirv-dir", "", "--cache-dir", "/tmp/c"]),
-            Err(CliError::MissingValue("--spirv-dir"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/s",
-                "--cache-dir",
-                "/tmp/c",
-                "--workers",
-                "--json"
-            ]),
-            Err(CliError::MissingValue("--workers"))
-        ));
-
-        // New run/self-test flag-swallowing and missing-value checks.
-        assert!(matches!(
-            parse_args(["self-test", "--crash-dir"]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["self-test", "--crash-dir", "--json"]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["self-test", "--crash-dir", ""]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--vfs-root"]),
-            Err(CliError::MissingValue("--vfs-root"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--vfs-root", "--execute"]),
-            Err(CliError::MissingValue("--vfs-root"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--vfs-root", ""]),
-            Err(CliError::MissingValue("--vfs-root"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--crash-dir"]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--crash-dir", "--json"]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--crash-dir", ""]),
-            Err(CliError::MissingValue("--crash-dir"))
-        ));
-    }
-
-    #[test]
-    fn rejects_duplicate_flags_across_all_subcommands() {
-        assert!(matches!(
-            parse_args(["probe", "--json", "--json"]),
-            Err(CliError::DuplicateFlag("--json"))
-        ));
-        assert!(matches!(
-            parse_args(["diag", "--json", "--json"]),
-            Err(CliError::DuplicateFlag("--json"))
-        ));
-        assert!(matches!(
-            parse_args(["self-test", "--json", "--json"]),
-            Err(CliError::DuplicateFlag("--json"))
-        ));
-        assert!(matches!(
-            parse_args(["self-test", "--crash-dir", "/tmp/a", "--crash-dir", "/tmp/b"]),
-            Err(CliError::DuplicateFlag("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/a",
-                "--spirv-dir",
-                "/tmp/b",
-                "--cache-dir",
-                "/tmp/c"
-            ]),
-            Err(CliError::DuplicateFlag("--spirv-dir"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/a",
-                "--cache-dir",
-                "/tmp/b",
-                "--cache-dir",
-                "/tmp/c"
-            ]),
-            Err(CliError::DuplicateFlag("--cache-dir"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/a",
-                "--cache-dir",
-                "/tmp/b",
-                "--workers",
-                "2",
-                "--workers",
-                "4"
-            ]),
-            Err(CliError::DuplicateFlag("--workers"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/a",
-                "--cache-dir",
-                "/tmp/b",
-                "--no-gpl",
-                "--no-gpl"
-            ]),
-            Err(CliError::DuplicateFlag("--no-gpl"))
-        ));
-        assert!(matches!(
-            parse_args([
-                "warm",
-                "--spirv-dir",
-                "/tmp/a",
-                "--cache-dir",
-                "/tmp/b",
-                "--json",
-                "--json"
-            ]),
-            Err(CliError::DuplicateFlag("--json"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--headless", "--headless"]),
-            Err(CliError::DuplicateFlag("--headless"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--execute", "--execute"]),
-            Err(CliError::DuplicateFlag("--execute"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--json", "--json"]),
-            Err(CliError::DuplicateFlag("--json"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--vfs-root", "/tmp/a", "--vfs-root", "/tmp/b"]),
-            Err(CliError::DuplicateFlag("--vfs-root"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--crash-dir", "/tmp/a", "--crash-dir", "/tmp/b"]),
-            Err(CliError::DuplicateFlag("--crash-dir"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--window", "--window"]),
-            Err(CliError::DuplicateFlag("--window"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--no-audio", "--no-audio"]),
-            Err(CliError::DuplicateFlag("--no-audio"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width", "800", "--width", "1280"]),
-            Err(CliError::DuplicateFlag("--width"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--height", "600", "--height", "720"]),
-            Err(CliError::DuplicateFlag("--height"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title", "A", "--title", "B"]),
-            Err(CliError::DuplicateFlag("--title"))
-        ));
-    }
-
-    #[test]
-    fn validates_interactive_run_flags_and_mutual_exclusion() {
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--headless", "--window"]),
-            Err(CliError::ConflictingFlags("--headless", "--window"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--window", "--headless"]),
-            Err(CliError::ConflictingFlags("--headless", "--window"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width"]),
-            Err(CliError::MissingValue("--width"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width", "--json"]),
-            Err(CliError::MissingValue("--width"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width", "0"]),
-            Err(CliError::InvalidValue { flag: "--width", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width", "99999"]),
-            Err(CliError::InvalidValue { flag: "--width", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--width", "-100"]),
-            Err(CliError::InvalidValue { flag: "--width", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--height", "--no-audio"]),
-            Err(CliError::MissingValue("--height"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--height", "0"]),
-            Err(CliError::InvalidValue { flag: "--height", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title"]),
-            Err(CliError::MissingValue("--title"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title", "--json"]),
-            Err(CliError::MissingValue("--title"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title", ""]),
-            Err(CliError::MissingValue("--title"))
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title", "bad\ntitle"]),
-            Err(CliError::InvalidValue { flag: "--title", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--title", "bad\0title"]),
-            Err(CliError::InvalidValue { flag: "--title", .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--height", "16384"]),
-            Ok(CliCommand::Run { height: Some(16_384), .. })
-        ));
-        assert!(matches!(
-            parse_args(["run", "app.exe", "--height", "16385"]),
-            Err(CliError::InvalidValue { flag: "--height", .. })
-        ));
-    }
-}
+#[path = "cli_tests.rs"]
+mod tests;

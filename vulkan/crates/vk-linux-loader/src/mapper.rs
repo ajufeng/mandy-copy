@@ -5,23 +5,16 @@
 //! [`LoadError::UnsupportedPlatform`].
 
 use crate::error::LoadError;
+use crate::mapper_stage::StagedPeModule;
 use crate::mapper_sys::PERM_EXEC;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::mapper_sys::{
-    PAGE_SIZE, PERM_READ, PERM_WRITE, RawMapping, align_up, perm_bits_to_linux,
-};
-use crate::pe::{ExportEntry, PeImage, RuntimeFunction};
+use crate::pe::{ExportEntry, RuntimeFunction};
 use crate::teb::{GuestTeb, StaticTlsTemplate};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::teb::{MIN_STATIC_TLS_ALIGN, decode_pe_tls_alignment};
 
 pub use crate::mapper_sys::{
     LoadedModuleTable, MappedPeMetadata, UnresolvedImportPolicy, lookup_live_module_metadata,
     unresolved_import_stub_thunk,
 };
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::pe::{ImportSymbol, RelocationKind};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use vk_os_pal::ScopedGuestGs;
 
@@ -92,9 +85,48 @@ const _: () = {
 };
 
 impl MappedPeModule {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_finalized(
+        mapped_base: usize,
+        mapped_len: usize,
+        preferred_base: u64,
+        relocated: bool,
+        entry_point_rva: u32,
+        tls_callback_rvas: Vec<u32>,
+        tls_callback_vas: Vec<u64>,
+        tls_template: Vec<u8>,
+        tls_zero_fill: usize,
+        tls_align: usize,
+        tls_index: Option<u32>,
+        exception_functions: Vec<RuntimeFunction>,
+        exports: Vec<ExportEntry>,
+        section_protections: Vec<SectionProtection>,
+        page_perms: Vec<u8>,
+        unresolved_imports: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            mapped_base,
+            mapped_len,
+            preferred_base,
+            relocated,
+            entry_point_rva,
+            tls_callback_rvas,
+            tls_callback_vas,
+            tls_template,
+            tls_zero_fill,
+            tls_align,
+            tls_index,
+            exception_functions,
+            exports,
+            section_protections,
+            page_perms,
+            unresolved_imports,
+        }
+    }
+
     /// Parses, maps, relocates, resolves imports, and W^X-protects a PE32+ image in memory
     /// using static TLS slot index `0`.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn load(
         bytes: &[u8],
         resolver: &dyn ImportResolver,
@@ -106,386 +138,15 @@ impl MappedPeModule {
     /// Parses, maps, relocates, resolves imports, and W^X-protects a PE32+ image in memory,
     /// assigning `tls_index` to its `IMAGE_TLS_DIRECTORY64::AddressOfIndex` when a `.tls`
     /// directory is present.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn load_with_tls_index(
         bytes: &[u8],
         resolver: &dyn ImportResolver,
         opts: MapOptions,
         tls_index: u32,
     ) -> Result<Self, LoadError> {
-        let pe = PeImage::parse(bytes)?;
-
-        // 1. Up-front section W^X validation.
-        if !opts.allow_rwx {
-            for sec in &pe.sections {
-                if sec.is_rwx() {
-                    return Err(LoadError::RwxSectionRejected {
-                        section: sec.name.clone(),
-                    });
-                }
-            }
-        }
-
-        // 2. Reserve + commit RW anonymous pages for the full image.
-        let mapped_len = align_up(pe.size_of_image as usize, PAGE_SIZE).ok_or(
-            LoadError::OsMemoryFailed {
-                op: "size_of_image align overflow",
-                code: libc::ENOMEM,
-            },
-        )?;
-        let preferred_hint = if opts.force_relocate {
-            None
-        } else {
-            Some(opts.preferred_base_override.unwrap_or(pe.image_base as usize))
-        };
-        let mapping = RawMapping::allocate(
-            mapped_len,
-            preferred_hint,
-            pe.image_base as usize,
-            opts.force_relocate,
-        )?;
-        let mapped_base = mapping.base;
-        let relocated = (mapped_base as u64) != pe.image_base;
-
-        // 3. Copy PE headers & section raw payloads (clamped to `virtual_size` when non-zero).
-        let hdr_copy_len = (pe.size_of_headers as usize)
-            .min(bytes.len())
-            .min(mapped_len);
-        // SAFETY: `mapping` owns `[mapped_base, mapped_base + mapped_len)` with RW permissions,
-        // and `hdr_copy_len <= bytes.len()` and `<= mapped_len`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped_base as *mut u8, hdr_copy_len);
-        }
-
-        for sec in &pe.sections {
-            let copy_len = sec.raw_copy_size() as usize;
-            if copy_len == 0 {
-                continue;
-            }
-            let src_start = sec.raw_offset as usize;
-            let dst_start = sec.virtual_address as usize;
-            let src_end = src_start.checked_add(copy_len).ok_or(LoadError::OsMemoryFailed {
-                op: "section source copy overflow",
-                code: libc::EINVAL,
-            })?;
-            let dst_end = dst_start.checked_add(copy_len).ok_or(LoadError::OsMemoryFailed {
-                op: "section destination copy overflow",
-                code: libc::EINVAL,
-            })?;
-            if dst_end > mapped_len || src_end > bytes.len() {
-                return Err(LoadError::OsMemoryFailed {
-                    op: "section copy bounds",
-                    code: libc::EINVAL,
-                });
-            }
-            // SAFETY: Source and destination ranges were bounds-checked against `bytes` and `mapping`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr().add(src_start),
-                    (mapped_base + dst_start) as *mut u8,
-                    copy_len,
-                );
-            }
-        }
-
-        // 4. Apply base relocations when mapped_base != ImageBase.
-        let delta_u64 = (mapped_base as u64).wrapping_sub(pe.image_base);
-        let delta_i64 = delta_u64 as i64;
-        if relocated {
-            for rel in &pe.relocations {
-                let off = rel.rva as usize;
-                match rel.kind {
-                    RelocationKind::Absolute => {}
-                    RelocationKind::Dir64 => {
-                        let end = off
-                            .checked_add(8)
-                            .ok_or(LoadError::RelocationOutOfBounds { rva: rel.rva })?;
-                        if end > mapped_len {
-                            return Err(LoadError::RelocationOutOfBounds { rva: rel.rva });
-                        }
-                        let ptr = (mapped_base + off) as *mut u64;
-                        // SAFETY: `[off, off + 8)` is inside our exclusively owned RW mapping.
-                        unsafe {
-                            let cur = ptr.read_unaligned();
-                            ptr.write_unaligned(cur.wrapping_add(delta_u64));
-                        }
-                    }
-                    RelocationKind::HighLow => {
-                        if delta_i64 < i64::from(i32::MIN) || delta_i64 > i64::from(i32::MAX) {
-                            return Err(LoadError::RelocationOverflow {
-                                rva: rel.rva,
-                                delta: delta_i64,
-                            });
-                        }
-                        let end = off
-                            .checked_add(4)
-                            .ok_or(LoadError::RelocationOutOfBounds { rva: rel.rva })?;
-                        if end > mapped_len {
-                            return Err(LoadError::RelocationOutOfBounds { rva: rel.rva });
-                        }
-                        let ptr = (mapped_base + off) as *mut u32;
-                        // SAFETY: `[off, off + 4)` is inside our exclusively owned RW mapping.
-                        let cur = unsafe { ptr.read_unaligned() };
-                        let next_i64 = i64::from(cur) + delta_i64;
-                        let Ok(next_u32) = u32::try_from(next_i64) else {
-                            return Err(LoadError::RelocationOverflow {
-                                rva: rel.rva,
-                                delta: delta_i64,
-                            });
-                        };
-                        // SAFETY: `[off, off + 4)` is inside our exclusively owned RW mapping.
-                        unsafe {
-                            ptr.write_unaligned(next_u32);
-                        }
-                    }
-                    RelocationKind::Unknown(kind) => {
-                        return Err(LoadError::UnsupportedRelocationType(kind));
-                    }
-                }
-            }
-        }
-
-        // 5. Resolve every Import Address Table (IAT) slot.
-        let mut unresolved_imports = Vec::new();
-        for imp_mod in &pe.imports {
-            for thunk in &imp_mod.thunks {
-                let (sym_label, maybe_addr) = match &thunk.symbol {
-                    ImportSymbol::ByName { name, .. } => {
-                        (name.clone(), resolver.resolve_by_name(&imp_mod.dll_name, name))
-                    }
-                    ImportSymbol::ByOrdinal(ord) => (
-                        format!("#{ord}"),
-                        resolver.resolve_by_ordinal(&imp_mod.dll_name, *ord),
-                    ),
-                };
-                let resolved = match (maybe_addr, opts.unresolved_import_policy) {
-                    (Some(addr), _) => addr,
-                    (None, UnresolvedImportPolicy::Error) => {
-                        return Err(LoadError::UnresolvedImport {
-                            dll: imp_mod.dll_name.clone(),
-                            symbol: sym_label,
-                        });
-                    }
-                    (None, UnresolvedImportPolicy::LogAndStub) => {
-                        tracing::warn!(
-                            dll = %imp_mod.dll_name,
-                            symbol = %sym_label,
-                            "binding unresolved PE import to diagnostic stub thunk"
-                        );
-                        unresolved_imports.push((imp_mod.dll_name.clone(), sym_label));
-                        unresolved_import_stub_thunk as *const () as usize
-                    }
-                };
-                let off = thunk.iat_rva as usize;
-                let end = off
-                    .checked_add(8)
-                    .ok_or(LoadError::IatOutOfBounds { rva: thunk.iat_rva })?;
-                if end > mapped_len {
-                    return Err(LoadError::IatOutOfBounds { rva: thunk.iat_rva });
-                }
-                let slot = (mapped_base + off) as *mut u64;
-                // SAFETY: `[off, off + 8)` is inside our exclusively owned RW mapping.
-                unsafe {
-                    slot.write_unaligned(resolved as u64);
-                }
-            }
-        }
-
-        // 6. Capture TLS metadata using checked RVAs (never wrapping out-of-image VAs).
-        let mut tls_callback_rvas = Vec::new();
-        let mut tls_callback_vas = Vec::new();
-        let mut tls_template = Vec::new();
-        let mut tls_zero_fill = 0usize;
-        let mut tls_align = MIN_STATIC_TLS_ALIGN;
-        let mut assigned_tls_index = None;
-        if let Some(ref tls) = pe.tls {
-            assigned_tls_index = Some(tls_index);
-            tls_zero_fill = tls.size_of_zero_fill as usize;
-            tls_align = decode_pe_tls_alignment(tls.characteristics);
-            if tls.raw_data_end_va > tls.raw_data_start_va {
-                let tpl_len = (tls.raw_data_end_va - tls.raw_data_start_va) as usize;
-                if let Some(rel_start) = tls.raw_data_start_va.checked_sub(pe.image_base) {
-                    let start = rel_start as usize;
-                    if start.checked_add(tpl_len).is_some_and(|e| e <= mapped_len) {
-                        tls_template.resize(tpl_len, 0);
-                        // SAFETY: `[start, start + tpl_len)` is within our owned mapping.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (mapped_base + start) as *const u8,
-                                tls_template.as_mut_ptr(),
-                                tpl_len,
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(idx_off) = tls.address_of_index_va.checked_sub(pe.image_base) {
-                let idx_off = idx_off as usize;
-                if idx_off.checked_add(4).is_some_and(|e| e <= mapped_len) {
-                    // Assign this module's static TLS slot index (`gs:[0x58][tls_index]`).
-                    // SAFETY: `[idx_off, idx_off + 4)` is inside our owned RW mapping.
-                    unsafe {
-                        ((mapped_base + idx_off) as *mut u32).write_unaligned(tls_index);
-                    }
-                }
-            }
-            for &cb_va in &tls.callback_vas {
-                let Some(cb_rva) = pe.va_to_rva(cb_va) else {
-                    return Err(LoadError::InvalidEntryPoint(0));
-                };
-                if (cb_rva as usize) >= mapped_len {
-                    return Err(LoadError::InvalidEntryPoint(cb_rva));
-                }
-                tls_callback_rvas.push(cb_rva);
-                tls_callback_vas.push((mapped_base as u64) + u64::from(cb_rva));
-            }
-        }
-
-        // 7. Apply strict per-page W^X protections via `mprotect`.
-        let num_pages = mapped_len / PAGE_SIZE;
-        let mut page_perms = vec![0u8; num_pages];
-        let hdr_pages = align_up(pe.size_of_headers as usize, PAGE_SIZE)
-            .unwrap_or(PAGE_SIZE)
-            .min(mapped_len)
-            / PAGE_SIZE;
-        for p in page_perms.iter_mut().take(hdr_pages) {
-            *p |= PERM_READ;
-        }
-
-        let mut section_protections = Vec::with_capacity(pe.sections.len());
-        for sec in &pe.sections {
-            let span = sec.mapped_size() as usize;
-            if span == 0 {
-                continue;
-            }
-            let start_page = (sec.virtual_address as usize) / PAGE_SIZE;
-            let end_byte = (sec.virtual_address as usize)
-                .saturating_add(span)
-                .min(mapped_len);
-            let end_page = align_up(end_byte, PAGE_SIZE).unwrap_or(mapped_len) / PAGE_SIZE;
-
-            let mut perm_bits = 0u8;
-            if sec.is_readable() {
-                perm_bits |= PERM_READ;
-            }
-            if sec.is_writable() {
-                perm_bits |= PERM_WRITE;
-            }
-            if sec.is_executable() {
-                perm_bits |= PERM_EXEC;
-            }
-            for p in &mut page_perms[start_page..end_page.min(num_pages)] {
-                *p |= perm_bits;
-                if !opts.allow_rwx && (*p & (PERM_WRITE | PERM_EXEC)) == (PERM_WRITE | PERM_EXEC) {
-                    return Err(LoadError::RwxSectionRejected {
-                        section: sec.name.clone(),
-                    });
-                }
-            }
-            section_protections.push(SectionProtection {
-                name: sec.name.clone(),
-                virtual_address: (start_page * PAGE_SIZE) as u32,
-                mapped_len: (end_page.saturating_sub(start_page)) * PAGE_SIZE,
-                read: sec.is_readable(),
-                write: sec.is_writable(),
-                execute: sec.is_executable(),
-            });
-        }
-
-        // Coalesce contiguous pages with identical protection and invoke `mprotect`.
-        let mut idx = 0usize;
-        while idx < num_pages {
-            let bits = page_perms[idx];
-            let run_start = idx;
-            while idx < num_pages && page_perms[idx] == bits {
-                idx += 1;
-            }
-            let prot = perm_bits_to_linux(bits);
-            let addr = mapped_base + run_start * PAGE_SIZE;
-            let len = (idx - run_start) * PAGE_SIZE;
-            // SAFETY: `[addr, addr + len)` is a page-aligned subrange of our owned mapping.
-            let rc = unsafe { libc::mprotect(addr as *mut libc::c_void, len, prot) };
-            if rc != 0 {
-                let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
-                return Err(LoadError::OsMemoryFailed {
-                    op: "mprotect",
-                    code,
-                });
-            }
-        }
-
-        tracing::debug!(
-            mapped_base = format_args!("{mapped_base:#x}"),
-            preferred_base = format_args!("{:#x}", pe.image_base),
-            mapped_len,
-            relocated,
-            sections = pe.sections.len(),
-            imports = pe.imports.len(),
-            "mapped PE32+ image natively with W^X protections"
-        );
-
-        let (base, len) = mapping.into_raw();
-        let module = Self {
-            mapped_base: base,
-            mapped_len: len,
-            preferred_base: pe.image_base,
-            relocated,
-            entry_point_rva: pe.entry_point_rva,
-            tls_callback_rvas,
-            tls_callback_vas,
-            tls_template,
-            tls_zero_fill,
-            tls_align,
-            tls_index: assigned_tls_index,
-            exception_functions: pe.exception_functions,
-            exports: pe.exports,
-            section_protections,
-            page_perms,
-            unresolved_imports,
-        };
-        let static_tls_template = module.tls_index.map(|_| StaticTlsTemplate {
-            raw_data: module.tls_template.clone(),
-            zero_fill: module.tls_zero_fill,
-            align: module.tls_align,
-        });
-        crate::mapper_sys::register_live_module_metadata(MappedPeMetadata {
-            mapped_base: module.mapped_base,
-            mapped_len: module.mapped_len,
-            section_protections: module.section_protections.clone(),
-            exception_functions: module.exception_functions.clone(),
-            static_tls_template,
-            tls_callback_vas: module.tls_callback_vas.clone(),
-            tls_callback_rvas: module.tls_callback_rvas.clone(),
-        });
-        Ok(module)
-    }
-
-    /// Portable non-Linux-x86_64 stub returning [`LoadError::UnsupportedPlatform`].
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    pub fn load(
-        bytes: &[u8],
-        resolver: &dyn ImportResolver,
-        opts: MapOptions,
-    ) -> Result<Self, LoadError> {
-        Self::load_with_tls_index(bytes, resolver, opts, 0)
-    }
-
-    /// Portable non-Linux-x86_64 stub returning [`LoadError::UnsupportedPlatform`].
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    pub fn load_with_tls_index(
-        bytes: &[u8],
-        _resolver: &dyn ImportResolver,
-        _opts: MapOptions,
-        _tls_index: u32,
-    ) -> Result<Self, LoadError> {
-        let pe = PeImage::parse(bytes)?;
-        tracing::debug!(
-            size_of_image = pe.size_of_image,
-            "PE32+ parsed on non-Linux-x86_64 host; native mapping unsupported"
-        );
-        Err(LoadError::UnsupportedPlatform(
-            "native Linux x86-64 PE mapping requires target_os=linux and target_arch=x86_64",
-        ))
+        let mut staged = StagedPeModule::stage(bytes, opts, tls_index)?;
+        staged.resolve_imports(resolver, opts.unresolved_import_policy)?;
+        staged.finalize_wx()
     }
 
     /// Returns `true` if `rva` lies within mapped bounds on an executable (`PROT_EXEC`) page.

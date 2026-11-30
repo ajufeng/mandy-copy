@@ -9,6 +9,7 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub use vk_os_pal::teb::{
     GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, TEB_INLINE_TLS_SLOTS,
+    query_current_thread_stack_bounds,
 };
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
 pub use vk_os_pal::teb::{ScopedGuestGs, active_gs_mechanism, read_gs_base};
@@ -31,6 +32,7 @@ const _: () = {
     assert!(align_of::<GuestPeb>() == 4096);
     assert!(size_of::<GuestPeb>() == 4096);
     assert!(offset_of!(GuestPeb, image_base_address) == 0x10);
+    assert!(offset_of!(GuestPeb, ldr) == 0x18);
     assert!(offset_of!(GuestPeb, process_heap) == 0x30);
 };
 
@@ -236,6 +238,32 @@ impl GuestThreadContext {
     pub fn peb(&self) -> &GuestPeb {
         // SAFETY: `self.peb` is valid for the lifetime of `self`.
         unsafe { &*self.peb }
+    }
+
+    /// Returns a mutable reference to the pinned [`GuestPeb`].
+    #[inline]
+    pub fn peb_mut(&mut self) -> &mut GuestPeb {
+        // SAFETY: `self.peb` is exclusively owned by `&mut self`.
+        unsafe { &mut *self.peb }
+    }
+
+    /// Sets `PEB.ProcessHeap` (`+0x30`) on this context's pinned [`GuestPeb`].
+    #[inline]
+    pub fn set_process_heap(&mut self, heap: u64) {
+        self.peb_mut().set_process_heap(heap);
+    }
+
+    /// Sets `PEB.Ldr` (`+0x18`, pointer to `PEB_LDR_DATA`) on this context's pinned [`GuestPeb`].
+    #[inline]
+    pub fn set_peb_ldr(&mut self, ldr: u64) {
+        self.peb_mut().set_peb_ldr(ldr);
+    }
+
+    /// Refreshes `TEB.StackBase` (`+0x08`) and `TEB.StackLimit` (`+0x10`) from the calling
+    /// thread's real OS stack bounds.
+    #[inline]
+    pub fn populate_current_thread_stack_bounds(&mut self) {
+        self.teb_mut().init_current_thread_stack_bounds();
     }
 
     /// Returns the linear address of the static TLS pointer array (`gs:[0x58]`).

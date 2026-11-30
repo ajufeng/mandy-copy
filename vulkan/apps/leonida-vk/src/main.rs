@@ -10,6 +10,7 @@
 mod cli;
 mod diag_support;
 mod interactive;
+mod native_exec;
 mod runner;
 
 use std::path::PathBuf;
@@ -89,6 +90,8 @@ fn run_cli() -> Result<ExitCode, String> {
             no_audio,
             execute,
             vfs_root,
+            unresolved_imports,
+            no_sidecars,
             crash_dir,
             json,
         } => cmd_run(RunOptions {
@@ -101,6 +104,8 @@ fn run_cli() -> Result<ExitCode, String> {
             no_audio,
             execute,
             vfs_root,
+            unresolved_imports,
+            no_sidecars,
             crash_dir,
             json,
         }),

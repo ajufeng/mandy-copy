@@ -114,6 +114,30 @@ impl GuestPeb {
     pub fn new_boxed() -> Box<Self> {
         Box::new(Self::new())
     }
+
+    /// Sets `ProcessHeap` (`PEB + 0x30`).
+    #[inline]
+    pub fn set_process_heap(&mut self, heap: u64) {
+        self.process_heap = heap;
+    }
+
+    /// Reads `ProcessHeap` (`PEB + 0x30`).
+    #[inline]
+    pub const fn process_heap(&self) -> u64 {
+        self.process_heap
+    }
+
+    /// Sets `Ldr` (`PEB + 0x18`, pointer to Win64 `PEB_LDR_DATA`).
+    #[inline]
+    pub fn set_peb_ldr(&mut self, ldr: u64) {
+        self.ldr = ldr;
+    }
+
+    /// Reads `Ldr` (`PEB + 0x18`).
+    #[inline]
+    pub const fn peb_ldr(&self) -> u64 {
+        self.ldr
+    }
 }
 
 /// Page-aligned synthetic Windows x64 Thread Environment Block (`TEB`, `#[repr(C, align(4096))]`).
@@ -168,6 +192,7 @@ const _: () = {
     assert!(size_of::<GuestPeb>() == 4096);
     assert!(offset_of!(GuestPeb, being_debugged) == 0x02);
     assert!(offset_of!(GuestPeb, image_base_address) == 0x10);
+    assert!(offset_of!(GuestPeb, ldr) == 0x18);
     assert!(offset_of!(GuestPeb, process_heap) == 0x30);
     assert!(offset_of!(GuestPeb, number_of_processors) == 0xB8);
     assert!(offset_of!(GuestPeb, os_major_version) == 0x118);
@@ -225,12 +250,22 @@ impl GuestTeb {
         }
     }
 
-    /// Allocates a page-aligned [`GuestTeb`] at a stable heap address and initializes `self_ptr`
-    /// (`gs:[0x30]`) to its own address.
+    /// Allocates a page-aligned [`GuestTeb`] at a stable heap address, initializes `self_ptr`
+    /// (`gs:[0x30]`) to its own address, and populates `stack_base` (`+0x08`) / `stack_limit`
+    /// (`+0x10`) from the calling OS thread's stack bounds.
     pub fn new_boxed() -> Box<Self> {
         let mut teb = Box::new(Self::new_unlinked());
         teb.init_self_ptr();
+        teb.init_current_thread_stack_bounds();
         teb
+    }
+
+    /// Populates `stack_base` (`+0x08`, high address) and `stack_limit` (`+0x10`, low address)
+    /// from the calling thread's OS stack bounds (with a conservative local-variable fallback).
+    #[inline]
+    pub fn init_current_thread_stack_bounds(&mut self) {
+        let (stack_base, stack_limit) = query_current_thread_stack_bounds();
+        self.set_stack_limits(stack_base, stack_limit);
     }
 
     /// Sets `self_ptr` (`+0x30`) to the current linear address of `self`.
@@ -292,9 +327,94 @@ impl GuestTeb {
     }
 }
 
+/// Conservative fallback stack bounds `(stack_base, stack_limit)` anchored around a local stack
+/// variable (`stack_limit < sp < stack_base`, page-aligned).
+#[inline(never)]
+fn conservative_stack_bounds_estimate() -> (u64, u64) {
+    let local_marker: usize = 0;
+    let sp = core::hint::black_box(&local_marker as *const usize) as usize as u64;
+    let stack_base = sp.saturating_add(64 * 1024).saturating_add(4095) & !4095u64;
+    let stack_limit = sp.saturating_sub(1024 * 1024) & !4095u64;
+    (stack_base, stack_limit)
+}
+
+/// Queries the calling OS thread's real stack bounds in Win64 `NT_TIB` convention:
+/// `(stack_base, stack_limit)` where `stack_base` is the high end (top of descending x86-64 stack)
+/// and `stack_limit` is the low end (bottom of usable stack).
+///
+/// On Linux, queries `pthread_getattr_np` + `pthread_attr_getstack` and falls back to a
+/// conservative estimate around a local variable on failure.
+#[inline(never)]
+pub fn query_current_thread_stack_bounds() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let local_marker: usize = 0;
+        let sp = core::hint::black_box(&local_marker as *const usize) as usize;
+        let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::zeroed();
+        // SAFETY: `pthread_self()` returns the calling thread handle and `pthread_getattr_np`
+        // initializes `attr` for the calling thread.
+        if unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) } == 0 {
+            // SAFETY: `pthread_getattr_np` returned 0, so `attr` is initialized and MUST be
+            // destroyed via `pthread_attr_destroy` before returning.
+            let mut attr = unsafe { attr.assume_init() };
+            let mut stack_addr: *mut libc::c_void = core::ptr::null_mut();
+            let mut stack_size: libc::size_t = 0;
+            // SAFETY: `attr` is an initialized `pthread_attr_t`; output pointers are valid.
+            let rc = unsafe { libc::pthread_attr_getstack(&attr, &mut stack_addr, &mut stack_size) };
+            // SAFETY: Always release resources allocated by `pthread_getattr_np`.
+            unsafe {
+                let _ = libc::pthread_attr_destroy(&mut attr);
+            }
+            if rc == 0 && !stack_addr.is_null() && stack_size > 0 {
+                let low = stack_addr as usize;
+                if let Some(high) = low.checked_add(stack_size)
+                    && sp >= low
+                    && sp < high
+                {
+                    return (high as u64, low as u64);
+                }
+            }
+        }
+    }
+    conservative_stack_bounds_estimate()
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux_x64::{
     ScopedGuestGs, active_gs_mechanism, has_fsgsbase, read_gs_base, write_gs_base,
 };
 #[cfg(windows)]
 pub use windows::{ScopedGuestGs, active_gs_mechanism, read_gs_base};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teb_populates_real_stack_bounds_and_peb_setters() {
+        let local: u64 = 0x1234;
+        let sp = core::hint::black_box(&local as *const u64) as usize as u64;
+
+        let teb = GuestTeb::new_boxed();
+        assert!(
+            teb.stack_base > teb.stack_limit,
+            "stack_base ({:#x}) must exceed stack_limit ({:#x})",
+            teb.stack_base,
+            teb.stack_limit
+        );
+        assert!(
+            sp >= teb.stack_limit && sp < teb.stack_base,
+            "current stack pointer {sp:#x} must lie in [{:#x}, {:#x})",
+            teb.stack_limit,
+            teb.stack_base
+        );
+
+        let mut peb = GuestPeb::new_boxed();
+        peb.set_process_heap(0x0010_0000);
+        peb.set_peb_ldr(0x0020_0000);
+        assert_eq!(peb.process_heap(), 0x0010_0000);
+        assert_eq!(peb.peb_ldr(), 0x0020_0000);
+        assert_eq!(peb.process_heap, 0x0010_0000);
+        assert_eq!(peb.ldr, 0x0020_0000);
+    }
+}

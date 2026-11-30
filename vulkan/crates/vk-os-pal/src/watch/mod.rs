@@ -11,8 +11,11 @@
 
 #[cfg(target_os = "linux")]
 pub mod linux_sigsegv;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod linux_trap;
 #[cfg(target_os = "linux")]
 pub mod linux_uffd;
+pub mod trap;
 #[cfg(windows)]
 pub mod windows;
 
@@ -148,10 +151,16 @@ pub fn probe_write_watch_capabilities() -> WriteWatchCapabilities {
 
 #[cfg(target_os = "linux")]
 pub use linux_sigsegv::{SigAltStackGuard, SigsegvGuard};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux_trap::{GuestTrapGuard, guest_trap_stats, register_guest_trap_handler};
 #[cfg(target_os = "linux")]
 pub use linux_uffd::{
     PageRegion, PmScanArg, UffdPagemapWatcher, UffdProbeReport, decode_pagemap_regions_to_64k_pages,
     probe_uffd_pagemap_scan,
+};
+pub use trap::{
+    GuestTrapAction, GuestTrapCallback, GuestTrapContext, STATUS_ACCESS_VIOLATION,
+    STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION, STATUS_INTEGER_DIVIDE_BY_ZERO,
 };
 #[cfg(windows)]
 pub use windows::{WinVehGuard, WinWriteWatch};

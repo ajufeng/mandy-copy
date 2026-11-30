@@ -153,4 +153,15 @@ pub enum LoadError {
         /// Duplicate module name.
         name: String,
     },
+    /// Failed to read a PE executable or sidecar DLL from disk.
+    #[error("I/O error reading '{path}': {detail}")]
+    Io {
+        /// Filesystem path being accessed.
+        path: String,
+        /// Underlying OS I/O error description.
+        detail: String,
+    },
 }
+
+/// Alias for [`LoadError`] used by multi-DLL sidecar loading APIs.
+pub type LoaderError = LoadError;

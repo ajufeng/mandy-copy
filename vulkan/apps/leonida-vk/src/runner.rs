@@ -13,16 +13,17 @@ use vk_diag::{
 };
 use vk_hle_bridge::{ProbeReport, probe_system};
 use vk_linux_hle::SandboxedVfs;
-use vk_linux_loader::{IMAGE_FILE_MACHINE_AMD64, PeImage};
+use vk_linux_loader::{IMAGE_FILE_MACHINE_AMD64, PeImage, UnresolvedImportPolicy};
 
 use crate::diag_support::{
     WrittenCrashBundle, attach_crash_bundle_on_error, load_diag_report, resolve_crash_dir,
     validate_crash_dir, write_and_verify_crash_bundle,
 };
 use crate::interactive::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_TITLE, DEFAULT_WINDOW_WIDTH, InteractiveBackends,
-    InteractiveConfig, InteractiveSession,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_TITLE, DEFAULT_WINDOW_WIDTH, InteractiveConfig,
+    InteractiveSession,
 };
+use crate::native_exec::{NativeExecParams, execute_native_pe};
 
 /// Options passed to [`execute_run`].
 #[derive(Clone, Debug)]
@@ -45,6 +46,10 @@ pub struct RunOptions {
     pub execute: bool,
     /// Optional read-only canonicalized VFS root jail for guest file I/O.
     pub vfs_root: Option<PathBuf>,
+    /// Policy for unresolved PE imports (`Error` strict default vs `LogAndStub`).
+    pub unresolved_imports: UnresolvedImportPolicy,
+    /// Disable automatic sidecar DLL discovery & loading (`--no-sidecars`).
+    pub no_sidecars: bool,
     /// Optional crash-bundle output directory overriding `LEONIDA_VK_CRASH_DIR`.
     pub crash_dir: Option<PathBuf>,
     /// Emit structured JSON output instead of human-readable text.
@@ -107,8 +112,20 @@ pub struct RunReport {
     pub executed: bool,
     /// Return value from the guest PE32+ entry point when `executed == true`.
     pub entry_exit_code: Option<i32>,
+    /// Active unresolved-import policy (`"error"` or `"log-and-stub"`).
+    pub unresolved_import_policy: String,
+    /// Deduplicated `"dll!symbol"` list of imports bound to diagnostic stub thunks.
+    pub stubbed_imports: Vec<String>,
+    /// Sidecar DLL filenames loaded in dependency order alongside the main PE.
+    pub sidecars_loaded: Vec<String>,
+    /// Number of sidecar DLLs whose `DllMain(DLL_PROCESS_ATTACH)` ran before main entry.
+    pub dlls_initialized: usize,
     /// Number of TLS callbacks executed before the entry point.
     pub tls_callbacks_invoked: usize,
+    /// Background `HostMediaRuntime` audio mixer ticks recorded during guest execution.
+    pub media_audio_ticks: u64,
+    /// Background `HostMediaRuntime` Wayland/evdev input pump ticks recorded during execution.
+    pub media_input_ticks: u64,
     /// Actual mapped virtual base address formatted as hex when `executed == true`.
     pub mapped_base_hex: Option<String>,
     /// Whether the mapped PE32+ image was relocated away from its preferred `ImageBase`.
@@ -256,32 +273,47 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
     let mut executed = false;
     let mut entry_exit_code = None;
     let mut tls_callbacks_invoked = 0usize;
+    let mut dlls_initialized = 0usize;
+    let mut sidecars_loaded = Vec::new();
+    let mut stubbed_imports = Vec::new();
     let mut mapped_base_hex = None;
     let mut relocated = None;
     let mut ntsync_backend = None;
     let mut vulkan_runtime_active = false;
     let mut replayed_segments = 0u64;
     let mut composed_presents = 0u64;
+    let mut media_audio_ticks = 0u64;
+    let mut media_input_ticks = 0u64;
+
+    let unresolved_policy_label = match opts.unresolved_imports {
+        UnresolvedImportPolicy::Error => "error",
+        UnresolvedImportPolicy::LogAndStub => "log-and-stub",
+    };
 
     let backends = if opts.execute {
-        match execute_native_pe(
-            &opts.pe_path,
-            &bytes,
-            canonical_vfs_root.as_deref(),
-            &mut interactive,
-            &api_ring,
-            &telemetry,
-        ) {
+        let params = NativeExecParams {
+            pe_path: &opts.pe_path,
+            bytes: &bytes,
+            vfs_root: canonical_vfs_root.as_deref(),
+            unresolved_imports: opts.unresolved_imports,
+            no_sidecars: opts.no_sidecars,
+        };
+        match execute_native_pe(&params, &mut interactive, &api_ring, &telemetry) {
             Ok(outcome) => {
                 executed = true;
                 entry_exit_code = Some(outcome.entry_exit_code);
                 tls_callbacks_invoked = outcome.tls_callbacks_invoked;
+                dlls_initialized = outcome.dlls_initialized;
+                sidecars_loaded = outcome.sidecars_loaded;
+                stubbed_imports = outcome.stubbed_imports;
                 mapped_base_hex = Some(format!("{:#018x}", outcome.mapped_base));
                 relocated = Some(outcome.relocated);
                 ntsync_backend = Some(outcome.ntsync_backend);
                 vulkan_runtime_active = outcome.vulkan_runtime_active;
                 replayed_segments = outcome.replayed_segments;
                 composed_presents = outcome.composed_presents;
+                media_audio_ticks = outcome.media_audio_ticks;
+                media_input_ticks = outcome.media_input_ticks;
                 validation_errors = validation_errors.saturating_add(outcome.runtime_validation_errors);
                 outcome.backends
             }
@@ -340,7 +372,13 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
         input_backend: backends.input_backend,
         executed,
         entry_exit_code,
+        unresolved_import_policy: unresolved_policy_label.to_owned(),
+        stubbed_imports,
+        sidecars_loaded,
+        dlls_initialized,
         tls_callbacks_invoked,
+        media_audio_ticks,
+        media_input_ticks,
         mapped_base_hex,
         relocated,
         ntsync_backend,
@@ -385,17 +423,35 @@ pub fn print_run_text(report: &RunReport) {
         report.validation_errors
     );
     println!(
-        "Execution      : status={} executed={} headless={} exit_code={:?} tls_ran={}",
+        "Execution      : status={} executed={} headless={} exit_code={:?} tls_ran={} dlls_init={}",
         report.status,
         report.executed,
         report.headless,
         report.entry_exit_code,
-        report.tls_callbacks_invoked
+        report.tls_callbacks_invoked,
+        report.dlls_initialized
     );
+    if !report.sidecars_loaded.is_empty() {
+        println!("Sidecars       : {}", report.sidecars_loaded.join(", "));
+    }
+    if report.unresolved_import_policy != "error" || !report.stubbed_imports.is_empty() {
+        println!(
+            "Stubbed Imports: policy={} count={} [{}]",
+            report.unresolved_import_policy,
+            report.stubbed_imports.len(),
+            report.stubbed_imports.join(", ")
+        );
+    }
     println!(
         "Interactive    : presentation={} audio={} input={}",
         report.presentation_mode, report.audio_backend, report.input_backend
     );
+    if report.executed {
+        println!(
+            "Media Runtime  : audio_ticks={} input_ticks={}",
+            report.media_audio_ticks, report.media_input_ticks
+        );
+    }
     if report.vulkan_runtime_active {
         println!(
             "Vulkan Runtime : active=true replayed_segments={} composed_presents={}",
@@ -426,184 +482,6 @@ pub fn print_run_text(report: &RunReport) {
             b.bundle_dir, b.verified, b.json_path
         );
     }
-}
-
-struct NativeExecOutcome {
-    entry_exit_code: i32,
-    tls_callbacks_invoked: usize,
-    mapped_base: usize,
-    relocated: bool,
-    ntsync_backend: String,
-    backends: InteractiveBackends,
-    vulkan_runtime_active: bool,
-    replayed_segments: u64,
-    composed_presents: u64,
-    runtime_validation_errors: u64,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn execute_native_pe(
-    pe_path: &Path,
-    bytes: &[u8],
-    vfs_root: Option<&Path>,
-    interactive: &mut InteractiveSession,
-    api_ring: &ApiTraceRing,
-    telemetry: &TelemetryRecorder,
-) -> Result<NativeExecOutcome, String> {
-    use std::time::Duration;
-    use vk_hle_bridge::{RuntimeConfig, VulkanRuntimeHost};
-    use vk_linux_hle::{HleHostState, LinuxHleResolver, host_state::current_tid_u32};
-    use vk_linux_loader::{GuestThreadContext, MapOptions, MappedPeModule};
-
-    const DLL_PROCESS_ATTACH: u32 = 1;
-
-    let host_state = match vfs_root {
-        Some(root) => HleHostState::with_vfs_root(root)
-            .map_err(|e| format!("failed to initialize HleHostState with VFS root: {e}"))?,
-        None => HleHostState::new(),
-    };
-    let ntsync_backend = format!("{:?}", host_state.ntsync_backend());
-    let backends = interactive.attach_to_hle_host(&host_state);
-    let _hle_guard = host_state.activate();
-
-    let resolver = LinuxHleResolver::new();
-    let module = MappedPeModule::load(bytes, &resolver, MapOptions::default())
-        .map_err(|e| format!("failed to map PE32+ image: {e}"))?;
-
-    // Pre-validate entry point executability BEFORE booting Vulkan or running TLS callbacks so a
-    // malformed PE with a zero or non-executable entry point fails fast with zero side effects.
-    let entry_rva = module.entry_point_rva();
-    if entry_rva == 0 || !module.is_rva_executable(entry_rva) {
-        return Err(format!(
-            "invalid or non-executable PE entry point RVA {entry_rva:#010x}"
-        ));
-    }
-
-    // Boot live `VulkanRuntimeHost` attached to the Wayland/Headless `SurfaceHost` and route
-    // guest `d3d12_x!D3D12XboxCreateDevice` calls to `vk_host.device_x()`.
-    let mut rt_cfg = RuntimeConfig {
-        app_name: "leonida-vk".to_owned(),
-        surface_extent: interactive.surface_extent(),
-        validation: ValidationMode::Auto,
-        synchronization_validation: true,
-        device_selection: DeviceSelection::from_env(),
-        enable_capture_readback: interactive.is_headless(),
-        ..RuntimeConfig::default()
-    };
-    if let Some(dir) = std::env::var_os("LEONIDA_SHADERS") {
-        let p = PathBuf::from(dir);
-        let idx = p.join("index.json");
-        if idx.is_file() {
-            let is_offline_manifest = fs::read_to_string(&idx)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .is_some_and(|v| v.get("manifest_version").is_some());
-            if is_offline_manifest {
-                rt_cfg.offline_spirv_dir = Some(p);
-            } else {
-                eprintln!(
-                    "warning: LEONIDA_SHADERS `{}` is not an OfflineShaderIndex manifest; using OnlineRustSpirvProvider",
-                    idx.display()
-                );
-            }
-        }
-    }
-    let vk_host = if interactive.is_headless() {
-        VulkanRuntimeHost::new_headless(rt_cfg)
-    } else {
-        let surface_host = interactive.take_surface_host()?;
-        VulkanRuntimeHost::new_with_surface(rt_cfg, surface_host)
-    }
-    .map_err(|e| format!("failed to boot VulkanRuntimeHost: {e}"))?;
-    let _d3d12_guard = vk_host.activate_d3d12_device();
-
-    let main_mod_name = pe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("guest.exe");
-    host_state.register_main_module(main_mod_name, module.mapped_base());
-
-    let mut thread_ctx = GuestThreadContext::new(
-        module.mapped_base() as u64,
-        u64::from(std::process::id()),
-        u64::from(current_tid_u32()),
-        module.tls_template(),
-        module.tls_zero_fill(),
-    );
-
-    // SAFETY: Native guest execution was explicitly requested via `--execute`, establishing the
-    // caller trust boundary that the PE image obeys the Win64 ABI without corrupting host memory.
-    // `module` is parsed, relocated, IAT-resolved, and strictly W^X-protected; `call_tls_callbacks`
-    // pre-validates every callback RVA as `PROT_EXEC`; and `_hle_guard`, `_d3d12_guard`, `vk_host`,
-    // and pinned `thread_ctx` outlive the call.
-    let tls_callbacks_invoked = unsafe {
-        module.call_tls_callbacks(thread_ctx.teb_mut(), DLL_PROCESS_ATTACH)
-    }
-    .map_err(|e| format!("TLS callback execution failed: {e}"))?;
-
-    // SAFETY: Native guest execution was explicitly requested via `--execute` under the same
-    // Win64-ABI trust boundary. `entry_rva` was pre-validated non-zero and mapped `PROT_EXEC`
-    // above, and `_hle_guard`, `_d3d12_guard`, `vk_host`, and pinned `thread_ctx` remain live
-    // across the call while `ScopedGuestGs` installs and restores `GS:`.
-    let entry_exit_code = unsafe {
-        module.call_entry_point(thread_ctx.teb_mut(), DLL_PROCESS_ATTACH)
-    }
-    .map_err(|e| format!("entry point execution failed: {e}"))?;
-
-    // Drain live GPU queues & flush any queued `PresentX` frames before collecting metrics and
-    // tearing down `VulkanRuntimeHost` strictly before `InteractiveSession` (`WaylandWindow`).
-    let _ = vk_host.wait_idle(Duration::from_secs(5));
-    let composed_presents = vk_host.composed_present_count();
-    if composed_presents > 0 {
-        let _ = vk_host.flush_present();
-    }
-    let replayed_segments = vk_host.submitter().total_replayed_segments();
-    let runtime_validation_errors = vk_host.validation_error_count();
-    if runtime_validation_errors > 0 {
-        for msg in vk_host.instance().validation_errors() {
-            eprintln!("VVL: {msg}");
-        }
-    }
-    drop(_d3d12_guard);
-    drop(vk_host);
-
-    interactive.pump_and_stop(&host_state);
-
-    telemetry.inc_submits(replayed_segments.max(1));
-    api_ring.push(
-        ApiEventKind::SignalFence,
-        Some(QueueRole::Direct),
-        2,
-        [entry_exit_code as u64, tls_callbacks_invoked as u64],
-    );
-
-    Ok(NativeExecOutcome {
-        entry_exit_code,
-        tls_callbacks_invoked,
-        mapped_base: module.mapped_base(),
-        relocated: module.is_relocated(),
-        ntsync_backend,
-        backends,
-        vulkan_runtime_active: true,
-        replayed_segments,
-        composed_presents,
-        runtime_validation_errors,
-    })
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn execute_native_pe(
-    _pe_path: &Path,
-    _bytes: &[u8],
-    _vfs_root: Option<&Path>,
-    _interactive: &mut InteractiveSession,
-    _api_ring: &ApiTraceRing,
-    _telemetry: &TelemetryRecorder,
-) -> Result<NativeExecOutcome, String> {
-    Err(
-        "native Linux PE execution (`--execute`) requires Linux x86-64 (target_os=linux, target_arch=x86_64)"
-            .to_owned(),
-    )
 }
 
 #[cfg(test)]
@@ -680,16 +558,16 @@ mod tests {
             ..InteractiveConfig::default()
         })
         .expect("headless interactive session");
-        let err = execute_native_pe(
-            Path::new("bad_entry.exe"),
-            &built.bytes,
-            None,
-            &mut interactive,
-            &ring,
-            &telemetry,
-        )
-        .err()
-        .expect("non-executable entry point must be rejected before TLS execution");
+        let params = NativeExecParams {
+            pe_path: Path::new("bad_entry.exe"),
+            bytes: &built.bytes,
+            vfs_root: None,
+            unresolved_imports: UnresolvedImportPolicy::Error,
+            no_sidecars: true,
+        };
+        let err = execute_native_pe(&params, &mut interactive, &ring, &telemetry)
+            .err()
+            .expect("non-executable entry point must be rejected before TLS execution");
         assert!(
             err.contains("non-executable PE entry point"),
             "unexpected error: {err}"

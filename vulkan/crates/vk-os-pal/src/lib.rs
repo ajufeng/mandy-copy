@@ -17,6 +17,8 @@ pub mod vmem;
 pub mod watch;
 
 pub use error::PalError;
+/// Re-exported fast userspace mutex (`parking_lot::Mutex`) shared across PAL/host crates.
+pub use parking_lot::Mutex as PalMutex;
 pub use host_io::{
     AudioFormat, AudioSampleFormat, AudioSink, ChannelLayout, DisplaySurfaceKind, GamepadButtons,
     GamepadState, HdrMetadata, HeadlessWindowHost, InputSource, MouseState, NullInputSource,
@@ -29,6 +31,7 @@ pub use sync::{
 };
 pub use teb::{
     GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, TEB_INLINE_TLS_SLOTS,
+    query_current_thread_stack_bounds,
 };
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
 pub use teb::{ScopedGuestGs, active_gs_mechanism, read_gs_base};
@@ -37,7 +40,9 @@ pub use vmem::{
     VirtualMemoryPal, map_section_shadow_view,
 };
 pub use watch::{
-    FaultCallback, HostPageProtectOps, WriteFaultAction, WriteWatchCapabilities, WriteWatchMode,
+    FaultCallback, GuestTrapAction, GuestTrapCallback, GuestTrapContext, HostPageProtectOps,
+    STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT, STATUS_ILLEGAL_INSTRUCTION,
+    STATUS_INTEGER_DIVIDE_BY_ZERO, WriteFaultAction, WriteWatchCapabilities, WriteWatchMode,
     probe_write_watch_capabilities,
 };
 #[cfg(target_os = "linux")]
@@ -45,5 +50,7 @@ pub use watch::{
     PageRegion, PmScanArg, SigAltStackGuard, SigsegvGuard, UffdPagemapWatcher, UffdProbeReport,
     decode_pagemap_regions_to_64k_pages, probe_uffd_pagemap_scan,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use watch::{GuestTrapGuard, guest_trap_stats, register_guest_trap_handler};
 #[cfg(windows)]
 pub use watch::{WinVehGuard, WinWriteWatch};

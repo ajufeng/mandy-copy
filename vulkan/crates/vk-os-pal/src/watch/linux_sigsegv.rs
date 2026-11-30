@@ -52,8 +52,9 @@ struct PrevSigactionCell(UnsafeCell<libc::sigaction>);
 // and `Release`/`Acquire` via `PREV_ACTION_VALID` before the signal handler reads it.
 unsafe impl Sync for PrevSigactionCell {}
 
-static INSTALL_MUTEX: Mutex<()> = Mutex::new(());
+pub(crate) static INSTALL_MUTEX: Mutex<()> = Mutex::new(());
 static GUARD_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SIGSEGV_TRAMPOLINE_REFS: AtomicUsize = AtomicUsize::new(0);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CTX: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -77,14 +78,14 @@ pub fn sigsegv_fault_stats() -> (u64, u64) {
 }
 
 /// Zero-alloc RAII guard saving and restoring thread-local `errno` across the signal handler.
-struct ErrnoSaveGuard {
+pub(crate) struct ErrnoSaveGuard {
     saved: libc::c_int,
     restored: bool,
 }
 
 impl ErrnoSaveGuard {
     #[inline]
-    fn save() -> Self {
+    pub(crate) fn save() -> Self {
         // SAFETY: `libc::__errno_location` returns a valid pointer to the calling thread's `errno`.
         let saved = unsafe { *libc::__errno_location() };
         Self {
@@ -94,7 +95,7 @@ impl ErrnoSaveGuard {
     }
 
     #[inline]
-    fn restore_now(&mut self) {
+    pub(crate) fn restore_now(&mut self) {
         if !self.restored {
             self.restored = true;
             // SAFETY: Restoring thread-local `errno` before returning or tail-chaining.
@@ -300,7 +301,7 @@ impl Drop for SigAltStackGuard {
 
 /// Extracts whether a Linux `SIGSEGV` (`SEGV_ACCERR`) fault was triggered by a memory write.
 #[inline]
-unsafe fn is_write_fault(info: *const libc::siginfo_t, uctx: *const c_void) -> bool {
+pub(crate) unsafe fn is_write_fault(info: *const libc::siginfo_t, uctx: *const c_void) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         if !uctx.is_null() {
@@ -324,16 +325,25 @@ unsafe fn is_write_fault(info: *const libc::siginfo_t, uctx: *const c_void) -> b
     }
 }
 
-/// Installs a clean `SIG_DFL` disposition for `SIGSEGV` (zeroed flags, empty mask).
+/// Installs a clean `SIG_DFL` disposition for `sig` (zeroed flags, empty mask).
 #[inline]
-unsafe fn restore_sigsegv_default() {
+pub(crate) unsafe fn restore_signal_default(sig: libc::c_int) {
     // SAFETY: Zeroed `libc::sigaction` is valid; setting `sa_sigaction = SIG_DFL` clears stale flags.
     let mut dfl: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
     dfl.sa_sigaction = libc::SIG_DFL;
     // SAFETY: `sigemptyset` and `sigaction` are POSIX async-signal-safe.
     unsafe {
         libc::sigemptyset(&mut dfl.sa_mask);
-        let _ = libc::sigaction(libc::SIGSEGV, &dfl, ptr::null_mut());
+        let _ = libc::sigaction(sig, &dfl, ptr::null_mut());
+    }
+}
+
+/// Installs a clean `SIG_DFL` disposition for `SIGSEGV` (zeroed flags, empty mask).
+#[inline]
+unsafe fn restore_sigsegv_default() {
+    // SAFETY: Delegates directly to `restore_signal_default(SIGSEGV)`.
+    unsafe {
+        restore_signal_default(libc::SIGSEGV);
     }
 }
 
@@ -382,6 +392,19 @@ unsafe extern "C" fn sigsegv_trampoline(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if si_code > 0 {
+        // After `AddressSpace` write-watch declines (or for non-`SEGV_ACCERR` hardware faults),
+        // give the registered async-signal-safe guest trap handler (`STATUS_ACCESS_VIOLATION`)
+        // an opportunity to handle and resume execution directly.
+        // SAFETY: `info` and `uctx` are kernel-provided signal context pointers; `IN_FLIGHT > 0`.
+        if unsafe { crate::watch::linux_trap::try_dispatch_sigsegv_trap(sig, info, uctx) } {
+            in_flight.leave_now();
+            errno_guard.restore_now();
+            return;
+        }
+    }
+
     FAULTS_CHAINED.fetch_add(1, Ordering::Relaxed);
     let prev_opt = if PREV_ACTION_VALID.load(Ordering::SeqCst) {
         // SAFETY: `PREV_SIGACTION` is immutable while `IN_FLIGHT > 0`.
@@ -393,6 +416,13 @@ unsafe extern "C" fn sigsegv_trampoline(
     if let Some(prev) = prev_opt {
         let is_siginfo = (prev.sa_flags & libc::SA_SIGINFO) != 0;
         let handler_addr = prev.sa_sigaction;
+        if handler_addr == libc::SIG_IGN && si_code <= 0 {
+            // Preserve previous `SIG_IGN` disposition for software-raised signals (`kill`/`raise`)
+            // without uninstalling our trampoline or terminating the process.
+            in_flight.leave_now();
+            errno_guard.restore_now();
+            return;
+        }
         let is_callable =
             handler_addr != 0 && handler_addr != libc::SIG_DFL && handler_addr != libc::SIG_IGN;
 
@@ -465,10 +495,99 @@ unsafe extern "C" fn address_space_fault_callback(
     space.handle_veh_write_fault(fault_va).into()
 }
 
+/// Ensures `sigsegv_trampoline` is installed for `SIGSEGV` (reference-counted across
+/// [`SigsegvGuard`] and [`crate::watch::linux_trap::GuestTrapGuard`]).
+///
+/// Caller MUST hold `INSTALL_MUTEX`.
+pub(crate) fn acquire_sigsegv_trampoline_locked() -> Result<(), PalError> {
+    let refs = SIGSEGV_TRAMPOLINE_REFS.load(Ordering::Acquire);
+    if refs > 0 {
+        SIGSEGV_TRAMPOLINE_REFS.store(refs + 1, Ordering::Release);
+        return Ok(());
+    }
+
+    // Defensive drain before mutating `PREV_SIGACTION`.
+    while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+
+    // Capture current `SIGSEGV` action first so `PREV_SIGACTION` is initialized BEFORE our
+    // trampoline can ever execute.
+    // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize.
+    let mut prev: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
+    // SAFETY: Querying current `SIGSEGV` disposition into `prev`.
+    let query_rc = unsafe { libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev) };
+    if query_rc != 0 {
+        return Err(PalError::from_io(
+            "sigaction(query SIGSEGV)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+
+    // SAFETY: Holding `INSTALL_MUTEX`, `SIGSEGV_TRAMPOLINE_REFS == 0`, and `IN_FLIGHT == 0`.
+    unsafe {
+        *PREV_SIGACTION.0.get() = prev;
+    }
+    PREV_ACTION_VALID.store(true, Ordering::Release);
+
+    // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize.
+    let mut action: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    action.sa_sigaction = sigsegv_trampoline as *const () as usize;
+    // SAFETY: Initializes an empty signal mask for `action.sa_mask`.
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+    }
+
+    // SAFETY: Installing `sigsegv_trampoline` with `SA_SIGINFO | SA_ONSTACK`.
+    let rc = unsafe { libc::sigaction(libc::SIGSEGV, &action, ptr::null_mut()) };
+    if rc != 0 {
+        PREV_ACTION_VALID.store(false, Ordering::Release);
+        return Err(PalError::from_io(
+            "sigaction(install SIGSEGV)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+
+    SIGSEGV_TRAMPOLINE_REFS.store(1, Ordering::Release);
+    Ok(())
+}
+
+/// Releases one consumer reference on `sigsegv_trampoline`, restoring `PREV_SIGACTION` when the
+/// last consumer drops, and drains `IN_FLIGHT == 0` so cleared callback/context state is never
+/// observed after drop.
+///
+/// Caller MUST hold `INSTALL_MUTEX` and MUST have already cleared its own atomic callback pointer
+/// with `Ordering::SeqCst`.
+pub(crate) fn release_sigsegv_trampoline_locked() {
+    let prev_refs = SIGSEGV_TRAMPOLINE_REFS.load(Ordering::Acquire);
+    let next_refs = prev_refs.saturating_sub(1);
+    SIGSEGV_TRAMPOLINE_REFS.store(next_refs, Ordering::SeqCst);
+    if next_refs == 0 && PREV_ACTION_VALID.load(Ordering::Acquire) {
+        // SAFETY: `PREV_SIGACTION` was populated when the first consumer installed the trampoline.
+        let prev = unsafe { *PREV_SIGACTION.0.get() };
+        // SAFETY: Restore previous `SIGSEGV` disposition FIRST (while keeping
+        // `PREV_ACTION_VALID == true` until `IN_FLIGHT == 0` so in-flight handlers still chain
+        // to `prev` instead of overwriting it with `SIG_DFL`).
+        unsafe {
+            let _ = libc::sigaction(libc::SIGSEGV, &prev, ptr::null_mut());
+        }
+    }
+    // Drain any threads already inside `sigsegv_trampoline` before clearing `PREV_ACTION_VALID`
+    // or allowing callers to drop owned callback state.
+    while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+    if next_refs == 0 {
+        PREV_ACTION_VALID.store(false, Ordering::SeqCst);
+    }
+}
+
 /// RAII handle owning the process-wide `SIGSEGV(SA_SIGINFO | SA_ONSTACK)` write-fault handler.
 ///
-/// Dropping this guard restores the previous `SIGSEGV` `sigaction`, drains all in-flight signal
-/// handler executions (`IN_FLIGHT == 0`), and only then releases any owned `Arc<AddressSpace>`.
+/// Dropping this guard restores the previous `SIGSEGV` `sigaction` (when no guest trap handler
+/// remains active), drains all in-flight signal handler executions (`IN_FLIGHT == 0`), and only
+/// then releases any owned `Arc<AddressSpace>`.
 pub struct SigsegvGuard {
     owned_space_raw: *const AddressSpace,
 }
@@ -492,51 +611,14 @@ impl SigsegvGuard {
                 what: "SigsegvGuard",
             });
         }
-        // Defensive drain before mutating `PREV_SIGACTION`.
-        while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-            core::hint::spin_loop();
-        }
 
-        // Capture current `SIGSEGV` action first so `PREV_SIGACTION` is initialized BEFORE our
-        // trampoline can ever execute.
-        // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize.
-        let mut prev: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
-        // SAFETY: Querying current `SIGSEGV` disposition into `prev`.
-        let query_rc = unsafe { libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev) };
-        if query_rc != 0 {
-            return Err(PalError::from_io(
-                "sigaction(query SIGSEGV)",
-                std::io::Error::last_os_error(),
-            ));
-        }
-
-        // SAFETY: Holding `INSTALL_MUTEX`, `GUARD_INSTALLED == false`, and `IN_FLIGHT == 0`.
-        unsafe {
-            *PREV_SIGACTION.0.get() = prev;
-        }
-        PREV_ACTION_VALID.store(true, Ordering::Release);
         ACTIVE_CTX.store(ctx, Ordering::Release);
         ACTIVE_CALLBACK.store(callback as usize, Ordering::Release);
 
-        // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize.
-        let mut action: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        action.sa_sigaction = sigsegv_trampoline as *const () as usize;
-        // SAFETY: Initializes an empty signal mask for `action.sa_mask`.
-        unsafe {
-            libc::sigemptyset(&mut action.sa_mask);
-        }
-
-        // SAFETY: Installing `sigsegv_trampoline` with `SA_SIGINFO | SA_ONSTACK`.
-        let rc = unsafe { libc::sigaction(libc::SIGSEGV, &action, ptr::null_mut()) };
-        if rc != 0 {
+        if let Err(err) = acquire_sigsegv_trampoline_locked() {
             ACTIVE_CALLBACK.store(0, Ordering::Release);
             ACTIVE_CTX.store(ptr::null_mut(), Ordering::Release);
-            PREV_ACTION_VALID.store(false, Ordering::Release);
-            return Err(PalError::from_io(
-                "sigaction(install SIGSEGV)",
-                std::io::Error::last_os_error(),
-            ));
+            return Err(err);
         }
 
         GUARD_INSTALLED.store(true, Ordering::Release);
@@ -572,29 +654,12 @@ impl Drop for SigsegvGuard {
     fn drop(&mut self) {
         let _lock = INSTALL_MUTEX.lock();
         if GUARD_INSTALLED.swap(false, Ordering::AcqRel) {
-            if PREV_ACTION_VALID.load(Ordering::Acquire) {
-                // SAFETY: `PREV_SIGACTION` was populated when this guard was installed.
-                let prev = unsafe { *PREV_SIGACTION.0.get() };
-                // SAFETY: Restore previous `SIGSEGV` disposition FIRST so no new threads enter
-                // `sigsegv_trampoline`.
-                unsafe {
-                    let _ = libc::sigaction(libc::SIGSEGV, &prev, ptr::null_mut());
-                }
-            }
             ACTIVE_CALLBACK.store(0, Ordering::SeqCst);
             ACTIVE_CTX.store(ptr::null_mut(), Ordering::SeqCst);
-            PREV_ACTION_VALID.store(false, Ordering::SeqCst);
-
-            // Drain any threads that were already inside `sigsegv_trampoline` before releasing
-            // `owned_space_raw` or allowing a subsequent `install()` to overwrite `PREV_SIGACTION`.
-            // `SeqCst` completes the Dekker pair with `IN_FLIGHT.fetch_add(1, SeqCst)` +
-            // `ACTIVE_CALLBACK.load(SeqCst)` / `PREV_ACTION_VALID.load(SeqCst)`.
-            while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
-                core::hint::spin_loop();
-            }
+            release_sigsegv_trampoline_locked();
         }
         if !self.owned_space_raw.is_null() {
-            // SAFETY: `sigaction` is restored and `IN_FLIGHT == 0`, so no thread can reference `owned_space_raw`.
+            // SAFETY: `ACTIVE_CALLBACK == 0` and `IN_FLIGHT == 0`, so no thread can reference `owned_space_raw`.
             unsafe {
                 drop(Arc::from_raw(self.owned_space_raw));
             }
