@@ -1751,9 +1751,98 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn dual_backedge_wave_read_compiles_and_dispatches() {
+        use super::bitcode::{Attr, Bin, Term};
+        use super::shader::Shader;
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let tid = s.op(s.entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let initial = s.m.bin(s.entry, Bin::Add, tid, one);
+        let outer = s.m.new_block();
+        let inner = s.m.new_block();
+        let read = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.terminate(s.entry, Term::Br(outer));
+        let outer_phi = s.m.phi(outer, s.t.i32);
+        s.m.terminate(outer, Term::Br(inner));
+        let inner_phi = s.m.phi(inner, s.t.i32);
+        let enter = s.m.cmp(inner, super::bitcode::pred::NE, inner_phi, zero);
+        s.m.terminate(inner, Term::CondBr(enter, read, exit));
+        let lane = s.op(read, "waveGetLaneIndex.i32", Attr::ReadOnly, s.t.i32, 111, &[]);
+        let read_value = s.op(
+            read,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            s.t.i32,
+            117,
+            &[inner_phi, lane],
+        );
+        s.m.terminate(read, Term::Br(latch));
+        let next = s.m.bin(latch, Bin::Sub, read_value, one);
+        let which = s.m.cmp(latch, super::bitcode::pred::NE, next, zero);
+        s.m.terminate(latch, Term::CondBr(which, inner, outer));
+        s.m.terminate(exit, Term::Ret);
+        s.m.set_phi(outer_phi, vec![(initial, s.entry), (zero, latch)]);
+        s.m.set_phi(inner_phi, vec![(outer_phi, outer), (next, latch)]);
+        let mask = s.m.i8(1);
+        s.op(
+            exit,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, zero, zero, inner_phi, zero, zero, zero, mask, one],
+        );
+        let dxil = s.finish();
+        if let Some(path) = std::env::var_os("LEONIDA_SYNTHETIC_DXIL_FILE") {
+            std::fs::write(path, &dxil).unwrap();
+        }
+        #[cfg(windows)]
+        let mut dxil = dxil;
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil).unwrap();
+        }
+        #[cfg(windows)]
+        if let Ok(host) = super::host::Host::new(false) {
+            let cs = super::HostShader {
+                stage: super::HwStage::Cs,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: vec![0],
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+            let out = host.dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: Vec::new(),
+                    views: &[super::host::View::RawUav(4)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            ).unwrap();
+            assert_eq!(out[0][0], 0);
+        }
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
