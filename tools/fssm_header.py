@@ -82,6 +82,12 @@ CODE_OFFSET = 0xC0
 CODE_SIZE = 0xC8
 WAVE_FLAGS_OFFSET = 0xD4
 FLAG_WAVE32 = 0x20
+FSSM_PAYLOAD_OFFSET = 0x10
+PS_SLOT_OFFSET = FSSM_PAYLOAD_OFFSET + 0x30  # u64 payload-relative PS record offset (0xB0 on corpus)
+RECORD_HEADER_SIZE = 0x54
+PS_DB_SHADER_CONTROL_REL = 0x138             # u32 DB_SHADER_CONTROL from stage-data base E = 0x10 + rec + 0x54 (= 0x24C when rec = 0xB0)
+DB_DEPTH_BEFORE_SHADER = 1 << 12             # DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER (HLSL [earlydepthstencil])
+DB_DEPTH_STENCIL_EXPORT = 0x7                # Z_EXPORT_ENABLE | STENCIL_TEST_VAL_EXPORT_ENABLE | STENCIL_OP_VAL_EXPORT_ENABLE
 CODE_END = 0xE8
 CODE_END_UNSET = 0xDEADBEEFDEADBEEF
 TAIL_FILLER = 0xBF9F0000
@@ -162,6 +168,25 @@ def wave_size(blob):
     if len(blob) < WAVE_FLAGS_OFFSET + 4 or blob[:4] != MAGIC:
         return None
     return 32 if (_u32(blob, WAVE_FLAGS_OFFSET) & FLAG_WAVE32) else 64
+
+
+def db_shader_control(blob):
+    """Return the pixel shader's DB_SHADER_CONTROL register word, or None.
+
+    In an FSSM blob, payload+0x30 (file offset 0x40) holds the payload-relative u64 offset of the PS
+    stage record (0xB0 across all 12,101 corpus PS blobs). Stage data starts at E = 0x10 + rec + 0x54,
+    and DB_SHADER_CONTROL is the u32 at E + 0x138 (file offset 0x24C when rec == 0xB0). Bit 12 (0x1000)
+    is DEPTH_BEFORE_SHADER (HLSL [earlydepthstencil]); bits 0..2 mark depth/stencil exports.
+    """
+    if len(blob) < PS_SLOT_OFFSET + 8 or blob[:4] != MAGIC:
+        return None
+    rec = _u64(blob, PS_SLOT_OFFSET)
+    if rec < 0x38 or rec == CODE_END_UNSET:
+        return None
+    at = FSSM_PAYLOAD_OFFSET + rec + RECORD_HEADER_SIZE + PS_DB_SHADER_CONTROL_REL
+    if at + 4 > len(blob):
+        return None
+    return _u32(blob, at)
 
 
 def binding_table(blob):

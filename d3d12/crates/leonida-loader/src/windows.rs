@@ -105,6 +105,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OUTPUT_ENV
         );
     }
+    // Leonida: the longest step the title's game time takes a frame (`LEONIDA_SIM_MAX_STEP_MS`), so that frames
+    // under 15 a second do not run in slow motion.
+    // SAFETY: just mapped, and no title code has run.
+    let stepped = unsafe { crate::hooks::max_step(loaded.base(), &prepared.original_hash) };
+    if stepped > 0 {
+        tracing::info!(places = stepped, "game step ({})", crate::hooks::MAX_STEP_ENV);
+    }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.
     if !loaded.info.is_dll() {

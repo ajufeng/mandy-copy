@@ -62,6 +62,9 @@ pub mod aspect;
 pub mod streamline;
 #[cfg(windows)]
 mod fg;
+/// Leonida: AMD FSR 3 frame generation where DLSS Frame Generation does not run (`LEONIDA_FSR_FRAMEGEN`).
+#[cfg(windows)]
+mod fsr;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
 #[cfg(windows)]

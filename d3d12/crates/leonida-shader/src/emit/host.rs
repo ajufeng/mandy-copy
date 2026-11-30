@@ -616,6 +616,28 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     }
 }
 
+/// For a compute shader that reads the host's table of strides
+/// ([`super::SLOT_TABLE_STRIDES`] or [`super::SLOT_STRIDES`]; a raw twin's
+/// bias, `lower.rs` `twin_bias`): its root argument with these words, at its
+/// parameter in [`Host::compute_pipeline`]'s root signature. Left unbound,
+/// the hardware adapter lost the device.
+#[cfg(test)]
+pub fn strides_root(cs: &HostShader, words: Vec<u32>) -> Option<(u32, Root)> {
+    let mut views: Vec<(u8, u8)> = cs
+        .root_cbvs
+        .iter()
+        .map(|&r| (r, 0))
+        .chain(cs.root_srvs.iter().map(|&r| (r, 1)))
+        .chain(cs.root_uavs.iter().map(|&r| (r, 2)))
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    let at = views
+        .iter()
+        .position(|&(slot, kind)| kind == 1 && (slot == super::SLOT_TABLE_STRIDES || slot == super::SLOT_STRIDES))?;
+    Some((1 + at as u32, Root::View { srv: true, data: words }))
+}
+
 /// A root argument for [`Host::draw`].
 #[cfg(test)]
 pub enum Root {

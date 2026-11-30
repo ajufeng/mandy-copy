@@ -41,7 +41,7 @@ Set-Default "LEONIDA_KEYBOARD_PAD" "1"          # keyboard and mouse as a pad wh
 # The title's soft asserts (an int3 the console build carries on from) are stepped over and logged; the one known
 # site is game+0x4ffd879 after the start screen (docs/port_status.md, open items).
 Set-Default "LEONIDA_SKIP_INT3" "1"
-$tables = Join-Path $repo "victory\crates\victory-formats\src\bcpack-tables.bin"
+$tables = Join-Path $repo "d3d12\crates\leonida-formats\src\bcpack-tables.bin"
 if (Test-Path $tables) { Set-Default "LEONIDA_BCPACK_TABLES" $tables }
 
 $logs = Join-Path $Work "logs"

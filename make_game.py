@@ -43,14 +43,16 @@ Long steps log percent and a rough ETA (shader translation shards, asset exports
 weighted by module size, and overall weighted stage completion while they overlap).
 
 On an interactive terminal, a LEONIDA setup screen asks for --jobs and whether to overlap stages, then a
-key-switchable per-stage log view (1-4 / Tab) keeps parallel output demuxed; full logs land in <work>/logs/.
-Pass --no-tui (or redirect stdout) for the plain interleaved console.
+key-switchable per-stage log view (1-4 / Tab) keeps parallel output demuxed. Pass --no-tui (or redirect stdout)
+for the plain interleaved console. Either way each build stage's full log lands in <work>/logs/<stage>.log.
 """
 import argparse
+import codecs
 import functools
 import glob
 import hashlib
 import json
+import locale
 import ntpath
 import os
 import re
@@ -95,6 +97,114 @@ MODEL_ARCHIVES = [
 ]
 
 
+class PlainStageLogs:
+    """The stage logs of a build without the LEONIDA board (--no-tui, or stdout redirected). The console keeps the
+    plain interleaved output, and each stage's lines also go to <work>/logs/<stage>.log, the files the board writes:
+    log() and fail() lines, and the output of the commands run() starts, one line per \\r- or \\n-ended piece as the
+    board splits it. Active (module-level _plain_logs) while run_build_stages runs. A stage's file is opened with its
+    first line; when the folder can't be written, one note goes to stderr and the build goes on without the logs.
+    A command's output is decoded once, and the console and the log both get that text."""
+
+    def __init__(self, stages: list, log_dir: str):
+        self.log_dir = log_dir
+        self.stages = tuple(stages)
+        self.consoles: dict = {}
+        self._lock = threading.Lock()
+        self._unwritable = False
+        # What a text-mode pipe decodes with, so a line reads the same as in the board's log.
+        self.encoding = locale.getpreferredencoding(False)
+
+    def _console(self, stage: "str | None"):
+        if stage not in self.stages:
+            return None
+        with self._lock:
+            console = self.consoles.get(stage)
+            if console is None and not self._unwritable:
+                try:
+                    console = self.consoles[stage] = leonida_tui.StageConsole(
+                        stage, os.path.join(self.log_dir, f"{stage}.log"))
+                except OSError as e:
+                    self._unwritable = True
+                    print(f"cannot write the stage logs in {self.log_dir} ({e.strerror or e}); the build goes on "
+                          "without them", file=sys.stderr, flush=True)
+            return console
+
+    def __enter__(self) -> "PlainStageLogs":
+        global _plain_logs
+        _plain_logs = self
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        global _plain_logs
+        if _plain_logs is self:
+            _plain_logs = None
+        for console in self.consoles.values():
+            console.close()
+        if self.consoles:
+            print(f"stage logs in {self.log_dir}", flush=True)
+        return False
+
+    def write(self, stage: "str | None", line: str) -> None:
+        console = self._console(stage)
+        if console is not None:
+            console.write_line(line)
+
+    def _write_pieces(self, stage: str, data: str) -> str:
+        """Log each \\r- or \\n-ended piece of data (stripped, empty ones dropped); return the unended rest."""
+        *ended, rest = re.split(r"[\r\n]", data)
+        for piece in ended:
+            text = piece.strip()
+            if text:
+                self.write(stage, text)
+        return rest
+
+    @staticmethod
+    def _echo(text: str) -> None:
+        """Show a command's text on the console as it wrote it (\\r and \\r\\n kept), in the console's encoding: a
+        Windows console's sys.stdout.buffer takes UTF-8, so the command's own OEM or ANSI bytes would show wrong."""
+        sys.stdout.flush()   # a log() line printed by another stage's thread goes out first
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return
+        buffer.write(text.encode(sys.stdout.encoding or "utf-8", errors="replace"))
+        buffer.flush()
+
+    def run(self, cmd: list, stage: str, encoding: "str | None" = None, **kw) -> int:
+        """Run cmd with its stdout and stderr through one pipe. Its output is decoded as it comes, with encoding (the
+        one the command writes in; by default what a text-mode pipe decodes with, as on the board), then goes on to
+        the console (so a \\r progress line still redraws in place) and piece by piece to the stage's log. The child
+        keeps the console, so Ctrl+C reaches it as before. Returns the exit code."""
+        decoder = codecs.getincrementaldecoder(encoding or self.encoding)(errors="replace")
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw) as proc:
+            try:
+                rest = ""
+                while True:
+                    chunk = proc.stdout.read1(65536)   # what has arrived, not a full buffer: progress shows at once
+                    text = decoder.decode(chunk, final=not chunk)   # a character split between reads waits for the rest
+                    if text:
+                        self._echo(text)
+                        rest = self._write_pieces(stage, rest + text)
+                    if not chunk:
+                        break
+                self._write_pieces(stage, rest + "\n")
+            except KeyboardInterrupt:   # the child got the Ctrl+C too: a moment to stop on its own, as subprocess.run
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
+                proc.kill()
+                raise
+            except BaseException:   # a failed write: do not leave the child running
+                proc.kill()
+                raise
+            return proc.wait()
+
+
+_plain_logs: "PlainStageLogs | None" = None
+
+
 def log(msg: str) -> None:
     line = f"{time.strftime('%H:%M:%S')}  {msg}"
     board = leonida_tui.current_board()
@@ -102,6 +212,8 @@ def log(msg: str) -> None:
         board.write(leonida_tui.current_stage(), line)
         return
     print(line, flush=True)
+    if _plain_logs is not None:
+        _plain_logs.write(leonida_tui.current_stage(), line)
 
 
 def fail(msg: str) -> "None":
@@ -113,6 +225,8 @@ def fail(msg: str) -> "None":
             board.set_status(stage, "failed")
         # Do not print through the board's stderr proxy (would duplicate into the pane).
         sys.exit(1)
+    if _plain_logs is not None:
+        _plain_logs.write(leonida_tui.current_stage(), f"ERROR: {msg}")
     print(f"\nERROR: {msg}", file=sys.stderr)
     sys.exit(1)
 
@@ -261,6 +375,18 @@ def run(args: list, hint: str = "", check: bool = True, **kw) -> int:
             capture["creationflags"] = capture.get("creationflags", 0) | int(kw["creationflags"])
         proc = subprocess.Popen(cmd, **capture, **extra)
         code = leonida_tui.pump_process(proc, leonida_tui.current_stage(), board)
+        if check and code != 0:
+            fail(f"{os.path.basename(str(args[0]))} exited with {code}" + (f". {hint}" if hint else ""))
+        return code
+    # Without the board, a build stage's commands also go to its log (PlainStageLogs), with the same rule for pipes.
+    stage = leonida_tui.current_stage()
+    if (_plain_logs is not None and stage in _plain_logs.stages and kw.get("stdout") is None
+            and kw.get("stderr") is None and not kw.get("capture_output")):
+        extra = {k: v for k, v in kw.items()
+                 if k not in ("stdout", "stderr", "capture_output", "text", "universal_newlines", "encoding",
+                              "errors")}
+        # A caller's encoding= names what the command writes in; the log and the console get the decoded text.
+        code = _plain_logs.run([str(a) for a in args], stage, encoding=kw.get("encoding"), **extra)
         if check and code != 0:
             fail(f"{os.path.basename(str(args[0]))} exited with {code}" + (f". {hint}" if hint else ""))
         return code
@@ -1521,7 +1647,16 @@ def fspx_cache_complete(spirv: str) -> bool:
         and isinstance(meta.get("fspx_code_sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["fspx_code_sha256"])
         for meta in index.values()
     )
-    return has_compute_key and all(os.path.isfile(os.path.join(spirv, name + ".spv")) for name in index)
+    if not has_compute_key:
+        return False
+    try:
+        for name in index:
+            module = os.stat(os.path.join(spirv, name + ".spv"))
+            if not stat.S_ISREG(module.st_mode) or module.st_size == 0:
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
@@ -1878,10 +2013,12 @@ def exe_shaders(game: str, work: str, mc_signature: str, jobs: int = 1, emulate:
 WAVE64_MODES = ("auto", "on", "off")
 
 # The translator's fallback flags make_game.py can forward, and the argparse attribute each one reads.
-FALLBACK_FLAGS = (("--no-float-controls", "no_float_controls"), ("--bary-fallback", "bary_fallback"),
+FALLBACK_FLAGS = (("--no-float-controls", "no_float_controls"), ("--no-ftz32", "no_ftz32"),
+                  ("--bary-fallback", "bary_fallback"),
                   ("--texel-offset-fallback", "texel_offset_fallback"), ("--mesh-compute", "mesh_compute"),
                   ("--f16-interp-fallback", "f16_interp_fallback"), ("--pc-tail-ubo", "pc_tail_ubo"),
-                  ("--compact-spirv", "compact_spirv"), ("--mesh-serial-waves", "mesh_serial_waves"))
+                  ("--compact-spirv", "compact_spirv"), ("--integer-dot-fallback", "integer_dot_fallback"),
+                  ("--mesh-serial-waves", "mesh_serial_waves"))
 
 
 def fallback_flags(a) -> tuple[str, ...]:
@@ -2044,6 +2181,20 @@ def runtime_gpu_per_vertex():
         return None
 
 
+def runtime_gpu_integer_dot_product():
+    """shaderIntegerDotProduct as tools/vk_subgroup_info.py answers for the GPU the runtime would use (required by
+    Vulkan 1.3, so False only on a Vulkan 1.2 device such as MoltenVK's), or None when it can't be told."""
+    v = runtime_gpu_info().get("integer_dot_product")
+    return v if isinstance(v, bool) else None
+
+
+def runtime_gpu_denorm_ftz_f32():
+    """shaderDenormFlushToZeroFloat32 as tools/vk_subgroup_info.py answers for the GPU the runtime would use (False on
+    drivers such as NVIDIA Vulkan that do not advertise DenormFlushToZero 32), or None when it can't be told."""
+    v = runtime_gpu_info().get("denorm_flush_to_zero_f32")
+    return v if isinstance(v, bool) else None
+
+
 def runtime_gpu_barycentric_fallback():
     """Whether the selected Vulkan GPU's driver has a known BaryCoordKHR bug (Mesa ANV, AMD Windows on gfx90c), or None
     when it can't be told."""
@@ -2088,7 +2239,7 @@ def runtime_gpu_max_push_constants():
 
 
 # Source and data files that produce the translated modules, metadata, partner stubs and native PSO catalog.
-TRANSLATION_SOURCES = ("rdna2spirv.py", "shader_ir.py", "cfg_structure.py", "file_mode.py", "fssm_header.py", "lane_masks.py", "wave64_halves.py",
+TRANSLATION_SOURCES = ("rdna2spirv.py", "descriptor_sources.py", "heap_index_census.py", "shader_ir.py", "cfg_structure.py", "file_mode.py", "fssm_header.py", "lane_masks.py", "wave64_halves.py",
                        "wave64_emulate_opt.py", "spirv_loop_guard.py", "shader_meta.py", "spirv_stubs.py", "spirv_asm.py", "spirv_asm_tables.py",
                        "spirv_opt.py", "report_paths.py", "replace_retry.py", "fssm_unpack.py", "shader_stage_manifest.py",
                        "rdna2_decode.py", "rdna2_isa_tables.py", "gfx10_formats.json",
@@ -2174,6 +2325,22 @@ def _stop_procs(procs: list) -> None:
             pass
 
 
+def _clean_stale_spirv_temps(spirv: str) -> None:
+    """Remove leftover .spirv-*.tmp staging files after all shard processes have stopped."""
+    if not os.path.isdir(spirv):
+        return
+    try:
+        with os.scandir(spirv) as entries:
+            for entry in entries:
+                if entry.name.startswith(".spirv-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 def translation_plan(jobs: int, emulate: bool, fallbacks: tuple[str, ...]) -> dict:
     return {"jobs": jobs, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks),
             "translator": translator_digest()}
@@ -2256,6 +2423,7 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
                 time.sleep(1.0)
     except BaseException:
         _stop_procs(list(procs.values()))
+        _clean_stale_spirv_temps(spirv)
         raise
     if bad:
         # An older index describes the corpus from the run before: keeping it would make the next run take the
@@ -2355,12 +2523,10 @@ def rpf9dump(work: str) -> str:
 
 
 def ttpf_manifest(pool_dir: str) -> dict | None:
-    """An older exporter could publish the manifest after a failed DDS write. Check its promised files on resume."""
+    """Accept the resume manifest only when every listed DDS is a non-empty regular file."""
     try:
         with open(os.path.join(pool_dir, "manifest.json"), encoding="utf-8") as f:
             doc = json.load(f)
-        with os.scandir(pool_dir) as it:
-            have = {e.name for e in it if e.is_file()}
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(doc, dict):
@@ -2368,18 +2534,41 @@ def ttpf_manifest(pool_dir: str) -> dict | None:
     rows, count = doc.get("Textures"), doc.get("Count")
     if not isinstance(rows, list) or type(count) is not int or count != len(rows):
         return None
+    wanted: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or "File" not in row:
             return None
         name = row["File"]
         if name is None:  # The catalog marked this texture unsupported.
             continue
-        if not isinstance(name, str):
+        if not isinstance(name, str) or name != os.path.basename(name):
             return None
-        if name not in have:
-            # An existing file may use another spelling on a case-insensitive volume.
-            if name != os.path.basename(name) or not os.path.isfile(os.path.join(pool_dir, name)):
-                return None
+        wanted.add(name)
+    if not wanted:
+        return doc
+    try:
+        with os.scandir(pool_dir) as it:
+            for entry in it:
+                if entry.name not in wanted:
+                    continue
+                try:
+                    # On Windows, DirEntry.stat() reuses FindFirstFile data for ordinary files and follows symlinks.
+                    output = entry.stat()
+                except OSError:
+                    return None
+                if not stat.S_ISREG(output.st_mode) or output.st_size == 0:
+                    return None
+                wanted.remove(entry.name)
+    except OSError:
+        return None
+    for name in wanted:
+        # An existing file may use another spelling on a case-insensitive volume.
+        try:
+            output = os.stat(os.path.join(pool_dir, name))
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(output.st_mode) or output.st_size == 0:
+            return None
     return doc
 
 
@@ -2930,6 +3119,19 @@ def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, jobs
         log(f"runtime: built. Inspect the game's imports with Wine:\n  {shlex.join([start, '--dry-run'])}")
 
 
+def prompt_glyphs(game: str, pc_glyphs: str | None = None) -> None:
+    """Builds the keyboard-and-mouse and PlayStation button prompt movies the D3D12 runtime serves
+    (docs/prompt_glyphs.md) into d3d12/target, where leonida.exe looks for them: the built-in key caps or the
+    player's own pictures (--pc-glyphs), over the title's movie in <game>/data.rpf. A movie the player made is left
+    alone, one this step made is rebuilt only when its inputs change, and nothing is printed when there is nothing
+    to do. Never fails the build: the title then shows its Xbox glyphs."""
+    try:
+        import prompt_glyph_movies
+        prompt_glyph_movies.build_movies(game, pc_pictures=pc_glyphs, log=log)
+    except Exception as e:  # noqa: BLE001 (button prompts are not worth stopping a build for)
+        log(f"prompt glyphs: not built ({e}); the title shows its Xbox glyphs")
+
+
 def nonempty_path(text: str) -> str:
     """--game/--out/--work/--runtime-build: an empty value would read as 'not given' and fall back to a default."""
     if text.strip() == "":
@@ -3051,6 +3253,8 @@ def pipelines(work: str, out: str, jobs: "int | None" = None, *, runtime_build: 
             # Native setup failures also return 1. A finished pass writes/clears this report even when shaders
             # fail validation; setup failures return before writing it. Do not repeat setup for every batch.
             if code == 1 and not os.path.isfile(inflight):
+                if crashed:
+                    record_crashes(out, spirv, crashed)
                 fail("vk_pipeline_check exited with 1 before writing its work report; check Vulkan initialization "
                      "and report-file access in the output above")
             if code in (0, 1, 2) or interrupted(code):
@@ -3283,7 +3487,8 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True) -> None:
+                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True,
+                     pc_glyphs: str | None = None) -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     split = shader_asset_jobs(stages, jobs, overlap)
@@ -3297,6 +3502,7 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
 
     def fn_runtime():
+        prompt_glyphs(game, pc_glyphs)
         runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3)
 
     def fn_pipelines():
@@ -3420,6 +3626,10 @@ def main() -> int:
     ap.add_argument("--no-sdl3", action="store_true",
                     help="on Windows, build the runtime without downloading SDL3: no GameInput shim, so no controller, "
                          "keyboard or mouse input unless SDL3 is installed (docs/gameinput.md)")
+    ap.add_argument("--pc-glyphs", metavar="DIR", type=nonempty_path,
+                    help="the runtime stage builds the keyboard-and-mouse prompt movie for the D3D12 runtime from "
+                         "these pictures of yours (one *Main_Button_<N>.png per N, docs/prompt_glyphs.md) instead "
+                         "of the built-in key caps")
     ap.add_argument("--runtime-build", metavar="DIR", type=nonempty_path,
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
                          "instead of building it (off Windows: instead of the clang-cl + xwin cross-build); "
@@ -3434,9 +3644,10 @@ def main() -> int:
     ap.add_argument("--compact-spirv", action="store_true",
                     help="run the translator's compact binary pass on all shader libraries (requires spirv-opt)")
     ap.add_argument("--no-float-controls", action="store_true",
-                    help="translate without SignedZeroInfNanPreserve and DenormPreserve (Depends on: #664), for "
-                         "devices whose vk_pipeline_check skips a shader without "
-                         "shaderSignedZeroInfNanPreserveFloat32 or shaderDenormPreserveFloat16")
+                    help="translate without SignedZeroInfNanPreserve, DenormPreserve and DenormFlushToZero (Depends on: "
+                         "#664), for devices whose vk_pipeline_check skips a shader without float-control properties")
+    ap.add_argument("--no-ftz32", action="store_true",
+                    help="translate without DenormFlushToZero 32 (keep software f32 denormal flushes, e.g. llvmpipe)")
     ap.add_argument("--bary-fallback", action="store_true",
                     help="translate raw barycentric reads from an interpolated vec3 input (with a pass-through "
                          "geometry shader the runtime draws), for devices without "
@@ -3460,13 +3671,17 @@ def main() -> int:
     ap.add_argument("--native-mesh", action="store_true",
                     help="keep native mesh shaders on Intel's Windows Vulkan driver instead of turning on "
                          "--mesh-compute (for a driver that fixes BUILD-2202's crash)")
+    ap.add_argument("--integer-dot-fallback", action="store_true",
+                    help="translate the 4x8-bit dot products (v_dot4_*) as extracts, multiplies and adds instead of "
+                         "SPV_KHR_integer_dot_product; on by itself when the runtime's GPU has no "
+                         "shaderIntegerDotProduct (a Vulkan 1.2 device)")
     ap.add_argument("--pc-tail-ubo", action="store_true",
                     help="keep s0..s31 in 128 push-constant bytes and move heap/code base to a set-1 uniform "
                          "block; on by itself when the runtime's GPU reports maxPushConstantsSize below what "
                          "the shaders need (144, or 152 with --mesh-compute)")
     ap.add_argument("--no-tui", action="store_true",
                     help="plain console logs (default when stdout is not a TTY); skip the LEONIDA setup screen "
-                         "and per-stage log view")
+                         "and per-stage log view (the stage logs still go to <work>/logs)")
     a = ap.parse_args()
     if a.loop_limit is not None and not 0 <= a.loop_limit <= 0xffffffff:
         ap.error("--loop-limit must be in 0..4294967295")
@@ -3524,6 +3739,9 @@ def main() -> int:
         if inside:
             fail("--out and --work must be outside the game folder.")
     runtime_build = os.path.abspath(a.runtime_build) if a.runtime_build else None
+    pc_glyphs = os.path.abspath(a.pc_glyphs) if a.pc_glyphs else None
+    if pc_glyphs and not os.path.isdir(pc_glyphs):
+        fail(f"--pc-glyphs: {pc_glyphs} is not a folder")
     if a.stages is None and os.name != "nt" and not runtime_build:
         lacking = cross_build_missing()
         if lacking:
@@ -3577,6 +3795,22 @@ def main() -> int:
             log(f"shaders: the GPU the runtime would use reports maxPushConstantsSize = {max_pc} (< {need_pc}): "
                 "translating with --pc-tail-ubo")
             a.pc_tail_ubo = True
+    if "shaders" in stages and not a.integer_dot_fallback:
+        integer_dot = runtime_gpu_integer_dot_product()
+        if integer_dot is False:
+            log("shaders: the GPU the runtime would use has no shaderIntegerDotProduct (a Vulkan 1.2 device): "
+                "translating with --integer-dot-fallback")
+            a.integer_dot_fallback = True
+        elif integer_dot is None:
+            a.integer_dot_fallback = keep_recorded_fallback("--integer-dot-fallback", work)
+    if "shaders" in stages and not a.no_ftz32 and not a.no_float_controls:
+        ftz32 = runtime_gpu_denorm_ftz_f32()
+        if ftz32 is False:
+            log("shaders: the GPU the runtime would use reports shaderDenormFlushToZeroFloat32 = false: "
+                "translating with --no-ftz32")
+            a.no_ftz32 = True
+        elif ftz32 is None:
+            a.no_ftz32 = keep_recorded_fallback("--no-ftz32", work)
     fallbacks = fallback_flags(a) if "shaders" in stages else ()
     overlap = True
     use_tui = leonida_tui.tui_eligible(a.no_tui)
@@ -3598,12 +3832,15 @@ def main() -> int:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3,
+                             pc_glyphs=pc_glyphs)
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
-        run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
-                         runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                         fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+        with PlainStageLogs(build_stages, os.path.join(work, "logs")):
+            run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
+                             runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3,
+                             pc_glyphs=pc_glyphs)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

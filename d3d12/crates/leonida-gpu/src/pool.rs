@@ -564,30 +564,61 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Forces [`on`] for a test on this thread even if `LEONIDA_TEXTURE_POOL=0`.
+    pub(crate) static TEST_POOL_FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[cfg(test)]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
-    if !on() {
+    // SAFETY: forwarded from caller.
+    unsafe { texture_with_cast(device, desc, state).map(|(t, _)| t) }
+}
+
+/// [`texture`], also returning whether `CreatePlacedResource2` made the texture
+/// castable to `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` (in `D3D12_BARRIER_LAYOUT_COMMON`).
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_with_cast(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, bool)> {
+    #[cfg(test)]
+    let forced = TEST_POOL_FORCE.get();
+    #[cfg(not(test))]
+    let forced = false;
+    if !forced && !on() {
         return None;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
+    let try_cast = crate::texture::want_r9g9b9e5_cast(&d) && crate::texture::castable_r9g9b9e5(device);
+    let info = if try_cast {
+        crate::texture::r9g9b9e5_placed_allocation_info(device, &mut d)
+    } else {
+        d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: plain queries.
+        let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+            d.Alignment = 0;
+            info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        }
+        info
+    };
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -617,12 +648,29 @@ pub(crate) unsafe fn texture(
         }
         heap
     })?;
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: the piece is no one else's; the heap lives while a piece of
-    // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
-    match (result, made) {
-        (Ok(()), Some(made)) => {
+    let allow_fallback = if try_cast {
+        // SAFETY: plain query on `d` so fallback `CreatePlacedResource` only runs if `piece` fits it too.
+        let plain = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        plain.SizeInBytes != u64::MAX
+            && piece.start.is_multiple_of(plain.Alignment.max(1))
+            && plain.SizeInBytes <= piece.len
+    } else {
+        true
+    };
+    // SAFETY: the piece is no one else's; the heap lives while a piece of it is taken.
+    let result = unsafe {
+        crate::texture::create_placed_r9g9b9e5_or_legacy(
+            device,
+            &heap,
+            piece.start,
+            &d,
+            state,
+            None,
+            allow_fallback,
+        )
+    };
+    match result {
+        Ok((made, castable)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
@@ -645,9 +693,9 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Some((made, castable))
         }
-        _ => {
+        Err(_) => {
             lock(&TEXTURES).give(piece, now());
             None
         }

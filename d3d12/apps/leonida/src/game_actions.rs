@@ -11,7 +11,13 @@
 //! - `LEONIDA_GAME_ACTIONS=1` turns it on (off by default until it has been seen to work in the title).
 //! - `LEONIDA_GAME_ACTIONS_RUN="<s>:<command>;..."` asks for commands that many seconds after the start, for a
 //!   test without the keyboard: `info`, `cheat <n>`, `wanted <n>`, `time <h> [m [s]]`, `hours <+-n>`,
-//!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`.
+//!   `pause <0|1>`, `weather <n|name|free>`, `nudge <dx> <dy> <dz> [frames]`, `spawn <model name|0x key>` (a
+//!   vehicle of any model the title has, made by the spawn its vehicle cheats call), `god <0|1>` (the player
+//!   invincible, through the title's natives found by their handlers: `leonida_loader::natives`),
+//!   `teleport <x> <y> <z>` (the title's own teleport, SET_ENTITY_COORDS, in the world's coordinates; the menu's
+//!   Teleport page goes there too), `lift <metres>` (that far above the player's place in the world),
+//!   and
+//!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
 //!
@@ -25,6 +31,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use leonida_loader::game_actions::{self as places, Site, Sites};
+use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
 
 use crate::player::mem;
@@ -62,6 +69,19 @@ pub enum Request {
     /// The ped's position written for so many frames (`LEONIDA_GAME_ACTIONS_WARP=1`). Relative: added to where
     /// the ped is when the request is taken.
     Warp { to: [f32; 3], relative: bool, frames: u32 },
+    /// A vehicle of this model key ([`model_key`]) made by the title's vehicle spawn, as its vehicle cheats make
+    /// theirs (ahead of the player; the vehicle the spawn made before goes, as with the cheats).
+    Spawn(u64),
+    /// The player's ped invincible or not: SET_ENTITY_INVINCIBLE on PLAYER_PED_ID's reference ([`natives`]).
+    God(bool),
+    /// The player's ped set at a place by the title's own teleport: SET_ENTITY_COORDS on PLAYER_PED_ID's reference.
+    Teleport { to: [f32; 3] },
+    /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
+    /// [`Request::Teleport`]).
+    Lift(f32),
+    /// A native by its hash with these argument slots, its first four result slots into the log (for tests: the
+    /// arguments are the caller's to get right).
+    Native { hash: u64, args: Vec<u64> },
     /// What the runtime sees of the title, into the log.
     Info,
 }
@@ -73,6 +93,8 @@ struct Game {
     sites: Sites,
     cheats_update: unsafe extern "win64" fn(),
     defer: unsafe extern "win64" fn(u32, *const Closure),
+    /// The title's natives by hash ([`natives::scan`]).
+    natives: Natives,
 }
 
 static GAME: OnceLock<Game> = OnceLock::new();
@@ -92,6 +114,16 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+/// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
+/// death or a switch of character, is not invincible).
+static GOD: AtomicBool = AtomicBool::new(false);
+static GOD_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether the natives that give the player's place in the world were found; that place, and the update it was read
+/// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
+static WORLD_ON: AtomicBool = AtomicBool::new(false);
+static WORLD: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static WORLD_AT: AtomicU64 = AtomicU64::new(0);
+const WORLD_EVERY: u64 = 15;
 static CLOCK_SYNC: AtomicBool = AtomicBool::new(false);
 /// The position a warp holds, and for how many more frames.
 static WARP: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
@@ -109,6 +141,118 @@ pub fn joaat(name: &str) -> u32 {
     h = h.wrapping_add(h << 3);
     h ^= h >> 11;
     h.wrapping_add(h << 15)
+}
+
+/// A model's key in the title: the low 64 bits of MurmurHash3_x64_128 (seed 0) of its ASCII-lower-cased name. The
+/// title's vehicle cheats hand their models' keys so (one of them is a model name's key of this hash, checked against
+/// the 1.0.2.1 executable); the form is kylepelham/El1xr's finding (`modmenu/names.rs`, GPL-3.0). The hash is
+/// Austin Appleby's public-domain algorithm, written here from its definition ([`murmur3_x64_128_low`]).
+pub fn model_key(name: &str) -> u64 {
+    murmur3_x64_128_low(&name.to_ascii_lowercase().into_bytes())
+}
+
+/// The first 64 bits (h1) of MurmurHash3_x64_128 of `data` with seed 0.
+fn murmur3_x64_128_low(data: &[u8]) -> u64 {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    fn fmix(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+    let mix1 = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    let mix2 = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    let (mut h1, mut h2) = (0u64, 0u64);
+    let blocks = data.chunks_exact(16);
+    let tail = blocks.remainder();
+    for block in blocks {
+        let k1 = u64::from_le_bytes(block[..8].try_into().unwrap());
+        let k2 = u64::from_le_bytes(block[8..].try_into().unwrap());
+        h1 ^= mix1(k1);
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        h2 ^= mix2(k2);
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+    }
+    let word = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    if tail.len() > 8 {
+        h2 ^= mix2(word(&tail[8..]));
+    }
+    if !tail.is_empty() {
+        h1 ^= mix1(word(&tail[..tail.len().min(8)]));
+    }
+    h1 ^= data.len() as u64;
+    h2 ^= data.len() as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1.wrapping_add(h2)
+}
+
+/// Natives by their hash in modpapi/scripthook-vi's native database (CC BY 4.0, build 1.0.2.1). PLAYER_PED_ID takes
+/// nothing and gives the player's ped as a script reference of two slots; SET_ENTITY_INVINCIBLE takes an entity's
+/// reference (two slots) and on or off.
+const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+/// SET_ENTITY_COORDS: an entity's reference (two slots), a place as four packed floats (two slots), three axis
+/// flags, a flag to clear the area, and a float; the database has it go to the title's teleport. CLEAR_PLAYER_WANTED_LEVEL:
+/// a ped's reference (two slots); it resets the ped's wanted state.
+const SET_ENTITY_COORDS: u64 = 0xF9F5_FD94_F97B_C258;
+const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
+/// GET_ENTITY_COORDS: an entity's reference (two slots) and a flag; its place in the world as four floats (two
+/// slots). The title keeps an entity's place at +0x70 relative to an origin of its own, which this native turns into
+/// the world's coordinates SET_ENTITY_COORDS takes: a place read at +0x70 and set through the native was elsewhere
+/// (run d195, the player in the bay far from the deck the numbers were read on).
+const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+
+/// The most argument slots a native call passes.
+const NATIVE_SLOTS: usize = 32;
+
+/// A native's call context as its handler reads it ([`natives`]): the argument slots, where the results go, and the
+/// argument count (a negative one sends the handler down its error block); room after it for fields some handlers
+/// may use. After kylepelham/El1xr's `modmenu/natives.rs` (GPL-3.0).
+#[repr(C)]
+struct CallContext {
+    args: *mut u64,
+    ret: *mut u64,
+    count: i32,
+    rest: [u32; 23],
+}
+
+/// Argument or result slots, 16-byte aligned: a vector is four packed floats in two slots, which a handler may move
+/// with aligned loads and stores.
+#[repr(C, align(16))]
+struct Slots([u64; NATIVE_SLOTS]);
+
+/// Calls the native handler at `entry` with `args` (at most [`NATIVE_SLOTS`]); its first four result slots.
+///
+/// # Safety
+/// `entry` is a native handler of the title ([`natives::scan`]), called on a title thread with the arguments that
+/// native takes.
+unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
+    let mut slots = Slots([0; NATIVE_SLOTS]);
+    let n = args.len().min(NATIVE_SLOTS);
+    slots.0[..n].copy_from_slice(&args[..n]);
+    let mut ret = Slots([0; NATIVE_SLOTS]);
+    let mut context = CallContext { args: slots.0.as_mut_ptr(), ret: ret.0.as_mut_ptr(), count: n as i32, rest: [0; 23] };
+    // SAFETY: the caller's contract: a handler, which takes one call context.
+    let handler: unsafe extern "win64" fn(*mut CallContext) = unsafe { std::mem::transmute(entry) };
+    // SAFETY: as above; the context and its slots live through the call.
+    unsafe { handler(&mut context) };
+    [ret.0[0], ret.0[1], ret.0[2], ret.0[3]]
+}
+
+/// Where a vehicle cheat's handler at `at` calls, if it is one: `sub rsp, 28h; mov rcx, imm64` (the model's key),
+/// then `call rel32` (`code` from `at` on, 19 bytes or more).
+fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
+    let code = code.get(..19)?;
+    if code[..6] != [0x48, 0x83, 0xEC, 0x28, 0x48, 0xB9] || code[14] != 0xE8 {
+        return None;
+    }
+    let rel = i32::from_le_bytes(code[15..19].try_into().ok()?);
+    (at + 19).checked_add_signed(rel as isize)
 }
 
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
@@ -192,6 +336,34 @@ fn parse_command(text: &str) -> Result<Command, String> {
             relative: true,
             frames: if rest.len() > 3 { int(3)?.clamp(1, 600) as u32 } else { 30 },
         },
+        "spawn" => {
+            let word = rest.first().ok_or("spawn: a model's name or 0x key")?;
+            Request::Spawn(match word.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).map_err(|_| format!("spawn: {word} is not a key"))?,
+                None => model_key(word),
+            })
+        }
+        "god" => Request::God(int(0)? != 0),
+        "teleport" => Request::Teleport { to: [float(0)?, float(1)?, float(2)?] },
+        "lift" => Request::Lift(float(0)?),
+        "native" => {
+            let slot = |word: &str| -> Result<u64, String> {
+                match word.strip_prefix("0x") {
+                    Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                    None => word.parse::<i64>().ok().map(|v| v as u64),
+                }
+                .ok_or_else(|| format!("native: {word} is not a number"))
+            };
+            let hash = rest.first().ok_or("native: a hash (0x...) and its arguments")?;
+            if !hash.starts_with("0x") {
+                return Err(format!("native: {hash} is not a 0x hash"));
+            }
+            let args = rest[1..].iter().map(|w| slot(w)).collect::<Result<Vec<u64>, String>>()?;
+            if args.len() > NATIVE_SLOTS {
+                return Err(format!("native: at most {NATIVE_SLOTS} arguments"));
+            }
+            Request::Native { hash: slot(hash)?, args }
+        }
         _ => return Err(format!("{name}: not a command")),
     }))
 }
@@ -401,6 +573,16 @@ impl Game {
                 // The flags the title's own two cheats pass: (0, 1, 1) to raise, (1, 1, 1) to lower.
                 // SAFETY: the title's function with the player's ped, as its cheats call it.
                 unsafe { set(ped, level, u32::from(level < now), 1, 1) };
+                // Cleared, the HUD kept its stars (run d179): the native that resets the ped's wanted state too.
+                if level == 0 && self.natives.find(CLEAR_PLAYER_WANTED_LEVEL).is_some() {
+                    // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments, and
+                    // CLEAR_PLAYER_WANTED_LEVEL the reference's two slots.
+                    if let Ok(me) = unsafe { self.native(PLAYER_PED_ID, &[]) }
+                        && me[0] != 0
+                    {
+                        let _ = unsafe { self.native(CLEAR_PLAYER_WANTED_LEVEL, &[me[0], me[1]]) };
+                    }
+                }
                 // SAFETY: forwarded from this function's contract.
                 let after = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
                 WANTED.store(after, Ordering::Relaxed);
@@ -475,8 +657,118 @@ impl Game {
                 *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, frames.max(1)));
                 Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
             }
+            Request::Spawn(key) => {
+                self.ped().ok_or("no player")?;
+                let spawn = self.spawn_function()?;
+                let call: unsafe extern "win64" fn(u64) =
+                    // SAFETY: the function the title's vehicle cheats call, taken from their code.
+                    unsafe { std::mem::transmute(spawn) };
+                // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
+                unsafe { call(key) };
+                Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
+            }
+            Request::God(on) => {
+                GOD.store(on, Ordering::Relaxed);
+                GOD_AT.store(frame, Ordering::Relaxed);
+                // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                // SAFETY: as above; SET_ENTITY_INVINCIBLE with the reference's two slots and on or off.
+                unsafe { self.native(SET_ENTITY_INVINCIBLE, &[me[0], me[1], u64::from(on)]) }?;
+                Ok(format!("god mode {} (the player's reference {:#x} {:#x})", if on { "on" } else { "off" }, me[0], me[1]))
+            }
+            Request::Teleport { to } => {
+                // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
+                let me = unsafe { self.native(PLAYER_PED_ID, &[]) }?;
+                if me[0] == 0 {
+                    return Err("no player reference".into());
+                }
+                let [x, y, z] = to.map(f32::to_bits);
+                let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
+                // The three axis flags off and the area cleared, as the studio's earlier games' trainers call it
+                // (what the flags do here is not checked); the last float 0.
+                // SAFETY: as above; SET_ENTITY_COORDS with its nine slots.
+                unsafe { self.native(SET_ENTITY_COORDS, &[me[0], me[1], place[0], place[1], 0, 0, 0, 1, 0]) }?;
+                // SAFETY: forwarded from this function's contract.
+                let world = unsafe { self.world_position() };
+                Ok(format!(
+                    "the player set at ({:.1}, {:.1}, {:.1}); now at {world:?} in the world ({:?} as the ped keeps it)",
+                    to[0],
+                    to[1],
+                    to[2],
+                    self.position()
+                ))
+            }
+            Request::Lift(by) => {
+                // SAFETY: forwarded from this function's contract.
+                let [x, y, z] = unsafe { self.world_position() }.ok_or("the player's place in the world does not read")?;
+                // SAFETY: as above.
+                unsafe { self.perform(&Request::Teleport { to: [x, y, z + by] }, frame) }
+            }
+            Request::Native { hash, ref args } => {
+                // SAFETY: forwarded from this function's contract; the arguments are the asker's.
+                let out = unsafe { self.native(hash, args) }?;
+                Ok(format!("native {hash:#018x} {args:x?}: {out:x?}"))
+            }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+        }
+    }
+
+    /// The player's place in the world ([`GET_ENTITY_COORDS`] on PLAYER_PED_ID's reference).
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn world_position(&self) -> Option<[f32; 3]> {
+        // SAFETY: forwarded from this function's contract; PLAYER_PED_ID takes no arguments.
+        let me = unsafe { self.native(PLAYER_PED_ID, &[]) }.ok()?;
+        if me[0] == 0 {
+            return None;
+        }
+        // SAFETY: as above; GET_ENTITY_COORDS with the reference's two slots and its flag.
+        let out = unsafe { self.native(GET_ENTITY_COORDS, &[me[0], me[1], 1]) }.ok()?;
+        let place = [out[0] as u32, (out[0] >> 32) as u32, out[1] as u32].map(f32::from_bits);
+        place.iter().all(|c| c.is_finite() && c.abs() < 1.0e6).then_some(place)
+    }
+
+    /// Calls the native with `hash` ([`call_native`]); its first four result slots.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call, with the arguments that native takes.
+    unsafe fn native(&self, hash: u64, args: &[u64]) -> Result<[u64; 4], String> {
+        let rva = self.natives.find(hash).ok_or_else(|| format!("native {hash:#018x}: not found in this executable"))?;
+        if args.len() > NATIVE_SLOTS {
+            return Err(format!("native {hash:#018x}: at most {NATIVE_SLOTS} arguments"));
+        }
+        // SAFETY: a handler the scan found in the image; the rest is the caller's contract.
+        Ok(unsafe { call_native(self.base + rva as usize, args) })
+    }
+
+    /// The title's vehicle spawn: the function its vehicle cheats call with their model's key, read from their
+    /// code through the cheat table ([`spawn_call_target`]). Every handler of that form must call the same function,
+    /// inside the image, and there must be two or more of them, or the table is not what it was taken for.
+    fn spawn_function(&self) -> Result<usize, String> {
+        let table = self.at(Site::CheatTable).ok_or("the title's cheat table was not found")?;
+        let mut target = None;
+        let mut seen = 0;
+        for slot in 0..places::CHEATS as usize {
+            let Some(handler) = mem::read_u64(table + slot * 8).map(|v| v as usize) else { continue };
+            if !(self.base..self.base + self.size).contains(&handler) {
+                continue;
+            }
+            let Some(code) = mem::read_vec(handler, 19) else { continue };
+            let Some(to) = spawn_call_target(&code, handler) else { continue };
+            if target.is_some_and(|t| t != to) {
+                return Err("the vehicle cheats call different functions".into());
+            }
+            target = Some(to);
+            seen += 1;
+        }
+        match target {
+            Some(to) if seen >= 2 && (self.base..self.base + self.size).contains(&to) => Ok(to),
+            _ => Err(format!("the title's vehicle spawn was not found ({seen} cheats of its form)")),
         }
     }
 
@@ -494,7 +786,14 @@ impl Game {
             RAN_LATER.load(Ordering::Relaxed),
         );
         let ped = self.ped();
-        let _ = writeln!(s, "  player ped {ped:x?}, position {:?}, forward {:?}", self.position(), self.forward());
+        // SAFETY: forwarded from this function's contract.
+        let world = unsafe { self.world_position() };
+        let _ = writeln!(
+            s,
+            "  player ped {ped:x?}, in the world {world:?}, position as the ped keeps it {:?}, forward {:?}",
+            self.position(),
+            self.forward()
+        );
         // The global `player_context` reads: the vehicle the player is in, null on foot.
         let vehicle = self.at(Site::PlayerVehicle).and_then(mem::read_u64);
         let _ = writeln!(s, "  player's vehicle {vehicle:x?}");
@@ -567,6 +866,19 @@ impl Game {
                 }
             }
         }
+        if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
+            WORLD_AT.store(frame, Ordering::Relaxed);
+            // SAFETY: forwarded from this function's contract.
+            if let Some(place) = unsafe { self.world_position() } {
+                *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+            }
+        }
+        if GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY {
+            // SAFETY: forwarded from this function's contract.
+            if let Err(why) = unsafe { self.perform(&Request::God(true), frame) } {
+                log(&format!("update {frame}: god mode kept up: {why}"));
+            }
+        }
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
@@ -605,7 +917,12 @@ fn work_waits(frame: u64) -> bool {
         || WARP.try_lock().is_ok_and(|w| w.is_some())
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
+        || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
+        || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
 }
+
+/// How many of the title's updates apart god mode is given to the player again while it is on.
+const GOD_EVERY: u64 = 60;
 
 /// The title's update step calls this in place of its cheat input function.
 extern "win64" fn frame_hook() {
@@ -661,10 +978,16 @@ fn ask(request: Request) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(request);
 }
 
-/// Where the player's ped is, when the game actions are on and there is one (the title's own global, which its
-/// own position function reads).
+/// Where the player's ped is, when the game actions are on and there is one: its place in the world when the natives
+/// for it were found (read on the title's thread, the last one read; `None` until then), as the teleport takes it;
+/// else the place as the ped keeps it (the title's own global, which its own position function reads). Never one of
+/// them for the other.
 pub fn position() -> Option<[f32; 3]> {
-    GAME.get()?.position()
+    let game = GAME.get()?;
+    if WORLD_ON.load(Ordering::Relaxed) {
+        return *WORLD.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    game.position()
 }
 
 /// The horizontal direction the ped faces, as a unit vector.
@@ -674,9 +997,16 @@ pub fn heading() -> Option<[f32; 2]> {
     (len > 1.0e-3).then(|| [v[0] / len, v[1] / len])
 }
 
-/// A teleport through the game actions: `None` when they are off or the experiment is not allowed.
+/// A teleport through the game actions: the title's own (SET_ENTITY_COORDS) when its natives were found, else the
+/// experiment of writing the ped's position (`LEONIDA_GAME_ACTIONS_WARP=1`); `None` when neither can be done.
 pub fn warp(to: [f32; 3], hold_ms: u32) -> Option<Result<String, String>> {
     let game = GAME.get()?;
+    if [PLAYER_PED_ID, SET_ENTITY_COORDS].iter().all(|&hash| game.natives.find(hash).is_some()) {
+        return Some(game.ready(&[], true).map(|()| {
+            ask(Request::Teleport { to });
+            format!("asked the title to set the player at ({:.1}, {:.1}, {:.1})", to[0], to[1], to[2])
+        }));
+    }
     if !warp_allowed() {
         return None;
     }
@@ -696,6 +1026,13 @@ fn available(id: &str) -> Option<Result<(), String>> {
     let game = GAME.get()?;
     Some(match id {
         "player.heal" => game.ready(CHEAT_SITES, true),
+        "player.god" => game.ready(&[], true).and_then(|()| {
+            [PLAYER_PED_ID, SET_ENTITY_INVINCIBLE]
+                .iter()
+                .all(|&hash| game.natives.find(hash).is_some())
+                .then_some(())
+                .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
+        }),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
         "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
@@ -716,6 +1053,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Number(f64::from(WANTED.load(Ordering::Relaxed).max(0)))
         }
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
+        "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
             let paused = game.at(Site::ClockPaused).and_then(|at| mem::read_vec(at, 1));
@@ -759,6 +1097,14 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             asked(Request::Wanted(level), format!("Asked for wanted level {level}."))
         }
         ("player.clear_wanted", _) => asked(Request::Wanted(0), "Asked for the wanted level to be cleared.".into()),
+        ("player.god", Value::Bool(on)) => {
+            // Shown at once; kept up on the title's thread while on.
+            GOD.store(on, Ordering::Relaxed);
+            asked(
+                Request::God(on),
+                if on { "God mode: the title is asked to make the player invincible." } else { "God mode off." }.into(),
+            )
+        }
         ("player.never_wanted", Value::Bool(on)) => {
             NEVER_WANTED.store(on, Ordering::Relaxed);
             Ok(Some(if on { "The wanted level is cleared whenever it rises." } else { "The wanted level is the title's again." }.into()))
@@ -861,7 +1207,19 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
             std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(base + defer)
         },
         sites,
+        // SAFETY: `install`'s contract (the only caller): the mapped image, none of its code running yet.
+        natives: unsafe { natives::find(base, info) },
     };
+    println!(
+        "game actions   natives: {} found by their handlers ({} hashes at two handlers, {} shapes outside a function)",
+        game.natives.len(),
+        game.natives.repeated,
+        game.natives.unplaced
+    );
+    WORLD_ON.store(
+        [PLAYER_PED_ID, GET_ENTITY_COORDS].iter().all(|&hash| game.natives.find(hash).is_some()),
+        Ordering::Relaxed,
+    );
     println!(
         "game actions   on ({}=1): the title's cheat update is hooked; {} of {} things found; log in {}",
         places::ENV,
@@ -878,6 +1236,65 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
             Ok(script) => run_script(script),
             Err(why) => println!("game actions   LEONIDA_GAME_ACTIONS_RUN not used: {why}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::{CallContext, call_native, model_key, murmur3_x64_128_low, spawn_call_target};
+
+    /// Writes the sum of its arguments, their count and whether both slot arrays are 16-byte aligned (0) into
+    /// its first three result slots, as a native handler writes its results.
+    unsafe extern "win64" fn adder(context: *mut CallContext) {
+        // SAFETY: `call_native`'s context and slots, alive through the call.
+        unsafe {
+            let c = &*context;
+            let args = std::slice::from_raw_parts(c.args, c.count as usize);
+            *c.ret = args.iter().sum();
+            *c.ret.add(1) = c.count as u64;
+            *c.ret.add(2) = (c.args as usize % 16 + c.ret as usize % 16) as u64;
+        }
+    }
+
+    #[test]
+    fn a_native_call_hands_its_handler_the_slots_and_the_count() {
+        // SAFETY: a handler of this test's, which takes one call context.
+        let out = unsafe { call_native(adder as unsafe extern "win64" fn(*mut CallContext) as usize, &[1, 2, 3]) };
+        assert_eq!(out, [6, 3, 0, 0]);
+        // SAFETY: as above.
+        let none = unsafe { call_native(adder as unsafe extern "win64" fn(*mut CallContext) as usize, &[]) };
+        assert_eq!(none, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn model_keys_are_murmur3_x64_128_of_the_lower_cased_name() {
+        // The algorithm's published vectors (seed 0, h1): no tail, a tail of five, two blocks and a tail of 11.
+        assert_eq!(murmur3_x64_128_low(b""), 0);
+        assert_eq!(murmur3_x64_128_low(b"hello"), 0xcbd8_a7b3_41bd_9b02);
+        assert_eq!(murmur3_x64_128_low(b"The quick brown fox jumps over the lazy dog"), 0xe34b_bc7b_bc07_1b6c);
+        // A block and a tail of three.
+        assert_eq!(murmur3_x64_128_low(b"0123456789abcdefXYZ"), 0x99d3_7502_6c4a_901d);
+        assert_eq!(model_key("The quick brown fox jumps over the lazy dog"), 0xbce4_e9fe_e2ad_86b3);
+        assert_eq!(model_key("SANCHEZ"), model_key("sanchez"));
+    }
+
+    #[test]
+    fn a_vehicle_cheat_gives_the_spawn_it_calls() {
+        // sub rsp, 28h; mov rcx, imm64; call rel32 (+0x40), from a handler at 0x1000.
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB9, 1, 2, 3, 4, 5, 6, 7, 8, 0xE8];
+        code.extend_from_slice(&0x40i32.to_le_bytes());
+        assert_eq!(spawn_call_target(&code, 0x1000), Some(0x1000 + 19 + 0x40));
+        // A call backwards.
+        code[15..19].copy_from_slice(&(-0x200i32).to_le_bytes());
+        assert_eq!(spawn_call_target(&code, 0x1000), Some(0x1000 + 19 - 0x200));
+        // Not the form: another register, a jump in place of the call, or too few bytes.
+        let mut other = code.clone();
+        other[5] = 0xBA;
+        assert_eq!(spawn_call_target(&other, 0x1000), None);
+        let mut jump = code.clone();
+        jump[14] = 0xE9;
+        assert_eq!(spawn_call_target(&jump, 0x1000), None);
+        assert_eq!(spawn_call_target(&code[..18], 0x1000), None);
     }
 }
 
@@ -958,7 +1375,21 @@ mod tests {
             parse_command("nudge 1 2 3 5000"),
             d(Request::Warp { to: [1.0, 2.0, 3.0], relative: true, frames: 600 })
         );
-        for wrong in ["", "fly", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan"] {
+        assert_eq!(parse_command("spawn Sanchez"), d(Request::Spawn(model_key("sanchez"))));
+        assert_eq!(parse_command("spawn 0x10d3"), d(Request::Spawn(0x10d3)));
+        assert_eq!(parse_command("god 1"), d(Request::God(true)));
+        assert_eq!(parse_command("god 0"), d(Request::God(false)));
+        assert_eq!(parse_command("teleport 1 2.5 -3"), d(Request::Teleport { to: [1.0, 2.5, -3.0] }));
+        assert_eq!(parse_command("lift 4"), d(Request::Lift(4.0)));
+        assert_eq!(parse_command("native 0x6471F11FF69D8A77"), d(Request::Native { hash: 0x6471_F11F_F69D_8A77, args: vec![] }));
+        assert_eq!(
+            parse_command("native 0x10 1 -1 0xff"),
+            d(Request::Native { hash: 0x10, args: vec![1, u64::MAX, 0xff] })
+        );
+        for wrong in [
+            "", "fly", "cheat", "cheat x", "cheat -1", "wanted", "time", "weather", "nudge 1 2", "nudge 1 2 nan", "spawn",
+            "spawn 0xzz", "god", "native", "native 10", "native 0x10 x", "teleport 1 2", "teleport 1 2 inf",
+        ] {
             assert!(parse_command(wrong).is_err(), "{wrong:?}");
         }
     }

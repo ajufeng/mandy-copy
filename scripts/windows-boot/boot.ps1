@@ -148,6 +148,12 @@ function Get-FirstValue {
     return ""
 }
 
+function Get-BootPath {
+    param([string]$Path)
+    if ($Path) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+    return ""
+}
+
 function Read-SideFile {
     # One line from a text file make_game.py writes beside gta6rt.exe (game_path.txt, shader_path.txt).
     param([string]$Path)
@@ -197,14 +203,14 @@ if (-not $Name) { $Name = "boot-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
 if ($NoInput) { $InputScript = "" }
 if ($Name -notmatch '^[A-Za-z0-9._-]+$') { throw "-Name may hold letters, digits, '.', '_' and '-' only: $Name" }
 
-$Runtime = Get-FirstValue @($Runtime, $env:GTA6RT, (Join-Path $RepoRoot "runtime\build\RelWithDebInfo\gta6rt.exe"))
+$Runtime = Get-BootPath (Get-FirstValue @($Runtime, $env:GTA6RT, (Join-Path $RepoRoot "runtime\build\RelWithDebInfo\gta6rt.exe")))
 $RuntimeDir = Split-Path -Parent $Runtime
-$GameDir = Get-FirstValue @($GameDir, $env:LEONIDA_GAME_DIR, (Read-SideFile (Join-Path $RuntimeDir "game_path.txt")))
-$Exe = Get-FirstValue @($Exe, $env:LEONIDA_EXE, $(if ($GameDir) { Join-Path $GameDir $ExeName } else { "" }))
-$Shaders = Get-FirstValue @($Shaders, $env:LEONIDA_SHADERS)
-$OutDir = Get-FirstValue @($OutDir, $env:LEONIDA_RUNS, (Join-Path $HOME "leonida-runs"))
-$OutDir = [System.IO.Path]::GetFullPath($OutDir)
-$Overlay = Get-FirstValue @($Overlay, (Join-Path $OutDir "overlay"))
+$GameDir = Get-BootPath (Get-FirstValue @($GameDir, $env:LEONIDA_GAME_DIR, (Read-SideFile (Join-Path $RuntimeDir "game_path.txt"))))
+$Exe = Get-BootPath (Get-FirstValue @($Exe, $env:LEONIDA_EXE, $(if ($GameDir) { Join-Path $GameDir $ExeName } else { "" })))
+$Shaders = Get-BootPath (Get-FirstValue @($Shaders, $env:LEONIDA_SHADERS))
+$OutDir = Get-BootPath (Get-FirstValue @($OutDir, $env:LEONIDA_RUNS, (Join-Path $HOME "leonida-runs")))
+$Overlay = Get-BootPath (Get-FirstValue @($Overlay, (Join-Path $OutDir "overlay")))
+$RunDirectory = Join-Path $OutDir ("work_" + $Name)
 $Capture = Join-Path $OutDir ("cap_" + $Name)
 $LogFile = Join-Path $OutDir ($Name + ".log")
 $StdoutFile = Join-Path $OutDir ($Name + ".stdout.log")
@@ -304,8 +310,7 @@ if ($bootEnv["LEONIDA_CAPTURE"]) { $Capture = $bootEnv["LEONIDA_CAPTURE"] }
 # is read here as the runtime's read-only seed (LEONIDA_PIPELINE_JOURNAL_SEED_DIR, docs/d3d12_vulkan.md), so the pipelines
 # it holds are not compiled again in the boot's own cache folder. Only when this shell or -SetEnv/KEY= did not decide, and
 # when the two journals are distinct: the runtime turns its journal off for a seed that is, holds or sits in its writable
-# journal (pipeline_cache_journal.h, resolve_roots). A relative cache folder is resolved by the runtime against its own
-# working folder, so it gets no seed here; a name that cannot be resolved gets none either, rather than a stop.
+# journal (pipeline_cache_journal.h, resolve_roots). A relative or unresolvable cache folder gets no automatic seed.
 if (-not $bootEnv.Contains("LEONIDA_PIPELINE_JOURNAL_SEED_DIR")) {
     # Windows' final path of a folder (GetFinalPathNameByHandle) sees through junctions, symbolic links, substituted
     # and mapped drives, short 8.3 names and the \\?\ and \\.\ prefixes, as the runtime's std::filesystem checks do.
@@ -370,6 +375,19 @@ public static class LeonidaFinalPath {
     if ($seed) { $bootEnv["LEONIDA_PIPELINE_JOURNAL_SEED_DIR"] = $seed }
 }
 
+foreach ($key in @("LEONIDA_SHADERS", "LEONIDA_PIPELINE_CACHE_DIR")) {
+    if ($bootEnv[$key]) { $bootEnv[$key] = Get-BootPath $bootEnv[$key] }
+}
+foreach ($key in @("LEONIDA_COMPAT_DIR", "LEONIDA_DSTORAGE_HISTORY", "LEONIDA_SAVE_DIR",
+                  "LEONIDA_WRITE_DIR", "LEONIDA_XMEM_BACKING_DIR")) {
+    $value = $bootEnv[$key]
+    if ($value -and -not [System.IO.Path]::IsPathRooted($value)) {
+        $bootEnv[$key] = Get-BootPath (Join-Path $RepoRoot $value)
+    }
+}
+$Capture = Get-BootPath $Capture
+if ($bootEnv["LEONIDA_CAPTURE"]) { $bootEnv["LEONIDA_CAPTURE"] = $Capture }
+
 $launchMode = if ($FirstRunUi) { "--first-run-ui" } else { "--run" }
 $gameArgs = @($launchMode, $Exe, "--game-dir", $GameDir, "--overlay", $Overlay, "--trace", $TraceFile, "--trace-d3d12") + $ExtraArgs
 $argLine = ($gameArgs | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
@@ -378,6 +396,7 @@ if (-not $DigestOnly) {
     Write-Output "[boot] $Name  ${Seconds}s  repo $RepoRoot"
     Write-Output "[boot] gta6rt  $Runtime"
     Write-Output "[boot] out     $OutDir"
+    Write-Output "[boot] cwd     $RunDirectory"
     foreach ($k in $bootEnv.Keys) { if ($bootEnv[$k] -ne "") { Write-Output ("[boot] env     {0}={1}" -f $k, $bootEnv[$k]) } }
     Write-Output "[boot] command $(ConvertTo-ProcessArgument $Runtime) $argLine"
 }
@@ -417,7 +436,7 @@ if (-not $DigestOnly) {
             }
         }
 
-        foreach ($d in @($OutDir, $Overlay)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        foreach ($d in @($OutDir, $Overlay, $RunDirectory)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
         if ($bootEnv["LEONIDA_PIPELINE_CACHE_DIR"]) {
             New-Item -ItemType Directory -Force -Path $bootEnv["LEONIDA_PIPELINE_CACHE_DIR"] | Out-Null
         }
@@ -449,7 +468,7 @@ if (-not $DigestOnly) {
             $launchArgs = (@($RepoRoot, $crashDir, $Seconds, $runtimePath, $childCommand) |
                 ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
         }
-        $proc = Start-Process -FilePath $launchFile -ArgumentList $launchArgs -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
+        $proc = Start-Process -FilePath $launchFile -ArgumentList $launchArgs -WorkingDirectory $RunDirectory -NoNewWindow -PassThru `
             -RedirectStandardError $LogFile -RedirectStandardOutput $StdoutFile
         $handle = $proc.Handle   # keeps the exit code readable after the process ends
         $stopped = $false
@@ -481,6 +500,67 @@ if (-not $DigestOnly) {
 }
 
 # -------------------------------------------------------------------------------------------- the digest
+
+function Get-FaultContext {
+    param([string]$Path)
+    $apis = @("vkAcquireNextImageKHR", "vkBeginCommandBuffer", "vkCreateSwapchainKHR", "vkDeviceWaitIdle",
+              "vkEndCommandBuffer", "vkGetFenceStatus", "vkGetQueryPoolResults", "vkGetSemaphoreCounterValue",
+              "vkQueueBindSparse", "vkQueuePresentKHR", "vkQueueSubmit", "vkQueueWaitIdle", "vkResetFences",
+              "vkSignalSemaphore", "vkWaitForFences", "vkWaitSemaphores")
+    $api = "not observed"
+    $query = "not observed"
+    $lost = $false
+    [long]$queues = 0
+    [long]$reported = 0
+    [long]$decoded = 0
+    [long]$unrecognized = 0
+
+    # Select-String streams matches, including a report that arrives after a long trace.
+    $prefix = '^\s*\[rt\] (device-fault: |vulkan: the device was lost \()'
+    Select-String -LiteralPath $Path -CaseSensitive -Pattern $prefix | ForEach-Object {
+        $tag = $_.Matches[0]
+        $record = $_.Line.Substring($tag.Length).TrimEnd()
+        if ($tag.Groups[1].Value -eq "vulkan: the device was lost (") {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                if ($record -cmatch '^(vkWaitSemaphores|vkGetSemaphoreCounterValue) in the fence dispatcher returned VK_ERROR_DEVICE_LOST\)') {
+                    $api = $Matches[1]
+                } elseif ($record.StartsWith("a fence's counter read UINT64_MAX and vkDeviceWaitIdle then returned VK_ERROR_DEVICE_LOST)")) {
+                    $api = "vkDeviceWaitIdle"
+                }
+            }
+        } elseif ($record.StartsWith("VK_ERROR_DEVICE_LOST from ")) {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                $api = "other"
+                if ($record -cmatch '^VK_ERROR_DEVICE_LOST from ([^\s(]+)' -and $apis -ccontains $Matches[1]) {
+                    $api = $Matches[1]
+                }
+            }
+        } elseif ($record -cmatch '^queue \S+ checkpoints=([0-9]+)$') {
+            [uint32]$count = 0
+            if ([uint32]::TryParse($Matches[1], [ref]$count)) {
+                $queues++
+                $reported += $count
+            }
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ submission=[0-9]+ list=[0-9]+ command=[0-9]+ kind=\S+$') {
+            $decoded++
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ marker=\S+ \(unrecognized\)$') {
+            $unrecognized++
+        } elseif ($query -eq "not observed") {
+            if ($record.StartsWith("description:")) {
+                $query = if ($record.EndsWith(" (partial report)")) { "partial" } else { "complete" }
+            } elseif ($record -cmatch '^vkGetDeviceFaultInfoEXT (counts|data) failed \(-?[0-9]+\)$') {
+                $query = "$($Matches[1]) failed"
+            } elseif ($record -ceq "fault info collection failed") {
+                $query = "collection failed"
+            }
+        }
+    }
+    if ($lost -or $query -ne "not observed" -or $queues -or $decoded -or $unrecognized) {
+        "fault context: api=$api, query=$query, queues=$queues, reported=$reported, decoded=$decoded, unrecognized=$unrecognized"
+    }
+}
 
 $py = @(Resolve-Python $Python)
 if ($py.Count) {
@@ -594,6 +674,10 @@ if ($deviceLost -or $faultClasses.Count) {
 }
 $digest.Add("faults:   $faultText")
 if ($wrapped) { $digest.Add("wrapped:  $wrapped lines mention wrapped V#s") }
+if (Test-Path -LiteralPath $LogFile) {
+    $faultContext = Get-FaultContext $LogFile
+    if ($faultContext) { $digest.Add($faultContext) }
+}
 $digest.Add("frames:   $capText")
 $digest.Add("files:    $LogFile, $TraceFile, $SummaryFile")
 $digest | Out-File -FilePath $DigestFile -Encoding utf8

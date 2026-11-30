@@ -12,6 +12,8 @@
 //   bindings 20/21: sampled multisample 2D images / 2D arrays, 256 each (runtime SRVs).
 //   bindings 22/23 and 24/25 are their UINT and SINT equivalents on devices supporting those classes.
 //   bindings 26-28: storage-only 1D-array images by component class, 256 each (STORE_DIMS index 4).
+//   binding  29: 2D r64ui storage images, 1024 (64-bit image atomics, optional with
+//                BindlessFeatures::shader_image_int64_atomics).
 // These are the default counts (BindlessFeatures::counts). size_bindings() sizes the sampled arrays of every
 // single-sample dimension, the samplers and the storage arrays from the device's limits instead; the shaders declare
 // runtime arrays, so any count works for them.
@@ -76,6 +78,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -90,17 +93,19 @@ namespace leonida {
 enum class ImageDimension : std::uint32_t { dim_2d, dim_2d_array, dim_3d, dim_1d, dim_1d_array, dim_2d_ms, dim_2d_ms_array };
 
 // Storage views of one image by the component type a shader reads or writes it with (the translator picks by the
-// T# format at run time). r32ui is for the atomic instructions, whose image type is R32ui (2D and 3D only).
+// T# format at run time). r32ui is for 32-bit atomic instructions (2D and 3D only); r64ui is for 64-bit atomic
+// instructions (2D only, binding 29, when BindlessFeatures::shader_image_int64_atomics is enabled).
 // A null view leaves the fallback in that binding.
 struct StorageViews {
     VkImageView as_float = VK_NULL_HANDLE;
     VkImageView as_uint = VK_NULL_HANDLE;
     VkImageView as_sint = VK_NULL_HANDLE;
     VkImageView r32ui = VK_NULL_HANDLE;
+    VkImageView r64ui = VK_NULL_HANDLE;
 };
 
 namespace bindless {
-inline constexpr std::uint32_t binding_count = 29;
+inline constexpr std::uint32_t binding_count = 30;
 constexpr std::array<std::uint32_t, binding_count> default_counts();
 } // namespace bindless
 
@@ -111,6 +116,9 @@ struct BindlessFeatures {
     // descriptors (stores and atomics through them are discarded, loads read zero). Without it they are 1x1 images
     // of their own, apart from the sampled fallbacks, which no store reaches.
     bool null_descriptor = false;
+    // VK_EXT_shader_image_atomic_int64's shaderImageInt64Atomics is enabled on the device and VK_FORMAT_R64_UINT
+    // supports optimal-tiling STORAGE_IMAGE | STORAGE_IMAGE_ATOMIC: binding 29 (2D r64ui storage images) is included.
+    bool shader_image_int64_atomics = false;
     // Fallback sample counts for RGBA8_UNORM, R32_UINT, R32_SINT. A single sample omits that class's MS bindings.
     std::array<VkSampleCountFlagBits, 3> ms_samples{
         VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT};
@@ -130,10 +138,11 @@ inline constexpr std::uint32_t sampler_binding = 1;
 inline constexpr std::uint32_t first_ms_binding = 20;
 inline constexpr std::uint32_t ms_binding_count = 6;
 inline constexpr std::uint32_t first_1d_array_storage_binding = first_ms_binding + ms_binding_count;
+inline constexpr std::uint32_t r64ui_binding = 29;
 inline constexpr std::uint32_t no_binding = 0xffffffffu;
 
 // Indexed by binding number. Keep the literal extent for tools/spirv_metal_set0.py.
-inline constexpr std::array<Binding, 29> bindings = {{
+inline constexpr std::array<Binding, 30> bindings = {{
     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},   {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024},
     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
@@ -148,7 +157,7 @@ inline constexpr std::array<Binding, 29> bindings = {{
     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
-    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
 }};
 
 static_assert(bindings.size() == binding_count);
@@ -164,6 +173,7 @@ constexpr bool ms_binding(std::uint32_t binding) {
 }
 
 constexpr bool binding_enabled(std::uint32_t binding, const BindlessFeatures& features) {
+    if (binding == r64ui_binding) return features.shader_image_int64_atomics;
     return !ms_binding(binding) || features.ms_samples[(binding - first_ms_binding) / 2] != VK_SAMPLE_COUNT_1_BIT;
 }
 
@@ -174,7 +184,7 @@ constexpr void limit_ms_bindings(BindlessFeatures& features, std::uint32_t sampl
     const auto& counts = features.counts;
     std::uint32_t sampled = 0, total = 0;
     for (std::uint32_t b = 0; b < binding_count; ++b) {
-        if (ms_binding(b)) continue;
+        if (ms_binding(b) || !binding_enabled(b, features)) continue;
         if (bindings[b].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) sampled += counts[b];
         if (bindings[b].type != VK_DESCRIPTOR_TYPE_SAMPLER) total += counts[b];
     }
@@ -316,6 +326,7 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
             const std::uint32_t held = capped ? std::min(storage, capacity) : storage;
             for (std::uint32_t c = 0; c < 3; ++c) counts[storage_binding(dimension, c)] = held;
             if (r32ui_binding(dimension) != no_binding) counts[r32ui_binding(dimension)] = held;
+            if (dimension == ImageDimension::dim_2d) counts[r64ui_binding] = held;
         }
     };
     const auto fits = [&](std::uint32_t headroom, std::uint64_t set_limit) {
@@ -398,6 +409,7 @@ public:
         : device_(device), memory_(memory), features_(features), families_(std::move(families)),
           table_(64, descriptor_hash) {
         ok_ = vk_.load(get, device) && create_layout() && create_fallbacks() && create_table_buffers() && fill();
+        sync_fast_state();
     }
 
     ~BindlessSet() {
@@ -413,6 +425,7 @@ public:
         };
         for (const auto& image : fallback_images_) destroy_image(image);
         for (const auto& image : storage_fallback_images_) destroy_image(image);
+        destroy_image(r64ui_fallback_image_);
         if (pool_) vk_.vkDestroyDescriptorPool(device_, pool_, nullptr);  // frees the set
         if (layout_) vk_.vkDestroyDescriptorSetLayout(device_, layout_, nullptr);
     }
@@ -438,12 +451,22 @@ public:
     std::uint32_t sampler_capacity() const { return features_.counts[bindless::sampler_binding]; }
     // How many more images of a dimension, or samplers, add_image and add_sampler can take before they return 0.
     std::uint32_t free_images(ImageDimension dimension) const {
-        const auto& used = image_used_[std::uint32_t(dimension)];
-        return std::uint32_t(std::count(used.begin(), used.end(), std::uint8_t(0)));
+        const std::uint32_t d = std::uint32_t(dimension);
+        return free_low_count_[d] + free_high_count_[d];
     }
-    std::uint32_t free_samplers() const {
-        return std::uint32_t(std::count(sampler_used_.begin(), sampler_used_.end(), std::uint8_t(0)));
+    std::uint32_t free_storage_images(ImageDimension dimension) const {
+        return free_low_count_[std::uint32_t(dimension)];
     }
+    std::uint32_t total_free_images() const noexcept {
+        return total_free_images_.load(std::memory_order_acquire);
+    }
+    bool has_free_image(ImageDimension dimension, bool stores, std::uint32_t sampled_class = 0) const {
+        if (!stores && bindless::sampled_binding(dimension) == bindless::no_binding) return false;
+        if (bindless::multisampled(dimension) && (stores || !supports_ms_class(sampled_class))) return false;
+        const std::uint32_t d = std::uint32_t(dimension);
+        return stores ? (free_low_count_[d] > 0) : (free_low_count_[d] + free_high_count_[d] > 0);
+    }
+    std::uint32_t free_samplers() const { return free_sampler_count_; }
     // Set 0 of every pipeline layout made for translated shaders.
     VkDescriptorSetLayout layout() const { return layout_; }
     // Bound at set 0. flush() updates it in place until flush_replaces_table() is true: then the flush makes a new
@@ -451,15 +474,23 @@ public:
     // that bound the previous set keeps it, intact, until release_retired() frees it.
     VkDescriptorSet set() const { return set_; }
 
+    // Lock-free clean-state queries for the submission hot path (published with release semantics after every mutation
+    // under the owner's descriptor lock, so clean submissions skip descriptor_mutex completely).
+    bool needs_prepare() const noexcept { return needs_prepare_.load(std::memory_order_acquire); }
+    VkDescriptorSet current_set() const noexcept { return current_set_.load(std::memory_order_acquire); }
+    bool needs_commit() const noexcept { return needs_commit_.load(std::memory_order_acquire); }
+
     // The fallback images are created with undefined contents: record this once, in a command buffer that executes
     // before anything uses the set. It moves them to GENERAL, the layout their descriptors name, and zeroes them.
     bool fallbacks_ready() const { return fallbacks_ready_; }
     void record_fallback_init(VkCommandBuffer command_buffer) {
         fallbacks_ready_ = true;
+        sync_fast_state();
         std::vector<VkImageMemoryBarrier> barriers;
         std::vector<const FallbackImage*> images;
         for (const auto& image : fallback_images_) images.push_back(&image);
         for (const auto& image : storage_fallback_images_) images.push_back(&image);
+        images.push_back(&r64ui_fallback_image_);
         for (const FallbackImage* fallback : images) {
             const FallbackImage& image = *fallback;
             if (!image.image) continue;  // an unused class, or a storage fallback that is a null descriptor
@@ -508,61 +539,60 @@ public:
     std::uint32_t add_image(ImageDimension dimension, VkImageView sampled, VkImageLayout sampled_layout,
                             const StorageViews& storage = {}, std::uint32_t sampled_class = 0,
                             const MirrorViews* mirror = nullptr, std::uint32_t* kind_out = nullptr) {
-        const bool stores = storage.as_float || storage.as_uint || storage.as_sint || storage.r32ui;
+        const bool stores = storage.as_float || storage.as_uint || storage.as_sint || storage.r32ui || storage.r64ui;
         if (!stores && bindless::sampled_binding(dimension) == bindless::no_binding) return 0;
         if (bindless::multisampled(dimension) && (stores || !supports_ms_class(sampled_class))) return 0;
-        auto& used = image_used_[std::uint32_t(dimension)];
-        const std::uint32_t low_end = std::min(std::uint32_t(used.size()), storage_capacity(dimension));
-        std::vector<std::uint8_t>* used_2d = nullptr;   // the mirror's index space, when there is one
-        if (mirror && dimension != ImageDimension::dim_2d && mirror->sampled) {
-            used_2d = &image_used_[std::uint32_t(ImageDimension::dim_2d)];
-            if (mirror->sampled_layout == VK_IMAGE_LAYOUT_UNDEFINED) used_2d = nullptr;
+        const std::uint32_t d = std::uint32_t(dimension);
+        const auto& used = image_used_[d];
+        const std::uint32_t low_end = low_end_[d];
+        bool want_mirror = false;
+        if (mirror && dimension != ImageDimension::dim_2d && mirror->sampled &&
+            mirror->sampled_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            want_mirror = true;
         }
         // A store through the array T# and one through its 2D slice both have to land on a view, so an index with
         // storage views must be inside this dimension's storage arrays and, when the mirror has storage views too,
         // inside the 2D arrays' (their range can be the shorter of the two).
         const bool any_stores = stores || mirror_storage(mirror);
-        const std::uint32_t mirrored_storage_end = std::min(stores ? low_end : std::uint32_t(used.size()),
-                                                            storage_capacity(ImageDimension::dim_2d));
+        const std::uint32_t mirrored_storage_end =
+            (std::min)(stores ? low_end : std::uint32_t(used.size()), storage_capacity(ImageDimension::dim_2d));
         std::uint32_t index = 0;
-        if (used_2d) {
-            index = any_stores ? allocate_pair(used, *used_2d, 1, mirrored_storage_end)
-                               : allocate_pair(used, *used_2d, low_end, std::uint32_t(used.size()));
-            if (!index && !any_stores) index = allocate_pair(used, *used_2d, 1, low_end);
+        if (want_mirror) {
+            index = any_stores ? allocate_pair(dimension, 1, mirrored_storage_end)
+                               : allocate_pair(dimension, low_end, std::uint32_t(used.size()));
+            if (!index && !any_stores) index = allocate_pair(dimension, 1, low_end);
             if (!index) {
                 // No shared slot: the image still gets its own dimension's slot, unmirrored (a 2D read then finds
                 // the fallback). A full array is what returns 0.
-                used_2d = nullptr;
+                want_mirror = false;
             }
         }
-        if (!used_2d) {
-            index = stores ? allocate(used, 1, low_end) : allocate(used, low_end, std::uint32_t(used.size()));
-            if (!index) index = allocate(used, 1, low_end);
+        if (!want_mirror) {
+            index = stores ? pop_free_image(d, true) : pop_free_image(d, false);
+            if (!index && !stores) index = pop_free_image(d, true);
         }
         if (!index) return 0;
-        assert(!used_2d || !any_stores || index < storage_capacity(ImageDimension::dim_2d));
+        assert(!want_mirror || !any_stores || index < storage_capacity(ImageDimension::dim_2d));
         write_image(dimension, index, sampled, sampled_layout, storage, sampled_class);
-        if (index < storage_used_[std::uint32_t(dimension)].size())
-            storage_used_[std::uint32_t(dimension)][index] = stores ? 1 : 0;
-        if (used_2d) {
+        if (index < storage_used_[d].size()) storage_used_[d][index] = stores ? 1 : 0;
+        if (want_mirror) {
+            assert(image_used_[std::uint32_t(ImageDimension::dim_2d)][index] == in_use);
             write_image(ImageDimension::dim_2d, index, mirror->sampled, mirror->sampled_layout, mirror->storage, 0);
-            used_2d->at(index) = in_use;
             // The 2D slot is this image's mirror, and this image is its owner: the slot number alone does not say
             // so, because every dimension's index space is dense and independent.
             if (index < mirror_owner_.size()) {
-                mirror_owner_[index] = std::uint8_t(std::uint32_t(dimension) + 1);
+                mirror_owner_[index] = std::uint8_t(d + 1);
                 mirror_storage_used_[index] = mirror_storage(mirror) ? 1 : 0;
             }
             auto& storage_2d = storage_used_[std::uint32_t(ImageDimension::dim_2d)];
             if (index < storage_2d.size()) storage_2d[index] = mirror_storage(mirror) ? 1 : 0;
         }
         if (kind_out) {
-            *kind_out = kind_sampled_bit(std::uint32_t(dimension)) |
-                        (stores ? kind_storage_bit(std::uint32_t(dimension)) : 0) |
-                        (used_2d ? (kind_sampled_bit(std::uint32_t(ImageDimension::dim_2d)) |
-                                    (mirror_storage(mirror) ? kind_storage_bit(std::uint32_t(ImageDimension::dim_2d))
-                                                            : 0))
-                                 : 0);
+            *kind_out = kind_sampled_bit(d) | (stores ? kind_storage_bit(d) : 0) |
+                        (want_mirror ? (kind_sampled_bit(std::uint32_t(ImageDimension::dim_2d)) |
+                                        (mirror_storage(mirror) ? kind_storage_bit(std::uint32_t(ImageDimension::dim_2d))
+                                                                : 0))
+                                     : 0);
         }
         return index;
     }
@@ -576,12 +606,9 @@ public:
         if (!stores && bindless::sampled_binding(dimension) == bindless::no_binding) return ImageRefusal::no_array;
         if (bindless::multisampled(dimension) && (stores || !supports_ms_class(sampled_class)))
             return ImageRefusal::no_array;
-        const auto& used = image_used_[std::uint32_t(dimension)];
-        const std::size_t low_end = std::min<std::size_t>(used.size(), storage_capacity(dimension));
-        const auto storage_end = used.begin() + std::ptrdiff_t(low_end);
-        const bool storage_free = low_end > 1 && std::find(used.begin() + 1, storage_end, std::uint8_t(0)) != storage_end;
-        return stores && !storage_free && free_images(dimension) ? ImageRefusal::storage_full
-                                                                 : ImageRefusal::array_full;
+        const std::uint32_t d = std::uint32_t(dimension);
+        return stores && free_low_count_[d] == 0 && free_high_count_[d] > 0 ? ImageRefusal::storage_full
+                                                                            : ImageRefusal::array_full;
     }
 
     // New views or a new layout for an index add_image returned (a texture's state changed, say). `mirror` is
@@ -595,7 +622,7 @@ public:
         const bool live = index && index < used.size() && used[index] == in_use;
         if (live) {
             write_image(dimension, index, sampled, sampled_layout, storage, sampled_class);
-            const bool stores = storage.as_float || storage.as_uint || storage.as_sint || storage.r32ui;
+            const bool stores = storage.as_float || storage.as_uint || storage.as_sint || storage.r32ui || storage.r64ui;
             if (index < storage_used_[std::uint32_t(dimension)].size())
                 storage_used_[std::uint32_t(dimension)][index] = stores ? 1 : 0;
         }
@@ -613,31 +640,34 @@ public:
     // held until a flush has brought the table up to date (one that did not degrade), so that no new image answers
     // that key; otherwise it is free at once.
     void remove_image(ImageDimension dimension, std::uint32_t index) {
-        auto& used = image_used_[std::uint32_t(dimension)];
+        const std::uint32_t d = std::uint32_t(dimension);
+        auto& used = image_used_[d];
         if (!index || index >= used.size() || used[index] != in_use) return;
         write_image(dimension, index, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, {}, 0);
-        used[index] = table_dirty_ ? held : 0;
-        if (index < storage_used_[std::uint32_t(dimension)].size())
-            storage_used_[std::uint32_t(dimension)][index] = 0;
-        if (table_dirty_) held_images_.push_back({dimension, index});
+        if (index < storage_used_[d].size()) storage_used_[d][index] = 0;
+        if (table_dirty_)
+            hold_image_slot(dimension, index);
+        else
+            free_image_slot(d, index);
         // Its 2D copy goes back to the fallback as well (add_image's mirror), when this image is the one that owns
         // that slot: another dimension's image at the same slot number has its own index space and keeps its 2D
         // descriptor (and, if it is a 2D-array image, its own mirror there).
         if (mirror_of(dimension, index)) {
-            auto& used_2d = image_used_[std::uint32_t(ImageDimension::dim_2d)];
             write_image(ImageDimension::dim_2d, index, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, {}, 0);
-            used_2d[index] = table_dirty_ ? held : 0;
             mirror_owner_[index] = 0;
             mirror_storage_used_[index] = 0;
             auto& storage_2d = storage_used_[std::uint32_t(ImageDimension::dim_2d)];
             if (index < storage_2d.size()) storage_2d[index] = 0;
-            if (table_dirty_) held_images_.push_back({ImageDimension::dim_2d, index});
+            if (table_dirty_)
+                hold_image_slot(ImageDimension::dim_2d, index);
+            else
+                free_image_slot(std::uint32_t(ImageDimension::dim_2d), index);
         }
     }
 
     // 0 when the sampler array is full.
     std::uint32_t add_sampler(VkSampler sampler) {
-        const std::uint32_t index = allocate(sampler_used_, 1, std::uint32_t(sampler_used_.size()));
+        const std::uint32_t index = pop_free_sampler();
         if (index) write_sampler(index, sampler);
         return index;
     }
@@ -645,8 +675,12 @@ public:
     void remove_sampler(std::uint32_t index) {
         if (!index || index >= sampler_used_.size() || sampler_used_[index] != in_use) return;
         write_sampler(index, fallback_sampler_);
-        sampler_used_[index] = table_dirty_ ? held : 0;
-        if (table_dirty_) held_samplers_.push_back(index);
+        if (table_dirty_) {
+            sampler_used_[index] = held;
+            held_samplers_.push_back(index);
+        } else {
+            free_sampler_slot(index);
+        }
     }
 
     // What an index of `dimension` is bound in, from what add_image wrote: that dimension's sampled bit, its storage
@@ -673,6 +707,7 @@ public:
         table_dirty_ |= result != DescriptorTable::InsertResult::unchanged;
         existing_entries_changed_ |= result == DescriptorTable::InsertResult::replaced ||
                                      result == DescriptorTable::InsertResult::added_with_relocation;
+        if (table_dirty_) needs_prepare_.store(true, std::memory_order_release);
         return true;
     }
     // The T#'s own dimension, whose kind the set derives from the index it gave out (image_kind_at): a caller that
@@ -685,6 +720,7 @@ public:
     bool erase_key(const DescriptorKey& key) {
         if (!table_.erase(key)) return false;
         table_dirty_ = true;
+        needs_prepare_.store(true, std::memory_order_release);
         return true;
     }
     const DescriptorTable& table() const { return table_; }
@@ -713,10 +749,12 @@ public:
         upload_in_flight_ = false;
         if (submitted) {
             table_on_gpu_ = true;  // the current buffers hold a table the GPU was given
+            sync_fast_state();
             return;
         }
         table_dirty_ = true;
         force_full_upload_ = true;
+        sync_fast_state();
     }
 
     // Writes the pending descriptor changes and uploads the table, in `command_buffer`, before the commands that use
@@ -735,6 +773,10 @@ public:
     bool flush(VkCommandBuffer command_buffer, std::uint64_t retire_ticket = 0,
                const std::function<std::uint64_t()>& completed_ticket = {}) {
         if (!command_buffer) return false;
+        struct FastStateGuard {
+            BindlessSet* self;
+            ~FastStateGuard() { self->sync_fast_state(); }
+        } fast_guard{this};
         bool replaced = false;
         bool written = true;
         const bool must_replace = flush_replaces_table();
@@ -783,8 +825,9 @@ public:
         pending_slots_.clear();
         if (!last_flush_degraded_) {
             // The table this flush leaves on the GPU names no removed index any more: they can be given out again.
-            for (const auto& [dimension, index] : held_images_) image_used_[std::uint32_t(dimension)][index] = 0;
-            for (const std::uint32_t index : held_samplers_) sampler_used_[index] = 0;
+            for (const auto& [dimension, index] : held_images_)
+                free_image_slot(std::uint32_t(dimension), index);
+            for (const std::uint32_t index : held_samplers_) free_sampler_slot(index);
             held_images_.clear();
             held_samplers_.clear();
         }
@@ -809,6 +852,7 @@ public:
             }
         }
         retired_.resize(kept);
+        sync_fast_state();
     }
     bool has_retired() const { return !retired_.empty(); }
     // True when the last flush() started a new generation: its table upload is in that flush's command buffer, so
@@ -903,25 +947,128 @@ private:
     // flush that does not degrade).
     static constexpr std::uint8_t in_use = 1, held = 2;
 
-    // The first free index in [begin, end), marked used; 0 when there is none.
-    static std::uint32_t allocate(std::vector<std::uint8_t>& used, std::uint32_t begin, std::uint32_t end) {
-        for (std::uint32_t i = begin; i < end; ++i) {
-            if (used[i]) continue;
-            used[i] = 1;
-            return i;
+    // O(1) slot bookkeeping helpers. Every state transition of image_used_ / sampler_used_ goes through here so the
+    // free counts and free-lists can never drift out of sync with the occupancy arrays.
+    void claim_image_slot(std::uint32_t d, std::uint32_t index) {
+        assert(index > 0 && index < image_used_[d].size() && image_used_[d][index] == 0);
+        image_used_[d][index] = in_use;
+        if (index < low_end_[d])
+            --free_low_count_[d];
+        else
+            --free_high_count_[d];
+        total_free_images_.fetch_sub(1, std::memory_order_release);
+    }
+
+    void free_image_slot(std::uint32_t d, std::uint32_t index) {
+        if (!index || index >= image_used_[d].size() || image_used_[d][index] == 0) return;
+        image_used_[d][index] = 0;
+        if (index < low_end_[d]) {
+            ++free_low_count_[d];
+            free_low_[d].push_back(index);
+        } else {
+            ++free_high_count_[d];
+            free_high_[d].push_back(index);
+        }
+        total_free_images_.fetch_add(1, std::memory_order_release);
+    }
+
+    void hold_image_slot(ImageDimension dimension, std::uint32_t index) {
+        const std::uint32_t d = std::uint32_t(dimension);
+        assert(index > 0 && index < image_used_[d].size() && image_used_[d][index] == in_use);
+        image_used_[d][index] = held;
+        held_images_.push_back({dimension, index});
+    }
+
+    std::uint32_t pop_free_image(std::uint32_t d, bool low) {
+        const std::uint32_t count = low ? free_low_count_[d] : free_high_count_[d];
+        if (!count) return 0;
+        auto& list = low ? free_low_[d] : free_high_[d];
+        auto& used = image_used_[d];
+        while (!list.empty()) {
+            const std::uint32_t idx = list.back();
+            list.pop_back();
+            if (used[idx] == 0) {
+                claim_image_slot(d, idx);
+                return idx;
+            }
         }
         return 0;
     }
 
-    // The first index in [begin, end) free in both arrays, marked used in the first; 0 when there is none. The
-    // second array's size bounds the range: a mirrored index must exist in it (its 2D slot).
-    static std::uint32_t allocate_pair(std::vector<std::uint8_t>& used, std::vector<std::uint8_t>& other,
-                                       std::uint32_t begin, std::uint32_t end) {
-        end = std::min(end, std::uint32_t(other.size()));
-        for (std::uint32_t i = begin; i < end; ++i) {
-            if (used[i] || other[i]) continue;
-            used[i] = 1;
-            return i;
+    std::uint32_t pop_free_sampler() {
+        if (!free_sampler_count_) return 0;
+        while (!free_samplers_.empty()) {
+            const std::uint32_t idx = free_samplers_.back();
+            free_samplers_.pop_back();
+            if (sampler_used_[idx] == 0) {
+                sampler_used_[idx] = in_use;
+                --free_sampler_count_;
+                return idx;
+            }
+        }
+        return 0;
+    }
+
+    void free_sampler_slot(std::uint32_t index) {
+        if (!index || index >= sampler_used_.size() || sampler_used_[index] == 0) return;
+        sampler_used_[index] = 0;
+        ++free_sampler_count_;
+        free_samplers_.push_back(index);
+    }
+
+    // Finds a slot in [begin, limit) free in both `dim` and `dim_2d`, claiming it in BOTH spaces; 0 when none exists.
+    std::uint32_t allocate_pair(ImageDimension dim, std::uint32_t begin, std::uint32_t end) {
+        const std::uint32_t d = std::uint32_t(dim);
+        constexpr std::uint32_t d2 = std::uint32_t(ImageDimension::dim_2d);
+        const std::uint32_t limit = (std::min)(end, std::uint32_t(image_used_[d2].size()));
+        if (begin >= limit) return 0;
+        if (free_low_count_[d] + free_high_count_[d] == 0 || free_low_count_[d2] + free_high_count_[d2] == 0) return 0;
+        if (limit <= low_end_[d] && free_low_count_[d] == 0) return 0;
+        if (begin >= low_end_[d] && free_high_count_[d] == 0) return 0;
+        if (limit <= low_end_[d2] && free_low_count_[d2] == 0) return 0;
+        if (begin >= low_end_[d2] && free_high_count_[d2] == 0) return 0;
+
+        const auto search_list = [&](std::vector<std::uint32_t>& list, std::uint32_t owner_d,
+                                     std::uint32_t other_d) -> std::uint32_t {
+            const auto& used_a = image_used_[owner_d];
+            const auto& used_b = image_used_[other_d];
+            for (std::size_t k = list.size(); k > 0; --k) {
+                const std::uint32_t idx = list[k - 1];
+                if (used_a[idx] != 0) {
+                    list[k - 1] = list.back();
+                    list.pop_back();
+                    continue;
+                }
+                if (idx >= begin && idx < limit && used_b[idx] == 0) {
+                    list[k - 1] = list.back();
+                    list.pop_back();
+                    claim_image_slot(d, idx);
+                    claim_image_slot(d2, idx);
+                    return idx;
+                }
+            }
+            return 0;
+        };
+
+        const bool d_uses_low = begin < low_end_[d];
+        const bool d_uses_high = limit > low_end_[d];
+        const bool d2_uses_low = begin < low_end_[d2];
+        const bool d2_uses_high = limit > low_end_[d2];
+        const std::uint32_t d_avail = (d_uses_low ? free_low_count_[d] : 0) + (d_uses_high ? free_high_count_[d] : 0);
+        const std::uint32_t d2_avail =
+            (d2_uses_low ? free_low_count_[d2] : 0) + (d2_uses_high ? free_high_count_[d2] : 0);
+        if (!d_avail || !d2_avail) return 0;
+
+        if (d_avail <= d2_avail) {
+            if (d_uses_low)
+                if (const std::uint32_t idx = search_list(free_low_[d], d, d2)) return idx;
+            if (d_uses_high)
+                if (const std::uint32_t idx = search_list(free_high_[d], d, d2)) return idx;
+        } else {
+            if (d2_uses_low)
+                if (const std::uint32_t idx = search_list(free_low_[d2], d2, d)) return idx;
+            if (d2_uses_high)
+                if (const std::uint32_t idx = search_list(free_high_[d2], d2, d)) return idx;
         }
         return 0;
     }
@@ -929,7 +1076,7 @@ private:
     // A mirror is worth binding only when it has a view; its storage views make the 2D storage arrays valid too.
     static bool mirror_storage(const MirrorViews* mirror) {
         return mirror && (mirror->storage.as_float || mirror->storage.as_uint || mirror->storage.as_sint ||
-                          mirror->storage.r32ui);
+                          mirror->storage.r32ui || mirror->storage.r64ui);
     }
 
     // True when the 2D slot at `index` is the mirror of the image whose index is `index` in `dimension` (add_image's
@@ -961,16 +1108,38 @@ private:
             shadow_written_[b].assign(features_.counts[b], 0);
         }
 
+        std::uint32_t total_free = 0;
         for (std::uint32_t d = 0; d < dimensions; ++d) {
-            image_used_[d].assign(image_capacity(ImageDimension(d)), 0);
+            const std::uint32_t cap = image_capacity(ImageDimension(d));
+            const std::uint32_t low = (std::min)(cap, storage_capacity(ImageDimension(d)));
+            low_end_[d] = low;
+            image_used_[d].assign(cap, 0);
             image_used_[d][0] = 1;
+            const std::uint32_t low_count = low > 1 ? low - 1 : 0;
+            const std::uint32_t high_begin = (std::max)(low, std::uint32_t(1));
+            const std::uint32_t high_count = cap > high_begin ? cap - high_begin : 0;
+            free_low_count_[d] = low_count;
+            free_high_count_[d] = high_count;
+            total_free += low_count + high_count;
+            free_low_[d].clear();
+            free_low_[d].reserve(low_count);
+            for (std::uint32_t i = low; i > 1; --i) free_low_[d].push_back(i - 1);
+            free_high_[d].clear();
+            free_high_[d].reserve(high_count);
+            for (std::uint32_t i = cap; i > high_begin; --i) free_high_[d].push_back(i - 1);
         }
+        total_free_images_.store(total_free, std::memory_order_release);
         for (std::uint32_t d = 0; d < dimensions; ++d)
             storage_used_[d].assign(image_capacity(ImageDimension(d)), 0);
         mirror_owner_.assign(image_capacity(ImageDimension::dim_2d), 0);
         mirror_storage_used_.assign(image_capacity(ImageDimension::dim_2d), 0);
-        sampler_used_.assign(sampler_capacity(), 0);
+        const std::uint32_t scap = sampler_capacity();
+        sampler_used_.assign(scap, 0);
         sampler_used_[0] = 1;
+        free_sampler_count_ = scap > 1 ? scap - 1 : 0;
+        free_samplers_.clear();
+        free_samplers_.reserve(free_sampler_count_);
+        for (std::uint32_t i = scap; i > 1; --i) free_samplers_.push_back(i - 1);
         return true;
     }
 
@@ -1117,6 +1286,39 @@ private:
                 const auto r32ui_at = bindless::r32ui_binding(dimension);
                 if (c == 1 && r32ui_at != bindless::no_binding) fallback_by_binding_[r32ui_at] = view;
             }
+        }
+        if (features_.shader_image_int64_atomics) {
+            VkImageView view = VK_NULL_HANDLE;
+            if (!features_.null_descriptor) {
+                VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                info.imageType = VK_IMAGE_TYPE_2D;
+                info.format = VK_FORMAT_R64_UINT;
+                info.extent = {1, 1, 1};
+                info.mipLevels = 1;
+                info.arrayLayers = 1;
+                info.samples = VK_SAMPLE_COUNT_1_BIT;
+                info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+                share_across_queue_families(info, families_);
+                if (vk_.vkCreateImage(device_, &info, nullptr, &r64ui_fallback_image_.image) != VK_SUCCESS) return false;
+                VkMemoryRequirements requirements{};
+                vk_.vkGetImageMemoryRequirements(device_, r64ui_fallback_image_.image, &requirements);
+                VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                allocation.allocationSize = requirements.size;
+                allocation.memoryTypeIndex = memory_type(requirements.memoryTypeBits, 0);
+                if (allocation.memoryTypeIndex == 0xffffffffu ||
+                    vk_.vkAllocateMemory(device_, &allocation, nullptr, &r64ui_fallback_image_.memory) != VK_SUCCESS ||
+                    vk_.vkBindImageMemory(device_, r64ui_fallback_image_.image, r64ui_fallback_image_.memory, 0) !=
+                        VK_SUCCESS)
+                    return false;
+                VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                view_info.image = r64ui_fallback_image_.image;
+                view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                view_info.format = VK_FORMAT_R64_UINT;
+                view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                if (vk_.vkCreateImageView(device_, &view_info, nullptr, &view) != VK_SUCCESS) return false;
+                fallback_views_.push_back(view);
+            }
+            fallback_by_binding_[bindless::r64ui_binding] = view;
         }
         VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler.magFilter = sampler.minFilter = VK_FILTER_NEAREST;
@@ -1422,6 +1624,15 @@ private:
             pending_.push_back({binding, index, info});
         else
             pending_[at->second].info = info;
+        needs_prepare_.store(true, std::memory_order_release);
+    }
+
+    void sync_fast_state() noexcept {
+        const bool prep = !fallbacks_ready_ || table_dirty_ || !table_uploaded_ || !pending_.empty() ||
+                          !retired_.empty() || !held_images_.empty() || !held_samplers_.empty();
+        current_set_.store(set_, std::memory_order_release);
+        needs_commit_.store(upload_in_flight_, std::memory_order_release);
+        needs_prepare_.store(prep, std::memory_order_release);
     }
 
     void write_sampler(std::uint32_t index, VkSampler sampler) {
@@ -1446,7 +1657,9 @@ private:
             queue(sampled_at, index,
                   sampled ? VkDescriptorImageInfo{VK_NULL_HANDLE, sampled, sampled_layout} : fallback_info(sampled_at));
         const auto store = [&](std::uint32_t binding, VkImageView view) {
-            if (binding == bindless::no_binding || index >= features_.counts[binding]) return;
+            if (binding == bindless::no_binding || !bindless::binding_enabled(binding, features_) ||
+                index >= features_.counts[binding])
+                return;
             queue(binding, index,
                   view ? VkDescriptorImageInfo{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL} : fallback_info(binding));
         };
@@ -1454,6 +1667,7 @@ private:
         store(bindless::storage_binding(dimension, 1), storage.as_uint);
         store(bindless::storage_binding(dimension, 2), storage.as_sint);
         store(bindless::r32ui_binding(dimension), storage.r32ui);
+        if (dimension == ImageDimension::dim_2d) store(bindless::r64ui_binding, storage.r64ui);
     }
 
     VkDevice device_;
@@ -1468,11 +1682,18 @@ private:
     std::array<FallbackImage, 4 * classes> fallback_images_{};  // sampled: [2D, 3D, 1D, 2D MS][class]
     // Storage, without null_descriptor: [2D, 3D, 1D][class]. Never the image of a sampled fallback.
     std::array<FallbackImage, 3 * classes> storage_fallback_images_{};
+    FallbackImage r64ui_fallback_image_{};
     std::vector<VkImageView> fallback_views_;
     std::array<VkImageView, bindless::bindings.size()> fallback_by_binding_{};
     VkSampler fallback_sampler_ = VK_NULL_HANDLE;
     bool fallbacks_ready_ = false;
     std::array<std::vector<std::uint8_t>, dimensions> image_used_;
+    std::array<std::uint32_t, dimensions> low_end_{};
+    std::array<std::vector<std::uint32_t>, dimensions> free_low_;
+    std::array<std::vector<std::uint32_t>, dimensions> free_high_;
+    std::array<std::uint32_t, dimensions> free_low_count_{};
+    std::array<std::uint32_t, dimensions> free_high_count_{};
+    std::atomic<std::uint32_t> total_free_images_{0};
     // Which of those slots also hold storage views (add_image's `storage`), and which 2D slots hold the mirror of an
     // image in another dimension (add_image's MirrorViews): removing that image frees the 2D slot too. insert_key
     // reads both to say which arrays an index is bound in. mirror_owner_ says whose mirror each of those 2D slots is
@@ -1482,6 +1703,8 @@ private:
     std::vector<std::uint8_t> mirror_owner_;
     std::vector<std::uint8_t> mirror_storage_used_;
     std::vector<std::uint8_t> sampler_used_;
+    std::vector<std::uint32_t> free_samplers_;
+    std::uint32_t free_sampler_count_ = 0;
     std::vector<std::pair<ImageDimension, std::uint32_t>> held_images_;  // removed, not yet free (remove_image)
     std::vector<std::uint32_t> held_samplers_;
     std::vector<Pending> pending_;
@@ -1511,6 +1734,9 @@ private:
     // Every descriptor written to the set (the table's binding aside), to fill the next generation's set.
     std::array<std::vector<VkDescriptorImageInfo>, bindless::bindings.size()> shadow_;
     std::array<std::vector<std::uint8_t>, bindless::bindings.size()> shadow_written_;
+    std::atomic<bool> needs_prepare_{true};
+    std::atomic<VkDescriptorSet> current_set_{VK_NULL_HANDLE};
+    std::atomic<bool> needs_commit_{false};
 };
 
 } // namespace leonida

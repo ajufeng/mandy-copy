@@ -262,6 +262,23 @@ trait Source: Send {
     /// Leonida: end of a poll, with the keys and the mouse look stick it read: where the kind of input in use is
     /// followed.
     fn observe(&mut self, _keys: &[KeyState], _look: (f32, f32)) {}
+    /// Leonida: whether a pad's input changed since this was last asked, looked at cheaply between polls (no
+    /// reading is made) so that a pad is read the moment it moves ([`pad_quick`]). None by default.
+    fn pads_changed(&mut self) -> bool {
+        false
+    }
+}
+
+/// How often the pads are looked at between polls ([`pad_quick`]).
+const PAD_LOOK: Duration = Duration::from_millis(1);
+
+/// Leonida: whether the poll thread looks at the pads every [`PAD_LOOK`] and reads the host at once when one
+/// moved (XInput's packet numbers, the Sony readers' counts), the keyboard and mouse every [`POLL`] as before
+/// (`LEONIDA_PAD_QUICK=0`: everything every [`POLL`]). A press waited up to 8 ms for the next poll. After
+/// voidopcode/vilocity 3eda937 (GPL-3.0), whose poll thread does the same.
+fn pad_quick() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("LEONIDA_PAD_QUICK").is_none_or(|v| v != "0"));
+    *ON
 }
 
 /// The stand-in pad of before `kbm`: one table whatever the player is in (`LEONIDA_KBM=classic`).
@@ -571,9 +588,20 @@ impl Hub {
         let hub = Hub::with(source, one_pad(), kbm::Config::from_env());
         hub.poll();
         std::thread::spawn(move || {
+            if !pad_quick() {
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.poll();
+                }
+            }
+            // Leonida: the pads looked at every millisecond, everything read when one moved or a poll is due.
+            let mut polled = Instant::now();
             loop {
-                std::thread::sleep(POLL);
-                hub.poll();
+                std::thread::sleep(PAD_LOOK);
+                if polled.elapsed() >= POLL || lock(&hub.source).pads_changed() {
+                    polled = Instant::now();
+                    hub.poll();
+                }
             }
         });
         hub
@@ -1399,6 +1427,10 @@ mod host {
         /// The keys held down for real: not the scripted ones.
         real_keys: Vec<KeyState>,
         began: bool,
+        /// Leonida: XInput's packet number of each slot that had a pad, and the Sony readers' count, as
+        /// [`Source::pads_changed`] last saw them.
+        xin_packet: [Option<u32>; PADS],
+        sony_changes: u64,
     }
 
     /// `LEONIDA_MOUSE_LOOK=0` turns mouse look off (and with it the click that takes the mouse).
@@ -1571,6 +1603,31 @@ mod host {
     }
 
     impl Source for Host {
+        fn pads_changed(&mut self) -> bool {
+            let mut changed = false;
+            for slot in 0..PADS {
+                // Only the slots that had a pad at the last poll: asking XInput about an empty slot is slow, and
+                // a pad plugged in is found by the next poll.
+                if !self.xin_connected[slot] {
+                    self.xin_packet[slot] = None;
+                    continue;
+                }
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                let packet = (unsafe { XInputGetState(slot as u32, &mut state) } == 0).then_some(state.dwPacketNumber);
+                if packet != self.xin_packet[slot] {
+                    self.xin_packet[slot] = packet;
+                    changed = true;
+                }
+            }
+            let sony = self.sony.changes();
+            if sony != self.sony_changes {
+                self.sony_changes = sony;
+                changed = true;
+            }
+            changed
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // Leonida: a Sony pad read over HID takes the first slot XInput leaves empty, unless XInput is that
             // same pad through a remapper.
@@ -1841,6 +1898,11 @@ mod host {
                 _ => None,
             })
             .collect();
+        // The moment the title can first see a change (the log's own time): with the frames' present times
+        // (`frames-times.txt` of a recording) it gives the time from a key to the first frame that shows it.
+        if last.as_ref().is_none_or(|(_, was)| *was != keys) {
+            tracing::info!(keys = ?keys, "scripted keys from the file changed");
+        }
         *last = Some((Instant::now(), keys.clone()));
         keys
     }

@@ -1863,10 +1863,10 @@ fn loop_left_lane_by_lane() -> NativeProgram {
     ])
 }
 
-/// `LEONIDA_LOOPS_WAVE` (`emit`'s `loops_wave`): unset, [`loop_left_lane_by_lane`] translates
-/// as it did; with `1` the branch that closes its loop is taken by each host wave together
-/// ([`structure::structure_wide_host`]), so that a host wave's lanes are still one wave where
-/// the lane read stands. Lowered and validated only: what a card makes of either form is not
+/// `LEONIDA_LOOPS_WAVE` (`emit`'s `loops_wave`): with `0`, [`loop_left_lane_by_lane`] translates
+/// as it did; unset or with `1` the branch that closes its loop is taken by each host wave
+/// together ([`structure::structure_wide_host`]), so that a host wave's lanes are still one wave
+/// where the lane read stands. Lowered and validated only: what a card makes of either form is not
 /// tried here. (After trustno1-coder/VIctory-NVIDIA 64d4931, GPL-3.0, which has no test of it.)
 #[test]
 fn a_loop_the_lanes_leave_one_by_one_is_left_by_each_host_wave_together_when_asked() {
@@ -1906,7 +1906,7 @@ fn a_loop_the_lanes_leave_one_by_one_is_left_by_each_host_wave_together_when_ask
     let (on, on_taken) = translate(1);
     let (again, _) = translate(0);
     lower::TEST_HOST_WAVE.set(was);
-    assert_eq!(off_taken, 0, "unset: no loop is touched");
+    assert_eq!(off_taken, 0, "0: no loop is touched");
     let off = off.expect("the program as it translated before");
     assert_eq!(again.expect("again"), off, "the switch off gives the same bytes again");
     let on = on.expect("the program with its loop left by each host wave together");

@@ -109,6 +109,10 @@ Useful switches:
   read when the trace opens.
   Diagnostic only: a correct run reaches none, so each skipped address is a finding, not a fix. A failed guest file
   open is always traced as `file_open_failed` (path, error, caller) when `--trace` is on.
+* `LEONIDA_SKIP_ASSERTS=N` steps over up to N int3 in guest code, with or without `--trace`, and prints each one
+  as `[rt] LEONIDA_SKIP_ASSERTS: int3 at <module>+0x... stepped over (k of N)`; the next one after N ends the run as
+  before. An int3 in a host module is never stepped over. The same caveat: each skipped address is a finding
+  ([runtime/README.md](../runtime/README.md), "Guest asserts").
 * `LEONIDA_STUB_PIPELINES=1` creates a pipeline whose translated shader is missing (no shader library, or no entry
   for its program) as a stub instead of failing `CreateGraphicsPipelineState` / `CreateComputePipelineState`.
   A graphics pipeline with a vertex stage (MVP-GPU-04) is a real Vulkan pipeline built from the built-in stages in
@@ -133,6 +137,13 @@ Useful switches:
   diagnostic).
 * `LEONIDA_DEVICE_FAULT=1` enables Vulkan device-loss diagnostics and checkpoints where available. The first
   observed loss prints a `[rt] device-fault:` report to stderr.
+* `LEONIDA_IO_TRACE=<file>` writes one line for every read the title asks for (`runtime/shims/io_trace.h`):
+  - `ds`: a DirectStorage request, with its file, file offset, source and destination sizes, zlib and BCPack, and the
+    request's name;
+  - `rf`: a ReadFile, ReadFileEx or ReadFileScatter on a disk file, with its path, offset and size.
+
+  Each line starts with the local time, as the `mem-probe` lines do. Each line is flushed at once and the file can be
+  read while the game runs, so the last reads before a crash or a device loss name what the title was loading.
 * `LEONIDA_TITLE_HUD=1` shows live counters in the title bar of the window the title presents in
   (`runtime/shims/title_hud.h`). It updates twice a second with:
   - the frame rate and the average and worst frame time from PresentX, or, when no frame came in that half

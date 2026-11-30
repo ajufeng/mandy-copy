@@ -382,7 +382,7 @@ class ShadersStageWithTheDlls(unittest.TestCase):
                     write('{"%s": {"stage": "cs", "fssm_sha256": "%s"}}' % (name, "a" * 64) if builder else
                           '{"%s": {"stage": "cs", "fspx_code_sha256": "%s"}}' % (name, "b" * 64),
                           out, "index.json")
-                    write("", out, name + ".spv")
+                    write("synthetic module", out, name + ".spv")   # non-empty: an empty .spv is a broken cache since #1235
 
             def fake_translate(disasm, spirv, jobs, emulate=False, fallbacks=()):
                 ran.append("translate")

@@ -288,6 +288,83 @@ fn scalar_min_max_set_scc_when_the_first_source_wins() {
     }
 }
 
+/// Leonida: s_lshl{1..4}_add_u32 set SCC to the carry out of `(a << n) + b`: bits shifted
+/// out of `a`, or the add wrapping (ReVIctory 9c99926 as vilocity eaa934e has it, GPL-3.0).
+#[test]
+fn scalar_shift_adds_set_scc_to_their_carry() {
+    // Expected flags for n = 1, 2, 3, 4.
+    let cases = [
+        ([0x8000_0000, 0, 0, 0], [1, 1, 1, 1]),
+        ([1, 0, 0, 0], [0, 0, 0, 0]),
+        ([0x7FFF_FFFF, 2, 0, 0], [1, 1, 1, 1]),
+        ([0x0FFF_FFFF, 0x10, 0, 0], [0, 0, 0, 1]),
+        ([0, u32::MAX, 0, 0], [0, 0, 0, 0]),
+        ([0x4000_0000, 0, 0, 0], [0, 1, 1, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x2e..=0x31).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_lshlN_add_u32 s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
+}
+
+/// Leonida: float-to-integer conversions as RDNA 2 makes them, NaN to 0 and past the range
+/// its end (ReVIctory a892756 as vilocity eaa934e has it, GPL-3.0): the operand is clamped
+/// before the DXIL conversion, which is undefined out of range.
+#[test]
+fn float_to_integer_conversions_saturate() {
+    const INF: u32 = 0x7F80_0000;
+    const NEG_INF: u32 = 0xFF80_0000;
+    const NAN: u32 = 0x7FC0_0000;
+    const TWO_31: u32 = 0x4F00_0000; // 2^31
+    const THREE_E9: u32 = 0x4F32_D05E; // 3,000,000,000 exactly
+    const FIVE_E9: u32 = 0x4F95_02F9; // 5,000,000,000 exactly
+    const MINUS_1_5: u32 = 0xBFC0_0000;
+    let inputs = [INF, NEG_INF, NAN, TWO_31, THREE_E9, FIVE_E9, MINUS_1_5].map(|f| [f, 0, 0, 0]);
+    // v_cvt_u32_f32, v_cvt_i32_f32, v_cvt_rpi_i32_f32, v_cvt_flr_i32_f32, by input.
+    let want: [[u32; 7]; 4] = [
+        [u32::MAX, 0, 0, 0x8000_0000, 3_000_000_000, u32::MAX, 0],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-2i32) as u32],
+    ];
+    for (row, opcode) in [0x07u16, 0x08, 0x0c, 0x0d].into_iter().enumerate() {
+        let shader = build_valu_cs(&[vop1(opcode, 0, vgpr(1))]);
+        run_cases(&shader, &inputs, |backend, i, input, got| {
+            assert_eq!(got, want[row][i], "{backend}, opcode {opcode:#x}, input {:#x}", input[0]);
+        });
+    }
+}
+
+/// Leonida: v_div_fixup_f32's zero cases (0/y, x/inf) come before a NaN quotient's infinity
+/// (cool_fox 2b2b00fa, VIctory-NVIDIA feb90ade, as vilocity 83bcc2a has it; GPL-3.0).
+#[test]
+fn division_fixup_puts_zeros_before_a_nan_quotient() {
+    const NAN: u32 = 0x7FC0_0000;
+    const INF: u32 = 0x7F80_0000;
+    // (quotient, denominator, numerator) -> result
+    let cases = [
+        ([NAN, 0x4000_0000, 0, 0], 0),                // 0 / 2
+        ([NAN, 0x4000_0000, 0x8000_0000, 0], 0x8000_0000), // -0 / 2
+        ([NAN, INF, 0x4040_0000, 0], 0),              // 3 / inf
+        ([NAN, 0, 0x3F80_0000, 0], INF),              // 1 / 0
+        ([NAN, 0x4000_0000, 0x3F80_0000, 0], INF),    // a NaN quotient otherwise: overflow
+        ([0x3F00_0000, 0x4000_0000, 0x3F80_0000, 0], 0x3F00_0000), // 1 / 2
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    let [w0, w1] = vop3(0x15f, 0, vgpr(1), vgpr(2), vgpr(3)); // v_div_fixup_f32 v0, v1, v2, v3
+    let shader = build_valu_cs(&[w0, w1]);
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        assert_eq!(got, cases[i].1, "{backend}, case {i}");
+    });
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {
@@ -719,6 +796,66 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
         let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
         run_cases(&shader, &cases, |backend, _, inp, got| {
             assert_eq!(got, want, "{backend}: {name} {inp:x?}");
+        });
+    }
+}
+
+/// The two exact float rewrites (`lower::minmax_nonzero`, `lower::med3_clamp_on`): a maximum or minimum with a
+/// constant that is not a zero, and a median of a value and two normal constants, store the same bits rewritten as
+/// in the general form, on the card and on WARP, over signed zeros, denormals, NaNs and infinities; and the rewritten
+/// programs are smaller. A zero bound is left to the general form, so that program is the same either way.
+#[test]
+fn float_max_min_and_med3_with_constants_store_the_same_bits_rewritten() {
+    // VOP3 inline constants: 0 (128), 1.0 (242), -1.0 (243), 2.0 (244).
+    let (zero, one, minus_one, two) = (128u16, 242u16, 243u16, 244u16);
+    let programs: [(&str, [u32; 2], bool); 5] = [
+        ("v_max_f32 x, 1.0", vop3(0x110, 0, vgpr(1), one, 0), true),
+        ("v_min_f32 x, -1.0", vop3(0x10F, 0, vgpr(1), minus_one, 0), true),
+        ("v_med3_f32 x, -1.0, 2.0", vop3(0x157, 0, vgpr(1), minus_one, two), true),
+        ("v_med3_f32 2.0, x, -1.0", vop3(0x157, 0, two, vgpr(1), minus_one), true),
+        ("v_med3_f32 x, 0, 1.0", vop3(0x157, 0, vgpr(1), zero, one), false),
+    ];
+    let f = f32::to_bits;
+    let xs = [
+        0,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x007F_FFFF,
+        f(0.5),
+        f(1.0),
+        f(1.5),
+        f(2.0),
+        f(3.0),
+        f(-0.5),
+        f(-1.0),
+        f(-7.0),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        f32::NAN.to_bits(),
+        0xFFC0_0001,
+    ];
+    let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+    for (name, body, smaller) in programs {
+        let build = |on: bool| {
+            lower::TEST_FLOAT_REWRITES.set(Some((on, on)));
+            let shader = build_valu_cs(&body);
+            lower::TEST_FLOAT_REWRITES.set(None);
+            shader
+        };
+        let (rewritten, general) = (build(true), build(false));
+        if smaller {
+            assert!(rewritten.dxil.len() < general.dxil.len(), "{name}: not rewritten");
+        } else {
+            assert_eq!(rewritten.dxil, general.dxil, "{name}: a zero bound was rewritten");
+        }
+        let mut stored = std::collections::HashMap::new();
+        run_cases(&general, &cases, |backend, i, _, got| {
+            stored.insert((backend.to_owned(), i), got);
+        });
+        run_cases(&rewritten, &cases, |backend, i, inp, got| {
+            let want = stored[&(backend.to_owned(), i)];
+            assert_eq!(got, want, "{backend}: {name} with x = {:#010x}: {got:#010x}, the general form {want:#010x}", inp[0]);
         });
     }
 }
@@ -1546,6 +1683,10 @@ const fn ds(op: u8, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
     ]
 }
 
+const DS_ADD_U32: u8 = 0x00;
+const DS_SUB_U32: u8 = 0x01;
+const DS_ADD_RTN_U32: u8 = 0x20;
+const DS_SUB_RTN_U32: u8 = 0x21;
 const DS_WRITE_B32: u8 = 0x0D;
 const DS_MIN_F32: u8 = 0x12;
 const DS_MAX_F32: u8 = 0x13;
@@ -1695,6 +1836,89 @@ fn ds_min_max_f32_are_atomic_across_waves() {
                 );
             },
         );
+    }
+}
+
+/// The LDS bodies of a subtract (`lower`'s `lds_subtrahend`): `ds_sub_u32` of v2, or `ds_add_u32` of `0 - v2`
+/// made by `v_sub_nc_u32`, from the dword `v1` was written to; `old`: v0 is the old value (the `_rtn` form), else
+/// the dword afterwards.
+fn lds_subtract_body(negated_add: bool, old: bool) -> Vec<u32> {
+    let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // ds_write_b32 v5, v1
+    let data = if negated_add {
+        body.push(vop2(0x26, 6, 0x80, 2)); // v_sub_nc_u32 v6, 0, v2
+        6
+    } else {
+        2
+    };
+    let op = match (negated_add, old) {
+        (false, true) => DS_SUB_RTN_U32,
+        (false, false) => DS_SUB_U32,
+        (true, true) => DS_ADD_RTN_U32,
+        (true, false) => DS_ADD_U32,
+    };
+    body.extend(ds(op, 0, 5, data));
+    if !old {
+        body.extend(ds(DS_READ_B32, 0, 5, 0)); // ds_read_b32 v0, v5
+    }
+    body
+}
+
+/// An atomic subtract on group-shared memory is a compare-exchange loop (NVIDIA's compiler refused
+/// the `atomicrmw sub` and an add of `0 - x`: voidopcode/vilocity 5c8149f): `ds_sub_u32` and an add of
+/// a negation give the old value back and leave the dword less the value, wrapping.
+#[test]
+fn lds_subtracts_return_the_old_value_and_subtract() {
+    let values = [0u32, 1, 3, 5, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 0xDEAD_BEEF];
+    let mut cases: Vec<[u32; 4]> = Vec::new();
+    for &old in &values {
+        for &data in &values {
+            cases.push([old, data, 0, 0]);
+        }
+    }
+    for negated_add in [false, true] {
+        for old_result in [true, false] {
+            // (One thread with LDS declares WaveSize(32), which WARP refuses: hardware only, as above.)
+            let shader = build_cs(&lds_subtract_body(negated_add, old_result), 1, 512);
+            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+                let want = if old_result { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+                assert_eq!(
+                    got,
+                    want,
+                    "{backend}: {} of {:#010x} from {:#010x} gave {got:#010x}, want {want:#010x}",
+                    if negated_add { "an add of the negation" } else { "ds_sub_u32" },
+                    inp[1],
+                    inp[0],
+                );
+            });
+        }
+    }
+}
+
+/// The subtracts of [`lds_subtracts_return_the_old_value_and_subtract`] are atomic: 64 threads (two
+/// host waves of 32, or one of 64) each take their own number from one dword.
+#[test]
+fn lds_subtracts_are_atomic_across_waves() {
+    for negated_add in [false, true] {
+        let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        body.push(S_BARRIER);
+        let data = if negated_add {
+            body.push(vop2(0x26, 6, 0x80, 0)); // v_sub_nc_u32 v6, 0, v0
+            6
+        } else {
+            0
+        };
+        body.extend(ds(if negated_add { DS_ADD_U32 } else { DS_SUB_U32 }, 0, 5, data));
+        body.push(S_BARRIER);
+        body.extend(ds(DS_READ_B32, 0, 5, 0));
+        let shader = build_cs(&body, 64, 512);
+        for init in [10_000u32, 5, 0] {
+            run_cases(&shader, &[[init, 0, 0, 0]], |backend, _, _, got| {
+                let want = init.wrapping_sub((0..64).sum::<u32>());
+                assert_eq!(got, want, "{backend}: 64 threads from {init}: {got}, want {want} (negated add: {negated_add})");
+            });
+        }
     }
 }
 

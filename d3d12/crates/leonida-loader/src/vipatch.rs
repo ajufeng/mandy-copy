@@ -152,6 +152,30 @@ pub(crate) const FPS_60: GamePatch = GamePatch {
     ],
 };
 
+/// `mov eax, 59`, then `ret`: over the first six bytes of the function that tells the scripts the frame rate.
+const FIFTY_NINE: &[u8] = &[0xB8, 59, 0, 0, 0, 0xC3];
+
+/// With [`FPS_60`], the scripts told 59 frames a second, not 60. Always on, as [`FPS_60`] is.
+///
+/// The function at +0x3eaf5d0 tells the title's scripts the frame rate: one million over the frame interval in
+/// microseconds (+0x98f84ac), truncated. With [`FPS_60`] the interval is 1 000 000 / 60 = 16 666 (an integer
+/// division) and the answer 60, and from 60 on the title halves a per-frame count it hands the scripts
+/// (+0x234490: 1.0 below 60, 0.5 from 60), made for twice the frames it draws here. Told 59 the count is the
+/// title's own. After trustno1-coder/VIctory-NVIDIA PR #65 (59 told, 0.985 of real time measured at 30 to 36 frames
+/// a second) and kylepelham/El1xr's `sim_target.rs` (GPL-3.0), whose notes describe the halving; the function's
+/// bytes and the interval it reads are checked here against the 1.0.2.1 executable.
+pub(crate) const SCRIPTS_59: GamePatch = GamePatch {
+    name: "60 fps: the scripts told 59",
+    env: None,
+    sites: &[Site {
+        what: "60 fps: the frame rate the scripts are told",
+        pattern: "8B 05 D6 8E A4 05 C5 FA 10 0D ?? ?? ?? ?? C4 E1 FA 2A C0 C5 F2 5E C0 C4 E1 FA 2C C0 C3",
+        at: 0,
+        new: FIFTY_NINE,
+        rva: 0x3eaf5d0,
+    }],
+};
+
 /// Environment variable of [`NO_VIGNETTE`].
 pub(crate) const NO_VIGNETTE_ENV: &str = "LEONIDA_VIPATCH_NO_VIGNETTE";
 
@@ -188,7 +212,7 @@ pub(crate) const NO_VIGNETTE: GamePatch = GamePatch {
 };
 
 /// Every patch, in the order they are applied.
-pub(crate) const PATCHES: &[&GamePatch] = &[&FPS_60, &NO_VIGNETTE];
+pub(crate) const PATCHES: &[&GamePatch] = &[&FPS_60, &SCRIPTS_59, &NO_VIGNETTE];
 
 /// One change to make: `new` over `expect` at `rva` of the image.
 #[derive(Debug, PartialEq, Eq)]
@@ -478,8 +502,23 @@ mod tests {
                 switches.push(var);
             }
         }
-        // The frame-rate patch has no switch.
+        // The frame-rate patch has no switch, and neither has the rate the scripts are told, which goes with it.
         assert!(FPS_60.env.is_none() && FPS_60.wanted());
+        assert!(SCRIPTS_59.env.is_none() && SCRIPTS_59.wanted());
+    }
+
+    /// The function that tells the scripts the frame rate answers 59 at once: `mov eax, 59; ret` over its load of
+    /// the frame interval (`mov eax, [rip + disp32]`), which with [`FPS_60`]'s interval of 16 666 gave 60.
+    #[test]
+    fn the_scripts_are_told_fifty_nine() {
+        let site = &SCRIPTS_59.sites[0];
+        let old = pattern(site.pattern).fixed(0, 6).expect("the load");
+        assert_eq!((old[0], old[1]), (0x8B, 0x05), "mov eax, [rip + disp32]");
+        assert_eq!(site.new, [0xB8, 59, 0, 0, 0, 0xC3]);
+        // One million over the interval, truncated as `vcvttss2si` does: 60 at FPS_60's interval, 59 told instead.
+        assert_eq!((1_000_000f32 / (1_000_000 / 60) as f32) as i32, 60);
+        // The interval at +0x98f84ac: the load's displacement counts from the next instruction.
+        assert_eq!(0x3eaf5d0 + 6 + 0x05a4_8ed6, 0x98f84ac);
     }
 
     #[test]

@@ -23,10 +23,11 @@ FLAG = re.compile(r"(?<![\w-])(--[a-z][\w-]*)")
 SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", ".txt", ".cs", ".cjs", ".js", ".html",
                    ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs")
 # Flags of other programs the docs quote: gh (AGENTS.md), pip (docs/shader_validation.md), argparse itself,
-# cargo test / git-filter-repo (d3d12/docs/), and the spirv-opt passes docs/embedded_shaders.md tried on one module.
+# cargo test / git-filter-repo (d3d12/docs/, launcher/native/README.md), and the spirv-opt passes
+# docs/embedded_shaders.md tried on one module.
 FOREIGN = {"--search", "--state", "--index-url", "--help",
            "--strip-components", "--override-channels",
-           "--invert-paths", "--test-threads", "--ignored", "--nocapture",
+           "--invert-paths", "--test-threads", "--ignored", "--nocapture", "--all-targets",
            "--ssa-rewrite", "--eliminate-dead-code-aggressive", "--eliminate-dead-branches", "--merge-blocks",
            "--cfg-cleanup", "--merge-return", "--scalar-replacement"}
 # Pages that quote another project's tree (SCARAB, americas-recomp, VIctory).

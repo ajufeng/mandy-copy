@@ -388,6 +388,18 @@ fn take_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
     hurried.and_then(|i| ready.remove(i)).or_else(|| ready.pop_front())
 }
 
+/// Whether thread `i` of the `threads` that translate takes no work now: with `LEONIDA_THIN_PARK` (off unless asked
+/// for; by turns under A/B) the last `LEONIDA_THIN_PARK_N` (2) of them sleep, so that one run measures fewer threads
+/// against all of them. They leave the cores to the title's threads, which wait for a core on the frame's chain (a
+/// timeline standing, run d59: 3.2 ms a frame "woken, not running yet"), while the eight stand idle 39 % of the time
+/// (profile `list-d58`). A parked thread polls the switch and never waits for work, so no wake-up is taken by one that
+/// would not work.
+fn parked(i: usize, threads: usize) -> bool {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("LEONIDA_THIN_PARK_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize));
+    n > 0 && n < threads && i + n >= threads && crate::asked!("LEONIDA_THIN_PARK")
+}
+
 fn start() {
     let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
@@ -395,6 +407,10 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("leonida-list");
             crate::queue::no_drain_here();
             loop {
+                if parked(i, threads) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
                 let recording = {
                     let mut ready = held(&READY);
                     loop {

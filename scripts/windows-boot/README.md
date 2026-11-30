@@ -25,6 +25,9 @@ Set `LEONIDA_GAME_DIR`, `LEONIDA_SHADERS` (and `GTA6RT`, `LEONIDA_RUNS` if you u
 profile and the parameters can be left out. Defaults: `gta6rt` from `runtime\build\RelWithDebInfo\` of this
 checkout, the executable from the game folder (`-Exe` or `LEONIDA_EXE` when it lives elsewhere), outputs in `$HOME\leonida-runs`.
 The script refuses an output folder inside the repository.
+The runtime starts in `<out>\work_<name>`, where driver artifacts such as `ucode.elf` can land. Relative path
+parameters are resolved from the caller's PowerShell location. Use absolute paths for additional runtime switches
+supplied through `-ExtraArgs` or custom environment variables.
 
 ### Private crash diagnostics
 
@@ -86,6 +89,12 @@ the log recorded device loss and counts Vulkan address records by type (for exam
 Several records can describe one loss. A driver can also report loss without any address records.
 Share counts and states on the board. Keep paths, logs, traces, captures and dumps on your machine
 ([AGENTS.md](../../AGENTS.md), "No game data").
+
+When the log contains a device loss, a fault query outcome or checkpoint records, `fault context` shows the first
+recognized Vulkan API that reported loss and the first observed fault query outcome. An unrecognized operation is
+shown as `other`. A missing outcome is `not observed`. The queue count includes queries that returned zero
+checkpoints. `reported` sums the driver counts from the queue headers. `decoded` and `unrecognized` count the
+two kinds of printed stage records, so a truncated log can have fewer printed records than reported checkpoints.
 
 How to read the states: game state goes 1, 2 (init), 3 (running); session state goes 0, 1, 3 (landing
 screen waiting for A), `d` after A.
