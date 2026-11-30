@@ -234,12 +234,18 @@ pub type ProcLookupFn = Arc<dyn Fn(&str, &str) -> Option<usize> + Send + Sync>;
 pub enum HandleEntry {
     /// NT event backed by `vk-os-pal::NtSyncObject` (`/dev/ntsync` or in-process fallback).
     Event(Arc<NtSyncObject>),
+    /// NT mutex backed by `vk-os-pal::NtSyncObject`.
+    Mutex(Arc<NtSyncObject>),
+    /// NT semaphore backed by `vk-os-pal::NtSyncObject`.
+    Semaphore(Arc<NtSyncObject>),
     /// Read-only sandboxed VFS file handle.
     File(Arc<Mutex<File>>),
     /// Writable overlay VFS file handle (only created when an explicit writable overlay is set).
     WritableFile(Arc<Mutex<File>>),
     /// Guest Win64 thread handle created by `CreateThread`.
     Thread(Arc<GuestThreadRecord>),
+    /// Closable thread handle alias returned by `OpenThread` for a live host/guest TID.
+    ThreadAlias(u32),
 }
 
 /// Handle table state.
@@ -273,9 +279,25 @@ impl HandleTable {
         }
     }
 
+    pub fn get_mutex(&self, handle: usize) -> Option<Arc<NtSyncObject>> {
+        match self.entries.get(&handle) {
+            Some(HandleEntry::Mutex(m)) => Some(Arc::clone(m)),
+            _ => None,
+        }
+    }
+
+    pub fn get_semaphore(&self, handle: usize) -> Option<Arc<NtSyncObject>> {
+        match self.entries.get(&handle) {
+            Some(HandleEntry::Semaphore(s)) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+
     pub fn get_waitable(&self, handle: usize) -> Option<Arc<NtSyncObject>> {
         match self.entries.get(&handle) {
             Some(HandleEntry::Event(ev)) => Some(Arc::clone(ev)),
+            Some(HandleEntry::Mutex(m)) => Some(Arc::clone(m)),
+            Some(HandleEntry::Semaphore(s)) => Some(Arc::clone(s)),
             Some(HandleEntry::Thread(th)) => Some(Arc::clone(&th.done_event)),
             _ => None,
         }
@@ -284,6 +306,14 @@ impl HandleTable {
     pub fn get_thread(&self, handle: usize) -> Option<Arc<GuestThreadRecord>> {
         match self.entries.get(&handle) {
             Some(HandleEntry::Thread(th)) => Some(Arc::clone(th)),
+            _ => None,
+        }
+    }
+
+    pub fn get_thread_tid(&self, handle: usize) -> Option<u32> {
+        match self.entries.get(&handle) {
+            Some(HandleEntry::Thread(th)) => Some(th.tid.load(std::sync::atomic::Ordering::Acquire)),
+            Some(HandleEntry::ThreadAlias(tid)) => Some(*tid),
             _ => None,
         }
     }
@@ -397,6 +427,18 @@ impl ModuleTable {
             "kernelbase",
             "kernel32",
             "ntdll",
+            "ucrtbase",
+            "vcruntime140",
+            "advapi32",
+            "user32",
+            "ole32",
+            "combase",
+            "ws2_32",
+            "winhttp",
+            "bcrypt",
+            "crypt32",
+            "mfplat",
+            "mfreadwrite",
             "xmem",
             "d3d12_x",
             "d3d12_xs",

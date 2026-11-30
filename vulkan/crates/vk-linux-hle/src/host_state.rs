@@ -38,6 +38,7 @@ use crate::pipewire_audio::PipeWireAudioSink;
 use crate::seh_unwind::VehRegistry;
 use crate::threads::GuestThreadRecord;
 use crate::vfs::SandboxedVfs;
+use crate::win32_ext_state::Win32ExtState;
 use crate::win32_fs_crt::HostFsExtra;
 use crate::win32_heap::HostHeapTable;
 use crate::win32_sync::HostSyncState;
@@ -88,6 +89,7 @@ pub struct HleHostState {
     pub(crate) sync: Mutex<HostSyncState>,
     pub(crate) veh: Mutex<VehRegistry>,
     pub(crate) fs_extra: Mutex<HostFsExtra>,
+    pub(crate) ext: Mutex<Win32ExtState>,
     pub(crate) vfs: Option<SandboxedVfs>,
     pub(crate) process_id: u32,
 }
@@ -145,6 +147,7 @@ impl HleHostState {
             sync: Mutex::new(HostSyncState::new()),
             veh: Mutex::new(VehRegistry::new()),
             fs_extra: Mutex::new(HostFsExtra::new()),
+            ext: Mutex::new(Win32ExtState::new()),
             vfs,
             process_id: std::process::id(),
         })
@@ -597,6 +600,7 @@ impl Drop for HleHostState {
         // 1. Terminate all XTaskQueue workers, DirectStorage queue workers, and join all guest
         //    threads BEFORE releasing virtual memory, physical pages, or heap allocations.
         self.task_queues.get_mut().shutdown_all();
+        self.ext.get_mut().shutdown_all();
         let ds_queues = std::mem::take(self.dstorage_queues.get_mut());
         for weak_q in ds_queues {
             if let Some(q) = weak_q.upgrade() {

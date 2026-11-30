@@ -5,14 +5,12 @@
 
 #![allow(non_snake_case)]
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::abi::{
-    ERROR_NOT_SUPPORTED, FALSE, TRUE, checked_mut, checked_slice, checked_write, hle_ffi_guard,
-};
+use crate::abi::{checked_mut, checked_slice, checked_write, hle_ffi_guard};
 use crate::host_state::with_active_host;
 use crate::threads::enter_host_frame;
 use crate::win32_fs_crt::ExitProcess;
@@ -386,15 +384,17 @@ pub extern "win64" fn crt_abort() {
     ExitProcess(3);
 }
 
-static CRT_ERRNO_SLOT: AtomicI32 = AtomicI32::new(0);
+thread_local! {
+    static TLS_ERRNO: UnsafeCell<i32> = const { UnsafeCell::new(0) };
+}
 static mut CRT_ARGC_SLOT: i32 = 1;
 static mut CRT_ARGV0: *const u8 = c"guest.exe".as_ptr().cast::<u8>();
 static mut CRT_ARGV_PTR: *const *const u8 = ptr::addr_of!(CRT_ARGV0);
 static mut CRT_IOB_SLOTS: [u64; 12] = [0; 12];
 
-/// `ucrtbase!_errno` (`extern "win64"`).
+/// `ucrtbase!_errno` (`extern "win64"`): thread-local `errno` pointer matching UCRT semantics.
 pub extern "win64" fn crt_errno() -> *mut i32 {
-    CRT_ERRNO_SLOT.as_ptr()
+    TLS_ERRNO.with(UnsafeCell::get)
 }
 
 /// `ucrtbase!__p___argc` (`extern "win64"`).
@@ -455,29 +455,21 @@ pub unsafe extern "win64" fn crt_fwrite(
         let Some(total) = size.checked_mul(count) else {
             return 0;
         };
-        if buf.is_null() || total == 0 {
+        if buf.is_null() || total == 0 || size == 0 {
             return 0;
         }
         // SAFETY: Validated non-null and bounded (`total <= isize::MAX`) by `checked_slice`.
         let Some(bytes) = (unsafe { checked_slice(buf, total) }) else {
             return 0;
         };
-        let is_stderr = stream == crt_acrt_iob_func(2);
-        with_active_host((), |host| {
-            let mut extra = host.fs_extra.lock();
-            if is_stderr {
-                extra.stderr_capture.extend_from_slice(bytes);
-            } else {
-                extra.stdout_capture.extend_from_slice(bytes);
-            }
-        });
-        count
+        let written = crate::win32_crt_stdio::write_bytes_to_stream(stream, bytes);
+        written / size
     })
 }
 
 /// `ucrtbase!fflush` (`extern "win64"`).
-pub extern "win64" fn crt_fflush(_stream: *mut c_void) -> i32 {
-    0
+pub extern "win64" fn crt_fflush(stream: *mut c_void) -> i32 {
+    hle_ffi_guard(-1, || crate::win32_crt_stdio::flush_stream_impl(stream))
 }
 
 /// `ucrtbase!_time64` (`extern "win64"`).
@@ -524,87 +516,9 @@ pub extern "win64" fn crt_fmodf(x: f32, y: f32) -> f32 { x % y }
 
 // ---- Offline Network Stubs (`ws2_32`, `winhttp`) ---------------------------
 
-/// `WSAENETUNREACH` (`10051`): strictly offline stub error.
-pub const WSAENETUNREACH: i32 = 10051;
-/// `WSAHOST_NOT_FOUND` (`11001`).
-pub const WSAHOST_NOT_FOUND: i32 = 11001;
-/// `INVALID_SOCKET` (`usize::MAX`).
-pub const INVALID_SOCKET: usize = usize::MAX;
-/// `SOCKET_ERROR` (`-1`).
-pub const SOCKET_ERROR: i32 = -1;
-
-static WSA_LAST_ERROR: AtomicI32 = AtomicI32::new(WSAENETUNREACH);
-
-/// `ws2_32!WSAStartup` (`extern "win64"`): succeeds offline (returns `0`).
-pub extern "win64" fn WSAStartup(_ver: u16, _wsa_data: *mut c_void) -> i32 {
-    WSA_LAST_ERROR.store(0, Ordering::Relaxed);
-    0
-}
-
-/// `ws2_32!WSACleanup` (`extern "win64"`).
-pub extern "win64" fn WSACleanup() -> i32 {
-    0
-}
-
-/// `ws2_32!WSAGetLastError` (`extern "win64"`).
-pub extern "win64" fn WSAGetLastError() -> i32 {
-    WSA_LAST_ERROR.load(Ordering::Relaxed)
-}
-
-/// `ws2_32!socket` (`extern "win64"`): fails cleanly offline with `WSAENETUNREACH`.
-pub extern "win64" fn ws2_socket(_af: i32, _ty: i32, _proto: i32) -> usize {
-    WSA_LAST_ERROR.store(WSAENETUNREACH, Ordering::Relaxed);
-    INVALID_SOCKET
-}
-
-/// `ws2_32!connect` / `send` / `recv` / `sendto` / `recvfrom` / `select` (`extern "win64"`): offline fail.
-pub extern "win64" fn ws2_socket_error() -> i32 {
-    WSA_LAST_ERROR.store(WSAENETUNREACH, Ordering::Relaxed);
-    SOCKET_ERROR
-}
-
-/// `ws2_32!closesocket` (`extern "win64"`).
-pub extern "win64" fn ws2_closesocket(_s: usize) -> i32 {
-    0
-}
-
-/// `ws2_32!getaddrinfo` (`extern "win64"`): fails offline with `WSAHOST_NOT_FOUND`.
-///
-/// # Safety
-/// `res`, if non-null, must point to writable storage for a pointer.
-pub unsafe extern "win64" fn ws2_getaddrinfo(
-    _node: *const u8,
-    _service: *const u8,
-    _hints: *const c_void,
-    res: *mut *mut c_void,
-) -> i32 {
-    // SAFETY: Null-initializes output pointer if non-null and aligned.
-    unsafe { checked_write(res, ptr::null_mut()) };
-    WSA_LAST_ERROR.store(WSAHOST_NOT_FOUND, Ordering::Relaxed);
-    WSAHOST_NOT_FOUND
-}
-
-/// `ws2_32!freeaddrinfo` (`extern "win64"`).
-pub extern "win64" fn ws2_freeaddrinfo(_res: *mut c_void) {}
-
-pub extern "win64" fn ws2_htons(v: u16) -> u16 { v.to_be() }
-pub extern "win64" fn ws2_htonl(v: u32) -> u32 { v.to_be() }
-pub extern "win64" fn ws2_ntohs(v: u16) -> u16 { u16::from_be(v) }
-pub extern "win64" fn ws2_ntohl(v: u32) -> u32 { u32::from_be(v) }
-
-/// `winhttp!WinHttpOpen` / `WinHttpConnect` / `WinHttpOpenRequest` (`extern "win64"`): offline null.
-pub extern "win64" fn winhttp_open_offline() -> *mut c_void {
-    with_active_host((), |h| h.set_last_error(ERROR_NOT_SUPPORTED));
-    ptr::null_mut()
-}
-
-/// `winhttp!WinHttpSendRequest` / `WinHttpReceiveResponse` (`extern "win64"`): offline `FALSE`.
-pub extern "win64" fn winhttp_fail_offline() -> i32 {
-    with_active_host((), |h| h.set_last_error(ERROR_NOT_SUPPORTED));
-    FALSE
-}
-
-/// `winhttp!WinHttpCloseHandle` (`extern "win64"`).
-pub extern "win64" fn winhttp_close_handle(_h: *mut c_void) -> i32 {
-    TRUE
-}
+pub use crate::win32_net_offline::{
+    INVALID_SOCKET, SOCKET_ERROR, WSACleanup, WSAGetLastError, WSAHOST_NOT_FOUND, WSAENETUNREACH,
+    WSAStartup, winhttp_close_handle, winhttp_fail_offline, winhttp_open_offline,
+    ws2_closesocket, ws2_freeaddrinfo, ws2_getaddrinfo, ws2_htonl, ws2_htons, ws2_ntohl,
+    ws2_ntohs, ws2_socket, ws2_socket_error,
+};

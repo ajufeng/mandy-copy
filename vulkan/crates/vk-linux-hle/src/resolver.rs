@@ -21,6 +21,8 @@ use crate::threads;
 use crate::win32_crt;
 use crate::win32_fs_crt;
 use crate::win32_heap;
+use crate::win32_net_offline;
+use crate::win32_resolve_tables;
 use crate::win32_sync;
 use crate::xaudio2;
 use crate::xgameruntime;
@@ -76,17 +78,36 @@ impl LinuxHleResolver {
         let found = if norm_dll == "kernelbase"
             || norm_dll == "kernel32"
             || norm_dll.starts_with("api-ms-win-core-")
+            || norm_dll.starts_with("api-ms-win-appmodel-")
+            || norm_dll.starts_with("ext-ms-win-kernel32-")
         {
             resolve_kernelbase(name)
         } else if norm_dll == "ucrtbase"
             || norm_dll == "vcruntime140"
             || norm_dll == "vcruntime140_1"
+            || norm_dll == "msvcp140"
             || norm_dll.starts_with("api-ms-win-crt-")
         {
             resolve_crt(name)
+        } else if norm_dll == "user32"
+            || norm_dll.starts_with("ext-ms-win-rtcore-ntuser-")
+            || norm_dll.starts_with("api-ms-win-rtcore-ntuser-")
+        {
+            win32_resolve_tables::resolve_ntuser(name)
+        } else if norm_dll == "advapi32"
+            || norm_dll == "sechost"
+            || norm_dll.starts_with("api-ms-win-eventing-")
+        {
+            win32_resolve_tables::resolve_advapi32(name)
+        } else if norm_dll == "crypt32" || norm_dll.starts_with("api-ms-win-security-cryptoapi-") {
+            win32_resolve_tables::resolve_crypt32(name)
         } else {
             match norm_dll.as_str() {
                 "ntdll" => resolve_ntdll(name),
+                "ole32" | "combase" => win32_resolve_tables::resolve_com(name),
+                "mfplat" => win32_resolve_tables::resolve_mfplat(name),
+                "mfreadwrite" => win32_resolve_tables::resolve_mfreadwrite(name),
+                "wer" => resolve_kernelbase(name),
                 "xmem" => resolve_xmem(name),
                 "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
                 "dstorage" | "dstorage_xs" => resolve_dstorage(name),
@@ -129,6 +150,7 @@ impl ImportResolver for LinuxHleResolver {
     fn resolve_by_ordinal(&self, dll: &str, ordinal: u16) -> Option<usize> {
         let norm_dll = normalize_dll_name(dll);
         let found = match (norm_dll.as_str(), ordinal) {
+            ("ws2_32", ord) => win32_net_offline::resolve_ws2_32_ordinal(ord),
             ("gameinput", 1) => Some(gameinput_evdev::GameInputCreate as *const () as usize),
             ("xaudio2_9" | "xaudio2_9redist", 1) => {
                 Some(xaudio2::XAudio2Create as *const () as usize)
@@ -277,7 +299,7 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "RtlCaptureContext" => seh_unwind::RtlCaptureContext as *const () as usize,
         "RtlVirtualUnwind" => seh_unwind::RtlVirtualUnwind as *const () as usize,
         "RtlUnwindEx" => seh_unwind::RtlUnwindEx as *const () as usize,
-        _ => return None,
+        _ => return win32_resolve_tables::resolve_kernelbase_wave7b(name),
     };
     Some(addr)
 }
@@ -309,7 +331,7 @@ fn resolve_ntdll(name: &str) -> Option<usize> {
         "RtlReleaseSRWLockExclusive" => kernelbase::ReleaseSRWLockExclusive as *const () as usize,
         "RtlAcquireSRWLockShared" => win32_sync::AcquireSRWLockShared as *const () as usize,
         "RtlReleaseSRWLockShared" => win32_sync::ReleaseSRWLockShared as *const () as usize,
-        _ => return None,
+        _ => return win32_resolve_tables::resolve_ntdll_wave7b(name),
     };
     Some(addr)
 }
@@ -382,7 +404,7 @@ fn resolve_crt(name: &str) -> Option<usize> {
         "floorf" => win32_crt::crt_floorf as *const () as usize,
         "ceilf" => win32_crt::crt_ceilf as *const () as usize,
         "fmodf" => win32_crt::crt_fmodf as *const () as usize,
-        _ => return None,
+        _ => return win32_resolve_tables::resolve_crt_wave7b(name),
     };
     Some(addr)
 }
@@ -390,26 +412,26 @@ fn resolve_crt(name: &str) -> Option<usize> {
 fn resolve_bcrypt(name: &str) -> Option<usize> {
     match name {
         "BCryptGenRandom" => Some(win32_fs_crt::BCryptGenRandom as *const () as usize),
-        _ => None,
+        _ => win32_resolve_tables::resolve_bcrypt_wave7b(name),
     }
 }
 
 fn resolve_ws2_32(name: &str) -> Option<usize> {
     let addr = match name {
-        "WSAStartup" => win32_crt::WSAStartup as *const () as usize,
-        "WSACleanup" => win32_crt::WSACleanup as *const () as usize,
-        "WSAGetLastError" => win32_crt::WSAGetLastError as *const () as usize,
-        "socket" => win32_crt::ws2_socket as *const () as usize,
+        "WSAStartup" => win32_net_offline::WSAStartup as *const () as usize,
+        "WSACleanup" => win32_net_offline::WSACleanup as *const () as usize,
+        "WSAGetLastError" => win32_net_offline::WSAGetLastError as *const () as usize,
+        "socket" => win32_net_offline::ws2_socket as *const () as usize,
         "connect" | "send" | "recv" | "sendto" | "recvfrom" | "select" | "ioctlsocket"
-        | "setsockopt" | "getsockopt" => win32_crt::ws2_socket_error as *const () as usize,
-        "closesocket" => win32_crt::ws2_closesocket as *const () as usize,
-        "getaddrinfo" => win32_crt::ws2_getaddrinfo as *const () as usize,
-        "freeaddrinfo" => win32_crt::ws2_freeaddrinfo as *const () as usize,
-        "htons" => win32_crt::ws2_htons as *const () as usize,
-        "htonl" => win32_crt::ws2_htonl as *const () as usize,
-        "ntohs" => win32_crt::ws2_ntohs as *const () as usize,
-        "ntohl" => win32_crt::ws2_ntohl as *const () as usize,
-        _ => return None,
+        | "setsockopt" | "getsockopt" => win32_net_offline::ws2_socket_error as *const () as usize,
+        "closesocket" => win32_net_offline::ws2_closesocket as *const () as usize,
+        "getaddrinfo" => win32_net_offline::ws2_getaddrinfo as *const () as usize,
+        "freeaddrinfo" => win32_net_offline::ws2_freeaddrinfo as *const () as usize,
+        "htons" => win32_net_offline::ws2_htons as *const () as usize,
+        "htonl" => win32_net_offline::ws2_htonl as *const () as usize,
+        "ntohs" => win32_net_offline::ws2_ntohs as *const () as usize,
+        "ntohl" => win32_net_offline::ws2_ntohl as *const () as usize,
+        _ => return win32_resolve_tables::resolve_ws2_32_wave7b(name),
     };
     Some(addr)
 }
@@ -417,12 +439,12 @@ fn resolve_ws2_32(name: &str) -> Option<usize> {
 fn resolve_winhttp(name: &str) -> Option<usize> {
     let addr = match name {
         "WinHttpOpen" | "WinHttpConnect" | "WinHttpOpenRequest" => {
-            win32_crt::winhttp_open_offline as *const () as usize
+            win32_net_offline::winhttp_open_offline as *const () as usize
         }
         "WinHttpSendRequest" | "WinHttpReceiveResponse" | "WinHttpQueryHeaders"
-        | "WinHttpReadData" => win32_crt::winhttp_fail_offline as *const () as usize,
-        "WinHttpCloseHandle" => win32_crt::winhttp_close_handle as *const () as usize,
-        _ => return None,
+        | "WinHttpReadData" => win32_net_offline::winhttp_fail_offline as *const () as usize,
+        "WinHttpCloseHandle" => win32_net_offline::winhttp_close_handle as *const () as usize,
+        _ => return win32_resolve_tables::resolve_winhttp_wave7b(name),
     };
     Some(addr)
 }
