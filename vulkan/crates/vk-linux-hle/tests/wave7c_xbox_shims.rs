@@ -115,16 +115,16 @@ fn all_31_xbox_hardware_symbols_resolve_strict() {
 fn d3d12_configure_virtual_memory_and_root_sig_roundtrip() {
     let host_a = HleHostState::new();
     let host_b = HleHostState::new();
-    let cfg_words: [u32; 8] = [0x1, 4, 0x1000_0000, 0, 0x2000_0000, 0, 0, 0];
-    let cfg_words_b: [u32; 8] = [0x2, 8, 0x3000_0000, 0, 0x4000_0000, 0, 0, 0];
+    let mut cfg_words: [u32; 8] = [0x1, 4, 0x1000_0000, 0, 0x2000_0000, 0, 0, 0];
+    let mut cfg_words_b: [u32; 8] = [0x2, 8, 0x3000_0000, 0, 0x4000_0000, 0, 0, 0];
     {
         let _ga = host_a.activate();
         // D3D12ConfigureVirtualMemoryX accepts null and records 32-byte config blocks per host.
         // SAFETY: Null pointer is explicitly accepted by `D3D12ConfigureVirtualMemoryX`.
-        assert_eq!(unsafe { D3D12ConfigureVirtualMemoryX(ptr::null()) }, S_OK);
+        assert_eq!(unsafe { D3D12ConfigureVirtualMemoryX(ptr::null_mut()) }, S_OK);
         assert_eq!(
             // SAFETY: Valid 32-byte aligned config block.
-            unsafe { D3D12ConfigureVirtualMemoryX(cfg_words.as_ptr().cast()) },
+            unsafe { D3D12ConfigureVirtualMemoryX(cfg_words.as_mut_ptr().cast()) },
             S_OK
         );
         assert_eq!(
@@ -138,7 +138,7 @@ fn d3d12_configure_virtual_memory_and_root_sig_roundtrip() {
             assert_eq!(last_virtual_memory_config(), None);
             assert_eq!(
                 // SAFETY: Valid 32-byte aligned config block.
-                unsafe { D3D12ConfigureVirtualMemoryX(cfg_words_b.as_ptr().cast()) },
+                unsafe { D3D12ConfigureVirtualMemoryX(cfg_words_b.as_mut_ptr().cast()) },
                 S_OK
             );
             assert_eq!(

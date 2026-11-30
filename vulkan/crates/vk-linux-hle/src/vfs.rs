@@ -8,6 +8,33 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::abi::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER};
 
+/// Target filesystem backing an Xbox/Win32 drive letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveTarget {
+    /// `G:` — read-only mounted game package root.
+    GameReadOnly,
+    /// `T:` (persistent local storage) or `S:` (save/scratch) — writable overlay root.
+    WritableOverlay,
+    /// Relative or other drive letter — default overlay-first-then-game lookup.
+    Default,
+}
+
+/// Classifies a guest Win32/Xbox path's leading drive letter (after stripping optional `\\?\` or
+/// `\??\` verbatim local-drive prefixes) into [`DriveTarget`].
+pub fn classify_guest_drive(raw_guest_path: &str) -> DriveTarget {
+    let stripped = strip_verbatim_local_prefix(raw_guest_path).unwrap_or(raw_guest_path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        match bytes[0].to_ascii_uppercase() {
+            b'G' => DriveTarget::GameReadOnly,
+            b'T' | b'S' => DriveTarget::WritableOverlay,
+            _ => DriveTarget::Default,
+        }
+    } else {
+        DriveTarget::Default
+    }
+}
+
 /// Read-only canonicalized root jail backing guest file operations.
 #[derive(Clone, Debug)]
 pub struct SandboxedVfs {
@@ -174,7 +201,7 @@ impl SandboxedVfs {
 
 /// Strips `\\?\` or `\??\` ONLY when immediately followed by a local Windows/Xbox drive letter
 /// (`X:\` or `X:/`). Rejects `\\?\UNC\...` and other device/network namespaces.
-fn strip_verbatim_local_prefix(raw: &str) -> Result<&str, u32> {
+pub(crate) fn strip_verbatim_local_prefix(raw: &str) -> Result<&str, u32> {
     let rest = if let Some(r) = raw.strip_prefix("\\\\?\\") {
         r
     } else if let Some(r) = raw.strip_prefix("\\??\\") {

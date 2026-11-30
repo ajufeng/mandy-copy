@@ -185,10 +185,10 @@ pub(crate) fn execute_request(
 
     match (use_zlib, use_bc) {
         (false, false) => {
-            if req.source_size != req.dest_size {
+            if req.source_size > req.dest_size {
                 return E_DSTORAGE_INVALID_DESTINATION_SIZE;
             }
-            dst.copy_from_slice(&scratch.src_buf);
+            dst[..req.source_size].copy_from_slice(&scratch.src_buf);
             S_OK
         }
         (true, false) => match zlib_inflate::zlib_decompress(&scratch.src_buf, dst) {

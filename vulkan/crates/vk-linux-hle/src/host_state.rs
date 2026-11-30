@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
@@ -65,6 +65,7 @@ pub struct HleHostState {
     pub(crate) xmem_heap: Mutex<FxHashMap<usize, XMemHeapBlock>>,
     pub(crate) xmem_virtual: Mutex<FxHashMap<usize, XMemVirtualRegion>>,
     pub(crate) xmem_phys: Mutex<XMemPhysicalPool>,
+    pub(crate) xmem_alloc_hooks: AtomicUsize,
     pub(crate) address_space: Mutex<Option<Arc<AddressSpace>>>,
     pub(crate) next_xmem_reservation_id: AtomicU32,
     pub(crate) tls: Mutex<TlsState>,
@@ -123,6 +124,7 @@ impl HleHostState {
             xmem_heap: Mutex::new(FxHashMap::default()),
             xmem_virtual: Mutex::new(FxHashMap::default()),
             xmem_phys: Mutex::new(XMemPhysicalPool::new()),
+            xmem_alloc_hooks: AtomicUsize::new(0),
             address_space: Mutex::new(None),
             next_xmem_reservation_id: AtomicU32::new(1),
             tls: Mutex::new(TlsState::new()),
@@ -185,6 +187,29 @@ impl HleHostState {
             guard_id,
             _not_send: PhantomData,
         }
+    }
+
+    /// Registers a title-exported `__XMemAllocationHooks__` pointer for [`crate::xmem::XMemAlloc`]
+    /// and [`crate::xmem::XMemFree`].
+    ///
+    /// # Safety
+    /// `table` must point to a valid, aligned [`vk_d3d12x::XMemAllocationHooksTable`] whose
+    /// backing image remains mapped until [`Self::clear_xmem_allocation_hooks`] is called.
+    pub unsafe fn set_xmem_allocation_hooks(&self, table: *const vk_d3d12x::XMemAllocationHooksTable) {
+        self.xmem_alloc_hooks
+            .store(table as usize, Ordering::Release);
+    }
+
+    /// Clears any registered `__XMemAllocationHooks__` pointer before guest image teardown.
+    pub fn clear_xmem_allocation_hooks(&self) {
+        self.xmem_alloc_hooks.store(0, Ordering::Release);
+    }
+
+    /// Returns the registered `__XMemAllocationHooks__` pointer, if any.
+    #[inline]
+    pub(crate) fn xmem_allocation_hooks(&self) -> *const vk_d3d12x::XMemAllocationHooksTable {
+        self.xmem_alloc_hooks.load(Ordering::Acquire)
+            as *const vk_d3d12x::XMemAllocationHooksTable
     }
 
     /// Returns the active [`vk_os_pal::NtSyncBackendKind`] backing `CreateEventW`/`WaitFor*`.

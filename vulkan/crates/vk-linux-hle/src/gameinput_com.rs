@@ -3,6 +3,7 @@
 
 #![allow(non_snake_case)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -26,6 +27,11 @@ use crate::gameinput_abi::{
     IID_IGAME_INPUT_DEVICE, IID_IGAME_INPUT_READING, gamepad_state_to_gameinput,
 };
 use crate::gameinput_evdev::EvdevGamepadManager;
+use crate::gameinput_history::{
+    DeviceCallbackReg, MAX_READING_HISTORY, ReadingSnapshot, gi_get_next_reading,
+    gi_get_previous_reading, gi_get_temporal_reading, gi_register_device_callback,
+    gi_stop_callback, gi_unregister_callback,
+};
 use crate::host_state::with_active_host;
 
 /// Vtable type for `IGameInput` (22 slots).
@@ -45,7 +51,7 @@ pub type GameInputDeviceObject = ComObject<GameInputDeviceVtable, GameInputDevic
 
 /// Owned storage backing `IGameInputDevice::GetDeviceInfo()` via stable raw heap pointers so
 /// moving `OwnedDeviceInfo` into `ComObject::new_boxed` never violates `Box` `noalias` rules.
-struct OwnedDeviceInfo {
+pub(crate) struct OwnedDeviceInfo {
     name_cstr: *mut c_char,
     display_name: *mut GameInputString,
     info: *mut GameInputDeviceInfo,
@@ -57,7 +63,7 @@ unsafe impl Send for OwnedDeviceInfo {}
 unsafe impl Sync for OwnedDeviceInfo {}
 
 impl OwnedDeviceInfo {
-    fn new(slot: usize, name: &str, is_hardware: bool) -> Self {
+    pub(crate) fn new(slot: usize, name: &str, is_hardware: bool) -> Self {
         let cstr = CString::new(name).unwrap_or_else(|_| CString::new("Gamepad").expect("valid"));
         let bytes_len = cstr.as_bytes().len() as u32;
         let code_points = cstr.to_str().map_or(bytes_len, |s| s.chars().count() as u32);
@@ -115,9 +121,9 @@ impl Drop for OwnedDeviceInfo {
 
 /// Payload for [`GameInputDeviceObject`].
 pub struct GameInputDeviceInner {
-    input: Arc<Mutex<EvdevGamepadManager>>,
-    slot: usize,
-    owned_info: OwnedDeviceInfo,
+    pub(crate) input: Arc<Mutex<EvdevGamepadManager>>,
+    pub(crate) slot: usize,
+    pub(crate) owned_info: OwnedDeviceInfo,
 }
 
 impl ComClass for GameInputDeviceInner {
@@ -127,13 +133,13 @@ impl ComClass for GameInputDeviceInner {
 
 /// Payload for [`GameInputReadingObject`].
 pub struct GameInputReadingInner {
-    input: Arc<Mutex<EvdevGamepadManager>>,
-    slot: Option<usize>,
-    input_kind: u32,
-    sequence_number: u64,
-    timestamp_us: u64,
-    gamepad: Option<GameInputGamepadState>,
-    keys: Vec<GameInputKeyState>,
+    pub(crate) input: Arc<Mutex<EvdevGamepadManager>>,
+    pub(crate) slot: Option<usize>,
+    pub(crate) input_kind: u32,
+    pub(crate) sequence_number: u64,
+    pub(crate) timestamp_us: u64,
+    pub(crate) gamepad: Option<GameInputGamepadState>,
+    pub(crate) keys: Vec<GameInputKeyState>,
 }
 
 impl ComClass for GameInputReadingInner {
@@ -143,7 +149,9 @@ impl ComClass for GameInputReadingInner {
 
 /// Payload for [`GameInputObject`].
 pub struct GameInputInner {
-    input: Arc<Mutex<EvdevGamepadManager>>,
+    pub(crate) input: Arc<Mutex<EvdevGamepadManager>>,
+    pub(crate) history: Mutex<VecDeque<ReadingSnapshot>>,
+    pub(crate) device_callbacks: Mutex<Vec<DeviceCallbackReg>>,
 }
 
 impl ComClass for GameInputInner {
@@ -215,7 +223,6 @@ unsafe extern "win64" fn dev_set_rumble(
 unsafe extern "win64" fn stub_not_impl(_: *mut c_void) -> HResult { E_NOTIMPL }
 unsafe extern "win64" fn stub_ok(_: *mut c_void) -> HResult { S_OK }
 unsafe extern "win64" fn stub_false(_: *mut c_void) -> u8 { 0 }
-unsafe extern "win64" fn stub_true(_: *mut c_void) -> u8 { 1 }
 unsafe extern "win64" fn stub_zero_u32(_: *mut c_void) -> u32 { 0 }
 unsafe extern "win64" fn stub_noop(_: *mut c_void) {}
 
@@ -484,6 +491,29 @@ unsafe extern "win64" fn gi_get_current_reading(
             return GAMEINPUT_E_READING_NOT_FOUND;
         };
 
+        let snap = ReadingSnapshot {
+            slot: slot_out,
+            input_kind: kind_out,
+            sequence_number: seq,
+            timestamp_us: ts,
+            gamepad: gamepad_out,
+            keys: keys.clone(),
+        };
+        {
+            let mut hist = obj.inner.history.lock();
+            let duplicate = hist.back().is_some_and(|last| {
+                last.sequence_number == snap.sequence_number
+                    && last.input_kind == snap.input_kind
+                    && last.slot == snap.slot
+            });
+            if !duplicate {
+                if hist.len() >= MAX_READING_HISTORY {
+                    hist.pop_front();
+                }
+                hist.push_back(snap);
+            }
+        }
+
         let reading = Box::into_raw(ComObject::new_boxed(
             &GAME_INPUT_READING_VTABLE,
             GameInputReadingInner {
@@ -506,7 +536,6 @@ unsafe extern "win64" fn gi_get_current_reading(
     })
 }
 
-unsafe extern "win64" fn gi_reading_not_found(_: *mut c_void) -> HResult { GAMEINPUT_E_READING_NOT_FOUND }
 unsafe extern "win64" fn gi_device_not_found(_: *mut c_void) -> HResult { GAMEINPUT_E_DEVICE_NOT_FOUND }
 
 /// Static `extern "win64"` vtable for [`GameInputObject`] (22 slots).
@@ -514,25 +543,25 @@ pub static GAME_INPUT_VTABLE: GameInputVtable = RawVtable([
     com_query_interface::<GameInputVtable, GameInputInner> as VtableSlot,
     com_add_ref::<GameInputVtable, GameInputInner> as VtableSlot,
     com_release::<GameInputVtable, GameInputInner> as VtableSlot,
-    gi_get_current_timestamp as VtableSlot, // 3: GetCurrentTimestamp
-    gi_get_current_reading as VtableSlot,   // 4: GetCurrentReading
-    gi_reading_not_found as VtableSlot,     // 5: GetNextReading
-    gi_reading_not_found as VtableSlot,     // 6: GetPreviousReading
-    stub_not_impl as VtableSlot,            // 7: GetTemporalReading
-    stub_not_impl as VtableSlot,            // 8: RegisterReadingCallback
-    stub_not_impl as VtableSlot,            // 9: RegisterDeviceCallback
-    stub_not_impl as VtableSlot,            // 10: RegisterGuideButtonCallback
-    stub_not_impl as VtableSlot,            // 11: RegisterKeyboardLayoutCallback
-    stub_noop as VtableSlot,                // 12: StopCallback
-    stub_true as VtableSlot,                // 13: UnregisterCallback
-    stub_not_impl as VtableSlot,            // 14: CreateDispatcher
-    stub_not_impl as VtableSlot,            // 15: CreateAggregateDevice
-    gi_device_not_found as VtableSlot,      // 16: FindDeviceFromId
-    gi_device_not_found as VtableSlot,      // 17: FindDeviceFromObject
-    gi_device_not_found as VtableSlot,      // 18: FindDeviceFromPlatformHandle
-    gi_device_not_found as VtableSlot,      // 19: FindDeviceFromPlatformString
-    stub_ok as VtableSlot,                  // 20: EnableOemDeviceSupport
-    stub_noop as VtableSlot,                // 21: SetFocusPolicy
+    gi_get_current_timestamp as VtableSlot,    // 3: GetCurrentTimestamp
+    gi_get_current_reading as VtableSlot,      // 4: GetCurrentReading
+    gi_get_next_reading as VtableSlot,         // 5: GetNextReading
+    gi_get_previous_reading as VtableSlot,     // 6: GetPreviousReading
+    gi_get_temporal_reading as VtableSlot,     // 7: GetTemporalReading
+    stub_not_impl as VtableSlot,               // 8: RegisterReadingCallback
+    gi_register_device_callback as VtableSlot, // 9: RegisterDeviceCallback
+    stub_not_impl as VtableSlot,               // 10: RegisterGuideButtonCallback
+    stub_not_impl as VtableSlot,               // 11: RegisterKeyboardLayoutCallback
+    gi_stop_callback as VtableSlot,            // 12: StopCallback
+    gi_unregister_callback as VtableSlot,      // 13: UnregisterCallback
+    stub_not_impl as VtableSlot,               // 14: CreateDispatcher
+    stub_not_impl as VtableSlot,               // 15: CreateAggregateDevice
+    gi_device_not_found as VtableSlot,         // 16: FindDeviceFromId
+    gi_device_not_found as VtableSlot,         // 17: FindDeviceFromObject
+    gi_device_not_found as VtableSlot,         // 18: FindDeviceFromPlatformHandle
+    gi_device_not_found as VtableSlot,         // 19: FindDeviceFromPlatformString
+    stub_ok as VtableSlot,                     // 20: EnableOemDeviceSupport
+    stub_noop as VtableSlot,                   // 21: SetFocusPolicy
 ]);
 
 /// `gameinput!GameInputCreate` (`extern "win64"`, also exported as ordinal `#1`).
@@ -550,6 +579,8 @@ pub unsafe extern "win64" fn GameInputCreate(game_input: *mut *mut c_void) -> HR
                 &GAME_INPUT_VTABLE,
                 GameInputInner {
                     input: Arc::clone(&host.input),
+                    history: Mutex::new(VecDeque::with_capacity(MAX_READING_HISTORY)),
+                    device_callbacks: Mutex::new(Vec::new()),
                 },
             ));
             // SAFETY: `game_input` was validated non-null and aligned above.

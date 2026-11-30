@@ -248,7 +248,12 @@ pub unsafe extern "win64" fn CreateFileW(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return INVALID_HANDLE_VALUE;
             };
+            let drive_target = crate::vfs::classify_guest_drive(&raw_path);
             if wants_write {
+                if drive_target == crate::vfs::DriveTarget::GameReadOnly {
+                    host.set_last_error(ERROR_ACCESS_DENIED);
+                    return INVALID_HANDLE_VALUE;
+                }
                 let overlay = host.fs_extra.lock().writable_overlay.clone();
                 let Some(ov) = overlay else {
                     host.set_last_error(ERROR_ACCESS_DENIED);
@@ -311,7 +316,26 @@ pub unsafe extern "win64" fn CreateFileW(
                     }
                 };
             }
-            if let Some(ov) = host.fs_extra.lock().writable_overlay.clone()
+            if drive_target == crate::vfs::DriveTarget::WritableOverlay {
+                let Some(ov) = host.fs_extra.lock().writable_overlay.clone() else {
+                    host.set_last_error(ERROR_ACCESS_DENIED);
+                    return INVALID_HANDLE_VALUE;
+                };
+                return match ov.open_read_only(&raw_path) {
+                    Ok(file) => {
+                        host.set_last_error(ERROR_SUCCESS);
+                        host.handles
+                            .lock()
+                            .insert(HandleEntry::File(Arc::new(parking_lot::Mutex::new(file))))
+                    }
+                    Err(code) => {
+                        host.set_last_error(code);
+                        INVALID_HANDLE_VALUE
+                    }
+                };
+            }
+            if drive_target != crate::vfs::DriveTarget::GameReadOnly
+                && let Some(ov) = host.fs_extra.lock().writable_overlay.clone()
                 && let Ok(file) = ov.open_read_only(&raw_path)
             {
                 host.set_last_error(ERROR_SUCCESS);

@@ -204,26 +204,51 @@ pub extern "win64" fn EventWriteTransfer(
     ERROR_SUCCESS
 }
 
-/// `advapi32!RegOpenKeyExW` (`extern "win64"`): offline registry returns `ERROR_FILE_NOT_FOUND`.
+const HKEY_LOCAL_MACHINE: usize = 0xFFFF_FFFF_8000_0002;
+const OEM_REG_KEY_HANDLE: usize = 0x5245_4701;
+const OEM_REG_SUBKEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
+const OEM_CONSOLE_MODE_VALUE: &str = "ConsoleMode";
+const REG_DWORD: u32 = 4;
+const ERROR_MORE_DATA_WIN32: i32 = 234;
+
+/// `advapi32!RegOpenKeyExW` (`extern "win64"`): serves offline Xbox OEM `ConsoleMode` registry
+/// key (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM`), returning
+/// `ERROR_FILE_NOT_FOUND` for all other keys.
 ///
 /// # Safety
-/// `phk_result`, if non-null, must be aligned writable.
+/// `lp_sub_key` may be null or a NUL-terminated UTF-16LE string; `phk_result`, if non-null,
+/// must be aligned writable.
 pub unsafe extern "win64" fn RegOpenKeyExW(
-    _h_key: usize,
-    _lp_sub_key: *const u16,
+    h_key: usize,
+    lp_sub_key: *const u16,
     _ul_options: u32,
     _sam_desired: u32,
     phk_result: *mut usize,
 ) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(phk_result, 0usize) };
-    ERROR_FILE_NOT_FOUND as i32
+    hle_ffi_guard(ERROR_FILE_NOT_FOUND as i32, || {
+        // SAFETY: `checked_write` validates non-null and alignment.
+        unsafe { checked_write(phk_result, 0usize) };
+        if h_key == HKEY_LOCAL_MACHINE
+            && !lp_sub_key.is_null()
+            // SAFETY: Bounded NUL-terminated UTF-16LE read.
+            && let Some(sub) = unsafe { crate::abi::read_utf16_z(lp_sub_key, 260) }
+            && sub.eq_ignore_ascii_case(OEM_REG_SUBKEY)
+            && !phk_result.is_null()
+        {
+            // SAFETY: `checked_write` validates alignment.
+            if unsafe { checked_write(phk_result, OEM_REG_KEY_HANDLE) } {
+                return ERROR_SUCCESS as i32;
+            }
+            return crate::abi::ERROR_INVALID_PARAMETER as i32;
+        }
+        ERROR_FILE_NOT_FOUND as i32
+    })
 }
 
 /// `advapi32!RegOpenKeyW` (`extern "win64"`).
 ///
 /// # Safety
-/// `phk_result`, if non-null, must be aligned writable.
+/// `lp_sub_key` may be null or NUL-terminated UTF-16LE; `phk_result`, if non-null, must be aligned.
 pub unsafe extern "win64" fn RegOpenKeyW(
     h_key: usize,
     lp_sub_key: *const u16,
@@ -233,16 +258,60 @@ pub unsafe extern "win64" fn RegOpenKeyW(
     unsafe { RegOpenKeyExW(h_key, lp_sub_key, 0, 0, phk_result) }
 }
 
-/// `advapi32!RegQueryValueExW` (`extern "win64"`).
-pub extern "win64" fn RegQueryValueExW(
-    _h_key: usize,
-    _lp_value_name: *const u16,
+/// `advapi32!RegQueryValueExW` (`extern "win64"`): returns Xbox `ConsoleMode` (`0x64` Series X /
+/// `0x60` Series S) on the offline OEM key handle, `ERROR_FILE_NOT_FOUND` otherwise.
+///
+/// # Safety
+/// Pointer parameters may be null or valid guest buffers obeying Win32 `RegQueryValueExW`.
+pub unsafe extern "win64" fn RegQueryValueExW(
+    h_key: usize,
+    lp_value_name: *const u16,
     _lp_reserved: *mut u32,
-    _lp_type: *mut u32,
-    _lp_data: *mut u8,
-    _lpcb_data: *mut u32,
+    lp_type: *mut u32,
+    lp_data: *mut u8,
+    lpcb_data: *mut u32,
 ) -> i32 {
-    ERROR_FILE_NOT_FOUND as i32
+    hle_ffi_guard(ERROR_FILE_NOT_FOUND as i32, || {
+        if h_key != OEM_REG_KEY_HANDLE || lp_value_name.is_null() {
+            return ERROR_FILE_NOT_FOUND as i32;
+        }
+        // SAFETY: Bounded NUL-terminated UTF-16LE read.
+        let Some(name) = (unsafe { crate::abi::read_utf16_z(lp_value_name, 128) }) else {
+            return ERROR_FILE_NOT_FOUND as i32;
+        };
+        if !name.eq_ignore_ascii_case(OEM_CONSOLE_MODE_VALUE) {
+            return ERROR_FILE_NOT_FOUND as i32;
+        }
+        if !lp_data.is_null() && lpcb_data.is_null() {
+            return crate::abi::ERROR_INVALID_PARAMETER as i32;
+        }
+        if !lp_type.is_null() {
+            // SAFETY: `checked_write` validates alignment.
+            let _ = unsafe { checked_write(lp_type, REG_DWORD) };
+        }
+        if lpcb_data.is_null() {
+            return ERROR_SUCCESS as i32;
+        }
+        // SAFETY: `checked_mut` validates non-null and alignment.
+        let Some(cb_ref) = (unsafe { crate::abi::checked_mut(lpcb_data) }) else {
+            return crate::abi::ERROR_INVALID_PARAMETER as i32;
+        };
+        let room = *cb_ref;
+        *cb_ref = 4;
+        if lp_data.is_null() {
+            return ERROR_SUCCESS as i32;
+        }
+        if room < 4 {
+            return ERROR_MORE_DATA_WIN32;
+        }
+        let mode: u32 = with_active_host(0x64, |host| match host.console_device_type() {
+            crate::abi::ConsoleDeviceType::XboxSeriesS => 0x60,
+            crate::abi::ConsoleDeviceType::XboxSeriesX => 0x64,
+        });
+        // SAFETY: `lp_data` is non-null and caller provided `room >= 4` writable bytes.
+        unsafe { lp_data.cast::<u32>().write_unaligned(mode) };
+        ERROR_SUCCESS as i32
+    })
 }
 
 /// `advapi32!RegCloseKey` (`extern "win64"`).

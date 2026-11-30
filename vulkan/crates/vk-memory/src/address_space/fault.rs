@@ -1,0 +1,301 @@
+//! Mapping leases, mapping-delta drain, RAII `KernelWritePin`, and lock-free Level 6 VEH
+//! write-fault handling for [`AddressSpace`].
+
+use std::sync::atomic::Ordering;
+
+use smallvec::SmallVec;
+
+use crate::error::MemoryError;
+use crate::radix::{FrameState, MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC};
+use crate::va_map::{MAX_GUEST_VA, MappingLease, PAGE_SIZE, PhysFrameId, align_down_page, va_stripe_index};
+
+use super::{AddressSpace, MappingDelta, VehAction};
+
+impl AddressSpace {
+    /// Creates a [`MappingLease`] for `va` validating that it is currently mapped.
+    pub fn capture_lease(&self, va: u64) -> Option<MappingLease> {
+        let page_va = align_down_page(va);
+        let meta = self.meta.read();
+        let leaf = self.radix.load(page_va)?;
+        if !leaf.is_mapped() {
+            return None;
+        }
+        let frame_meta = meta.frames.get(leaf.frame_id as usize)?.as_ref()?;
+        Some(MappingLease {
+            va: page_va,
+            frame_id: PhysFrameId(leaf.frame_id),
+            frame_gen: frame_meta.frame_gen,
+            mapping_gen: leaf.mapping_gen,
+        })
+    }
+
+    /// Validates that `lease` still points to the exact same `(frame_id, frame_gen, mapping_gen)`.
+    pub fn validate_lease(&self, lease: MappingLease) -> bool {
+        let meta = self.meta.read();
+        let Some(leaf) = self.radix.load(lease.va) else {
+            return false;
+        };
+        if leaf.frame_id != lease.frame_id.0 || leaf.mapping_gen != lease.mapping_gen {
+            return false;
+        }
+        meta.frames
+            .get(lease.frame_id.index())
+            .and_then(|f| f.as_ref())
+            .is_some_and(|f| f.frame_gen == lease.frame_gen)
+    }
+
+    /// Drains all logged [`MappingDelta`] entries with `space_seq <= submit_space_seq`
+    /// in strict FIFO order (called by `QueueScheduler` on dequeue).
+    pub fn drain_mapping_deltas_up_to(&self, submit_space_seq: u64) -> Vec<MappingDelta> {
+        let mut meta = self.meta.write();
+        let mut out = Vec::new();
+        while let Some(front) = meta.mapping_delta_log.front() {
+            if front.space_seq <= submit_space_seq {
+                if let Some(d) = meta.mapping_delta_log.pop_front() {
+                    out.push(d);
+                }
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Handles a Vectored Exception Handler / Linux `SIGSEGV` write fault at `fault_va`
+    /// (Level 6 ONLY: strictly zero heap allocations, zero L0–L5 locks, zero Vulkan calls).
+    pub fn handle_veh_write_fault(&self, fault_va: u64) -> VehAction {
+        const MAX_VEH_CAS_RETRIES: usize = 8;
+
+        let page_va = align_down_page(fault_va);
+        let Some(initial) = self.radix.load(page_va) else {
+            return VehAction::ContinueSearch;
+        };
+        if !initial.is_mapped() {
+            return VehAction::ContinueSearch;
+        }
+        // Do NOT short-circuit `ContinueSearch` on `!initial.is_guarded()` before taking the
+        // Level 6 stripe lock: two threads can fault concurrently on the same guarded page while
+        // the first thread restores RW and clears `IS_GUARDED` before the second reaches here.
+        let initial_was_guarded = initial.is_guarded();
+
+        let _veh_guard = crate::lock::VehContextGuard::enter();
+        let stripe = va_stripe_index(page_va);
+        let _stripe_guard = self.protect_stripes[stripe].lock();
+
+        // Retry CAS under the stripe lock if a concurrent update changed the leaf:
+        // - unmapped -> ContinueSearch
+        // - already unprotected by a racing thread -> ContinueExecution
+        // - remapped to a new guarded leaf -> retry unprotect + CAS cleanly
+        for _ in 0..MAX_VEH_CAS_RETRIES {
+            let Some(current) = self.radix.load(page_va) else {
+                return VehAction::ContinueSearch;
+            };
+            if !current.is_mapped() {
+                return VehAction::ContinueSearch;
+            }
+            if !current.is_guarded() {
+                return if initial_was_guarded || current.was_veh_unprotected() {
+                    // Another thread already unprotected this live VA mapping cleanly.
+                    VehAction::ContinueExecution
+                } else {
+                    VehAction::ContinueSearch
+                };
+            }
+
+            if !self
+                .os_protect
+                .protect_read_write_in_fault(page_va, PAGE_SIZE, current.is_orig_exec())
+            {
+                return VehAction::ContinueSearch;
+            }
+
+            let unguarded = current.with_guarded(false).with_veh_unprotected(true);
+            match self.radix.compare_exchange_leaf(page_va, current, unguarded) {
+                Ok(_) => {
+                    if let Some(watch) = self.watch.get(current.frame_id as usize) {
+                        watch.bump_write_seq();
+                        watch.set_state(FrameState::CpuDirty);
+                        self.dirty.set(PhysFrameId(current.frame_id));
+                    }
+                    self.veh_fault_count.fetch_add(1, Ordering::Relaxed);
+                    return VehAction::ContinueExecution;
+                }
+                Err(actual) => {
+                    if !actual.is_mapped() {
+                        return VehAction::ContinueSearch;
+                    }
+                    if !actual.is_guarded() {
+                        // A racing thread already unprotected the live page cleanly.
+                        return VehAction::ContinueExecution;
+                    }
+                    // Still mapped and guarded (concurrent remap): retry under the stripe.
+                }
+            }
+        }
+
+        // Bounded remap-storm fallback: if the VA is still tracked and mapped, resume execution
+        // so the faulting instruction re-evaluates against the live mapping instead of crashing.
+        if self.radix.load(page_va).is_some_and(|l| l.is_mapped()) {
+            VehAction::ContinueExecution
+        } else {
+            VehAction::ContinueSearch
+        }
+    }
+
+    /// Pins every mapped 64 KiB page in `[va_start, va_start + byte_len)` for host kernel
+    /// writes (`ReadFile` / DirectStorage), bumping BOTH `kernel_pin_count` AND `write_seq`
+    /// and unprotecting any guarded mapping under its Level 6 stripe.
+    pub fn begin_kernel_write(
+        &self,
+        va_start: u64,
+        byte_len: u64,
+    ) -> Result<KernelWritePin<'_>, MemoryError> {
+        if byte_len == 0 {
+            return Ok(KernelWritePin {
+                space: self,
+                pinned: SmallVec::new(),
+                finished: false,
+            });
+        }
+        let first_page = align_down_page(va_start);
+        let end_va = va_start
+            .checked_add(byte_len)
+            .ok_or(MemoryError::VaOutOfBounds {
+                va: va_start,
+                limit: MAX_GUEST_VA,
+            })?;
+        if end_va > MAX_GUEST_VA {
+            return Err(MemoryError::VaOutOfBounds {
+                va: end_va,
+                limit: MAX_GUEST_VA,
+            });
+        }
+        let last_page = align_down_page(end_va - 1);
+        let mut pinned = SmallVec::<[PinnedPage; 8]>::new();
+
+        let mut page_va = first_page;
+        while page_va <= last_page {
+            let stripe = va_stripe_index(page_va);
+            let _stripe_guard = self.protect_stripes[stripe].lock();
+
+            if let Some(leaf) = self.radix.load(page_va)
+                && leaf.is_mapped()
+                && let Some(watch) = self.watch.get(leaf.frame_id as usize)
+            {
+                watch.inc_kernel_pin();
+                watch.bump_write_seq();
+
+                if leaf.is_guarded() {
+                    if let Err(err) = self.os_protect.protect_read_write(
+                        page_va,
+                        PAGE_SIZE,
+                        leaf.is_orig_exec(),
+                    ) {
+                        watch.dec_kernel_pin();
+                        drop(_stripe_guard);
+                        let mut rollback = KernelWritePin {
+                            space: self,
+                            pinned,
+                            finished: false,
+                        };
+                        rollback.finish_internal(false);
+                        return Err(err);
+                    }
+                    let _ = self.radix.compare_exchange_leaf(
+                        page_va,
+                        leaf,
+                        leaf.with_guarded(false).with_veh_unprotected(true),
+                    );
+                }
+
+                pinned.push(PinnedPage {
+                    va: page_va,
+                    frame_id: PhysFrameId(leaf.frame_id),
+                });
+            }
+
+            if page_va == last_page {
+                break;
+            }
+            page_va += PAGE_SIZE;
+        }
+
+        Ok(KernelWritePin {
+            space: self,
+            pinned,
+            finished: false,
+        })
+    }
+
+    /// Convenience helper for mapping `MAP_FLAG_IS_MEM_MAPPED | orig_exec`.
+    #[inline]
+    pub const fn mapped_flags(orig_exec: bool) -> u8 {
+        if orig_exec {
+            MAP_FLAG_IS_MEM_MAPPED | MAP_FLAG_ORIG_EXEC
+        } else {
+            MAP_FLAG_IS_MEM_MAPPED
+        }
+    }
+
+    /// Returns whether `va` is currently mapped with `MAP_FLAG_IS_GUARDED`.
+    #[inline]
+    pub fn is_va_guarded(&self, va: u64) -> bool {
+        self.radix
+            .load(align_down_page(va))
+            .is_some_and(|l| l.is_mapped() && l.is_guarded())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PinnedPage {
+    va: u64,
+    frame_id: PhysFrameId,
+}
+
+/// RAII guard for host kernel writes (`ReadFile` / DirectStorage) into tracked guest pages.
+pub struct KernelWritePin<'a> {
+    space: &'a AddressSpace,
+    pinned: SmallVec<[PinnedPage; 8]>,
+    finished: bool,
+}
+
+impl<'a> KernelWritePin<'a> {
+    /// Returns the number of mapped 64 KiB pages pinned by this guard.
+    #[inline]
+    pub fn pinned_page_count(&self) -> usize {
+        self.pinned.len()
+    }
+
+    /// Explicitly finishes the kernel write, releasing all pins and bumping `write_seq`.
+    pub fn finish(mut self, written: bool) {
+        self.finish_internal(written);
+    }
+
+    fn finish_internal(&mut self, written: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+
+        for entry in &self.pinned {
+            let stripe = va_stripe_index(entry.va);
+            let _stripe_guard = self.space.protect_stripes[stripe].lock();
+
+            if let Some(watch) = self.space.watch.get(entry.frame_id.index()) {
+                watch.dec_kernel_pin();
+                watch.bump_write_seq();
+                if written {
+                    watch.set_state(FrameState::CpuDirty);
+                    self.space.dirty.set(entry.frame_id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for KernelWritePin<'_> {
+    fn drop(&mut self) {
+        self.finish_internal(true);
+    }
+}
+

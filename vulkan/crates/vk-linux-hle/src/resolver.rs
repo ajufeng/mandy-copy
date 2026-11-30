@@ -126,6 +126,7 @@ impl LinuxHleResolver {
                 "gameinput" => resolve_gameinput(name),
                 "xaudio2_9" | "xaudio2_9redist" => resolve_xaudio2(name),
                 "bcrypt" | "bcryptprimitives" => resolve_bcrypt(name),
+                "rpcrt4" => resolve_rpcrt4(name),
                 "ws2_32" => resolve_ws2_32(name),
                 "winhttp" => resolve_winhttp(name),
                 _ => None,
@@ -565,6 +566,21 @@ fn resolve_xaudio2(name: &str) -> Option<usize> {
         "XAudio2CreateWithVersionInfo" => {
             xaudio2::XAudio2CreateWithVersionInfo as *const () as usize
         }
+        _ => return None,
+    };
+    Some(addr)
+}
+
+fn resolve_rpcrt4(name: &str) -> Option<usize> {
+    let addr = match name {
+        "UuidCreate" => crate::rpcrt4::UuidCreate as *const () as usize,
+        "UuidCreateSequential" => crate::rpcrt4::UuidCreateSequential as *const () as usize,
+        "UuidFromStringA" => crate::rpcrt4::UuidFromStringA as *const () as usize,
+        "UuidFromStringW" => crate::rpcrt4::UuidFromStringW as *const () as usize,
+        "UuidToStringA" => crate::rpcrt4::UuidToStringA as *const () as usize,
+        "UuidToStringW" => crate::rpcrt4::UuidToStringW as *const () as usize,
+        "RpcStringFreeA" => crate::rpcrt4::RpcStringFreeA as *const () as usize,
+        "RpcStringFreeW" => crate::rpcrt4::RpcStringFreeW as *const () as usize,
         _ => return None,
     };
     Some(addr)

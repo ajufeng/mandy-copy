@@ -687,7 +687,7 @@ pub static DEVICE_VTABLE: DeviceVtable =
         .with_slot(device_slots::SERIALIZE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_serialize_pso_x as VtableSlot)
         .with_slot(device_slots::DESERIALIZE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_deserialize_graphics_pso_x as VtableSlot)
         .with_slot(device_slots::CREATE_GRAPHICS_PIPELINE_STATE_X, pipelines::dev_create_graphics_pso as VtableSlot)
-        .with_slot(device_slots::CREATE_SAMPLER_X, descriptors::dev_create_sampler as VtableSlot)
+        .with_slot(device_slots::CREATE_SAMPLER_X, descriptors::dev_create_sampler_x as VtableSlot)
         .with_slot(device_slots::CREATE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_create_compute_pso_x as VtableSlot)
         .with_slot(device_slots::SERIALIZE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_serialize_pso_x as VtableSlot)
         .with_slot(device_slots::DESERIALIZE_COMPUTE_PIPELINE_STATE_X, pipelines::dev_deserialize_compute_pso_x as VtableSlot)

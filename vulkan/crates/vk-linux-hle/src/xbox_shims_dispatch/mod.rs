@@ -5,6 +5,7 @@ pub mod acphal;
 pub mod acphal_heap;
 pub mod chad;
 pub mod d3d12_ext;
+pub mod d3d12_ext_root;
 pub(crate) mod dstorage_ext;
 pub mod xapu;
 pub mod xg_xs;
@@ -21,9 +22,16 @@ pub(crate) fn resolve_xbox_ext(norm_dll: &str, name: &str) -> Option<usize> {
             "D3D12ConfigureVirtualMemoryX" => {
                 d3d12_ext::D3D12ConfigureVirtualMemoryX as *const () as usize
             }
+            "D3D12SerializeRootSignature" => {
+                d3d12_ext::D3D12SerializeRootSignature as *const () as usize
+            }
             "D3D12SerializeVersionedRootSignature" => {
                 d3d12_ext::D3D12SerializeVersionedRootSignature as *const () as usize
             }
+            "D3D12CreateRootSignatureDeserializer" => {
+                d3d12_ext::D3D12CreateRootSignatureDeserializer as *const () as usize
+            }
+            "IID_ID3D12Device" => (&raw const d3d12_ext::IID_ID3D12_DEVICE_DATA) as usize,
             _ => return None,
         },
         "xcrdapi" => match name {

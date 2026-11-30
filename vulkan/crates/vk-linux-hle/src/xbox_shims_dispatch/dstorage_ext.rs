@@ -255,8 +255,11 @@ pub(crate) fn execute_extended_request(
     let use_bc = bc_mode != DSTORAGE_BCPACK_MODE_NONE;
     let mut payload = match (use_zlib, use_bc) {
         (false, false) => {
-            if req.source_size != req.dest_size {
+            if req.source_size > req.dest_size {
                 return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+            }
+            if req.source_size < req.dest_size {
+                src_buf.resize(req.dest_size, 0);
             }
             src_buf
         }

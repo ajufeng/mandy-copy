@@ -8,7 +8,7 @@
 //!   termination callback only after every worker and in-flight callback has finished).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -60,14 +60,26 @@ impl Drop for ActiveCallbackGuard<'_> {
     }
 }
 
+/// Guest `XTaskQueueMonitorCallback` signature (`extern "win64"`).
+pub type XTaskQueueMonitorCallback =
+    unsafe extern "win64" fn(context: *mut c_void, queue: usize, port: u32);
+
+struct MonitorEntry {
+    token: u64,
+    context: usize,
+    callback: XTaskQueueMonitorCallback,
+}
+
 pub(crate) struct PortInner {
     pub(crate) mode: u32,
     items: Mutex<Vec<QueuedItem>>,
     cv: Condvar,
     pub(crate) terminated: AtomicBool,
+    owner_queues: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
     active_callbacks: Mutex<usize>,
     idle_cv: Condvar,
+    monitors: Mutex<Vec<MonitorEntry>>,
 }
 
 impl PortInner {
@@ -77,10 +89,43 @@ impl PortInner {
             items: Mutex::new(Vec::new()),
             cv: Condvar::new(),
             terminated: AtomicBool::new(false),
+            owner_queues: AtomicUsize::new(1),
             workers: Mutex::new(Vec::new()),
             active_callbacks: Mutex::new(0),
             idle_cv: Condvar::new(),
+            monitors: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn add_monitor(
+        &self,
+        token: u64,
+        context: *mut c_void,
+        callback: XTaskQueueMonitorCallback,
+    ) {
+        self.monitors.lock().push(MonitorEntry {
+            token,
+            context: context as usize,
+            callback,
+        });
+    }
+
+    pub(crate) fn remove_monitor(&self, token: u64) {
+        self.monitors.lock().retain(|m| m.token != token);
+    }
+
+    pub(crate) fn notify_monitors(&self, queue_handle: usize, port: u32) {
+        let entries: Vec<(usize, XTaskQueueMonitorCallback)> = self
+            .monitors
+            .lock()
+            .iter()
+            .map(|m| (m.context, m.callback))
+            .collect();
+        for (ctx, cb) in entries {
+            let _host_frame = crate::threads::enter_host_frame();
+            // SAFETY: Guest registered a valid `extern "win64"` monitor callback + context.
+            unsafe { cb(ctx as *mut c_void, queue_handle, port) };
+        }
     }
 
     pub(crate) fn push(&self, item: QueuedItem) -> HResult {
@@ -352,6 +397,21 @@ impl TaskQueueObject {
         }))
     }
 
+    pub(crate) fn create_composite(
+        work: Arc<PortInner>,
+        completion: Arc<PortInner>,
+        host_weak: Weak<HleHostState>,
+    ) -> Arc<Self> {
+        work.owner_queues.fetch_add(1, Ordering::AcqRel);
+        completion.owner_queues.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self {
+            work,
+            completion,
+            host_weak,
+            finishers: Mutex::new(Vec::new()),
+        })
+    }
+
     pub(crate) fn port(&self, port: u32) -> Option<&Arc<PortInner>> {
         match port {
             XTASK_QUEUE_PORT_WORK => Some(&self.work),
@@ -428,14 +488,30 @@ impl TaskQueueObject {
 
 impl Drop for TaskQueueObject {
     fn drop(&mut self) {
-        self.shutdown_sync();
+        if self.work.owner_queues.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.work.drain_and_wait_idle();
+        }
+        if self.completion.owner_queues.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.completion.drain_and_wait_idle();
+        }
+        let finishers = std::mem::take(&mut *self.finishers.lock());
+        let cur_id = thread::current().id();
+        for h in finishers {
+            if h.thread().id() != cur_id {
+                let _ = h.join();
+            }
+        }
     }
 }
 
 /// Host-owned registry of live `XTaskQueue` handles, cleaned up on [`HleHostState::drop`].
 pub struct TaskQueueTable {
     next_handle: usize,
+    next_monitor_token: u64,
     handles: FxHashMap<usize, Arc<TaskQueueObject>>,
+    ports: FxHashMap<usize, Arc<PortInner>>,
+    process_queue: Option<Arc<TaskQueueObject>>,
+    process_queue_overridden: bool,
 }
 
 impl Default for TaskQueueTable {
@@ -448,7 +524,11 @@ impl TaskQueueTable {
     pub(crate) fn new() -> Self {
         Self {
             next_handle: 0x5100_0000,
+            next_monitor_token: 1,
             handles: FxHashMap::default(),
+            ports: FxHashMap::default(),
+            process_queue: None,
+            process_queue_overridden: false,
         }
     }
 
@@ -462,6 +542,48 @@ impl TaskQueueTable {
         h
     }
 
+    pub(crate) fn insert_port(&mut self, port: Arc<PortInner>) -> usize {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(8);
+        if self.next_handle == 0 {
+            self.next_handle = 0x5100_0000;
+        }
+        self.ports.insert(h, port);
+        h
+    }
+
+    pub(crate) fn get_port(&self, port_handle: usize) -> Option<Arc<PortInner>> {
+        self.ports.get(&port_handle).cloned()
+    }
+
+    pub(crate) fn alloc_monitor_token(&mut self) -> u64 {
+        let tok = self.next_monitor_token;
+        self.next_monitor_token = self.next_monitor_token.wrapping_add(1).max(1);
+        tok
+    }
+
+    pub(crate) fn get_or_init_process_queue(
+        &mut self,
+        host_weak: Weak<HleHostState>,
+    ) -> Option<Arc<TaskQueueObject>> {
+        if self.process_queue.is_none()
+            && !self.process_queue_overridden
+            && let Ok(q) = TaskQueueObject::create(
+                XTASK_QUEUE_DISPATCH_THREAD_POOL,
+                XTASK_QUEUE_DISPATCH_THREAD_POOL,
+                host_weak,
+            )
+        {
+            self.process_queue = Some(q);
+        }
+        self.process_queue.clone()
+    }
+
+    pub(crate) fn set_process_queue(&mut self, obj: Option<Arc<TaskQueueObject>>) {
+        self.process_queue_overridden = true;
+        self.process_queue = obj;
+    }
+
     pub(crate) fn get(&self, handle: usize) -> Option<Arc<TaskQueueObject>> {
         self.handles.get(&handle).cloned()
     }
@@ -472,8 +594,13 @@ impl TaskQueueTable {
 
     /// Terminates and joins all remaining `XTaskQueue` workers & finishers during host teardown.
     pub(crate) fn shutdown_all(&mut self) {
+        self.ports.clear();
+        let proc_q = self.process_queue.take();
         let all: Vec<Arc<TaskQueueObject>> = self.handles.drain().map(|(_, q)| q).collect();
         for q in all {
+            q.shutdown_sync();
+        }
+        if let Some(q) = proc_q {
             q.shutdown_sync();
         }
     }

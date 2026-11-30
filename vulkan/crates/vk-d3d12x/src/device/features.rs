@@ -1,6 +1,9 @@
 //! `DeviceX::CheckFeatureSupport` (slot 13) matching Xbox Series / D3D12-X feature query layouts
-//! (`OPTIONS = 0`, `ARCHITECTURE = 1`, `FEATURE_LEVELS = 2`, `FORMAT_SUPPORT = 3`,
-//! `MULTISAMPLE_QUALITY_LEVELS = 4`, returning `E_NOTIMPL` for unsupported feature tags).
+//! across standard feature tags `0..=40` (`OPTIONS`, `ARCHITECTURE`/`ARCHITECTURE1`,
+//! `FEATURE_LEVELS`, `FORMAT_SUPPORT`, `MULTISAMPLE_QUALITY_LEVELS`, `FORMAT_INFO`,
+//! `GPU_VIRTUAL_ADDRESS_SUPPORT`, `SHADER_MODEL`, `OPTIONS1..11`, `ROOT_SIGNATURE`,
+//! `SHADER_CACHE`, `COMMAND_QUEUE_PRIORITY`, `EXISTING_HEAPS`, `SERIALIZATION`, `CROSS_NODE`,
+//! `DISPLAYABLE`, `PROTECTED_RESOURCE_SESSION_*`; returning `E_NOTIMPL` for unknown tags).
 
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
@@ -81,8 +84,49 @@ const FEATURE_ARCHITECTURE: u32 = 1;
 const FEATURE_FEATURE_LEVELS: u32 = 2;
 const FEATURE_FORMAT_SUPPORT: u32 = 3;
 const FEATURE_MULTISAMPLE_QUALITY_LEVELS: u32 = 4;
+const FEATURE_FORMAT_INFO: u32 = 5;
+const FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: u32 = 6;
+const FEATURE_SHADER_MODEL: u32 = 7;
+const FEATURE_D3D12_OPTIONS1: u32 = 8;
+const FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT: u32 = 10;
+const FEATURE_ROOT_SIGNATURE: u32 = 12;
+const FEATURE_ARCHITECTURE1: u32 = 16;
+const FEATURE_D3D12_OPTIONS2: u32 = 18;
+const FEATURE_SHADER_CACHE: u32 = 19;
+const FEATURE_COMMAND_QUEUE_PRIORITY: u32 = 20;
+const FEATURE_D3D12_OPTIONS3: u32 = 21;
+const FEATURE_EXISTING_HEAPS: u32 = 22;
+const FEATURE_D3D12_OPTIONS4: u32 = 23;
+const FEATURE_SERIALIZATION: u32 = 24;
+const FEATURE_CROSS_NODE: u32 = 25;
+const FEATURE_D3D12_OPTIONS5: u32 = 27;
+const FEATURE_DISPLAYABLE: u32 = 28;
+const FEATURE_D3D12_OPTIONS6: u32 = 30;
+const FEATURE_QUERY_META_COMMAND: u32 = 31;
+const FEATURE_D3D12_OPTIONS7: u32 = 32;
+const FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: u32 = 33;
+const FEATURE_PROTECTED_RESOURCE_SESSION_TYPES: u32 = 34;
+const FEATURE_D3D12_OPTIONS8: u32 = 36;
+const FEATURE_D3D12_OPTIONS9: u32 = 37;
+const FEATURE_D3D12_OPTIONS10: u32 = 39;
+const FEATURE_D3D12_OPTIONS11: u32 = 40;
 
 const D3D_FEATURE_LEVEL_12_2: u32 = 0xC200;
+const D3D_SHADER_MODEL_6_6: u32 = 0x66;
+const D3D_ROOT_SIGNATURE_VERSION_1_1: u32 = 2;
+
+fn write_zeroed_u32_words(p_data: *mut c_void, size: usize, words: &[u32]) -> HResult {
+    let required = std::mem::size_of_val(words);
+    if size < required {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Caller verified non-null `p_data` with `size >= required` writable bytes.
+    unsafe {
+        std::ptr::write_bytes(p_data.cast::<u8>(), 0, size);
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), p_data.cast::<u8>(), required);
+    }
+    S_OK
+}
 
 /// Slot 13: `ID3D12Device::CheckFeatureSupport`.
 pub(crate) unsafe extern "win64" fn dev_check_feature_support(
@@ -230,6 +274,151 @@ pub(crate) unsafe extern "win64" fn dev_check_feature_support(
                 };
                 S_OK
             }
+            FEATURE_FORMAT_INFO => {
+                if size < 8 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: `p_data` has at least 8 bytes (`format: u32, plane_count: u8`).
+                let fmt = unsafe { p_data.cast::<u32>().read_unaligned() };
+                if dxgi_format_element(fmt).is_none() {
+                    return E_INVALIDARG;
+                }
+                let planes: u8 = if matches!(fmt, 20 | 45 | 103 | 104 | 107) { 2 } else { 1 };
+                // SAFETY: Offset +4 is within the validated 8-byte output struct.
+                unsafe { p_data.cast::<u8>().add(4).write(planes) };
+                S_OK
+            }
+            FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT => {
+                // MaxGPUVirtualAddressBitsPerResource = 40, MaxGPUVirtualAddressBitsPerProcess = 40
+                write_zeroed_u32_words(p_data, size, &[40, 40])
+            }
+            FEATURE_SHADER_MODEL => {
+                if size < 4 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: Validated 4-byte writable `HighestShaderModel` field.
+                let req = unsafe { p_data.cast::<u32>().read_unaligned() };
+                let clamped = req.min(D3D_SHADER_MODEL_6_6);
+                // SAFETY: Validated 4-byte writable output.
+                unsafe { p_data.cast::<u32>().write_unaligned(clamped) };
+                S_OK
+            }
+            FEATURE_D3D12_OPTIONS1 => {
+                // WaveOps=1, WaveLaneCountMin=32, WaveLaneCountMax=64, TotalLaneCount=64,
+                // ExpandedComputeResourceStates=1, Int64ShaderOps=1
+                write_zeroed_u32_words(p_data, size, &[1, 32, 64, 64, 1, 1])
+            }
+            FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT => {
+                if size < 8 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: Offset +4 (`Support`) is within the validated 8-byte struct.
+                unsafe { p_data.cast::<u32>().add(1).write_unaligned(0) };
+                S_OK
+            }
+            FEATURE_ROOT_SIGNATURE => {
+                if size < 4 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: Validated 4-byte writable `HighestVersion`.
+                let req = unsafe { p_data.cast::<u32>().read_unaligned() };
+                let clamped = req.min(D3D_ROOT_SIGNATURE_VERSION_1_1);
+                // SAFETY: Validated 4-byte writable output.
+                unsafe { p_data.cast::<u32>().write_unaligned(clamped) };
+                S_OK
+            }
+            FEATURE_ARCHITECTURE1 => {
+                if size < 20 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: Validated 20-byte `D3D12_FEATURE_DATA_ARCHITECTURE1`.
+                let node = unsafe { p_data.cast::<u32>().read_unaligned() };
+                if node != 0 {
+                    return E_INVALIDARG;
+                }
+                // NodeIndex=0, TileBasedRenderer=0, UMA=1, CacheCoherentUMA=1, IsolatedMMU=0
+                write_zeroed_u32_words(p_data, size, &[0, 0, 1, 1, 0])
+            }
+            FEATURE_D3D12_OPTIONS2 => {
+                // DepthBoundsTestSupported=1, ProgrammableSamplePositionsTier=2
+                write_zeroed_u32_words(p_data, size, &[1, 2])
+            }
+            FEATURE_SHADER_CACHE => {
+                // SupportFlags = SINGLE_PSO (1) | LIBRARY (2)
+                write_zeroed_u32_words(p_data, size, &[0x3])
+            }
+            FEATURE_COMMAND_QUEUE_PRIORITY => {
+                if size < 12 {
+                    return E_INVALIDARG;
+                }
+                // PriorityForTypeIsSupported = TRUE at offset +8.
+                // SAFETY: Offset +8 is within the validated 12-byte struct.
+                unsafe { p_data.cast::<u32>().add(2).write_unaligned(1) };
+                S_OK
+            }
+            FEATURE_D3D12_OPTIONS3 => {
+                // CopyQueueTimestampQueries=1, CastingFullyTypedFormat=1, WriteBufferImmediateMask=0x7,
+                // ViewInstancingTier=3, BarycentricsSupported=1
+                write_zeroed_u32_words(p_data, size, &[1, 1, 0x7, 3, 1])
+            }
+            FEATURE_EXISTING_HEAPS => write_zeroed_u32_words(p_data, size, &[1]),
+            FEATURE_D3D12_OPTIONS4 => {
+                // MSAA64KBAlignedTexture=1, SharedResourceCompatibilityTier=2, Native16BitShaderOps=1
+                write_zeroed_u32_words(p_data, size, &[1, 2, 1])
+            }
+            FEATURE_SERIALIZATION => {
+                if size < 8 {
+                    return E_INVALIDARG;
+                }
+                // HeapSerializationTier = 0 (not required offline).
+                // SAFETY: Offset +4 is within the validated 8-byte struct.
+                unsafe { p_data.cast::<u32>().add(1).write_unaligned(0) };
+                S_OK
+            }
+            FEATURE_CROSS_NODE => write_zeroed_u32_words(p_data, size, &[0, 0]),
+            FEATURE_D3D12_OPTIONS5 => {
+                // SRVOnlyTiledResourceTier3=1, RenderPassesTier=2, RaytracingTier=11 (1.1)
+                write_zeroed_u32_words(p_data, size, &[1, 2, 11])
+            }
+            FEATURE_DISPLAYABLE => write_zeroed_u32_words(p_data, size, &[1, 2]),
+            FEATURE_D3D12_OPTIONS6 => {
+                // AdditionalShadingRates=1, PerPrimitiveVRS=1, VariableShadingRateTier=2,
+                // ShadingRateImageTileSize=8, BackgroundProcessing=0
+                write_zeroed_u32_words(p_data, size, &[1, 1, 2, 8, 0])
+            }
+            FEATURE_QUERY_META_COMMAND => {
+                if size < 16 {
+                    return E_INVALIDARG;
+                }
+                S_OK
+            }
+            FEATURE_D3D12_OPTIONS7 => {
+                // MeshShaderTier=10 (Tier 1), SamplerFeedbackTier=100 (1.0)
+                write_zeroed_u32_words(p_data, size, &[10, 100])
+            }
+            FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT => {
+                if size < 8 {
+                    return E_INVALIDARG;
+                }
+                // SAFETY: Offset +4 (`Count`) is within the validated 8-byte struct.
+                unsafe { p_data.cast::<u32>().add(1).write_unaligned(0) };
+                S_OK
+            }
+            FEATURE_PROTECTED_RESOURCE_SESSION_TYPES => {
+                if size < 16 {
+                    return E_INVALIDARG;
+                }
+                S_OK
+            }
+            FEATURE_D3D12_OPTIONS8 => write_zeroed_u32_words(p_data, size, &[1]),
+            FEATURE_D3D12_OPTIONS9 => {
+                // MeshShaderPipelineStats=1, MeshShaderSupportsFullRangeRTIndex=1,
+                // AtomicInt64OnTypedResource=1, AtomicInt64OnGroupShared=1,
+                // DerivativesInMeshAndAmplificationShaders=1, WaveMMATier=0
+                write_zeroed_u32_words(p_data, size, &[1, 1, 1, 1, 1, 0])
+            }
+            FEATURE_D3D12_OPTIONS10 => write_zeroed_u32_words(p_data, size, &[1, 1]),
+            FEATURE_D3D12_OPTIONS11 => write_zeroed_u32_words(p_data, size, &[1]),
             _ => {
                 crate::d3d12_trace!(
                     "CheckFeatureSupport UNSUPPORTED feature={feature} size={data_size} -> E_NOTIMPL"

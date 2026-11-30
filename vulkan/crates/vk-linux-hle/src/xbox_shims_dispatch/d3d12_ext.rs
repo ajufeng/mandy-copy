@@ -528,14 +528,25 @@ pub fn last_virtual_memory_config() -> Option<XboxVirtualMemoryConfig> {
 // Exported `extern "win64"` Functions
 // ============================================================================
 
+pub use super::d3d12_ext_root::{
+    D3D12CreateRootSignatureDeserializer, D3D12SerializeRootSignature, D3d12RootSignatureDesc,
+    IID_ID3D12_DEVICE_DATA, IID_ID3D12_ROOT_SIGNATURE_DESERIALIZER,
+};
+
+/// Default user-space lowest VA reported by `D3D12ConfigureVirtualMemoryX` (`+0x10`).
+pub const XBOX_VM_LOWEST_VA: u64 = 0x0000_0000_0001_0000;
+/// Default user-space highest VA reported by `D3D12ConfigureVirtualMemoryX` (`+0x18`).
+pub const XBOX_VM_HIGHEST_VA: u64 = 0x0000_7FFF_FFFE_FFFF;
+
 /// `d3d12_xs!D3D12ConfigureVirtualMemoryX` (`extern "win64"`).
 ///
-/// Validates `p_params` cleanly, records the 32-byte Xbox VA configuration metadata per active
-/// [`HleHostState`] when non-null, and returns `S_OK`.
+/// Validates `p_params` cleanly, populates output graphics VA bounds (`+0x10` lowest, `+0x18`
+/// highest), records the 32-byte Xbox VA configuration metadata per active [`HleHostState`] when
+/// non-null, and returns `S_OK`.
 ///
 /// # Safety
-/// When non-null, `p_params` must point to at least 32 readable bytes (`[u32; 8]`).
-pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(p_params: *const c_void) -> HResult {
+/// When non-null, `p_params` must point to at least 32 writable bytes (`[u32; 8]`).
+pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(p_params: *mut c_void) -> HResult {
     hle_ffi_guard(E_FAIL, || {
         if p_params.is_null() {
             return S_OK;
@@ -544,8 +555,17 @@ pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(p_params: *const c_voi
         if !words_ptr.is_aligned() {
             return E_INVALIDARG;
         }
-        // SAFETY: Verified non-null and 4-byte aligned; caller provides 32-byte config block.
-        let raw_words = unsafe { *words_ptr };
+        // SAFETY: Verified non-null and 4-byte aligned; caller provides writable 32-byte block.
+        let mut raw_words = unsafe { *words_ptr };
+        let low = XBOX_VM_LOWEST_VA.to_le_bytes();
+        let high = XBOX_VM_HIGHEST_VA.to_le_bytes();
+        raw_words[4] = u32::from_le_bytes([low[0], low[1], low[2], low[3]]);
+        raw_words[5] = u32::from_le_bytes([low[4], low[5], low[6], low[7]]);
+        raw_words[6] = u32::from_le_bytes([high[0], high[1], high[2], high[3]]);
+        raw_words[7] = u32::from_le_bytes([high[4], high[5], high[6], high[7]]);
+        // SAFETY: `words_ptr` is non-null, 4-byte aligned, and writable per contract.
+        unsafe { words_ptr.write(raw_words) };
+
         let (host_key, owner) = current_host_key();
         let mut reg = vm_config_registry().lock();
         reg.retain(|_, e| e.owner.as_ref().is_none_or(|w| w.strong_count() > 0));
@@ -559,7 +579,9 @@ pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(p_params: *const c_voi
         tracing::debug!(
             word0 = format_args!("{:#x}", raw_words[0]),
             count = raw_words[1],
-            "D3D12ConfigureVirtualMemoryX recorded Xbox VA configuration"
+            lowest = format_args!("{XBOX_VM_LOWEST_VA:#x}"),
+            highest = format_args!("{XBOX_VM_HIGHEST_VA:#x}"),
+            "D3D12ConfigureVirtualMemoryX configured Xbox VA bounds"
         );
         S_OK
     })
@@ -606,6 +628,14 @@ pub unsafe extern "win64" fn D3D12SerializeVersionedRootSignature(
                 S_OK
             }
             Err(reason) => {
+                tracing::warn!(
+                    reason,
+                    version = desc.version,
+                    num_params = desc.num_parameters,
+                    num_samplers = desc.num_static_samplers,
+                    flags = format_args!("{:#x}", desc.flags),
+                    "D3D12SerializeVersionedRootSignature failed"
+                );
                 write_error_blob(pp_error_blob, reason);
                 E_INVALIDARG
             }
@@ -622,10 +652,10 @@ mod tests {
         {
             let host = HleHostState::new();
             let _guard = host.activate();
-            let words = [1u32; 8];
+            let mut words = [1u32; 8];
             assert_eq!(
                 // SAFETY: Valid 32-byte aligned config block.
-                unsafe { D3D12ConfigureVirtualMemoryX(words.as_ptr().cast()) },
+                unsafe { D3D12ConfigureVirtualMemoryX(words.as_mut_ptr().cast()) },
                 S_OK
             );
             assert!(last_virtual_memory_config().is_some());

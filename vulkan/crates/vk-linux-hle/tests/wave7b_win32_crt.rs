@@ -1135,7 +1135,8 @@ fn win32_core_fs_times_sys_locale_com_advapi_ntuser_mf_crypto_net_work() {
     // SAFETY: Valid NUL-terminated UTF-16LE key and aligned `hk`.
     assert_eq!(unsafe { RegOpenKeyExW(0x8000_0002, subkey.as_ptr(), 0, 0, &mut hk) }, ERROR_FILE_NOT_FOUND as i32);
     assert_eq!(hk, 0);
-    assert_eq!(RegQueryValueExW(0, subkey.as_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), ERROR_FILE_NOT_FOUND as i32);
+    // SAFETY: Valid NUL-terminated UTF-16LE value name with null optional out-pointers.
+    assert_eq!(unsafe { RegQueryValueExW(0, subkey.as_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) }, ERROR_FILE_NOT_FOUND as i32);
     assert_eq!(RegCloseKey(0), ERROR_SUCCESS as i32);
 
     // NTUser window + message loop + WM_QUIT on close

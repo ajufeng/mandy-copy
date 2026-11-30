@@ -203,6 +203,11 @@ impl QueueShared {
     }
 
     fn record_failure(&self, hr: HResult, cmd_type: i32) {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr as u32),
+            cmd_type,
+            "DirectStorage queue request/command failed"
+        );
         let mut st = self.state.lock();
         if st.batch_hr == S_OK {
             st.batch_hr = hr;

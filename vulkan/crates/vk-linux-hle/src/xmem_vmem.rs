@@ -41,16 +41,43 @@ pub(crate) fn vmem_trace_enabled() -> bool {
 }
 
 const ALIGN_2M: usize = 2 * 1024 * 1024;
+const XMEM_ATTR_ADDRESS_32BIT: u64 = 4;
+const VA_32BIT_START: usize = 0x3000_0000;
+const VA_32BIT_END: usize = 0xF800_0000;
+const VA_32BIT_LIMIT: usize = 0x1_0000_0000;
 
 /// Bump cursor inside `[VA_XMEM_START, VA_XMEM_MAX_END)` (`[8 GiB, 1 TiB)`) so `XMemVirtualAlloc`
 /// reservations stay within the 40-bit Xbox GPU VA aperture whenever OS address space permits.
 static NEXT_XMEM_VA_HINT: AtomicUsize = AtomicUsize::new(VA_XMEM_START as usize);
+/// Dedicated bump cursor strictly below 4 GiB for `XMEM_ATTR_ADDRESS_32BIT` (`ul_attributes & 4`).
+static NEXT_XMEM_VA32_HINT: AtomicUsize = AtomicUsize::new(VA_32BIT_START);
 
-fn next_xmem_va_hint(len: usize, align: usize) -> Option<usize> {
+/// Computes the `(min_va, max_end)` hint window implied by Xbox `XMemVirtualAlloc` `ul_attributes`.
+///
+/// - `ul_attributes & 4 != 0` (`ADDRESS_32BIT`): strictly below 4 GiB (`[VA_32BIT_START, VA_32BIT_END)`).
+/// - Otherwise: bitfield `(ul_attributes >> 12) & 7` selects 46..=40-bit upper limit (`47 - field`,
+///   defaulting to 40-bit when `field == 0`), clamped to host user-space limits.
+pub(crate) fn xmem_va_window(ul_attributes: u64) -> (usize, usize, bool) {
+    if (ul_attributes & XMEM_ATTR_ADDRESS_32BIT) != 0 {
+        return (VA_32BIT_START, VA_32BIT_END, true);
+    }
+    let field = (ul_attributes >> 12) & 7;
+    let bits = if field == 0 { 40 } else { (47 - field).clamp(40, 46) };
+    let upper = ((1u64 << bits).saturating_sub(PAGE_GRANULARITY as u64)) as usize;
     let min_va = VA_XMEM_START as usize;
-    let max_va = VA_XMEM_MAX_END as usize;
+    let max_va = upper.min(VA_XMEM_MAX_END as usize).max(min_va);
+    (min_va, max_va, false)
+}
+
+fn next_xmem_va_hint_in(
+    cursor: &AtomicUsize,
+    min_va: usize,
+    max_va: usize,
+    len: usize,
+    align: usize,
+) -> Option<usize> {
     let step = len.checked_add(align - 1)? & !(align - 1);
-    let mut cur = NEXT_XMEM_VA_HINT.load(Ordering::Relaxed);
+    let mut cur = cursor.load(Ordering::Relaxed);
     for _ in 0..8 {
         let aligned = (cur.max(min_va).checked_add(align - 1)?) & !(align - 1);
         let next = aligned.checked_add(step)?;
@@ -63,7 +90,7 @@ fn next_xmem_va_hint(len: usize, align: usize) -> Option<usize> {
             }
             (min_va, wrapped_next)
         };
-        match NEXT_XMEM_VA_HINT.compare_exchange_weak(
+        match cursor.compare_exchange_weak(
             cur,
             new_cursor,
             Ordering::Relaxed,
@@ -321,7 +348,7 @@ pub(crate) fn xmem_virtual_alloc_impl(
     lp_address: *mut c_void,
     dw_size: usize,
     fl_allocation_type: u32,
-    _ul_attributes: u64,
+    ul_attributes: u64,
     fl_protect: u32,
 ) -> *mut c_void {
     hle_ffi_guard(ptr::null_mut(), || {
@@ -417,10 +444,16 @@ pub(crate) fn xmem_virtual_alloc_impl(
             } else {
                 PAGE_GRANULARITY
             };
+            let (min_va, max_va, want_32bit) = xmem_va_window(ul_attributes);
+            let cursor = if want_32bit {
+                &NEXT_XMEM_VA32_HINT
+            } else {
+                &NEXT_XMEM_VA_HINT
+            };
             let hint = if hint_raw != 0 && hint_raw.is_multiple_of(PAGE_GRANULARITY) {
                 Some(hint_raw)
             } else {
-                next_xmem_va_hint(aligned_len, align)
+                next_xmem_va_hint_in(cursor, min_va, max_va, aligned_len, align)
             };
             let reservation_id = host.next_xmem_reservation_id();
             let write_policy = if (fl_allocation_type & MEM_GRAPHICS) != 0
@@ -431,7 +464,39 @@ pub(crate) fn xmem_virtual_alloc_impl(
                 WritePolicy::CpuPreferred
             };
 
-            let Ok(ph) = host.vmem.reserve_placeholder_aligned(hint, aligned_len, align) else {
+            let mut reserved = host
+                .vmem
+                .reserve_placeholder_aligned(hint, aligned_len, align)
+                .ok();
+            if want_32bit
+                && let Some(ref ph) = reserved
+                && ph.base_va.saturating_add(ph.byte_len) > VA_32BIT_LIMIT
+            {
+                // SAFETY: `ph` was freshly reserved and never exposed to the guest.
+                unsafe {
+                    let _ = host.vmem.release_placeholder(ph.base_va, ph.byte_len);
+                }
+                reserved = None;
+                let probe_step = align.max(0x0400_0000);
+                let mut probe = 0x1000_0000usize;
+                while probe.saturating_add(aligned_len) <= VA_32BIT_LIMIT {
+                    if let Ok(cand) =
+                        host.vmem
+                            .reserve_placeholder_aligned(Some(probe), aligned_len, align)
+                    {
+                        if cand.base_va.saturating_add(cand.byte_len) <= VA_32BIT_LIMIT {
+                            reserved = Some(cand);
+                            break;
+                        }
+                        // SAFETY: `cand` exceeded 4 GiB and was never exposed to the guest.
+                        unsafe {
+                            let _ = host.vmem.release_placeholder(cand.base_va, cand.byte_len);
+                        }
+                    }
+                    probe = probe.saturating_add(probe_step);
+                }
+            }
+            let Some(ph) = reserved else {
                 host.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return ptr::null_mut();
             };

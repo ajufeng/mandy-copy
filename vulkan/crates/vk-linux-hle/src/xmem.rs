@@ -12,18 +12,63 @@
 #![allow(non_snake_case)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
 use vk_os_pal::{PAGE_GRANULARITY, VirtualMemoryPal};
 
 use crate::abi::{
-    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, FALSE, TRUE,
-    checked_slice, checked_slice_mut, hle_ffi_guard, win32_prot_to_pal,
+    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, FALSE, MEM_COMMIT,
+    MEM_RESERVE, PAGE_READWRITE, TRUE, checked_slice, checked_slice_mut, hle_ffi_guard,
+    win32_prot_to_pal,
 };
 use crate::host_state::{XMemHeapBlock, XMemSlotState, with_active_host};
 
 const XMEM_DEFAULT_ALIGN: usize = 64;
+const XMEM_MAX_ALIGN: usize = 4 * 1024 * 1024;
+const XMEM_ATTR_ALLOC_32BIT: u64 = 1u64 << 33;
+const XMEM_VMEM_ATTR_ADDRESS_32BIT: u64 = 4;
+
+thread_local! {
+    static XMEM_HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct XMemHookReentrancyGuard;
+
+impl XMemHookReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        XMEM_HOOK_ACTIVE.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for XMemHookReentrancyGuard {
+    fn drop(&mut self) {
+        XMEM_HOOK_ACTIVE.with(|flag| flag.set(false));
+    }
+}
+
+fn decode_xmem_align(size: usize, dw_alloc_attributes: u64) -> usize {
+    let shift = ((dw_alloc_attributes >> 24) & 0x1F) as u32;
+    let attr_align = if shift == 0 {
+        XMEM_DEFAULT_ALIGN
+    } else {
+        (1usize << shift.min(22)).clamp(XMEM_DEFAULT_ALIGN, XMEM_MAX_ALIGN)
+    };
+    let size_align = if size >= PAGE_GRANULARITY {
+        PAGE_GRANULARITY
+    } else {
+        XMEM_DEFAULT_ALIGN
+    };
+    attr_align.max(size_align)
+}
 
 pub use crate::xbox_shims_dispatch::xmem_ext::{
     XMemAllocDefault, XMemFreeDefault, XMemGetWorkingSetStatistics, XMemIsToolsMemAvailable,
@@ -33,17 +78,25 @@ pub use crate::xmem_vmem::{
     XMemAllocatePhysicalPagesXbox, XMemMapPhysicalPagesXbox, XMemVirtualAllocXbox,
 };
 
-/// `xmem!XMemAlloc` (`extern "win64"`): allocates `dw_size` zeroed, 64-byte-aligned bytes
-/// tracked inside the active [`crate::kernelbase::HleHostState`].
-pub extern "win64" fn XMemAlloc(dw_size: usize, _dw_alloc_attributes: u64) -> *mut c_void {
+/// Direct default allocator backing `XMemAllocDefault` and the non-hook fallback of `XMemAlloc`.
+pub(crate) fn xmem_alloc_default_impl(dw_size: usize, dw_alloc_attributes: u64) -> *mut c_void {
     hle_ffi_guard(ptr::null_mut(), || {
         with_active_host(ptr::null_mut(), |host| {
             let size = dw_size.max(1);
-            let align = if size >= PAGE_GRANULARITY {
-                PAGE_GRANULARITY
-            } else {
-                XMEM_DEFAULT_ALIGN
-            };
+            if (dw_alloc_attributes & XMEM_ATTR_ALLOC_32BIT) != 0 {
+                // SAFETY: Allocates a committed `< 4 GiB` zeroed region tracked in `xmem_virtual`
+                // and released cleanly by `xmem_free_default_impl`.
+                return unsafe {
+                    XMemVirtualAllocXbox(
+                        ptr::null_mut(),
+                        size,
+                        MEM_RESERVE | MEM_COMMIT,
+                        XMEM_VMEM_ATTR_ADDRESS_32BIT,
+                        PAGE_READWRITE,
+                    )
+                };
+            }
+            let align = decode_xmem_align(size, dw_alloc_attributes);
             let Ok(layout) = Layout::from_size_align(size, align) else {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return ptr::null_mut();
@@ -63,14 +116,12 @@ pub extern "win64" fn XMemAlloc(dw_size: usize, _dw_alloc_attributes: u64) -> *m
     })
 }
 
-/// `xmem!XMemFree` (`extern "win64"`): frees an allocation returned by [`XMemAlloc`] or releases
-/// a virtual region allocated via [`XMemVirtualAlloc`] (unmapping it cleanly from any attached
-/// [`vk_memory::AddressSpace`] and recycling internally allocated physical pages).
+/// Direct default deallocator backing `XMemFreeDefault` and the non-hook fallback of `XMemFree`.
 ///
 /// # Safety
-/// `p_address` must be null or a live pointer previously returned by [`XMemAlloc`] /
-/// [`XMemVirtualAlloc`] with no remaining references.
-pub unsafe extern "win64" fn XMemFree(p_address: *mut c_void, _dw_alloc_attributes: u64) {
+/// `p_address` must be null or a live pointer previously returned by `XMemAlloc*` /
+/// `XMemVirtualAlloc` with no remaining references.
+pub(crate) unsafe fn xmem_free_default_impl(p_address: *mut c_void, _dw_alloc_attributes: u64) {
     hle_ffi_guard((), || {
         if p_address.is_null() {
             return;
@@ -78,7 +129,7 @@ pub unsafe extern "win64" fn XMemFree(p_address: *mut c_void, _dw_alloc_attribut
         with_active_host((), |host| {
             let addr = p_address as usize;
             if let Some(blk) = host.xmem_heap.lock().remove(&addr) {
-                // SAFETY: `blk.ptr` was allocated with `blk.layout` by `XMemAlloc` and just removed.
+                // SAFETY: `blk.ptr` was allocated with `blk.layout` by `XMemAlloc*` and just removed.
                 unsafe {
                     dealloc(blk.ptr, blk.layout);
                 }
@@ -86,6 +137,64 @@ pub unsafe extern "win64" fn XMemFree(p_address: *mut c_void, _dw_alloc_attribut
             }
             let _ = free_xmem_virtual_region(host, addr);
         });
+    });
+}
+
+/// `xmem!XMemAlloc` (`extern "win64"`): routes through title-exported `__XMemAllocationHooks__`
+/// when installed, otherwise allocates via [`XMemAllocDefault`] honoring alignment and
+/// 32-bit attribute bits.
+pub extern "win64" fn XMemAlloc(dw_size: usize, dw_alloc_attributes: u64) -> *mut c_void {
+    hle_ffi_guard(ptr::null_mut(), || {
+        let hook_fn = with_active_host(None, |host| {
+            let ptr = host.xmem_allocation_hooks();
+            if ptr.is_null() || !ptr.is_aligned() {
+                None
+            } else {
+                // SAFETY: Registered via `set_xmem_allocation_hooks` from a live mapped module
+                // that outlives the active host scope.
+                unsafe { (*ptr).alloc }
+            }
+        });
+        if let Some(alloc_fn) = hook_fn
+            && let Some(_guard) = XMemHookReentrancyGuard::try_enter()
+        {
+            // SAFETY: Guest-exported `extern "win64"` `__XMemAllocationHooks__::alloc` callback.
+            return unsafe { alloc_fn(dw_size, dw_alloc_attributes) };
+        }
+        xmem_alloc_default_impl(dw_size, dw_alloc_attributes)
+    })
+}
+
+/// `xmem!XMemFree` (`extern "win64"`): routes through title-exported `__XMemAllocationHooks__`
+/// when installed, otherwise frees via [`XMemFreeDefault`].
+///
+/// # Safety
+/// `p_address` must be null or a live pointer previously returned by [`XMemAlloc`] /
+/// [`XMemVirtualAlloc`] with no remaining references.
+pub unsafe extern "win64" fn XMemFree(p_address: *mut c_void, dw_alloc_attributes: u64) {
+    hle_ffi_guard((), || {
+        if p_address.is_null() {
+            return;
+        }
+        let hook_fn = with_active_host(None, |host| {
+            let ptr = host.xmem_allocation_hooks();
+            if ptr.is_null() || !ptr.is_aligned() {
+                None
+            } else {
+                // SAFETY: Registered via `set_xmem_allocation_hooks` from a live mapped module
+                // that outlives the active host scope.
+                unsafe { (*ptr).free }
+            }
+        });
+        if let Some(free_fn) = hook_fn
+            && let Some(_guard) = XMemHookReentrancyGuard::try_enter()
+        {
+            // SAFETY: Guest-exported `extern "win64"` `__XMemAllocationHooks__::free` callback.
+            unsafe { free_fn(p_address, dw_alloc_attributes) };
+            return;
+        }
+        // SAFETY: Caller upholds `xmem_free_default_impl` pointer lifetime requirements.
+        unsafe { xmem_free_default_impl(p_address, dw_alloc_attributes) }
     });
 }
 

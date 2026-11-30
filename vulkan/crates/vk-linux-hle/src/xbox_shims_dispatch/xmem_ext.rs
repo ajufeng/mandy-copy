@@ -21,7 +21,7 @@ use crate::abi::{
     pal_prot_to_win32,
 };
 use crate::host_state::{HleHostState, XMemSlotState, with_active_host};
-use crate::xmem::{XMemAlloc, XMemFree};
+use crate::xmem::{xmem_alloc_default_impl, xmem_free_default_impl};
 
 const DEFAULT_TITLE_MEMORY_FALLBACK: u64 = 12 * 1024 * 1024 * 1024;
 const MIN_TITLE_MEMORY_MIB: u64 = 2048;
@@ -30,20 +30,20 @@ const XMEM_VIRTUAL_QUERY_OUT_MAX: usize = 64;
 /// Exclusive upper bound of Windows x86-64 canonical user-space virtual addresses.
 const WIN64_USER_VA_LIMIT: usize = 0x0000_8000_0000_0000;
 
-/// `xmem!XMemAllocDefault` (`extern "win64"`): delegates to the shared 64-byte-aligned
-/// [`crate::xmem::XMemAlloc`] allocator so blocks are freely interchangeable with `XMemFree`.
+/// `xmem!XMemAllocDefault` (`extern "win64"`): direct default allocator bypassing title hooks
+/// (`__XMemAllocationHooks__`) while honoring alignment and 32-bit attribute bits.
 pub extern "win64" fn XMemAllocDefault(dw_size: usize, dw_alloc_attributes: u64) -> *mut c_void {
-    XMemAlloc(dw_size, dw_alloc_attributes)
+    xmem_alloc_default_impl(dw_size, dw_alloc_attributes)
 }
 
-/// `xmem!XMemFreeDefault` (`extern "win64"`): delegates to [`crate::xmem::XMemFree`].
+/// `xmem!XMemFreeDefault` (`extern "win64"`): direct default deallocator bypassing title hooks.
 ///
 /// # Safety
 /// `p_address` must be null or a live pointer previously returned by `XMemAlloc*` /
 /// `XMemVirtualAlloc` with no remaining references.
 pub unsafe extern "win64" fn XMemFreeDefault(p_address: *mut c_void, dw_alloc_attributes: u64) {
-    // SAFETY: Caller upholds `XMemFree` pointer lifetime requirements.
-    unsafe { XMemFree(p_address, dw_alloc_attributes) }
+    // SAFETY: Caller upholds `xmem_free_default_impl` pointer lifetime requirements.
+    unsafe { xmem_free_default_impl(p_address, dw_alloc_attributes) }
 }
 
 fn parse_title_memory_override() -> Option<u64> {
@@ -461,7 +461,18 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
                     }
                 }
                 host.set_last_error(err_code);
+                if crate::xmem_vmem::vmem_trace_enabled() {
+                    eprintln!(
+                        "[vmem] XMemMapPhysicalPagesScatter count={count} FAILED err={err_code:#x}"
+                    );
+                }
                 return FALSE;
+            }
+            if crate::xmem_vmem::vmem_trace_enabled() {
+                let first_va = vas.first().map_or(0usize, |&p| p as usize);
+                eprintln!(
+                    "[vmem] XMemMapPhysicalPagesScatter count={count} first_va={first_va:#x} -> TRUE"
+                );
             }
             TRUE
         })

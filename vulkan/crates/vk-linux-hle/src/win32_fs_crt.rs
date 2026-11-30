@@ -186,19 +186,11 @@ impl HostFsExtra {
 
 fn fill_find_data(item: &FindEntryItem) -> Win32FindDataW {
     let mut name_buf = [0u16; MAX_PATH_WIN32];
-    for (dst, ch) in name_buf
-        .iter_mut()
-        .take(MAX_PATH_WIN32 - 1)
-        .zip(item.name.encode_utf16())
-    {
+    for (dst, ch) in name_buf.iter_mut().take(MAX_PATH_WIN32 - 1).zip(item.name.encode_utf16()) {
         *dst = ch;
     }
     Win32FindDataW {
-        dw_file_attributes: if item.is_dir {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        },
+        dw_file_attributes: if item.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
         ft_creation_time: FileTime::default(),
         ft_last_access_time: FileTime::default(),
         ft_last_write_time: FileTime::default(),
@@ -214,11 +206,7 @@ fn fill_find_data(item: &FindEntryItem) -> Win32FindDataW {
 fn metadata_to_attr_data(meta: &Metadata) -> Win32FileAttributeData {
     let len = if meta.is_dir() { 0 } else { meta.len() };
     Win32FileAttributeData {
-        dw_file_attributes: if meta.is_dir() {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        },
+        dw_file_attributes: if meta.is_dir() { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
         ft_creation_time: FileTime::default(),
         ft_last_access_time: FileTime::default(),
         ft_last_write_time: FileTime::default(),
@@ -569,11 +557,16 @@ fn lookup_entry_metadata(
     host: &crate::host_state::HleHostState,
     raw_path: &str,
 ) -> Result<Metadata, u32> {
-    if let Some(ref overlay) = host.fs_extra.lock().writable_overlay
+    let target = crate::vfs::classify_guest_drive(raw_path);
+    if target != crate::vfs::DriveTarget::GameReadOnly
+        && let Some(ref overlay) = host.fs_extra.lock().writable_overlay
         && let Ok(p) = overlay.resolve_existing_entry(raw_path)
         && let Ok(m) = fs::metadata(p)
     {
         return Ok(m);
+    }
+    if target == crate::vfs::DriveTarget::WritableOverlay {
+        return Err(ERROR_FILE_NOT_FOUND);
     }
     let Some(ref vfs) = host.vfs else {
         return Err(ERROR_FILE_NOT_FOUND);
@@ -674,11 +667,15 @@ pub unsafe extern "win64" fn FindFirstFileW(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return INVALID_HANDLE_VALUE;
             }
-            if raw.starts_with('/') || raw.starts_with('\\') {
+            let Ok(stripped) = crate::vfs::strip_verbatim_local_prefix(&raw) else {
+                host.set_last_error(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            };
+            if stripped.starts_with('/') || stripped.starts_with('\\') {
                 host.set_last_error(ERROR_ACCESS_DENIED);
                 return INVALID_HANDLE_VALUE;
             }
-            let norm = raw.replace('\\', "/");
+            let norm = stripped.replace('\\', "/");
             let (dir_part, pat) = match norm.rsplit_once('/') {
                 Some((d, p)) => (if d.is_empty() { "." } else { d }, p),
                 None => (".", norm.as_str()),
@@ -709,11 +706,16 @@ pub unsafe extern "win64" fn FindFirstFileW(
                     }
                 }
             };
+            let target = crate::vfs::classify_guest_drive(&raw);
             let overlay = host.fs_extra.lock().writable_overlay.clone();
-            if let Some(ref ov) = overlay {
+            if target != crate::vfs::DriveTarget::GameReadOnly
+                && let Some(ref ov) = overlay
+            {
                 collect_from(ov);
             }
-            if let Some(ref ro) = host.vfs {
+            if target != crate::vfs::DriveTarget::WritableOverlay
+                && let Some(ref ro) = host.vfs
+            {
                 collect_from(ro);
             }
             if results.is_empty() {

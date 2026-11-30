@@ -58,6 +58,7 @@ pub use com::{
     com_release, hand_out_com, matches_iid, release_raw, unimplemented_slot,
 };
 pub use device::console_slots::D3d12ResourceAllocationInfo1;
+pub use device::descriptors::decode_console_sampler_desc;
 pub use device::descriptor_heap::XMEM_DESCRIPTOR_HEAP_ATTRIBUTES;
 pub use device::resources::XMEM_COMMITTED_RESOURCE_ATTRIBUTES;
 pub use device::{

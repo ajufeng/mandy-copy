@@ -88,12 +88,14 @@ impl Drop for ScopedGpuBcpackGuard {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct ScopedXMemAllocHooksGuard {
     device_state: std::sync::Arc<vk_hle_bridge::DeviceState>,
+    host_state: std::sync::Arc<vk_linux_hle::HleHostState>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl ScopedXMemAllocHooksGuard {
     fn install(
         vk_host: &vk_hle_bridge::VulkanRuntimeHost,
+        host_state: &std::sync::Arc<vk_linux_hle::HleHostState>,
         main_module: &vk_linux_loader::MappedPeModule,
     ) -> Option<Self> {
         let addr = main_module.resolve_export("__XMemAllocationHooks__")?;
@@ -105,16 +107,20 @@ impl ScopedXMemAllocHooksGuard {
         }
         let table_ptr = addr as *const vk_hle_bridge::XMemAllocationHooksTable;
         let device_state = std::sync::Arc::clone(&vk_host.device_x().inner.state);
-        // SAFETY: `table_ptr` lies inside `main_module` (which outlives `vk_host` and this guard),
-        // and this RAII guard clears the pointer before `vk_host` or `image_set` drops.
+        // SAFETY: `table_ptr` lies inside `main_module` (which outlives `vk_host`, `host_state`,
+        // and this guard), and this RAII guard clears both pointers before teardown.
         unsafe {
             device_state.set_xmem_allocation_hooks(table_ptr);
+            host_state.set_xmem_allocation_hooks(table_ptr);
         }
         tracing::info!(
             hooks_va = format_args!("{addr:#x}"),
-            "registered title-exported __XMemAllocationHooks__ for D3D12-X descriptor heaps"
+            "registered title-exported __XMemAllocationHooks__ for D3D12-X & XMem"
         );
-        Some(Self { device_state })
+        Some(Self {
+            device_state,
+            host_state: std::sync::Arc::clone(host_state),
+        })
     }
 }
 
@@ -122,6 +128,7 @@ impl ScopedXMemAllocHooksGuard {
 impl Drop for ScopedXMemAllocHooksGuard {
     fn drop(&mut self) {
         self.device_state.clear_xmem_allocation_hooks();
+        self.host_state.clear_xmem_allocation_hooks();
     }
 }
 
@@ -342,7 +349,7 @@ pub(crate) fn execute_native_pe(
         .set_console_extended_descriptor_heap(true);
     // Route D3D12-X descriptor-heap backing through title-exported `__XMemAllocationHooks__` when
     // present (cleared on drop BEFORE `vk_host` and `image_set` tear down).
-    let _xmem_hooks_guard = ScopedXMemAllocHooksGuard::install(&vk_host, &main_module);
+    let _xmem_hooks_guard = ScopedXMemAllocHooksGuard::install(&vk_host, &host_state, &main_module);
     // Register Wave 8B GPU Async-Compute BCPack decompression hook for DirectStorage (unregistered
     // on drop BEFORE `vk_host` tears down).
     let _gpu_bcpack_guard = ScopedGpuBcpackGuard::install(&host_state, &vk_host);

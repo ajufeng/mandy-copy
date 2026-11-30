@@ -249,11 +249,15 @@ pub unsafe extern "win64" fn XTaskQueueSubmitDelayedCallback(
                 }
             }
             let due = Instant::now() + Duration::from_millis(u64::from(delay_ms));
-            p.push(QueuedItem {
+            let hr = p.push(QueuedItem {
                 due,
                 context: context as usize,
                 callback: cb,
-            })
+            });
+            if hr == S_OK {
+                p.notify_monitors(queue, port);
+            }
+            hr
         })
     })
 }

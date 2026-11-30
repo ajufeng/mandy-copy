@@ -403,7 +403,94 @@ pub(crate) unsafe extern "win64" fn dev_create_dsv(
     });
 }
 
-/// Slots 22 & 61: `CreateSampler` / `CreateSamplerX` (writes GFX10 `S#` and notifies `DescriptorHook`).
+/// Decodes a 27-dword (108-byte) Xbox console `CreateSamplerX` descriptor into a standard
+/// 52-byte [`D3d12SamplerDesc`].
+///
+/// Layout matches `d3d12/crates/leonida-gpu/src/sampler.rs`:
+/// `w[1]=mag`, `w[2]=min`, `w[3]=mip`, `w[5]=mode`, `w[6..9]=addrUVW`, `w[9]=minLOD`,
+/// `w[10]=maxLOD`, `w[11]=bias`, `w[13]=aniso`, `w[16]=compare`, `w[17..21]=borderColor`.
+pub fn decode_console_sampler_desc(words: &[u32; 27]) -> D3d12SamplerDesc {
+    let mag = words[1];
+    let min = words[2];
+    let mip = words[3];
+    let mode = words[5];
+    let linear = |f: u32| u32::from(f == 1 || f == 3);
+    let aniso = mag >= 2 || min >= 2;
+    let compare = words[16];
+    let compares = (2..=7).contains(&compare);
+    let reduction = match mode {
+        1 => 2,
+        2 => 3,
+        _ => u32::from(compares),
+    };
+    let filter_bits = if aniso {
+        0x54 | u32::from(mip == 2)
+    } else {
+        (linear(min) << 4) | (linear(mag) << 2) | u32::from(mip == 2)
+    };
+    let addr = |m: u32| if (1..=5).contains(&m) { m } else { 3 };
+    let finite_lod = |v: f32, fallback: f32| {
+        if v.is_nan() {
+            fallback
+        } else {
+            v.clamp(-f32::MAX, f32::MAX)
+        }
+    };
+    let min_lod = finite_lod(f32::from_bits(words[9]), 0.0);
+    let max_lod = if mip == 0 {
+        min_lod
+    } else {
+        finite_lod(f32::from_bits(words[10]), min_lod).max(min_lod)
+    };
+    let raw_bias = f32::from_bits(words[11]);
+    let mip_lod_bias = if raw_bias.is_nan() {
+        0.0
+    } else {
+        raw_bias.clamp(-16.0, 15.99)
+    };
+    D3d12SamplerDesc {
+        filter: (reduction << 7) | filter_bits,
+        address_u: addr(words[6]),
+        address_v: addr(words[7]),
+        address_w: addr(words[8]),
+        mip_lod_bias,
+        max_anisotropy: if aniso { words[13].clamp(1, 16) } else { 1 },
+        comparison_func: if reduction == 1 { compare } else { 1 },
+        border_color: [
+            f32::from_bits(words[17]),
+            f32::from_bits(words[18]),
+            f32::from_bits(words[19]),
+            f32::from_bits(words[20]),
+        ],
+        min_lod,
+        max_lod,
+    }
+}
+
+fn write_sampler_desc(state: &DeviceState, dest_va: u64, sampler_desc: &D3d12SamplerDesc) {
+    let words = encode_ssharp(sampler_desc);
+    commit_descriptor_write(
+        state,
+        dest_va,
+        words,
+        DescriptorUpdate::Sampler {
+            dest_va,
+            filter: sampler_desc.filter,
+            address_u: sampler_desc.address_u,
+            address_v: sampler_desc.address_v,
+            address_w: sampler_desc.address_w,
+            mip_lod_bias: sampler_desc.mip_lod_bias,
+            max_anisotropy: sampler_desc.max_anisotropy,
+            comparison_func: sampler_desc.comparison_func,
+            min_lod: sampler_desc.min_lod,
+            max_lod: sampler_desc.max_lod,
+            words,
+        },
+        3,
+    );
+}
+
+/// Slot 22: `CreateSampler` (52-byte PC `D3D12_SAMPLER_DESC`).
 pub(crate) unsafe extern "win64" fn dev_create_sampler(
     this: *mut DeviceXObject,
     desc: *const c_void,
@@ -421,26 +508,43 @@ pub(crate) unsafe extern "win64" fn dev_create_sampler(
         let sampler_desc = unsafe { checked_ref(desc.cast::<D3d12SamplerDesc>()) }
             .copied()
             .unwrap_or_default();
-        let words = encode_ssharp(&sampler_desc);
-        commit_descriptor_write(
-            &dev.inner.state,
-            dest.ptr,
-            words,
-            DescriptorUpdate::Sampler {
-                dest_va: dest.ptr,
-                filter: sampler_desc.filter,
-                address_u: sampler_desc.address_u,
-                address_v: sampler_desc.address_v,
-                address_w: sampler_desc.address_w,
-                mip_lod_bias: sampler_desc.mip_lod_bias,
-                max_anisotropy: sampler_desc.max_anisotropy,
-                comparison_func: sampler_desc.comparison_func,
-                min_lod: sampler_desc.min_lod,
-                max_lod: sampler_desc.max_lod,
-                words,
-            },
-            3,
-        );
+        write_sampler_desc(&dev.inner.state, dest.ptr, &sampler_desc);
+    });
+}
+
+/// Slot 61: `CreateSamplerX` (108-byte 27-dword Xbox console sampler struct when
+/// `console_extended_descriptor_heap` is enabled; falls back to 52-byte PC `D3D12_SAMPLER_DESC`
+/// for PC callers).
+pub(crate) unsafe extern "win64" fn dev_create_sampler_x(
+    this: *mut DeviceXObject,
+    desc: *const c_void,
+    dest: D3d12CpuDescriptorHandle,
+) {
+    ffi_guard((), || {
+        if dest.ptr == 0 {
+            return;
+        }
+        // SAFETY: Validated for non-null and alignment.
+        let Some(dev) = (unsafe { checked_ref(this) }) else {
+            return;
+        };
+        let sampler_desc = if dev
+            .inner
+            .state
+            .console_extended_descriptor_heap
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // SAFETY: Console-extended mode guarantees 108-byte 27-dword sampler struct when non-null.
+            unsafe { checked_ref(desc.cast::<[u32; 27]>()) }
+                .map(decode_console_sampler_desc)
+                .unwrap_or_default()
+        } else {
+            // SAFETY: PC caller supplies 52-byte `D3D12_SAMPLER_DESC` when non-null.
+            unsafe { checked_ref(desc.cast::<D3d12SamplerDesc>()) }
+                .copied()
+                .unwrap_or_default()
+        };
+        write_sampler_desc(&dev.inner.state, dest.ptr, &sampler_desc);
     });
 }
 
