@@ -271,6 +271,8 @@ def _src(code: int, n: int, lit: int | None, *, neg: bool = False, absm: bool = 
             op = {"k": "imm", "v": _INLINE_INT16[code]}
         else:
             op = {"k": "fimm", "v": _INLINE_FLOAT[code], "abs": False}
+    elif code == 239:
+        op = {"k": "special", "t": "src_pops_exiting_wave_id", "neg": False, "abs": False}
     elif code == 251:
         op = {"k": "special", "t": "src_vccz", "neg": False, "abs": False}
     elif code == 252:

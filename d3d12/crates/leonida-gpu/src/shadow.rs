@@ -1009,14 +1009,52 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// What [`window_mapped_for`] may do with a cap of `most` bytes; `supported`
+/// says whether the card has memory the CPU maps (GPU upload heaps: resizable
+/// BAR, and a Windows and driver that offer it), asked only for a cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappedWindows {
+    /// The cap is 0, the default: windows never go there.
+    Off,
+    /// A cap is set but the card has no such memory: it does nothing, which
+    /// the log says once, and no window asks the card's budget for it.
+    Unsupported,
+    /// A cap is set and the card has the memory: windows go there while it
+    /// has room.
+    Try,
+}
+
+fn mapped_windows(most: u64, supported: impl FnOnce() -> bool) -> MappedWindows {
+    if most == 0 {
+        MappedWindows::Off
+    } else if supported() {
+        MappedWindows::Try
+    } else {
+        MappedWindows::Unsupported
+    }
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
-    if most == 0 {
-        return None;
-    }
     let host = host()?;
+    match mapped_windows(most, || host.mapped_card_memory()) {
+        MappedWindows::Off => return None,
+        MappedWindows::Unsupported => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    mb = most >> 20,
+                    "LEONIDA_WINDOWS_BAR_MB is set, but the card has no GPU upload heap (it needs resizable BAR, and a \
+                     Windows and driver that offer it): title memory windows stay in the PC's memory and the setting \
+                     does nothing"
+                );
+            });
+            return None;
+        }
+        MappedWindows::Try => {}
+    }
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
@@ -7461,6 +7499,22 @@ mod refresh_dirty_tests {
             assert_eq!(&side_whole[from_off..to_off], &title_mem[from_off..to_off]);
             assert_eq!(joined(copy_whole.take_dirty()), [(from_off, to_off)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod mapped_windows_tests {
+    use super::{MappedWindows, mapped_windows};
+
+    #[test]
+    fn a_cap_does_nothing_on_a_card_without_memory_the_cpu_maps() {
+        let cap = 3072 << 20;
+        // Without a cap the card is not even asked.
+        assert_eq!(mapped_windows(0, || unreachable!("asked without a cap")), MappedWindows::Off);
+        // Without GPU upload heaps the launcher's cap is skipped (and said
+        // once by the caller) before any window asks the card's budget.
+        assert_eq!(mapped_windows(cap, || false), MappedWindows::Unsupported);
+        assert_eq!(mapped_windows(cap, || true), MappedWindows::Try);
     }
 }
 

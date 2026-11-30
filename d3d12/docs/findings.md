@@ -1216,6 +1216,22 @@ the card's own 55 ms.
   first thing to measure, and the views made by a list thread kept past its recording (the VIctory team's table
   view memo with epochs, through kylepelham/El1xr) the next, once epochs are kept for every change of a texture's or
   a buffer's host copy.
+- **Main's switches of 2026-11-29 on this card, by turns of 4 s standing (two runs each, no pipeline past its wait).**
+  Its three new launcher defaults (d198): `LEONIDA_QUICK_FIND_WINDOWS` the frame's median -0.00 +-0.44 and -0.16
+  +-0.48 ms, renderer port 2 (`LEONIDA_PORT_DESCRIPTORS`) -0.40 +-0.44 and -0.68 +-0.48, scoped copy forgetting
+  (`LEONIDA_COPY_SCOPED`) -0.76 +-0.53 and -0.86 +-0.54 (the submitting thread -0.98 and -1.17): together a millisecond
+  or so here against 2 to 3.4 ms each on the RX 6800 they were measured on; kept on. The helper counts and the list
+  ahead split (d196): `LEONIDA_VIEW_THREADS_WIDE` -0.17 +-0.25 and -0.27 +-0.35, `LEONIDA_RECORD_THREADS_WIDE` +0.18
+  +-0.25 and +0.38 +-0.35, `LEONIDA_AHEAD_SPLIT` -0.22 +-0.29 and -0.73 +-0.39 (means -0.65 and -0.66),
+  `LEONIDA_WIDE_HALF` +0.84 +-0.34 and +1.24 +-0.44 (the card +0.73 and +1.70; the submitting thread works 0.6-0.9 ms
+  less, the frame is slower: six helpers beside the title's threads on six cores). So wider pools do not take away
+  the submitting thread's wait for the list ahead of the frame that the profile shows; the list split in two takes
+  about half a millisecond.
+  The same night, by turns of 4 s standing, two runs each: `LEONIDA_BATCH_KEPT` (d185) -0.35 +-0.37 and -0.28
+  +-0.44 ms median, `LEONIDA_PRESENT_SMOOTH` (d186) -0.12 +-0.40 and -0.07 +-0.37: neither moves the frame (the
+  smoother is for the steadiness of presents, which these fits do not see). With frame generation a stable 30
+  frames shown needs 15 rendered, 66.7 ms a frame: the standing frame is 63-82 ms by view (79 on average, d156),
+  the tours' 71-73.
 - **After a translator change the world waits for the pipelines the warm did not make.** Standing and touring with
   chain30's build (new translations): pipelines not made within their 10 s wait (`LEONIDA_PIPELINE_WAIT_MS=10000`,
   each waited for once) were 10 in the second run (d173), 55 in the third (d154) and none in the fifth and sixth
@@ -1223,6 +1239,193 @@ the card's own 55 ms.
   it on one pipeline worker: the frame's whole budget spent on pipelines `warm --used` had not made (mostly mesh and
   pixel programs). It ends as runs add them to the used list; until then a measured run is not one, so after a
   translator change the measured runs come after tours.
+- **From a key to the first frame that shows it: three frames either way (runs d187, d188, 2026-11-30).** `latency.py`
+  over every presented frame of a standing run, around twelve turns of the camera each: as the launcher plays (frame
+  generation 2x on this card) the median 351.9 ms, p90 479.5 ms over 11 probes; native frames alone
+  (`LEONIDA_FRAME_GEN=1`) 310.0 and 417.2 ms over 11 (a twelfth turn not seen within 60 frames). Recording every frame
+  spaces the presents 105 to 137 ms apart, and in both runs the first frame that moves is the third presented after the
+  key (one probe the fourth, one the fifth). So the delay is three frames' length and frame generation adds some
+  40 ms to it: what shortens it is the frame (at a tour's 71-79 ms a frame, about 220 to 240 ms).
+- **The title's own ray tracing draws right, at 3 to 7 frames a second (run d189, `-RayTracing`, 2026-11-30).** The
+  switch translates every shader again (96 s) and makes the 4,873 used pipelines anew (601 s on 8 processes, median
+  230 ms each, the longest 21 s). In the tour the deck's shadows and the water look as they should in the frames
+  seen, and the frame line reads 3.0 to 6.7 fps, a median of 217 ms a frame, 79 to 203 ms of it on the card (the
+  structure builder and the traced passes) against a 71-79 ms frame without; standing (run d190) 2.9 to 8.2 fps, a
+  median of 158 ms. So it stays off by default: the rays would need the host's own ray tracing (DXR) to be
+  playable, not this path.
+- **A steady frame comes out of the title's threads and the card more than out of ours** (timelines of run d200 at
+  200 and 280 s, standing, frame generation off, 2026-11-30). By cause, per frame, the chain each frame came out of:
+  the title's threads 22 to 30 ms (one of them 13 to 37 ms of its own code at a stretch), its waits that end by
+  themselves (Sleep) 5 to 8.5 ms (a thread waking every 0.2 to 0.5 ms for 26 ms on end), our list threads' calls 5
+  to 8 ms (single calls of 5 to 11 ms), the host's Present 2 to 7 ms, threads woken but not yet running 1.4 to 3.9
+  ms, the submitting thread 7 ms. The card is busy 96 to 99 % of most seconds by our count (nothing of ours queued
+  0.6 to 3.0 ms of 77 to 92), while its track in the timelines has stretches of 25 ms at 6 to 61 %.
+- **The frame meter's lines beside the present do not move the frame** (`LEONIDA_METER_BESIDE`, after kylepelham/El1xr
+  d7ff66ab; by turns of 4 s standing, runs d202 and d203): the frame's median +0.07 +-0.37 and +0.00 +-0.34 ms, means
+  +0.27 +-0.42 and -0.34 +-0.43, p90 +0.35 +-0.92 and -0.82 +-1.35; the card +0.02 and +0.18, the submitting thread's
+  work +0.65 +-0.34 and +0.18 +-0.28. In the present they held the line's thread 37 ms in a frame of d141's timeline
+  (16.4 ms of it `VirtualQuery` for the copy counters' busiest ranges), a frame of a compile storm: in a steady
+  second they are short enough not to show. Kept on, for the seconds when they are not.
+- **The list ahead of each frame, sampled** (run d201, `LEONIDA_PROFILE_ONLY=leonida-ahead,leonida-views`, 200 to 260
+  s): the thread that records it waits 85 % of its samples and used 6.7 s of processor in the 60 (some 8.6 ms a
+  frame); 54 % of its work is `heap_buffer_pass` itself, and by line (DbgHelp's line tables over the samples' own
+  addresses) 81 % of that is making the copies' spans (`SweepRanges::spans`), 11 % setting the slots' ranges. A
+  part's span held its copy (an `Arc`), and about every part of the 16 is made again each pass, so some 70,000
+  holds on copies other threads hold too were taken and let go a pass: the parts now keep a slot that shows the
+  copy, and a pass takes one hold on each copy, which goes on into what it refreshes.
+- **No torn frames at night at the waterside, with the card's steps or without** (vilocity's report of what shaders
+  wrote merged under the title's writes with the card's steps; runs d204 and d205, the standard tour with the clock
+  set to 23:00 by the game actions, every frame recorded): with `LEONIDA_CARD_STEPS=2` as the launcher plays, 545
+  frames and one flagged in the tour itself (frame 3475, two cells darker as the deck comes into view on a turn: the
+  frames around it show motion, no torn rows and no black block); with `0`, 517 frames and none. The card's steps stay
+  as the launcher has them.
+- **The list threads' costs, sampled again** (run d207, `LEONIDA_PROFILE_ONLY=leonida-list`, 200 to 260 s; the
+  timeline's list calls of 50 us or more were 309 ExecuteIndirect calls a frame, 51 ms of the list threads' time):
+  99 % of an ExecuteIndirect is `State::execute_indirect`, 85 % binding (`State::tables` 73 %, the per-list views
+  22 %), and 11 % waits for contended locks; of all the list threads' waits for contended locks, 55 % were under
+  `placed_texture`, the lookup of a texture the title placed in its memory in one map of 69,000 behind one lock (and,
+  in diagnostics builds, a second lock and a tree's search to count the filler twins). Those lookups go to 64 tables
+  read under shared locks first now (`LEONIDA_PLACED_SHARDS`); by turns of 4 s standing, two runs (d209, d210): the
+  frame's median -0.09 +-0.61 and +0.23 +-0.41 ms, p90 +0.02 +-1.98 and +0.80 +-0.88, the card +0.25 and +0.08. The
+  frame does not wait for these threads enough to show it, as with the earlier switches of theirs. Kept on.
+- **The pass over the heap's buffer views, sampled again after the spans' slots** (run d208 against d201, the same
+  window): `heap_buffer_pass`'s own samples 7.9 -> 4.5 % of the thread's, its whole 14.0 -> 14.9 %: the holds were
+  not what took the time. What does is the walk over the slots of the parts made again (30 % of the pass's samples,
+  an iterator of its own now) and the tables' work (30 % in the pass itself): almost every part is made again every
+  pass, as the title's slot writes fall in all sixteen.
+- **main's indexed heap buffer spans take 1.6 ms off the frame on this PC** (`LEONIDA_INDEX_HEAP_SPANS`, d367675c7,
+  which keeps each copy's span up to date as its slots change instead of making the parts again; on in the launcher).
+  By turns of 4 s standing, two runs on the merged build (d212, d213): the frame's median -1.64 +-0.35 and -1.61
+  +-0.48 ms, means -1.42 +-0.39 and -1.36 +-0.47, p90 -1.73 +-0.95 and -0.63 +-0.79; the submitting thread's work
+  -0.68 +-0.35 and -0.98 +-0.37, the card -0.26 and -0.42 (on an RX 6800 its author measured -4.8 ms walking). The
+  first gain of the night that the frame shows: the line's thread waited for the pass.
+- **What ends the indirect batches now** (run d211, `LEONIDA_BATCH_WHY=1`, standing): 926 to 988 batches opened a
+  frame and as many clamp passes (948 a frame were 3.9 ms of d183's 55.7 ms of timed card work, the heaviest kind of
+  command); 785 to 841 of them ended by a program whose stores are not all declared, every one of the eight that end
+  most for views it picks from the heap (compute programs 13 to 22 times a frame each, as the meshlet culling passes
+  that write the records the draws after them read), 27 to 28 for a record declared written since the pass, 52 to 55
+  for a full table, 2 for a copy; 7,353 to 8,012 executions read from an open batch. A batch could stay open past such
+  a program only if what it picks could not be the records' memory, which no bind declares: left as it is.
+- **The texture queue kept by due frame: the textures' part of the list ahead 4.64 -> 3.40 ms a frame** (716fc15d7;
+  runs d214 and d215, the list ahead recorded by its one thread, `LEONIDA_AHEAD_SPLIT=0`, sampled the same way).
+  With main's indexed spans the list ahead was the slots' looks 3.6 ms, the spans 0.19 and the textures 4.6, and of the
+  textures' part the biggest function was the walk over the 25,000 queued slots for the 100 to 470 due (2.6 % of the
+  thread's samples, 0.3 % now). The whole list 8.98 -> 7.80 ms, the thread's work 13.8 -> 9.9 % of its samples, the
+  line's thread standing for it 5.19 -> 4.94 ms; the frame 71.7 and 72.1 ms (one run each: the card sets it).
+- **A steady frame's chain on 497bdd039** (timelines of run d216, indexed spans and the texture queue by due frame in):
+  at 200 s the title's thread 14.6 ms a frame, our list threads' calls 14.2 ms (long calls 7.9, recording 6.4), threads
+  woken but not running 2.7, the submitting thread 6.3, the list ahead's buffer views 0.4; at 280 s DirectStorage's
+  inflating thread 11.2 ms, the title's Sleeps 10.6, threads woken but not running 8.7, the title's threads, faults
+  looked at 4.4. ExecuteIndirect's calls of 50 us or more 51 ms a frame of the list threads' time in 292 to 309.
+  The list threads' three switches of 2026-11-28 by turns again (d217, d218, `LEONIDA_VIEW_CACHE`,
+  `LEONIDA_CONTENT_TABLES`, `LEONIDA_ALIAS_QUICK` together): the frame's median +0.11 +-0.38 and -0.46 +-0.32, +0.12
+  +-0.38 and -0.25 +-0.32, -0.17 +-0.44 and +0.30 +-0.36 ms: none moves it, as then; they stay off.
+- **The "black floor for one frame" of the recorded turns was the camera, not the renderer** (runs d220 and d226,
+  2026-11-30). framescan.py flags a cell that is darker than the same cell in the frames before and after it; in a
+  fast turn of the camera (some 150 of 1,280 pixels a frame) a dark wall between a bright window and the bright view
+  past the house's corner crosses such a cell in one frame, which reads as a dip. Seen at full size, every flagged frame
+  looked at (d220 3784 and 3816, d226 2718 and 2911) shows the wall where it should be. The A/B of d226 (no batches
+  against `LEONIDA_INDIRECT_BATCH=4`, 30 sweeps of the camera each way) then has nothing to tell: the phases faced other
+  views, and the darkest one-frame cells of both (pixels of 3 or less, `blackscan.py`) are the black weight plates on
+  the deck moving across the picture. A flash check of turning frames has to follow the picture's motion first.
+- **Frame generation's motion vectors on Series X are in the title's own units** (checked 2026-11-30 from the upscale
+  probe lines of runs d155, d174, d175 and d194, `-SeriesX` with `LEONIDA_FSR_UPSCALER=1`): the title gives its
+  FidelityFX upscale a motion vector scale of [1.0, 1.0] (FidelityFX: the texture's values are pixels of the render
+  size, pointing to where the pixel was in the frame before), no jitter cancellation (flags 0x0), near 10,000 and far
+  0.15. That is what the G-buffer path tags (`fg.rs`, `gbuffer_at_present`: pixels, scale 1/width and 1/height, depth
+  inverted, the same near and far), so a wrong scale or sign is not what makes generated frames ghost. What the path
+  still lacks is the title's reset on a camera cut (always false) and its real field of view (60 degrees given; the
+  probe reads 0.471 rad).
+- **One more launcher: `scripts\play-X-1080-1440p.ps1`** (`-SeriesX -Lowest 1080`): the title's own dynamic resolution
+  between 1080 and 1440 lines, the two heights the owner asked for, about 13% shorter frames than `play-X-1440p.ps1`.
+
+### What frame generation shows (2026-11-30, recorded runs d227 to d232)
+
+The capture at our present saves the frames the title renders; with DLSS Frame Generation the screen also shows one
+DLSS-G makes between each two, presented by Streamline on the native swap chain behind its proxy. With
+`LEONIDA_CAPTURE_SHOWN=1` (diagnostics, `crate::shown`) the native swap chain's `Present` and `Present1` are hooked
+and every buffer it presents is saved too (`shown-<n>.png`, `shown-times.txt`). Streamline's native swap chain gives
+no queue through `GetDevice`, so the copy goes on the presenter's queue; in the recorded sweeps every shown frame is
+either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own rendered frame) or one between two
+(20 to 34 against both), in strict turns. The series tools `shownpair.py`, `shownphases.py`, `shownstrip.py` and
+`madequality.py` sort, count and draw them.
+
+- **Generated frames across a menu were made along vectors that do not join the two pictures.** A present with no
+  G-buffer pass of its own (the pause menu, the map, a loading screen) tagged the last frame's depth and motion
+  vectors with `reset` false, and so did the first present after such ones. In the pause menu, opened and closed four
+  times from the waterside save, the frame made while the menu's panel slides in shows the world warped under it and
+  the button prompts doubled into unreadable text. Such presents are now told as resets
+  (`LEONIDA_FG_RESET_STALE`, on; `0`: as before), and so is a present whose G-buffer pass has other depth or motion
+  textures than the last one. By move, rendered and generated frames shown (runs d230 with, d231 without):
+
+  | move | with resets | without |
+  |---|---|---|
+  | standing | 20 / 21 | 22 / 21 |
+  | camera sweep | 76 / 80 | 75 / 80 |
+  | opening the menu | 71 / 28 | 66 / 63 |
+  | in the menu | 200 / 6 | 201 / 204 |
+  | closing it | 66 / 6 | 75 / 66 |
+  | back in the world | 111 / 120 | 110 / 116 |
+
+  So the world goes on being generated as before, and the menus and their changes no longer are. In a standing and
+  sweeping run (d228) the resets came at the end of loading (31) and in the menus only.
+- **The motion vectors frame generation is given are right.** The G-buffer pass's format-34 target, the one tagged
+  (run d232, `mvdmp`: four frames of a turn dumped as they are, `<name>.bin`), holds pixels of the 2560x1440 target:
+  medians of -21 to -81 over the background as the turn speeds up, up to 458. Every pixel of each frame looked up in
+  the frame before at its position plus m times its vector (`mvwarp.py`): m = +1 fits best in all four (mean grey
+  difference 4.8, 6.2, 6.6 and 6.3 against 12.5 to 15.8 with no motion, 17.8 to 34.3 with m = -1). That is the
+  FidelityFX and DLSS convention (where the pixel was) in the units frame generation is told (`mvecScale` 1/width,
+  1/height).
+- **What ghosts is the gap between rendered frames.** In camera sweeps the background moves some 41 of 320 pixels from
+  one rendered frame to the next (a recorded run renders 8 to 10 frames a second), and the generated frames between
+  show trees and window frames doubled and a smeared band at the leading edge. They follow the motion (nearer the
+  motion midpoint of their neighbours than to their cross-fade in 78% of 55, median distances 12.6 against 17.8), so
+  DLSS-G uses the vectors; it cannot fill a gap of 70 to 120 ms cleanly. The owner's "huge amounts of ghosting" with
+  frame generation on is this: a shorter rendered frame is what makes it smaller.
+- **The rendered frames of a tour hold no one-frame flash.** Every frame of the standard tour recorded (run d233, 511
+  frames) and scanned with `flashscan.py` (each frame aligned to its neighbours by phase correlation and a search of
+  +-12 pixels per cell, then cells that match neither and are 30 darker or brighter than both): 29 frames with 91
+  such cells, all in the turn back, where the camera swings into the player and the title fades him out over a few
+  frames (his head half seen through) and branches and window frames move against the far view. The older
+  `framescan.py` flags every dark thing the camera moves across a cell (the "black floor" above).
+
+### Where the card's time is not (2026-11-30)
+
+- **The card runs at full speed and well under its power.** Sampled every second through a tour (run d234,
+  `nvidia-smi`, the 269 samples at 80 % use or more): graphics clock 2,715 to 2,730 MHz, memory 9,001 MHz (its
+  most), P0 throughout, 101 W median (62 to 105) of its 165 W limit, 54 C, use 99 %, memory controller 37 %; the
+  only clock event reason 0x400. So nothing throttles it and memory bandwidth is not the limit; a card this busy that
+  draws two thirds of its power is waiting inside its work rather than doing much of it.
+- **The waits for every earlier shader write are not what it waits on.** All of them left out by turns of 4 s
+  standing at 1440 lines, no generated frames (run d235, `LEONIDA_AB=4,LEONIDA_BARRIER_WAITS`: the title's barrier
+  groups, 1,080 to 1,124 a frame, and the two of each of the 961 indirect bounds' passes; timing only, shaders may
+  race): the frame's median +1.73 +-0.81 ms with them, means +1.84 +-0.76, the card +1.81 +-0.76, the submitting
+  thread -0.06 +-0.53, of 75 to 115 ms. Some 2,000 waits a frame cost under 2 ms; what is left is the programs' own
+  time, latency more than arithmetic by the power they draw.
+- **Frame generation costs a rendered frame about 6 ms.** Generated frames on and off by turns of 4 s standing at
+  1440 lines, no Reflex frame limit (run d237, `LEONIDA_AB=4,LEONIDA_FG_TURNS`, 114 changes of the amount): with
+  them the frame's median +5.82 +-0.43 ms, means +6.04 +-0.41, p90 +10.25 +-1.30, the card +6.76 +-0.36, the
+  submitting thread -1.46 +-0.55, of 72 to 94 ms. That is DLSS 4's generator (nvngx_dlssg 310.9.16, Streamline
+  2.14.16) with the depth, motion vectors and picture without the interface it is given; no newer one is cheaper.
+  (The first run of the switch, d236, measured nothing: the start of Streamline went through the A/B pick and its
+  first phase was off; fixed.)
+- **The title's compute queue holds little of the card's work, so running it beside the drawing queue would gain
+  little.** The console runs the title's compute queue (`{COMPUTE, pipe 1, queue 0}`) beside its drawing queue; the
+  host runs every submission on one queue. The operations of a standing frame (run d239, a `dump` file at a move:
+  `frame-3102-ops.txt`, whose SUBMIT lines name each list's queue: 15 submissions from drawing queues, 19 from the
+  compute queue), each weighed by its kind's card time a frame in timing run d183 (`G:\gta6port\tools\queuesplit.py`):
+  the drawing queues' lists about 50 ms, the compute queue's 1.6 ms (928 dispatches, 425 of them one small program
+  e30970f1727063fd), and the lists recorded in that frame but submitted with the next one's work about 22 ms (mesh
+  draws). So at most some 1.6 ms of the frame could overlap the drawing queue's work: a second host queue is not
+  where the card's time is.
+- **Float compares tell a NaN by its bits now (`LEONIDA_NAN_EXACT`, on; after vilocity 598050b).** The title's NaN
+  guards are float compares, which the NVIDIA driver may fold under fast math; a NaN let through spreads in the
+  temporal filters as black blocks. With the change (runs d240 to d242, the same build otherwise): the same 202 of
+  25,687 programs do not translate as before; the first start makes its pipelines in the world (as after every
+  translator change), and in the next two tours no pipeline waits; the card's time a frame 36.5 ms against 36.8 in
+  the tour before the change (d233); the frames' scan shows reflections and leaves in fast turns, no black block.
+  (The 340 to 430 draws a frame "dropped without a host pipeline" in every run, before and after, are the ray
+  tracing structure builder's, left out on purpose while ray tracing is off.)
 
 ## Mesh programs on 32-lane waves, and their own output counts (2026-11-28)
 
@@ -1261,3 +1464,10 @@ their own counts (`LEONIDA_MESH_COUNTS=1 LEONIDA_WAVE_WHY=1 LEONIDA_HOST_WAVE=32
 <shaders.rpf>`), and what it saves on the card: the GPU timing lines of 910b4be059bfb28f, ff2afa5e9a460ff0,
 adc5c689b0552cc2, 89a622617919c92a, 321d411b20a35ef9 and db875f50a166bd91 with and without it, with the
 translations and pipelines made ahead (`leonida shaders`, `leonida warm --used`) under the same setting.
+
+Timed (2026-11-30, the merged build, GPU timing runs standing, 27 reports each; d183 without, d184 with, after a
+tour that made its pipelines): the card 49.8 -> 51.5 ms a frame, the indirect draws 28.1 -> 29.4, the mesh kinds
+2.1 -> 2.2; of the six named, 910b4be059bfb28f 0.50 -> 0.51, ff2afa5e9a460ff0 1.25 -> 1.28, adc5c689b0552cc2 0.92 ->
+1.17 (114 -> 125 draws a frame), 89a622617919c92a 1.43 -> 1.44, 321d411b20a35ef9 0.48 -> 0.47. No gain on this
+card: the primitive stage that takes every slot costs NVIDIA less than the counts' barrier and group-shared word
+cost the programs. Left off. (The tour with it on, d157, drew as without.)

@@ -16,14 +16,17 @@
 // Layout measured by LooperSalty on 1.0.2.1 and implemented by enx in 5c175db90: 0x108 bytes, the root
 // signature at +0x00, pairs at +0x08 and +0x18, then seven blocks {code, size, records, size} at +0x28 + k * 0x20.
 // Measured by KkelebekK: pair 0 is state blob A (380-520 bytes: blend, decode_state_a_blend; raster and
-// depth, not decoded), pair 1 is state blob B (80-188 bytes: formats and input layout, decode_state_b), and each
-// stage's records blob carries the source container's HASH digest after its 0x43 word (docs/fspx.md, kind 7).
+// depth, decode_state_a_depth_raster), pair 1 is state blob B (80-188 bytes: formats and input layout,
+// decode_state_b), and each stage's records blob carries the source container's HASH digest after its 0x43 word
+// (docs/fspx.md, kind 7).
 // The block index is not trusted as the stage: the stage comes from the translator's index entry of the container.
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -83,6 +86,12 @@ inline std::uint32_t read_u32(std::span<const std::uint8_t> b, std::size_t at) {
     return v;
 }
 
+inline float u32_to_float(std::uint32_t bits) {
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 struct InputElement {
     std::string name;
     std::uint32_t semantic_index = 0;
@@ -93,21 +102,29 @@ struct InputElement {
     std::uint32_t step_rate = 0;
 };
 
-// The colour-target registers of state blob A (RT-SLOT57-BLEND-STATE, docs/fspx.md "State blob A"): CB_TARGET_MASK
-// and CB_BLEND0..7_CONTROL as the console's driver serialized them, in the RDNA2 register layout.
+// The colour-target registers of state blob A (RT-SLOT57-BLEND-STATE, docs/fspx.md "State blob A"): CB_SHADER_MASK,
+// CB_COLOR_CONTROL, CB_TARGET_MASK and CB_BLEND0..7_CONTROL as the console's driver serialized them, in the RDNA2
+// register layout. `target_mask` is the effective per-target write mask: 0 when CB_COLOR_CONTROL.MODE [6:4] is 0
+// (CB_DISABLE), otherwise CB_SHADER_MASK & CB_TARGET_MASK.
 struct BlendRegisters {
-    std::uint32_t target_mask = 0;          // CB_TARGET_MASK: four component bits (R, G, B, A) per target
-    std::array<std::uint32_t, 8> blend{};   // CB_BLENDn_CONTROL
+    std::uint32_t target_mask = 0;          // effective per-target write mask: four component bits (R, G, B, A) per target
+    std::uint32_t shader_mask = 0;          // CB_SHADER_MASK (+0x78): pixel-shader export mask
+    std::uint32_t color_control = 0;        // CB_COLOR_CONTROL (+0x7c): MODE [6:4], ROP3 [23:16]
+    std::uint32_t cb_target_mask = 0;       // CB_TARGET_MASK (+0xcc): D3D12 RenderTargetWriteMask per target
+    std::array<std::uint32_t, 8> blend{};   // CB_BLENDn_CONTROL (+0xd0..+0xec)
 };
 
 // The depth, stencil and raster registers of state blob A (RT-SLOT57-DEPTH-RASTER, docs/fspx.md "State blob A").
 struct DepthRasterRegisters {
-    std::uint32_t clip_cntl = 0;            // PA_CL_CLIP_CNTL
-    std::uint32_t mode_cntl = 0;            // PA_SU_SC_MODE_CNTL
-    std::uint32_t depth_control = 0;        // DB_DEPTH_CONTROL
-    std::uint32_t stencil_control = 0;      // DB_STENCIL_CONTROL
-    std::uint32_t stencil_ref_mask = 0;     // DB_STENCILREFMASK
-    std::uint32_t stencil_ref_mask_bf = 0;  // DB_STENCILREFMASK_BF
+    std::uint32_t clip_cntl = 0;            // PA_CL_CLIP_CNTL (+0x9c)
+    std::uint32_t mode_cntl = 0;            // PA_SU_SC_MODE_CNTL (+0xa0)
+    std::uint32_t poly_offset_clamp = 0;    // PA_SU_POLY_OFFSET_CLAMP (+0xac, IEEE-754 float: DepthBiasClamp)
+    std::uint32_t poly_offset_scale = 0;    // PA_SU_POLY_OFFSET_FRONT_SCALE (+0xb0, IEEE-754 float: 16 * SlopeScaledDepthBias)
+    std::uint32_t poly_offset_offset = 0;   // PA_SU_POLY_OFFSET_FRONT_OFFSET (+0xb4, IEEE-754 float: DepthBias)
+    std::uint32_t depth_control = 0;        // DB_DEPTH_CONTROL (+0xb8)
+    std::uint32_t stencil_control = 0;      // DB_STENCIL_CONTROL (+0xbc)
+    std::uint32_t stencil_ref_mask = 0;     // DB_STENCILREFMASK (+0xc0)
+    std::uint32_t stencil_ref_mask_bf = 0;  // DB_STENCILREFMASK_BF (+0xc4)
 };
 
 // State blob B. The u32 field widths after each name are a hypothesis that fits the
@@ -175,12 +192,14 @@ inline std::optional<FixedState> decode_state_b(std::span<const std::uint8_t> b,
 // State blob A, measured on 1.0.2.1 over all 5,680 distinct blobs (25,471 graphics records, docs/fspx.md "State blob
 // A"): 380 + 8k bytes (k = 0..5) for vertex-shader pipelines and 464 + 8k (k = 0..7) for mesh pipelines, whose stage
 // block is 84 bytes longer, so every offset after +0x28 moves by 84 there. Word 0 is 0x4005d800 with bits 3 and 4
-// free. CB_TARGET_MASK is at +0x78 and CB_BLEND0..7_CONTROL at +0xd0..+0xec (vertex-pipeline offsets). Any other
-// shape is not decoded: the caller keeps its defaults.
+// free. CB_SHADER_MASK is at +0x78, CB_COLOR_CONTROL at +0x7c, CB_TARGET_MASK at +0xcc and CB_BLEND0..7_CONTROL at
+// +0xd0..+0xec (vertex-pipeline offsets). Any other shape is not decoded: the caller keeps its defaults.
 inline constexpr std::uint32_t kStateATag = 0x4005d800;
-inline constexpr std::size_t kStateATargetMask = 0x78, kStateABlend = 0xd0, kStateAMeshShift = 84;
-inline constexpr std::size_t kStateAClip = 0x9c, kStateAMode = 0xa0, kStateADepth = 0xb8, kStateAStencil = 0xbc,
-                             kStateARefMask = 0xc0, kStateARefMaskBf = 0xc4;
+inline constexpr std::size_t kStateAShaderMask = 0x78, kStateAColorControl = 0x7c, kStateATargetMask = 0xcc,
+                             kStateABlend = 0xd0, kStateAMeshShift = 84;
+inline constexpr std::size_t kStateAClip = 0x9c, kStateAMode = 0xa0, kStateAPolyOffsetClamp = 0xac,
+                             kStateAPolyOffsetScale = 0xb0, kStateAPolyOffsetOffset = 0xb4, kStateADepth = 0xb8,
+                             kStateAStencil = 0xbc, kStateARefMask = 0xc0, kStateARefMaskBf = 0xc4;
 
 // The offset shift of a measured blob A shape (0 for vertex pipelines, 84 for mesh ones), or empty.
 inline std::optional<std::size_t> state_a_shift(std::span<const std::uint8_t> a, const char** why) {
@@ -201,13 +220,17 @@ inline std::optional<BlendRegisters> decode_state_a_blend(std::span<const std::u
     const auto shift = state_a_shift(a, why);
     if (!shift) return std::nullopt;
     BlendRegisters r;
-    r.target_mask = read_u32(a, kStateATargetMask + *shift);
+    r.shader_mask = read_u32(a, kStateAShaderMask + *shift);
+    r.color_control = read_u32(a, kStateAColorControl + *shift);
+    r.cb_target_mask = read_u32(a, kStateATargetMask + *shift);
+    r.target_mask = (r.color_control & 0x70u) == 0u ? 0u : (r.shader_mask & r.cb_target_mask);
     for (std::size_t i = 0; i < r.blend.size(); ++i) r.blend[i] = read_u32(a, kStateABlend + *shift + 4 * i);
     return r;
 }
 
-// PA_CL_CLIP_CNTL at +0x9c, PA_SU_SC_MODE_CNTL at +0xa0, DB_DEPTH_CONTROL at +0xb8, DB_STENCIL_CONTROL at +0xbc and
-// DB_STENCILREFMASK(_BF) at +0xc0/+0xc4 (vertex-pipeline offsets), measured as for the blend registers.
+// PA_CL_CLIP_CNTL at +0x9c, PA_SU_SC_MODE_CNTL at +0xa0, PA_SU_POLY_OFFSET_CLAMP/FRONT_SCALE/FRONT_OFFSET at
+// +0xac/+0xb0/+0xb4, DB_DEPTH_CONTROL at +0xb8, DB_STENCIL_CONTROL at +0xbc and DB_STENCILREFMASK(_BF) at +0xc0/+0xc4
+// (vertex-pipeline offsets), measured as for the blend registers.
 inline std::optional<DepthRasterRegisters> decode_state_a_depth_raster(std::span<const std::uint8_t> a,
                                                                        const char** why = nullptr) {
     const auto shift = state_a_shift(a, why);
@@ -215,6 +238,9 @@ inline std::optional<DepthRasterRegisters> decode_state_a_depth_raster(std::span
     DepthRasterRegisters r;
     r.clip_cntl = read_u32(a, kStateAClip + *shift);
     r.mode_cntl = read_u32(a, kStateAMode + *shift);
+    r.poly_offset_clamp = read_u32(a, kStateAPolyOffsetClamp + *shift);
+    r.poly_offset_scale = read_u32(a, kStateAPolyOffsetScale + *shift);
+    r.poly_offset_offset = read_u32(a, kStateAPolyOffsetOffset + *shift);
     r.depth_control = read_u32(a, kStateADepth + *shift);
     r.stencil_control = read_u32(a, kStateAStencil + *shift);
     r.stencil_ref_mask = read_u32(a, kStateARefMask + *shift);
@@ -325,6 +351,9 @@ struct DepthRaster {
     std::uint8_t cull = 1;        // D3D12_CULL_MODE_NONE
     bool front_ccw = false;
     bool depth_clip = true;
+    std::int32_t depth_bias = 0;
+    float depth_bias_clamp = 0.0f;
+    float slope_scaled_depth_bias = 0.0f;
 };
 
 // An RDNA2 stencil op (V_02842C_STENCIL_*) as a D3D12_STENCIL_OP, or 0. The adding and subtracting ops take
@@ -345,11 +374,15 @@ inline std::uint8_t d3d12_stencil_op(std::uint32_t op, std::uint32_t operand) {
 }
 
 // Empty for a state D3D12 cannot express here: clip space other than D3D's, only one of the near/far z clips off,
-// a polygon mode, culling both faces, depth bounds, the colour-write-on-depth flags, a stencil op without a D3D12 op,
-// or two-sided stencil (BACKFACE_ENABLE) with front and back masks that differ (D3D12_DEPTH_STENCIL_DESC has one
-// pair).
+// a polygon mode, culling both faces, a non-finite or out-of-range depth bias, depth bounds, the colour-write-on-depth
+// flags, a stencil op without a D3D12 op, or two-sided stencil (BACKFACE_ENABLE) with front and back masks that differ
+// (D3D12_DEPTH_STENCIL_DESC has one pair).
 //   PA_CL_CLIP_CNTL: DX_CLIP_SPACE_DEF [19], ZCLIP_NEAR_DISABLE [26], ZCLIP_FAR_DISABLE [27].
-//   PA_SU_SC_MODE_CNTL: CULL_FRONT [0], CULL_BACK [1], FACE [2] (1: clockwise is front), POLY_MODE [4:3].
+//   PA_SU_SC_MODE_CNTL: CULL_FRONT [0], CULL_BACK [1], FACE [2] (1: clockwise is front), POLY_MODE [4:3],
+//     POLY_OFFSET_FRONT_ENABLE [11], POLY_OFFSET_BACK_ENABLE [12].
+//   PA_SU_POLY_OFFSET_CLAMP: DepthBiasClamp (float).
+//   PA_SU_POLY_OFFSET_FRONT_SCALE: 16.0f * SlopeScaledDepthBias (float).
+//   PA_SU_POLY_OFFSET_FRONT_OFFSET: DepthBias (float, integer ULP bias).
 //   DB_DEPTH_CONTROL: STENCIL_ENABLE [0], Z_ENABLE [1], Z_WRITE_ENABLE [2], DEPTH_BOUNDS_ENABLE [3], ZFUNC [6:4],
 //     BACKFACE_ENABLE [7], STENCILFUNC [10:8], STENCILFUNC_BF [22:20], bits 30 and 31 the colour-write flags.
 //   DB_STENCIL_CONTROL: STENCILFAIL [3:0], STENCILZPASS [7:4], STENCILZFAIL [11:8], and the _BF ones at +12.
@@ -363,6 +396,20 @@ inline std::optional<DepthRaster> d3d12_depth_raster(const DepthRasterRegisters&
     if (mode >> 3 & 3 || (mode & 3) == 3) return std::nullopt;
     s.cull = (mode & 1) ? 2 : (mode & 2) ? 3 : 1;  // FRONT, BACK, NONE
     s.front_ccw = !(mode >> 2 & 1);
+    if (mode >> 11 & 3u) {
+        const float clamp_f = u32_to_float(r.poly_offset_clamp);
+        const float scale_f = u32_to_float(r.poly_offset_scale);
+        const float offset_f = u32_to_float(r.poly_offset_offset);
+        if (!std::isfinite(clamp_f) || !std::isfinite(scale_f) || !std::isfinite(offset_f)) return std::nullopt;
+        const double offset_d = static_cast<double>(offset_f);
+        if (offset_d < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
+            offset_d > static_cast<double>(std::numeric_limits<std::int32_t>::max()))
+            return std::nullopt;
+        const float slope = scale_f / 16.0f;
+        s.depth_bias = static_cast<std::int32_t>(offset_d);
+        s.depth_bias_clamp = clamp_f == 0.0f ? 0.0f : clamp_f;
+        s.slope_scaled_depth_bias = slope == 0.0f ? 0.0f : slope;
+    }
     if (d >> 3 & 1 || d >> 30) return std::nullopt;
     s.depth_enable = d >> 1 & 1;
     s.depth_write = d >> 2 & 1;

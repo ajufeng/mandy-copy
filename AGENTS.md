@@ -67,6 +67,9 @@ loader that maps the game's executable and resolves its imports to shims. Nothin
 - The format or behaviour may already be measured in `docs/design.md`. Quote the file and offset a claim comes from,
   or call it a hypothesis.
 - Count over the whole corpus, not a sample: a rule that holds for 400 shaders can fail on the other 26 000.
+- Frame rates of the D3D12 runtime (`d3d12/`): search [d3d12/docs/findings.md](d3d12/docs/findings.md) for the switch or
+  function before measuring it, and measure as [docs/measuring_fps.md](docs/measuring_fps.md) says (a switch by turns
+  inside one run). The variables are listed in [d3d12/docs/switches.md](d3d12/docs/switches.md).
 
 ## Test without the game first
 
@@ -124,9 +127,9 @@ Shard runs write `index.part*.json`; merge them into `index.json` with `--merge`
 ## Conventions
 
 - Python tools run with `python -I` and use only the standard library unless a file says otherwise; the exceptions
-  are the texture, model and control tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`,
+  are the texture and model tools that import numpy or Pillow: `bc_feature.py`, `amd_swizzle.py`,
   `tile_probe.py`, `swizzle_search.py`, `tex_export.py`, `tex_mode_probe.py`, `calibrated_texture.py`,
-  `world_grid_atlas.py`, `port_ctl.py`, `tex_headers.py` and `skinned_glb.py` (the last two fall back to the
+  `world_grid_atlas.py`, `tex_headers.py` and `skinned_glb.py` (the last two fall back to the
   standard library when numpy is absent).
 - A text file a tool writes names its line ending - `open(path, "w", encoding="utf-8", newline="\n")` - so the same
   input gives the same bytes on every platform; `tests/test_text_write_line_endings.py` catches a writer that forgets.

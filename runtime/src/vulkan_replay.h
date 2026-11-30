@@ -37,6 +37,7 @@
 #include "indirect_draw_stats.h"
 #include "deferred_image_binding.h"
 #include "vulkan_device_fault.h"
+#include "vulkan_gpu_profile.h"
 #include "depth24.h"
 #include "quad_index_expand.h"
 #include "rect_list_geometry.h"
@@ -56,6 +57,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -427,12 +429,18 @@ inline VkImageLayout vulkan_layout(std::uint32_t layout, bool presentable) {
 }
 
 // The layout an image actually uses: simultaneous-access images live in GENERAL, and so do images in a
-// shader-resource state when set 0 names them (sampled_in_general).
+// shader-resource or read-only depth/stencil state when set 0 names them (sampled_in_general).
 inline VkImageLayout image_layout(const ResourceBinding& resource, VkImageLayout layout) {
     if (resource.simultaneous_access && layout != VK_IMAGE_LAYOUT_UNDEFINED &&
         layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
         return VK_IMAGE_LAYOUT_GENERAL;
-    if (resource.sampled_in_general && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    if (resource.sampled_in_general &&
+        (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL))
         return VK_IMAGE_LAYOUT_GENERAL;
     return layout;
 }
@@ -765,11 +773,18 @@ public:
         return true;
     }
 
+    std::size_t journal_size() const { return journal_.size(); }
+
     void set(ResourceId id, const VkImageSubresourceRange& range, VkImageLayout layout) {
         const auto it = entries_.find(id);
         if (it == entries_.end()) return;
-        if (journaling_ && !journal_.contains(id)) journal_.emplace(id, it->second);
         Entry& e = it->second;
+        bool changed = false;
+        visit(e, range, [&](std::size_t index, VkImageAspectFlags, std::uint32_t, std::uint32_t) {
+            if (e.layouts[index] != layout) changed = true;
+        });
+        if (!changed) return;
+        if (journaling_ && !journal_.contains(id)) journal_.emplace(id, e);
         visit(e, range, [&](std::size_t index, VkImageAspectFlags, std::uint32_t, std::uint32_t) {
             e.layouts[index] = layout;
         });
@@ -885,6 +900,8 @@ struct ComputePipeline {
     // one). Null: nobody is told. Called while a submission is prepared: it must never block or allocate (the only lock it may take is a non-blocking try_lock, on the first request of a pipeline and of a variant).
     void (*requested)(void*, std::uint32_t variant) = nullptr;
     void* request_context = nullptr;
+    bool reads_glc_buffer = false;  // coherent (glc/dlc) buffer/global loads: pre-dispatch COMPUTE->COMPUTE barrier
+    bool writes_buffer = true;      // false only when shader metadata proves no buffer/global/flat store or atomic
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -892,6 +909,9 @@ struct ComputePipeline {
 struct GraphicsPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
+    // 148-byte push-constant layout (ShaderUserData + uint32 pixel_mask at offset 144) for sample_masked variants.
+    // Null for depth-only PSOs (no fragment shader) or devices whose maxPushConstantsSize < 148.
+    VkPipelineLayout masked_layout = VK_NULL_HANDLE;
     VkShaderStageFlags push_stages = 0;   // the layout's push-constant range; vkCmdPushConstants must name the same
     std::uint64_t code_base = 0;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;  // set 0 of the layout, bound at every draw; null: none
@@ -909,7 +929,8 @@ struct GraphicsPipeline {
     // and stencil. Null when it cannot be built.
     static constexpr std::uint32_t unbound_depth = 1u << 8;
     static constexpr std::uint32_t rectangle_stage = 1u << 9;
-    static constexpr std::uint32_t custom_samples = 1u << 10;  // programmable sample positions are dynamic state
+    static constexpr std::uint32_t sample_masked = 1u << 10;
+    static constexpr std::uint32_t custom_samples = 1u << 11;  // programmable sample positions are dynamic state
     // IA topology requiring a fourth-corner geometry stage. Zero when the PSO already contains the stage.
     std::uint32_t rectangle_variant_topology = 0;
     std::function<VkPipeline(std::uint32_t flags)> variant;
@@ -925,6 +946,10 @@ struct GraphicsPipeline {
     bool async_build = false;
     bool nonunit_vertex_divisor = false;  // an actual instance divisor > 1, not a zero-stride emulation
     std::uint64_t estimate = 0;  // as ComputePipeline::estimate
+    bool reads_glc_buffer = false;  // true when any stage emits coherent glc/dlc buffer loads needing a pre-draw barrier
+    bool writes_buffer = true;   // false only when every stage's shader metadata proves no buffer/global/flat write
+    bool depth_writes = true;    // false when PSO disables depth test or uses DepthWriteMask == ZERO
+    bool stencil_writes = true;  // false when PSO disables stencil writes (StencilEnable == FALSE, writeMask == 0, or all KEEP)
 };
 
 // The 144-byte push-constant block every translated shader declares: s0..s31, heap base, code base.
@@ -1036,15 +1061,17 @@ public:
     }
     std::size_t size() const { return jobs_.size(); }
     VkPipeline built(Ticket ticket) const { return jobs_[ticket - 1].built; }
+    bool fell_back_plain(Ticket ticket) const { return jobs_[ticket - 1].fell_back_plain; }
     const std::vector<Use>& uses() const { return uses_; }  // in the order of the commands
 
     // Whether this batch already attempted (pipeline, flags); writes its outcome (built handle or VK_NULL_HANDLE) to `out`.
     bool lookup(const GraphicsPipeline* graphics, const ComputePipeline* compute, std::uint32_t flags,
-                VkPipeline& out) const {
+                VkPipeline& out, bool* fell_back = nullptr) const {
         const void* const pipeline = graphics ? static_cast<const void*>(graphics) : compute;
         const auto it = tickets_.find({pipeline, flags});
         if (it == tickets_.end()) return false;
         out = jobs_[it->second - 1].built;
+        if (fell_back) *fell_back = jobs_[it->second - 1].fell_back_plain;
         return true;
     }
 
@@ -1063,7 +1090,9 @@ public:
                const PipelineCompiles* prior = nullptr) {
         std::vector<std::size_t> single, large;
         for (std::size_t i = 0; i < jobs_.size(); ++i) {
-            if (prior && prior->lookup(jobs_[i].graphics, jobs_[i].compute, jobs_[i].flags, jobs_[i].built)) continue;
+            if (prior && prior->lookup(jobs_[i].graphics, jobs_[i].compute, jobs_[i].flags, jobs_[i].built,
+                                       &jobs_[i].fell_back_plain))
+                continue;
             (is_large(jobs_[i]) ? large : single).push_back(i);
         }
         if (single.empty() && large.empty()) return;
@@ -1078,10 +1107,7 @@ public:
             std::uint64_t sum = estimate(jobs_[large.back()]);
             while (lanes < large.size() && (sum += estimate(jobs_[large[large.size() - 1 - lanes]])) <= budget) ++lanes;
         }
-        const auto compile = [this](std::size_t i) {
-            Job& job = jobs_[i];
-            job.built = job.graphics ? job.graphics->variant(job.flags) : job.compute->build(job.compute->build_context);
-        };
+        const auto compile = [this](std::size_t i) { compile_job(jobs_[i]); };
         std::mutex mutex;  // guards the four below
         std::size_t next_single = 0, next_large = 0, compiling = 0;
         std::uint64_t reserved = 0;  // the estimates of the large ones compiling
@@ -1126,9 +1152,8 @@ public:
             if (!done[i]) {
                 done[i] = true;
                 Job& job = jobs_[i];
-                if (!prior || !prior->lookup(job.graphics, job.compute, job.flags, job.built)) {
-                    job.built =
-                        job.graphics ? job.graphics->variant(job.flags) : job.compute->build(job.compute->build_context);
+                if (!prior || !prior->lookup(job.graphics, job.compute, job.flags, job.built, &job.fell_back_plain)) {
+                    compile_job(job);
                 }
             }
             if (!jobs_[i].built && (use.user == User::draw || use.user == User::indirect_dispatch || strict_replay()))
@@ -1142,7 +1167,23 @@ private:
         const ComputePipeline* compute;
         std::uint32_t flags;
         VkPipeline built = VK_NULL_HANDLE;
+        bool fell_back_plain = false;  // sample_masked build failed; `built` holds the plain variant instead
     };
+    static void compile_job(Job& job) {
+        if (job.graphics) {
+            job.built = job.graphics->variant(job.flags);
+            if (!job.built && (job.flags & GraphicsPipeline::sample_masked)) {
+                const std::uint32_t plain = job.flags & ~GraphicsPipeline::sample_masked;
+                if (!plain && job.graphics->pipeline)
+                    job.built = job.graphics->pipeline;
+                else
+                    job.built = job.graphics->variant(plain);
+                if (job.built) job.fell_back_plain = true;
+            }
+        } else {
+            job.built = job.compute->build(job.compute->build_context);
+        }
+    }
     static bool is_large(const Job& job) { return job.graphics ? job.graphics->large : job.compute->large; }
     static std::uint64_t estimate(const Job& job) {
         return job.graphics ? job.graphics->estimate : job.compute->estimate;
@@ -1163,6 +1204,9 @@ struct ReplayFunctions {
     // Set: prepare() leaves pipelines that are not built to it instead of building each on the spot.
     PipelineCompiles* compiles = nullptr;
     std::function<void(VkCommandBuffer, const label::Write&)> gpu_label;
+    // LEONIDA_GPU_PROFILE=1 (vulkan_gpu_profile.h): this submission's timestamps around each run of draws or
+    // dispatches of one pipeline. Null: no profile, and the replay records nothing for it.
+    gpu_profile::Recording* gpu_profile = nullptr;
     // Set 0 for the pipelines that declare one (their own `bindless_set` is only the marker): the device's current
     // generation of it, which a flush may have replaced since the pipeline was made. Null: the pipeline's.
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;
@@ -1170,6 +1214,7 @@ struct ReplayFunctions {
     PFN_vkCmdClearColorImage clear_color_image = nullptr;
     PFN_vkCmdClearDepthStencilImage clear_depth_stencil_image = nullptr;
     bool depth_range_unrestricted = false;  // Allows out-of-range float depth clear values.
+    bool store_op_none = true;              // VK_ATTACHMENT_STORE_OP_NONE (1.3 core or load_store_op_none).
     // Optional; a list that needs a missing one is rejected with ReplayResult::unsupported.
     PFN_vkCmdPipelineBarrier2 pipeline_barrier2 = nullptr;  // enhanced barriers
     VkPipelineStageFlags2 queue_stages = 0;
@@ -1237,6 +1282,10 @@ struct ReplayFunctions {
     PFN_vkCmdDrawMeshTasksIndirectCountEXT draw_mesh_tasks_indirect_count = nullptr;
     PFN_vkCmdDrawIndexed draw_indexed = nullptr;
     std::function<const GraphicsPipeline*(std::uintptr_t)> graphics_pipeline;
+    // Called during emit when a draw or dispatch whose pipeline has `writes_buffer == true` (or a legacy indirect
+    // command without pipeline metadata) is emitted. Null: nobody is told.
+    void (*on_buffer_write)(void*) = nullptr;
+    void* on_buffer_write_context = nullptr;
     // The buffer and offset a console VA range starts in (from ResourceBinding::va), false when none does. `size` is
     // cut to what the buffer holds from there: vertex and index views use what fits, WriteBufferImmediate needs all
     // of it.
@@ -1405,6 +1454,16 @@ struct PreparedKhrPostbuild {
     std::vector<VkAccelerationStructureKHR> sources;
 };
 
+struct PreparedMemoryCopy {
+    VkBuffer src = VK_NULL_HANDLE;
+    VkBuffer dst = VK_NULL_HANDLE;
+    VkBuffer scratch = VK_NULL_HANDLE;  // non-null when source and destination overlap (staged via scratch)
+    VkDeviceSize src_offset = 0;
+    VkDeviceSize dst_offset = 0;
+    VkDeviceSize scratch_offset = 0;
+    VkDeviceSize size = 0;
+};
+
 struct Prepared {
     // Helper commands split the active statistics query just like query resolves, and so does a draw whose kind (mesh
     // or vertex) differs from the draws before it in the current segment (plan_statistics_segments, D3D-291).
@@ -1423,6 +1482,7 @@ struct Prepared {
     ResourceBinding source;                   // copies: the source resource
     VkImageSubresourceRange source_range{};   // copies: the source subresources (range: the destination's)
     std::vector<VkBufferCopy> buffer_copies;
+    std::vector<PreparedMemoryCopy> memory_copies;
     std::vector<VkBufferImageCopy> buffer_image_copies;  // one direction, given by which side is an image
     VkBuffer tile_scratch = VK_NULL_HANDLE;            // CopyTiles with a byte-unaligned linear buffer offset
     std::vector<VkBufferCopy> tile_rows;
@@ -1465,6 +1525,74 @@ struct Prepared {
     XdxrBlasTable xdxr_blases;        // an XDXR TLAS build: how its instances' BLAS addresses are translated
     VkAccelerationStructureKHR accel_src = VK_NULL_HANDLE;
     std::uint32_t khr_postbuild = ~0u;  // index into PreparedList::khr_postbuilds; ~0u: skipped or XDXR
+    bool draw_only = false;  // true when only draw / indirect_clamp / statistics_{begin,end} were populated
+
+    // Back to a fresh Prepared state while keeping the vectors' heap capacities for reused PreparedLists.
+    void reset() {
+        if (draw_only) {
+            statistics_end = PreparedQuery::no_segment;
+            statistics_begin = PreparedQuery::no_segment;
+            indirect_clamp = {};
+            draw = 0;
+            draw_only = false;
+            return;
+        }
+        statistics_end = PreparedQuery::no_segment;
+        statistics_begin = PreparedQuery::no_segment;
+        predicate = {};
+        if (!predicated_copy.empty()) predicated_copy.clear();
+        counted_dispatch = {};
+        indirect_clamp = {};
+        binding = {};
+        range = {};
+        view = VK_NULL_HANDLE;
+        clear_format = VK_FORMAT_UNDEFINED;
+        if (!rects.empty()) rects.clear();
+        skip = false;
+        source = {};
+        source_range = {};
+        if (!buffer_copies.empty()) buffer_copies.clear();
+        if (!memory_copies.empty()) memory_copies.clear();
+        if (!buffer_image_copies.empty()) buffer_image_copies.clear();
+        tile_scratch = VK_NULL_HANDLE;
+        if (!tile_rows.empty()) tile_rows.clear();
+        if (!image_copies.empty()) image_copies.clear();
+        same_copy_subresource = false;
+        resolve = {};
+        resolve_mode = VK_RESOLVE_MODE_NONE;
+        resolve_view = VK_NULL_HANDLE;
+        resolve_pass = VK_NULL_HANDLE;
+        resolve_framebuffer = VK_NULL_HANDLE;
+        has_depth24 = false;
+        rgb96_row_words = 0;
+        rgb96_slice_words = 0;
+        depth24 = {};
+        if (!depth24_parts.empty()) depth24_parts.clear();
+        staged = VK_NULL_HANDLE;
+        if (!staged_reads.empty()) staged_reads.clear();
+        if (!staged_writes.empty()) staged_writes.clear();
+        clear_pattern_bytes = 0;
+        if (!discards.empty()) discards.clear();
+        write_buffer = VK_NULL_HANDLE;
+        write_offset = 0;
+        element = {};
+        clear_color = {};
+        if (!fills.empty()) fills.clear();
+        fill_scratch = VK_NULL_HANDLE;
+        fill_scratch_offset = 0;
+        queries = nullptr;
+        pipeline = {};
+        compile = 0;
+        draw = 0;
+        depth_uav_copy = UINT32_MAX;
+        order_depth_uav = false;
+        accel_dst = VK_NULL_HANDLE;
+        khr_instances = 0;
+        xdxr_bytes = 0;
+        xdxr_blases = {};
+        accel_src = VK_NULL_HANDLE;
+        khr_postbuild = ~0u;
+    }
 };
 
 struct DepthUavCopy {
@@ -1500,6 +1628,8 @@ struct PreparedDraw {
         ResourceId id = 0;
         VkImageSubresourceRange range{};
         VkImageView view = VK_NULL_HANDLE;
+        bool read_only_depth = false;
+        bool read_only_stencil = false;
     };
     // The context's pipeline: alive while the list is prepared and emitted (VulkanQueue::execute holds the resource
     // lock across both), so it is not copied.
@@ -1524,10 +1654,12 @@ struct PreparedDraw {
     // The draw is dropped at emit: its pipeline, a vertex buffer or its index buffer could not be resolved (see
     // skip_unresolved in prepare).
     bool skipped = false;
+    bool sample_masked = false;  // true when `pipeline` is a sample_masked twin using graphics->masked_layout (148 B push)
 
     // Back to a new draw's state, keeping the vectors' storage.
     void reset() {
         skipped = false;
+        sample_masked = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
         compile = 0;
@@ -2249,6 +2381,25 @@ inline bool copy_subresource(const ResourceBinding& resource, std::uint32_t subr
     return resource.image && subresource != all_subresources && image_range(resource, subresource, out);
 }
 
+// Test override for LEONIDA_COPY_CLIP (-1 = read env, 0 = off, 1 = on).
+inline std::atomic<int>& copy_clip_override() {
+    static std::atomic<int> v{-1};
+    return v;
+}
+
+// Whether a texture-to-texture CopyTextureRegion whose source region exceeds its destination mip level is clipped
+// to fit (on by default; LEONIDA_COPY_CLIP=0 opts out and returns invalid_copy). Matches Mandy's 2ba139390: baked
+// decorations compress into a 32x32 R32G32/R32G32B32A32_UINT scratch and copy whole (no box) into smaller BC mips.
+inline bool copy_clip_enabled() {
+    const int ov = copy_clip_override().load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("LEONIDA_COPY_CLIP");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 // CopyTextureRegion: texture to texture, footprint to texture (upload) or texture to footprint (readback).
 // Block-compressed footprints are padded to whole blocks; the Vulkan extent stops at the mip edge.
 inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
@@ -2266,20 +2417,73 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
         const VkExtent2D from = mip_extent(p.source, src.baseMipLevel), to = mip_extent(p.binding, dst.baseMipLevel);
         const auto from_depth = std::max(1u, p.source.depth >> src.baseMipLevel);
         const auto to_depth = std::max(1u, p.binding.depth >> dst.baseMipLevel);
-        const CopyBox box = copy.has_box ? copy.box : CopyBox{0, 0, 0, from.width, from.height, from_depth};
+        CopyBox box = copy.has_box ? copy.box : CopyBox{0, 0, 0, from.width, from.height, from_depth};
+        if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back)
+            return ReplayResult::invalid_copy;
         // A block-compressed box is in whole blocks and may run to the block-padded edge of the mip (the host runtime
         // accepts it); Vulkan wants the extent to stop at the mip edge, as with a footprint.
-        const std::uint32_t block = block_format(p.source.format, src.aspectMask).block;
+        const BlockFormat src_fmt = block_format(p.source.format, src.aspectMask);
+        const BlockFormat dst_fmt = block_format(p.binding.format, dst.aspectMask);
+        const std::uint32_t block = src_fmt.block;
+        const std::uint32_t dst_block = dst_fmt.block;
         const auto padded = [block](std::uint32_t size) { return (size + block - 1) / block * block; };
-        if (box.right > padded(from.width) || box.bottom > padded(from.height) || box.back > from_depth)
+        const auto blocks = [](std::uint32_t size, std::uint32_t b) { return (size + b - 1) / b; };
+        if (!block || !dst_block || box.right > padded(from.width) || box.bottom > padded(from.height) ||
+            box.back > from_depth)
             return ReplayResult::invalid_copy;
-        if (const std::uint32_t dst_block = block_format(p.binding.format, dst.aspectMask).block; dst_block != block) {
+        if (dst_block != block) {
+            if (dst_fmt.bytes != src_fmt.bytes || (box.left | box.top) % block || (copy.x | copy.y) % dst_block ||
+                box.left >= from.width || box.top >= from.height)
+                return ReplayResult::invalid_copy;
+        } else if (block > 1) {
+            if ((box.left | box.top | copy.x | copy.y) % block || box.left >= from.width || box.top >= from.height)
+                return ReplayResult::invalid_copy;
+        }
+        // LEONIDA_COPY_CLIP (default ON): clip oversized texture-to-texture copies to fit the destination mip level
+        // in element/block units (blocks for BC formats, texels for uncompressed), dropping copies where nothing fits.
+        if (copy_clip_enabled()) {
+            const CopyBox orig = box;
+            const std::uint32_t dst_elems_x = blocks(to.width, dst_block);
+            const std::uint32_t dst_elems_y = blocks(to.height, dst_block);
+            const std::uint32_t dst_off_x = copy.x / dst_block;
+            const std::uint32_t dst_off_y = copy.y / dst_block;
+            const bool nothing_fits = dst_off_x >= dst_elems_x || dst_off_y >= dst_elems_y || copy.z >= to_depth;
+            auto log_clipped = [&](bool dropped) {
+                static std::atomic<std::uint64_t> counts[2]{0, 0};
+                const std::uint64_t n = counts[dropped ? 1 : 0].fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n & (n - 1)) == 0)
+                    std::fprintf(stderr,
+                                 "[rt] replay: a texture copy larger than its destination level was %s "
+                                 "(LEONIDA_COPY_CLIP; #%llu, dst %ux%ux%u mip %u at %u,%u,%u, src %ux%ux%u mip %u "
+                                 "box [%u,%u,%u..%u,%u,%u) -> [%u,%u,%u..%u,%u,%u))\n",
+                                 dropped ? "left out: nothing of it fits" : "cut to it",
+                                 static_cast<unsigned long long>(n), to.width, to.height, to_depth, dst.baseMipLevel,
+                                 copy.x, copy.y, copy.z, from.width, from.height, from_depth, src.baseMipLevel,
+                                 orig.left, orig.top, orig.front, orig.right, orig.bottom, orig.back,
+                                 dropped ? 0u : box.left, dropped ? 0u : box.top, dropped ? 0u : box.front,
+                                 dropped ? 0u : box.right, dropped ? 0u : box.bottom, dropped ? 0u : box.back);
+            };
+            if (nothing_fits) {
+                log_clipped(true);
+                return ReplayResult::success;
+            }
+            const std::uint32_t room_x = dst_elems_x - dst_off_x;
+            const std::uint32_t room_y = dst_elems_y - dst_off_y;
+            const std::uint32_t room_z = to_depth - copy.z;
+            if (blocks(box.right - box.left, block) > room_x)
+                box.right = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(std::uint64_t(box.left) + std::uint64_t(room_x) * block, from.width));
+            if (blocks(box.bottom - box.top, block) > room_y)
+                box.bottom = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(std::uint64_t(box.top) + std::uint64_t(room_y) * block, from.height));
+            if (box.back - box.front > room_z) box.back = box.front + room_z;
+            if (box.right != orig.right || box.bottom != orig.bottom || box.back != orig.back) log_clipped(false);
+        }
+        if (dst_block != block) {
             // A BC format and its uncompressed equivalent ("Format Conversion using Direct3D 10.1"): one texel of the
             // uncompressed side is one block of the other. The box is in source texels, the offset in destination
             // texels, and Vulkan takes the extent in source texels, cut at the source's mip edge.
-            const auto blocks = [](std::uint32_t size, std::uint32_t b) { return (size + b - 1) / b; };
-            const bool same_bytes =
-                block_format(p.binding.format, dst.aspectMask).bytes == block_format(p.source.format, src.aspectMask).bytes;
+            const bool same_bytes = dst_fmt.bytes == src_fmt.bytes;
             if (!same_bytes || (box.left | box.top) % block || (copy.x | copy.y) % dst_block || box.left >= from.width ||
                 box.top >= from.height || !within(copy.z, box.back - box.front, to_depth) ||
                 copy.x / dst_block + blocks(box.right - box.left, block) > blocks(to.width, dst_block) ||
@@ -2526,19 +2730,36 @@ inline ReplayResult prepare_resource_copy(Prepared& p) {
         return ReplayResult::invalid_copy;
     // A depth <-> colour pair has one aspect on each side; the copies name each side's own (staged by the caller).
     const bool cross = dst.aspects != src.aspects;
+    bool stage_bc_partial_edge = false;
+    if (sb != db) {
+        for (std::uint32_t mip = 0; mip < dst.mip_levels; ++mip) {
+            const VkExtent2D extent = mip_extent(src, mip), to = mip_extent(dst, mip);
+            // More source blocks than the destination mip holds is refused (as by WARP).
+            if (blocks(extent.width, sb) > blocks(to.width, db) || blocks(extent.height, sb) > blocks(to.height, db))
+                return ReplayResult::invalid_copy;
+            if (db > 1 && (extent.width * db > to.width || extent.height * db > to.height))
+                stage_bc_partial_edge = true;
+        }
+    }
     for (const VkImageAspectFlags aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
         if (!(dst.aspects & aspect)) continue;
         const VkImageAspectFlags src_aspect = cross ? src.aspects : aspect;
         for (std::uint32_t mip = 0; mip < dst.mip_levels; ++mip) {
             const VkExtent2D extent = mip_extent(src, mip), to = mip_extent(dst, mip);
-            // Lower mips can differ in blocks (BC 12x8 mip 1 is 2x1 blocks, R32G32 3x2 mip 1 is 1x1): more source
-            // blocks than the destination holds is refused, as by WARP. shortcut: a BC destination mip with a partial
-            // edge block cannot take a whole uncompressed texel per block in one vkCmdCopyImage; refused until such
-            // a copy is staged through a buffer.
-            if (sb != db && (blocks(extent.width, sb) * db > to.width || blocks(extent.height, sb) * db > to.height))
-                return ReplayResult::invalid_copy;
-            p.image_copies.push_back({{src_aspect, mip, 0, dst.array_layers}, {0, 0, 0}, {aspect, mip, 0, dst.array_layers},
-                                      {0, 0, 0}, {extent.width, extent.height, std::max(1u, src.depth >> mip)}});
+            const std::uint32_t depth = std::max(1u, src.depth >> mip);
+            if (stage_bc_partial_edge) {
+                const std::uint32_t dst_w = extent.width * db, dst_h = extent.height * db;
+                p.staged_reads.push_back(
+                    {0, extent.width, extent.height, {src_aspect, mip, 0, dst.array_layers}, {0, 0, 0},
+                     {extent.width, extent.height, depth}});
+                p.staged_writes.push_back(
+                    {0, dst_w, dst_h, {aspect, mip, 0, dst.array_layers}, {0, 0, 0},
+                     {std::min(dst_w, to.width), std::min(dst_h, to.height), depth}});
+            } else {
+                p.image_copies.push_back({{src_aspect, mip, 0, dst.array_layers}, {0, 0, 0},
+                                          {aspect, mip, 0, dst.array_layers}, {0, 0, 0},
+                                          {extent.width, extent.height, depth}});
+            }
         }
     }
     p.range = {dst.aspects, 0, dst.mip_levels, 0, dst.array_layers};
@@ -2793,11 +3014,50 @@ inline void copy_depth_uav(const ReplayFunctions& vk, VkCommandBuffer cb, const 
 
 namespace detail {
 
+// Small stack-resident direct-mapped (image, range, format) -> VkImageView cache for a single prepare() call.
+// Avoids repeated views_mutex_ + std::map lookups across consecutive draws targeting the same RT/DSV.
+struct PrepareViewCache {
+    static constexpr std::size_t kSize = 32;
+    struct Entry {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageSubresourceRange range{};
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+    std::array<Entry, kSize> entries{};
+
+    static std::size_t slot_of(VkImage image, const VkImageSubresourceRange& range, VkFormat format) {
+        std::uint64_t h = 0;
+        std::memcpy(&h, &image, sizeof(image) < sizeof(h) ? sizeof(image) : sizeof(h));
+        h ^= std::uint64_t(format) * 0x9e3779b97f4a7c15ull;
+        h ^= (std::uint64_t(range.baseMipLevel) << 16) | (std::uint64_t(range.baseArrayLayer) << 32) |
+             std::uint64_t(range.aspectMask);
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        return std::size_t((h >> 33) & (kSize - 1));
+    }
+
+    VkImageView get(const ReplayFunctions& vk, const ResourceBinding& viewed, const VkImageSubresourceRange& range) {
+        const std::size_t idx = slot_of(viewed.image, range, viewed.format);
+        Entry& e = entries[idx];
+        if (e.view && e.image == viewed.image && e.format == viewed.format &&
+            e.range.aspectMask == range.aspectMask && e.range.baseMipLevel == range.baseMipLevel &&
+            e.range.levelCount == range.levelCount && e.range.baseArrayLayer == range.baseArrayLayer &&
+            e.range.layerCount == range.layerCount) {
+            return e.view;
+        }
+        const VkImageView view = vk.image_view(viewed, range);
+        if (view) e = {viewed.image, range, viewed.format, view};
+        return view;
+    }
+};
+
 // Resolves a draw's pipeline, attachments and buffers. Attachment views take the pipeline's formats, so a
 // typeless texture is viewed as the format the pipeline renders.
 template<typename Resolve>
 ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, Resolve&& resolve,
-                          const ReplayFunctions& vk, PreparedDraw& p, const SamplePositions* pattern) {
+                          const ReplayFunctions& vk, PreparedDraw& p, const SamplePositions* pattern = nullptr,
+                          PrepareViewCache* view_cache = nullptr) {
     if (arguments) {
         const IndirectDrawArgs& arg = *arguments;
         const VkDeviceSize record_size = draw.mesh      ? sizeof(VkDrawMeshTasksIndirectCommandEXT)
@@ -2901,7 +3161,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         if (!view_range(a.binding, target, VK_IMAGE_ASPECT_COLOR_BIT, a.range)) return ReplayResult::invalid_subresource;
         ResourceBinding viewed = a.binding;
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED) viewed.format = pipeline->color_formats[slot];
-        a.view = vk.image_view(viewed, a.range);
+        a.view = view_cache ? view_cache->get(vk, viewed, a.range) : vk.image_view(viewed, a.range);
         if (!a.view) return unsupported_at(__LINE__);
         shrink(a.binding, target, a.range);
     }
@@ -2911,12 +3171,14 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         auto& a = p.depth;
         a.binding = *binding;
         a.id = draw.depth.resource;
+        a.read_only_depth = draw.depth.read_only_depth;
+        a.read_only_stencil = draw.depth.read_only_stencil;
         if (!a.binding.image || !(a.binding.aspects & depth_stencil_aspects)) return ReplayResult::invalid_clear;
         if (a.binding.samples != pipeline->samples) return ReplayResult::invalid_subresource;
         if (!view_range(a.binding, draw.depth, a.binding.aspects, a.range)) return ReplayResult::invalid_subresource;
         ResourceBinding viewed = a.binding;
         viewed.format = pipeline->depth_format;
-        a.view = vk.image_view(viewed, a.range);
+        a.view = view_cache ? view_cache->get(vk, viewed, a.range) : vk.image_view(viewed, a.range);
         if (!a.view) return unsupported_at(__LINE__);
         shrink(a.binding, draw.depth, a.range);
     }
@@ -2942,6 +3204,8 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
     for (std::size_t slot = 0; slot < p.colors.size(); ++slot)
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED && !p.colors[slot].id) unbound |= 1u << slot;
     if (pipeline->depth_format != VK_FORMAT_UNDEFINED && !p.depth.id) unbound |= GraphicsPipeline::unbound_depth;
+    const bool want_sample_mask = (draw.pixel_mask & 0x0Fu) != 0x0Fu && pipeline->masked_layout != VK_NULL_HANDLE;
+    if (want_sample_mask) unbound |= GraphicsPipeline::sample_masked;
     if (pattern) {
         const auto counts = pattern->pixels == 1 ? pipeline->sample_grid_1 : pipeline->sample_grid_4;
         if (!vk.set_sample_locations || !SamplePositions::valid_grid(pattern->samples, pattern->pixels) ||
@@ -2954,19 +3218,48 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         if (vk.compiles && pipeline->variant && pipeline->built && !pipeline->async_build && !indirect_rect_variant) {
             p.pipeline = pipeline->built(unbound);
             if (!p.pipeline) p.compile = vk.compiles->add(*pipeline, unbound);
+            p.sample_masked = want_sample_mask;
         } else {
             p.pipeline = pipeline->variant ? pipeline->variant(unbound) : VK_NULL_HANDLE;
-            if (!p.pipeline && pipeline->async_build && !strict_replay()) {
-                if (arguments) indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::pending_pipeline);
-                p.skipped = true;
-                return ReplayResult::success;
+            if (p.pipeline) {
+                p.sample_masked = want_sample_mask;
+            } else if (want_sample_mask) {
+                // Masked twin is compiling asynchronously or could not be patched: fall back to the plain
+                // variant (draws every pixel meanwhile) rather than dropping or failing the draw.
+                const std::uint32_t plain_unbound = unbound & ~GraphicsPipeline::sample_masked;
+                if (!plain_unbound && pipeline->pipeline) {
+                    p.pipeline = pipeline->pipeline;
+                } else if (pipeline->async_build) {
+                    p.pipeline = pipeline->built ? pipeline->built(plain_unbound) : VK_NULL_HANDLE;
+                    if (!p.pipeline && pipeline->variant) p.pipeline = pipeline->variant(plain_unbound);
+                } else if (pipeline->variant) {
+                    p.pipeline = pipeline->variant(plain_unbound);
+                }
+                p.sample_masked = false;
+                if (!p.pipeline && pipeline->async_build && !strict_replay()) {
+                    if (arguments) indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::pending_pipeline);
+                    p.skipped = true;
+                    return ReplayResult::success;
+                }
+                if (!p.pipeline && !pipeline->async_build && indirect_rect_variant) {
+                    indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::topology);
+                    p.skipped = true;
+                    return ReplayResult::success;
+                }
+                if (!p.pipeline) return unsupported_at(__LINE__);
+            } else {
+                if (!p.pipeline && pipeline->async_build && !strict_replay()) {
+                    if (arguments) indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::pending_pipeline);
+                    p.skipped = true;
+                    return ReplayResult::success;
+                }
+                if (!p.pipeline && !pipeline->async_build && indirect_rect_variant) {
+                    indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::topology);
+                    p.skipped = true;
+                    return ReplayResult::success;
+                }
+                if (!p.pipeline) return unsupported_at(__LINE__);
             }
-            if (!p.pipeline && !pipeline->async_build && indirect_rect_variant) {
-                indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::topology);
-                p.skipped = true;
-                return ReplayResult::success;
-            }
-            if (!p.pipeline) return unsupported_at(__LINE__);
         }
     }
 
@@ -3113,23 +3406,163 @@ inline VkPrimitiveTopology vulkan_topology(std::uint32_t topology) {
 }
 
 // Moves an attachment's tracked pieces to `layout` before rendering (first use zero-fills, as everywhere).
+// Pieces already in `layout` accumulate into pending_{src,dst}_{access,stages} so a multi-attachment scope open
+// emits at most one combined memory barrier across all attachments instead of one per attachment.
 inline void to_attachment(const ReplayFunctions& vk, VkCommandBuffer command_buffer, const PreparedDraw::Attachment& a,
-                          VkImageLayout layout, VkAccessFlags access, VkPipelineStageFlags stages,
-                          LayoutTracker* tracker, bool separate, const SamplePositions* active_samples = nullptr) {
-    const VkImageSubresourceRange range = planes_for_layout(a.binding, a.range, separate);
+                          VkImageSubresourceRange subrange, VkImageLayout layout, VkAccessFlags access,
+                          VkPipelineStageFlags src_stages, VkPipelineStageFlags dst_stages, LayoutTracker* tracker,
+                          bool separate, VkAccessFlags& pending_src_access, VkAccessFlags& pending_dst_access,
+                          VkPipelineStageFlags& pending_src_stages, VkPipelineStageFlags& pending_dst_stages,
+                          const SamplePositions* active_samples = nullptr) {
+    const VkImageSubresourceRange range = planes_for_layout(a.binding, subrange, separate);
     auto pieces = current(tracker, a.id, range, layout);
     initialize(vk, command_buffer, a.binding, a.id, pieces, layout, tracker, active_samples);
     for (const auto& piece : pieces) {
         if (piece.layout == layout) {
             // Attachment writes of an earlier rendering scope are not ordered with this one without a barrier.
-            memory_barrier(vk, command_buffer, access, stages, access, stages);
+            // Keep srcAccessMask scoped to attachment accesses valid for `src_stages` (never SHADER_READ_BIT).
+            const VkAccessFlags src_mask =
+                (src_stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                    ? (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+                    : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            pending_src_access |= src_mask;
+            pending_dst_access |= access;
+            pending_src_stages |= src_stages;
+            pending_dst_stages |= dst_stages;
             continue;
         }
         image_barrier(vk, command_buffer, a.binding, piece.range, piece.layout, layout,
-                      VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access, stages, active_samples);
+                      VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access, dst_stages,
+                      active_samples);
     }
     if (tracker) tracker->set(a.id, range, layout);
 }
+
+inline void to_attachment(const ReplayFunctions& vk, VkCommandBuffer command_buffer, const PreparedDraw::Attachment& a,
+                          VkImageLayout layout, VkAccessFlags access, VkPipelineStageFlags src_stages,
+                          VkPipelineStageFlags dst_stages, LayoutTracker* tracker, bool separate,
+                          VkAccessFlags& pending_src_access, VkAccessFlags& pending_dst_access,
+                          VkPipelineStageFlags& pending_src_stages, VkPipelineStageFlags& pending_dst_stages,
+                          const SamplePositions* active_samples = nullptr) {
+    to_attachment(vk, command_buffer, a, a.range, layout, access, src_stages, dst_stages, tracker, separate,
+                  pending_src_access, pending_dst_access, pending_src_stages, pending_dst_stages, active_samples);
+}
+
+inline void to_attachment(const ReplayFunctions& vk, VkCommandBuffer command_buffer, const PreparedDraw::Attachment& a,
+                          VkImageLayout layout, VkAccessFlags access, VkPipelineStageFlags stages,
+                          LayoutTracker* tracker, bool separate, const SamplePositions* active_samples = nullptr) {
+    VkAccessFlags pending_src_access = 0;
+    VkAccessFlags pending_dst_access = 0;
+    VkPipelineStageFlags pending_src_stages = 0;
+    VkPipelineStageFlags pending_dst_stages = 0;
+    to_attachment(vk, command_buffer, a, layout, access, stages, stages, tracker, separate, pending_src_access,
+                  pending_dst_access, pending_src_stages, pending_dst_stages, active_samples);
+    if (pending_dst_stages)
+        memory_barrier(vk, command_buffer, pending_src_access, pending_src_stages, pending_dst_access,
+                       pending_dst_stages);
+}
+
+// Per-aspect dynamic-rendering layouts and read-only state for a draw's depth/stencil attachment.
+// Preserves read-only DSV flags (D3D12_DSV_FLAG_READ_ONLY_DEPTH / READ_ONLY_STENCIL) and read-only PSO
+// depth/stencil write state (!depth_writes / !stencil_writes) so read-only planes stay in GENERAL (with bindless
+// set 0) or a read-only depth/stencil layout and use STORE_OP_NONE instead of transitioning back into
+// DEPTH_STENCIL_ATTACHMENT_OPTIMAL (which would desync bindless SRVs and RADV HTILE).
+struct DepthAttachmentState {
+    VkImageAspectFlags aspects = 0;
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout stencil_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool read_only_depth = false;
+    bool read_only_stencil = false;
+};
+
+inline DepthAttachmentState depth_attachment_state(const PreparedDraw::Attachment& d, const GraphicsPipeline& graphics,
+                                                   bool separate) {
+    DepthAttachmentState s{};
+    if (!d.id) return s;
+    s.aspects = graphics.depth_aspects & depth_stencil_aspects;
+    if (!s.aspects) return s;
+    s.read_only_depth = d.read_only_depth || !graphics.depth_writes;
+    s.read_only_stencil = d.read_only_stencil || !graphics.stencil_writes;
+    if (separate || !two_planes(d.binding)) {
+        if (s.aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+            s.depth_layout = image_layout(d.binding, s.read_only_depth
+                                                         ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                         : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        if (s.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            s.stencil_layout = image_layout(d.binding, s.read_only_stencil
+                                                           ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        return s;
+    }
+    const bool has_d = (s.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool has_s = (s.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    const bool d_ro = has_d && s.read_only_depth;
+    const bool s_ro = has_s && s.read_only_stencil;
+    VkImageLayout wanted = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if ((d_ro && (!has_s || s_ro)) || (s_ro && !has_d))
+        wanted = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    else if (d_ro)
+        wanted = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    else if (s_ro)
+        wanted = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+    const VkImageLayout combined = image_layout(d.binding, wanted);
+    if (has_d) s.depth_layout = combined;
+    if (has_s) s.stencil_layout = combined;
+    return s;
+}
+
+// Tracks the currently open vkCmdBeginRendering..vkCmdEndRendering scope in emit_commands() so consecutive draws
+// sharing identical attachments, layouts, depth/stencil aspects, read-only flags, renderArea, and layerCount merge
+// into one scope.
+struct RenderingScope {
+    struct AttachmentKey {
+        ResourceId id = 0;
+        VkImageView view = VK_NULL_HANDLE;
+        VkImageSubresourceRange range{};
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        bool operator==(const AttachmentKey& o) const {
+            return id == o.id && view == o.view && layout == o.layout &&
+                   range.aspectMask == o.range.aspectMask &&
+                   range.baseMipLevel == o.range.baseMipLevel &&
+                   range.levelCount == o.range.levelCount &&
+                   range.baseArrayLayer == o.range.baseArrayLayer &&
+                   range.layerCount == o.range.layerCount;
+        }
+    };
+
+    bool active = false;
+    std::uint32_t color_count = 0;
+    std::array<AttachmentKey, max_render_targets> colors{};
+    AttachmentKey depth{};
+    VkImageAspectFlags depth_aspects = 0;
+    VkImageLayout stencil_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool read_only_depth = false;
+    bool read_only_stencil = false;
+    VkExtent2D area{};
+    std::uint32_t layers = 0;
+
+    bool matches(const PreparedDraw& d, const std::array<VkImageLayout, max_render_targets>& color_layouts,
+                 const DepthAttachmentState& ds) const {
+        if (!active) return false;
+        if (color_count != d.colors.size() || area.width != d.area.width || area.height != d.area.height ||
+            layers != d.layers)
+            return false;
+        if (depth_aspects != ds.aspects) return false;
+        if (ds.aspects) {
+            if (depth.id != d.depth.id || stencil_layout != ds.stencil_layout ||
+                read_only_depth != ds.read_only_depth || read_only_stencil != ds.read_only_stencil ||
+                !(depth == AttachmentKey{d.depth.id, d.depth.view, d.depth.range, ds.depth_layout}))
+                return false;
+        }
+        for (std::size_t slot = 0; slot < color_count; ++slot) {
+            const auto& a = d.colors[slot];
+            if (colors[slot].id != a.id) return false;
+            if (a.id && !(colors[slot] == AttachmentKey{a.id, a.view, a.range, color_layouts[slot]})) return false;
+        }
+        return true;
+    }
+};
 
 } // namespace detail
 
@@ -3191,6 +3624,8 @@ public:
     // Set when any command writes to a host_readable (READBACK) buffer so VulkanQueue only flushes to HOST_BIT when needed.
     bool wrote_readback = false;
     VkPipelineStageFlags2 readback_src_stages = 0;
+    // Set when any prepared draw or dispatch uses a pipeline with `writes_buffer == true` (or legacy untyped indirect).
+    bool wrote_buffer = false;
     std::vector<detail::PreparedKhrPostbuild> khr_postbuilds;
 };
 
@@ -3216,8 +3651,12 @@ inline ReplayResult finish_compiled_pipelines(const PipelineCompiles& compiles, 
     for (PreparedList& list : lists) {
         for (detail::Prepared& command : list.commands)
             if (command.compile) command.pipeline.pipeline = compiles.built(command.compile);
-        for (std::size_t i = 0; i < list.draw_count; ++i)
-            if (list.draws[i].compile) list.draws[i].pipeline = compiles.built(list.draws[i].compile);
+        for (std::size_t i = 0; i < list.draw_count; ++i) {
+            if (list.draws[i].compile) {
+                list.draws[i].pipeline = compiles.built(list.draws[i].compile);
+                if (compiles.fell_back_plain(list.draws[i].compile)) list.draws[i].sample_masked = false;
+            }
+        }
     }
     return checked;
 }
@@ -3239,6 +3678,71 @@ inline ReplayResult build_pipelines_serial(PipelineCompiles& compiles, std::span
     if (compiles.empty()) return result;
     compiles.build_serial(prior);
     return finish_compiled_pipelines(compiles, lists, result, prior);
+}
+
+// Computes the GraphicsPipeline::variant() flags for a Draw command without resolving resources or image views:
+// bit i is set when the PSO declares a color format for slot i and the draw leaves slot i unbound, unbound_depth
+// when the PSO declares a depth format and the draw leaves depth unbound, and rectangle_stage when the draw uses
+// the PSO's rectangle-list topology.
+inline std::uint32_t draw_unbound_mask(const GraphicsPipeline& pipeline, const Draw& draw) noexcept {
+    std::uint32_t unbound = 0;
+    if (pipeline.rectangle_variant_topology && draw.topology == pipeline.rectangle_variant_topology)
+        unbound |= GraphicsPipeline::rectangle_stage;
+    const std::uint32_t render_target_count = draw.views ? draw.views->render_target_count : 0;
+    const std::size_t color_count = pipeline.color_formats.size();
+    for (std::size_t slot = 0; slot < color_count; ++slot) {
+        if (pipeline.color_formats[slot] == VK_FORMAT_UNDEFINED) continue;
+        const bool bound = slot < render_target_count && draw.views->render_targets[slot].resource != 0;
+        if (!bound) unbound |= 1u << slot;
+    }
+    if (pipeline.depth_format != VK_FORMAT_UNDEFINED && !draw.depth.resource)
+        unbound |= GraphicsPipeline::unbound_depth;
+    if ((draw.pixel_mask & 0x0Fu) != 0x0Fu && pipeline.masked_layout != VK_NULL_HANDLE)
+        unbound |= GraphicsPipeline::sample_masked;
+    return unbound;
+}
+
+// Fast pre-pass over a batch of command lists that collects every unique unbuilt synchronous graphics (pipeline,
+// unbound_mask) and compute pipeline into `compiles` BEFORE prepare() acquires resource/tracker locks or allocates
+// transient replay state. Pipelines configured for async_build, skipped compute pipelines, or indirect draws that
+// prepare_draw() skips (nonunit vertex divisor / indirect rectangle-list variant) are omitted.
+inline void collect_unbuilt_pipelines(std::span<const CommandList* const> lists, const ReplayFunctions& vk,
+                                      PipelineCompiles& compiles) {
+    for (const CommandList* list : lists) {
+        if (!list) continue;
+        for (const Command& command : list->commands()) {
+            if (const auto draw = draw_command(command); draw.state) {
+                if (!vk.graphics_pipeline) continue;
+                const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.state->pipeline);
+                if (!pipeline || pipeline->async_build || !pipeline->variant || !pipeline->built) continue;
+                if (pipeline->mesh != draw.state->mesh) continue;
+                if (pipeline->color_formats.size() > detail::max_render_targets) continue;
+                if (draw.arguments && pipeline->nonunit_vertex_divisor) continue;
+                const std::uint32_t unbound = draw_unbound_mask(*pipeline, *draw.state);
+                if (!unbound && pipeline->pipeline) continue;
+                if (draw.arguments && (unbound & GraphicsPipeline::rectangle_stage)) continue;
+                if (!pipeline->built(unbound)) compiles.add(*pipeline, unbound);
+            } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+                if (!vk.compute_pipeline) continue;
+                const ComputePipeline* pipeline = vk.compute_pipeline(dispatch->pipeline);
+                if (!pipeline || pipeline->pipeline || !pipeline->build || !pipeline->built ||
+                    pipeline->async_build || pipeline->skipped)
+                    continue;
+                if (pipeline->bindless_set && !vk.bind_descriptor_sets) continue;
+                if (!pipeline->built(pipeline->build_context))
+                    compiles.add(*pipeline, PipelineCompiles::User::dispatch);
+            } else if (const auto* indirect = std::get_if<ExecuteIndirect>(&command)) {
+                if (indirect->kind != IndirectKind::dispatch || !indirect->max_count || !vk.compute_pipeline) continue;
+                const ComputePipeline* pipeline = vk.compute_pipeline(indirect->pipeline);
+                if (!pipeline || pipeline->pipeline || !pipeline->build || !pipeline->built ||
+                    pipeline->async_build || pipeline->skipped)
+                    continue;
+                if (pipeline->bindless_set && !vk.bind_descriptor_sets) continue;
+                if (!pipeline->built(pipeline->build_context))
+                    compiles.add(*pipeline, PipelineCompiles::User::indirect_dispatch);
+            }
+        }
+    }
 }
 
 inline ReplayResult plan_occlusion_segments(PreparedList& out) {
@@ -3539,7 +4043,8 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     if (list.queries_open()) return ReplayResult::invalid_query;  // a Vulkan query must end in its command buffer
     const auto commands = list.commands();
     out.list = &list;
-    out.commands.assign(commands.size(), {});
+    const std::size_t prev_commands = out.commands.size();
+    out.commands.resize(commands.size());
     out.draw_count = 0;
     out.depth_uav_copies.clear();
     out.queries.clear();
@@ -3578,6 +4083,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     std::uint32_t so_active = 0;
     out.wrote_readback = false;
     out.readback_src_stages = 0;
+    out.wrote_buffer = false;
     const SamplePositions* sample_positions = nullptr;
 
     // Successive plane transfers use the same transient range and order their buffer accesses in emit().
@@ -3653,9 +4159,11 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         return ReplayResult::success;
     };
 
+    detail::PrepareViewCache view_cache;
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         auto& p = out.commands[i];
+        if (i < prev_commands) p.reset();
         const auto bind = [&](ResourceId id) {
             const ResourceBinding* binding = resolve(id);
             if (binding) p.binding = *binding;
@@ -3678,7 +4186,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             }
             ResourceBinding view_binding = p.binding;
             if (p.clear_format != VK_FORMAT_UNDEFINED) view_binding.format = p.clear_format;
-            p.view = vk.image_view(view_binding, range);
+            p.view = view_cache.get(vk, view_binding, range);
             return p.view ? ReplayResult::success : ReplayResult::unsupported;
         };
 
@@ -3890,20 +4398,6 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 } else p.buffer_copies.push_back({src, dst, buffer_copy->size});
             } else if (const auto* texture_copy = std::get_if<CopyTexture>(&command)) {
                 result = detail::prepare_texture_copy(*texture_copy, p);
-                if (result == ReplayResult::success && !p.staged_reads.empty()) {
-                    // A block-compressed copy staged through transfer scratch (prepare_texture_copy): whole blocks of
-                    // the read's row length and height, one region a copy.
-                    const VkBufferImageCopy& read = p.staged_reads[0];
-                    const BlockFormat f = block_format(p.source.format, read.imageSubresource.aspectMask);
-                    const VkDeviceSize bytes = VkDeviceSize(read.bufferRowLength / f.block) *
-                                               (read.bufferImageHeight / f.block) * read.imageExtent.depth * f.bytes;
-                    VkDeviceSize base = 0;
-                    if (!f.bytes || !vk.copy_image_to_buffer || !vk.copy_buffer_to_image || !vk.copy_scratch ||
-                        !vk.copy_scratch(bytes, p.staged, base))
-                        return ReplayResult::invalid_copy;  // refused as before this path existed
-                    p.staged_reads[0].bufferOffset += base;
-                    p.staged_writes[0].bufferOffset += base;
-                }
                 // A depth plane footprint of a D24 texture stored as D32: words of 24-bit UNORM, floats in the image.
                 const bool upload = texture_copy->src.footprint;
                 // Diagnostic: a texture-to-buffer copy into a buffer whose GPU writes are not handed back (a slot-133
@@ -3983,6 +4477,30 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 }
             } else {
                 result = detail::prepare_resource_copy(p);
+            }
+            if (result == ReplayResult::success && !p.staged_reads.empty()) {
+                // A block-compressed copy staged through transfer scratch (prepare_texture_copy / prepare_resource_copy):
+                // allocate 16-byte-aligned scratch slices across all staged regions.
+                VkDeviceSize total = 0;
+                std::vector<VkDeviceSize> offsets;
+                offsets.reserve(p.staged_reads.size());
+                for (const VkBufferImageCopy& read : p.staged_reads) {
+                    const BlockFormat f = block_format(p.source.format, read.imageSubresource.aspectMask);
+                    if (!f.bytes || !f.block) return ReplayResult::invalid_copy;
+                    offsets.push_back(total);
+                    const VkDeviceSize region_bytes = VkDeviceSize(read.bufferRowLength / f.block) *
+                                                      (read.bufferImageHeight / f.block) * read.imageExtent.depth *
+                                                      read.imageSubresource.layerCount * f.bytes;
+                    total += (region_bytes + 15) / 16 * 16;
+                }
+                VkDeviceSize base = 0;
+                if (!total || !vk.copy_image_to_buffer || !vk.copy_buffer_to_image || !vk.copy_scratch ||
+                    !vk.copy_scratch(total, p.staged, base))
+                    return ReplayResult::invalid_copy;  // refused as before this path existed
+                for (std::size_t r = 0; r < p.staged_reads.size(); ++r) {
+                    p.staged_reads[r].bufferOffset += base + offsets[r];
+                    p.staged_writes[r].bufferOffset += base + offsets[r];
+                }
             }
             if (result == ReplayResult::success && !p.image_copies.empty() &&
                 (p.image_copies[0].srcSubresource.aspectMask != p.image_copies[0].dstSubresource.aspectMask ||
@@ -4088,6 +4606,103 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             // WriteBufferImmediate resolves by VA and may target a readback buffer in COPY_DEST.
             out.wrote_readback = true;
             out.readback_src_stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        } else if (const auto* mem_copy = std::get_if<CopyMemoryCmd>(&command)) {
+            if (!vk.copy_buffer || !vk.buffer_at) return unsupported_at(__LINE__);
+            if (!mem_copy->size || mem_copy->dst == mem_copy->src ||
+                mem_copy->dst > UINT64_MAX - mem_copy->size || mem_copy->src > UINT64_MAX - mem_copy->size) {
+                p.skip = true;
+            } else {
+                std::uint64_t done = 0;
+                VkDeviceSize total_bytes = 0;
+                while (done < mem_copy->size) {
+                    const std::uint64_t rem = mem_copy->size - done;
+                    std::uint64_t dst_room = rem;
+                    VkBuffer dst_buf = VK_NULL_HANDLE;
+                    VkDeviceSize dst_off = 0;
+                    std::uint64_t src_room = rem;
+                    VkBuffer src_buf = VK_NULL_HANDLE;
+                    VkDeviceSize src_off = 0;
+                    if (!vk.buffer_at(mem_copy->dst + done, dst_room, dst_buf, dst_off) || !dst_buf || !dst_room ||
+                        !vk.buffer_at(mem_copy->src + done, src_room, src_buf, src_off) || !src_buf || !src_room) {
+                        static std::atomic<unsigned> logged{0};
+                        if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+                            std::fprintf(stderr,
+                                         "[rt] replay: CopyMemoryToMemoryX skipped unresolved range at +%llu/%llu "
+                                         "(dst 0x%llx src 0x%llx)\n",
+                                         static_cast<unsigned long long>(done),
+                                         static_cast<unsigned long long>(mem_copy->size),
+                                         static_cast<unsigned long long>(mem_copy->dst),
+                                         static_cast<unsigned long long>(mem_copy->src));
+                        break;
+                    }
+                    const std::uint64_t n = std::min({rem, dst_room, src_room});
+                    if (n > UINT64_MAX - src_off || n > UINT64_MAX - dst_off) break;
+                    if (!(src_buf == dst_buf && src_off == dst_off)) {
+                        p.memory_copies.push_back({src_buf, dst_buf, VK_NULL_HANDLE, src_off, dst_off, 0, n});
+                        total_bytes += n;
+                    }
+                    done += n;
+                }
+                bool overlap = false;
+                for (std::size_t a = 0; a < p.memory_copies.size() && !overlap; ++a) {
+                    const auto& sa = p.memory_copies[a];
+                    for (std::size_t b = 0; b < p.memory_copies.size(); ++b) {
+                        const auto& sb = p.memory_copies[b];
+                        if (sa.src == sb.dst && sa.src_offset < sb.dst_offset + sb.size &&
+                            sb.dst_offset < sa.src_offset + sa.size) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                }
+                if (overlap) {
+                    VkBuffer scratch_buf = VK_NULL_HANDLE;
+                    VkDeviceSize scratch_base = 0;
+                    if (!vk.copy_scratch || !vk.copy_scratch(total_bytes, scratch_buf, scratch_base)) {
+                        static std::atomic<unsigned> overlap_logged{0};
+                        if (overlap_logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                            std::fprintf(stderr,
+                                         "[rt] replay: CopyMemoryToMemoryX skipped overlapping copy "
+                                         "(no scratch for %llu bytes)\n",
+                                         static_cast<unsigned long long>(total_bytes));
+                        p.memory_copies.clear();
+                        p.skip = true;
+                    } else {
+                        VkDeviceSize off = 0;
+                        for (auto& step : p.memory_copies) {
+                            step.scratch = scratch_buf;
+                            step.scratch_offset = scratch_base + off;
+                            off += step.size;
+                        }
+                    }
+                }
+                if (!p.memory_copies.empty() && predicated) {
+                    bool predicated_ok = !overlap && !(statistics_active && !statistics_helpers) &&
+                                         vk.prepare_predicated_copy && vk.emit_predicated_copy;
+                    if (predicated_ok) {
+                        std::vector<PredicatedCopyDispatch> chunk;
+                        for (const auto& step : p.memory_copies) {
+                            if (!vk.prepare_predicated_copy(step.src, step.dst, step.src_offset, step.dst_offset,
+                                                            step.size, chunk)) {
+                                predicated_ok = false;
+                                break;
+                            }
+                            p.predicated_copy.insert(p.predicated_copy.end(), chunk.begin(), chunk.end());
+                        }
+                        if (predicated_ok) p.memory_copies.clear();
+                        else p.predicated_copy.clear();
+                    }
+                    if (!predicated_ok) ++out.unpredicated_copies;
+                }
+                if (!p.predicated_copy.empty() || !p.memory_copies.empty()) {
+                    out.wrote_readback = true;
+                    out.readback_src_stages |= !p.predicated_copy.empty()
+                                                   ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                                   : (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+                } else {
+                    p.skip = true;
+                }
+            }
         } else if (const auto* atomic = std::get_if<AtomicCopyBuffer>(&command)) {
             if (!vk.copy_buffer) return unsupported_at(__LINE__);
             if (predicated) ++out.unpredicated_copies;  // a transfer command, like the copies
@@ -4272,6 +4887,9 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     return unsupported_at(__LINE__);
                 }
             }
+            if (ind->max_count &&
+                (ind->kind != IndirectKind::dispatch || !ind->pipeline || p.pipeline.writes_buffer))
+                out.wrote_buffer = true;
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
             p.khr_instances = 0;
             if (vk.xdxr_check) {
@@ -4396,22 +5014,27 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 continue;
             }
             if (pipeline->bindless_set && !vk.bind_descriptor_sets) return unsupported_at(__LINE__);
+            if (p.pipeline.writes_buffer) out.wrote_buffer = true;
         } else if (const auto draw = draw_command(command); draw.state) {
             if (out.draw_count == out.draws.size()) out.draws.emplace_back();
             auto& prepared_draw = out.draws[out.draw_count];
             prepared_draw.reset();
             p.draw = std::uint32_t(out.draw_count++);
             if (const auto r = detail::prepare_draw(*draw.state, draw.arguments, resolve, vk, prepared_draw,
-                                                    sample_positions);
+                                                    sample_positions, &view_cache);
                 r != ReplayResult::success) {
                 const bool strict = strict_replay();
                 if (r != ReplayResult::unresolved_resource || strict) return r;
                 prepared_draw.skipped = true;  // dropped at emit (see the dispatch branch above)
-            } else if (draw.state->indexed && !draw.state->mesh && draw.state->topology == topology_quad_list) {
-                // The index expansion is a helper dispatch: inside a statistics query it needs the segment pool.
-                if (statistics_active && !statistics_helpers && draw.state->count >= 4) return ReplayResult::unsupported;
-                if (const auto r = detail::prepare_quad_indices(*draw.state, vk, prepared_draw); r != ReplayResult::success)
-                    return r;
+            } else {
+                if (!prepared_draw.skipped && prepared_draw.graphics && prepared_draw.graphics->writes_buffer)
+                    out.wrote_buffer = true;
+                if (draw.state->indexed && !draw.state->mesh && draw.state->topology == topology_quad_list) {
+                    // The index expansion is a helper dispatch: inside a statistics query it needs the segment pool.
+                    if (statistics_active && !statistics_helpers && draw.state->count >= 4) return ReplayResult::unsupported;
+                    if (const auto r = detail::prepare_quad_indices(*draw.state, vk, prepared_draw); r != ReplayResult::success)
+                        return r;
+                }
             }
             // A stateful indirect draw takes the same clamp pass (vulkan_indirect_clamp.h) as a legacy ExecuteIndirect:
             // the arguments it reads are copied and bounded on the GPU before its rendering scope opens, and the draw
@@ -4457,6 +5080,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     return unsupported_at(__LINE__);
                 }
             }
+            p.draw_only = true;
         }
     }
     if (ordinary_active || binary_active) return ReplayResult::invalid_query;
@@ -4648,8 +5272,320 @@ inline void begin_statistics_segment(const PreparedList& list, std::uint32_t seg
 
 }  // namespace detail
 
+// Per-VkCommandBuffer Vulkan state shadow cache used across emit_commands() (and across multiple PreparedLists
+// recorded into one VkCommandBuffer by VulkanQueue::execute_now). Zero heap allocations; every helper pass that
+// touches Vulkan pipeline/descriptor/push-constant state calls invalidate_compute() so cached state never goes stale.
+struct ReplayStateCache {
+    static constexpr std::size_t kPushWords = sizeof(ShaderUserData) / sizeof(std::uint32_t);
+    static constexpr std::size_t kMaskedPushWords = kPushWords + 1;
+    static constexpr std::size_t kMaxVertexSlots = 32;
+    static_assert(sizeof(ShaderUserData) == kPushWords * sizeof(std::uint32_t));
+
+    enum class ViewportMode : std::uint8_t { none, fixed, with_count };
+
+    // Pipelines (independent per Vulkan bind point).
+    bool graphics_pipeline_valid = false;
+    VkPipeline graphics_pipeline = VK_NULL_HANDLE;
+    bool graphics_viewport_with_count = false;
+
+    bool compute_pipeline_valid = false;
+    VkPipeline compute_pipeline = VK_NULL_HANDLE;
+
+    // Bindless set 0 (independent per Vulkan bind point, keyed on exact layout + set handle).
+    bool graphics_desc_valid = false;
+    VkPipelineLayout graphics_desc_layout = VK_NULL_HANDLE;
+    VkDescriptorSet graphics_desc_set = VK_NULL_HANDLE;
+
+    bool compute_desc_valid = false;
+    VkPipelineLayout compute_desc_layout = VK_NULL_HANDLE;
+    VkDescriptorSet compute_desc_set = VK_NULL_HANDLE;
+
+    // Shared command-buffer push-constant bank: Vulkan push constants are shared across bind points and only stay
+    // defined across identical (layout, stageFlags) push ranges, so switching graphics <-> compute or layout forces
+    // a full 144-byte push while repeated pushes with the same (layout, stages) push only the dirty [lo, hi] words.
+    bool push_valid = false;
+    VkPipelineLayout push_layout = VK_NULL_HANDLE;
+    VkShaderStageFlags push_stages = 0;
+    std::size_t push_word_count = 0;
+    std::array<std::uint32_t, kMaskedPushWords> push_words{};
+
+    // Dynamic graphics state.
+    ViewportMode viewport_mode = ViewportMode::none;
+    std::uint32_t viewport_count = 0;
+    std::array<VkViewport, DrawViewports::max_count> viewports{};
+
+    ViewportMode scissor_mode = ViewportMode::none;
+    std::uint32_t scissor_count = 0;
+    std::array<VkRect2D, DrawViewports::max_count> scissors{};
+
+    bool topology_valid = false;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    bool primitive_restart_valid = false;
+    VkBool32 primitive_restart = VK_FALSE;
+
+    bool stencil_front_valid = false;
+    std::uint32_t stencil_front = 0;
+
+    bool stencil_back_valid = false;
+    std::uint32_t stencil_back = 0;
+
+    bool blend_valid = false;
+    std::array<float, 4> blend_constants{};
+
+    bool depth_bounds_valid = false;
+    float depth_bounds_lo = 0.0f;
+    float depth_bounds_hi = 1.0f;
+
+    // Vertex buffer bindings (up to 32 D3D12 IA slots).
+    std::uint32_t vertex_valid_mask = 0;
+    struct VertexSlot {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize stride = 0;
+    };
+    std::array<VertexSlot, kMaxVertexSlots> vertex_slots{};
+
+    // Index buffer binding (covers both vkCmdBindIndexBuffer and vkCmdBindIndexBuffer2KHR).
+    bool index_valid = false;
+    bool index_robust = false;
+    VkBuffer index_buffer = VK_NULL_HANDLE;
+    VkDeviceSize index_offset = 0;
+    VkDeviceSize index_size = 0;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+
+    // Called after any internal compute helper pass (occlusion/statistics resolve, depth24, quad index expansion,
+    // predicate capture, predicated copy, indirect clamp, counted dispatch, XDXR build/copy/postbuild).
+    // Compute helpers only touch compute pipeline/descriptors and the shared push-constant bank; graphics pipeline,
+    // graphics descriptors, vertex/index buffers, and dynamic graphics state persist across compute dispatches.
+    void invalidate_compute() noexcept {
+        compute_pipeline_valid = false;
+        compute_desc_valid = false;
+        push_valid = false;
+    }
+
+    void reset() noexcept { *this = ReplayStateCache{}; }
+
+    void bind_graphics_pipeline(VkCommandBuffer cb, const ReplayFunctions& vk, VkPipeline pipeline,
+                                const GraphicsPipeline& graphics, bool is_mesh) {
+        if (graphics_pipeline_valid && graphics_pipeline == pipeline) return;
+        vk.bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        // Per Vulkan spec, binding a pipeline disturbs any dynamic state it does not declare dynamically.
+        if (graphics_pipeline_valid && graphics.viewport_with_count != graphics_viewport_with_count) {
+            viewport_mode = ViewportMode::none;
+            scissor_mode = ViewportMode::none;
+        }
+        if (is_mesh) {
+            topology_valid = false;
+            primitive_restart_valid = false;
+            vertex_valid_mask = 0;
+        } else if (!graphics.vertex_slots) {
+            vertex_valid_mask = 0;
+        }
+        if (!graphics.depth_bounds) depth_bounds_valid = false;
+        graphics_pipeline_valid = true;
+        graphics_pipeline = pipeline;
+        graphics_viewport_with_count = graphics.viewport_with_count;
+    }
+
+    void bind_compute_pipeline(VkCommandBuffer cb, const ReplayFunctions& vk, VkPipeline pipeline) {
+        if (compute_pipeline_valid && compute_pipeline == pipeline) return;
+        vk.bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        compute_pipeline_valid = true;
+        compute_pipeline = pipeline;
+    }
+
+    void bind_graphics_set0(VkCommandBuffer cb, const ReplayFunctions& vk, VkPipelineLayout layout,
+                            VkDescriptorSet set0) {
+        if (graphics_desc_valid && graphics_desc_layout == layout && graphics_desc_set == set0) return;
+        vk.bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set0, 0, nullptr);
+        graphics_desc_valid = true;
+        graphics_desc_layout = layout;
+        graphics_desc_set = set0;
+    }
+
+    void bind_compute_set0(VkCommandBuffer cb, const ReplayFunctions& vk, VkPipelineLayout layout,
+                           VkDescriptorSet set0) {
+        if (compute_desc_valid && compute_desc_layout == layout && compute_desc_set == set0) return;
+        vk.bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set0, 0, nullptr);
+        compute_desc_valid = true;
+        compute_desc_layout = layout;
+        compute_desc_set = set0;
+    }
+
+    void push_user_data(VkCommandBuffer cb, const ReplayFunctions& vk, VkPipelineLayout layout,
+                        VkShaderStageFlags stages, const std::array<std::uint32_t, 32>& user_data,
+                        std::uint64_t heap_base, std::uint64_t code_base,
+                        std::optional<std::uint32_t> pixel_mask = std::nullopt) {
+        alignas(std::uint64_t) std::uint32_t next[kMaskedPushWords];
+        std::memcpy(next, user_data.data(), 32 * sizeof(std::uint32_t));
+        std::memcpy(next + 32, &heap_base, sizeof(std::uint64_t));
+        std::memcpy(next + 34, &code_base, sizeof(std::uint64_t));
+        const std::size_t word_count = pixel_mask ? kMaskedPushWords : kPushWords;
+        if (pixel_mask) next[36] = *pixel_mask;
+        const std::uint32_t byte_count = static_cast<std::uint32_t>(word_count * sizeof(std::uint32_t));
+        if (!push_valid || push_layout != layout || push_stages != stages || push_word_count != word_count) {
+            vk.push_constants(cb, layout, stages, 0, byte_count, next);
+            std::memcpy(push_words.data(), next, byte_count);
+            push_layout = layout;
+            push_stages = stages;
+            push_word_count = word_count;
+            push_valid = true;
+            // Per Vulkan spec §14.2.2, vkCmdPushConstants with an incompatible layout disturbs bound
+            // descriptor sets on the matching bind point (e.g. switching between 144B plain layout and
+            // 148B masked_layout on graphics without disturbing the independent compute bind point).
+            if (stages == VK_SHADER_STAGE_COMPUTE_BIT) {
+                if (compute_desc_valid && compute_desc_layout != layout) compute_desc_valid = false;
+            } else {
+                if (graphics_desc_valid && graphics_desc_layout != layout) graphics_desc_valid = false;
+            }
+            return;
+        }
+        std::size_t lo = 0;
+        while (lo < word_count && next[lo] == push_words[lo]) ++lo;
+        if (lo == word_count) return;  // completely unchanged
+        std::size_t hi = word_count - 1;
+        while (hi > lo && next[hi] == push_words[hi]) --hi;
+        const std::uint32_t count = static_cast<std::uint32_t>(hi - lo + 1);
+        vk.push_constants(cb, layout, stages, static_cast<std::uint32_t>(lo * sizeof(std::uint32_t)),
+                          count * static_cast<std::uint32_t>(sizeof(std::uint32_t)), next + lo);
+        std::memcpy(push_words.data() + lo, next + lo, count * sizeof(std::uint32_t));
+    }
+
+    void set_viewport_fixed(VkCommandBuffer cb, const ReplayFunctions& vk, const VkViewport& vp) {
+        if (viewport_mode == ViewportMode::fixed && viewport_count == 1 &&
+            std::memcmp(&viewports[0], &vp, sizeof(VkViewport)) == 0)
+            return;
+        vk.set_viewport(cb, 0, 1, &vp);
+        viewport_mode = ViewportMode::fixed;
+        viewport_count = 1;
+        viewports[0] = vp;
+    }
+
+    void set_scissor_fixed(VkCommandBuffer cb, const ReplayFunctions& vk, const VkRect2D& sc) {
+        if (scissor_mode == ViewportMode::fixed && scissor_count == 1 &&
+            std::memcmp(&scissors[0], &sc, sizeof(VkRect2D)) == 0)
+            return;
+        vk.set_scissor(cb, 0, 1, &sc);
+        scissor_mode = ViewportMode::fixed;
+        scissor_count = 1;
+        scissors[0] = sc;
+    }
+
+    void set_viewports_with_count(VkCommandBuffer cb, const ReplayFunctions& vk, std::uint32_t count,
+                                  const VkViewport* vps) {
+        if (viewport_mode == ViewportMode::with_count && viewport_count == count &&
+            std::memcmp(viewports.data(), vps, count * sizeof(VkViewport)) == 0)
+            return;
+        vk.set_viewport_with_count(cb, count, vps);
+        viewport_mode = ViewportMode::with_count;
+        viewport_count = count;
+        std::memcpy(viewports.data(), vps, count * sizeof(VkViewport));
+    }
+
+    void set_scissors_with_count(VkCommandBuffer cb, const ReplayFunctions& vk, std::uint32_t count,
+                                 const VkRect2D* scs) {
+        if (scissor_mode == ViewportMode::with_count && scissor_count == count &&
+            std::memcmp(scissors.data(), scs, count * sizeof(VkRect2D)) == 0)
+            return;
+        vk.set_scissor_with_count(cb, count, scs);
+        scissor_mode = ViewportMode::with_count;
+        scissor_count = count;
+        std::memcpy(scissors.data(), scs, count * sizeof(VkRect2D));
+    }
+
+    void set_primitive_topology(VkCommandBuffer cb, const ReplayFunctions& vk, VkPrimitiveTopology value) {
+        if (topology_valid && topology == value) return;
+        vk.set_primitive_topology(cb, value);
+        topology_valid = true;
+        topology = value;
+    }
+
+    void set_primitive_restart(VkCommandBuffer cb, const ReplayFunctions& vk, VkBool32 value) {
+        if (primitive_restart_valid && primitive_restart == value) return;
+        vk.set_primitive_restart_enable(cb, value);
+        primitive_restart_valid = true;
+        primitive_restart = value;
+    }
+
+    void set_stencil_reference(VkCommandBuffer cb, const ReplayFunctions& vk, std::uint32_t front, std::uint32_t back) {
+        if (!stencil_front_valid || stencil_front != front) {
+            vk.set_stencil_reference(cb, VK_STENCIL_FACE_FRONT_BIT, front);
+            stencil_front_valid = true;
+            stencil_front = front;
+        }
+        if (!stencil_back_valid || stencil_back != back) {
+            vk.set_stencil_reference(cb, VK_STENCIL_FACE_BACK_BIT, back);
+            stencil_back_valid = true;
+            stencil_back = back;
+        }
+    }
+
+    void set_blend_constants(VkCommandBuffer cb, const ReplayFunctions& vk, const std::array<float, 4>& blend) {
+        if (blend_valid && std::memcmp(blend_constants.data(), blend.data(), sizeof(blend_constants)) == 0) return;
+        vk.set_blend_constants(cb, blend.data());
+        blend_valid = true;
+        blend_constants = blend;
+    }
+
+    void set_depth_bounds(VkCommandBuffer cb, const ReplayFunctions& vk, float lo, float hi) {
+        if (depth_bounds_valid && std::memcmp(&depth_bounds_lo, &lo, sizeof(float)) == 0 &&
+            std::memcmp(&depth_bounds_hi, &hi, sizeof(float)) == 0)
+            return;
+        vk.set_depth_bounds(cb, lo, hi);
+        depth_bounds_valid = true;
+        depth_bounds_lo = lo;
+        depth_bounds_hi = hi;
+    }
+
+    void bind_vertex_buffer(VkCommandBuffer cb, const ReplayFunctions& vk, std::uint32_t slot, VkBuffer buffer,
+                            VkDeviceSize offset, VkDeviceSize size, VkDeviceSize stride) {
+        if (slot < kMaxVertexSlots) {
+            const std::uint32_t bit = 1u << slot;
+            const VertexSlot& cur = vertex_slots[slot];
+            if ((vertex_valid_mask & bit) && cur.buffer == buffer && cur.offset == offset && cur.size == size &&
+                cur.stride == stride)
+                return;
+            vk.bind_vertex_buffers2(cb, slot, 1, &buffer, &offset, &size, &stride);
+            vertex_valid_mask |= bit;
+            vertex_slots[slot] = {buffer, offset, size, stride};
+            return;
+        }
+        vk.bind_vertex_buffers2(cb, slot, 1, &buffer, &offset, &size, &stride);
+    }
+
+    void bind_index_buffer(VkCommandBuffer cb, const ReplayFunctions& vk, VkBuffer buffer, VkDeviceSize offset,
+                           VkIndexType type) {
+        if (index_valid && !index_robust && index_buffer == buffer && index_offset == offset && index_type == type)
+            return;
+        vk.bind_index_buffer(cb, buffer, offset, type);
+        index_valid = true;
+        index_robust = false;
+        index_buffer = buffer;
+        index_offset = offset;
+        index_size = 0;
+        index_type = type;
+    }
+
+    void bind_robust_index_buffer(VkCommandBuffer cb, const ReplayFunctions& vk, VkBuffer buffer, VkDeviceSize offset,
+                                  VkDeviceSize size, VkIndexType type) {
+        if (index_valid && index_robust && index_buffer == buffer && index_offset == offset && index_size == size &&
+            index_type == type)
+            return;
+        vk.bind_robust_index_view(cb, buffer, offset, size, type);
+        index_valid = true;
+        index_robust = true;
+        index_buffer = buffer;
+        index_offset = offset;
+        index_size = size;
+        index_type = type;
+    }
+};
+
 inline void emit_query(const PreparedList& list, const detail::PreparedQuery& query, VkCommandBuffer cb,
-                       const ReplayFunctions& vk, const VkConditionalRenderingBeginInfoEXT& predicate) {
+                       const ReplayFunctions& vk, const VkConditionalRenderingBeginInfoEXT& predicate,
+                       ReplayStateCache* state_cache = nullptr) {
     constexpr auto none = detail::PreparedQuery::no_segment;
     if (query.end_segment != none || query.begin_segment != none) {
         if (query.end_segment != none) vk.end_query(cb, list.segment_pool, list.segment_base + query.end_segment);
@@ -4723,11 +5659,14 @@ inline void emit_query(const PreparedList& list, const detail::PreparedQuery& qu
             } else if (run.sum && resolve.type == d3d12_query::pipeline_statistics) {
                 vk.sum_statistics(cb, run.pool, run.mesh_pool, run.primitives_pool, run.mesh, run.first, run.count,
                                   dst, run.offset);
+                if (state_cache) state_cache->invalidate_compute();
             } else if (run.sum && binary) {
                 vk.sum_binary_occlusion(cb, run.pool, run.first, run.count, dst, run.offset);
+                if (state_cache) state_cache->invalidate_compute();
             } else if (run.sum || binary) {
                 const auto& resolve_occlusion = run.sum ? vk.sum_occlusion : vk.resolve_binary_occlusion;
                 resolve_occlusion(cb, run.pool, run.first, run.count, dst, run.offset);
+                if (state_cache) state_cache->invalidate_compute();
             } else {
                 vk.copy_query_pool_results(cb, run.pool, run.first, run.count, dst, run.offset, size,
                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
@@ -4744,13 +5683,25 @@ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& 
     open_labels = 0;
 }
 
+// Reusable scratch vectors for emit_commands(), hoisted onto VulkanQueue so steady-state submissions avoid per-list
+// heap allocations for multi-piece image barriers, depth24 copy regions, and acceleration-structure build arrays.
+struct EmitScratch {
+    std::vector<VkImageMemoryBarrier2> many_barriers;
+    std::vector<VkBufferImageCopy> converted_copies;
+    std::vector<VkAccelerationStructureGeometryKHR> as_geoms;
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> as_ranges;
+};
+
 // Writes a prepared list. With a tracker, barriers start from the tracked layouts and update them.
 // `open_labels` counts the debug labels begun and not yet ended in this command buffer: an EndEvent with none open
 // is dropped (Vulkan requires a matching begin), and the caller ends what is still open before it ends the buffer
 // (close_labels). Without it, the list's own events are balanced at its end.
 template<bool Checkpoints>
 inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_buffer, const ReplayFunctions& vk,
-                          LayoutTracker* tracker, std::uint32_t* open_labels, const CheckpointRecorder* checkpoints) {
+                          LayoutTracker* tracker, std::uint32_t* open_labels, const CheckpointRecorder* checkpoints,
+                          ReplayStateCache* state_cache = nullptr, EmitScratch* emit_scratch = nullptr) {
+    ReplayStateCache own_state;
+    ReplayStateCache& cache = state_cache ? *state_cache : own_state;
     const SamplePositions* active_samples = nullptr;
     std::uint32_t own_labels = 0;
     std::uint32_t& labels = open_labels ? *open_labels : own_labels;
@@ -4761,11 +5712,19 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
     const bool predicates = vk.begin_conditional_rendering != nullptr;
     VkConditionalRenderingBeginInfoEXT predicate{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT};
     std::size_t next_query = 0;
+    // Reusable scratch vectors hoisted out of the command loop (and onto VulkanQueue when `emit_scratch` is given).
+    EmitScratch own_scratch;
+    EmitScratch& scratch = emit_scratch ? *emit_scratch : own_scratch;
+    auto& many_barriers = scratch.many_barriers;
+    auto& converted_copies = scratch.converted_copies;
+    auto& as_geoms = scratch.as_geoms;
+    auto& as_ranges = scratch.as_ranges;
     // A dispatch honours conditional rendering and a copy does not (the layer runs copies unpredicated), so the
     // conversion around a copy must run whatever the predicate says: end it for the dispatch and begin it again.
     const auto run_depth24 = [&](const Depth24Job& job) {
         if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
         vk.depth24_run(command_buffer, job);
+        cache.invalidate_compute();
         if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
     };
     const auto finish_depth_uav_barrier = [&](const detail::Prepared& p, VkImageLayout layout,
@@ -4780,15 +5739,109 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
         }
     };
 
+    detail::RenderingScope scope{};
+    gpu_profile::Kind scope_profile_kind = gpu_profile::Kind::graphics;
+    std::uintptr_t scope_profile_id = 0;
+    const auto end_scope = [&] {
+        if (!scope.active) return;
+        vk.end_rendering(command_buffer);
+        scope.active = false;
+    };
+
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
         const auto raster = draw_command(command);
+        bool reuse_scope = false;
+        std::array<VkImageLayout, detail::max_render_targets> color_layouts{};
+        detail::DepthAttachmentState depth_state{};
+        if (raster.state) {
+            const detail::PreparedDraw& d = prepared.draws[p.draw];
+            const bool has_stats_split = p.statistics_end != detail::PreparedQuery::no_segment ||
+                                         p.statistics_begin != detail::PreparedQuery::no_segment;
+            const bool has_quad_expand = !p.indirect_clamp.buffer && !p.counted_dispatch.indirect &&
+                                         d.quad_indices.buffer != VK_NULL_HANDLE;
+            if (!d.skipped) {
+                for (std::size_t slot = 0; slot < d.colors.size(); ++slot)
+                    if (d.colors[slot].id)
+                        color_layouts[slot] =
+                            image_layout(d.colors[slot].binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                if (d.depth.id)
+                    depth_state = detail::depth_attachment_state(d.depth, *d.graphics, separate);
+                const bool has_indirect_clamp = p.indirect_clamp.buffer != VK_NULL_HANDLE;
+                const bool has_glc_barrier = d.pipeline && d.graphics->reads_glc_buffer && vk.pipeline_barrier;
+                const bool profile_split =
+                    vk.gpu_profile &&
+                    ((raster.state->mesh ? gpu_profile::Kind::mesh : gpu_profile::Kind::graphics) !=
+                         scope_profile_kind ||
+                     raster.state->pipeline != scope_profile_id);
+                if (scope.active && !has_stats_split && !has_quad_expand && !has_indirect_clamp &&
+                    !has_glc_barrier && !profile_split &&
+                    scope.matches(d, color_layouts, depth_state)) {
+                    reuse_scope = true;
+                } else {
+                    end_scope();
+                }
+            } else if (has_stats_split || has_quad_expand) {
+                end_scope();
+            }
+        } else {
+            const bool noop_debug_marker =
+                !vk.gpu_profile && std::holds_alternative<DebugMarker>(command) &&
+                (!vk.insert_label || !vk.begin_label || !vk.end_label);
+            if (!noop_debug_marker) end_scope();
+        }
+        // LEONIDA_GPU_PROFILE=1: before anything of the command is recorded, so that the helper passes of a draw or
+        // dispatch (index expansion, indirect clamp, counted dispatch) count for it. A command that records no draw
+        // or dispatch here (dropped, skipped, still compiling) neither starts nor ends a run.
+        if (vk.gpu_profile) {
+            auto& profile = *vk.gpu_profile;
+            if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+                if (p.pipeline.pipeline) profile.work(command_buffer, gpu_profile::Kind::compute, dispatch->pipeline);
+            } else if (const auto* indirect = std::get_if<ExecuteIndirect>(&command)) {
+                if (indirect->kind == IndirectKind::dispatch) {
+                    if (!indirect->pipeline || p.pipeline.pipeline || !(p.pipeline.async_build || p.pipeline.skipped))
+                        profile.work(command_buffer, gpu_profile::Kind::compute, indirect->pipeline);
+                } else if (vk.external_graphics_scope) {
+                    profile.work(command_buffer, gpu_profile::Kind::graphics, 0);  // the caller's pipeline
+                }
+            } else if (raster.state) {
+                if (!prepared.draws[p.draw].skipped)
+                    profile.work(command_buffer,
+                                 raster.state->mesh ? gpu_profile::Kind::mesh : gpu_profile::Kind::graphics,
+                                 raster.state->pipeline);
+            } else {
+                profile.other(command_buffer);
+            }
+        }
+        // LEONIDA_DEVICE_MARKERS=1 (vulkan_device_markers.h): a draw's started marker, before its helper passes (index
+        // expansion, indirect clamp) and its rendering scope, so a hang in them is the draw's too; its finished marker
+        // follows the scope (drawn below). Nothing without the markers.
+        if constexpr (Checkpoints) {
+            if (raster.state && !prepared.draws[p.draw].skipped && checkpoints->submission.markers) {
+                const Draw& s = *raster.state;
+                const detail::PreparedDraw& pd = prepared.draws[p.draw];
+                unsigned flags = (s.indexed ? marked_draw::indexed : 0u) | (s.mesh ? marked_draw::mesh : 0u) |
+                                 (!s.mesh && s.topology == topology_quad_list ? marked_draw::quads : 0u);
+                std::array<std::uint32_t, 3> counts{s.count, s.instances, s.first};
+                if (raster.arguments) {
+                    flags |= marked_draw::indirect | (raster.arguments->count_buffer ? marked_draw::counted : 0u);
+                    counts = {raster.arguments->max_count, raster.arguments->stride, 0};
+                }
+                std::array<VkImageView, detail::max_render_targets> views{};
+                const std::size_t slots = std::min(pd.colors.size(), views.size());
+                for (std::size_t slot = 0; slot < slots; ++slot)
+                    views[slot] = pd.colors[slot].id ? pd.colors[slot].view : VK_NULL_HANDLE;
+                checkpoints->draw(command_buffer, i, s.pipeline, static_cast<std::uint8_t>(flags), counts,
+                                  MarkedTargets::of(std::span<const VkImageView>(views.data(), slots),
+                                                    pd.depth.id ? pd.depth.view : VK_NULL_HANDLE, pd.area));
+            }
+        }
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             if constexpr (Checkpoints)
                 if (std::holds_alternative<ResolveQueries>(command))
                     checkpoints->record(command_buffer, i, CheckpointKind::resolve);
-            emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
+            emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate, &cache);
             continue;
         }
         // Helpers run outside the per-command rendering scopes; both segment endpoints stay outside too.
@@ -4805,9 +5858,355 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
         if (!p.indirect_clamp.buffer && !p.counted_dispatch.indirect &&
             (raster.state || std::holds_alternative<ExecuteIndirect>(command))) {
             end_statistics();
-            if (raster.state && prepared.draws[p.draw].quad_indices.buffer)
+            if (raster.state && prepared.draws[p.draw].quad_indices.buffer) {
                 vk.emit_quad_indices(command_buffer, prepared.draws[p.draw].quad_indices);
+                cache.invalidate_compute();
+            }
             begin_statistics();
+        }
+        if (raster.state) {
+            const Draw* draw = raster.state;
+            const detail::PreparedDraw& d = prepared.draws[p.draw];
+            if (d.skipped) continue;  // could not be resolved in prepare: dropped
+            // The clamp pass for a stateful indirect draw (vulkan_indirect_clamp.h) runs before vkCmdBeginRendering,
+            // because its copy and transfer barrier are not allowed inside a dynamic-rendering scope. It is a helper
+            // dispatch, so a pipeline-statistics query must not count it, and it runs even under a false predicate.
+            if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
+                end_statistics();
+                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                cache.invalidate_compute();
+                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                begin_statistics();
+            }
+            if constexpr (Checkpoints)
+                checkpoints->record(command_buffer, i, CheckpointKind::draw,
+                                    d.pipeline, draw->pipeline);
+            const GraphicsPipeline& graphics = *d.graphics;
+            if (!reuse_scope) {
+                constexpr VkAccessFlags color_access =
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                constexpr VkAccessFlags depth_rw_access =
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                // A read-only DSV plane may also be sampled concurrently through bindless set 0 in graphics shaders.
+                constexpr VkAccessFlags depth_ro_access =
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+                constexpr VkPipelineStageFlags depth_stages =
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                constexpr VkPipelineStageFlags depth_ro_stages = depth_stages | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+                const VkAttachmentStoreOp ro_store =
+                    vk.store_op_none ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+                VkAccessFlags pending_src_access = 0;
+                VkAccessFlags pending_dst_access = 0;
+                VkPipelineStageFlags pending_src_stages = 0;
+                VkPipelineStageFlags pending_dst_stages = 0;
+                std::array<VkRenderingAttachmentInfo, detail::max_render_targets> colors;
+                for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
+                    colors[slot] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                    const auto& a = d.colors[slot];
+                    if (!a.id) continue;  // an unbound slot: no image view, writes are dropped
+                    const VkImageLayout layout = color_layouts[slot];
+                    detail::to_attachment(vk, command_buffer, a, layout, color_access,
+                                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate,
+                                          pending_src_access, pending_dst_access, pending_src_stages,
+                                          pending_dst_stages, active_samples);
+                    colors[slot].imageView = a.view;
+                    colors[slot].imageLayout = layout;
+                    colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
+                VkRenderingAttachmentInfo depth_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                VkRenderingAttachmentInfo stencil_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                if (depth_state.aspects) {
+                    const bool has_d = (depth_state.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+                    const bool has_s = (depth_state.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                    if (!separate && two_planes(d.depth.binding)) {
+                        const VkImageLayout layout = has_d ? depth_state.depth_layout : depth_state.stencil_layout;
+                        const bool any_rw =
+                            (has_d && !depth_state.read_only_depth) || (has_s && !depth_state.read_only_stencil);
+                        const bool any_ro =
+                            (has_d && depth_state.read_only_depth) || (has_s && depth_state.read_only_stencil);
+                        const VkAccessFlags access =
+                            (any_rw ? depth_rw_access : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT) |
+                            (any_ro ? VK_ACCESS_SHADER_READ_BIT : 0u);
+                        detail::to_attachment(vk, command_buffer, d.depth, d.depth.range, layout, access, depth_stages,
+                                              any_ro ? depth_ro_stages : depth_stages, tracker, false,
+                                              pending_src_access, pending_dst_access, pending_src_stages,
+                                              pending_dst_stages, active_samples);
+                    } else if (has_d && has_s && depth_state.depth_layout == depth_state.stencil_layout &&
+                               depth_state.read_only_depth == depth_state.read_only_stencil) {
+                        detail::to_attachment(vk, command_buffer, d.depth, d.depth.range, depth_state.depth_layout,
+                                              depth_state.read_only_depth ? depth_ro_access : depth_rw_access,
+                                              depth_stages,
+                                              depth_state.read_only_depth ? depth_ro_stages : depth_stages, tracker,
+                                              separate, pending_src_access, pending_dst_access, pending_src_stages,
+                                              pending_dst_stages, active_samples);
+                    } else {
+                        if (has_d) {
+                            VkImageSubresourceRange r = d.depth.range;
+                            r.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                            detail::to_attachment(vk, command_buffer, d.depth, r, depth_state.depth_layout,
+                                                  depth_state.read_only_depth ? depth_ro_access : depth_rw_access,
+                                                  depth_stages,
+                                                  depth_state.read_only_depth ? depth_ro_stages : depth_stages, tracker,
+                                                  separate, pending_src_access, pending_dst_access, pending_src_stages,
+                                                  pending_dst_stages, active_samples);
+                        }
+                        if (has_s) {
+                            VkImageSubresourceRange r = d.depth.range;
+                            r.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+                            detail::to_attachment(vk, command_buffer, d.depth, r, depth_state.stencil_layout,
+                                                  depth_state.read_only_stencil ? depth_ro_access : depth_rw_access,
+                                                  depth_stages,
+                                                  depth_state.read_only_stencil ? depth_ro_stages : depth_stages,
+                                                  tracker, separate, pending_src_access, pending_dst_access,
+                                                  pending_src_stages, pending_dst_stages, active_samples);
+                        }
+                    }
+                    if (has_d) {
+                        depth_att.imageView = d.depth.view;
+                        depth_att.imageLayout = depth_state.depth_layout;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        depth_att.storeOp =
+                            depth_state.read_only_depth ? ro_store : VK_ATTACHMENT_STORE_OP_STORE;
+                    }
+                    if (has_s) {
+                        stencil_att.imageView = d.depth.view;
+                        stencil_att.imageLayout = depth_state.stencil_layout;
+                        stencil_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        stencil_att.storeOp =
+                            depth_state.read_only_stencil ? ro_store : VK_ATTACHMENT_STORE_OP_STORE;
+                    }
+                }
+                if (pending_dst_stages) {
+                    detail::memory_barrier(vk, command_buffer, pending_src_access, pending_src_stages,
+                                           pending_dst_access, pending_dst_stages);
+                }
+                VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                rendering.renderArea = {{0, 0}, d.area};
+                rendering.layerCount = d.layers;  // array views: SV_RenderTargetArrayIndex picks the layer
+                rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
+                rendering.pColorAttachments = colors.data();
+                if (d.pipeline && graphics.reads_glc_buffer && vk.pipeline_barrier) {
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, shader_stages,
+                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+                }
+                if (depth_state.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) rendering.pDepthAttachment = &depth_att;
+                if (depth_state.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.pStencilAttachment = &stencil_att;
+                vk.begin_rendering(command_buffer, &rendering);
+
+                scope.active = true;
+                scope.color_count = std::uint32_t(d.colors.size());
+                for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
+                    const auto& a = d.colors[slot];
+                    scope.colors[slot] =
+                        a.id ? detail::RenderingScope::AttachmentKey{a.id, a.view, a.range, color_layouts[slot]}
+                             : detail::RenderingScope::AttachmentKey{};
+                }
+                scope.depth =
+                    depth_state.aspects
+                        ? detail::RenderingScope::AttachmentKey{d.depth.id, d.depth.view, d.depth.range,
+                                                                depth_state.depth_layout}
+                        : detail::RenderingScope::AttachmentKey{};
+                scope.depth_aspects = depth_state.aspects;
+                scope.stencil_layout = depth_state.stencil_layout;
+                scope.read_only_depth = depth_state.read_only_depth;
+                scope.read_only_stencil = depth_state.read_only_stencil;
+                scope.area = d.area;
+                scope.layers = d.layers;
+                if (vk.gpu_profile) {
+                    scope_profile_kind = draw->mesh ? gpu_profile::Kind::mesh : gpu_profile::Kind::graphics;
+                    scope_profile_id = draw->pipeline;
+                }
+            }
+            if (d.pipeline && graphics.writes_buffer && vk.on_buffer_write)
+                vk.on_buffer_write(vk.on_buffer_write_context);
+
+            const VkPipelineLayout draw_layout =
+                d.sample_masked && graphics.masked_layout ? graphics.masked_layout : graphics.layout;
+            cache.bind_graphics_pipeline(command_buffer, vk, d.pipeline, graphics, draw->mesh);
+            if (graphics.bindless_set) {
+                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                cache.bind_graphics_set0(command_buffer, vk, draw_layout, set0);
+            }
+            cache.push_user_data(command_buffer, vk, draw_layout, graphics.push_stages, draw->user_data,
+                                 vk.heap_base, graphics.code_base,
+                                 d.sample_masked ? std::optional<std::uint32_t>(draw->pixel_mask & 0x0Fu)
+                                                 : std::nullopt);
+            // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
+            // image upright, and winding as D3D12 sees it.
+            if (graphics.viewport_with_count) {
+                std::array<VkViewport, DrawViewports::max_count> vps;
+                std::array<VkRect2D, DrawViewports::max_count> scs;
+                const std::uint32_t vp_n = draw->viewports ? draw->viewports->viewport_count : 1u;
+                const std::uint32_t sc_n = draw->viewports ? draw->viewports->scissor_count : 1u;
+                const std::uint32_t count =
+                    std::clamp((std::max)(vp_n, sc_n), 1u, DrawViewports::max_count);
+                for (std::uint32_t k = 0; k < count; ++k) {
+                    const Viewport v = (draw->viewports && k < vp_n) ? draw->viewports->viewports[k]
+                                                                     : (k == 0 ? draw->viewport : Viewport{});
+                    const bool valid_vp = (k < vp_n) && (v.width > 0.0f) && (v.height > 0.0f);
+                    if (valid_vp) {
+                        vps[k] = {v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
+                    } else {
+                        // Vulkan forbids width/height == 0; pair a 1x1 dummy viewport with an empty scissor so nothing
+                        // rasterizes into an unbound/empty D3D12 viewport slot.
+                        vps[k] = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+                    }
+                    if (valid_vp && k < sc_n) {
+                        const Rect s = draw->viewports ? draw->viewports->scissors[k] : draw->scissor;
+                        const std::int32_t left = (std::max)(0, s.left);
+                        const std::int32_t top = (std::max)(0, s.top);
+                        scs[k] = {{left, top},
+                                  {std::uint32_t((std::max)(0, s.right - left)),
+                                   std::uint32_t((std::max)(0, s.bottom - top))}};
+                    } else {
+                        scs[k] = {{0, 0}, {0, 0}};
+                    }
+                }
+                cache.set_viewports_with_count(command_buffer, vk, count, vps.data());
+                cache.set_scissors_with_count(command_buffer, vk, count, scs.data());
+            } else {
+                const Viewport& v = draw->viewport;
+                const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
+                cache.set_viewport_fixed(command_buffer, vk, viewport);
+                const Rect& s = draw->scissor;
+                const std::int32_t left = (std::max)(0, s.left);
+                const std::int32_t top = (std::max)(0, s.top);
+                const VkRect2D scissor{{left, top},
+                                       {std::uint32_t((std::max)(0, s.right - left)),
+                                        std::uint32_t((std::max)(0, s.bottom - top))}};
+                cache.set_scissor_fixed(command_buffer, vk, scissor);
+            }
+            // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
+            // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
+            if (!draw->mesh) {
+                const VkPrimitiveTopology topology = draw->topology == topology_quad_list && !draw->indexed
+                    ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : detail::vulkan_topology(draw->topology);
+                cache.set_primitive_topology(command_buffer, vk, topology);
+                const bool restart = draw->indexed && detail::strip_topology(topology) &&
+                                     ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
+                                      (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
+                cache.set_primitive_restart(command_buffer, vk, restart ? VK_TRUE : VK_FALSE);
+            }
+            if (active_samples) {
+                detail::VulkanSampleLocations locations;
+                vk.set_sample_locations(command_buffer, locations.set(active_samples->samples, active_samples));
+            }
+            cache.set_stencil_reference(command_buffer, vk, draw->stencil_front, draw->stencil_back);
+            cache.set_blend_constants(command_buffer, vk, draw->blend_factor);
+            if (graphics.depth_bounds) {
+                // Vulkan takes bounds in [0, 1] only (without VK_EXT_depth_range_unrestricted), as D3D12 does.
+                const float lo = std::clamp(draw->depth_bounds[0], 0.0f, 1.0f);
+                const float hi = std::clamp(draw->depth_bounds[1], 0.0f, 1.0f);
+                cache.set_depth_bounds(command_buffer, vk, lo, hi);
+            }
+            for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
+                if (!d.vertex_buffers[slot]) continue;
+                cache.bind_vertex_buffer(command_buffer, vk, slot, d.vertex_buffers[slot], d.vertex_offsets[slot],
+                                         d.vertex_sizes[slot], d.vertex_strides[slot]);
+            }
+            if (raster.arguments) {
+                indirect_stats::note(indirect_stats::Event::emitted);
+                const auto& arg = *raster.arguments;
+                if (draw->indexed) {
+                    // Bind only complete indices in the captured D3D12 view, never any trailing storage.
+                    const VkDeviceSize width = d.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+                    const VkDeviceSize bytes = draw->index.size - draw->index.size % width;
+                    cache.bind_robust_index_buffer(command_buffer, vk, d.index_buffer, d.index_offset, bytes,
+                                                   d.index_type);
+                }
+                // What the draw reads: the clamp pass's scratch (and its clamped count) when it ran, else the
+                // application's own buffer. Its records and stride are the clamp's then, not the signature's.
+                const bool clamped = p.indirect_clamp.buffer != VK_NULL_HANDLE;
+                const VkBuffer arguments_buffer = clamped ? p.indirect_clamp.buffer : d.indirect_buffer;
+                const VkDeviceSize arguments_offset = clamped ? p.indirect_clamp.offset : d.indirect_offset;
+                const VkBuffer count_buffer = clamped ? p.indirect_clamp.count_buffer : d.indirect_count_buffer;
+                const VkDeviceSize count_offset = clamped ? p.indirect_clamp.count_offset : d.indirect_count_offset;
+                const std::uint32_t records = clamped ? p.indirect_clamp.records : arg.max_count;
+                const std::uint32_t stride = clamped ? p.indirect_clamp.stride : arg.stride;
+                if (draw->mesh) {
+                    if (arg.count_buffer)
+                        vk.draw_mesh_tasks_indirect_count(command_buffer, arguments_buffer, arguments_offset, count_buffer,
+                                                          count_offset, records, stride);
+                    else
+                        vk.draw_mesh_tasks_indirect(command_buffer, arguments_buffer, arguments_offset, records, stride);
+                    if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
+                } else if (arg.count_buffer) {
+                    const auto emit_counted = draw->indexed ? vk.draw_indexed_indirect_count : vk.draw_indirect_count;
+                    emit_counted(command_buffer, arguments_buffer, arguments_offset, count_buffer, count_offset,
+                                 records, stride);
+                } else {
+                    const auto emit_fixed = draw->indexed ? vk.draw_indexed_indirect : vk.draw_indirect;
+                    emit_fixed(command_buffer, arguments_buffer, arguments_offset, records, stride);
+                }
+            } else if (draw->mesh) {
+                vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
+                if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
+            } else if (draw->topology == topology_quad_list) {
+                if (draw->indexed) {
+                    // The triangle indices the compute pass wrote before this rendering scope, (i0 i1 i2) (i0 i2 i3)
+                    // for each quad of the application's indices from draw->first on: one draw, so instances run
+                    // in D3D12's order, flat inputs come from each quad's first vertex, and VertexIndex - BaseVertex
+                    // is still the application's index. A draw of fewer than four indices has no quad.
+                    const QuadIndexExpansion& quads = d.quad_indices;
+                    if (quads.buffer) {
+                        cache.bind_index_buffer(command_buffer, vk, quads.buffer, quads.offset, VK_INDEX_TYPE_UINT32);
+                        vk.draw_indexed(command_buffer, quads.quads * QuadIndexExpander::indices_per_quad,
+                                        draw->instances, 0, draw->base_vertex, draw->first_instance);
+                    }
+                } else {
+                    // Both triangles start at the quad's first vertex for flat inputs. One draw also preserves
+                    // the original instance order, and VertexIndex - BaseVertex still gives 4q + k.
+                    constexpr auto indices_per_quad = std::uint32_t(quad_triangle_indices.size());
+                    const std::uint32_t wanted = draw->count / 4;
+                    const std::uint32_t quads = (std::min)(wanted, vk.quad_index_count / indices_per_quad);
+                    if (quads < wanted)
+                        std::fprintf(stderr, "[rt] d3d12: a non-indexed quad list of %u quads draws only the first %u\n",
+                                     wanted, quads);
+                    if (quads) {
+                        cache.bind_index_buffer(command_buffer, vk, vk.quad_indices, vk.quad_indices_offset,
+                                                VK_INDEX_TYPE_UINT32);
+                        vk.draw_indexed(command_buffer, quads * indices_per_quad, draw->instances, 0,
+                                        std::int32_t(draw->first), draw->first_instance);
+                    }
+                }
+            } else if (draw->indexed) {
+                cache.bind_index_buffer(command_buffer, vk, d.index_buffer, d.index_offset, d.index_type);
+                vk.draw_indexed(command_buffer, draw->count, draw->instances, draw->first, draw->base_vertex,
+                                draw->first_instance);
+            } else {
+                vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
+            }
+            if constexpr (Checkpoints) {
+                if (checkpoints->submission.markers) end_scope();
+                checkpoints->drawn(command_buffer);
+            }
+            continue;
+        }
+        if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+            if (!p.pipeline.pipeline) continue;  // could not be resolved in prepare: dropped
+            if constexpr (Checkpoints)
+                checkpoints->dispatch(command_buffer, i, p.pipeline.pipeline, dispatch->pipeline, dispatch->user_data,
+                                      {dispatch->x, dispatch->y, dispatch->z});
+            cache.bind_compute_pipeline(command_buffer, vk, p.pipeline.pipeline);
+            if (p.pipeline.bindless_set) {
+                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
+                cache.bind_compute_set0(command_buffer, vk, p.pipeline.layout, set0);
+            }
+            cache.push_user_data(command_buffer, vk, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 dispatch->user_data, vk.heap_base, p.pipeline.code_base);
+            if (p.pipeline.reads_glc_buffer && vk.pipeline_barrier) {
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, shader_stages,
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+            if (p.pipeline.writes_buffer && vk.on_buffer_write) vk.on_buffer_write(vk.on_buffer_write_context);
+            vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+            if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
+            continue;
         }
         if (const auto* pattern = std::get_if<SamplePositions>(&command)) {
             active_samples = pattern->samples ? pattern : nullptr;
@@ -4820,6 +6219,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (predicate.buffer) {
                 end_statistics();
                 vk.capture_predicate(command_buffer, p.predicate);
+                cache.invalidate_compute();
                 begin_statistics();
                 predicate.offset = p.predicate.offset + 8;
                 // Vulkan discards the commands when the word is 0, which is EQUAL_ZERO; INVERTED gives NOT_EQUAL_ZERO.
@@ -4830,21 +6230,9 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             continue;
         }
-        const ResourceId id = std::visit(
-            [](const auto& c) -> ResourceId {
-                using T = std::decay_t<decltype(c)>;
-                if constexpr (std::is_same_v<T, ClearRenderTarget> || std::is_same_v<T, ClearDepthStencil>)
-                    return c.target.resource;
-                else if constexpr (std::is_same_v<T, ClearUnorderedAccess>)
-                    return c.view.resource;
-                else if constexpr (requires { c.resource; })
-                    return c.resource;
-                else
-                    return 0;
-            },
-            command);
 
         if (const auto* transition = std::get_if<TransitionBarrier>(&command)) {
+            const ResourceId id = transition->resource;
             const VulkanAccess from = vulkan_access(transition->before, p.binding.presentable, predicates);
             const VulkanAccess to = vulkan_access(transition->after, p.binding.presentable, predicates);
             if (!p.binding.image) {
@@ -4902,6 +6290,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             dependency.pMemoryBarriers = &barrier;
             vk.pipeline_barrier2(command_buffer, &dependency);
         } else if (const auto* texture = std::get_if<TextureBarrier>(&command)) {
+            const ResourceId id = texture->resource;
             const auto range = detail::planes_for_layout(p.binding, p.range, separate);
             const bool discard = (texture->flags & texture_barrier_discard) ||
                                  texture->layout_before == d3d12_layout::undefined;
@@ -4930,9 +6319,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const BarrierScope dst = vulkan_barrier_scope(texture->sync_after, texture->access_after, predicates);
             // One barrier for each piece: nearly always one or two (LayoutPieces), which stay on the stack.
             std::array<VkImageMemoryBarrier2, 2> few;
-            std::vector<VkImageMemoryBarrier2> many;
-            if (pieces.size() > few.size()) many.resize(pieces.size());
-            VkImageMemoryBarrier2* const barriers = many.empty() ? few.data() : many.data();
+            VkImageMemoryBarrier2* barriers = few.data();
+            if (pieces.size() > few.size()) {
+                many_barriers.resize(pieces.size());
+                barriers = many_barriers.data();
+            }
             std::uint32_t barrier_count = 0;
             detail::VulkanSampleLocations locations;
             const auto* depth_locations = p.binding.sample_locations_depth ? locations.set(p.binding.samples, active_samples) : nullptr;
@@ -4966,6 +6357,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (!release) finish_depth_uav_barrier(p, new_layout, end_statistics, begin_statistics);
         } else if (const auto* color_clear = std::get_if<ClearRenderTarget>(&command)) {
             if (p.skip) continue;
+            const ResourceId id = color_clear->target.resource;
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::clear);
             const VulkanAccess state = vulkan_access(d3d12_state::render_target, false);
             auto pieces = detail::current(tracker, id, p.range, image_layout(p.binding, state.layout));
@@ -5003,6 +6395,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }, active_samples);
         } else if (const auto* depth_clear = std::get_if<ClearDepthStencil>(&command)) {
             if (p.skip) continue;
+            const ResourceId id = depth_clear->target.resource;
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::clear);
             // With separate layouts only the cleared planes move; otherwise both do.
             const auto range = detail::planes_for_layout(p.binding, p.range, separate);
@@ -5047,6 +6440,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }, active_samples);
         } else if (const auto* uav = std::get_if<ClearUnorderedAccess>(&command)) {
             if (p.skip) continue;
+            const ResourceId id = uav->view.resource;
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::clear);
             // The UAV state, widened to transfers: a later barrier from SYNC_CLEAR_UNORDERED_ACCESS_VIEW names the
             // clear stage, which is a transfer stage in the legacy masks.
@@ -5140,6 +6534,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (!p.predicated_copy.empty()) {
                 end_statistics();
                 vk.emit_predicated_copy(command_buffer, p.predicated_copy);
+                cache.invalidate_compute();
                 begin_statistics();
             } else if (!p.buffer_copies.empty()) {
                 // Transfer dependency from natterman12, ubiquitarianism/leonida PR #354 (GPL-3.0).
@@ -5201,69 +6596,78 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                     vk.copy_image(command_buffer, p.source.image, src_layout, p.binding.image, dst_layout,
                                   count, p.image_copies.data());
                 }
-            } else if (p.binding.image) {
-                VkBuffer source = p.source.buffer;
-                std::vector<VkBufferImageCopy> converted;
-                const std::vector<VkBufferImageCopy>* regions = &p.buffer_image_copies;
-                if (p.tile_scratch) {
-                    vk.copy_buffer(command_buffer, source, p.tile_scratch, std::uint32_t(p.tile_rows.size()),
-                                   p.tile_rows.data());
-                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                           VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                    source = p.tile_scratch;
-                } else if (p.has_depth24) {
-                    // The words become floats in the scratch buffer, which the copy then reads (tightly packed).
-                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                    end_statistics();
-                    for (const auto& part : p.depth24_parts) run_depth24(part);
-                    begin_statistics();
-                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                           VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-                    converted = p.buffer_image_copies;
-                    converted[0].bufferOffset = p.depth24.scratch_offset;
-                    converted[0].bufferRowLength = 0;
-                    converted[0].bufferImageHeight = 0;
-                    regions = &converted;
-                    source = p.depth24.scratch;
-                }
-                const VkImageLayout dst_layout = detail::copy_layout(
-                    vk, command_buffer, p.binding, dst_id, detail::planes_for_layout(p.binding, p.range, separate),
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, tracker, active_samples);
-                vk.copy_buffer_to_image(command_buffer, source, p.binding.image, dst_layout,
-                                        std::uint32_t(regions->size()), regions->data());
-            } else {
-                const VkImageLayout src_layout = detail::copy_layout(
-                    vk, command_buffer, p.source, src_id, detail::planes_for_layout(p.source, p.source_range, separate),
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, tracker, active_samples);
-                if (!p.has_depth24) {
-                    const auto target = p.tile_scratch ? p.tile_scratch : p.binding.buffer;
-                    vk.copy_image_to_buffer(command_buffer, p.source.image, src_layout, target,
-                                            std::uint32_t(p.buffer_image_copies.size()), p.buffer_image_copies.data());
+            } else if (!p.buffer_image_copies.empty()) {
+                if (p.binding.image) {
+                    VkBuffer source = p.source.buffer;
+                    const std::vector<VkBufferImageCopy>* regions = &p.buffer_image_copies;
                     if (p.tile_scratch) {
+                        vk.copy_buffer(command_buffer, source, p.tile_scratch, std::uint32_t(p.tile_rows.size()),
+                                       p.tile_rows.data());
                         detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT,
                                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                                                VK_PIPELINE_STAGE_TRANSFER_BIT);
-                        vk.copy_buffer(command_buffer, p.tile_scratch, p.binding.buffer,
-                                       std::uint32_t(p.tile_rows.size()), p.tile_rows.data());
+                        source = p.tile_scratch;
+                    } else if (p.has_depth24) {
+                        // The words become floats in the scratch buffer, which the copy then reads (tightly packed).
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        end_statistics();
+                        for (const auto& part : p.depth24_parts) run_depth24(part);
+                        begin_statistics();
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                        converted_copies.assign(p.buffer_image_copies.begin(), p.buffer_image_copies.end());
+                        converted_copies[0].bufferOffset = p.depth24.scratch_offset;
+                        converted_copies[0].bufferRowLength = 0;
+                        converted_copies[0].bufferImageHeight = 0;
+                        regions = &converted_copies;
+                        source = p.depth24.scratch;
                     }
+                    const VkImageLayout dst_layout = detail::copy_layout(
+                        vk, command_buffer, p.binding, dst_id, detail::planes_for_layout(p.binding, p.range, separate),
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, tracker, active_samples);
+                    vk.copy_buffer_to_image(command_buffer, source, p.binding.image, dst_layout,
+                                            std::uint32_t(regions->size()), regions->data());
                 } else {
-                    // The floats land tightly packed in the scratch buffer; the pass turns them into the footprint's words.
-                    VkBufferImageCopy region = p.buffer_image_copies[0];
-                    region.bufferOffset = p.depth24.scratch_offset;
-                    region.bufferRowLength = 0;
-                    region.bufferImageHeight = 0;
-                    vk.copy_image_to_buffer(command_buffer, p.source.image, src_layout, p.depth24.scratch, 1, &region);
-                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                    end_statistics();
-                    for (const auto& part : p.depth24_parts) run_depth24(part);
-                    begin_statistics();
-                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    const VkImageLayout src_layout = detail::copy_layout(
+                        vk, command_buffer, p.source, src_id,
+                        detail::planes_for_layout(p.source, p.source_range, separate),
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, tracker, active_samples);
+                    if (!p.has_depth24) {
+                        const auto target = p.tile_scratch ? p.tile_scratch : p.binding.buffer;
+                        vk.copy_image_to_buffer(command_buffer, p.source.image, src_layout, target,
+                                                std::uint32_t(p.buffer_image_copies.size()),
+                                                p.buffer_image_copies.data());
+                        if (p.tile_scratch) {
+                            detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+                            vk.copy_buffer(command_buffer, p.tile_scratch, p.binding.buffer,
+                                           std::uint32_t(p.tile_rows.size()), p.tile_rows.data());
+                        }
+                    } else {
+                        // The floats land tightly packed in the scratch buffer; the pass turns them into the footprint's words.
+                        VkBufferImageCopy region = p.buffer_image_copies[0];
+                        region.bufferOffset = p.depth24.scratch_offset;
+                        region.bufferRowLength = 0;
+                        region.bufferImageHeight = 0;
+                        vk.copy_image_to_buffer(command_buffer, p.source.image, src_layout, p.depth24.scratch, 1,
+                                                &region);
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                        end_statistics();
+                        for (const auto& part : p.depth24_parts) run_depth24(part);
+                        begin_statistics();
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    }
                 }
             }
         } else if (std::holds_alternative<ResolveSubresource>(command)) {
@@ -5331,7 +6735,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                         info.resolveImageView = p.resolve_view;
                         info.resolveImageLayout = dest_attachment;
                         info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                        info.storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // the source is only read
+                        info.storeOp =
+                            vk.store_op_none ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;  // the source is only read
                         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
                         rendering.renderArea = {{p.resolve.srcOffset.x, p.resolve.srcOffset.y},
                                                 {p.resolve.extent.width, p.resolve.extent.height}};
@@ -5371,7 +6776,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.end_label(command_buffer);
                 --labels;
             }
-        } else if (std::holds_alternative<DiscardResource>(command)) {
+        } else if (const auto* discard_res = std::get_if<DiscardResource>(&command)) {
+            const ResourceId id = discard_res->resource;
             // oldLayout = UNDEFINED tells the driver the contents may go; the image stays in the layout the tracker
             // has for it, so later commands see no change. Without a tracker the layout is unknown, and a part
             // never used yet is still to be zero-filled: both are left alone. Without separate depth/stencil
@@ -5407,6 +6813,50 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
             vk.update_buffer(command_buffer, p.write_buffer, p.write_offset, 4, &write->value);
             if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+        } else if (std::holds_alternative<CopyMemoryCmd>(command)) {
+            if (p.skip) continue;
+            if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::copy);
+            if (!p.predicated_copy.empty()) {
+                end_statistics();
+                vk.emit_predicated_copy(command_buffer, p.predicated_copy);
+                cache.invalidate_compute();
+                begin_statistics();
+            } else if (!p.memory_copies.empty()) {
+                // Order against prior GPU writes (including ones synchronized on console by ignored sync hints)
+                // and make the copy visible to subsequent reads/writes.
+                if (vk.pipeline_barrier) {
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT);
+                }
+                if (p.memory_copies.front().scratch) {
+                    for (const auto& step : p.memory_copies) {
+                        const VkBufferCopy to_scratch{step.src_offset, step.scratch_offset, step.size};
+                        vk.copy_buffer(command_buffer, step.src, step.scratch, 1, &to_scratch);
+                    }
+                    if (vk.pipeline_barrier) {
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    }
+                    for (const auto& step : p.memory_copies) {
+                        const VkBufferCopy from_scratch{step.scratch_offset, step.dst_offset, step.size};
+                        vk.copy_buffer(command_buffer, step.scratch, step.dst, 1, &from_scratch);
+                    }
+                } else {
+                    for (const auto& step : p.memory_copies) {
+                        const VkBufferCopy region{step.src_offset, step.dst_offset, step.size};
+                        vk.copy_buffer(command_buffer, step.src, step.dst, 1, &region);
+                    }
+                }
+                if (vk.pipeline_barrier) {
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                }
+            }
         } else if (std::holds_alternative<AtomicCopyBuffer>(command)) {
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::copy);
             // Every earlier write, to the dependent resources among others, finishes and is visible before the copy.
@@ -5430,6 +6880,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
                 vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                cache.invalidate_compute();
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
             }
@@ -5452,7 +6903,17 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             // A legacy graphics indirect draw opens no rendering scope of its own: the caller has one open around the
             // replay (the tests do), and the recorded, stateful graphics indirects are Draw commands instead.
             if (ind->kind != IndirectKind::dispatch) {
-                if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::draw);
+                if constexpr (Checkpoints) {
+                    checkpoints->record(command_buffer, i, CheckpointKind::draw);
+                    // Inside the caller's rendering scope, which VK_AMD_buffer_marker allows.
+                    checkpoints->draw(command_buffer, i, 0,
+                                      static_cast<std::uint8_t>(
+                                          marked_draw::indirect |
+                                          (ind->kind == IndirectKind::draw_indexed ? marked_draw::indexed : 0u) |
+                                          (ind->count_buffer ? marked_draw::counted : 0u)),
+                                      {records, stride, 0});
+                }
+                if (records && vk.on_buffer_write) vk.on_buffer_write(vk.on_buffer_write_context);
                 if (ind->count_buffer) {
                     if (ind->kind == IndirectKind::draw)
                         vk.draw_indirect_count(command_buffer, indirect_buffer, arguments, count_buffer, count_offset,
@@ -5465,6 +6926,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 } else {
                     vk.draw_indexed_indirect(command_buffer, indirect_buffer, arguments, records, stride);
                 }
+                if constexpr (Checkpoints) checkpoints->drawn(command_buffer);
                 continue;
             }
             if (ind->pipeline && !p.pipeline.pipeline && (p.pipeline.async_build || p.pipeline.skipped)) continue;
@@ -5478,33 +6940,38 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 // No D3D12 query must count this internal compute pass as an application dispatch.
                 end_statistics();
                 vk.emit_counted_dispatch(command_buffer, p.counted_dispatch);
+                cache.invalidate_compute();
                 begin_statistics();
             }
             if (ind->pipeline) {
-                ShaderUserData data{};
-                std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
-                data.heap_base = vk.heap_base;
-                data.code_base = p.pipeline.code_base;
-                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
+                cache.bind_compute_pipeline(command_buffer, vk, p.pipeline.pipeline);
                 if (p.pipeline.bindless_set) {
                     const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
-                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
-                                            1, &set0, 0, nullptr);
+                    cache.bind_compute_set0(command_buffer, vk, p.pipeline.layout, set0);
                 }
-                vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data),
-                                  &data);
+                cache.push_user_data(command_buffer, vk, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                     ind->user_data, vk.heap_base, p.pipeline.code_base);
             }
+            if (records && (!ind->pipeline || p.pipeline.writes_buffer) && vk.on_buffer_write)
+                vk.on_buffer_write(vk.on_buffer_write_context);
             for (std::uint32_t k = 0; k < records; ++k) {
+                if (ind->pipeline && p.pipeline.reads_glc_buffer && vk.pipeline_barrier) {
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, shader_stages,
+                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
                 vk.dispatch_indirect(command_buffer, indirect_buffer, arguments + VkDeviceSize(k) * stride);
             }
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (const auto* xdxr_build = std::get_if<BuildAccelerationStructure>(&command);
                    xdxr_build && vk.xdxr_record) {
             vk.xdxr_record(command_buffer, *xdxr_build, p.xdxr_blases);
+            cache.invalidate_compute();
         } else if (const auto* copy = std::get_if<CopyAccelerationStructure>(&command)) {
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::copy);
             if (vk.xdxr_copy) {
                 vk.xdxr_copy(command_buffer, copy->src_va, copy->dst_va, p.xdxr_bytes);
+                cache.invalidate_compute();
             } else {
                 VkCopyAccelerationStructureInfoKHR copy_info{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
                 copy_info.src = p.accel_src;
@@ -5518,6 +6985,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (vk.xdxr_postbuild) {
                 for (std::size_t s = 0; s < postbuild->sources.size(); ++s)
                     vk.xdxr_postbuild(command_buffer, postbuild->sources[s], postbuild->dest_va + 8 * s);
+                if (!postbuild->sources.empty()) cache.invalidate_compute();
             } else if (p.khr_postbuild < prepared.khr_postbuilds.size()) {
                 const auto& pb = prepared.khr_postbuilds[p.khr_postbuild];
                 const auto count = static_cast<std::uint32_t>(pb.sources.size());
@@ -5548,8 +7016,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             // A null VA (no index buffer, no transform) stays null: heap_base + 0 would name the arena's zero page.
             const VkDeviceSize heap_base = vk.heap_base;
             const auto addr = [&](std::uint64_t va) -> VkDeviceAddress { return va ? heap_base + va : 0; };
-            std::vector<VkAccelerationStructureGeometryKHR> geoms;
-            std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+            as_geoms.clear();
+            as_ranges.clear();
             if (build->is_tlas) {
                 VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
                 g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -5557,11 +7025,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 g.geometry.instances.arrayOfPointers = p.khr_instances ? VK_TRUE : VK_FALSE;
                 g.geometry.instances.data.deviceAddress =
                     p.khr_instances ? p.khr_instances : addr(build->instances_va);
-                geoms.push_back(g);
-                ranges.push_back({build->instance_count, 0, 0, 0});
+                as_geoms.push_back(g);
+                as_ranges.push_back({build->instance_count, 0, 0, 0});
             } else {
-                geoms.reserve(build->triangles.size());
-                ranges.reserve(build->triangles.size());
+                as_geoms.reserve(build->triangles.size());
+                as_ranges.reserve(build->triangles.size());
                 for (const auto& t : build->triangles) {
                     VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
                     g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -5577,10 +7045,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                        : ((t.index_type == 2) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_NONE_KHR);
                     tr.indexData.deviceAddress = addr(t.index_va);
                     tr.transformData.deviceAddress = addr(t.transform_va);
-                    geoms.push_back(g);
+                    as_geoms.push_back(g);
                     const std::uint32_t prim_count =
                         (t.index_type != 0 && t.index_count >= 3) ? (t.index_count / 3u) : (t.vertex_count / 3u);
-                    ranges.push_back({prim_count, 0, 0, 0});
+                    as_ranges.push_back({prim_count, 0, 0, 0});
                 }
             }
             VkAccelerationStructureBuildGeometryInfoKHR info{
@@ -5592,248 +7060,23 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                       : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
             info.srcAccelerationStructure = build->update ? p.accel_src : VK_NULL_HANDLE;
             info.dstAccelerationStructure = p.accel_dst;
-            info.geometryCount = static_cast<std::uint32_t>(geoms.size());
-            info.pGeometries = geoms.data();
+            info.geometryCount = static_cast<std::uint32_t>(as_geoms.size());
+            info.pGeometries = as_geoms.data();
             info.scratchData.deviceAddress = addr(build->scratch_va);
-            const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
+            const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = as_ranges.data();
             vk.build_acceleration_structures(command_buffer, 1, &info, &range_ptr);
-        } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
-            if (!p.pipeline.pipeline) continue;  // could not be resolved in prepare: dropped
-            if constexpr (Checkpoints)
-                checkpoints->dispatch(command_buffer, i, p.pipeline.pipeline, dispatch->pipeline, dispatch->user_data,
-                                      {dispatch->x, dispatch->y, dispatch->z});
-            ShaderUserData data{};
-            std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
-            data.heap_base = vk.heap_base;
-            data.code_base = p.pipeline.code_base;
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
-            if (p.pipeline.bindless_set) {
-                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
-                                        &set0, 0, nullptr);
-            }
-            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data), &data);
-            vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
-            if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
-        } else if (raster.state) {
-            const Draw* draw = raster.state;
-            const detail::PreparedDraw& d = prepared.draws[p.draw];
-            if (d.skipped) continue;  // could not be resolved in prepare: dropped
-            // The clamp pass for a stateful indirect draw (vulkan_indirect_clamp.h) runs before vkCmdBeginRendering,
-            // because its copy and transfer barrier are not allowed inside a dynamic-rendering scope. It is a helper
-            // dispatch, so a pipeline-statistics query must not count it, and it runs even under a false predicate.
-            if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
-                end_statistics();
-                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
-                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
-                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
-                begin_statistics();
-            }
-            if constexpr (Checkpoints)
-                checkpoints->record(command_buffer, i, CheckpointKind::draw,
-                                    d.pipeline, draw->pipeline);
-            constexpr VkAccessFlags color_access =
-                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            constexpr VkAccessFlags depth_access =
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            constexpr VkPipelineStageFlags depth_stages =
-                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-            std::array<VkRenderingAttachmentInfo, detail::max_render_targets> colors;
-            colors.fill({VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
-            for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
-                const auto& a = d.colors[slot];
-                if (!a.id) continue;  // an unbound slot: no image view, writes are dropped
-                const VkImageLayout layout = image_layout(a.binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                detail::to_attachment(vk, command_buffer, a, layout, color_access,
-                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate, active_samples);
-                colors[slot].imageView = a.view;
-                colors[slot].imageLayout = layout;
-                colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            }
-            VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            if (d.depth.id) {
-                const VkImageLayout layout = image_layout(d.depth.binding, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                detail::to_attachment(vk, command_buffer, d.depth, layout, depth_access, depth_stages, tracker,
-                                      separate, active_samples);
-                depth.imageView = d.depth.view;
-                depth.imageLayout = layout;
-                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            }
-            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-            rendering.renderArea = {{0, 0}, d.area};
-            rendering.layerCount = d.layers;  // array views: SV_RenderTargetArrayIndex picks the layer
-            rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
-            rendering.pColorAttachments = colors.data();
-            const GraphicsPipeline& graphics = *d.graphics;
-            if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
-            if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
-            vk.begin_rendering(command_buffer, &rendering);
-
-            ShaderUserData data{};
-            std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
-            data.heap_base = vk.heap_base;
-            data.code_base = graphics.code_base;
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
-            if (graphics.bindless_set) {
-                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
-                                        &set0, 0, nullptr);
-            }
-            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
-            // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
-            // image upright, and winding as D3D12 sees it.
-            if (graphics.viewport_with_count) {
-                std::array<VkViewport, DrawViewports::max_count> vps{};
-                std::array<VkRect2D, DrawViewports::max_count> scs{};
-                const std::uint32_t vp_n = draw->viewports ? draw->viewports->viewport_count : 1u;
-                const std::uint32_t sc_n = draw->viewports ? draw->viewports->scissor_count : 1u;
-                const std::uint32_t count = std::clamp(std::max(vp_n, sc_n), 1u, DrawViewports::max_count);
-                for (std::uint32_t k = 0; k < count; ++k) {
-                    const Viewport v = (draw->viewports && k < vp_n) ? draw->viewports->viewports[k]
-                                                                     : (k == 0 ? draw->viewport : Viewport{});
-                    const bool valid_vp = (k < vp_n) && (v.width > 0.0f) && (v.height > 0.0f);
-                    if (valid_vp) {
-                        vps[k] = {v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
-                    } else {
-                        // Vulkan forbids width/height == 0; pair a 1x1 dummy viewport with an empty scissor so nothing
-                        // rasterizes into an unbound/empty D3D12 viewport slot.
-                        vps[k] = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
-                    }
-                    if (valid_vp && k < sc_n) {
-                        const Rect s = draw->viewports ? draw->viewports->scissors[k] : draw->scissor;
-                        const std::int32_t left = std::max(0, s.left);
-                        const std::int32_t top = std::max(0, s.top);
-                        scs[k] = {{left, top},
-                                  {std::uint32_t(std::max(0, s.right - left)),
-                                   std::uint32_t(std::max(0, s.bottom - top))}};
-                    } else {
-                        scs[k] = {{0, 0}, {0, 0}};
-                    }
-                }
-                vk.set_viewport_with_count(command_buffer, count, vps.data());
-                vk.set_scissor_with_count(command_buffer, count, scs.data());
-            } else {
-                const Viewport& v = draw->viewport;
-                const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
-                vk.set_viewport(command_buffer, 0, 1, &viewport);
-                const Rect& s = draw->scissor;
-                const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
-                                       {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
-                                        std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
-                vk.set_scissor(command_buffer, 0, 1, &scissor);
-            }
-            // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
-            // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
-            if (!draw->mesh) {
-                const VkPrimitiveTopology topology = draw->topology == topology_quad_list && !draw->indexed
-                    ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : detail::vulkan_topology(draw->topology);
-                vk.set_primitive_topology(command_buffer, topology);
-                const bool restart = draw->indexed && detail::strip_topology(topology) &&
-                                     ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
-                                      (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
-                vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
-            }
-            if (active_samples) {
-                detail::VulkanSampleLocations locations;
-                vk.set_sample_locations(command_buffer, locations.set(active_samples->samples, active_samples));
-            }
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
-            vk.set_blend_constants(command_buffer, draw->blend_factor.data());
-            if (graphics.depth_bounds) {
-                // Vulkan takes bounds in [0, 1] only (without VK_EXT_depth_range_unrestricted), as D3D12 does.
-                const float lo = std::clamp(draw->depth_bounds[0], 0.0f, 1.0f);
-                const float hi = std::clamp(draw->depth_bounds[1], 0.0f, 1.0f);
-                vk.set_depth_bounds(command_buffer, lo, hi);
-            }
-            for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
-                if (!d.vertex_buffers[slot]) continue;
-                vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
-                                        &d.vertex_sizes[slot], &d.vertex_strides[slot]);
-            }
-            if (raster.arguments) {
-                indirect_stats::note(indirect_stats::Event::emitted);
-                const auto& arg = *raster.arguments;
-                if (draw->indexed) {
-                    // Bind only complete indices in the captured D3D12 view, never any trailing storage.
-                    const VkDeviceSize width = d.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
-                    const VkDeviceSize bytes = draw->index.size - draw->index.size % width;
-                    vk.bind_robust_index_view(command_buffer, d.index_buffer, d.index_offset, bytes, d.index_type);
-                }
-                // What the draw reads: the clamp pass's scratch (and its clamped count) when it ran, else the
-                // application's own buffer. Its records and stride are the clamp's then, not the signature's.
-                const bool clamped = p.indirect_clamp.buffer != VK_NULL_HANDLE;
-                const VkBuffer arguments_buffer = clamped ? p.indirect_clamp.buffer : d.indirect_buffer;
-                const VkDeviceSize arguments_offset = clamped ? p.indirect_clamp.offset : d.indirect_offset;
-                const VkBuffer count_buffer = clamped ? p.indirect_clamp.count_buffer : d.indirect_count_buffer;
-                const VkDeviceSize count_offset = clamped ? p.indirect_clamp.count_offset : d.indirect_count_offset;
-                const std::uint32_t records = clamped ? p.indirect_clamp.records : arg.max_count;
-                const std::uint32_t stride = clamped ? p.indirect_clamp.stride : arg.stride;
-                if (draw->mesh) {
-                    if (arg.count_buffer)
-                        vk.draw_mesh_tasks_indirect_count(command_buffer, arguments_buffer, arguments_offset, count_buffer,
-                                                          count_offset, records, stride);
-                    else
-                        vk.draw_mesh_tasks_indirect(command_buffer, arguments_buffer, arguments_offset, records, stride);
-                    if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
-                } else if (arg.count_buffer) {
-                    const auto emit_counted = draw->indexed ? vk.draw_indexed_indirect_count : vk.draw_indirect_count;
-                    emit_counted(command_buffer, arguments_buffer, arguments_offset, count_buffer, count_offset,
-                                 records, stride);
-                } else {
-                    const auto emit_fixed = draw->indexed ? vk.draw_indexed_indirect : vk.draw_indirect;
-                    emit_fixed(command_buffer, arguments_buffer, arguments_offset, records, stride);
-                }
-            } else if (draw->mesh) {
-                vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
-                if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
-            } else if (draw->topology == topology_quad_list) {
-                if (draw->indexed) {
-                    // The triangle indices the compute pass wrote before this rendering scope, (i0 i1 i2) (i0 i2 i3)
-                    // for each quad of the application's indices from draw->first on: one draw, so instances run
-                    // in D3D12's order, flat inputs come from each quad's first vertex, and VertexIndex - BaseVertex
-                    // is still the application's index. A draw of fewer than four indices has no quad.
-                    const QuadIndexExpansion& quads = d.quad_indices;
-                    if (quads.buffer) {
-                        vk.bind_index_buffer(command_buffer, quads.buffer, quads.offset, VK_INDEX_TYPE_UINT32);
-                        vk.draw_indexed(command_buffer, quads.quads * QuadIndexExpander::indices_per_quad,
-                                        draw->instances, 0, draw->base_vertex, draw->first_instance);
-                    }
-                } else {
-                    // Both triangles start at the quad's first vertex for flat inputs. One draw also preserves
-                    // the original instance order, and VertexIndex - BaseVertex still gives 4q + k.
-                    constexpr auto indices_per_quad = std::uint32_t(quad_triangle_indices.size());
-                    const std::uint32_t wanted = draw->count / 4;
-                    const std::uint32_t quads = std::min(wanted, vk.quad_index_count / indices_per_quad);
-                    if (quads < wanted)
-                        std::fprintf(stderr, "[rt] d3d12: a non-indexed quad list of %u quads draws only the first %u\n",
-                                     wanted, quads);
-                    if (quads) {
-                        vk.bind_index_buffer(command_buffer, vk.quad_indices, vk.quad_indices_offset, VK_INDEX_TYPE_UINT32);
-                        vk.draw_indexed(command_buffer, quads * indices_per_quad, draw->instances, 0,
-                                        std::int32_t(draw->first), draw->first_instance);
-                    }
-                }
-            } else if (draw->indexed) {
-                vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
-                vk.draw_indexed(command_buffer, draw->count, draw->instances, draw->first, draw->base_vertex,
-                                draw->first_instance);
-            } else {
-                vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
-            }
-            vk.end_rendering(command_buffer);
         }
     }
+    end_scope();
     // Predication does not carry over to the next command list.
     if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
     if (!open_labels) close_labels(command_buffer, vk, own_labels);
 }
 
 inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, const ReplayFunctions& vk,
-                 LayoutTracker* tracker = nullptr, std::uint32_t* open_labels = nullptr) {
-    emit_commands<false>(prepared, command_buffer, vk, tracker, open_labels, nullptr);
+                 LayoutTracker* tracker = nullptr, std::uint32_t* open_labels = nullptr,
+                 ReplayStateCache* state_cache = nullptr, EmitScratch* emit_scratch = nullptr) {
+    emit_commands<false>(prepared, command_buffer, vk, tracker, open_labels, nullptr, state_cache, emit_scratch);
 }
 
 // prepare + emit for one list. A failed replay leaves the command buffer and the tracker untouched.

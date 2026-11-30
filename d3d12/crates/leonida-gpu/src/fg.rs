@@ -43,15 +43,28 @@ use crate::streamline as sl;
 /// Frames to generate per rendered frame (1 = 2x .. 5 = 6x), 0: off, as `LEONIDA_FRAME_GEN`
 /// says now (the F1 menu changes it while running).
 fn wanted_now() -> u32 {
+    // Leonida: by turns, for what generation costs a rendered frame (`LEONIDA_AB=<s>,LEONIDA_FG_TURNS`, diagnostics
+    // builds): off in the phases the switch is off, as the F1 menu turns it off (its resources kept). Only here: the
+    // start ([`wanted`]) goes by the setting alone, or a first phase with the switch off would leave Streamline unstarted
+    // for the whole run (run d236).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("LEONIDA_FG_TURNS") == Some(false) {
+        return 0;
+    }
+    asked_now()
+}
+
+/// What `LEONIDA_FRAME_GEN` asks for now (1 = 2x .. 5 = 6x, 0: off).
+fn asked_now() -> u32 {
     std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.clamp(1, 6) - 1)
 }
 
-/// [`wanted_now`] at the start: whether Streamline is started at all (its proxy swap chain is
+/// [`asked_now`] at the start: whether Streamline is started at all (its proxy swap chain is
 /// made once; with it, the amount and off/on change while running).
 pub(crate) fn wanted() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        let n = wanted_now();
+        let n = asked_now();
         // Not together with the ray-tracing structure builder: each runs at about 15 frames a
         // second alone and the two at 0.1 (11/26 r_rtE/F/G: from the moment Streamline has its
         // first constants in the world, recording takes seconds a frame; Reflex off and no
@@ -691,6 +704,21 @@ pub(crate) fn start(device: &ID3D12Device, factory: IDXGIFactory2) -> IDXGIFacto
     unsafe { IDXGIFactory2::from_raw(raw) }
 }
 
+/// The native swap chain behind Streamline's proxy `proxy`, as the very pointer Streamline holds, if
+/// frame generation started (`crate::shown` hooks its presents); `None` without Streamline or when
+/// `proxy` is not one of its proxies.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_swap_chain(proxy: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain> {
+    let fg = STATE.get()?.as_ref()?;
+    // SAFETY: a live swap chain; SL gives back an added reference to the native one, or fails.
+    let raw = unsafe { fg.sl.get_native_interface(proxy.as_raw()) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: SL's added reference (a swap chain of the IDXGISwapChain family), now ours.
+    Some(unsafe { windows::Win32::Graphics::Dxgi::IDXGISwapChain::from_raw(raw) })
+}
+
 /// What the last DLSS upscale read: the frame's numbers and its depth and motion vectors (title
 /// resources, whose host copies and states are looked up at the present).
 struct Latest {
@@ -844,6 +872,7 @@ fn gbuffer_at_present() {
     {
         let mut last = lock(&GBUFFER_LAST);
         if *last != (0, 0) && *last != (depth, motion) {
+            GBUFFER_RESET.store(true, Ordering::Relaxed);
             let n = GBUFFER_SWAPS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::info!(
@@ -1035,8 +1064,25 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             };
             Some((l, look(l.depth)?, look(l.motion)?))
         });
+        // A present with nothing new from its frame (a menu, the map, a loading screen: no G-buffer pass or
+        // upscale since the last present) carries the last frame's depth and motion vectors, which do not
+        // join it to the picture before; nor do they the first fresh present after such ones, nor a pass
+        // whose depth or motion vectors are other textures than the last one's. Each is told as a reset
+        // (`LEONIDA_FG_RESET_STALE`, on; `0`: only the upscale's own), so that no frame is made between two
+        // pictures the vectors do not join.
+        let was_fresh = LAST_FRESH.swap(fresh, Ordering::Relaxed);
+        let swapped = GBUFFER_RESET.swap(false, Ordering::Relaxed);
+        let stale = reset_stale_on() && (!fresh || !was_fresh || swapped);
         if let Some((l, (depth, depth_state), (motion, motion_state))) = found {
-            let r = fg.sl.set_constants(&constants(l), token, &VIEWPORT);
+            let mut c = constants(l);
+            if stale {
+                c.reset = sl::Boolean::eTrue;
+                let n = STALE_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::info!(n, index, fresh, was_fresh, swapped, "frame generation: a present told as a reset (no frame made before it)");
+                }
+            }
+            let r = fg.sl.set_constants(&c, token, &VIEWPORT);
             let mut depth_res = sl::Resource::d3d12_tex2d(depth.texture.as_raw(), depth_state);
             let mut motion_res = sl::Resource::d3d12_tex2d(motion.texture.as_raw(), motion_state);
             let extent = Some(sl::Extent { top: 0, left: 0, width: l.render[0], height: l.render[1] });
@@ -1086,6 +1132,20 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
 
 /// The present now ending had constants and tags.
 static PRESENT_TAGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last present had a fresh G-buffer pass or upscale ([`present_start`]'s resets).
+static LAST_FRESH: AtomicBool = AtomicBool::new(true);
+/// The G-buffer pass tagged changed textures ([`gbuffer_at_present`]): the next present is a reset.
+static GBUFFER_RESET: AtomicBool = AtomicBool::new(false);
+/// Presents told as resets because nothing joined them to the picture before ([`present_start`]).
+static STALE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_FG_RESET_STALE` (on; `0` off): presents whose depth and motion vectors do not join them to
+/// the picture before are told as resets ([`present_start`]).
+fn reset_stale_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_RESET_STALE").is_none_or(|v| v != "0"))
+}
 
 /// Right after the proxy's `Present` of the title's present number `frame`: its PresentEnd, the
 /// next frame's index, Reflex's sleep (without `LEONIDA_FG_MARKERS=1`: with it the sleep is at

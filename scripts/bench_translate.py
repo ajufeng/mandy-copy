@@ -24,7 +24,6 @@ them with a run of the same commit, not with the table in the pull request that 
 import argparse
 import json
 import os
-import statistics
 import struct
 import subprocess
 import sys

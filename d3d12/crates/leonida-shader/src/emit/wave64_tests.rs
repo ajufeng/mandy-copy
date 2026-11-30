@@ -1923,3 +1923,79 @@ fn a_loop_the_lanes_leave_one_by_one_is_left_by_each_host_wave_together_when_ask
         Err(_) => eprintln!("no dxil.dll: neither form validated"),
     }
 }
+
+/// A 1-D wave64 group (`[128, 1, 1]`) on a 32-lane host needs no entry ticket
+/// barrier or LDS atomic: each host wave already has a consecutive run of flat
+/// thread IDs, and every console thread 0..127 writes its own slot.
+#[test]
+fn one_d_wave64_group_skips_entry_ticket_barrier_and_keeps_thread_ids() {
+    // v_mbcnt_lo_u32_b32 v3, exec_lo, 0 (triggers console_lanes on a 32-lane host)
+    // v_add_nc_u32 v5, 1, v0
+    // v_lshlrev_b32 v4, 2, v0
+    // buffer_store_dword v5, v4, s[8:11], 0 offen
+    let words = [
+        0xD765_0003,
+        0x0001_007E,
+        0x4A0A_0081, // v_add_nc_u32 v5, 1, v0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 128);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1, // 5 user SGPRs, thread id x in v0
+        threads: [128, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    lower::TEST_GROUP_SYNCS.set(0);
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower 1D halves");
+    let halves_syncs = lower::TEST_GROUP_SYNCS.get();
+    lower::TEST_GROUP_SYNCS.set(0);
+    let (paired_shader, _) = super::paired(&c, &native, &p, false).expect("lower 1D paired");
+    let paired_syncs = lower::TEST_GROUP_SYNCS.get();
+    lower::TEST_HOST_WAVE.set(was);
+
+    assert_eq!(
+        halves_syncs, 1,
+        "1-D halves lowering should emit only the v_mbcnt exchange barrier (no entry ticket barrier)"
+    );
+    assert_eq!(
+        paired_syncs, 0,
+        "1-D paired lowering should emit zero group barriers (no entry ticket barrier)"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&shader, &paired_shader] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let want: Vec<u32> = (1..=128).collect();
+    for (label, s) in [("halves", &shader), ("paired", &paired_shader)] {
+        let Ok((root, pso)) = host.compute_pipeline(s) else {
+            continue;
+        };
+        let ud = vec![0u32; s.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(128)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        assert_eq!(out[0], want, "{label}: every 1-D console thread 0..127 must write its own slot");
+    }
+}

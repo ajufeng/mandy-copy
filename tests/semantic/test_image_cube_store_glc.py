@@ -116,7 +116,7 @@ class Module:
         for _, op, a in self.ops:
             if op == "OpImageWrite":
                 texel_op, texel = self.defs[a[2]]
-                assert texel_op == "OpCompositeConstruct", texel_op
+                assert texel_op in ("OpCompositeConstruct", "OpVectorShuffle"), texel_op
                 coord_op, coord = self.defs[a[1]]
                 assert coord_op == "OpCompositeConstruct", coord_op
                 out.append((texel[0], self.variable(a[0]), coord[0]))

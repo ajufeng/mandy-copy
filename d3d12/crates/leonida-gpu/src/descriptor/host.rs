@@ -1405,6 +1405,16 @@ fn queue_spared(site: usize) {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Leonida: the slots by the frame they are due from and their number, kept with every change of a
+    /// slot's `due` ([`TextureQueue::moved`]): a pass takes the due ones ([`TextureQueue::due`]) without
+    /// a walk over all of them. A heap keeps some 25,000 slots waiting for their memory, of which 100 to
+    /// 470 fall due a frame, and that walk with the census's was 2.6 % of the thread that records the
+    /// list ahead of each frame, more than any other function of its textures' part (profile
+    /// ahead-d214, 2026-11-30).
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// How many slots are of each [`waiting_kind`], kept with every change ([`TextureQueue::reclass`]):
+    /// the census without a walk over all of them.
+    kinds: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1424,16 +1434,38 @@ impl TextureQueue {
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
-        self.slots.insert(index, waiting);
+        let (due, kind) = (waiting.due, waiting_kind(&waiting));
+        self.kinds[kind] += 1;
+        if let Some(old) = self.slots.insert(index, waiting) {
+            self.by_due.remove(&(old.due, index));
+            self.kinds[waiting_kind(&old)] -= 1;
+        }
+        self.by_due.insert((due, index));
     }
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
-        if was {
-            self.marks.set(index, 0);
+        let Some(old) = self.slots.remove(&index) else {
+            return false;
+        };
+        self.by_due.remove(&(old.due, index));
+        self.kinds[waiting_kind(&old)] -= 1;
+        self.marks.set(index, 0);
+        true
+    }
+
+    /// Slot `index`, due from frame `was`, is due from `now` ([`TextureQueue::by_due`]).
+    fn moved(&mut self, index: u32, was: u64, now: u64) {
+        if was != now {
+            self.by_due.remove(&(was, index));
+            self.by_due.insert((now, index));
         }
-        was
+    }
+
+    /// A slot of [`waiting_kind`] `was` is of `now` ([`TextureQueue::kinds`]).
+    fn reclass(&mut self, was: usize, now: usize) {
+        self.kinds[was] -= 1;
+        self.kinds[now] += 1;
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1472,7 +1504,9 @@ impl TextureQueue {
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+        // (By the index of what is due: the order is the writes' below.)
+        for w in self.by_due.range(..=(frame, u32::MAX)).filter_map(|&(_, index)| self.slots.get(&index).map(|w| (index, w))) {
+            let (index, w) = w;
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
@@ -1540,8 +1574,12 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            let (now, now_kind) = (w.due, waiting_kind(w));
+            self.moved(index, was, now);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1557,7 +1595,10 @@ impl TextureQueue {
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
+            let was = w.due;
             w.due = w.due.max(due);
+            let now = w.due;
+            self.moved(index, was, now);
             self.held.insert(index, write);
         }
     }
@@ -1569,7 +1610,10 @@ impl TextureQueue {
         let mut back = 0;
         for (index, write) in held {
             if let Some(w) = self.same(index, write) {
+                let was = w.due;
                 w.due = w.due.min(frame);
+                let now = w.due;
+                self.moved(index, was, now);
                 back += 1;
             }
         }
@@ -1580,7 +1624,11 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            let now_kind = waiting_kind(w);
+            self.moved(index, was, due);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1591,8 +1639,12 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.reschedule(index, write) {
+            let (was, kind) = (w.due, waiting_kind(w));
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            let now_kind = waiting_kind(w);
+            self.moved(index, was, due);
+            self.reclass(kind, now_kind);
         }
     }
 
@@ -1623,19 +1675,25 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
+        // (The kinds as kept, the due ones by their index: no walk over the slots that wait.)
+        let mut c = [self.slots.len() as u64, 0, self.kinds[1], self.kinds[2], 0];
+        for w in self.by_due.range(..=(frame, u32::MAX)).filter_map(|(_, index)| self.slots.get(index)) {
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(w.written));
         }
         c
+    }
+}
+
+/// What a queued slot waits as, for [`TextureQueue::census`]: 0 never looked at, 1 waiting for
+/// its memory (looked at, nothing uploaded), 2 uploaded in part.
+fn waiting_kind(w: &Waiting) -> usize {
+    if w.mapped > 0 {
+        2
+    } else if w.looks > 0 {
+        1
+    } else {
+        0
     }
 }
 
@@ -3940,19 +3998,13 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
         let bias = take_twin_bias();
-        if kept.is_none() {
+        let is_made = kept.is_some();
+        self.write_stride(index, if is_made { with_twin_bias(view_stride_word(view), bias) } else { 0 });
+        if !is_made {
             null_for(view, self.at(index));
         }
         self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(
-            index,
-            if kept.is_some() {
-                with_twin_bias(view_stride_word(view), bias)
-            } else {
-                0
-            },
-        );
+        self.twin_made(index, is_made && twinned(view));
         self.update_dynamic_address(index, view_address(view).unwrap_or(0), Some(view));
         self.keep(index, kept.flatten());
     }
@@ -3993,11 +4045,13 @@ impl HostHeap {
                 flush_listed();
                 let (s0, s1) = (views.slot(at), views.slot(at + 1));
                 let (kept, cast_serial) = make_twinned_info(&view, s0, Some(s1));
+                let bias = take_twin_bias();
                 let Some(kept) = kept else {
                     null_for(&view, s0);
                     if let Some(existing) = views.made.get_mut(&words) {
                         existing.kept = None;
                         existing.twin = false;
+                        existing.stride_word = 0;
                         existing.listed.ready = (0, 0, false);
                     }
                     views.cast_serials.insert(words, u64::MAX);
@@ -4005,6 +4059,7 @@ impl HostHeap {
                 };
                 if let Some(existing) = views.made.get_mut(&words) {
                     existing.kept = kept;
+                    existing.stride_word = with_twin_bias(view_stride_word(&view), bias);
                     existing.listed.ready = (0, 0, false);
                     match cast_serial {
                         Some(cs) => {
@@ -4044,9 +4099,9 @@ impl HostHeap {
             let made = &views.made[&words];
             self.copy_listed(index, views.slot(made.at));
             if made.twin && twins {
+                self.write_stride(index, made.stride_word);
                 self.copy_listed(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                self.write_stride(index, made.stride_word);
             } else {
                 self.clear_twin(index);
                 self.write_stride(index, with_twin_bias(made.stride_word, 0));
@@ -4452,8 +4507,13 @@ impl HostHeap {
             self.put(index);
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
+        let mark = if leonida_shader::emit::constant_marks() {
+            leonida_shader::emit::SLOT_STRIDE_CONSTANT
+        } else {
+            0
+        };
+        self.write_stride(index, mark);
         self.twin_made(index, true);
-        self.write_stride(index, 0);
         self.update_dynamic_address(index, 0, None);
         self.keep_ref(index, Some(buffer));
         true
@@ -4776,18 +4836,18 @@ impl HostHeap {
                 make_twinned_info(&view, self.at(index), self.twin(index))
             };
             let bias = take_twin_bias();
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
-                self.put(index);
-            }
-            self.twin_made(index, kept.is_some() && twinned(&view));
             let is_made = kept.is_some();
             if is_made && bias != 0 {
-                // (`note_buffer` wrote the word without it.)
+                // (`note_buffer` wrote the word without it: write before publishing `put`/`twin_made`.)
                 self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
             }
+            if !is_made && !self.sampler {
+                null_for(&view, self.at(index));
+            }
+            if is_made || !self.sampler {
+                self.put(index);
+            }
+            self.twin_made(index, is_made && twinned(&view));
             self.keep(index, kept.flatten());
             self.note_cast_serial(index, cast_serial.filter(|&cs| is_made || cs != 0));
             self.quick_is(index, if later || cast_serial.is_some() { 0 } else { key });
@@ -5337,14 +5397,14 @@ fn with_twin_bias(word: u32, bias: u32) -> u32 {
 
 /// For a raw twin at `twin` showing from `start` (GPU address) `bytes`,
 /// `by` bytes before its view ([`twin_window`]): moved to the view
-/// ([`move_raw`]) where it can be, else kept with a bias ([`twin_bias`]),
-/// else made null.
+/// ([`move_raw`]) where it can be, else kept with a dword-aligned bias
+/// ([`twin_bias`]), else made null.
 fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     if by == 0 || (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, bytes, by)) {
         return;
     }
-    if twin_bias() && by < 16 && by < bytes {
+    if twin_bias() && by < 16 && by.is_multiple_of(4) && by < bytes {
         TWINS[3].fetch_add(1, Relaxed);
         TWIN_BIAS.with(|b| b.set(by));
     } else {
@@ -5405,11 +5465,11 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     if end <= start {
         return None;
     }
-    let dwords = u32::try_from((end - from) / 4).ok()?;
+    let bytes = u32::try_from(end - from).ok()?;
     if from != start {
         TWINS[1].fetch_add(1, Relaxed);
     }
-    Some((from / 4, dwords, (start - from) as u32))
+    Some((from / 4, bytes / 4, (start - from) as u32))
 }
 
 fn buffer_srv(

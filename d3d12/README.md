@@ -501,6 +501,7 @@ subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
+| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.5 to 0.667 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
 | `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
 | `play-X-720p.ps1` | Series X | 1280x720 | 0.333 | not yet |
 | `play-X-540p.ps1` | Series X | 960x540 | 0.25 | not yet |
@@ -530,8 +531,11 @@ What to expect:
   limit about a minute into the world (`0x8007000E`, then a driver fault).
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
   let eligible title memory windows use CPU-mapped VRAM while the card had room.
-  The launcher sets it by itself on PCs with under 24 GB of RAM (Windows lets
-  the card share half the RAM) and leaves it off on larger ones. Pass a cap in
+  The launcher sets it by itself on PCs with under 48 GB of RAM (Windows lets
+  the card share half the RAM), unless the card has under 6 GB, and leaves it
+  off otherwise. It only takes effect where the card has GPU upload heaps
+  (resizable BAR, and a Windows and driver that offer it): without them the
+  runtime logs once that the cap does nothing. Pass a cap in
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{LEONIDA_WINDOWS_BAR_MB='...'}`
   takes precedence.

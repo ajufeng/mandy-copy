@@ -66,6 +66,26 @@ fn the_pool_calls_every_number_once() {
     }
 }
 
+/// A pool whose share of threads can change asks for it once a batch, not for
+/// every number under its lock (the `_WIDE` switches read the environment).
+#[test]
+fn a_pools_limit_is_asked_once_a_batch() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    fn two() -> usize {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        2
+    }
+    let pool = Pool::with_limit("leonida-limit-test", 4, two);
+    for round in 1..=3 {
+        let calls: Vec<AtomicUsize> = (0..256).map(|_| AtomicUsize::new(0)).collect();
+        pool.each(calls.len(), &|i| {
+            calls[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        assert_eq!(ASKED.load(Ordering::Relaxed), round, "asked once a batch");
+    }
+}
+
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {

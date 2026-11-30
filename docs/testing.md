@@ -83,6 +83,52 @@ Run `main` the same way for comparison (`git checkout main`, rebuild, run). Then
 one line per mode, in the form `<GPU>, <driver>, Windows <build>: X of Y passed, K skipped, F failed (native);
 main at <commit>: ...`, plus any `FAIL` lines that differ from `main`.
 
+#### A runtime pull request, red and green on your fork's CI
+
+A C++ pull request to `runtime/` can be checked red and green on the Runtime workflow of your own fork, with the
+compiler the CI provides, when you cannot build it locally. It uses your fork's Actions minutes, not the project's.
+Starting a run on a fork is described in
+[Without a compiler: a CI-built runtime](#without-a-compiler-a-ci-built-runtime). A fork run does not replace the pull
+request's own CI here, nor someone else's verification: it is one more data point.
+
+1. **Bring your fork's `main` up to date** (`git push <fork> origin/main:main`). "Run workflow" lists only a
+   workflow that exists on the fork's default branch.
+2. **Make two branches from the same `main` commit**, and write that commit down:
+   - `ci-green/<N>`: `main` plus the pull request, `git merge --no-ff pr-<N>`.
+   - `ci-red/<N>`: `main` plus only the pull request's test and how it is built: the test file(s) **and** the
+     test's registration in `runtime/CMakeLists.txt` (`add_executable` / `add_test`). Apply that part of the pull
+     request's diff (`git diff <merge-base> pr-<N> -- runtime/CMakeLists.txt | git apply --3way`) rather than checking
+     out the pull request's whole `CMakeLists.txt`, which would also undo what `main` has added since.
+3. **Commit the red side's test before pushing.** `git apply --3way` only stages the CMake lines: stage the test
+   file(s) as well, check with `git diff --cached` that the staged change is just the test and its registration,
+   and commit it on `ci-red/<N>`. Without that commit the pushed branch is still the plain `main` commit, and the
+   red run has no such test.
+4. **Push both branches to the fork and start the runs**:
+   `gh workflow run runtime.yml --repo <you>/<fork> --ref ci-green/<N>`, the same with `ci-red/<N>`, then
+   `gh run list --repo <you>/<fork>` for their ids. A pull request that only adds tests has nothing to remove for
+   red: run `main` itself as the red side.
+
+When the red side proves nothing:
+
+- **The test includes a file the pull request adds** (a new header next to the code): the red branch does not
+  compile (`fatal error: ... No such file or directory`). That shows the test needs the new code, not that it catches
+  the bug. Write "red: does not build without the pull request's new file", not "red: fails".
+- **The test and its CMake lines alone pass on `main`**: the test does not exercise the change, or `main` already
+  behaves. Report "no red".
+- **The test is not registered**: if the CMake lines stay on the green side only, the red build has no such test and
+  `ctest` cannot fail it. Check that the test's name is in the red run's `ctest` output.
+
+Reading the result: open the `windows` job, step "CPU runtime tests"
+(`ctest --test-dir runtime/build --output-on-failure --timeout 300`). Each test is a line
+`k/T Test #i: <name> .... Passed` (or `***Failed`, `***Not Run (Disabled)`); the summary is
+`100% tests passed out of R`, then the tests that did not run and, on a failure, `The following tests FAILED:`.
+`R` excludes disabled tests, so report "R/R passed, D disabled (out of T)". A threaded timing test can fail once
+on a shared runner: rerun that side before calling it a regression. Other jobs (`macos`, `linux-gpu-tools`,
+`wine`) can be red on `main` too; compare with `main`'s latest Runtime run before blaming the pull request.
+
+Comment on the pull request with the two run links, the `main` commit, and per side the test's own line and the
+summary (red: ...; green: ...).
+
 ## What you need
 
 - **Python 3.12+**, which `make_game.py` requires (it stops with "Python 3.12 or newer is needed" on an older one, so
@@ -735,15 +781,16 @@ differences.
 
 ## Macs in CI
 
-The `macos` job in `.github/workflows/runtime.yml` builds the runtime on GitHub's `macos-26` arm64 runner and runs
-`ctest` and `run_gpu_tests.py` on MoltenVK on pushes to `main`, the daily schedule, and `workflow_dispatch`. The runner is a VM
-whose Metal device is "Apple Paravirtual device" (Metal family Mac2, not Apple7): MoltenVK runs on it with 32-wide
-subgroups, so the wave64 and "32 lanes on request" tests skip there (about 75 of 190 in November 2026), and Mesa's
-KosmicKrisp finds no device. `macos-15` can't build the runtime: Xcode 16's libc++ has no floating-point
-`std::from_chars`. A test known to fail on MoltenVK is listed in the step's `EXPECTED_FAILURES` with the pull
-request or coordination-issue finding that tracks it; it still runs, and `scripts/ci_expected_failures.py` fails the step
-on any other failure. It takes `FAILED_LIST EXIT_STATUS [EXPECTED ...]`, answers `--help`, and reports a list it cannot
-read or a non-numeric status as one line with exit code 2.
+The `macos` job in `.github/workflows/runtime.yml` is currently disabled: the suite passes on real Apple Silicon
+hardware, while the hosted `macos-26` arm64 VM runner hits MoltenVK/paravirtual-device failures and macOS CI is
+deferred for now. When enabled, it builds the runtime on `macos-26` and runs `ctest` and `run_gpu_tests.py` on
+MoltenVK. The runner is a VM whose Metal device is "Apple Paravirtual device" (Metal family Mac2, not Apple7):
+MoltenVK runs on it with 32-wide subgroups, so the wave64 and "32 lanes on request" tests skip there (about 75 of
+190 in November 2026), and Mesa's KosmicKrisp finds no device. `macos-15` can't build the runtime: Xcode 16's libc++
+has no floating-point `std::from_chars`. A test known to fail on MoltenVK is listed in the step's `EXPECTED_FAILURES`
+with the pull request or coordination-issue finding that tracks it; it still runs, and
+`scripts/ci_expected_failures.py` fails the step on any other failure. It takes `FAILED_LIST EXIT_STATUS [EXPECTED ...]`,
+answers `--help`, and reports a list it cannot read or a non-numeric status as one line with exit code 2.
 
 ## GPUs without fragment barycentrics (NVIDIA Volta, Pascal and older)
 

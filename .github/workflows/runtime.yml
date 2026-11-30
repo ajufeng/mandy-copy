@@ -1,5 +1,5 @@
-# Builds the loader (runtime/) with MSVC and Vulkan headers (plus GPU tools and llvmpipe tests on Linux, and MoltenVK
-# tests on a Mac) on runtime or translator changes, so a change that breaks the C++ build or tests shows up in CI.
+# Builds the loader (runtime/) with MSVC and Vulkan headers (plus GPU tools and llvmpipe tests on Linux) on runtime
+# or translator changes, so a change that breaks the C++ build or tests shows up in CI.
 name: Runtime
 
 on:
@@ -29,6 +29,7 @@ on:
       - "tools/cfg_structure.py"
       - "tools/conformance/**"
       - "tools/cpu_ref.py"
+      - "tools/descriptor_sources.py"
       - "tools/f32_fuzz.py"
       - "tools/file_mode.py"
       - "tools/first_light.py"
@@ -38,6 +39,7 @@ on:
       - "tools/gen_bcpack_runtime_tables.py"
       - "tools/gen_d3d12_stubs.py"
       - "tools/gfx10_formats.json"
+      - "tools/heap_index_census.py"
       - "tools/lane_masks.py"
       - "tools/mc_command.py"
       - "tools/mesh_compute_vs.py"
@@ -81,6 +83,7 @@ on:
       - "tools/cfg_structure.py"
       - "tools/conformance/**"
       - "tools/cpu_ref.py"
+      - "tools/descriptor_sources.py"
       - "tools/f32_fuzz.py"
       - "tools/file_mode.py"
       - "tools/first_light.py"
@@ -90,6 +93,7 @@ on:
       - "tools/gen_bcpack_runtime_tables.py"
       - "tools/gen_d3d12_stubs.py"
       - "tools/gfx10_formats.json"
+      - "tools/heap_index_census.py"
       - "tools/lane_masks.py"
       - "tools/mc_command.py"
       - "tools/mesh_compute_vs.py"
@@ -572,78 +576,6 @@ jobs:
             fi
           done <<< "$names"
 
-  # Builds the runtime on an Apple Silicon Mac and runs its tests and the hand-written GPU tests on MoltenVK. The
-  # hosted runner is a VM whose Metal device is "Apple Paravirtual device" (MTLGPUFamilyMac2, not Apple7), so
-  # Mesa's KosmicKrisp finds no device there; MoltenVK runs, with 32-wide subgroups. macos-26, not macos-15: Xcode
-  # 16's libc++ has no floating-point std::from_chars (vk_pipeline_check.cpp).
-  # Not on pull requests: runs on pushes to main, the daily schedule, and workflow_dispatch (linux-gpu-tools covers
-  # GPU shaders on every pull request).
-  macos:
-    if: github.event_name != 'pull_request'
-    runs-on: macos-26
-    timeout-minutes: 20
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - name: Install MoltenVK, the Vulkan headers and loader, llvm-mc, SPIRV-Tools and glslang
-        shell: bash
-        run: |
-          brew install llvm molten-vk vulkan-headers vulkan-loader vulkan-tools spirv-tools glslang ninja
-          LLVM_MC="$(brew --prefix llvm)/bin/llvm-mc"  # keg-only: not on PATH
-          echo "LLVM_MC=$LLVM_MC" >> "$GITHUB_ENV"
-          "$LLVM_MC" --version | grep 'LLVM version'
-      - name: MoltenVK sees a Metal device
-        run: |
-          VK_DRIVER_FILES="$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json" vulkaninfo --summary > "$RUNNER_TEMP/vulkaninfo.txt"
-          grep -E 'deviceName|driverInfo|apiVersion' "$RUNNER_TEMP/vulkaninfo.txt"
-          grep -q 'driverID *= DRIVER_ID_MOLTENVK' "$RUNNER_TEMP/vulkaninfo.txt"
-      - name: Configure
-        run: >-
-          cmake -S runtime -B runtime/build -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DVulkan_INCLUDE_DIR="$(brew --prefix)/include"
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          -DLEONIDA_REQUIRE_VULKAN=ON
-      - name: Build
-        id: macos-build
-        run: cmake --build runtime/build --parallel
-      # Required: every test passes or skips, except the ones listed here, each with the pull request that fixes it
-      # on MoltenVK. They still run and show in the log; one that passes gets a notice, so the list shrinks.
-      - name: Runtime tests on MoltenVK
-        shell: bash
-        env:
-          # Empty: every MoltenVK runtime test passes or skips. Add a test name with its tracking PR/issue if needed.
-          EXPECTED_FAILURES: ""
-        run: |
-          set +e
-          ctest --test-dir runtime/build --output-on-failure -j "$(sysctl -n hw.ncpu)" 2>&1 | tee "$RUNNER_TEMP/ctest.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          sed -n '/The following tests FAILED:/,$p' "$RUNNER_TEMP/ctest.log" |
-            sed -nE 's/^[[:space:]]+[0-9]+ - ([^ ]+) .*/\1/p' > "$RUNNER_TEMP/failed.txt"
-          python3 -I scripts/ci_expected_failures.py "$RUNNER_TEMP/failed.txt" "$status" "$EXPECTED_FAILURES"
-      - name: GPU tests on MoltenVK
-        if: ${{ !cancelled() && steps.macos-build.outcome == 'success' }}  # also after a runtime test failure
-        shell: bash
-        env:
-          # ps_ssharp: #1845 (the S#'s LOD bias, which a Metal sampler can't take).
-          EXPECTED_FAILURES: >-
-            ps_ssharp
-        run: |
-          set +e
-          python3 -I scripts/run_gpu_tests.py --build runtime/build --llvm-mc "$LLVM_MC" --work "$RUNNER_TEMP/gpu" 2>&1 |
-            tee "$RUNNER_TEMP/gpu.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          sed -n '/=== GPU TEST RESULTS ===/,$p' "$RUNNER_TEMP/gpu.log" | awk '$1 == "FAIL" { print $2 }' > "$RUNNER_TEMP/failed.txt"
-          tail -n 1 "$RUNNER_TEMP/gpu.log" >> "$GITHUB_STEP_SUMMARY"
-          python3 -I scripts/ci_expected_failures.py "$RUNNER_TEMP/failed.txt" "$status" "$EXPECTED_FAILURES"
+  # macOS CI (macos-26 / MoltenVK) is disabled for now: the suite passes on real Apple Silicon hardware, while the
+  # hosted paravirtual VM runner hits MoltenVK-specific failures and it is too early to maintain macOS CI.
+  # Restore the `macos` job from git history when macOS CI is ready to re-enable.

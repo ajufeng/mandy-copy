@@ -3521,6 +3521,45 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Leonida: `LEONIDA_PLACED_SHARDS` (on unless `0`; `LEONIDA_AB` can switch it): a placed texture found
+/// before ([`texture_at`]) is found again in one of [`PLACED_SHARD_COUNT`] tables read under a shared
+/// lock, in front of [`PLACED_TEXTURES`] and its one lock. The six list threads looked every placed
+/// view of every table up there (69,000 textures, a key of 60 bytes, a tree of some 16 levels): of
+/// their waits for contended locks 55 % were under `placed_texture` (profile `list-d207`, 2026-11-30;
+/// `view_cast_serial` alone 34 %), and the diagnostics-only count of filler twins took a second lock
+/// and a tree's search on most calls besides (with this on, only with `LEONIDA_PLACED_TWINS=1`).
+/// What a table holds is never taken out: [`PLACED_TEXTURES`] keeps its resources for the run.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    crate::toggled!("LEONIDA_PLACED_SHARDS")
+}
+
+/// The tables in front of [`PLACED_TEXTURES`] ([`placed_shards`]).
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+/// The table of [`PLACED_FOUND`] for a placed texture.
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    // The address and the width, height and format words, mixed; the top bits pick the table.
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
+/// Whether the filler twins are counted with [`placed_shards`] on (`LEONIDA_PLACED_TWINS=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn placed_twins_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACED_TWINS").is_some_and(|v| v == "1"))
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: nothing outside `copystat` (itself diagnostics-only) consumes
@@ -3631,14 +3670,22 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // Leonida: found before, found again under a shared lock (`placed_shards`).
+    let shards = placed_shards();
+    if shards
+        && let Some(&r) = placed_shard(address, desc).read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
+    {
+        return Some(r as This);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
     // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
+    // not exist, not just "does nothing"; see `PLACED_RAW`. With the
+    // tables in front (`placed_shards`), only when asked for.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
+    if raw != key && (!shards || placed_twins_counted()) {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -3652,7 +3699,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    // (Into the tables in front under the big table's lock: that lock is never taken under theirs.)
+    let found = |r: usize| {
+        if shards {
+            placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+    };
     if let Some(&r) = map.get(&(address, *desc)) {
+        found(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3674,6 +3728,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    found(out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host

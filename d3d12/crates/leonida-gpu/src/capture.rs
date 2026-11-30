@@ -243,6 +243,11 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png` in the capture folder, at half size (`crate::shown`).
+pub(crate) fn save_named(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    save_as(name, width, height, pitch, bgra, rows);
+}
+
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
@@ -582,6 +587,27 @@ fn dump_one(
                 d.Width, d.Height, d.Format.0
             );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            // Leonida: two-channel half floats (the G-buffer's motion vectors, format 34) also as they are,
+            // `<name>.bin`: width and height as two little-endian u32, then each texel's two f32, row by row.
+            // The picture scales by the largest value and drops the sign, which says nothing of their units.
+            if matches!(f.Format.0, 33 | 34)
+                && let Some(folder) = folder()
+            {
+                let (w, h) = (f.Width as usize, f.Height as usize);
+                let mut raw = Vec::with_capacity(8 + w * h * 8);
+                raw.extend((w as u32).to_le_bytes());
+                raw.extend((h as u32).to_le_bytes());
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = y * pitch + x * 4;
+                        for c in 0..2 {
+                            let v = half(u16::from_le_bytes([rows[at + 2 * c], rows[at + 2 * c + 1]]));
+                            raw.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+                let _ = std::fs::write(folder.join(format!("{name}.bin")), raw);
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

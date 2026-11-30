@@ -27,6 +27,8 @@ mod ambient;
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod census;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod shown;
 #[cfg(windows)]
 mod compose;
 pub mod console;

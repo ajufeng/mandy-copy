@@ -256,6 +256,12 @@ database says the command decodes +0x70). So the place the actions give (`game_a
 the Teleport page's own place and its saved spots) is now GET_ENTITY_COORDS on the player, read on the title's
 thread a few times a second, and `lift <metres>` sets the player that far above it.
 
+The time of day set while the title still loads can end it: run d197 set 23:00 sixty seconds after the start and the
+title stopped within two seconds (an access violation, a write of title memory in KERNELBASE on another thread).
+Set in the world (run d199, at 120 s) it did not, and the night it gave looked as it should (the moon, the stars,
+the bridge's lights, a lit porch; no one-frame dips or spikes in 545 frames). Scripts set the time once the world is
+there.
+
 ## What is not there yet, and why
 
 Stamina, fast run and swim, super jump, invisibility, ragdoll, every weapon item, moon gravity, traffic,

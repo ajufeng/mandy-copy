@@ -28,7 +28,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 9;
+const LINES: u32 = 14;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -118,7 +118,7 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
@@ -138,6 +138,7 @@ impl Counters {
             crate::drops::totals().1,
             peek(C::RecordNs),
             crate::draw::drawn(),
+            peek(C::PipelineWaitUs),
         ])
     }
 
@@ -159,7 +160,9 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let (working, private) = crate::copystat::process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
-    vec![
+    // The frame-time line's last numbers (every five seconds), once there is one.
+    let stalls = super::frametime::LAST.lock().ok().and_then(|last| *last);
+    let mut lines = vec![
         // LOCAL (11/26): with frame generation, the frames shown beside those rendered.
         match crate::fg::shown_per_frame() {
             1 => format!("FPS {:.1}  FRAME {ms:.1} MS", 1e3 / ms.max(0.001)),
@@ -173,7 +176,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
-    ]
+    ];
+    if let Some(s) = stalls {
+        lines.extend(super::frametime::panel_lines(&s, c[11] / 1e3));
+    }
+    lines
 }
 
 /// The buffers of a box that size and format.

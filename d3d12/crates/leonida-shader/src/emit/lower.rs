@@ -197,6 +197,25 @@ fn hdr_clamp() -> bool {
 thread_local! {
     /// A test's choice for [`hdr_clamp`], for its thread only.
     pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_exact`], for its thread only.
+    pub(super) static TEST_NAN_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a float compare and the program's other NaN tests tell a NaN by its bits (`|x| > the bits
+/// of infinity`, [`Lower::is_nan_f32`]) instead of an unordered `fcmp` (on; `LEONIDA_NAN_EXACT=0`: as
+/// before). The NVIDIA driver compiles DXIL under fast math and may fold a compare's NaN case away;
+/// the title's NaN guards are such compares (`v_cmp_u_f32 x, x`, `v_cmp_neq_f32 x, x`), and a NaN
+/// that passes one reaches the temporal filters, where it spreads as black blocks that grow frame by
+/// frame. Ported from voidopcode/vilocity 598050b (INFIERNOXIII, GPL-3.0-or-later; after the
+/// Whiplash-NVIDIA team's `nan_exact`), and here also for the scrub of colours and image stores
+/// (`LEONIDA_NAN_SCRUB`), whose own tests were unordered compares. Part of the shader cache key.
+fn nan_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_NAN_EXACT").is_none_or(|v| v != "0"))
 }
 
 /// The largest value [`hdr_clamp`] lets a colour be: R11G11B10_FLOAT's largest, the smallest
@@ -2415,8 +2434,9 @@ impl<'a> Lower<'a> {
             s.threads = Some([32 * waves, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             if waves > 1 {
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // Paired host groups are always 1-D (`[32 * waves, 1, 1]`), so host
+                // wave `k` already holds flat ids `32*k..32*k+31` (console base `64*k`).
+                halves = Some(NO_COUNTER);
             }
             console_lanes = true;
             s.wave_size = Some(32);
@@ -2569,20 +2589,20 @@ impl<'a> Lower<'a> {
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
                 }
             }
-            // A group of one dimension whose LDS leaves no dword for a counter (all of D3D12's
-            // 32 KiB: the title's culling program of 1,024 threads) takes its console threads
-            // from the flat id, as a host does that gives each wave a run of consecutive ids (it
-            // is only the other shapes, whose waves are tiles, that the counter is for).
-            let no_room = s.lds_dwords >= 8192 && cs.threads[1] == 1 && cs.threads[2] == 1;
+            // A 1-D group gives each host wave a consecutive run of flat ids, so it
+            // takes its console threads from the flat id without an LDS counter,
+            // entry barrier, or atomic (2-D/3-D shapes, whose waves may be tiled,
+            // keep the counter).
+            let one_d = cs.threads[1] == 1 && cs.threads[2] == 1;
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                if no_room {
+                if one_d {
                     halves = Some(NO_COUNTER);
                 } else {
                     halves = Some(s.lds_dwords);
                     s.lds_dwords += 1;
                 }
-            } else if console_lanes && group > wave && ticket_on() && !no_room {
+            } else if console_lanes && group > wave && ticket_on() && !one_d {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -5934,15 +5954,37 @@ impl<'a> Lower<'a> {
     /// is. The same finding as fxceless/victory-fork f6a09d3 (pull request
     /// #1026 there, GPL-3.0).
     fn legacy_mad(&mut self, a: V, b: V, addend: V) -> V {
+        let (orig_a, orig_b) = (a, b);
         let (a, b, addend) = (self.flush_subnormal(a), self.flush_subnormal(b), self.flush_subnormal(addend));
         let fused = self.fmad(a, b, addend);
         let c = self.cur;
         let zero = self.s.m.f32(0);
+        // +0 + addend: a zero addend's sign comes out as an addition makes it.
+        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let (fa, fb) = (self.s.m.bounded(orig_a, 12).is_some(), self.s.m.bounded(orig_b, 12).is_some());
+            let normal_finite = |l: &Self, x: V| {
+                l.s.m
+                    .float_k(x)
+                    .is_some_and(|k| k.abs() >= f32::from_bits(0x0080_0000) && k.is_finite())
+            };
+            if orig_a == orig_b || fa && fb || normal_finite(self, orig_a) || normal_finite(self, orig_b) {
+                return fused;
+            }
+            let asked = match (fa, fb) {
+                (true, _) => a,
+                (_, true) => b,
+                _ => {
+                    let (a, b) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, a, b)
+                }
+            };
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, plain, fused);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let either = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + addend: a zero addend's sign comes out as an addition makes it.
-        let plain = self.s.m.bin(c, Bin::Add, zero, addend);
         self.s.m.select(c, either, plain, fused)
     }
 
@@ -6123,10 +6165,20 @@ impl<'a> Lower<'a> {
             let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
             let half = self.s.m.i32(if self.upper { 32 } else { 0 });
             let t = self.s.m.bin(e, Bin::Add, lane, half);
-            return match self.wave_base() {
-                Some(base) => self.s.m.bin(e, Bin::Add, base, t),
-                None => t,
-            };
+            self.s.flags |= flags::WAVE_OPS;
+            if let Some(base) = self.wave_base() {
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            if self.halves == Some(NO_COUNTER) {
+                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+                let mask = self.s.m.i32(!31u32);
+                let host_base = self.s.m.bin(e, Bin::And, first, mask);
+                let one = self.s.m.i32(1);
+                let base = self.s.m.bin(e, Bin::Shl, host_base, one);
+                return self.s.m.bin(e, Bin::Add, base, t);
+            }
+            return t;
         }
         if let Some(base) = self.wave_base() {
             let rank = self.wave_rank.expect("made with the base");
@@ -6138,6 +6190,7 @@ impl<'a> Lower<'a> {
         let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
         let base = self.s.m.bin(e, Bin::And, first, mask);
+        self.s.flags |= flags::WAVE_OPS;
         self.s.m.bin(e, Bin::Add, base, lane)
     }
 
@@ -9991,11 +10044,23 @@ impl<'a> Lower<'a> {
         h
     }
 
+    /// `offset` plus `bias` in `block`, keeping 32-bit sentinel and negative
+    /// offsets (`u32::MAX * stride + field`, `x - 4` at `x = 0`) out of bounds
+    /// instead of wrapping modulo 2^32 into `[0, 16)`, the bytes before the
+    /// view (including across a 4-dword vector load or store).
+    fn add_bias(&mut self, block: usize, offset: V, bias: V) -> V {
+        let sum = self.s.m.bin(block, Bin::Add, offset, bias);
+        let ceiling = self.s.m.i32(0xFFFF_FFD0);
+        let oob = self.s.m.i32(0xFFFF_FFE0);
+        let wraps = self.s.m.cmp(block, pred::IUGT, offset, ceiling);
+        self.s.m.select(block, wraps, oob, sum)
+    }
+
     /// `offset` plus the bias of the raw twin `h` is, if it is one
     /// ([`Lower::twin_handle`]), in the current block.
     fn biased(&mut self, h: V, offset: V) -> V {
-        match self.twin_bias.get(&h) {
-            Some(&bias) => self.s.m.bin(self.cur, Bin::Add, offset, bias),
+        match self.twin_bias.get(&h).copied() {
+            Some(bias) => self.add_bias(self.cur, offset, bias),
             None => offset,
         }
     }
@@ -10017,7 +10082,7 @@ impl<'a> Lower<'a> {
         match (args.first().and_then(|h| self.twin_bias.get(h)).copied(), args.get(at)) {
             (Some(bias), Some(&offset)) => {
                 let mut moved = args.to_vec();
-                moved[at] = self.s.m.bin(block, Bin::Add, offset, bias);
+                moved[at] = self.add_bias(block, offset, bias);
                 self.s.op(block, name, attr, ret, opcode, &moved)
             }
             _ => self.s.op(block, name, attr, ret, opcode, args),
@@ -12312,7 +12377,8 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // (By its bits with [`nan_exact`]: an unordered fcmp may be folded away.)
+            let nan = if nan_exact() { self.is_nan_f32(a) } else { self.s.m.cmp(c, pred::UNO, a, a) };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -13115,7 +13181,52 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if nan_exact() && !matches!(op, "f" | "tru") {
+                    // A NaN told by its bits ([`nan_exact`]): ordered compares are the ordered
+                    // compare and no NaN, unordered ones the ordered compare of their sense or a
+                    // NaN, so that no fcmp is left whose NaN case fast math may fold away. The
+                    // halves came in as f32 (`legacyF16ToF32` keeps a NaN one).
+                    let nan_a = self.is_nan_f32(a);
+                    let nan_b = self.is_nan_f32(b);
+                    let nan = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+                    let ordered = |l: &mut Self, p| l.s.m.cmp(c, p, a, b);
+                    let lg = |l: &mut Self| {
+                        // `olt | ogt`, as below for `lg` (`fcmp one` is unordered on AMD).
+                        let lt = l.s.m.cmp(c, pred::OLT, a, b);
+                        let gt = l.s.m.cmp(c, pred::OGT, a, b);
+                        l.s.m.bin(c, Bin::Or, lt, gt)
+                    };
+                    let yes = self.s.m.bool(true);
+                    let no_nan = self.s.m.bin(c, Bin::Xor, nan, yes);
+                    match op {
+                        "o" => no_nan,
+                        "u" => nan,
+                        "lt" | "eq" | "le" | "gt" | "ge" | "lg" => {
+                            let r = match op {
+                                "lt" => ordered(self, pred::OLT),
+                                "eq" => ordered(self, pred::OEQ),
+                                "le" => ordered(self, pred::OLE),
+                                "gt" => ordered(self, pred::OGT),
+                                "ge" => ordered(self, pred::OGE),
+                                _ => lg(self),
+                            };
+                            self.s.m.bin(c, Bin::And, r, no_nan)
+                        }
+                        "nge" | "nlg" | "ngt" | "nle" | "neq" | "nlt" => {
+                            // Not >= is < or unordered, not <> is == or unordered, and so on.
+                            let r = match op {
+                                "nge" => ordered(self, pred::OLT),
+                                "nlg" => ordered(self, pred::OEQ),
+                                "ngt" => ordered(self, pred::OLE),
+                                "nle" => ordered(self, pred::OGT),
+                                "neq" => lg(self),
+                                _ => ordered(self, pred::OGE),
+                            };
+                            self.s.m.bin(c, Bin::Or, r, nan)
+                        }
+                        _ => return Err(inst.name()),
+                    }
+                } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA
@@ -14640,7 +14751,10 @@ impl<'a> Lower<'a> {
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
             let shift = self.s.m.bin(c, Bin::Shl, within, k3);
             let four = self.s.m.i32(4);
+            let at_end = self.s.m.i32(0xFFFF_FFFC);
+            let wraps = self.s.m.cmp(c, pred::EQ, aligned, at_end);
             let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            let next = self.s.m.select(c, wraps, at_end, next);
             let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
             let zero = self.s.m.i32(0);
             let k8 = self.s.m.i32(8);
@@ -15032,7 +15146,17 @@ impl<'a> Lower<'a> {
         let inf = self.s.m.f32(0x7f80_0000);
         let zero = self.s.m.f32(0);
         if !nan_scrub_holds_infinity() {
-            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            // NaN or an infinity: |f|'s bits at or past those of infinity ([`nan_exact`]), else an
+            // unordered compare, which fast math may fold to an ordered one that lets a NaN by.
+            let bad = if nan_exact() {
+                let bits = self.as_int(f);
+                let mask = self.s.m.i32(0x7FFF_FFFF);
+                let abs = self.s.m.bin(c, Bin::And, bits, mask);
+                let inf_bits = self.s.m.i32(0x7F80_0000);
+                self.s.m.cmp(c, pred::IUGE, abs, inf_bits)
+            } else {
+                self.s.m.cmp(c, pred::UGE, a, inf)
+            };
             return self.s.m.select(c, bad, zero, f);
         }
         // An infinity is the brightest a colour can be, and made 0 it was the
@@ -15044,7 +15168,7 @@ impl<'a> Lower<'a> {
         // changed, not every value past 65504 as there: 32-bit float images
         // come through here too, and a large finite number in one (a far
         // distance) is data.
-        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let nan = if nan_exact() { self.is_nan_f32(f) } else { self.s.m.cmp(c, pred::UNO, f, f) };
         let infinite = self.s.m.cmp(c, pred::OEQ, a, inf);
         let below = self.s.m.cmp(c, pred::OLT, f, zero);
         let (top, bottom) = (self.s.m.f32(HALF_MAX), self.s.m.f32(HALF_MAX | 0x8000_0000));
@@ -15060,7 +15184,7 @@ impl<'a> Lower<'a> {
             return self.scrub_nan(f);
         }
         let c = self.cur;
-        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let nan = if nan_exact() { self.is_nan_f32(f) } else { self.s.m.cmp(c, pred::UNO, f, f) };
         let zero = self.s.m.f32(0);
         self.s.m.select(c, nan, zero, f)
     }

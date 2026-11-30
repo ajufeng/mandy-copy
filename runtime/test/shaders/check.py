@@ -872,6 +872,8 @@ PIXEL_BITS = {"ps_clip_color": (0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000),
               "ps_cmp_nlg": (0x40000037, 0x40000007, 0x40000001, 0x3f800000),
               # far branches: s_getpc/s_add|s_sub/s_addc|s_subb/s_setpc forward, backward loops, conditional (.asm header)
               "ps_far_branch": (0x00000007, 0x00000013, 0x00000051, 0x0000000b),
+              # POPS wait loop: rounds with EXEC off (1, not the loop guard) and on (0) (.asm header)
+              "ps_pops_wait_loop": (0x00000001, 0x00000000, 0x3f800000, 0x3f800000),
               # 16-bit float v_cmp, all 16 predicates, e32 and e64 with swapped operands (.asm headers)
               "ps_vcmp_f16": (0x48a12080, 0x4ce9b1a2, 0x4ba72c98, 0x4fefbdba),
               "ps_vcmp_f16_e64": (0x44c11100, 0x4cf171c1, 0x47c71d18, 0x4ff77dd9),
@@ -2060,6 +2062,21 @@ def wide_pixel_skip(name, out):
     m = re.search(r"subgroup (\d+)\.\.(\d+)", out)
     seen = f": subgroup {m.group(1)}..{m.group(2)}" if m else ""
     return Skip(f"SKIP (this device cannot require a {want}-wide fragment subgroup{seen})")
+
+
+def paravirtual_exp2_skip(name, out):
+    """A Skip for the exact-power-of-two exp2 case on Apple's Paravirtual device, else None.
+
+    That device's OpExp2 lands two ulps low on 2^-125 (measured on the CI runner), while real Apple hardware returns the
+    exact pattern (measured on an M5 Max with MoltenVK 1.4.2). So the case is judged wherever the device can be exact and
+    skipped where it cannot, rather than given a tolerance that would weaken it everywhere.
+    """
+    if name != "ps_exp_f32_denorm_rt":
+        return None
+    m = re.search(r"^device: (.*)$", out, re.MULTILINE)
+    if not m or "Paravirtual" not in m.group(1):
+        return None
+    return Skip("SKIP (Apple Paravirtual: OpExp2 lands two ulps low on 2^-125, real Apple hardware is exact)")
 
 
 def f32(x):

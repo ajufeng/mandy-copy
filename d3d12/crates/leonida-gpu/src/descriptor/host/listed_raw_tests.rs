@@ -282,3 +282,175 @@ fn dump_buffer_view_descriptor_bytes() {
         );
     }
 }
+
+/// Sub-dword unaligned typed buffer views (`by % 4 != 0`, such as `R16_UINT` at an odd element or
+/// `R8_UINT` off 4 bytes) must not keep a misaligned raw twin or record an unaligned bias in
+/// `strides[slot]`; dword-aligned views (`by` in `[4, 8, 12]`) keep their biased twins; and
+/// `constant_raw_at` clears any prior bias when recycling a dynamic slot.
+#[test]
+fn sub_dword_views_null_twins_and_recycled_raw_cbv_clears_bias() {
+    if !twin_bias() {
+        return;
+    }
+    const SIZE: u64 = 4096;
+    let Some(host) = host() else { return };
+    let mut heap = HostHeap::new(false, 4).expect("a host view heap");
+    if heap.raw == 0 {
+        // Portable hosts (1,000,000-descriptor cap) still have room inside this test's small heap
+        // to exercise the exact twin-slot and stride-word machinery.
+        heap.raw = 64;
+        heap.twins = (0..32)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+    }
+    let first = heap.dynamic(8).expect("dynamic descriptor slots");
+    assert!((first + 8) <= heap.twins.len() as u32);
+
+    let title = Box::new([0u32; SIZE as usize / 4]);
+    let address = title.as_ptr() as u64;
+    struct Registration(u64);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.0 as usize, self.0);
+        }
+    }
+    crate::shadow::register(address as usize, address, SIZE);
+    let _registered = Registration(address);
+    let source = crate::shadow::find(address, SIZE).expect("the registered buffer's host copy");
+    let (target, result) = host.shared_buffer(SIZE).expect("a mapped write target");
+    let values: [u32; 16] = std::array::from_fn(|i| 0x4567_8000 + i as u32);
+    // SAFETY: live mapped buffer of SIZE bytes.
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        source.buffer.Map(0, None, Some(&mut data)).expect("map source");
+        data.cast::<[u32; 16]>().write(values);
+        source.buffer.Unmap(0, None);
+    }
+
+    let word = |h: &HostHeap, slot: u32| {
+        let (_, _, data) = h.strides.as_ref().expect("stride table mapping");
+        // SAFETY: slot is within `SLOT_STRIDES_COUNT`.
+        unsafe { (*data as *const u32).add(slot as usize).read_volatile() }
+    };
+
+    let code = crate::host::compile(TRANSFER, s!("main"), s!("cs_5_1")).expect("transfer shader");
+    // SAFETY: shader blob contains matching root signature.
+    let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+        let root = host.device.CreateRootSignature(0, &code).expect("root signature");
+        let pipeline = host
+            .device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .expect("compute pipeline");
+        (root, pipeline)
+    };
+    let strides_gpu = heap.strides_gpu().expect("strides GPU address");
+    let cpu = ListViews::new().expect("CPU descriptor staging");
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: 16,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: private CPU slot and live target buffer.
+    unsafe {
+        host.device.CreateUnorderedAccessView(&target, None::<&ID3D12Resource>, Some(&uav_desc), cpu.slot(0));
+    }
+    let out_uav_slot = first + 7;
+    heap.copy_from(out_uav_slot, cpu.slot(0));
+
+    let read_twin = |h: &HostHeap, slot: u32| -> [u32; 2] {
+        let list = host.new_list().expect("command list");
+        // SAFETY: live heap, pipeline, and mapped result buffer.
+        unsafe {
+            result.cast::<[u32; 4]>().write([0xfeed_face; 4]);
+            list.list.SetDescriptorHeaps(&[Some(h.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootDescriptorTable(0, h.gpu_handle(h.raw + slot));
+            list.list.SetComputeRootDescriptorTable(1, h.gpu_handle(out_uav_slot));
+            let constants = [0u32, 0u32, slot];
+            list.list.SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
+            list.list.SetComputeRootShaderResourceView(3, strides_gpu);
+            list.list.Dispatch(1, 1, 1);
+            list.close();
+            host.execute(&[&list]);
+            result.cast::<[u32; 2]>().read_volatile()
+        }
+    };
+
+    let resource = [1, 0, 0, 0, SIZE as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+    let mut recording = 1000u64;
+    let make_via_listed = |recording: &mut u64, view: View| {
+        let mut rec = [0u32; 8];
+        crate::descriptor::record(rec.as_mut_ptr() as u64, view);
+        *recording += 1;
+        assert!(heap.make_listed(*recording, [rec[0], rec[1], rec[2]], first).is_some());
+        flush_listed();
+    };
+    // 1. Sub-dword unaligned R16_UINT (format 57, 2 bytes) at odd FirstElement (9 -> byte 18, by = 2;
+    //    11 -> byte 22, by = 6; 13 -> byte 26, by = 10; 15 -> byte 30, by = 14) and R8_UINT (format 62,
+    //    1 byte) at FirstElement 17 (by = 1) and 19 (by = 3), both SRV and UAV.
+    for (format, elem_idx, by) in [(57u32, 9u32, 2u32), (57, 11, 6), (57, 13, 10), (57, 15, 14), (62, 17, 1), (62, 19, 3)] {
+        for unordered in [false, true] {
+            let mut desc = [0u32; 16];
+            if unordered {
+                desc[..10].copy_from_slice(&[format, 1, elem_idx, 0, 8, 0, 0, 0, 0, 0]);
+            } else {
+                desc[..10].copy_from_slice(&[format, 1, 5768, 0, elem_idx, 0, 8, 0, 0, 0]);
+            }
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            make_via_listed(&mut recording, View::Placed(unordered, resource, desc));
+            let bias_bits = (word(&heap, first) & leonida_shader::emit::VIEW_BIAS_MASK)
+                >> leonida_shader::emit::VIEW_BIAS_SHIFT;
+            assert_eq!(
+                bias_bits, 0,
+                "non-dword-aligned view (format {format}, by={by}, uav={unordered}) must not record an unaligned bias"
+            );
+            if !unordered {
+                assert_eq!(
+                    read_twin(&heap, first),
+                    [0, 0],
+                    "non-dword-aligned SRV twin (by={by}) must be null, not reading misaligned pre-view bytes"
+                );
+            }
+        }
+    }
+
+    // 2. Dword-aligned unaligned R32_UINT (format 42, 4 bytes) at FirstElement = 6 (byte 24, by = 8)
+    //    keeps its biased twin and reads [values[6], values[7]], then `constant_raw_at` on the same
+    //    slot clears the bias bits to 0.
+    let mut aligned8 = [0u32; 16];
+    aligned8[..10].copy_from_slice(&[42, 1, 5768, 0, 6, 0, 2, 0, 0, 0]);
+    (aligned8[10], aligned8[11]) = (address as u32, (address >> 32) as u32);
+    make_via_listed(&mut recording, View::Placed(false, resource, aligned8));
+    let bias_bits = (word(&heap, first) & leonida_shader::emit::VIEW_BIAS_MASK)
+        >> leonida_shader::emit::VIEW_BIAS_SHIFT;
+    assert_eq!(bias_bits, 8, "8-byte-offset R32_UINT view must record bias=8");
+    assert_eq!(read_twin(&heap, first), [values[6], values[7]]);
+
+    // Recycle `first` with `constant_raw_at` on a 256-byte-aligned address inside `source.buffer`.
+    let gpu_base = source.gpu(address);
+    assert!(
+        heap.constant_raw_at(first, &source.buffer, gpu_base + 256, 256),
+        "constant_raw_at should succeed on 16-byte-aligned GPU address"
+    );
+    let recycled_bias = (word(&heap, first) & leonida_shader::emit::VIEW_BIAS_MASK)
+        >> leonida_shader::emit::VIEW_BIAS_SHIFT;
+    assert_eq!(
+        recycled_bias, 0,
+        "constant_raw_at must clear stale twin bias when recycling a dynamic slot"
+    );
+}

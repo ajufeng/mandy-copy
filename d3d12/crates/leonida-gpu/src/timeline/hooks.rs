@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use super::record::{in_recorder, kernel, on, standing, stood_at, ticks, waited, woken};
 
 type Handle = *mut c_void;
 
@@ -34,7 +34,7 @@ macro_rules! wrapped {
                     // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
-                    if !on() {
+                    if !on() || in_recorder() {
                         // SAFETY: the caller's own call.
                         return unsafe { real($($arg),*) };
                     }

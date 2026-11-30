@@ -362,7 +362,7 @@ class ImageAtomicsGuardTests(unittest.TestCase):
 
         # Wrong-width data operands on extra 32-bit ops and cmpswap must still raise Unsupported.
         for bad in (
-            "image_atomic_swap v[0:1], v[1:2], s[4:11] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+            "image_atomic_swap v[0:1], v[1:2], s[4:11] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
             "image_atomic_inc v[0:1], v[1:2], s[4:11] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
             "image_atomic_cmpswap v0, v[1:2], s[4:11] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
         ):
