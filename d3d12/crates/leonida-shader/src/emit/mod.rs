@@ -1761,12 +1761,16 @@ mod tests {
     #[test]
     fn dual_backedge_wave_read_compiles_and_dispatches() {
         use super::bitcode::{Attr, Bin, Term};
-        use super::shader::Shader;
+        use super::shader::{flags, Shader};
         let mut s = Shader::new(false);
+        s.flags |= flags::WAVE_OPS;
         s.threads = Some([1, 1, 1]);
-        let uav = s.root_uav_handle(0);
         let zero = s.m.i32(0);
         let one = s.m.i32(1);
+        let four = s.m.i32(4);
+        let tag = s.m.i32(0x1234);
+        let undef_i32 = s.m.undef(s.t.i32);
+        let uav = s.heap_handle_at(s.entry, zero, false, false, (11 | 0x1000, 0), true);
         let tid = s.op(s.entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
         let initial = s.m.bin(s.entry, Bin::Add, tid, one);
         let outer = s.m.new_block();
@@ -1780,7 +1784,7 @@ mod tests {
         let inner_phi = s.m.phi(inner, s.t.i32);
         let enter = s.m.cmp(inner, super::bitcode::pred::NE, inner_phi, zero);
         s.m.terminate(inner, Term::CondBr(enter, read, exit));
-        let lane = s.op(read, "waveGetLaneIndex.i32", Attr::ReadOnly, s.t.i32, 111, &[]);
+        let lane = s.op(read, "waveGetLaneIndex", Attr::ReadOnly, s.t.i32, 111, &[]);
         let read_value = s.op(
             read,
             "waveReadLaneAt.i32",
@@ -1793,9 +1797,7 @@ mod tests {
         let next = s.m.bin(latch, Bin::Sub, read_value, one);
         let which = s.m.cmp(latch, super::bitcode::pred::NE, next, zero);
         s.m.terminate(latch, Term::CondBr(which, inner, outer));
-        s.m.terminate(exit, Term::Ret);
-        s.m.set_phi(outer_phi, vec![(initial, s.entry), (zero, latch)]);
-        s.m.set_phi(inner_phi, vec![(outer_phi, outer), (next, latch)]);
+        let stored = s.m.bin(exit, Bin::Add, inner_phi, tag);
         let mask = s.m.i8(1);
         s.op(
             exit,
@@ -1803,8 +1805,21 @@ mod tests {
             Attr::NoUnwind,
             s.t.void,
             140,
-            &[uav, zero, zero, inner_phi, zero, zero, zero, mask, one],
+            &[
+                uav,
+                zero,
+                undef_i32,
+                stored,
+                undef_i32,
+                undef_i32,
+                undef_i32,
+                mask,
+                four,
+            ],
         );
+        s.m.terminate(exit, Term::Ret);
+        s.m.set_phi(outer_phi, vec![(initial, s.entry), (zero, latch)]);
+        s.m.set_phi(inner_phi, vec![(outer_phi, outer), (next, latch)]);
         let dxil = s.finish();
         if let Some(path) = std::env::var_os("LEONIDA_SYNTHETIC_DXIL_FILE") {
             std::fs::write(path, &dxil).unwrap();
@@ -1827,7 +1842,7 @@ mod tests {
                 static_samplers: Vec::new(),
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
-                root_uavs: vec![0],
+                root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
             };
@@ -1842,7 +1857,7 @@ mod tests {
                     groups: [1, 1, 1],
                 },
             ).unwrap();
-            assert_eq!(out[0][0], 0);
+            assert_eq!(out[0][0], 0x1234);
         }
     }
 
