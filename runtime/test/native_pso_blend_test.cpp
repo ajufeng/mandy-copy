@@ -20,12 +20,18 @@ void check(bool ok, const char* what) {
 
 void put(std::vector<std::uint8_t>& b, std::size_t at, std::uint32_t v) { std::memcpy(b.data() + at, &v, 4); }
 
-// A blob of `size` bytes with the tag, CB_TARGET_MASK and CB_BLEND0..7 at the measured offsets for its family.
-std::vector<std::uint8_t> blob_a(std::size_t size, std::uint32_t tag, std::uint32_t mask, std::uint32_t blend) {
+// A blob of `size` bytes with the tag, CB_SHADER_MASK, CB_COLOR_CONTROL, CB_TARGET_MASK and CB_BLEND0..7 at the
+// measured offsets for its family.
+constexpr std::uint32_t kCbNormal = 0x00cc0010u;
+
+std::vector<std::uint8_t> blob_a(std::size_t size, std::uint32_t tag, std::uint32_t target_mask, std::uint32_t blend,
+                                 std::uint32_t shader_mask = 0xffffffffu, std::uint32_t color_control = kCbNormal) {
     std::vector<std::uint8_t> b(size, 0);
     const std::size_t shift = size > 420 ? np::kStateAMeshShift : 0;
     put(b, 0, tag);
-    put(b, np::kStateATargetMask + shift, mask);
+    put(b, np::kStateAShaderMask + shift, shader_mask);
+    put(b, np::kStateAColorControl + shift, color_control);
+    put(b, np::kStateATargetMask + shift, target_mask);
     for (std::size_t i = 0; i < 8; ++i) put(b, np::kStateABlend + shift + 4 * i, blend + static_cast<std::uint32_t>(i));
     return b;
 }
@@ -43,11 +49,59 @@ bool same(const np::TargetBlend& t, bool enable, std::uint8_t s, std::uint8_t d,
 void decode() {
     // Both families and every measured size; the low bits 3 and 4 of the tag vary (0x4005d800/08/10).
     for (std::size_t size : {380u, 388u, 420u, 464u, 488u, 520u}) {
-        const auto b = blob_a(size, 0x4005d808, 0x00ff, 0xe5010504);
+        const auto b = blob_a(size, 0x4005d808, 0x00ff, 0xe5010504, 0x0fff, kCbNormal);
         const auto r = np::decode_state_a_blend(b);
-        check(r && r->target_mask == 0x00ff && r->blend[0] == 0xe5010504 && r->blend[7] == 0xe501050b,
+        check(r && r->shader_mask == 0x0fff && r->color_control == kCbNormal && r->cb_target_mask == 0x00ff &&
+                  r->target_mask == 0x00ff && r->blend[0] == 0xe5010504 && r->blend[7] == 0xe501050b,
               size > 420 ? "a mesh-family blob reads its registers 84 bytes further on"
-                         : "a vertex-family blob reads CB_TARGET_MASK at +0x78 and CB_BLEND0..7 at +0xd0");
+                         : "a vertex-family blob reads +0x78/+0x7c/+0xcc and CB_BLEND0..7 at +0xd0");
+    }
+    // CB_TARGET_MASK == 0 with nonzero CB_SHADER_MASK (occlusion-query / depth-pass PSOs): effective write mask is 0.
+    for (std::size_t size : {388u, 480u}) {
+        const auto b = blob_a(size, 0x4005d800, 0x00000000u, 0x80000000u, 0x0000000fu, kCbNormal);
+        const auto r = np::decode_state_a_blend(b);
+        const auto t = r ? np::d3d12_blend(*r, 1) : std::nullopt;
+        check(r && r->shader_mask == 0xf && r->cb_target_mask == 0 && r->target_mask == 0 && t &&
+                  (*t)[0].write_mask == 0,
+              size > 420 ? "mesh blob: CB_TARGET_MASK == 0 masks off colour writes despite CB_SHADER_MASK"
+                         : "vertex blob: CB_TARGET_MASK == 0 masks off colour writes despite CB_SHADER_MASK");
+    }
+    // Partial channel masking: effective mask is CB_SHADER_MASK & CB_TARGET_MASK.
+    {
+        const auto b = blob_a(388u, 0x4005d800, 0x8f3717u, 0x80000000u, 0xffffffu, kCbNormal);
+        const auto r = np::decode_state_a_blend(b);
+        const auto t = r ? np::d3d12_blend(*r, 6) : std::nullopt;
+        check(r && r->target_mask == 0x8f3717u && t && (*t)[0].write_mask == 0x7 && (*t)[1].write_mask == 0x1 &&
+                  (*t)[2].write_mask == 0x7 && (*t)[3].write_mask == 0x3 && (*t)[4].write_mask == 0xf &&
+                  (*t)[5].write_mask == 0x8,
+              "partial channel masks in CB_TARGET_MASK apply per render target");
+    }
+    {
+        const auto b = blob_a(388u, 0x4005d800, 0x00ffu, 0x80000000u, 0x007fu, kCbNormal);
+        const auto r = np::decode_state_a_blend(b);
+        check(r && r->target_mask == 0x007fu, "effective mask intersects CB_SHADER_MASK and CB_TARGET_MASK");
+    }
+    // Dual-source pipeline: CB_SHADER_MASK exports MRT0+MRT1 (0xff), CB_TARGET_MASK writes RT0 RGB (0x7), SRC1 blend.
+    {
+        const auto b = blob_a(388u, 0x4005d800, 0x00000007u, 0xf1010f01u, 0x000000ffu, kCbNormal);
+        const auto r = np::decode_state_a_blend(b);
+        const auto t = r ? np::d3d12_blend(*r, 1) : std::nullopt;
+        check(r && r->target_mask == 0x7u && t && (*t)[0].enable && (*t)[0].dst == 16 && (*t)[0].dst_alpha == 18 &&
+                  (*t)[0].write_mask == 0x7,
+              "dual-source pipeline keeps SRC1 factors and applies RT0 CB_TARGET_MASK nibble");
+    }
+    // CB_COLOR_CONTROL.MODE [6:4] == 0 (CB_DISABLE) zeroes the effective write mask even if both masks are nonzero.
+    {
+        const auto b = blob_a(388u, 0x4005d800, 0x0000000fu, 0x80000000u, 0x0000000fu, 0x00cc0000u);
+        const auto r = np::decode_state_a_blend(b);
+        check(r && r->color_control == 0x00cc0000u && r->target_mask == 0u,
+              "CB_COLOR_CONTROL MODE == 0 (CB_DISABLE) zeroes the effective write mask");
+    }
+    {
+        const auto b = blob_a(388u, 0x4005d800, 0x0000000fu, 0x80000000u, 0x0000000fu, 0x00cc0011u);
+        const auto r = np::decode_state_a_blend(b);
+        check(r && r->target_mask == 0x0000000fu,
+              "CB_COLOR_CONTROL 0x00cc0011 (MODE == CB_NORMAL with low bit set) preserves the mask");
     }
     const char* why = nullptr;
     check(!np::decode_state_a_blend(blob_a(400, 0x4005d800, 0xf, 0x80000000), &why) && why &&

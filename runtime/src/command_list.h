@@ -229,7 +229,13 @@ struct TargetView {
     std::uint32_t first_layer;
     std::uint32_t layer_count;
     ColorViewFormat format = ColorViewFormat::resource;
+    bool read_only_depth = false;    // D3D12_DSV_FLAG_READ_ONLY_DEPTH
+    bool read_only_stencil = false;  // D3D12_DSV_FLAG_READ_ONLY_STENCIL
+    // Explicit zero-initialized padding so bytewise descriptor comparisons (e.g. memcmp in d3d12_clear_test)
+    // never observe uninitialized trailing struct padding under MSVC.
+    std::uint8_t pad_[6] = {};
 };
+static_assert(sizeof(TargetView) == 32);
 
 // D3D12_RECT: right and bottom are exclusive.
 struct Rect {
@@ -464,6 +470,7 @@ struct Draw {
     bool mesh = false;
     std::shared_ptr<const DrawViewports> viewports;  // non-null when >1 viewport or >1 scissor was bound
     std::array<float, 2> depth_bounds{0, 1};  // OMSetDepthBounds (min, max); used by depth-bounds pipelines only
+    std::uint8_t pixel_mask = 0x0Fu;          // OMSetSampleMaskX 2x2 quad mask (0xF: all pixels kept, unmasked)
 };
 
 // Only indirect draws allocate this extra payload. Copies of the IR share both its
@@ -515,6 +522,13 @@ struct WriteImmediate {
     std::uint64_t address;
     std::uint32_t value;
     std::uint32_t mode;
+};
+
+// CopyMemoryToMemoryX (Xbox Series console list slot 62, older layout slot 60): linear byte copy by GPU VA.
+struct CopyMemoryCmd {
+    std::uint64_t dst = 0;
+    std::uint64_t src = 0;
+    std::uint64_t size = 0;
 };
 
 // D3D12_SUBRESOURCE_RANGE_UINT64 of a dependent resource: [begin, end) in bytes of one subresource
@@ -590,6 +604,13 @@ struct SamplePositions {
 
     static constexpr bool valid_grid(std::uint32_t samples, std::uint32_t pixels) {
         return (pixels == 1 || pixels == 4) && samples && !(samples & (samples - 1)) && samples <= 16 / pixels;
+    }
+
+    // The sample counts that take programmable positions: D3D12 only has them for multisampled targets, so a 1x image
+    // never gets Vulkan sample locations. Creating every 1x depth image sample-locations compatible (and carrying
+    // sample locations through its transitions) lost the device on NVIDIA in the world phase.
+    static constexpr bool programmable_count(std::uint32_t samples) {
+        return samples >= 2 && samples <= 16 && !(samples & (samples - 1));
     }
 };
 
@@ -720,9 +741,10 @@ struct AccelerationStructurePostbuild {
 
 using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, GlobalBarrier, BufferBarrier,
                              TextureBarrier, ClearRenderTarget, ClearDepthStencil, CopyBuffer, CopyTexture,
-                             CopyResource, ResolveSubresource, Predication, SamplePositions, ClearUnorderedAccess, DiscardResource,
-                             WriteImmediate, label::Write, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
-                             ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
+                             CopyResource, ResolveSubresource, Predication, SamplePositions, ClearUnorderedAccess,
+                             DiscardResource, WriteImmediate, CopyMemoryCmd, label::Write, AtomicCopyBuffer,
+                             BeginQuery, EndQuery, ResolveQueries, DebugMarker, ExecuteIndirect,
+                             BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
                              AccelerationStructurePostbuild, IndirectRasterDraw>;
 
 struct DrawCommandView {
@@ -832,7 +854,7 @@ public:
     }
     bool draw(Draw&& draw) {
         if (!draw.pipeline) return false;
-        if (!draw.count || !draw.instances) return !closed_;
+        if (!draw.count || !draw.instances || (draw.mesh && !draw.first)) return !closed_;
         return append(std::move(draw));
     }
 
@@ -878,6 +900,18 @@ public:
     bool write_immediate(const WriteImmediate& write) {
         if (!write.address || write.address % 4 || write.mode > write_immediate_mode::marker_out) return false;
         return append(write);
+    }
+
+    // CopyMemoryToMemoryX: non-null, non-overflowing GPU virtual addresses; zero-size or self-copy is a no-op.
+    bool copy_memory(const CopyMemoryCmd& copy) {
+        if (!copy.dst || !copy.src) return false;
+        if (!copy.size) return !closed_;
+        if (copy.dst > UINT64_MAX - copy.size || copy.src > UINT64_MAX - copy.size) return false;
+        if (copy.dst == copy.src) return !closed_;
+        return append(copy);
+    }
+    bool copy_memory(std::uint64_t dst, std::uint64_t src, std::uint64_t size) {
+        return copy_memory(CopyMemoryCmd{dst, src, size});
     }
 
     // AtomicCopyBufferUINT/UINT64: both offsets aligned to the copy's size and each dependency on a named resource with
@@ -992,6 +1026,18 @@ public:
     bool close() {
         if (closed_) return false;
         closed_ = true;
+        predication_captures_ = 0;
+        runs_shaders_ = false;
+        has_rt_ds_clear_ = false;
+        for (const Command& command : commands_) {
+            if (std::holds_alternative<ClearRenderTarget>(command) ||
+                std::holds_alternative<ClearDepthStencil>(command))
+                has_rt_ds_clear_ = true;
+            if (const auto* p = std::get_if<Predication>(&command); p && p->buffer) ++predication_captures_;
+            if (std::holds_alternative<Dispatch>(command) || draw_command(command).state ||
+                std::holds_alternative<ExecuteIndirect>(command))
+                runs_shaders_ = true;
+        }
         return true;
     }
 
@@ -1000,12 +1046,18 @@ public:
         commands_.clear();
         active_.clear();
         closed_ = false;
+        predication_captures_ = 0;
+        runs_shaders_ = false;
+        has_rt_ds_clear_ = false;
         stamp_.restamp();
         return true;
     }
 
     bool closed() const { return closed_; }
     std::span<const Command> commands() const { return commands_; }
+    std::uint64_t predication_captures() const noexcept { return predication_captures_; }
+    bool runs_shaders() const noexcept { return runs_shaders_; }
+    bool has_rt_ds_clear() const noexcept { return has_rt_ds_clear_; }
 
 private:
     static bool valid(const TargetView& target) { return target.resource && target.layer_count; }
@@ -1044,6 +1096,9 @@ private:
     std::vector<Command> commands_;
     std::vector<BeginQuery> active_;  // queries begun and not yet ended
     bool closed_ = false;
+    std::uint64_t predication_captures_ = 0;
+    bool runs_shaders_ = false;
+    bool has_rt_ds_clear_ = false;
     command_list_epochs::Stamp stamp_;  // when this recording began: a copy the layer retires waits for it
 };
 

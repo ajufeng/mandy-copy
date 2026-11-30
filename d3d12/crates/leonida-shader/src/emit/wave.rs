@@ -100,8 +100,8 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// Value `Value` from before the section, read from console lane `u32`.
+    Own(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -128,6 +128,8 @@ pub(crate) enum Sym {
 pub(crate) enum Shape {
     K(u32),
     Value(Value),
+    /// Console lane `u32`'s value of `Value` from before the section, in every lane.
+    Lane(Value, u32),
     /// The lane's own `mask ? src : ident`.
     Masked(Value, Value, u32),
     /// `op` over every lane.
@@ -195,7 +197,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                 && let Some(l) = lane_number(lane)
                 && let Some(&sym) = left.get(l as usize)
                 // (a lane's own value stays a lane read)
-                && !matches!(sym, Sym::Own(_))
+                && !matches!(sym, Sym::Own(..))
                 && let Some(shape) = single(sym, wave)
             {
                 reads.insert(w, shape);
@@ -385,7 +387,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Own(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -607,7 +609,9 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, sl)), Some(m))
+                            if sl == l as u32 && masked.contains(&m) =>
+                        {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -728,7 +732,8 @@ fn single(s: Sym, wave: u32) -> Option<Shape> {
     let all = u64::MAX >> (64 - wave);
     match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, lane) if lane < wave => Some(Shape::Lane(x, lane)),
         Sym::Red {
             op: Some(op),
             src,
@@ -770,6 +775,14 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    if let Sym::Own(x, 0) = first
+        && lanes
+            .iter()
+            .enumerate()
+            .all(|(l, &s)| s == Sym::Own(x, l as u32))
+    {
+        return Some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -788,7 +801,8 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
+            Sym::Own(x, lane) if (lane as usize) < lanes.len() => Some(Shape::Lane(x, lane)),
             Sym::Red {
                 op: Some(op),
                 src,

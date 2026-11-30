@@ -83,13 +83,18 @@ class SwizzleExecTests(unittest.TestCase):
         for pattern in ("QUAD_PERM,1,0,3,2", "SWAP,1"):
             lines = [line.replace("QUAD_PERM,1,0,3,2", pattern) for line in instructions]
             spv = support.translate_lines("ps_swizzle_exec", lines)
-            for lanes in (32, 7):
-                with self.subTest(pattern=pattern, lanes=lanes):
-                    # Lane 0 reads disabled lane 1. Lane 1 keeps its destination. Lanes 2/3 exchange active data.
-                    expected = [0, 0x3f000000, 0x3f400000, 0x3f400000] * 8
-                    if lanes == 7:
-                        expected[6] = 0  # translator's model for absent lane 7; unverified on hardware
-                    self.assertEqual(run(spv, lanes, 32), expected[:lanes])
+            self.assertIn("OpGroupNonUniformQuadSwap", spv)
+            for lanes, helpers in ((32, ()), (8, (3, 7))):
+                with self.subTest(pattern=pattern, lanes=lanes, helpers=helpers):
+                    # Lane 0 reads disabled lane 1 -> 0. Lane 1 keeps its destination.
+                    # Lanes 2 and 3 exchange active data even when lane 3 is a helper invocation.
+                    expected = [0, 0x3f000000, 0x3f400000, 0x3f400000] * (lanes // 4)
+                    memory = si.run_workgroup(
+                        spv, lanes, 32,
+                        inputs_for=lambda i: {"%wg_id": (0, 0, 0), "%local_id": (i, 0, 0), "%sg_lane": i % 32},
+                        push_constants=VSHARP + [0] * 28, memory={}, helpers=helpers)
+                    got = [memory.get(4 * k) for k in range(lanes)]
+                    self.assertEqual(got, expected)
 
 
 def model(addrs, exec_mask, offset, lanes=32):

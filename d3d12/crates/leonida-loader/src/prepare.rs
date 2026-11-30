@@ -142,14 +142,22 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
         if block < 8 || at + block > end {
             break;
         }
-        for entry in (at + 8..at + block).step_by(2) {
+        // Whole entries of this block only (an odd size leaves a byte that is
+        // not one), and no page so high that an entry's place overflows: a
+        // malformed table yields fewer relocations, not a panic or a read of
+        // the next block (after edsuuu/VI-BR-PORT df2b835d7).
+        let mut entry = at + 8;
+        while entry + 2 <= at + block {
             let Some(e) = bytes.get(entry..entry + 2) else {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            if e >> 12 == DIR64
+                && let Some(target) = page.checked_add(u32::from(e & 0xFFF))
+            {
+                out.push((entry, target));
             }
+            entry += 2;
         }
         at += block;
     }
@@ -279,5 +287,27 @@ mod tests {
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
+    }
+
+    /// A relocation block of an odd size whose page lies so high that its entry's place
+    /// passes 4 GiB gives no relocation: no overflow, and the byte left over past the
+    /// block's last whole entry is not read as one (with the next byte it would be a DIR64).
+    #[test]
+    fn a_malformed_relocation_block_gives_nothing() {
+        const DIR64: u16 = 10;
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let info = ImageInfo::parse(&bytes).unwrap();
+        let d = layout::data_directory_offset(&bytes, dir::BASERELOC).unwrap();
+        let rva = layout::read_u32(&bytes, d).unwrap();
+        assert!(layout::read_u32(&bytes, d + 4).unwrap() >= 12, "the test binary has base relocations");
+        let start = info.rva_to_file_offset(rva).unwrap() as usize;
+        // The table: one block of 11 bytes, its header (page, size), one entry, one byte.
+        bytes[d + 4..d + 8].copy_from_slice(&11u32.to_le_bytes());
+        bytes[start..start + 4].copy_from_slice(&0xFFFF_F800u32.to_le_bytes());
+        bytes[start + 4..start + 8].copy_from_slice(&11u32.to_le_bytes());
+        bytes[start + 8..start + 10].copy_from_slice(&(DIR64 << 12 | 0x900).to_le_bytes());
+        bytes[start + 10] = 0;
+        bytes[start + 11] = (DIR64 << 4) as u8;
+        assert!(dir64_relocations(&bytes, &info).is_empty());
     }
 }

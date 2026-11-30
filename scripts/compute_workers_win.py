@@ -119,6 +119,15 @@ def drain(h):
         time.sleep(.02)
 
 
+def _worker_executable():
+    # Inside a Windows venv, sys.executable is a launcher stub that spawns the base interpreter as a second process,
+    # filling the two-process Job Object limit before a tool starts. Run the base interpreter directly when available.
+    base = getattr(sys, "_base_executable", None)
+    if base and os.path.isfile(base):
+        return base
+    return sys.executable
+
+
 @contextlib.contextmanager
 def start(request, mib, lock):
     if type(lock) is not int or lock <= 0:
@@ -133,7 +142,7 @@ def start(request, mib, lock):
         si = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [lock]})
         os.set_handle_inheritable(lock, True)
         try:
-            p = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--shard"],
+            p = subprocess.Popen([_worker_executable(), "-I", "-B", str(Path(__file__).resolve()), "--shard"],
                                  stdin=subprocess.PIPE, startupinfo=si, close_fds=True, creationflags=LOW)
         finally:
             os.set_handle_inheritable(lock, False)

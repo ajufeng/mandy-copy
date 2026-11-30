@@ -284,6 +284,14 @@ int main() {
     CHECK(!SamplePositions::valid_grid(8, 4));
     CHECK(!SamplePositions::valid_grid(3, 1));
     CHECK(!SamplePositions::valid_grid(4, 0));
+    CHECK(!SamplePositions::programmable_count(1));  // a 1x depth image stays plain: no sample-locations flag or barrier info
+    CHECK(SamplePositions::programmable_count(2));
+    CHECK(SamplePositions::programmable_count(4));
+    CHECK(SamplePositions::programmable_count(8));
+    CHECK(SamplePositions::programmable_count(16));
+    CHECK(!SamplePositions::programmable_count(0));
+    CHECK(!SamplePositions::programmable_count(3));
+    CHECK(!SamplePositions::programmable_count(32));
     CommandList sampled;
     SamplePositions pattern{4, 4};
     pattern.positions[15] = {-8, 7};

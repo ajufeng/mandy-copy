@@ -53,7 +53,7 @@ def build(root):
 
 
 def test_vs_input_survey():
-    """Runs under pytest (CI's translator-tests job) and as a plain script."""
+    """Runs under pytest (CI's linux-python-and-viewer job) and as a plain script."""
     with tempfile.TemporaryDirectory() as tmp:
         dx = build(tmp)
         r = V.survey(dx)

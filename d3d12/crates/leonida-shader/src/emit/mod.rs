@@ -94,6 +94,7 @@ mod lds_exact;
 mod lds_flags;
 mod lds_init;
 mod lower;
+mod mesh_counts;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -101,6 +102,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(all(test, windows))]
+mod twin_bias_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -140,7 +143,7 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -428,10 +431,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
 /// wave-wide form ([`widen`]), whose two group barriers each cost the water's
 /// `CS_TransmissionVolumetrics` (`6f225b641c5b0708`) 76-80 ms of an RTX 4060 Ti's frame.
 /// `LEONIDA_PAIRED_LANES`:
-/// - unset or `1`: right before the wave-wide form, for the programs that form is tried for
-///   (every other form refused them; the 2-D tile groups of one console wave unless
-///   `LEONIDA_WAVE_WIDE_LAST` says otherwise, and with `LEONIDA_WAVE_WIDE=1`). No program another
-///   form takes changes.
+/// - unset or `1`: right before the wave-wide form, for any console wave64 compute program
+///   every earlier form refused (the 2-D tile groups of one console wave as well as 1-D groups
+///   with divergent cross-half LDS regions, and earlier when `LEONIDA_WAVE_WIDE=1`). No program
+///   another form takes changes.
 /// - `exact`: also before anything approximate. Once the forms that are exact without a group
 ///   barrier have refused a program (as it is, without its early-outs or skips, each host wave
 ///   on its own where that is the allocation idiom), the paired form is tried, before the exact
@@ -986,9 +989,10 @@ pub fn emit(
         // group [`widen`] does, `0` none; `LEONIDA_WAVE_WIDE=0` turns the form off everywhere.
         let last = std::env::var("LEONIDA_WAVE_WIDE_LAST").ok();
         let tile = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads[0] > 1 && cs.threads[1] > 1);
-        if wide_option.is_none() && !wide_on && !driver_loop && (last.as_deref() == Some("all") || tile && last.as_deref() != Some("0")) {
+        if wide_option.is_none() && !wide_on && !driver_loop && last.as_deref() != Some("0") {
             // First the paired form, which takes these programs without the wave-wide form's
-            // exchanges (the water's `CS_TransmissionVolumetrics` family).
+            // exchanges (the water's `CS_TransmissionVolumetrics` family, and 1-D groups whose
+            // divergent LDS regions the other forms refused).
             if pairs == PairedLanes::BeforeWide {
                 let again = paired(c, native, p, why);
                 report("paired lanes", &again);
@@ -996,22 +1000,24 @@ pub fn emit(
                     return again.map(|(shader, _)| shader);
                 }
             }
-            let deep = if std::env::var_os("LEONIDA_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0") {
-                form("without skips, scalars followed", ir::without_skips(p, true))
-            } else {
-                None
-            };
-            let bases = [
-                deep.as_ref().map(|f| &f.0),
-                forms[1].1.as_ref().map(|f| &f.0),
-                forms[0].1.as_ref().map(|f| &f.0),
-                Some(p),
-            ];
-            if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, false);
-                report("wave-wide branches (last of all)", &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
+            if last.as_deref() == Some("all") || tile {
+                let deep = if std::env::var_os("LEONIDA_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0") {
+                    form("without skips, scalars followed", ir::without_skips(p, true))
+                } else {
+                    None
+                };
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                if let Some(base) = bases.into_iter().flatten().next() {
+                    let again = widen(c, native, base, why, false);
+                    report("wave-wide branches (last of all)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
                 }
             }
         }
@@ -1223,9 +1229,6 @@ fn paired(
     let crate::native::StageIo::Cs(cs) = native.io else {
         return no("the paired form outside compute");
     };
-    if crate::spill::is_spilled(native) {
-        return no("the paired form for a spilled program");
-    }
     let threads = cs.threads.iter().product::<u32>();
     if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
         return no("the paired form in a thread group that does not fill its console waves");
@@ -1337,14 +1340,11 @@ fn barriers_on_every_way(p: &ir::Program) -> bool {
 
 /// Which programs get the branches that close or leave their loops taken by each host wave
 /// together where cross-lane code depends on the wave ([`emit_program`]). `LEONIDA_LOOPS_WAVE`:
-/// - unset or `0`: none, as before;
-/// - `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `0`: none;
 /// - `2`: every compute program.
 ///
-/// Off until it has run in the game: the fork it is from has it on, for the water's tile
-/// list, on another set of forms (its host waves meet in pairs where this tree runs each on
-/// its own or pairs lanes in a thread), and here `1` is another translation for many
-/// programs. Counted offline for 32-lane waves over the title's compute programs but the
+/// Counted offline for 32-lane waves over the title's compute programs but the
 /// 1,004 of the ray-tracing resolve (the 456 of them looked at are of console waves of 32,
 /// which `1` leaves alone): of 1,551 (1,043 of console wave64) 159 are translated with their
 /// loops' branches each host wave's, every one in the form it had; 45 more have such
@@ -1358,18 +1358,18 @@ fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs {
         return false;
     }
-    #[cfg(test)]
-    let asked = TEST_LOOPS_WAVE.get();
-    #[cfg(not(test))]
-    let asked: Option<u8> = None;
-    let mode = asked.unwrap_or_else(|| {
+    let default_mode = || {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("LEONIDA_LOOPS_WAVE").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
+            Some("0") => 0,
             Some("2") => 2,
-            _ => 0,
+            _ => 1,
         })
-    });
+    };
+    #[cfg(test)]
+    let mode = TEST_LOOPS_WAVE.get().unwrap_or_else(default_mode);
+    #[cfg(not(test))]
+    let mode = default_mode();
     match mode {
         1 => native.wave64 && lower::host_max_wave() == 32,
         2 => true,
@@ -2452,7 +2452,7 @@ mod tests {
 
     /// A pixel shader writing a constant colour.
     #[cfg(windows)]
-    fn constant_color() -> Vec<u8> {
+    pub(super) fn constant_color() -> Vec<u8> {
         let mut s = Shader::new(true);
         s.outputs.push(SigElement {
             name: "SV_Target".into(),
@@ -3399,7 +3399,9 @@ mod tests {
                     &root,
                     &pso,
                     &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        roots: std::iter::once((0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0])))
+                            .chain(super::host::strides_root(&cs, vec![0; views.len()]))
+                            .collect(),
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],

@@ -241,6 +241,14 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// How many of `threads` (this one counted) take part now: all of them unless a switch
+    /// changes it while the title runs ([`each_view`]).
+    limit: fn() -> usize,
+}
+
+/// [`Pool::limit`] for a pool whose threads all take part.
+fn all_threads() -> usize {
+    usize::MAX
 }
 
 struct State {
@@ -266,12 +274,17 @@ impl Pool {
     }
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
+        Self::with_limit(name, threads, all_threads)
+    }
+
+    fn with_limit(name: &'static str, threads: usize, limit: fn() -> usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            limit,
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -281,19 +294,22 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                pool.help(i)
             });
         }
         pool
     }
 
-    fn help(&self) {
+    fn help(&self, helper: usize) {
         // (The thread that calls `each` waits for this one's share:
         // `LEONIDA_HELPER_PRIORITY`.)
         let mut priority = crate::cores::Priority::new();
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            // (A helper past the pool's limit now leaves the work to the others; the thread that
+            // called `each` always works, so the batch ends.)
+            let taken = if helper < (self.limit)() { take(&mut state) } else { None };
+            let Some((work, i)) = taken else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
@@ -328,7 +344,7 @@ impl Pool {
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
         drop(state);
-        if count > self.threads {
+        if count > self.threads || (self.limit)() < self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
@@ -390,10 +406,34 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("LEONIDA_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "leonida-records" } else { "leonida-views" }, threads.clamp(1, 16))
+            let asked: Option<usize> = std::env::var("LEONIDA_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok());
+            let name = if records { "leonida-records" } else { "leonida-views" };
+            match asked {
+                Some(threads) => Pool::new(name, threads.clamp(1, 16)),
+                // Leonida: the wide count is made, and how many take part follows the switch.
+                None if records => Pool::with_limit(name, RECORD_THREADS[1], || RECORD_THREADS[usize::from(wide("LEONIDA_RECORD_THREADS_WIDE"))]),
+                None => Pool::with_limit(name, VIEW_THREADS[1], || VIEW_THREADS[usize::from(wide("LEONIDA_VIEW_THREADS_WIDE"))]),
+            }
         })
         .each(count, f);
+}
+
+/// Threads of the pool for the views picked by index ([`each_view`]): as before, and with
+/// `LEONIDA_VIEW_THREADS_WIDE=1`. That pool looks at the heap's slots for the list ahead of each
+/// frame, 6-10 ms of the 10-14 the submitting thread stood for (RX 6800, 2026-11-29, ab-01/ab-02).
+const VIEW_THREADS: [usize; 2] = [4, 8];
+/// Threads of the pool for the heaps' records ([`each_view`]): as before, and with
+/// `LEONIDA_RECORD_THREADS_WIDE=1`. The submitting thread waited 5-7 ms a frame for that round at
+/// the end of a submission (same runs).
+const RECORD_THREADS: [usize; 2] = [6, 10];
+
+/// Whether a `..._WIDE` switch is on: by turns with `LEONIDA_AB`, else `1` in its variable.
+fn wide(switch: &'static str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(switch) {
+        return on;
+    }
+    std::env::var(switch).is_ok_and(|v| v.trim() == "1")
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.

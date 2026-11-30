@@ -145,10 +145,15 @@ public:
     bool custom_border_color = false;  // VK_EXT_custom_border_color and customBorderColors enabled
     bool custom_border_color_without_format = false;
     bool shader_output_viewport_index = false;  // Vulkan 1.2 shaderOutputViewportIndex enabled
+    bool vulkan_memory_model = false;           // Vulkan 1.2 vulkanMemoryModel enabled
+    bool vulkan_memory_model_device_scope = false;  // Vulkan 1.2 vulkanMemoryModelDeviceScope enabled
     bool request_buffer_marker = false;  // set before initialize(): enable VK_AMD_buffer_marker where available
     bool buffer_marker = false;          // VK_AMD_buffer_marker is enabled
     bool request_null_descriptor = false;  // set before initialize(): enable VK_EXT_robustness2 nullDescriptor
     bool null_descriptor = false;          // VK_EXT_robustness2 and nullDescriptor are enabled
+    bool request_shader_image_int64_atomics = false;  // set before initialize(): enable VK_EXT_shader_image_atomic_int64
+    bool shader_image_int64_atomics = false;          // VK_EXT_shader_image_atomic_int64 + R64_UINT atomic storage enabled
+    bool r64ui_transfer_dst = false;                  // VK_FORMAT_R64_UINT supports optimal TRANSFER_DST_BIT (1x1 fallback)
     // VK_EXT_external_memory_host is enabled when non-zero: its minImportedHostPointerAlignment.
     VkDeviceSize host_pointer_alignment = 0;
 
@@ -457,6 +462,10 @@ private:
         enable12.samplerFilterMinmax = sampler_filter_minmax;
         shader_output_viewport_index = features12.shaderOutputViewportIndex == VK_TRUE;
         enable12.shaderOutputViewportIndex = shader_output_viewport_index;
+        vulkan_memory_model = features12.vulkanMemoryModel == VK_TRUE;
+        vulkan_memory_model_device_scope = vulkan_memory_model && features12.vulkanMemoryModelDeviceScope == VK_TRUE;
+        enable12.vulkanMemoryModel = vulkan_memory_model ? VK_TRUE : VK_FALSE;
+        enable12.vulkanMemoryModelDeviceScope = vulkan_memory_model_device_scope ? VK_TRUE : VK_FALSE;
         enable12.bufferDeviceAddress = VK_TRUE;
 
         const std::uint32_t graphics_count = std::max(1u, std::min(queue_count_wanted, family_queue_count));
@@ -698,6 +707,32 @@ private:
             *v13_.next() = &robustness2;
         }
 
+        VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+        if (request_shader_image_int64_atomics && enable.shaderInt64 &&
+            std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
+                return std::strcmp(e.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0;
+            })) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &image_atomic_int64};
+            instance_fn<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(physical, &query);
+            VkFormatProperties r64{};
+            instance_fn<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(
+                physical, VK_FORMAT_R64_UINT, &r64);
+            constexpr VkFormatFeatureFlags kR64AtomicFeatures =
+                VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+            r64ui_transfer_dst = (r64.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+            const bool r64_transfer_ok = null_descriptor || r64ui_transfer_dst;
+            shader_image_int64_atomics = image_atomic_int64.shaderImageInt64Atomics == VK_TRUE &&
+                                         (r64.optimalTilingFeatures & kR64AtomicFeatures) == kR64AtomicFeatures &&
+                                         r64_transfer_ok;
+            if (shader_image_int64_atomics) {
+                image_atomic_int64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+                image_atomic_int64.shaderImageInt64Atomics = VK_TRUE;
+                image_atomic_int64.pNext = *v13_.next();
+                *v13_.next() = &image_atomic_int64;
+            }
+        }
+
         // VK_EXT_external_memory_host where the device has it (OpenExistingHeapFromAddress).
         for (const auto& extension : extensions) {
             if (std::strcmp(extension.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) != 0) continue;
@@ -782,6 +817,7 @@ private:
 #endif
         if (custom_border_color) device_extensions.push_back(custom_border_color_name);
         if (null_descriptor || robust_index_view) device_extensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        if (shader_image_int64_atomics) device_extensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
         if (mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         buffer_marker = request_buffer_marker && std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
             return std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0;

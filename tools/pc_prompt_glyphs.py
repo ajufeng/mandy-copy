@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""Builds the keyboard-and-mouse button prompt movie from a folder of pictures the player names.
+"""Builds the keyboard-and-mouse button prompt movie: from the built-in key caps, or from pictures the player names.
 
 The title has one set of button prompt glyphs, a Scaleform movie of 38 one-frame vector sprites
 ``platform_xbsx.input_icons.Main_Button_<N>`` (N = 4..39, 58, 59: see docs/prompt_glyphs.md). This tool turns a
 set of flat-coloured pictures, one PNG per N, into the vector shapes of such a movie; the runtime (leonida-hle,
 `glyphs`) serves it in place of the title's own while the keyboard and mouse are in use. Standard library only.
 
+Without ``--glyphs`` the pictures are the built-in set (`builtin`): key caps, arrow keys and a mouse drawn by this
+file in code (no picture, font or Pillow needed), each inside the outline of the Xbox glyph it stands in for and
+covering no more of the canvas (`XBOX_AREA`), with the keys of the runtime's on-foot keyboard table (`BUILTIN`).
+tools/prompt_glyph_movies.py builds this movie and the PlayStation one for the launcher and make_game.py.
+
     # over the title's own movie (the confirmed way: its ActionScript, export and class tables are kept, only the
     # drawings change). Reads the stream from your own data.rpf, read-only; the output holds those tags of the
     # game's movie, so keep it on your PC and never commit it.
+    python -I tools/pc_prompt_glyphs.py --from-archive "<package>/data.rpf" --out pc_prompt_glyphs.gfx
     python -I tools/pc_prompt_glyphs.py --glyphs <folder> --from-archive "<package>/data.rpf" --out pc_prompt_glyphs.gfx
 
     # standalone, with the ActionScript block of tools/ps_prompt_glyphs.py (never run in the title)
-    python -I tools/pc_prompt_glyphs.py --glyphs <folder> --pad-inflated 28148 --out pc_prompt_glyphs.gfx
+    python -I tools/pc_prompt_glyphs.py --pad-inflated 28148 --out pc_prompt_glyphs.gfx
 
-    python -I tools/pc_prompt_glyphs.py --glyphs <folder> --sheet sheet.png    # the vector result, drawn back
-    python -I tools/pc_prompt_glyphs.py --selftest                             # needs no pictures and no game file
+    python -I tools/pc_prompt_glyphs.py --sheet sheet.png         # the vector result, drawn back
+    python -I tools/pc_prompt_glyphs.py --pictures <folder>       # the built-in pictures as PNG files
+    python -I tools/pc_prompt_glyphs.py --selftest                # needs no pictures and no game file
 
-The pictures: ``<folder>/platform_pc.input_icons.Main_Button_<N>.png`` (any ``*Main_Button_<N>.png`` is taken),
+The player's pictures: ``<folder>/platform_pc.input_icons.Main_Button_<N>.png`` (any ``*Main_Button_<N>.png`` is taken),
 8-bit, square, the 64 x 64 glyph canvas with one more canvas pixel on every side, drawn at a whole multiple (4x is
 264 x 264). Three flat colours: black, white and the grey (103, 103, 103), with anti-aliased edges, transparent
 where nothing is drawn. The pictures are the player's own: nothing here ships them, and the movie built from them
@@ -1187,6 +1194,331 @@ def sheet(drawn, size, columns=8):
     return w, h, bytes(out)
 
 
+# ---------------------------------------------------------------- the built-in set
+
+# The Xbox glyph each slot stands in for, measured on the user's own movie (2026-11-29, drawn at 4x with
+# tools/xbox_prompt_glyphs.py, only these numbers kept): how much of the canvas it covers, in canvas pixels, and
+# its outline. "disc": a round button of diameter 64 centred on the canvas (the face buttons, the sticks, Menu and
+# View; the D-pad is a cross whose arms reach the same circle); "box": the slot's own bounds (`swf.BOUNDS`, the
+# triggers, the bumpers and the stick presses). A built-in picture stays inside that outline and covers no more.
+XBOX_AREA = dict.fromkeys(set(swf.GLYPHS), 3216)  # the disc: pi * 32 * 32
+XBOX_AREA.update({4: 2341, 5: 2339, 6: 2343, 7: 2343, 8: 2341, 9: 2342, 10: 2345, 11: 2343,
+                  16: 2534, 25: 2534, 34: 2161, 36: 2161, 35: 3534, 37: 3496})
+XBOX_OUTLINE = {n: "box" if n in swf.BOUNDS else "disc" for n in swf.GLYPHS}
+
+# What each slot shows on the keyboard and mouse: the keys of the on-foot table of the runtime's keyboard
+# (d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs, SHARED and FOOT_ONLY) for the pad input the Xbox glyph
+# stands for (docs/prompt_glyphs.md, "N to button"); the mouse is the right stick (`MouseLook`).
+#   ("key", label)            one key cap        ("wide", label)    a wider cap, for a long name
+#   ("pair", a, b, "v"/"h")   two caps           ("cluster", top, (left, middle, right))   four caps, an inverted T
+#   ("mouse", what)           "move", "updown", "leftright", or "left"/"right": that button lit
+UP, DOWN, LEFT, RIGHT = "^", "v", "<", ">"  # arrows on a cap
+BUILTIN = {
+    4: ("key", UP), 5: ("key", DOWN), 6: ("key", LEFT), 7: ("key", RIGHT),
+    8: ("cluster", UP, (LEFT, DOWN, RIGHT)), 9: ("cluster", UP, (LEFT, DOWN, RIGHT)),
+    10: ("pair", UP, DOWN, "v"), 11: ("pair", LEFT, RIGHT, "h"),
+    12: ("key", "W"), 13: ("key", "S"), 14: ("key", "A"), 15: ("key", "D"), 16: ("wide", "SHIFT"),
+    17: ("cluster", "W", ("A", "S", "D")), 18: ("pair", "W", "S", "v"), 19: ("pair", "A", "D", "h"),
+    20: ("cluster", "W", ("A", "S", "D")),
+    21: ("mouse", "move"), 22: ("mouse", "move"), 23: ("mouse", "move"), 24: ("mouse", "move"),
+    25: ("key", "C"), 26: ("mouse", "move"), 27: ("mouse", "updown"), 28: ("mouse", "leftright"),
+    29: ("mouse", "move"),
+    30: ("wide", "SPACE"), 31: ("wide", "CTRL"), 32: ("key", "R"), 33: ("key", "F"),
+    34: ("wide", "TAB"), 35: ("mouse", "right"), 36: ("key", "Q"), 37: ("mouse", "left"),
+    38: ("key", "ESC"), 39: ("key", "M"),
+    58: ("cluster", "W", ("A", "S", "D")), 59: ("mouse", "move"),
+}
+
+
+def _ellipse(cx, cy, rx, ry, a0, a1, steps=16):
+    return [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+             cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps))) for i in range(steps + 1)]
+
+
+# A stroke font of its own (the PlayStation tool's has only the letters of L1, R2 and so on): per letter, its
+# width (the height is 1) and its strokes, polylines through the middle of the line, y downwards. A stroke that
+# turns a corner is one polyline (a mitred join); separate strokes meet end to middle, never end to end.
+LETTERS = {
+    "A": (0.62, [[(0.0, 1.0), (0.31, 0.0), (0.62, 1.0)], [(0.1, 0.67), (0.52, 0.67)]]),
+    "B": (0.58, [_ellipse(0.33, 0.75, 0.25, 0.25, -90, 90) + [(0.0, 1.0), (0.0, 0.0)]
+                 + _ellipse(0.31, 0.25, 0.23, 0.25, -90, 90), [(0.0, 0.5), (0.33, 0.5)]]),
+    "C": (0.58, [_ellipse(0.31, 0.5, 0.31, 0.5, -42, -318, 24)]),
+    "D": (0.6, [[(0.0, 0.0), (0.22, 0.0)] + _ellipse(0.22, 0.5, 0.38, 0.5, -90, 90) + [(0.0, 1.0), (0.0, -0.08)]]),
+    "E": (0.54, [[(0.54, 0.0), (0.0, 0.0), (0.0, 1.0), (0.54, 1.0)], [(0.0, 0.5), (0.46, 0.5)]]),
+    "F": (0.52, [[(0.52, 0.0), (0.0, 0.0), (0.0, 1.0)], [(0.0, 0.48), (0.44, 0.48)]]),
+    "H": (0.6, [[(0.0, 0.0), (0.0, 1.0)], [(0.6, 0.0), (0.6, 1.0)], [(0.0, 0.5), (0.6, 0.5)]]),
+    "I": (0.34, [[(0.17, 0.0), (0.17, 1.0)], [(0.0, 0.0), (0.34, 0.0)], [(0.0, 1.0), (0.34, 1.0)]]),
+    "L": (0.52, [[(0.0, 0.0), (0.0, 1.0), (0.52, 1.0)]]),
+    "M": (0.74, [[(0.0, 1.0), (0.0, 0.0), (0.37, 0.66), (0.74, 0.0), (0.74, 1.0)]]),
+    "P": (0.56, [[(0.0, 1.0), (0.0, 0.0), (0.3, 0.0)] + _ellipse(0.3, 0.27, 0.26, 0.27, -90, 90)
+                 + [(0.0, 0.54)]]),
+    "Q": (0.66, [_ellipse(0.33, 0.5, 0.33, 0.5, 0, 360, 32), [(0.4, 0.66), (0.68, 1.02)]]),
+    "R": (0.58, [[(0.0, 1.0), (0.0, 0.0), (0.3, 0.0)] + _ellipse(0.3, 0.26, 0.26, 0.26, -90, 90)
+                 + [(0.0, 0.52)], [(0.26, 0.52), (0.58, 1.0)]]),
+    "S": (0.56, [_ellipse(0.28, 0.255, 0.27, 0.245, -25, -270, 16)[:-1]
+                 + _ellipse(0.28, 0.745, 0.28, 0.255, -90, 155, 16)]),
+    "T": (0.6, [[(0.0, 0.0), (0.6, 0.0)], [(0.3, 0.0), (0.3, 1.0)]]),
+    "W": (0.84, [[(0.0, 0.0), (0.2, 1.0), (0.42, 0.3), (0.64, 1.0), (0.84, 0.0)]]),
+}
+ARROW = {UP: 0, RIGHT: 90, DOWN: 180, LEFT: 270}  # degrees clockwise from up
+
+
+class Drawing:
+    """A picture of the built-in set: drawn in canvas pixels (the 64 x 64 box), painted at `scale` with the
+    `MARGIN` around it by the exact-area `Canvas`, in the three colours the tracer reads."""
+
+    def __init__(self, scale):
+        self.scale = scale
+        self.canvas = Canvas((CANVAS + 2 * MARGIN) * scale, (CANVAS + 2 * MARGIN) * scale)
+
+    def _px(self, p):
+        return (p[0] + MARGIN) * self.scale, (p[1] + MARGIN) * self.scale
+
+    def contour(self, start, segs, colour):
+        self.canvas.fill([(self._px(start), [(s[0],) + tuple(self._px(p) for p in s[1:]) for s in segs])],
+                         RGBA[colour])
+
+    def poly(self, points, colour):
+        self.contour(points[0], [("L", p) for p in points[1:]] + [("L", points[0])], colour)
+
+    def stroke(self, points, width, colour):
+        kept = [points[0]]
+        for p in points[1:]:
+            if math.hypot(p[0] - kept[-1][0], p[1] - kept[-1][1]) > 1e-6:
+                kept.append(p)
+        self.poly(swf.stroke(kept, width), colour)
+
+    def rrect(self, x0, y0, x1, y1, radius, colour):
+        self.contour(*rounded(x0, y0, x1, y1, radius), colour)
+
+
+def rounded(x0, y0, x1, y1, radii):
+    """A rounded rectangle as a contour (start, segments), each quarter round two quadratic curves; `radii` one
+    number, or (top left, top right, bottom right, bottom left)."""
+    tl, tr, br, bl = radii if isinstance(radii, tuple) else (radii,) * 4
+    segs = []
+    far = 1 / math.cos(math.pi / 8)  # a control point of an eighth of a circle is this far out
+
+    def corner(cx, cy, r, a0):
+        if r <= 0:
+            segs.append(("L", (cx, cy)))
+            return
+        for half in (0, 1):
+            m, b = math.radians(a0 + 45 * half + 22.5), math.radians(a0 + 45 * (half + 1))
+            segs.append(("Q", (cx + r * far * math.cos(m), cy + r * far * math.sin(m)),
+                         (cx + r * math.cos(b), cy + r * math.sin(b))))
+
+    start = (x0 + tl, y0)
+    segs.append(("L", (x1 - tr, y0)))
+    corner(x1 - tr, y0 + tr, tr, -90)
+    segs.append(("L", (x1, y1 - br)))
+    corner(x1 - br, y1 - br, br, 0)
+    segs.append(("L", (x0 + bl, y1)))
+    corner(x0 + bl, y1 - bl, bl, 90)
+    segs.append(("L", (x0, y0 + tl)))
+    corner(x0 + tl, y0 + tl, tl, 180)
+    if segs[-1][-1] != start:
+        segs.append(("L", start))
+    return start, segs
+
+
+def flatten_contour(start, segs, steps=8):
+    """The points of a contour, its curves cut into `steps` straight pieces."""
+    pts, here = [start], start
+    for s in segs:
+        if s[0] == "L":
+            pts.append(s[1])
+        else:
+            (cx, cy), (ex, ey) = s[1], s[2]
+            for k in range(1, steps + 1):
+                u = k / steps
+                pts.append(((1 - u) ** 2 * here[0] + 2 * u * (1 - u) * cx + u * u * ex,
+                            (1 - u) ** 2 * here[1] + 2 * u * (1 - u) * cy + u * u * ey))
+        here = s[-1]
+    return pts[:-1] if pts[-1] == pts[0] else pts
+
+
+def clip(points, keep):
+    """The part of a polygon on the side of a line that `keep` = (a, b, c) accepts: a x + b y <= c."""
+    a, b, c = keep
+    out = []
+    for i, p in enumerate(points):
+        q = points[(i + 1) % len(points)]
+        dp, dq = a * p[0] + b * p[1] - c, a * q[0] + b * q[1] - c
+        if dp <= 0:
+            out.append(p)
+        if (dp < 0) != (dq < 0) and dp != dq:
+            t = dp / (dp - dq)
+            out.append((p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t))
+    return out
+
+
+def label_width(text, h):
+    """How wide `text` is at height `h` in the built-in font (letters, or one arrow)."""
+    if text in ARROW:
+        return 0.8 * h
+    return sum(LETTERS[ch][0] for ch in text) * h + 0.16 * h * (len(text) - 1)
+
+
+def arrow_points(way, cx, cy, h, shaft=0.2):
+    """An arrow `h` long pointing `way`, centred on (cx, cy), as a polygon (clockwise on screen)."""
+    a = math.radians(ARROW[way])
+    s, head, neck = shaft * h, 0.8 * h, -h / 2 + 0.48 * h
+    pts = [(0, -h / 2), (head / 2, neck), (s / 2, neck), (s / 2, h / 2), (-s / 2, h / 2), (-s / 2, neck),
+           (-head / 2, neck)]
+    return [(cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)) for x, y in pts]
+
+
+def draw_label(d, text, cx, cy, h, colour="K"):
+    """`text` centred on (cx, cy), `h` canvas pixels tall: letters of the stroke font, or one arrow."""
+    if text in ARROW:
+        d.poly(arrow_points(text, cx, cy, h), colour)
+        return
+    thick = max(0.15 * h, 1.4)
+    x = cx - label_width(text, h) / 2
+    top = cy - h / 2
+    for ch in text:
+        width, strokes = LETTERS[ch]
+        # The line's outer edges, not its middle, reach the letter's box.
+        sx, sy = (width * h - thick) / width if width else 0, h - thick
+        for line in strokes:
+            d.stroke([(x + thick / 2 + px * sx, top + thick / 2 + py * sy) for px, py in line], thick, colour)
+        x += width * h + 0.16 * h
+
+
+def draw_cap(d, x0, y0, x1, y1, text, h=None):
+    """A key cap: a black rim (heavier at the bottom, its edge), a white face, the label on it in black."""
+    small = min(x1 - x0, y1 - y0)
+    radius = min(max(0.19 * small, 3.0), 9.0)
+    rim = min(max(0.06 * small, 1.6), 2.8)
+    lip = 1.6 * rim
+    d.rrect(x0, y0, x1, y1, radius, "K")
+    d.rrect(x0 + rim, y0 + rim, x1 - rim, y1 - lip, max(radius - rim, 1.0), "W")
+    fx0, fy0, fx1, fy1 = x0 + rim, y0 + rim, x1 - rim, y1 - lip
+    if h is None:
+        h = 0.5 * (fy1 - fy0) if text in ARROW else 0.52 * (fy1 - fy0)
+        h = min(h, 0.78 * (fx1 - fx0 - 2 * rim) / max(label_width(text, 1.0), 1e-6))
+    draw_label(d, text, (fx0 + fx1) / 2, (fy0 + fy1) / 2, h)
+
+
+def draw_mouse(d, what, x0, y0, x1, y1):
+    """A mouse seen from above: a black outline, a white body, the two buttons split off at the top; `what` names
+    the button that is lit (grey), if any."""
+    w = x1 - x0
+    rim = max(0.085 * w, 1.8)
+    outer = (w / 2, w / 2, 0.42 * w, 0.42 * w)
+    d.rrect(x0, y0, x1, y1, outer, "K")
+    body = rounded(x0 + rim, y0 + rim, x1 - rim, y1 - rim, tuple(r - rim for r in outer))
+    d.contour(*body, "W")
+    split, mid, line = y0 + 0.44 * (y1 - y0), (x0 + x1) / 2, max(0.6 * rim, 1.4)
+    if what in ("left", "right"):
+        shape = flatten_contour(*body, steps=12)
+        shape = clip(shape, (0.0, 1.0, split))
+        shape = clip(shape, (1.0, 0.0, mid) if what == "left" else (-1.0, 0.0, -mid))
+        d.poly(shape, "G")
+    d.stroke([(x0 + rim / 2, split), (x1 - rim / 2, split)], line, "K")
+    d.stroke([(mid, y0 + rim / 2), (mid, split)], line, "K")
+
+
+def draw_moves(d, what, cx, cy, reach, size, edge=1.3):
+    """Arrows pointing out from (cx, cy), their tips `reach` from it: up and down, left and right, or all four.
+    White with a black edge `edge` wide, like the caps, so they show on a dark scene and a light one."""
+    ways = {"move": (UP, DOWN, LEFT, RIGHT), "updown": (UP, DOWN), "leftright": (LEFT, RIGHT)}[what]
+    for way in ways:
+        a = math.radians(ARROW[way])
+        along = reach - size / 2
+        pts = arrow_points(way, cx + along * math.sin(a), cy - along * math.cos(a), size, shaft=0.32)
+        d.poly(swf.stroke(pts, 2 * edge, closed=True), "K")
+        d.poly(pts, "K")
+        d.poly(pts, "W")
+
+
+def builtin_picture(n, scale=4):
+    """The built-in picture of slot `n`: (width, height, RGBA), as `read_png` gives a picture of the player's."""
+    kind, *what = BUILTIN[n]
+    d = Drawing(scale)
+    if kind == "key":
+        if n == 36:  # the bumper's place: a band 39 pixels tall
+            draw_cap(d, 13, 14, 51, 50, what[0])
+        else:
+            draw_cap(d, 8, 8, 56, 56, what[0], h=16 if len(what[0]) > 1 else None)
+    elif kind == "wide":
+        text = what[0]
+        if n == 34:
+            box = (5, 15, 59, 49)
+        elif n == 16:
+            box = (2, 16, 62, 48)
+        else:
+            box = (3, 17, 61, 47)
+        x0, y0, x1, y1 = box
+        h = min(0.5 * (y1 - y0), 0.8 * (x1 - x0 - 8) / label_width(text, 1.0))
+        draw_cap(d, x0, y0, x1, y1, text, h)
+    elif kind == "pair":
+        a, b, way = what
+        k, gap = 25, 2
+        if way == "v":
+            draw_cap(d, 32 - k / 2, 32 - k - gap / 2, 32 + k / 2, 32 - gap / 2, a)
+            draw_cap(d, 32 - k / 2, 32 + gap / 2, 32 + k / 2, 32 + k + gap / 2, b)
+        else:
+            draw_cap(d, 32 - k - gap / 2, 32 - k / 2, 32 - gap / 2, 32 + k / 2, a)
+            draw_cap(d, 32 + gap / 2, 32 - k / 2, 32 + k + gap / 2, 32 + k / 2, b)
+    elif kind == "cluster":
+        top, row = what
+        k, gap = 17, 1.5
+        y_top = 32 - (2 * k + gap) / 2
+        draw_cap(d, 32 - k / 2, y_top, 32 + k / 2, y_top + k, top)
+        for i, text in enumerate(row):
+            x = 32 - k / 2 + (i - 1) * (k + gap)
+            draw_cap(d, x, y_top + k + gap, x + k, y_top + 2 * k + gap, text)
+    elif kind == "mouse":
+        which = what[0]
+        if which in ("left", "right"):
+            draw_mouse(d, which, 16, 5, 48, 59)
+        else:
+            draw_mouse(d, None, 21.5, 16.5, 42.5, 47.5)
+            draw_moves(d, which, 32, 32, 29.2, 11.5)
+    else:
+        raise ValueError(kind)
+    c = d.canvas
+    return c.w, c.h, c.rgba()
+
+
+def builtin(scale=4):
+    """The built-in set, {n: (width, height, RGBA)}: original key caps and a mouse drawn here, one picture per
+    slot. Slots that show the same thing share the same picture."""
+    made = {}
+    out = {}
+    for n in sorted(swf.GLYPHS):
+        key = BUILTIN[n] + ((n,) if n in (16, 34, 36) else ())
+        if key not in made:
+            made[key] = builtin_picture(n, scale)
+        out[n] = made[key]
+    return out
+
+
+def footprint(n, w, h, rgba):
+    """How a picture of slot `n` sits against the Xbox glyph there: (whether every pixel drawn is inside its
+    outline, the canvas pixels it covers, the Xbox glyph's)."""
+    scale = w // (CANVAS + 2 * MARGIN)
+    x0, y0, x1, y1 = (v / swf.TWIP for v in swf.BOUNDS.get(n, (0, 0, swf.BOX, swf.BOX)))
+    inside_all, covered = True, 0
+    for y in range(h):
+        cy = (y + 0.5) / scale - MARGIN
+        o = y * w * 4 + 3
+        for x in range(w):
+            a = rgba[o + 4 * x]
+            if not a:
+                continue
+            covered += a
+            cx = (x + 0.5) / scale - MARGIN
+            if XBOX_OUTLINE[n] == "disc":
+                ok = math.hypot(cx - 32, cy - 32) <= 32 + 0.5 / scale
+            else:
+                ok = x0 - 0.5 / scale <= cx <= x1 + 0.5 / scale and y0 - 0.5 / scale <= cy <= y1 + 0.5 / scale
+            inside_all = inside_all and ok
+    return inside_all, covered / 255 / scale / scale, XBOX_AREA[n]
+
+
 # ---------------------------------------------------------------- pictures, movie, report
 
 NAME = re.compile(r"Main_Button_(\d+)\.png$", re.IGNORECASE)
@@ -1328,7 +1660,11 @@ def selftest():
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--glyphs", help="the folder of pictures (one *Main_Button_<N>.png per N)")
+    ap.add_argument("--glyphs", help="the folder of pictures (one *Main_Button_<N>.png per N); without it, the "
+                                     "built-in set")
+    ap.add_argument("--builtin", action="store_true",
+                    help="the built-in key caps and mouse (the default when --glyphs is not given)")
+    ap.add_argument("--pictures", help="write the pictures traced (the built-in set's, or yours) to this folder")
     ap.add_argument("--out", help="write the uncompressed movie (GFX header + tags) here")
     ap.add_argument("--from-archive", help="build over the title's own movie in this data.rpf (see above)")
     ap.add_argument("--base", help="build over this inflated movie file instead of the archive")
@@ -1341,11 +1677,18 @@ def main(argv):
     args = ap.parse_args(argv)
     if args.selftest:
         selftest()
-    if not args.glyphs:
+    if args.glyphs and args.builtin:
+        ap.error("--glyphs and --builtin both choose the pictures: give one")
+    if not (args.out or args.sheet or args.pictures or args.glyphs or args.builtin):
         if not args.selftest:
             ap.print_help()
         return
-    pictures = read_folder(args.glyphs)
+    pictures = read_folder(args.glyphs) if args.glyphs else builtin()
+    if args.pictures:
+        os.makedirs(args.pictures, exist_ok=True)
+        for n, picture in sorted(pictures.items()):
+            with open(os.path.join(args.pictures, "platform_pc.input_icons.Main_Button_%d.png" % n), "wb") as f:
+                f.write(write_png(*picture))
     glyphs = trace(pictures, args.tolerance)
     if args.from_archive or args.base:
         if args.base:

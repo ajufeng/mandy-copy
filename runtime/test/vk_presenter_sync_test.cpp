@@ -401,7 +401,8 @@ int main(int argc, char** argv) {
             EXPECT(presenter.present_planes(planes, true) == VK_SUCCESS);
             EXPECT(presenter.presented() == shown && !presenter.last_present_tore());
             EXPECT(capture_matches({51, 153, 230}, 2));
-            EXPECT(gate.signal(1));   // releases the render, then the presents, in order, on this thread
+            EXPECT(gate.signal(1));   // releases the render, then the presents, in order
+            context.holds().wait_barriers_drained(UINT64_MAX);
             EXPECT(queue.idle());
             EXPECT(presenter.presented() == shown + 3 && presenter.composed_presents() >= 1);
             // The composed frame (0.2, 0.8, 0.4 in the plane) is the last one shown; a blank last would be black.
@@ -432,6 +433,7 @@ int main(int argc, char** argv) {
                 EXPECT(presenter.present(1, true) == VK_SUCCESS);             // queued behind it
                 EXPECT(presenter.presented() == shown);
             }
+            context.holds().wait_barriers_drained(UINT64_MAX);
             EXPECT(presenter.presented() == shown + 1);
             std::printf("presenter sync: Present queued behind a destroyed queue's held work ran\n");
         }

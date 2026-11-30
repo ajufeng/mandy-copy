@@ -123,16 +123,18 @@ class BarrierCountsInLdsTests(unittest.TestCase):
         self.assertNotIn("%x_buf", spv)
 
     def test_full_32k_lds_translates_under_a_32k_cap(self):
-        # --max-shared-memory 32768 (the AMD Windows / Intel limit): accepted, the array not shrunk
-        spv, _ = translate(ring_shift(), 64, limit=32768)
+        # --max-shared-memory 32768 (the AMD Windows / Intel limit): accepted, exact 32 KiB bounds-checked array
+        spv, gen = translate(ring_shift(), 64, limit=32768)
         self.assertEqual(shl.workgroup_bytes(spv), {"%lds": 32768})
-        self.assertEqual(shl.lds_index_ops(spv), {"OpBitwiseAnd"})
+        self.assertEqual(gen.lds_bound, 8192)
+        self.assertEqual(shl.lds_index_ops(spv), set())
 
     def test_full_64k_lds_fits_the_hard_cap(self):
-        # before: 65,548 B, shrunk or refused; now exactly the 64 KiB cap with the power-of-two array
-        spv, _ = translate(ring_shift(), 128)
+        # before: 65,548 B, shrunk or refused; now exactly the 64 KiB cap with bounds-checked array
+        spv, gen = translate(ring_shift(), 128)
         self.assertEqual(shl.workgroup_bytes(spv), {"%lds": 65536})
-        self.assertEqual(shl.lds_index_ops(spv), {"OpBitwiseAnd"})
+        self.assertEqual(gen.lds_bound, 16384)
+        self.assertEqual(shl.lds_index_ops(spv), set())
 
     def test_barrier_rounds_still_exact_with_the_borrowed_word(self):
         # the ring shift reads every LDS word another thread wrote, word 0 included, across 10 barriers

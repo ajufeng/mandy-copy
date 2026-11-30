@@ -63,6 +63,62 @@ class BarycentricFallbackSelection(unittest.TestCase):
                 self.assertIs(rgt.bary_fallback(), False)
 
 
+class NoFtz32Selection(unittest.TestCase):
+    def setUp(self):
+        rgt._DENORM_FTZ_F32.clear()
+
+    def test_probe_false_selects_no_ftz32(self):
+        proc = SimpleNamespace(stdout='{"denorm_flush_to_zero_f32": false}\n')
+        with patch.object(rgt.subprocess, "run", return_value=proc) as run:
+            self.assertIs(rgt.no_ftz32(), True)
+            self.assertIs(rgt.no_ftz32(), True)
+        run.assert_called_once()
+
+    def test_probe_true_missing_or_error_leaves_ftz32_enabled(self):
+        for payload in ('{"denorm_flush_to_zero_f32": true}\n', '{"denorm_flush_to_zero_f32": null}\n',
+                        '{"denorm_flush_to_zero_f32": 0}\n', '{}\n', ''):
+            with self.subTest(payload=payload):
+                rgt._DENORM_FTZ_F32.clear()
+                proc = SimpleNamespace(stdout=payload)
+                with patch.object(rgt.subprocess, "run", return_value=proc):
+                    self.assertIs(rgt.no_ftz32(), False)
+        rgt._DENORM_FTZ_F32.clear()
+        with patch.object(rgt.subprocess, "run", side_effect=OSError("no Vulkan")):
+            self.assertIs(rgt.no_ftz32(), False)
+
+    def test_run_suite_passes_no_ftz32_from_probe_or_cli_override(self):
+        for cli_flag, probe_json, expect_flag in (
+            (False, '{"denorm_flush_to_zero_f32": false}\n', True),
+            (False, '{"denorm_flush_to_zero_f32": true}\n', False),
+            (True, '{"denorm_flush_to_zero_f32": true}\n', True),
+        ):
+            with self.subTest(cli_flag=cli_flag, expect_flag=expect_flag), tempfile.TemporaryDirectory() as tmp:
+                rgt._DENORM_FTZ_F32.clear()
+                args = SimpleNamespace(filter="cs_store.asm", build=tmp, llvm_mc="unused", no_ftz32=cli_flag)
+                seen_cmds = []
+
+                def fake_run_cmd(cmd, env=None, gpu=True):
+                    seen_cmds.append(list(cmd))
+                    return 1, "stop after recording translator command"
+
+                proc = SimpleNamespace(stdout=probe_json)
+                output = io.StringIO()
+                with (patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
+                      patch.object(rgt, "bary_fallback", return_value=False),
+                      patch.object(rgt, "f16_interp_fallback", return_value=False),
+                      patch.object(rgt.subprocess, "run", return_value=proc) as probe,
+                      patch.object(rgt, "run_cmd", side_effect=fake_run_cmd),
+                      contextlib.redirect_stdout(output)):
+                    self.assertEqual(rgt.run_suite(args, tmp), 1)
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertIn(rgt.TRANSLATOR, seen_cmds[0])
+                self.assertEqual("--no-ftz32" in seen_cmds[0], expect_flag)
+                if cli_flag:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once()
+
+
 def dump(words, pad=8):
     return "out[0..7] = " + " ".join(str(w) for w in (list(words) + [0] * pad)[:8]) + "\n"
 

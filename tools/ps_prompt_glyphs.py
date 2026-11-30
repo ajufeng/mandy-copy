@@ -385,7 +385,42 @@ def tri(g, cx, cy, w, h, direction, color):
     g.poly(pts, color)
 
 
+MONO = False
+
+
+def draw_dpad_mono(g, lit):
+    """The mono look: a solid white cross, the pressed arms marked by black arrows pointing out."""
+    arm = 24.0
+    lo, hi = 32 - arm / 2, 32 + arm / 2
+    g.poly([(lo, 0), (hi, 0), (hi, lo), (64, lo), (64, hi), (hi, hi), (hi, 64), (lo, 64), (lo, hi), (0, hi),
+            (0, lo), (lo, lo)], RIM)
+    arms = {"up": ["up"], "down": ["down"], "left": ["left"], "right": ["right"], "idle": [],
+            "all": ["up", "down", "left", "right"], "updown": ["up", "down"], "leftright": ["left", "right"]}[lit]
+    at = {"up": (32, 11), "down": (32, 53), "left": (11, 32), "right": (53, 32)}
+    for d in arms:
+        tri(g, at[d][0], at[d][1], 14, 10, d, INK)
+
+
+DIM = (103, 103, 103, 255)  # the Xbox d-pad's unpressed grey
+WHITE = (255, 255, 255, 255)
+
+
+def draw_dpad_ps(g, lit):
+    """The DualSense d-pad: four separate arrow keys pointing at the middle, the pressed ones white, the rest grey
+    (all white when none or all are meant)."""
+    arms = {"up": ["up"], "down": ["down"], "left": ["left"], "right": ["right"], "idle": [],
+            "all": ["up", "down", "left", "right"], "updown": ["up", "down"], "leftright": ["left", "right"]}[lit]
+    up = [(22.5, 1.5), (41.5, 1.5), (41.5, 18), (32, 26.5), (22.5, 18)]
+    turn = {"up": lambda x, y: (x, y), "down": lambda x, y: (64 - x, 64 - y),
+            "left": lambda x, y: (y, 64 - x), "right": lambda x, y: (64 - y, x)}
+    for d in ("up", "down", "left", "right"):
+        color = WHITE if (not arms or d in arms) else DIM
+        g.poly([turn[d](x, y) for x, y in up], color)
+
+
 def draw_dpad(g, lit):
+    if MONO:
+        return draw_dpad_ps(g, lit)
     arm = 24.0
     lo, hi = 32 - arm / 2, 32 + arm / 2
     cross = lambda inset: [
@@ -510,7 +545,8 @@ def draw_touchpad(g):
 def build_sprite(movie, n):
     g = Glyph(movie)
     x0, y0, x1, y1 = BOUNDS.get(n, (0, 0, BOX, BOX))
-    g.items.append(movie.shape([poly_contour(clockwise([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))], CLEAR))
+    if not MONO:  # mono: no see-through box behind the glyph (a highlight's colour change showed it as a black halo)
+        g.items.append(movie.shape([poly_contour(clockwise([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))], CLEAR))
     if n in DPAD:
         draw_dpad(g, DPAD[n])
     elif n in (12, 13, 14, 15, 17, 18, 19):
@@ -769,6 +805,15 @@ def selftest():
     print("ok: %d bytes, %d zlib bytes" % (len(data), len(zlib.compress(data, 9))))
 
 
+def mono():
+    """White fill, black ink: every symbol in one black on a plain white disc or key, as the title's Xbox glyphs."""
+    global PANEL, RIM, INK, GREY, LIT, BLUE, RED, PINK, GREEN, MONO
+    MONO = True
+    white, black = (255, 255, 255, 255), (0, 0, 0, 255)
+    PANEL = RIM = GREY = white
+    INK = LIT = BLUE = RED = PINK = GREEN = black
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", help="write the uncompressed movie (GFX header + tags) here")
@@ -778,7 +823,11 @@ def main(argv):
     ap.add_argument("--from-archive", help="build over the title's own movie in this data.rpf (see above)")
     ap.add_argument("--base", help="build over this inflated movie file instead of the archive")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--mono", action="store_true",
+                    help="the Xbox glyphs' look: white discs and keys, black symbols and letters")
     args = ap.parse_args(argv)
+    if args.mono:
+        mono()
     if args.selftest:
         selftest()
     if args.from_archive or args.base:

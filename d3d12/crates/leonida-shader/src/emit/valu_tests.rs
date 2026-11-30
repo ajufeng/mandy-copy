@@ -288,6 +288,83 @@ fn scalar_min_max_set_scc_when_the_first_source_wins() {
     }
 }
 
+/// Leonida: s_lshl{1..4}_add_u32 set SCC to the carry out of `(a << n) + b`: bits shifted
+/// out of `a`, or the add wrapping (ReVIctory 9c99926 as vilocity eaa934e has it, GPL-3.0).
+#[test]
+fn scalar_shift_adds_set_scc_to_their_carry() {
+    // Expected flags for n = 1, 2, 3, 4.
+    let cases = [
+        ([0x8000_0000, 0, 0, 0], [1, 1, 1, 1]),
+        ([1, 0, 0, 0], [0, 0, 0, 0]),
+        ([0x7FFF_FFFF, 2, 0, 0], [1, 1, 1, 1]),
+        ([0x0FFF_FFFF, 0x10, 0, 0], [0, 0, 0, 1]),
+        ([0, u32::MAX, 0, 0], [0, 0, 0, 0]),
+        ([0x4000_0000, 0, 0, 0], [0, 1, 1, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x2e..=0x31).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_lshlN_add_u32 s2, s0, s1
+            sop2(0x0a, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
+}
+
+/// Leonida: float-to-integer conversions as RDNA 2 makes them, NaN to 0 and past the range
+/// its end (ReVIctory a892756 as vilocity eaa934e has it, GPL-3.0): the operand is clamped
+/// before the DXIL conversion, which is undefined out of range.
+#[test]
+fn float_to_integer_conversions_saturate() {
+    const INF: u32 = 0x7F80_0000;
+    const NEG_INF: u32 = 0xFF80_0000;
+    const NAN: u32 = 0x7FC0_0000;
+    const TWO_31: u32 = 0x4F00_0000; // 2^31
+    const THREE_E9: u32 = 0x4F32_D05E; // 3,000,000,000 exactly
+    const FIVE_E9: u32 = 0x4F95_02F9; // 5,000,000,000 exactly
+    const MINUS_1_5: u32 = 0xBFC0_0000;
+    let inputs = [INF, NEG_INF, NAN, TWO_31, THREE_E9, FIVE_E9, MINUS_1_5].map(|f| [f, 0, 0, 0]);
+    // v_cvt_u32_f32, v_cvt_i32_f32, v_cvt_rpi_i32_f32, v_cvt_flr_i32_f32, by input.
+    let want: [[u32; 7]; 4] = [
+        [u32::MAX, 0, 0, 0x8000_0000, 3_000_000_000, u32::MAX, 0],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-1i32) as u32],
+        [0x7FFF_FFFF, 0x8000_0000, 0, 0x7FFF_FFFF, 0x7FFF_FFFF, 0x7FFF_FFFF, (-2i32) as u32],
+    ];
+    for (row, opcode) in [0x07u16, 0x08, 0x0c, 0x0d].into_iter().enumerate() {
+        let shader = build_valu_cs(&[vop1(opcode, 0, vgpr(1))]);
+        run_cases(&shader, &inputs, |backend, i, input, got| {
+            assert_eq!(got, want[row][i], "{backend}, opcode {opcode:#x}, input {:#x}", input[0]);
+        });
+    }
+}
+
+/// Leonida: v_div_fixup_f32's zero cases (0/y, x/inf) come before a NaN quotient's infinity
+/// (cool_fox 2b2b00fa, VIctory-NVIDIA feb90ade, as vilocity 83bcc2a has it; GPL-3.0).
+#[test]
+fn division_fixup_puts_zeros_before_a_nan_quotient() {
+    const NAN: u32 = 0x7FC0_0000;
+    const INF: u32 = 0x7F80_0000;
+    // (quotient, denominator, numerator) -> result
+    let cases = [
+        ([NAN, 0x4000_0000, 0, 0], 0),                // 0 / 2
+        ([NAN, 0x4000_0000, 0x8000_0000, 0], 0x8000_0000), // -0 / 2
+        ([NAN, INF, 0x4040_0000, 0], 0),              // 3 / inf
+        ([NAN, 0, 0x3F80_0000, 0], INF),              // 1 / 0
+        ([NAN, 0x4000_0000, 0x3F80_0000, 0], INF),    // a NaN quotient otherwise: overflow
+        ([0x3F00_0000, 0x4000_0000, 0x3F80_0000, 0], 0x3F00_0000), // 1 / 2
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    let [w0, w1] = vop3(0x15f, 0, vgpr(1), vgpr(2), vgpr(3)); // v_div_fixup_f32 v0, v1, v2, v3
+    let shader = build_valu_cs(&[w0, w1]);
+    run_cases(&shader, &inputs, |backend, i, _, got| {
+        assert_eq!(got, cases[i].1, "{backend}, case {i}");
+    });
+}
+
 #[test]
 fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     let pack_words = |opcode: u32| {

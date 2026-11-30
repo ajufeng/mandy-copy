@@ -487,7 +487,7 @@ pub(crate) fn behind_line(frames: f64) {
 #[cfg(windows)]
 struct Ahead {
     state: u8,
-    list: Option<crate::list::Detached>,
+    lists: Vec<crate::list::Detached>,
 }
 
 // SAFETY: a host list and what it holds, handed from the thread that records
@@ -497,7 +497,7 @@ unsafe impl Send for Ahead {}
 
 #[cfg(windows)]
 static AHEAD: (std::sync::Mutex<Ahead>, std::sync::Condvar) =
-    (std::sync::Mutex::new(Ahead { state: 0, list: None }), std::sync::Condvar::new());
+    (std::sync::Mutex::new(Ahead { state: 0, lists: Vec::new() }), std::sync::Condvar::new());
 
 /// The list ahead of the frame being sent has been sent, or there was none.
 #[cfg(windows)]
@@ -527,29 +527,66 @@ fn ahead_of_frame(host: &crate::host::Host) {
         return;
     }
     let began = std::time::Instant::now();
-    let list = {
+    let lists = {
         let _waiting = crate::timeline::span("the line: the list ahead of the frame is waited for");
         let mut ahead = lock(&AHEAD.0);
         if ahead.state == 0 {
             // Not begun (the first frame, no thread for it, or
             // `LEONIDA_PASSES_AHEAD=2`): recorded here.
             drop(ahead);
-            crate::list::ahead_of_frame()
+            crate::list::ahead_of_frame().into_iter().collect()
         } else {
             while ahead.state == 1 {
                 ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
             }
             ahead.state = 0;
-            ahead.list.take()
+            std::mem::take(&mut ahead.lists)
         }
     };
     AHEAD_WAITED[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    if let Some(list) = list {
+    if !lists.is_empty() {
         AHEAD_WAITED[1].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::capture::op(0, || "RUN the list of ours ahead of the frame (its passes over the heap's views)".to_string());
-        host.execute_late(vec![list], vec![0]);
+        // (Split: the buffer views' list, then the textures', as one list had them.)
+        let order = (0..lists.len()).collect();
+        host.execute_late(lists, order);
     }
+}
+
+/// The list ahead of a frame as two lists recorded at once (`crate::draw::ahead_split`): the
+/// buffer views' pass on this thread, the textures' on one beside it; in that order.
+#[cfg(windows)]
+fn record_ahead_split() -> std::thread::Result<Vec<crate::list::Detached>> {
+    use crate::draw::AheadPart;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    /// A recorded list handed back from the thread beside.
+    struct Sent(Option<crate::list::Detached>);
+    // SAFETY: a closed host list, handed from the thread that recorded it to the one that sends it
+    // (as `Ahead` hands it on).
+    unsafe impl Send for Sent {}
+    let began = std::time::Instant::now();
+    let (buffers, textures) = std::thread::scope(|scope| {
+        let beside = std::thread::Builder::new().name("leonida-ahead-textures".into()).stack_size(8 << 20).spawn_scoped(scope, || {
+            crate::cores::keep_on_fast_cores("leonida-ahead-textures");
+            // As the thread it helps: the line waits for it, so it does not wait for the line.
+            behind::no_drain_here();
+            catch_unwind(AssertUnwindSafe(|| Sent(crate::list::ahead_of_frame_part(AheadPart::Textures))))
+        });
+        let buffers = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Buffers)));
+        let textures = match beside {
+            Ok(thread) => thread.join().and_then(|r| r).map(|sent| sent.0),
+            // No thread: here, after the buffers.
+            Err(_) => catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Textures))),
+        };
+        (buffers, textures)
+    });
+    let lists: Vec<_> = buffers?.into_iter().chain(textures?).collect();
+    if !lists.is_empty() {
+        crate::draw::AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+        crate::draw::AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    Ok(lists)
 }
 
 /// The line's thread is at a present, with everything of that frame sent: the
@@ -589,12 +626,17 @@ fn ahead_begin() {
                         ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                let Ok(list) = std::panic::catch_unwind(crate::list::ahead_of_frame) else {
+                let recorded = if crate::draw::ahead_split() {
+                    record_ahead_split()
+                } else {
+                    std::panic::catch_unwind(crate::list::ahead_of_frame).map(|list| list.into_iter().collect())
+                };
+                let Ok(lists) = recorded else {
                     // The line's thread would wait for the list for good.
                     crate::host::fail(format_args!("the thread that records the lists ahead of frames panicked"));
                 };
                 let mut ahead = lock(&AHEAD.0);
-                ahead.list = list;
+                ahead.lists = lists;
                 ahead.state = 2;
                 drop(ahead);
                 AHEAD.1.notify_all();
