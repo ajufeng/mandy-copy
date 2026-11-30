@@ -8278,7 +8278,24 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // On the affected AMD driver, sharing a buffer handle between
+        // getDimensions and a memory access can crash the DXIL compiler.
+        static SEPARATE_SIZE_HANDLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let h = if image.is_none()
+            && *SEPARATE_SIZE_HANDLES.get_or_init(|| {
+                std::env::var_os("LEONIDA_SEPARATE_SIZE_HANDLES").is_some_and(|v| v == "1")
+            })
+        {
+            let index = self.heap_index(site, first, false)?;
+            let (index, bias) = self.raw_twin(&src, index, false, props);
+            let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), false, true, props, true);
+            if let Some(bias) = bias {
+                self.twin_bias.insert(h, bias);
+            }
+            h
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9193,7 +9210,7 @@ impl<'a> Lower<'a> {
     /// for [`Lower::buffer_op`].
     fn twin_handle(&mut self, src: &Source, index: V, sampler: bool, nonuniform: bool, props: (u32, u32)) -> V {
         let (index, bias) = self.raw_twin(src, index, sampler, props);
-        let h = self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, bias.is_some());
+        let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), sampler, nonuniform, props, false);
         if let Some(bias) = bias {
             self.twin_bias.insert(h, bias);
         }

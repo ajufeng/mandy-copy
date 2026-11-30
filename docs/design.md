@@ -252,6 +252,12 @@ passing `spirv-val --target-env vulkan1.2`: `ps_ops` 76→33 instructions and 7,
 60→22 and 4,560→1,676, `ps_sdwa` 61→19 and 5,720→2,192, `ps_vcc_x2` 63→26 and 5,260→2,552, and
 `ps_fnan_med3` 76→26 and 8,060→4,264.
 
+### Native D3D12 translator contract
+
+| Piece | Contract |
+|---|---|
+| AMD buffer size queries | With `LEONIDA_SEPARATE_SIZE_HANDLES=1`, a buffer's `getDimensions` gets a separate heap handle to the same view. The reuse pass keeps the handle separate from loads and stores, while dead queries can still be removed. Descriptor binding, raw-twin bias and record-count arithmetic retain their existing rules. Confirmed by the synthetic `buffer_size_handles_are_kept_separate_when_reusing_values` regression and offline native D3D12 pipeline compilation on Radeon RX 9070 XT (driver 32.0.32029.2010). See [VIctory #2122](https://github.com/Marvisak/VIctory/pull/2122) for the related finding. |
+
 ### GPU tests (RTX 4060 Ti)
 
 `runtime\test\vk_harness.cpp` (CMake target `vk_harness`, built by `scripts\build_runtime.ps1` or

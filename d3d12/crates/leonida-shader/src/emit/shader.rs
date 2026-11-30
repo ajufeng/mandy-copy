@@ -617,19 +617,19 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+        self.heap_handle_at(block, (index, false), sampler, nonuniform, props, false)
     }
 
-    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
-    /// ([`raw_views`]).
+    /// [`Shader::heap_handle`]; `bounded` means the index is already inside the host's heap
+    /// ([`raw_views`]). `separate` protects a buffer size query from handle reuse.
     pub fn heap_handle_at(
         &mut self,
         block: usize,
-        index: V,
+        (index, bounded): (V, bool),
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-        bounded: bool,
+        separate: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
@@ -670,6 +670,9 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        if separate {
+            self.m.tag(h, super::bitcode::Tag::SizeHandle);
+        }
         self.annotate(block, h, props.0, props.1)
     }
 

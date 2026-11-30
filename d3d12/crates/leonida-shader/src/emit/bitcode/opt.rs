@@ -916,6 +916,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
+                    && self.tags.get(&i) != Some(&super::Tag::SizeHandle)
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
@@ -1913,6 +1914,25 @@ mod tests {
             other,
             join,
         }
+    }
+
+    #[test]
+    fn buffer_size_handles_are_kept_separate_when_reusing_values() {
+        let Kit { mut m, b, pure, writes, .. } = kit();
+        let (index, sampler) = (m.i32(4), m.i32(0));
+        let size = m.call(b, pure, vec![index, sampler]);
+        m.tag(size, super::super::Tag::SizeHandle);
+        let access = m.call(b, pure, vec![index, sampler]);
+        let duplicate = m.call(b, pure, vec![index, sampler]);
+        let unread_query = m.call(b, pure, vec![index, sampler]);
+        m.tag(unread_query, super::super::Tag::SizeHandle);
+        m.call(b, writes, vec![size, duplicate]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+
+        assert_eq!(stores(&m, b), [[size, access]]);
+        assert_eq!(body(&m, b), 3);
     }
 
     #[test]
