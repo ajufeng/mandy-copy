@@ -53,9 +53,9 @@ an order.
 ```powershell
 gh pr view <n> -R ProjectLeonida/mandy --json headRefOid,isDraft,mergeable,reviewDecision,reviews,comments
 gh pr checks <n> -R ProjectLeonida/mandy
-gh run list -R ProjectLeonida/mandy --branch main --workflow CI --limit 1
-gh run list -R ProjectLeonida/mandy --branch main --workflow "No Game Data" --limit 1
-gh run list -R ProjectLeonida/mandy --branch main --workflow Runtime --limit 1
+gh run list -R ProjectLeonida/mandy -b main -w CI --limit 1
+gh run list -R ProjectLeonida/mandy -b main -w "No Game Data" --limit 1
+gh run list -R ProjectLeonida/mandy -b main -w Runtime --limit 1
 git fetch origin main +pull/<n>/head:refs/pr/<n>
 git diff --name-only origin/main...refs/pr/<n>
 git worktree add --detach <scratch folder> origin/main
