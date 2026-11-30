@@ -16,12 +16,12 @@ use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::gameinput_abi::{
     GAME_INPUT_DEVICE_CONNECTED, GAME_INPUT_DEVICE_INPUT_ENABLED, GAME_INPUT_DEVICE_OUTPUT_ENABLED,
     GAME_INPUT_KIND_GAMEPAD, GAMEINPUT_E_READING_NOT_FOUND, GameInputGamepadState,
-    GameInputKeyState,
+    GameInputKeyState, GameInputMouseState,
 };
 use crate::gameinput_com::{
-    GAME_INPUT_DEVICE_VTABLE, GAME_INPUT_READING_VTABLE, GameInputDeviceInner,
-    GameInputDeviceObject, GameInputDeviceVtable, GameInputObject, GameInputReadingInner,
-    GameInputReadingObject, GameInputReadingVtable, OwnedDeviceInfo,
+    FALLBACK_VIRTUAL_GAMEPAD_SLOT, GAME_INPUT_DEVICE_VTABLE, GAME_INPUT_READING_VTABLE,
+    GameInputDeviceInner, GameInputDeviceObject, GameInputDeviceVtable, GameInputObject,
+    GameInputReadingInner, GameInputReadingObject, GameInputReadingVtable, OwnedDeviceInfo,
 };
 use crate::gameinput_evdev::EvdevGamepadManager;
 
@@ -45,6 +45,7 @@ pub(crate) struct ReadingSnapshot {
     pub(crate) sequence_number: u64,
     pub(crate) timestamp_us: u64,
     pub(crate) gamepad: Option<GameInputGamepadState>,
+    pub(crate) mouse: Option<GameInputMouseState>,
     pub(crate) keys: Vec<GameInputKeyState>,
 }
 
@@ -90,6 +91,7 @@ fn spawn_reading_from_snapshot(
             sequence_number: snap.sequence_number,
             timestamp_us: snap.timestamp_us,
             gamepad: snap.gamepad,
+            mouse: snap.mouse,
             keys: snap.keys.clone(),
         },
     ));
@@ -264,18 +266,33 @@ pub(crate) unsafe extern "win64" fn gi_register_device_callback(
                         list.push((s, name, is_hw));
                     }
                 }
+                if list.is_empty()
+                    && (filter_slot.is_none()
+                        || filter_slot == Some(FALLBACK_VIRTUAL_GAMEPAD_SLOT))
+                {
+                    list.push((
+                        FALLBACK_VIRTUAL_GAMEPAD_SLOT,
+                        "Virtual Keyboard/Mouse Gamepad".to_string(),
+                        false,
+                    ));
+                }
                 (ts, list)
             };
             let connected_status = GAME_INPUT_DEVICE_CONNECTED
                 | GAME_INPUT_DEVICE_INPUT_ENABLED
                 | GAME_INPUT_DEVICE_OUTPUT_ENABLED;
             for (slot, name, is_hw) in connected {
+                let info_slot = if slot == FALLBACK_VIRTUAL_GAMEPAD_SLOT {
+                    0
+                } else {
+                    slot
+                };
                 let dev = Box::into_raw(ComObject::new_boxed(
                     &GAME_INPUT_DEVICE_VTABLE,
                     GameInputDeviceInner {
                         input: Arc::clone(&obj.inner.input),
                         slot,
-                        owned_info: OwnedDeviceInfo::new(slot, &name, is_hw),
+                        owned_info: OwnedDeviceInfo::new(info_slot, &name, is_hw),
                     },
                 ));
                 // SAFETY: Guest registered a valid `extern "win64"` device callback + context.

@@ -20,14 +20,14 @@ pub(crate) const APU_REGION_ALIGNMENT: u64 = 0x1_0000;
 /// Default lazy cached APU heap size when `ApuAlloc` is called before `ApuCreateHeap` (64 MiB).
 pub(crate) const APU_DEFAULT_HEAP_SIZE: u32 = 64 * 1024 * 1024;
 
-/// 64-bit wrapper matching Xbox `APU_ADDRESS` (8 bytes).
-#[repr(C)]
+/// 32-bit wrapper matching Xbox `APU_ADDRESS` (`UINT32`, 4 bytes).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApuAddress {
-    pub value: u64,
+    pub value: u32,
 }
 
-/// Exact 120-byte `SHAPE_CONTEXTS` ABI structure (`xma_context_array` at `+0x38`).
+/// Exact 96-byte `SHAPE_CONTEXTS` ABI structure (`xma_context_array` at `+0x38`, `apu_*` at `+0x48`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeContexts {
@@ -87,8 +87,9 @@ pub struct AcpMessage {
 }
 
 const _: () = {
-    assert!(size_of::<ShapeContexts>() == 120);
+    assert!(size_of::<ShapeContexts>() == 96);
     assert!(offset_of!(ShapeContexts, xma_context_array) == 0x38);
+    assert!(offset_of!(ShapeContexts, apu_src_context_array) == 0x48);
     assert!(size_of::<AcpMessage>() == 28);
 };
 
@@ -283,6 +284,8 @@ pub(crate) struct AcpHostState {
     pub(crate) cached: ApuRegion,
     pub(crate) noncached: ApuRegion,
     pub(crate) shape_buffers: Vec<OwnedShapeBuffer>,
+    pub(crate) xma_context_base: usize,
+    pub(crate) xma_voices: Vec<Option<crate::xbox_shims_dispatch::acphal_xma::AcpXmaVoice>>,
 }
 
 impl AcpHostState {

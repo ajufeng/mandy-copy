@@ -124,20 +124,26 @@ pub unsafe extern "win64" fn StringFromGUID2(
     })
 }
 
-/// `combase!CoCreateInstance` (`extern "win64"`): clean offline `REGDB_E_CLASSNOTREG`.
+/// `combase!CoCreateInstance` (`extern "win64"`): instantiates supported local COM classes
+/// (WASAPI `CLSID_MMDeviceEnumerator` -> PipeWire audio sink) or returns `REGDB_E_CLASSNOTREG`.
 ///
 /// # Safety
-/// `ppv`, if non-null, must be aligned writable.
+/// `rclsid`, `riid`, and `ppv`, if non-null, must be aligned readable/writable COM pointers.
 pub unsafe extern "win64" fn CoCreateInstance(
-    _rclsid: *const Win32Guid,
+    rclsid: *const Win32Guid,
     _p_unk_outer: *mut c_void,
     _dw_cls_context: u32,
-    _riid: *const Win32Guid,
+    riid: *const Win32Guid,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(ppv, ptr::null_mut()) };
-    REGDB_E_CLASSNOTREG
+    hle_ffi_guard(REGDB_E_CLASSNOTREG, || {
+        // SAFETY: `checked_write` validates non-null and alignment.
+        unsafe { checked_write(ppv, ptr::null_mut()) };
+        if let Some(hr) = crate::wasapi_bridge::try_co_create_wasapi(rclsid, riid, ppv) {
+            return hr;
+        }
+        REGDB_E_CLASSNOTREG
+    })
 }
 
 /// `combase!PropVariantClear` (`extern "win64"`): zeroes 24-byte `PROPVARIANT`.

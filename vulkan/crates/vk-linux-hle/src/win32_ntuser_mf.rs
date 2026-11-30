@@ -6,11 +6,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::abi::{
-    ERROR_INVALID_PARAMETER, FALSE, TRUE, checked_mut, checked_ref, checked_write, hle_ffi_guard,
+    ERROR_INVALID_PARAMETER, FALSE, TRUE, checked_mut, checked_ref, hle_ffi_guard,
     read_ascii_z,
 };
 use crate::host_state::with_active_host;
@@ -24,7 +23,7 @@ const PM_REMOVE: u32 = 0x0001;
 
 const S_OK: i32 = 0;
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
-const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = 0xC00D_36C4u32 as i32;
+pub(crate) const MF_E_UNSUPPORTED_BYTESTREAM_TYPE: i32 = 0xC00D_36C4u32 as i32;
 
 /// Windows x64 `WNDCLASSEXA` (80 bytes).
 #[repr(C)]
@@ -312,7 +311,7 @@ pub extern "win64" fn MFGetSystemTime() -> i64 {
     ticks.max(1)
 }
 
-/// `MFPlat!MFCreateAttributes` (`extern "win64"`): safe offline COM stub returning `E_NOTIMPL`.
+/// `MFPlat!MFCreateAttributes` (`extern "win64"`): creates a local-only `IMFAttributes` COM object.
 ///
 /// # Safety
 /// `pp_mf_attributes`, if non-null, must be aligned writable.
@@ -320,41 +319,44 @@ pub unsafe extern "win64" fn MFCreateAttributes(
     pp_mf_attributes: *mut *mut c_void,
     _c_initial_size: u32,
 ) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(pp_mf_attributes, ptr::null_mut()) };
-    E_NOTIMPL
+    hle_ffi_guard(E_NOTIMPL, || crate::mf_local::create_attributes(pp_mf_attributes))
 }
 
-/// `MFPlat!MFCreateMediaType` (`extern "win64"`): safe offline COM stub returning `E_NOTIMPL`.
+/// `MFPlat!MFCreateMediaType` (`extern "win64"`): creates a local-only `IMFMediaType` COM object.
 ///
 /// # Safety
 /// `pp_mf_type`, if non-null, must be aligned writable.
 pub unsafe extern "win64" fn MFCreateMediaType(pp_mf_type: *mut *mut c_void) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(pp_mf_type, ptr::null_mut()) };
-    E_NOTIMPL
+    hle_ffi_guard(E_NOTIMPL, || crate::mf_local::create_media_type(pp_mf_type))
 }
 
-/// `MFPlat!MFCreateSourceResolver` (`extern "win64"`): safe offline stub.
+/// `MFPlat!MFCreateSourceResolver` (`extern "win64"`): creates a local-only `IMFSourceResolver`
+/// COM object that blocks network/UNC schemes and jails local paths through `SandboxedVfs`.
 ///
 /// # Safety
 /// `pp_source_resolver`, if non-null, must be aligned writable.
 pub unsafe extern "win64" fn MFCreateSourceResolver(pp_source_resolver: *mut *mut c_void) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(pp_source_resolver, ptr::null_mut()) };
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    hle_ffi_guard(MF_E_UNSUPPORTED_BYTESTREAM_TYPE, || {
+        crate::mf_local::create_source_resolver(pp_source_resolver)
+    })
 }
 
-/// `MFReadWrite!MFCreateSourceReaderFromMediaSource` (`extern "win64"`): safe offline stub.
+/// `MFReadWrite!MFCreateSourceReaderFromMediaSource` (`extern "win64"`): creates a local-only
+/// `IMFSourceReader` from a local `IMFMediaSource`.
 ///
 /// # Safety
-/// `pp_source_reader`, if non-null, must be aligned writable.
+/// `pp_source_reader`, if non-null, must be aligned writable; `p_media_source` must be a valid
+/// `IMFMediaSource` returned by our local source resolver.
 pub unsafe extern "win64" fn MFCreateSourceReaderFromMediaSource(
-    _p_media_source: *mut c_void,
-    _p_attributes: *mut c_void,
+    p_media_source: *mut c_void,
+    p_attributes: *mut c_void,
     pp_source_reader: *mut *mut c_void,
 ) -> i32 {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(pp_source_reader, ptr::null_mut()) };
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+    hle_ffi_guard(MF_E_UNSUPPORTED_BYTESTREAM_TYPE, || {
+        crate::mf_local::create_source_reader_from_source(
+            p_media_source,
+            p_attributes,
+            pp_source_reader,
+        )
+    })
 }

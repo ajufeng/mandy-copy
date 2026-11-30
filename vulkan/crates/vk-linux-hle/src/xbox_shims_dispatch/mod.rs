@@ -3,6 +3,7 @@
 
 pub mod acphal;
 pub mod acphal_heap;
+pub mod acphal_xma;
 pub mod chad;
 pub mod d3d12_ext;
 pub mod d3d12_ext_root;

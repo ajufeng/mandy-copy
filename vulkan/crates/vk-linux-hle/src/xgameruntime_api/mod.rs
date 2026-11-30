@@ -9,7 +9,11 @@
 
 #![allow(non_snake_case)]
 
+pub(crate) mod gamesave;
+mod gamesave_fs;
 pub(crate) mod pkg_sys;
+pub(crate) mod store;
+pub(crate) mod store_ui;
 pub(crate) mod threading;
 pub(crate) mod user_net;
 pub(crate) mod xasync;
@@ -277,6 +281,8 @@ const ALL_BINDINGS: &[&[RuntimeBinding]] = &[
     ERROR_BINDINGS,
     user_net::BINDINGS,
     pkg_sys::BINDINGS,
+    gamesave::BINDINGS,
+    store_ui::BINDINGS,
 ];
 
 fn lookup_runtime_object(class_id: &Guid, interface_id: &Guid) -> Option<&'static RuntimeObject> {

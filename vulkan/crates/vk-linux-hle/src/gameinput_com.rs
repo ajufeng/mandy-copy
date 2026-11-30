@@ -23,9 +23,12 @@ use crate::gameinput_abi::{
     GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_KIND_MOUSE, GAME_INPUT_RUMBLE_HIGH_FREQUENCY,
     GAME_INPUT_RUMBLE_LOW_FREQUENCY, GAMEINPUT_E_DEVICE_NOT_FOUND, GAMEINPUT_E_READING_NOT_FOUND,
     GameInputBatteryState, GameInputDeviceInfo, GameInputGamepadState, GameInputKeyState,
-    GameInputRumbleParams, GameInputString, GameInputUiNavigationState, IID_IGAME_INPUT,
-    IID_IGAME_INPUT_DEVICE, IID_IGAME_INPUT_READING, gamepad_state_to_gameinput,
+    GameInputMouseState, GameInputRumbleParams, GameInputString, GameInputUiNavigationState,
+    IID_IGAME_INPUT, IID_IGAME_INPUT_DEVICE, IID_IGAME_INPUT_READING, gamepad_state_to_gameinput,
 };
+
+/// Sentinel slot ID representing the always-connected virtual keyboard/mouse fallback gamepad.
+pub(crate) const FALLBACK_VIRTUAL_GAMEPAD_SLOT: usize = usize::MAX;
 use crate::gameinput_evdev::EvdevGamepadManager;
 use crate::gameinput_history::{
     DeviceCallbackReg, MAX_READING_HISTORY, ReadingSnapshot, gi_get_next_reading,
@@ -139,6 +142,7 @@ pub struct GameInputReadingInner {
     pub(crate) sequence_number: u64,
     pub(crate) timestamp_us: u64,
     pub(crate) gamepad: Option<GameInputGamepadState>,
+    pub(crate) mouse: Option<GameInputMouseState>,
     pub(crate) keys: Vec<GameInputKeyState>,
 }
 
@@ -174,7 +178,9 @@ unsafe extern "win64" fn dev_get_status(this: *mut GameInputDeviceObject) -> u32
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return GAME_INPUT_DEVICE_NO_STATUS;
         };
-        if obj.inner.input.lock().gamepad_state(obj.inner.slot).is_some() {
+        if obj.inner.slot == FALLBACK_VIRTUAL_GAMEPAD_SLOT
+            || obj.inner.input.lock().gamepad_state(obj.inner.slot).is_some()
+        {
             GAME_INPUT_DEVICE_CONNECTED
                 | GAME_INPUT_DEVICE_INPUT_ENABLED
                 | GAME_INPUT_DEVICE_OUTPUT_ENABLED
@@ -292,15 +298,24 @@ unsafe extern "win64" fn reading_get_device(
         let Some(slot) = obj.inner.slot else {
             return;
         };
-        let Some((name, is_hw)) = obj.inner.input.lock().slot_metadata(slot) else {
+        let Some((name, is_hw)) = (if slot == FALLBACK_VIRTUAL_GAMEPAD_SLOT {
+            Some(("Virtual Keyboard/Mouse Gamepad".to_string(), false))
+        } else {
+            obj.inner.input.lock().slot_metadata(slot)
+        }) else {
             return;
+        };
+        let info_slot = if slot == FALLBACK_VIRTUAL_GAMEPAD_SLOT {
+            0
+        } else {
+            slot
         };
         let dev = Box::into_raw(ComObject::new_boxed(
             &GAME_INPUT_DEVICE_VTABLE,
             GameInputDeviceInner {
                 input: Arc::clone(&obj.inner.input),
                 slot,
-                owned_info: OwnedDeviceInfo::new(slot, &name, is_hw),
+                owned_info: OwnedDeviceInfo::new(info_slot, &name, is_hw),
             },
         ));
         // SAFETY: `out_dev` was validated non-null and aligned.
@@ -340,6 +355,43 @@ unsafe extern "win64" fn reading_get_key_state(
         }
         count as u32
     })
+}
+
+unsafe extern "win64" fn reading_get_mouse_state(
+    this: *mut GameInputReadingObject,
+    state: *mut GameInputMouseState,
+) -> u8 {
+    hle_ffi_guard(0, || {
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return 0;
+        };
+        let Some(ms) = obj.inner.mouse else {
+            return 0;
+        };
+        // SAFETY: Validated non-null and aligned by `checked_write`.
+        u8::from(unsafe { checked_write(state, ms) })
+    })
+}
+
+/// Synthesizes a virtual fallback gamepad state from active keyboard keys when no physical
+/// `evdev` controller is connected, preventing controller-disconnected screens on PC/headless.
+fn fallback_gamepad_from_keys(keys: &[GameInputKeyState]) -> GameInputGamepadState {
+    let mut gp = GameInputGamepadState::default();
+    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    if has(b'W') { gp.left_thumbstick_y += 1.0; }
+    if has(b'S') { gp.left_thumbstick_y -= 1.0; }
+    if has(b'D') { gp.left_thumbstick_x += 1.0; }
+    if has(b'A') { gp.left_thumbstick_x -= 1.0; }
+    if has(0x0D) || has(0x20) { gp.buttons |= GamepadButtons::A; }      // Enter / Space
+    if has(0x1B) || has(0x08) { gp.buttons |= GamepadButtons::B; }      // Escape / Backspace
+    if has(b'E') { gp.buttons |= GamepadButtons::X; }
+    if has(b'F') { gp.buttons |= GamepadButtons::Y; }
+    if has(0x26) { gp.buttons |= GamepadButtons::DPAD_UP; }
+    if has(0x28) { gp.buttons |= GamepadButtons::DPAD_DOWN; }
+    if has(0x25) { gp.buttons |= GamepadButtons::DPAD_LEFT; }
+    if has(0x27) { gp.buttons |= GamepadButtons::DPAD_RIGHT; }
+    gp
 }
 
 unsafe extern "win64" fn reading_get_gamepad_state(
@@ -406,7 +458,7 @@ pub static GAME_INPUT_READING_VTABLE: GameInputReadingVtable = RawVtable([
     stub_zero_u32 as VtableSlot,             // 13: GetControllerSwitchState
     reading_get_key_count as VtableSlot,     // 14: GetKeyCount
     reading_get_key_state as VtableSlot,     // 15: GetKeyState
-    stub_false as VtableSlot,                // 16: GetMouseState
+    reading_get_mouse_state as VtableSlot,   // 16: GetMouseState
     stub_zero_u32 as VtableSlot,             // 17: GetTouchCount
     stub_zero_u32 as VtableSlot,             // 18: GetTouchState
     stub_false as VtableSlot,                // 19: GetMotionState
@@ -470,26 +522,49 @@ unsafe extern "win64" fn gi_get_current_reading(
         let ts = mgr.timestamp_us();
         let seq = mgr.sequence_number();
         let keys = mgr.pressed_keys();
+        let mouse_snap = mgr.mouse_state_snapshot();
 
         let want_gamepad = (input_kind & GAME_INPUT_KIND_GAMEPAD) != 0;
         let want_keyboard = (input_kind & GAME_INPUT_KIND_KEYBOARD) != 0;
         let want_mouse = (input_kind & GAME_INPUT_KIND_MOUSE) != 0;
 
         let slot = requested_slot.or_else(|| mgr.first_connected_slot());
-        let gp_state = slot.and_then(|s| mgr.gamepad_state(s));
+        let gp_state = slot.and_then(|s| {
+            if s == FALLBACK_VIRTUAL_GAMEPAD_SLOT {
+                None
+            } else {
+                mgr.gamepad_state(s)
+            }
+        });
 
-        let (kind_out, gamepad_out, slot_out) = if want_gamepad && let Some(gs) = gp_state {
-            (GAME_INPUT_KIND_GAMEPAD, Some(gamepad_state_to_gameinput(&gs)), slot)
-        } else if requested_slot.is_some() {
-            // Explicit gamepad device filter cannot fall through to keyboard/mouse readings.
-            return GAMEINPUT_E_READING_NOT_FOUND;
-        } else if want_keyboard && mgr.has_keyboard_activity() {
-            (GAME_INPUT_KIND_KEYBOARD, None, None)
-        } else if want_mouse {
-            (GAME_INPUT_KIND_MOUSE, None, None)
-        } else {
-            return GAMEINPUT_E_READING_NOT_FOUND;
-        };
+        let (kind_out, gamepad_out, mouse_out, slot_out) =
+            if want_gamepad && let Some(gs) = gp_state {
+                (
+                    GAME_INPUT_KIND_GAMEPAD,
+                    Some(gamepad_state_to_gameinput(&gs)),
+                    None,
+                    slot,
+                )
+            } else if want_gamepad
+                && (requested_slot.is_none()
+                    || requested_slot == Some(FALLBACK_VIRTUAL_GAMEPAD_SLOT))
+            {
+                (
+                    GAME_INPUT_KIND_GAMEPAD,
+                    Some(fallback_gamepad_from_keys(&keys)),
+                    None,
+                    Some(FALLBACK_VIRTUAL_GAMEPAD_SLOT),
+                )
+            } else if requested_slot.is_some() {
+                // Explicit gamepad device filter cannot fall through to keyboard/mouse readings.
+                return GAMEINPUT_E_READING_NOT_FOUND;
+            } else if want_keyboard && mgr.has_keyboard_activity() {
+                (GAME_INPUT_KIND_KEYBOARD, None, None, None)
+            } else if want_mouse {
+                (GAME_INPUT_KIND_MOUSE, None, Some(mouse_snap), None)
+            } else {
+                return GAMEINPUT_E_READING_NOT_FOUND;
+            };
 
         let snap = ReadingSnapshot {
             slot: slot_out,
@@ -497,6 +572,7 @@ unsafe extern "win64" fn gi_get_current_reading(
             sequence_number: seq,
             timestamp_us: ts,
             gamepad: gamepad_out,
+            mouse: mouse_out,
             keys: keys.clone(),
         };
         {
@@ -523,6 +599,7 @@ unsafe extern "win64" fn gi_get_current_reading(
                 sequence_number: seq,
                 timestamp_us: ts,
                 gamepad: gamepad_out,
+                mouse: mouse_out,
                 keys,
             },
         ));

@@ -17,7 +17,6 @@ use vk_d3d12x::{
 use vk_os_pal::AudioSink;
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
-use crate::gameinput_abi::E_NOTIMPL;
 use crate::host_state::{HleHostState, with_active_host};
 pub use crate::xaudio2_abi::{
     IID_IXAUDIO2, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_OPUS,
@@ -32,6 +31,14 @@ pub use crate::xaudio2_abi::{
 use crate::xaudio2_abi::{
     QueuedBuffer, QueuedVoiceCallback, SampleEncoding, SourceVoiceState, VoiceCallbackEvent,
     VoiceCallbackGate, decode_buffer_to_stereo, dispatch_voice_callbacks, parse_wave_format,
+};
+pub use crate::xaudio2_submix::{
+    MASTERING_VOICE_VTABLE, MasteringVoiceObject, MasteringVoiceVtable, SUBMIX_VOICE_VTABLE,
+    SubmixVoiceObject, SubmixVoiceVtable, XAudio2EngineCallbackVtable, XAudio2SendDescriptor,
+    XAudio2VoiceSends,
+};
+use crate::xaudio2_submix::{
+    SubmixVoiceState, destroy_submix_voice_raw, mv_destroy_voice, resolve_submix_target,
 };
 
 /// Drives software mixing for every live `IXAudio2` engine registered on `host`.
@@ -59,18 +66,6 @@ impl ComClass for XAudio2Inner {
     const IIDS: &'static [Guid] = &[IID_IXAUDIO2];
 }
 
-/// Vtable for `IXAudio2MasteringVoice` (20 slots; does NOT inherit `IUnknown`).
-pub type MasteringVoiceVtable = RawVtable<20>;
-
-/// COM object for `IXAudio2MasteringVoice` (freed via `DestroyVoice` at slot 18).
-#[repr(C)]
-pub struct MasteringVoiceObject {
-    pub vtable: &'static MasteringVoiceVtable,
-    engine: Arc<XAudio2EngineShared>,
-    channels: u32,
-    sample_rate: u32,
-}
-
 /// Vtable for `IXAudio2SourceVoice` (29 slots; does NOT inherit `IUnknown`).
 pub type SourceVoiceVtable = RawVtable<29>;
 
@@ -84,102 +79,6 @@ pub struct SourceVoiceObject {
 
 unsafe extern "win64" fn voice_ok(_: *mut c_void) -> HResult { S_OK }
 unsafe extern "win64" fn voice_noop(_: *mut c_void) {}
-
-// ---- MasteringVoice vtable methods -----------------------------------------
-
-unsafe extern "win64" fn mv_get_details(
-    this: *mut MasteringVoiceObject,
-    details: *mut XAudio2VoiceDetails,
-) {
-    hle_ffi_guard((), || {
-        if details.is_null() {
-            return;
-        }
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        if let Some(obj) = unsafe { checked_ref(this) } {
-            let d = XAudio2VoiceDetails {
-                creation_flags: 0,
-                active_flags: 0,
-                input_channels: obj.channels,
-                input_sample_rate: obj.sample_rate,
-            };
-            // SAFETY: `details` is non-null; `write_unaligned` honors `packed(1)`.
-            unsafe { ptr::write_unaligned(details, d); }
-        }
-    });
-}
-
-unsafe extern "win64" fn mv_set_volume(
-    this: *mut MasteringVoiceObject,
-    volume: f32,
-    _op_set: u32,
-) -> HResult {
-    hle_ffi_guard(E_FAIL, || {
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let Some(obj) = (unsafe { checked_ref(this) }) else {
-            return E_INVALIDARG;
-        };
-        if !volume.is_finite() {
-            return E_INVALIDARG;
-        }
-        obj.engine.inner.lock().master_volume = volume.clamp(0.0, 16.0);
-        S_OK
-    })
-}
-
-unsafe extern "win64" fn mv_get_volume(this: *mut MasteringVoiceObject, p_vol: *mut f32) {
-    hle_ffi_guard((), || {
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        if let Some(obj) = unsafe { checked_ref(this) } {
-            let v = obj.engine.inner.lock().master_volume;
-            // SAFETY: Validated non-null and aligned by `checked_write`.
-            let _ = unsafe { checked_write(p_vol, v) };
-        }
-    });
-}
-
-unsafe extern "win64" fn mv_destroy_voice(this: *mut MasteringVoiceObject) {
-    hle_ffi_guard((), || {
-        if !this.is_null() && this.is_aligned() {
-            // SAFETY: Allocated via `Box::into_raw` in `CreateMasteringVoice`; freed once here.
-            unsafe { drop(Box::from_raw(this)); }
-        }
-    });
-}
-
-unsafe extern "win64" fn mv_get_channel_mask(
-    _this: *mut MasteringVoiceObject,
-    p_mask: *mut u32,
-) -> HResult {
-    hle_ffi_guard(E_FAIL, || {
-        // SAFETY: `SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT = 0x3`; validated by `checked_write`.
-        if unsafe { checked_write(p_mask, 0x3u32) } { S_OK } else { E_POINTER }
-    })
-}
-
-/// Static `extern "win64"` vtable for [`MasteringVoiceObject`] (20 slots).
-pub static MASTERING_VOICE_VTABLE: MasteringVoiceVtable = RawVtable([
-    mv_get_details as VtableSlot,      // 0: GetVoiceDetails
-    voice_ok as VtableSlot,            // 1: SetOutputVoices
-    voice_ok as VtableSlot,            // 2: SetEffectChain
-    voice_ok as VtableSlot,            // 3: EnableEffect
-    voice_ok as VtableSlot,            // 4: DisableEffect
-    voice_noop as VtableSlot,          // 5: GetEffectState
-    voice_ok as VtableSlot,            // 6: SetEffectParameters
-    voice_ok as VtableSlot,            // 7: GetEffectParameters
-    voice_ok as VtableSlot,            // 8: SetFilterParameters
-    voice_noop as VtableSlot,          // 9: GetFilterParameters
-    voice_ok as VtableSlot,            // 10: SetOutputFilterParameters
-    voice_noop as VtableSlot,          // 11: GetOutputFilterParameters
-    mv_set_volume as VtableSlot,       // 12: SetVolume
-    mv_get_volume as VtableSlot,       // 13: GetVolume
-    voice_ok as VtableSlot,            // 14: SetChannelVolumes
-    voice_noop as VtableSlot,          // 15: GetChannelVolumes
-    voice_ok as VtableSlot,            // 16: SetOutputMatrix
-    voice_noop as VtableSlot,          // 17: GetOutputMatrix
-    mv_destroy_voice as VtableSlot,    // 18: DestroyVoice
-    mv_get_channel_mask as VtableSlot, // 19: GetChannelMask
-]);
 
 // ---- SourceVoice vtable methods --------------------------------------------
 
@@ -463,10 +362,25 @@ unsafe extern "win64" fn sv_set_sample_rate(this: *mut SourceVoiceObject, new_ra
     })
 }
 
+unsafe extern "win64" fn sv_set_output_voices(
+    this: *mut SourceVoiceObject,
+    p_send_list: *const c_void,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        let target = resolve_submix_target(&obj.engine, p_send_list);
+        obj.state.lock().submix_target = target;
+        S_OK
+    })
+}
+
 /// Static `extern "win64"` vtable for [`SourceVoiceObject`] (29 slots).
 pub static SOURCE_VOICE_VTABLE: SourceVoiceVtable = RawVtable([
     sv_get_details as VtableSlot,          // 0: GetVoiceDetails
-    voice_ok as VtableSlot,                // 1: SetOutputVoices
+    sv_set_output_voices as VtableSlot,    // 1: SetOutputVoices
     voice_ok as VtableSlot,                // 2: SetEffectChain
     voice_ok as VtableSlot,                // 3: EnableEffect
     voice_ok as VtableSlot,                // 4: DisableEffect
@@ -498,6 +412,40 @@ pub static SOURCE_VOICE_VTABLE: SourceVoiceVtable = RawVtable([
 
 // ---- IXAudio2 vtable methods -----------------------------------------------
 
+unsafe extern "win64" fn xa2_register_callbacks(
+    this: *mut XAudio2Object,
+    p_callback: *mut c_void,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        if p_callback.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        let addr = p_callback as usize;
+        let mut eng = obj.inner.engine.inner.lock();
+        if !eng.engine_callbacks.contains(&addr) {
+            eng.engine_callbacks.push(addr);
+        }
+        S_OK
+    })
+}
+
+unsafe extern "win64" fn xa2_unregister_callbacks(
+    this: *mut XAudio2Object,
+    p_callback: *mut c_void,
+) {
+    hle_ffi_guard((), || {
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        if let Some(obj) = unsafe { checked_ref(this) } {
+            let addr = p_callback as usize;
+            obj.inner.engine.inner.lock().engine_callbacks.retain(|&c| c != addr);
+        }
+    });
+}
+
 unsafe extern "win64" fn xa2_create_source_voice(
     this: *mut XAudio2Object,
     pp_source_voice: *mut *mut c_void,
@@ -505,7 +453,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
     _flags: u32,
     max_frequency_ratio: f32,
     p_callback: *mut c_void,
-    _p_send_list: *const c_void,
+    p_send_list: *const c_void,
     _p_effect_chain: *const c_void,
 ) -> HResult {
     hle_ffi_guard(E_FAIL, || {
@@ -525,6 +473,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
         } else {
             2.0
         };
+        let submix_target = resolve_submix_target(&obj.inner.engine, p_send_list);
         let state = Arc::new(Mutex::new(SourceVoiceState {
             fmt,
             playing: false,
@@ -535,6 +484,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
             queue: VecDeque::new(),
             callback_ptr: p_callback as usize,
             callback_gate: VoiceCallbackGate::new(),
+            submix_target,
             destroyed: false,
         }));
         obj.inner.engine.inner.lock().voices.push(Arc::clone(&state));
@@ -554,21 +504,48 @@ unsafe extern "win64" fn xa2_create_source_voice(
 }
 
 unsafe extern "win64" fn xa2_create_submix_voice(
-    _this: *mut XAudio2Object,
+    this: *mut XAudio2Object,
     pp_submix_voice: *mut *mut c_void,
-    _input_channels: u32,
-    _input_sample_rate: u32,
+    input_channels: u32,
+    input_sample_rate: u32,
     _flags: u32,
     _processing_stage: u32,
     _p_send_list: *const c_void,
     _p_effect_chain: *const c_void,
 ) -> HResult {
     hle_ffi_guard(E_FAIL, || {
-        // SAFETY: Null-initialize `*pp_submix_voice` when non-null and aligned before failing.
+        // SAFETY: Validated non-null and aligned by `checked_write`.
         if !unsafe { checked_write(pp_submix_voice, ptr::null_mut()) } {
             return E_POINTER;
         }
-        E_NOTIMPL
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        if !(1..=8).contains(&input_channels) || !(8_000..=384_000).contains(&input_sample_rate) {
+            return E_INVALIDARG;
+        }
+        let state = Arc::new(Mutex::new(SubmixVoiceState {
+            obj_addr: 0,
+            channels: input_channels,
+            sample_rate: input_sample_rate,
+            volume: 1.0,
+            destroyed: false,
+        }));
+        let voice = Box::into_raw(Box::new(SubmixVoiceObject {
+            vtable: &SUBMIX_VOICE_VTABLE,
+            engine: Arc::clone(&obj.inner.engine),
+            state: Arc::clone(&state),
+        }));
+        state.lock().obj_addr = voice as usize;
+        obj.inner.engine.inner.lock().submix_voices.push(state);
+        // SAFETY: `pp_submix_voice` was validated non-null and aligned above.
+        if !unsafe { checked_write(pp_submix_voice, voice.cast()) } {
+            // SAFETY: Roll back allocation on write failure.
+            unsafe { destroy_submix_voice_raw(voice); }
+            return E_POINTER;
+        }
+        S_OK
     })
 }
 
@@ -672,6 +649,7 @@ unsafe extern "win64" fn xa2_get_perf_data(
             let data = XAudio2PerformanceData {
                 active_source_voice_count: active,
                 total_source_voice_count: total,
+                active_submix_voice_count: eng.submix_voices.len() as u32,
                 active_xma_source_voices: active_xma,
                 active_xma_streams: active_xma,
                 ..XAudio2PerformanceData::default()
@@ -687,8 +665,8 @@ pub static XAUDIO2_VTABLE: XAudio2Vtable = RawVtable([
     com_query_interface::<XAudio2Vtable, XAudio2Inner> as VtableSlot,
     com_add_ref::<XAudio2Vtable, XAudio2Inner> as VtableSlot,
     com_release::<XAudio2Vtable, XAudio2Inner> as VtableSlot,
-    voice_ok as VtableSlot,                   // 3: RegisterForCallbacks
-    voice_noop as VtableSlot,                 // 4: UnregisterForCallbacks
+    xa2_register_callbacks as VtableSlot,     // 3: RegisterForCallbacks
+    xa2_unregister_callbacks as VtableSlot,   // 4: UnregisterForCallbacks
     xa2_create_source_voice as VtableSlot,    // 5: CreateSourceVoice
     xa2_create_submix_voice as VtableSlot,    // 6: CreateSubmixVoice
     xa2_create_mastering_voice as VtableSlot, // 7: CreateMasteringVoice

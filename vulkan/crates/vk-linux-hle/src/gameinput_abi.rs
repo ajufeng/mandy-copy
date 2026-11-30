@@ -209,6 +209,18 @@ pub struct GameInputUiNavigationState {
     pub buttons: u32,
 }
 
+/// `GameInputMouseState` (40 bytes, Win64 v0 ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameInputMouseState {
+    pub buttons: u32,
+    pub _pad0: u32,
+    pub position_x: i64,
+    pub position_y: i64,
+    pub wheel_x: i64,
+    pub wheel_y: i64,
+}
+
 /// `GameInputRumbleParams` (16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

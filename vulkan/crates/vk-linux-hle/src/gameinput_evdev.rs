@@ -11,7 +11,7 @@ use vk_os_pal::{GamepadButtons, GamepadState, InputSource, MouseState, PalError,
 
 use crate::abi::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, checked_ref, checked_write, hle_ffi_guard};
 use crate::gameinput_abi::{
-    ERROR_DEVICE_NOT_CONNECTED, GameInputKeyState, XINPUT_DEVTYPE_GAMEPAD,
+    ERROR_DEVICE_NOT_CONNECTED, GameInputKeyState, GameInputMouseState, XINPUT_DEVTYPE_GAMEPAD,
     XINPUT_DEVSUBTYPE_GAMEPAD, XINPUT_FLAG_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
     XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XUSER_MAX_COUNT,
     XInputCapabilities, XInputGamepad, XInputState, XInputVibration, gamepad_state_to_xinput,
@@ -348,17 +348,28 @@ impl EvdevGamepadManager {
             WindowEvent::PointerMotion { dx, dy } => {
                 self.mouse.delta_x += dx;
                 self.mouse.delta_y += dy;
+                self.sequence_number = self.sequence_number.saturating_add(1);
             }
             WindowEvent::PointerButton { button, pressed } if button < 8 => {
                 let bit = 1u8 << button;
-                if pressed {
-                    self.mouse.buttons |= bit;
-                } else {
-                    self.mouse.buttons &= !bit;
-                }
+                if pressed { self.mouse.buttons |= bit; } else { self.mouse.buttons &= !bit; }
+                self.sequence_number = self.sequence_number.saturating_add(1);
             }
-            WindowEvent::MouseWheel { dy, .. } => self.mouse.wheel_y += dy,
+            WindowEvent::MouseWheel { dy, .. } => {
+                self.mouse.wheel_y += dy;
+                self.sequence_number = self.sequence_number.saturating_add(1);
+            }
             _ => {}
+        }
+    }
+
+    /// Returns a snapshot of current mouse buttons, cumulative position, and wheel ticks.
+    pub fn mouse_state_snapshot(&self) -> GameInputMouseState {
+        GameInputMouseState {
+            buttons: u32::from(self.mouse.buttons), _pad0: 0,
+            position_x: self.mouse.delta_x.round() as i64,
+            position_y: self.mouse.delta_y.round() as i64,
+            wheel_x: 0, wheel_y: self.mouse.wheel_y.round() as i64,
         }
     }
 

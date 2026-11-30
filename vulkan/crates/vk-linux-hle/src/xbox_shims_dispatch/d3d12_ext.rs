@@ -36,8 +36,10 @@ pub const D3D_ROOT_SIGNATURE_VERSION_1_2: u32 = 3;
 /// High byte of Xbox root-signature flags stripped when serializing standard `RTS0` blobs.
 const XBOX_ROOT_SIGNATURE_FLAG_HIGH_BYTE: u32 = 0xFF00_0000;
 
-/// Maximum parameter / sampler count accepted in a single root signature descriptor.
+/// Maximum top-level parameter / sampler count accepted in a single root signature descriptor.
 const MAX_ROOT_SIGNATURE_ENTRIES: usize = 256;
+/// Maximum descriptor ranges accepted in one root descriptor table.
+const MAX_DESCRIPTOR_TABLE_RANGES: usize = 4096;
 
 /// Win64 ABI layout of `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` (48 bytes).
 ///
@@ -352,7 +354,7 @@ unsafe fn serialize_rts0_dxbc(desc: &D3d12VersionedRootSignatureDesc) -> Result<
             0 => {
                 let num_ranges = (p.payload[0] & 0xFFFF_FFFF) as usize;
                 let ranges_ptr = p.payload[1] as usize;
-                if num_ranges > MAX_ROOT_SIGNATURE_ENTRIES {
+                if num_ranges > MAX_DESCRIPTOR_TABLE_RANGES {
                     return Err("descriptor table range count exceeds limit");
                 }
                 push_u32(&mut rts0, num_ranges as u32);

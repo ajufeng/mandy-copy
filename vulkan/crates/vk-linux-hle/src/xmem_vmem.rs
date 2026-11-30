@@ -253,6 +253,8 @@ pub unsafe extern "win64" fn XMemAllocatePhysicalPagesXbox(
 /// `xmem!XMemMapPhysicalPages` (3-arg measured Xbox Win64 ABI: `va, page_count, page_array`;
 /// `page_array == NULL` unmaps `page_count` pages back to placeholders).
 ///
+/// Returns `virtual_address` on success, or `NULL` on failure (matching Xbox console ABI).
+///
 /// # Safety
 /// `[virtual_address, virtual_address + page_count * 64 KiB)` must lie inside an
 /// `XMemVirtualAlloc` region; when non-null, `page_array` must point to `page_count` page IDs.
@@ -260,13 +262,18 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesXbox(
     virtual_address: *mut c_void,
     page_count: usize,
     page_array: *const u64,
-) -> i32 {
-    if page_array.is_null() {
+) -> *mut c_void {
+    let ok = if page_array.is_null() {
         // SAFETY: Unmaps `page_count` pages at `virtual_address` back into placeholders.
         unsafe { XMemUnmapPhysicalPages(virtual_address, page_count) }
     } else {
         // SAFETY: Maps `page_count` physical page IDs with read-write view protection.
         unsafe { XMemMapPhysicalPages(virtual_address, page_count, page_array, PAGE_READWRITE) }
+    };
+    if ok != FALSE {
+        virtual_address
+    } else {
+        ptr::null_mut()
     }
 }
 

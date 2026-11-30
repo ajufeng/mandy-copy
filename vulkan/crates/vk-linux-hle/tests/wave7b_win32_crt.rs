@@ -1198,13 +1198,20 @@ fn win32_core_fs_times_sys_locale_com_advapi_ntuser_mf_crypto_net_work() {
     assert_eq!(unsafe { PeekMessageA(&mut msg, hwnd, 0, 0, 1) }, TRUE);
     assert_eq!(msg.message, 0x0012);
 
-    // Media Foundation offline
+    // Media Foundation offline local-only resolver
     assert_eq!(MFStartup(0x0002_0070, 0), 0);
     assert!(MFGetSystemTime() > 0);
-    let mut mf_out: *mut c_void = ptr::dangling_mut();
+    let mut mf_out: *mut c_void = ptr::null_mut();
     // SAFETY: Valid aligned output pointer.
-    assert!(unsafe { MFCreateSourceResolver(&mut mf_out) } < 0);
-    assert!(mf_out.is_null());
+    assert_eq!(unsafe { MFCreateSourceResolver(&mut mf_out) }, 0);
+    assert!(!mf_out.is_null());
+    // SAFETY: Release local `IMFSourceResolver` COM object via vtable slot 2 (`Release`).
+    unsafe {
+        let vtbl = *(mf_out as *const *const *const ());
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        assert_eq!(release(mf_out), 0);
+    }
     assert_eq!(MFShutdown(), 0);
 
     // Crypt32 offline + BCryptOpenAlgorithmProvider/Close

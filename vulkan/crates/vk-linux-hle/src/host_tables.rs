@@ -107,12 +107,16 @@ pub struct XMemPhysicalPool {
 
 impl XMemPhysicalPool {
     const CHUNK_PAGES: usize = 64; // 4 MiB per lazy `memfd_create` chunk
+    /// Xbox Series 4 KiB-frame PFN stride per 64 KiB physical page (`65536 >> 12 = 16`).
+    ///
+    /// Callers pack 64 KiB PFNs via `pfn >> 4` and unpack via `<< 4` before `XMemMapPhysicalPages`.
+    pub const PFN_STRIDE: u64 = (PAGE_GRANULARITY >> 12) as u64;
     /// Default physical pool ceiling: 16 GiB at 64 KiB/page (allocated lazily on demand).
     pub const MAX_PAGES: usize = 262_144;
 
     pub(crate) fn new() -> Self {
         Self {
-            next_page_id: 1,
+            next_page_id: Self::PFN_STRIDE,
             pages: FxHashMap::default(),
             free_slots: Vec::new(),
             chunks: Vec::new(),
@@ -142,7 +146,7 @@ impl XMemPhysicalPool {
             PhysicalPageEntry { section, offset }
         };
 
-        let Some(next) = self.next_page_id.checked_add(1) else {
+        let Some(next) = self.next_page_id.checked_add(Self::PFN_STRIDE) else {
             return Err(vk_os_pal::PalError::InvalidArgument {
                 detail: "XMemPhysicalPool page ID space exhausted",
             });

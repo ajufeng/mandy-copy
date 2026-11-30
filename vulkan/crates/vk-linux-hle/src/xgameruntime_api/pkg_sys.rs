@@ -571,9 +571,12 @@ const OFFLINE_AVAILABLE_FEATURES: &[u32] = &[
     4,  // XDisplay
     5,  // XGame
     6,  // XGameInvite
+    7,  // XGameSave
+    8,  // XGameUi
     10, // XNetworking (offline)
     11, // XPackage
     12, // XPersistentLocalStorage
+    14, // XStore (offline)
     15, // XSystem
     16, // XTaskQueue
     17, // XThread

@@ -1,17 +1,6 @@
-//! Native Linux x86-64 **`extern "win64"`** `xapu.dll` shim (`XApuConnect`,
-//! `XApuDisconnect`, `XApuEnqueueCommand`, `XApuDequeueResult`, `XApuGetResultCount`).
-//!
-//! Matches the exact live retail Xbox Series `xapu.dll` command-queue ABI
-//! (`runtime/shims/xapu_queue.cpp`):
-//! - `XApuConnect(input, output, out)` reads the 24-byte `XApuConnectInput` without modifying it,
-//!   allocates the zeroed shared memory buffer (and optional auto-reset result event), writes the
-//!   16-byte `XApuConnectOutput`, and returns a host-scoped connection handle.
-//! - `XApuEnqueueCommand` validates command kind (`1..=5`), stream bounds, and per-stream pending
-//!   depth, tracks stream activation/channel state, computes Opus packet frame counts from the
-//!   RFC 6716 §3.1 TOC byte (zeroing output PCM), enqueues exact `0x50`-byte [`XApuResult`]
-//!   records, and signals the optional result event when requested.
-//! - `XApuDequeueResult` returns [`XAPU_E_NO_RESULTS`] (`0x8AC81001`) while empty and copies the
-//!   exact `0x50`-byte [`XApuResult`] (`output_bytes` at `+0x34`) on dequeue.
+//! Native Linux x86-64 **`extern "win64"`** `xapu.dll` shim (`XApuConnect`, `XApuDisconnect`,
+//! `XApuEnqueueCommand`, `XApuDequeueResult`, `XApuGetResultCount`), decoding RFC 6716 Opus audio
+//! into 48 kHz interleaved or planar (`XAPU_OPT_DEINTERLEAVED_OUTPUT`) `f32` PCM.
 
 #![allow(non_snake_case)]
 
@@ -54,6 +43,8 @@ pub const XAPU_CMD_RESET: u32 = 5;
 
 /// `XApuCommandId::options`: signal the connection's result event when the result is enqueued.
 pub const XAPU_OPT_SIGNAL_WHEN_DONE: u32 = 0x1;
+/// `XApuConnectInput::options`: output stereo PCM as planar L0..Ln, R0..Rn (`options & 4`).
+pub const XAPU_OPT_DEINTERLEAVED_OUTPUT: u32 = 0x4;
 /// `XApuConnectInput::options`: create an auto-reset event handle in `XApuConnectOutput`.
 pub const XAPU_OPT_RESULT_EVENT: u32 = 0x8;
 
@@ -224,6 +215,7 @@ struct XApuConnection {
     memory: *mut u8,
     layout: Layout,
     event_handle: usize,
+    options: u32,
     commands_per_stream: u32,
     streams: Vec<XApuStream>,
     results: VecDeque<XApuResult>,
@@ -342,19 +334,20 @@ unsafe fn opus_packet_frames(packet: *const u8, bytes: u32) -> u32 {
     count * per_frame
 }
 
-/// Populates a `PROCESS` command result with RFC 6716 TOC frame counting and zeroed PCM output.
+/// Populates a `PROCESS` command result by decoding Opus audio via `xaudio2_codecs` into 48 kHz
+/// `f32` PCM (honoring `first_frame`, `frame_count`, and `XAPU_OPT_DEINTERLEAVED_OUTPUT`).
 ///
 /// # Safety
 /// `cmd.input` (when non-null) must point to `cmd.input_bytes` readable bytes, and `cmd.output`
 /// (when non-null) must point to `cmd.output_bytes` writable bytes.
-unsafe fn fill_process_result(stream: &XApuStream, cmd: &XApuProcessCommand, res: &mut XApuResult) {
-    let input = cmd.input;
-    let input_bytes = cmd.input_bytes;
-    let output = cmd.output;
-    let output_bytes = cmd.output_bytes;
-    let first_frame = cmd.first_frame;
-    let frame_count = cmd.frame_count;
-
+unsafe fn fill_process_result(
+    stream: &XApuStream,
+    conn_options: u32,
+    cmd: &XApuProcessCommand,
+    res: &mut XApuResult,
+) {
+    let (input, input_bytes, output, output_bytes) =
+        (cmd.input, cmd.input_bytes, cmd.output, cmd.output_bytes);
     res.input = input;
     res.input_bytes = input_bytes;
     res.output = output;
@@ -368,25 +361,41 @@ unsafe fn fill_process_result(stream: &XApuStream, cmd: &XApuProcessCommand, res
         res.error = XAPU_E_BAD_PACKET;
         return;
     }
-    let first = first_frame.min(decoded);
-    let mut frames = decoded - first;
-    if frames > frame_count {
-        frames = frame_count;
-    }
-    let frame_stride = 4u32.saturating_mul(stream.channels);
-    let room = output_bytes / frame_stride;
-    if frames > room {
-        frames = room;
-    }
+    let channels = stream.channels as usize;
+    let first = cmd.first_frame.min(decoded) as usize;
+    let frame_stride = 4usize.saturating_mul(channels);
+    let frames = ((decoded as usize) - first)
+        .min(cmd.frame_count as usize)
+        .min((output_bytes as usize) / frame_stride);
     let bytes = frames.saturating_mul(frame_stride);
     if bytes > 0 {
+        // SAFETY: Caller supplies readable `input` of length `input_bytes`.
+        let packet = unsafe { std::slice::from_raw_parts(input, input_bytes as usize) };
+        let pcm = crate::xaudio2_codecs::decode_opus_to_stereo(packet, channels as u16, 48_000);
         // SAFETY: `bytes <= output_bytes` and caller supplies writable `output`.
-        unsafe {
-            ptr::write_bytes(output, 0, bytes as usize);
+        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+        let sample_at = |i: usize| pcm.get(first + i).copied().unwrap_or([0.0, 0.0]);
+        if (conn_options & XAPU_OPT_DEINTERLEAVED_OUTPUT) != 0 && channels == 2 {
+            let (left_b, right_b) = out.split_at_mut(frames * 4);
+            let ((left, _), (right, _)) = (left_b.as_chunks_mut::<4>(), right_b.as_chunks_mut::<4>());
+            for i in 0..frames {
+                let s = sample_at(i);
+                (left[i], right[i]) = (s[0].to_le_bytes(), s[1].to_le_bytes());
+            }
+        } else {
+            let (dst, _) = out.as_chunks_mut::<4>();
+            for i in 0..frames {
+                let s = sample_at(i);
+                if channels == 2 {
+                    (dst[i * 2], dst[i * 2 + 1]) = (s[0].to_le_bytes(), s[1].to_le_bytes());
+                } else {
+                    dst[i] = ((s[0] + s[1]) * 0.5).to_le_bytes();
+                }
+            }
         }
     }
-    res.frames = frames;
-    res.output_bytes = bytes;
+    res.frames = frames as u32;
+    res.output_bytes = bytes as u32;
 }
 
 /// `xapu!XApuConnect` (`extern "win64"`).
@@ -485,6 +494,7 @@ pub unsafe extern "win64" fn XApuConnect(
                     memory,
                     layout,
                     event_handle,
+                    options,
                     commands_per_stream,
                     streams: stream_vec,
                     results: VecDeque::new(),
@@ -594,6 +604,7 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
                 pitch: 1.0,
                 ..Default::default()
             };
+            let conn_options = conn.options;
             let stream = &mut conn.streams[stream_idx];
             match kind {
                 XAPU_CMD_ACTIVATE => {
@@ -633,7 +644,7 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
                         res.error = XAPU_E_INVALID_STREAM;
                     } else {
                         // SAFETY: Caller supplies valid input/output buffers inside `proc_cmd`.
-                        unsafe { fill_process_result(stream, &proc_cmd, &mut res) };
+                        unsafe { fill_process_result(stream, conn_options, &proc_cmd, &mut res) };
                     }
                 }
                 XAPU_CMD_NOTIFY | XAPU_CMD_RESET => {}

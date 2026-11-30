@@ -401,6 +401,8 @@ pub(crate) struct QueuedVoiceCallback {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum VoiceCallbackEvent {
+    ProcessingPassStart { cb: usize, bytes_required: u32 },
+    ProcessingPassEnd { cb: usize },
     BufferStart { cb: usize, ctx: usize },
     LoopEnd { cb: usize, ctx: usize },
     BufferEnd { cb: usize, ctx: usize },
@@ -422,7 +424,9 @@ pub(crate) fn dispatch_voice_callbacks(events: &[QueuedVoiceCallback]) {
         let ev = item.event;
         hle_ffi_guard((), || {
             let cb_addr = match ev {
-                VoiceCallbackEvent::BufferStart { cb, .. }
+                VoiceCallbackEvent::ProcessingPassStart { cb, .. }
+                | VoiceCallbackEvent::ProcessingPassEnd { cb }
+                | VoiceCallbackEvent::BufferStart { cb, .. }
                 | VoiceCallbackEvent::LoopEnd { cb, .. }
                 | VoiceCallbackEvent::BufferEnd { cb, .. }
                 | VoiceCallbackEvent::StreamEnd { cb } => cb,
@@ -442,6 +446,14 @@ pub(crate) fn dispatch_voice_callbacks(events: &[QueuedVoiceCallback]) {
                 return;
             };
             match ev {
+                VoiceCallbackEvent::ProcessingPassStart { bytes_required, .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnVoiceProcessingPassStart` outside locks.
+                    unsafe { (vtbl.on_voice_processing_pass_start)(obj, bytes_required) };
+                }
+                VoiceCallbackEvent::ProcessingPassEnd { .. } => {
+                    // SAFETY: Invoking guest `extern "win64"` `OnVoiceProcessingPassEnd` outside locks.
+                    unsafe { (vtbl.on_voice_processing_pass_end)(obj) };
+                }
                 VoiceCallbackEvent::BufferStart { ctx, .. } => {
                     // SAFETY: Invoking guest `extern "win64"` `OnBufferStart` outside locks.
                     unsafe { (vtbl.on_buffer_start)(obj, ctx as *mut c_void) };
@@ -485,6 +497,7 @@ pub(crate) struct SourceVoiceState {
     pub queue: VecDeque<QueuedBuffer>,
     pub callback_ptr: usize,
     pub callback_gate: Arc<VoiceCallbackGate>,
+    pub submix_target: Option<Arc<Mutex<crate::xaudio2_submix::SubmixVoiceState>>>,
     pub destroyed: bool,
 }
 
@@ -501,7 +514,11 @@ impl SourceVoiceState {
         }
         let cb = self.callback_ptr;
         let gate = &self.callback_gate;
-        let gain = self.volume * master_vol;
+        let submix_vol = self.submix_target.as_ref().map_or(1.0, |s| {
+            let g = s.lock();
+            if g.destroyed { 1.0 } else { g.volume }
+        });
+        let gain = self.volume * submix_vol * master_vol;
         let step = (f64::from(self.fmt.sample_rate) * f64::from(self.frequency_ratio))
             / f64::from(master_rate.max(1));
 
@@ -599,6 +616,8 @@ pub(crate) struct EngineInner {
     pub master_channels: u32,
     pub master_sample_rate: u32,
     pub voices: Vec<Arc<Mutex<SourceVoiceState>>>,
+    pub submix_voices: Vec<Arc<Mutex<crate::xaudio2_submix::SubmixVoiceState>>>,
+    pub engine_callbacks: Vec<usize>,
 }
 
 /// Shared mixing engine backing one `IXAudio2` instance and its voices.
@@ -618,29 +637,65 @@ impl XAudio2EngineShared {
                 master_channels: u32::from(fmt.channels.max(2)),
                 master_sample_rate: fmt.sample_rate_hz.clamp(8_000, 384_000),
                 voices: Vec::new(),
+                submix_voices: Vec::new(),
+                engine_callbacks: Vec::new(),
             }),
         })
     }
 
     /// Software-mixes `frames` stereo `f32` frames from all active source voices, pushes the
-    /// result into the attached lock-free [`PipeWireAudioSink`] ring buffer, and dispatches any
-    /// triggered `IXAudio2VoiceCallback` notifications strictly outside all voice locks.
+    /// result into the attached lock-free [`PipeWireAudioSink`] ring buffer, and dispatches
+    /// `IXAudio2EngineCallback` and `IXAudio2VoiceCallback` notifications strictly outside locks.
     pub fn mix_frames(&self, frames: usize) -> usize {
         if frames == 0 {
             return 0;
         }
-        let (running, master_vol, master_rate, voices) = {
+        let (running, master_vol, master_rate, voices, engine_cbs) = {
             let mut g = self.inner.lock();
             g.voices.retain(|v| !v.lock().destroyed);
-            (g.running, g.master_volume, g.master_sample_rate, g.voices.clone())
+            g.submix_voices.retain(|s| !s.lock().destroyed);
+            (
+                g.running,
+                g.master_volume,
+                g.master_sample_rate,
+                g.voices.clone(),
+                g.engine_callbacks.clone(),
+            )
         };
         if !running {
             return 0;
         }
+        crate::xaudio2_submix::dispatch_engine_callbacks(&engine_cbs, true);
+
+        let mut pass_start_events = Vec::new();
+        let mut pass_end_events = Vec::new();
+        for v in &voices {
+            let st = v.lock();
+            if st.playing && !st.destroyed && st.callback_ptr != 0 {
+                let bytes_per_sample = (u32::from(st.fmt.bits_per_sample) / 8).max(2);
+                let bytes_req = (frames as u32)
+                    .saturating_mul(u32::from(st.fmt.channels).max(1))
+                    .saturating_mul(bytes_per_sample);
+                pass_start_events.push(QueuedVoiceCallback {
+                    gate: Arc::clone(&st.callback_gate),
+                    event: VoiceCallbackEvent::ProcessingPassStart {
+                        cb: st.callback_ptr,
+                        bytes_required: bytes_req,
+                    },
+                });
+                pass_end_events.push(QueuedVoiceCallback {
+                    gate: Arc::clone(&st.callback_gate),
+                    event: VoiceCallbackEvent::ProcessingPassEnd { cb: st.callback_ptr },
+                });
+            }
+        }
+        dispatch_voice_callbacks(&pass_start_events);
+
         let mut accum = vec![[0.0f32; 2]; frames];
         let mut cb_events = Vec::new();
         for v in &voices {
-            v.lock().mix_into(&mut accum, master_rate, master_vol, &mut cb_events);
+            v.lock()
+                .mix_into(&mut accum, master_rate, master_vol, &mut cb_events);
         }
         let mut interleaved = Vec::with_capacity(frames * 2);
         for pair in accum {
@@ -648,7 +703,17 @@ impl XAudio2EngineShared {
             interleaved.push(pair[1].clamp(-1.0, 1.0));
         }
         let written = self.sink.lock().write_interleaved_f32(&interleaved).unwrap_or(0);
+        cb_events.extend(pass_end_events);
         dispatch_voice_callbacks(&cb_events);
+        let end_engine_cbs: Vec<usize> = self
+            .inner
+            .lock()
+            .engine_callbacks
+            .iter()
+            .copied()
+            .filter(|cb| engine_cbs.contains(cb))
+            .collect();
+        crate::xaudio2_submix::dispatch_engine_callbacks(&end_engine_cbs, false);
         written
     }
 }

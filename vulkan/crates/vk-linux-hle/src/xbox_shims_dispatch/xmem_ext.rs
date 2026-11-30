@@ -268,6 +268,22 @@ pub unsafe extern "win64" fn XMemVirtualQuery(
                     mbi_size,
                 );
             }
+            // Console `XMemVirtualQuery` writes `flags` at `+0x30` (`3` = `GRAPHICS` for committed
+            // GPU-reachable pages, `0` otherwise), leaving `+0x38..+0x40` zeroed.
+            const XMEM_GRAPHICS_FLAG: u64 = 3;
+            let flags = if info.state == MEM_COMMIT {
+                XMEM_GRAPHICS_FLAG
+            } else {
+                0
+            };
+            // SAFETY: `lp_buffer` has 64 writable bytes; `+0x30..+0x38` is in bounds and unaligned-safe.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    flags.to_le_bytes().as_ptr(),
+                    lp_buffer.cast::<u8>().add(mbi_size),
+                    size_of::<u64>(),
+                );
+            }
             mbi_size
         })
     })

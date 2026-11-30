@@ -558,7 +558,7 @@ fn wave8a_xbox_xmem_placeholder_split_carve_and_physical_mapping() {
     assert_eq!(
         // SAFETY: Mapping allocated physical pages into the carved physical region.
         unsafe { xmem::XMemMapPhysicalPagesXbox(carved, page_count, pages.as_ptr()) },
-        TRUE
+        carved
     );
     // SAFETY: First 8 bytes of mapped 2 MiB physical region are writable.
     unsafe {
@@ -570,7 +570,7 @@ fn wave8a_xbox_xmem_placeholder_split_carve_and_physical_mapping() {
     assert_eq!(
         // SAFETY: NULL `page_array` is the Xbox unmap convention.
         unsafe { xmem::XMemMapPhysicalPagesXbox(carved, page_count, ptr::null()) },
-        TRUE
+        carved
     );
     assert_eq!(
         // SAFETY: `MEM_COALESCE_PLACEHOLDERS` accepted cleanly before final release.

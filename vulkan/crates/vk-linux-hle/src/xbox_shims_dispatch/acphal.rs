@@ -20,7 +20,7 @@ use vk_d3d12x::{
     E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, HResult, RawVtable, S_OK, VtableSlot,
 };
 
-use crate::abi::{FALSE, TRUE, checked_mut, checked_ref, hle_ffi_guard};
+use crate::abi::{FALSE, TRUE, checked_ref, hle_ffi_guard};
 pub use crate::xbox_shims_dispatch::acphal_heap::{
     APU_BASE_ADDRESS, AcpMessage, ApuAddress, ShapeContexts,
 };
@@ -28,6 +28,14 @@ use crate::xbox_shims_dispatch::acphal_heap::{
     APU_DEFAULT_HEAP_SIZE, ApuRegion, OwnedShapeBuffer, align_apu_region, current_host_key,
     with_acp_state,
 };
+pub use crate::xbox_shims_dispatch::acphal_xma::{
+    ACP_CMD_ADVANCE_XMA_READ, ACP_CMD_DISABLE_XMA, ACP_CMD_DISABLE_XMAS, ACP_CMD_ENABLE_XMA,
+    ACP_CMD_ENABLE_XMAS,
+};
+use crate::xbox_shims_dispatch::acphal_xma::handle_xma_command;
+
+/// `APU_E_ALREADY_ALLOCATED` (`0x8ACA_0001`): returned on duplicate `ApuCreateHeap`.
+pub const APU_E_ALREADY_ALLOCATED: HResult = 0x8ACA_0001u32 as i32;
 
 /// 128 samples per audio frame at 48 kHz = 375 audio frames/second.
 const AUDIO_FRAMES_PER_SECOND: u64 = 375;
@@ -185,6 +193,19 @@ unsafe extern "win64" fn acp_submit_command(
             st.host_key
         };
 
+        if matches!(
+            cmd,
+            ACP_CMD_ENABLE_XMA
+                | ACP_CMD_ENABLE_XMAS
+                | ACP_CMD_DISABLE_XMA
+                | ACP_CMD_DISABLE_XMAS
+                | ACP_CMD_ADVANCE_XMA_READ
+        ) {
+            let _ = with_acp_state(Some(host_key), |acp| {
+                handle_xma_command(acp, cmd, read_word);
+            });
+        }
+
         if notification != 0 {
             let _ = with_acp_state(Some(host_key), |acp| {
                 if let Some(word_ptr) = acp.apu_span(notification, 4) {
@@ -298,16 +319,15 @@ pub unsafe extern "win64" fn AcpHalCreate(pp_acp_hal: *mut *mut c_void) -> HResu
 /// `AcpHal!AcpHalAllocateShapeContexts` (`extern "win64"`).
 ///
 /// # Safety
-/// `p_ctx` must point to a readable and writable 120-byte [`ShapeContexts`].
+/// `p_ctx` must point to a readable and writable 96-byte [`ShapeContexts`].
 pub unsafe extern "win64" fn AcpHalAllocateShapeContexts(p_ctx: *mut ShapeContexts) -> HResult {
     hle_ffi_guard(E_FAIL, || {
         if p_ctx.is_null() {
             return E_POINTER;
         }
-        // SAFETY: Validated non-null and aligned.
-        let Some(ctx) = (unsafe { checked_mut(p_ctx) }) else {
-            return E_INVALIDARG;
-        };
+        // SAFETY: `p_ctx` is non-null; `read_unaligned` safely reads 96-byte `ShapeContexts`
+        // regardless of caller alignment and never overruns a 96-byte guest buffer.
+        let req = unsafe { ptr::read_unaligned(p_ctx) };
         let mut pending: Vec<OwnedShapeBuffer> = Vec::with_capacity(6);
         let mut alloc_arr = |count: u32, stride: usize| -> Result<*mut c_void, HResult> {
             if count == 0 {
@@ -329,12 +349,12 @@ pub unsafe extern "win64" fn AcpHalAllocateShapeContexts(p_ctx: *mut ShapeContex
         };
 
         let mut result = ShapeContexts {
-            num_src_contexts: ctx.num_src_contexts,
-            num_eq_comp_contexts: ctx.num_eq_comp_contexts,
-            num_filt_vol_contexts: ctx.num_filt_vol_contexts,
-            num_dma_contexts: ctx.num_dma_contexts,
-            num_xma_contexts: ctx.num_xma_contexts,
-            num_pcm_contexts: ctx.num_pcm_contexts,
+            num_src_contexts: req.num_src_contexts,
+            num_eq_comp_contexts: req.num_eq_comp_contexts,
+            num_filt_vol_contexts: req.num_filt_vol_contexts,
+            num_dma_contexts: req.num_dma_contexts,
+            num_xma_contexts: req.num_xma_contexts,
+            num_pcm_contexts: req.num_pcm_contexts,
             ..Default::default()
         };
         let build = (|| -> Result<(), HResult> {
@@ -352,7 +372,7 @@ pub unsafe extern "win64" fn AcpHalAllocateShapeContexts(p_ctx: *mut ShapeContex
             return hr;
         }
 
-        let base = u64::from(APU_BASE_ADDRESS);
+        let base = APU_BASE_ADDRESS;
         result.apu_src_context_array = ApuAddress {
             value: if result.src_context_array.is_null() { 0 } else { base },
         };
@@ -374,8 +394,11 @@ pub unsafe extern "win64" fn AcpHalAllocateShapeContexts(p_ctx: *mut ShapeContex
 
         let _ = with_acp_state(None, |acp| {
             acp.shape_buffers.extend(pending);
+            acp.xma_context_base = result.xma_context_array as usize;
+            acp.xma_voices = (0..result.num_xma_contexts).map(|_| None).collect();
         });
-        *ctx = result;
+        // SAFETY: `p_ctx` is non-null; `write_unaligned` writes exactly 96 bytes (`ShapeContexts`).
+        unsafe { ptr::write_unaligned(p_ctx, result) };
         S_OK
     })
 }
@@ -384,6 +407,8 @@ pub unsafe extern "win64" fn AcpHalAllocateShapeContexts(p_ctx: *mut ShapeContex
 pub extern "win64" fn AcpHalReleaseShapeContexts(_hal: *mut c_void) -> HResult {
     hle_ffi_guard(E_FAIL, || {
         let _ = with_acp_state(None, |acp| {
+            acp.xma_context_base = 0;
+            acp.xma_voices.clear();
             acp.shape_buffers.clear();
         });
         S_OK
@@ -398,7 +423,7 @@ pub extern "win64" fn ApuCreateHeap(
     hle_ffi_guard(E_FAIL, || {
         with_acp_state(None, |acp| {
             if acp.heap_created {
-                return E_FAIL;
+                return APU_E_ALREADY_ALLOCATED;
             }
             let cached_u64 = u64::from(cached_size_in_bytes);
             let noncached_u64 = u64::from(non_cached_size_in_bytes);

@@ -17,8 +17,8 @@ use vk_d3d12x::{E_INVALIDARG, HResult, S_OK};
 use vk_os_pal::{PAGE_GRANULARITY, SectionBacking, map_section_shadow_view};
 
 use crate::abi::checked_slice;
-use crate::bcpack;
 use crate::dstorage_abi::*;
+use crate::dstorage_worker::decode_bcpack_cpu;
 use crate::host_state::HleHostState;
 use crate::zlib_inflate::{self, ZlibError};
 
@@ -173,6 +173,7 @@ pub(crate) fn execute_extended_request(
         && !matches!(
             bc_mode,
             DSTORAGE_BCPACK_MODE_BC1
+                | DSTORAGE_BCPACK_MODE_BC2
                 | DSTORAGE_BCPACK_MODE_BC3
                 | DSTORAGE_BCPACK_MODE_BC4
                 | DSTORAGE_BCPACK_MODE_BC5
@@ -266,8 +267,7 @@ pub(crate) fn execute_extended_request(
         (true, false) => {
             let mut out = vec![0u8; req.dest_size];
             match zlib_inflate::zlib_decompress(&src_buf, &mut out) {
-                Ok(n) if n == req.dest_size => out,
-                Ok(_) => return E_DSTORAGE_DECOMPRESSION_ERROR,
+                Ok(_) => out,
                 Err(ZlibError::BadHeader) => return E_DSTORAGE_ZLIB_BAD_HEADER,
                 Err(ZlibError::BadData) => return E_DSTORAGE_ZLIB_BAD_DATA,
                 Err(ZlibError::ParityFail) => return E_DSTORAGE_ZLIB_PARITY_FAIL,
@@ -277,10 +277,9 @@ pub(crate) fn execute_extended_request(
         (false, true) => {
             let mut out = vec![0u8; req.dest_size];
             let mut scratch = Vec::new();
-            if bcpack::decode_builtin_with_scratch(bc_mode as u8, &src_buf, &mut out, &mut scratch)
-                .is_err()
-            {
-                return E_DSTORAGE_DECOMPRESSION_ERROR;
+            let hr = decode_bcpack_cpu(bc_mode as u8, &src_buf, &mut out, &mut scratch);
+            if hr != S_OK {
+                return hr;
             }
             out
         }
@@ -303,15 +302,9 @@ pub(crate) fn execute_extended_request(
             };
             let mut out = vec![0u8; req.dest_size];
             let mut scratch = Vec::new();
-            if bcpack::decode_builtin_with_scratch(
-                bc_mode as u8,
-                &inter[..inflated],
-                &mut out,
-                &mut scratch,
-            )
-            .is_err()
-            {
-                return E_DSTORAGE_DECOMPRESSION_ERROR;
+            let hr = decode_bcpack_cpu(bc_mode as u8, &inter[..inflated], &mut out, &mut scratch);
+            if hr != S_OK {
+                return hr;
             }
             out
         }

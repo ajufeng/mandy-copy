@@ -128,29 +128,68 @@ pub unsafe extern "win64" fn CreateFileA(
     })
 }
 
-/// `kernelbase!CreateFile2` (`extern "win64"`).
+/// Win32 `CREATEFILE2_EXTENDED_PARAMETERS` (`#[repr(C)]`, 32 bytes on Win64).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CreateFile2ExtendedParameters {
+    pub dw_size: u32,
+    pub dw_file_attributes: u32,
+    pub dw_file_flags: u32,
+    pub dw_security_qos_flags: u32,
+    pub lp_security_attributes: *const c_void,
+    pub h_template_file: usize,
+}
+
+/// `kernelbase!CreateFile2` (`extern "win64"`): honors `p_create_ex_params` when non-null.
 ///
 /// # Safety
-/// `lp_file_name` must point to a valid NUL-terminated UTF-16LE path string.
+/// `lp_file_name` must point to a NUL-terminated UTF-16LE string; `p_create_ex_params`, if
+/// non-null, must point to an aligned readable [`CreateFile2ExtendedParameters`] (or >= 16B header).
 pub unsafe extern "win64" fn CreateFile2(
     lp_file_name: *const u16,
     dw_desired_access: u32,
     dw_share_mode: u32,
     dw_creation_disposition: u32,
-    _p_create_ex_params: *const c_void,
+    p_create_ex_params: *const c_void,
 ) -> usize {
-    // SAFETY: Delegates directly to `CreateFileW`.
-    unsafe {
-        CreateFileW(
-            lp_file_name,
-            dw_desired_access,
-            dw_share_mode,
-            ptr::null(),
-            dw_creation_disposition,
-            FILE_ATTRIBUTE_NORMAL,
-            0,
-        )
-    }
+    hle_ffi_guard(INVALID_HANDLE_VALUE, || {
+        let (mut flags_attrs, mut sec, mut tmpl) = (FILE_ATTRIBUTE_NORMAL, ptr::null(), 0usize);
+        if !p_create_ex_params.is_null() {
+            // SAFETY: Validated non-null and aligned by `checked_ref`.
+            let Some(&sz) = (unsafe { checked_ref(p_create_ex_params.cast::<u32>()) }) else {
+                with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+                return INVALID_HANDLE_VALUE;
+            };
+            if sz < 16 {
+                with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+                return INVALID_HANDLE_VALUE;
+            }
+            if sz as usize >= std::mem::size_of::<CreateFile2ExtendedParameters>() {
+                // SAFETY: `sz >= 32` covers full struct; `checked_ref` validates alignment.
+                let Some(ext) = (unsafe {
+                    checked_ref(p_create_ex_params.cast::<CreateFile2ExtendedParameters>())
+                }) else {
+                    with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+                    return INVALID_HANDLE_VALUE;
+                };
+                let c = ext.dw_file_attributes | ext.dw_file_flags | ext.dw_security_qos_flags;
+                if c != 0 { flags_attrs = c; }
+                sec = ext.lp_security_attributes;
+                tmpl = ext.h_template_file;
+            } else {
+                // SAFETY: `sz >= 16` covers the 4 leading `u32` fields.
+                let h = unsafe { std::slice::from_raw_parts(p_create_ex_params.cast::<u32>(), 4) };
+                if (h[1] | h[2] | h[3]) != 0 { flags_attrs = h[1] | h[2] | h[3]; }
+            }
+        }
+        // SAFETY: Delegates directly to `CreateFileW` with extracted flags/attributes.
+        unsafe {
+            CreateFileW(
+                lp_file_name, dw_desired_access, dw_share_mode, sec,
+                dw_creation_disposition, flags_attrs, tmpl,
+            )
+        }
+    })
 }
 
 /// `kernelbase!GetFileAttributesA` (`extern "win64"`).

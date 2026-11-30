@@ -31,8 +31,7 @@ use vk_linux_hle::dstorage::{
     DStorageQueueInfo, DStorageQueueXObject, DStorageRequest, DStorageRequestOptions,
     DStorageStatusArrayXObject, DStorageStats, E_ACCESSDENIED, E_DSTORAGE_INVALID_DESTINATION_SIZE,
     E_DSTORAGE_INVALID_FILE_HANDLE, E_DSTORAGE_INVALID_SOURCE_TYPE,
-    E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE, E_DSTORAGE_QUEUE_CLOSED,
-    E_DSTORAGE_STAGING_BUFFER_LOCKED, E_DSTORAGE_ZLIB_BAD_HEADER, E_PENDING,
+    E_DSTORAGE_QUEUE_CLOSED, E_DSTORAGE_ZLIB_BAD_HEADER, E_PENDING,
     IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2,
     IID_IDSTORAGE_FILE_X, IID_IDSTORAGE_QUEUE_X, IID_IDSTORAGE_QUEUE_X1, IID_IDSTORAGE_QUEUE_X2,
     IID_IDSTORAGE_STATUS_ARRAY_X, PC_ONLY_DSTORAGE_IIDS,
@@ -992,12 +991,11 @@ fn wave4_dstorage_file_memory_zlib_bcpack_fence_event_and_vfs_jail() {
     // SAFETY: Verified vtable slot signature.
     let set_staging_fn = unsafe { std::mem::transmute::<VtableSlot, FactorySetStagingFn>(f_vtbl.slot(8)) };
 
-    // SetStagingBufferSize validation
+    // SetStagingBufferSize validation (relaxed console behavior: accepts arbitrary sizes)
     // SAFETY: Valid factory pointer.
     assert_eq!(unsafe { set_staging_fn(factory, 16u32 << 20) }, S_OK);
     // SAFETY: Valid factory pointer.
-    let bad_stg_hr = unsafe { set_staging_fn(factory, 12345) };
-    assert_eq!(bad_stg_hr, E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE);
+    assert_eq!(unsafe { set_staging_fn(factory, 12345) }, S_OK);
 
     // Path traversal blocked strictly by SandboxedVfs!
     let mut escape_file: *mut c_void = ptr::null_mut();
@@ -1969,10 +1967,10 @@ fn wave4_r2_dstorage_iids_pending_provenance_fence_close_staging_cancel() {
     // SAFETY: Valid arguments.
     let hr_open1 = unsafe { open_f(factory, path_w.as_ptr(), &IID_IDSTORAGE_FILE_X, &mut file_raw) };
     assert_eq!(hr_open1, S_OK);
-    // Locked while file is open.
+    // Relaxed console contract: `SetStagingBufferSize` still succeeds while file is open.
     // SAFETY: Valid factory pointer.
     let hr_lock1 = unsafe { set_staging(factory, 20u32 << 20) };
-    assert_eq!(hr_lock1, E_DSTORAGE_STAGING_BUFFER_LOCKED);
+    assert_eq!(hr_lock1, S_OK);
     // Release file WITHOUT calling `Close()` — Drop must decrement `current_open_file_count`!
     // SAFETY: Valid COM pointer with refcount 1.
     assert_eq!(unsafe { com_release_ptr(file_raw) }, 0);
@@ -2004,10 +2002,10 @@ fn wave4_r2_dstorage_iids_pending_provenance_fence_close_staging_cancel() {
     assert_eq!(hr_cq, S_OK);
     // Clobber the original caller stack buffer immediately.
     stack_name.fill(b'X');
-    // Locked while queue is live.
+    // Relaxed console contract: `SetStagingBufferSize` still succeeds while queue is live.
     // SAFETY: Valid factory pointer.
     let hr_lock2 = unsafe { set_staging(factory, 24u32 << 20) };
-    assert_eq!(hr_lock2, E_DSTORAGE_STAGING_BUFFER_LOCKED);
+    assert_eq!(hr_lock2, S_OK);
 
     let q = q_raw.cast::<DStorageQueueXObject>();
     // SAFETY: Valid queue vtable.

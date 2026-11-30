@@ -571,14 +571,6 @@ unsafe extern "win64" fn factory_set_staging_buffer_size(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        if !DSTORAGE_VALID_STAGING_SIZES.contains(&size) {
-            return E_DSTORAGE_INVALID_STAGING_BUFFER_SIZE;
-        }
-        if obj.inner.open_file_count.load(Ordering::Acquire) > 0
-            || obj.inner.live_queue_count.load(Ordering::Acquire) > 0
-        {
-            return E_DSTORAGE_STAGING_BUFFER_LOCKED;
-        }
         obj.inner.staging_buffer_size.store(size, Ordering::Release);
         S_OK
     })

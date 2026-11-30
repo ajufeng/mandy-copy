@@ -334,13 +334,19 @@ fn wave5a_evdev_xinput_and_gameinput_com_lifecycle_and_qi() {
         assert_eq!(d_release(dev_ptr), 0);
         assert_eq!(r_release(r_ptr), 0);
 
-        // Detach gamepad -> reading returns GAMEINPUT_E_READING_NOT_FOUND.
+        // Detach physical/synthetic gamepad -> always-connected virtual keyboard/mouse fallback
+        // pad still serves GAMEPAD readings so titles don't stall on controller-disconnected screens.
         host.input_manager().lock().detach_gamepad(0);
-        let mut empty_r: *mut c_void = ptr::null_mut();
+        let mut fallback_r: *mut c_void = ptr::null_mut();
         assert_eq!(
-            get_reading(gi_ptr, GAME_INPUT_KIND_GAMEPAD, ptr::null_mut(), &mut empty_r),
-            GAMEINPUT_E_READING_NOT_FOUND
+            get_reading(gi_ptr, GAME_INPUT_KIND_GAMEPAD, ptr::null_mut(), &mut fallback_r),
+            S_OK
         );
+        assert!(!fallback_r.is_null());
+        let fr_vtbl = *(fallback_r as *const *const usize);
+        let fr_release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*fr_vtbl.add(2));
+        assert_eq!(fr_release(fallback_r), 0);
         assert_eq!(release(gi_ptr), 0);
     }
 }
@@ -841,8 +847,15 @@ fn wave5a_round2_regressions_xaudio2_gameinput_xinput_and_nan_guards() {
         ) -> HResult = std::mem::transmute(*xa2_vtbl.add(7));
 
         let mut submix: *mut c_void = 0x1234usize as *mut c_void;
-        assert_eq!(create_submix(xa2_ptr, &mut submix, 2, 48_000, 0, 0, ptr::null(), ptr::null()), E_NOTIMPL);
-        assert!(submix.is_null(), "CreateSubmixVoice must null out-pointer on failure");
+        assert_eq!(create_submix(xa2_ptr, &mut submix, 2, 48_000, 0, 0, ptr::null(), ptr::null()), S_OK);
+        assert!(!submix.is_null(), "CreateSubmixVoice must return a valid submix voice");
+        let sub_vtbl = *(submix as *const *const usize);
+        let sub_destroy: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(*sub_vtbl.add(18));
+        sub_destroy(submix);
+        // Invalid channel count must still null out-pointer on failure.
+        let mut bad_submix: *mut c_void = 0x1234usize as *mut c_void;
+        assert_eq!(create_submix(xa2_ptr, &mut bad_submix, 0, 48_000, 0, 0, ptr::null(), ptr::null()), E_INVALIDARG);
+        assert!(bad_submix.is_null(), "CreateSubmixVoice must null out-pointer on invalid args");
 
         let mut mv_ptr: *mut c_void = ptr::null_mut();
         assert_eq!(create_mv(xa2_ptr, &mut mv_ptr, 0, 0, 0, ptr::null(), ptr::null(), 0), S_OK);

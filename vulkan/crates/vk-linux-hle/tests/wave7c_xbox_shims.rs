@@ -492,7 +492,8 @@ fn xcrdapi_dstorage_dest_and_source_page_array_and_swizzle_roundtrip() {
             assert!(Instant::now() < deadline3, "DirectStorage short-zlib request timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(get_hr(status, 3), E_DSTORAGE_DECOMPRESSION_ERROR);
+        // Console DirectStorage accepts short-ZLIB streams (inflating prefix and zero-padding tail).
+        assert_eq!(get_hr(status, 3), S_OK);
 
         assert_eq!(s_release(status), 0);
         assert_eq!(q_release(queue), 0);
@@ -970,8 +971,11 @@ fn xmem_all_7_new_exports_and_scatter_dual_va_aliasing() {
     assert_eq!(mbi.protect, PAGE_READWRITE);
     assert_eq!(mbi.mem_type, MEM_PRIVATE);
     assert_eq!(mbi.region_size, 2 * PAGE_GRANULARITY);
-    // Tail bytes 48..64 must be zero-filled!
-    assert!(query_buf[48..64].iter().all(|&b| b == 0));
+    // Console flags at +0x30 (`48..56`) must report GRAPHICS (`3`) for committed pages;
+    // tag_code/tag (`56..64`) must remain zero-filled.
+    let commit_flags = u64::from_le_bytes(query_buf[48..56].try_into().unwrap());
+    assert_eq!(commit_flags, 3);
+    assert!(query_buf[56..64].iter().all(|&b| b == 0));
 
     // Reject non-user-space address (`>= 0x0000_8000_0000_0000`) with `0` and zeroed 64-byte output.
     query_buf.fill(0xAA);
@@ -1057,7 +1061,7 @@ struct TestShapeContexts {
     num_xma: u32,
     num_pcm: u32,
     ptrs: [usize; 6],
-    apu_addrs: [u64; 6],
+    apu_addrs: [u32; 6],
 }
 
 #[test]
@@ -1350,14 +1354,22 @@ fn xapu_and_chad_dsp_lifecycle_roundtrip() {
         assert_eq!(u32::from_le_bytes(res_buf[4..8].try_into().unwrap()), 3);
         assert_eq!(i32::from_le_bytes(res_buf[0x2C..0x30].try_into().unwrap()), S_OK);
 
-        // Dequeue Process result: verify frames=960 at +0x30, output_bytes=7680 at +0x34, zeroed PCM!
+        // Dequeue Process result: verify frames=960 at +0x30, output_bytes=7680 at +0x34,
+        // and decoded finite non-zero float PCM output (HLE-11).
         assert_eq!(dequeue(handle, res_buf.as_mut_ptr()), S_OK);
         assert_eq!(u32::from_le_bytes(res_buf[0..4].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(res_buf[4..8].try_into().unwrap()), 3);
         assert_eq!(i32::from_le_bytes(res_buf[0x2C..0x30].try_into().unwrap()), S_OK);
         assert_eq!(u32::from_le_bytes(res_buf[0x30..0x34].try_into().unwrap()), 960);
         assert_eq!(u32::from_le_bytes(res_buf[0x34..0x38].try_into().unwrap()), 960 * 2 * 4);
-        assert!(pcm_out.iter().all(|&b| b == 0));
+        let decoded_f32: Vec<f32> = pcm_out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(decoded_f32.iter().all(|v| v.is_finite()));
+        assert!(decoded_f32.iter().any(|&v| v != 0.0));
 
         // Dequeue Deactivate result.
         assert_eq!(dequeue(handle, res_buf.as_mut_ptr()), S_OK);

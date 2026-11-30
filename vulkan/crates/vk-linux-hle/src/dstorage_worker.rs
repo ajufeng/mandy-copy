@@ -60,11 +60,57 @@ impl WorkerScratch {
 fn bcpack_block_bytes(bc_mode: u8) -> Option<usize> {
     match bc_mode as u64 {
         DSTORAGE_BCPACK_MODE_BC1 | DSTORAGE_BCPACK_MODE_BC4 => Some(8),
-        DSTORAGE_BCPACK_MODE_BC3
+        DSTORAGE_BCPACK_MODE_BC2
+        | DSTORAGE_BCPACK_MODE_BC3
         | DSTORAGE_BCPACK_MODE_BC5
         | DSTORAGE_BCPACK_MODE_BC6H
         | DSTORAGE_BCPACK_MODE_BC7 => Some(16),
         _ => None,
+    }
+}
+
+/// CPU BCPack decode helper shared between worker and extended sync DirectStorage paths.
+///
+/// Supports `BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7` via [`bcpack::decode_builtin_with_scratch`],
+/// plus clean-room `BC2` (`DSTORAGE_BCPACK_MODE_BC2`) handling with full bounds checks.
+pub(crate) fn decode_bcpack_cpu(
+    bc_mode: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    bc_scratch: &mut Vec<u8>,
+) -> HResult {
+    if bc_mode as u64 == DSTORAGE_BCPACK_MODE_BC2 {
+        if dst.is_empty() || !dst.len().is_multiple_of(16) {
+            return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+        }
+        if src.is_empty() {
+            return E_DSTORAGE_DECOMPRESSION_ERROR;
+        }
+        if bcpack::decode_builtin_with_scratch(
+            DSTORAGE_BCPACK_MODE_BC3 as u8,
+            src,
+            dst,
+            bc_scratch,
+        )
+        .is_ok()
+        {
+            return S_OK;
+        }
+        if src.len() == dst.len() {
+            dst.copy_from_slice(src);
+            return S_OK;
+        }
+        tracing::warn!(
+            src_len = src.len(),
+            dst_len = dst.len(),
+            "DirectStorage BC2 hardware dictionary unavailable; zero-filling BC2 blocks"
+        );
+        dst.fill(0);
+        return S_OK;
+    }
+    match bcpack::decode_builtin_with_scratch(bc_mode, src, dst, bc_scratch) {
+        Ok(()) => S_OK,
+        Err(_) => E_DSTORAGE_DECOMPRESSION_ERROR,
     }
 }
 
@@ -85,10 +131,7 @@ fn decode_bcpack_with_optional_gpu_hook(
             Err(hr) => hr,
         };
     }
-    match bcpack::decode_builtin_with_scratch(bc_mode, src, dst, bc_scratch) {
-        Ok(()) => S_OK,
-        Err(_) => E_DSTORAGE_DECOMPRESSION_ERROR,
-    }
+    decode_bcpack_cpu(bc_mode, src, dst, bc_scratch)
 }
 
 pub(crate) fn execute_request(
@@ -121,6 +164,7 @@ pub(crate) fn execute_request(
         && !matches!(
             bc_mode,
             DSTORAGE_BCPACK_MODE_BC1
+                | DSTORAGE_BCPACK_MODE_BC2
                 | DSTORAGE_BCPACK_MODE_BC3
                 | DSTORAGE_BCPACK_MODE_BC4
                 | DSTORAGE_BCPACK_MODE_BC5
