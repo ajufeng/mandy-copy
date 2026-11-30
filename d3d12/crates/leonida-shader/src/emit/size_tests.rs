@@ -14,7 +14,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// Lowers a wave32 compute program of one thread with the table of views at
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
-fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+fn lower_cs(words: &[u32], srv: (u8, u32)) -> Result<lower::Lowered, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -52,7 +52,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;
-    let lowered = lower::lower(&lower::Parts {
+    lower::lower(&lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -62,7 +62,12 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })?;
+    })
+}
+
+/// [`lower_cs`], as the host shader the tests run (validated by `dxil.dll` when present).
+fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    let lowered = lower_cs(words, srv)?;
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -251,6 +256,27 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [3, 77], "{label}");
     }
+}
+
+/// AMD's shader compiler (RDNA 4, `amdxc64.dll`) crashes building a pipeline whose program
+/// asks a buffer's size through the uniform heap handle its loads use. The program of
+/// [`the_record_count_of_a_structured_buffer_read_by_index`] asks two buffers' sizes
+/// (`descriptor_data`): the structured buffer's at its load in s[8:11] and the raw UAV's at the
+/// table's load in s[20:23]. Each size now gets a heap handle of its own (`amd_size.rs`),
+/// marked non-uniform and not counted among the non-uniform handles, for its index is the
+/// same in every lane: before, both went through the loads' uniform handles and none was.
+#[test]
+fn a_buffers_size_is_asked_through_a_handle_of_its_own() {
+    let load = [
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xE030_2000, // buffer_load_dword v5, v3, s[8:11], 0 idxen
+        0x8002_0503,
+        0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+    ];
+    let words = [TABLE, COUNT, &load, STORE].concat();
+    let l = lower_cs(&words, (4, 16)).expect("translates");
+    assert_eq!(l.nonuniform_handles, 0);
+    assert_eq!(l.nonuniform_marked, 2);
 }
 
 /// An upscaler counts its groups in a texture with atomics and sets the

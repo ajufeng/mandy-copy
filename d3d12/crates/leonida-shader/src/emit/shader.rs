@@ -446,6 +446,10 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap handles marked non-uniform, whether or not counted in `nonuniform_handles`
+    /// (a buffer's size handle, `amd_size.rs`, is marked but not counted).
+    #[cfg(test)]
+    pub nonuniform_marked: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -508,6 +512,8 @@ impl Shader {
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            nonuniform_marked: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -899,6 +905,10 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        {
+            self.nonuniform_marked += u32::from(nonuniform);
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
