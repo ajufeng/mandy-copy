@@ -36,40 +36,11 @@ pub type XgComputerVtable = RawVtable<32>;
 pub struct XgTextureComputerObject {
     pub vtable: *const XgComputerVtable,
     refs: AtomicU32,
-    available: bool,
     desc: XgResourceDesc,
     planes: Vec<XgPlane>,
     total_size: u64,
     alignment: u64,
 }
-
-// SAFETY: `UNAVAILABLE_COMPUTER` is immutable after construction (`available == false`, empty
-// `planes`, refcount never decremented to zero).
-unsafe impl Sync for XgTextureComputerObject {}
-
-static UNAVAILABLE_COMPUTER: XgTextureComputerObject = XgTextureComputerObject {
-    vtable: &XG_COMPUTER_VTABLE,
-    refs: AtomicU32::new(1),
-    available: false,
-    desc: XgResourceDesc {
-        dimension: 0,
-        _pad0: 0,
-        alignment: 0,
-        width: 0,
-        height: 0,
-        depth_or_array: 0,
-        mip_levels: 0,
-        format: 0,
-        sample_count: 0,
-        sample_quality: 0,
-        layout: 0,
-        flags: 0,
-        _pad1: 0,
-    },
-    planes: Vec::new(),
-    total_size: 0,
-    alignment: 0,
-};
 
 unsafe extern "win64" fn xg_add_ref(this: *mut XgTextureComputerObject) -> u32 {
     hle_ffi_guard(1, || {
@@ -77,9 +48,6 @@ unsafe extern "win64" fn xg_add_ref(this: *mut XgTextureComputerObject) -> u32 {
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return 0;
         };
-        if !obj.available {
-            return 1;
-        }
         obj.refs.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     })
 }
@@ -90,9 +58,6 @@ unsafe extern "win64" fn xg_release(this: *mut XgTextureComputerObject) -> u32 {
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return 0;
         };
-        if !obj.available {
-            return 1;
-        }
         let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             // SAFETY: Allocated by `Box::into_raw` in `XGCreateTextureComputer` and refcount hit 0.
@@ -115,9 +80,6 @@ unsafe extern "win64" fn xg_get_resource_layout(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        if !obj.available {
-            return E_NOTIMPL;
-        }
         // SAFETY: Validated non-null and aligned.
         let Some(out_ref) = (unsafe { checked_mut(out) }) else {
             return E_POINTER;
@@ -210,7 +172,7 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return 0;
         };
-        if !obj.available || sample != 0 {
+        if sample >= obj.desc.sample_count.max(1) {
             return 0;
         }
         let Some(p) = obj.planes.get(plane as usize) else {
@@ -238,13 +200,11 @@ unsafe fn copy_subresource_impl(
     row_pitch: u32,
     slice_pitch: u32,
 ) -> HResult {
-    if !obj.available {
-        return E_NOTIMPL;
-    }
     if tiled_ptr.is_null() || linear_ptr.is_null() {
         return E_POINTER;
     }
-    if sample != 0 {
+    let sample_count = obj.desc.sample_count.max(1);
+    if sample >= sample_count {
         return E_INVALIDARG;
     }
     let Some(plane) = obj.planes.get(plane_idx as usize) else {
@@ -428,9 +388,6 @@ unsafe extern "win64" fn xg_get_resource_tiling(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        if !obj.available {
-            return E_NOTIMPL;
-        }
         let l = &obj.planes[0].layout;
         if l.alignment != XG_TILE_BYTES {
             return E_FAIL;
@@ -557,7 +514,7 @@ pub static XG_COMPUTER_VTABLE: XgComputerVtable = RawVtable([
 /// `p_desc` and `p_out_mode` must point to readable/writable memory when non-null.
 pub unsafe extern "win64" fn XGSuggestSwizzleMode(
     p_desc: *const XgResourceDesc,
-    options: u32,
+    _options: u32,
     p_out_mode: *mut u32,
 ) -> HResult {
     hle_ffi_guard(E_FAIL, || {
@@ -572,9 +529,6 @@ pub unsafe extern "win64" fn XGSuggestSwizzleMode(
             || desc.width == 0
         {
             return E_INVALIDARG;
-        }
-        if options != 0 {
-            return E_NOTIMPL;
         }
         let mode = XG_LAYOUT_SWIZZLED_FLAG | select_swizzle_mode_code(desc);
         // SAFETY: Verified non-null and aligned.
@@ -598,21 +552,19 @@ pub unsafe extern "win64" fn XGCreateTextureComputer(
         if !pp_out.is_aligned() {
             return E_INVALIDARG;
         }
-        let fallback = std::ptr::from_ref(&UNAVAILABLE_COMPUTER) as *mut c_void;
         // SAFETY: `pp_out` verified non-null and aligned.
-        unsafe { pp_out.write(fallback) };
+        unsafe { pp_out.write(std::ptr::null_mut()) };
 
         // SAFETY: Validated non-null and aligned.
         let Some(&desc) = (unsafe { checked_ref(p_desc) }) else {
             return E_INVALIDARG;
         };
         let Some((planes, total_size, alignment)) = build_planes(&desc) else {
-            return E_NOTIMPL;
+            return E_INVALIDARG;
         };
         let obj = Box::new(XgTextureComputerObject {
             vtable: &XG_COMPUTER_VTABLE,
             refs: AtomicU32::new(1),
-            available: true,
             desc,
             planes,
             total_size,

@@ -566,6 +566,8 @@ pub static ANALYTICS_OBJECT: RuntimeObject = RuntimeObject::new(
 
 /// Locally served offline runtime features (excludes online/cloud streaming).
 const OFFLINE_AVAILABLE_FEATURES: &[u32] = &[
+    0,  // XAccessibility
+    1,  // XAppCapture
     2,  // XAsync
     3,  // XAsyncProvider
     4,  // XDisplay
@@ -573,9 +575,11 @@ const OFFLINE_AVAILABLE_FEATURES: &[u32] = &[
     6,  // XGameInvite
     7,  // XGameSave
     8,  // XGameUi
+    9,  // XLauncher
     10, // XNetworking (offline)
     11, // XPackage
     12, // XPersistentLocalStorage
+    13, // XSpeechSynthesizer
     14, // XStore (offline)
     15, // XSystem
     16, // XTaskQueue

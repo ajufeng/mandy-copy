@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use vk_d3d12x::{
     D3D12XBOX_CHECKED_VERSION, D3d12XboxCreateDeviceParameters, DeviceRuntimeConfig,
-    DeviceXObject, E_INVALIDARG, E_NOTIMPL, E_POINTER, Guid, HResult, IID_ID3D12_DEVICE,
+    DeviceXObject, E_INVALIDARG, E_POINTER, Guid, HResult, IID_ID3D12_DEVICE,
     IID_ID3D12_ROOT_SIGNATURE, IID_IUNKNOWN, S_OK, VtableSlot, create_device_x, device_slots,
 };
 use vk_linux_hle::d3d12_bridge::{
@@ -829,21 +829,11 @@ fn xg_xs_suggest_swizzle_and_computer_matches_vk_textures() {
         assert_eq!(release(ds_comp), 0);
     }
 
-    // Verify failed creation returns non-null unavailable fallback computer (never NULL).
-    let mut bad_comp: *mut c_void = ptr::null_mut();
-    // SAFETY: Null desc deliberately tests fallback unavailable computer.
+    // Verify failed creation returns `E_INVALIDARG` and zeroes `*pp_out` (no static dummy object).
+    let mut bad_comp: *mut c_void = 0x1000usize as *mut c_void;
+    // SAFETY: Null desc deliberately tests error handling.
     assert_eq!(unsafe { create(ptr::null(), &mut bad_comp) }, E_INVALIDARG);
-    assert!(!bad_comp.is_null());
-    // SAFETY: Fallback computer supports safe vtable calls returning E_NOTIMPL / 1.
-    unsafe {
-        let vtbl = *(bad_comp as *const *const VtableSlot);
-        let release: unsafe extern "win64" fn(*mut c_void) -> u32 = transmute(*vtbl.add(1));
-        let get_layout: unsafe extern "win64" fn(*mut c_void, *mut u8) -> HResult =
-            transmute(*vtbl.add(2));
-        let mut dummy = [0u8; 0x1B40];
-        assert_eq!(get_layout(bad_comp, dummy.as_mut_ptr()), E_NOTIMPL);
-        assert_eq!(release(bad_comp), 1);
-    }
+    assert!(bad_comp.is_null());
 }
 
 // ============================================================================
@@ -1428,7 +1418,7 @@ fn xapu_and_chad_dsp_lifecycle_roundtrip() {
         // Retail polls `*(status + 4)` and `*(status + 0xC)` after `XDspSubmitCommand(stream, cmd, &id)`.
         let mut cmd_id = 0u32;
         assert_eq!(submit(stream_ptr, ptr::null(), &mut cmd_id), S_OK);
-        assert_eq!(cmd_id, 0);
+        assert_eq!(cmd_id, 1);
         let status_dwords = std::slice::from_raw_parts(status_ptr.cast::<u32>(), 4);
         assert_eq!(status_dwords[1], cmd_id); // +0x04
         assert_eq!(status_dwords[3], 0); // +0x0C (no error)

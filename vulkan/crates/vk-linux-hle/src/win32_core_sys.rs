@@ -641,20 +641,27 @@ pub unsafe extern "win64" fn RtlUnwind(
 /// `kernelbase!RegisterAppStateChangeNotification` (`extern "win64"`).
 ///
 /// # Safety
-/// `registration` must be aligned writable.
+/// `routine` must be a valid `extern "win64" fn(u8, *mut c_void)` callback and `registration`
+/// must be aligned writable.
 pub unsafe extern "win64" fn RegisterAppStateChangeNotification(
     routine: *const c_void,
-    _context: *mut c_void,
+    context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
     hle_ffi_guard(ERROR_INVALID_PARAMETER, || {
-        if routine.is_null() || registration.is_null() || !registration.is_aligned() {
+        if registration.is_null() || !registration.is_aligned() {
             return ERROR_INVALID_PARAMETER;
         }
-        with_active_host(ERROR_SUCCESS, |host| {
+        // SAFETY: Validated non-null and aligned above.
+        unsafe { registration.write(0) };
+        if routine.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        with_active_host(ERROR_INVALID_PARAMETER, |host| {
             let mut ext = host.ext.lock();
             let cookie = ext.alloc_cookie();
-            ext.app_state_cookies.insert(cookie, routine as usize);
+            ext.app_state_notifications
+                .push((cookie, routine as usize, context as usize));
             // SAFETY: Validated non-null and aligned above.
             unsafe { checked_write(registration, cookie) };
             ERROR_SUCCESS
@@ -666,7 +673,10 @@ pub unsafe extern "win64" fn RegisterAppStateChangeNotification(
 pub extern "win64" fn UnregisterAppStateChangeNotification(registration: usize) {
     hle_ffi_guard((), || {
         with_active_host((), |host| {
-            host.ext.lock().app_state_cookies.remove(&registration);
+            host.ext
+                .lock()
+                .app_state_notifications
+                .retain(|&(c, _, _)| c != registration);
         });
     });
 }
@@ -674,20 +684,27 @@ pub extern "win64" fn UnregisterAppStateChangeNotification(registration: usize) 
 /// `kernelbase!RegisterAppConstrainedChangeNotification` (`extern "win64"`).
 ///
 /// # Safety
-/// `registration` must be aligned writable.
+/// `routine` must be a valid `extern "win64" fn(u8, *mut c_void)` callback and `registration`
+/// must be aligned writable.
 pub unsafe extern "win64" fn RegisterAppConstrainedChangeNotification(
     routine: *const c_void,
-    _context: *mut c_void,
+    context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
     hle_ffi_guard(ERROR_INVALID_PARAMETER, || {
-        if routine.is_null() || registration.is_null() || !registration.is_aligned() {
+        if registration.is_null() || !registration.is_aligned() {
             return ERROR_INVALID_PARAMETER;
         }
-        with_active_host(ERROR_SUCCESS, |host| {
+        // SAFETY: Validated non-null and aligned above.
+        unsafe { registration.write(0) };
+        if routine.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        with_active_host(ERROR_INVALID_PARAMETER, |host| {
             let mut ext = host.ext.lock();
             let cookie = ext.alloc_cookie();
-            ext.app_constrained_cookies.insert(cookie, routine as usize);
+            ext.app_constrained_notifications
+                .push((cookie, routine as usize, context as usize));
             // SAFETY: Validated non-null and aligned above.
             unsafe { checked_write(registration, cookie) };
             ERROR_SUCCESS
@@ -699,9 +716,60 @@ pub unsafe extern "win64" fn RegisterAppConstrainedChangeNotification(
 pub extern "win64" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
     hle_ffi_guard((), || {
         with_active_host((), |host| {
-            host.ext.lock().app_constrained_cookies.remove(&registration);
+            host.ext
+                .lock()
+                .app_constrained_notifications
+                .retain(|&(c, _, _)| c != registration);
         });
     });
+}
+
+/// Fires registered app constrained notifications (`constrained = 1`) followed by app state/suspend
+/// notifications (`quiesced = 1`), strictly outside host locks, re-checking registration before
+/// each invocation so re-entrant unregistration never invokes a freed context.
+pub(crate) fn fire_app_shutdown_notifications_for_host(
+    host: &crate::host_state::HleHostState,
+) -> usize {
+    let cookies: Vec<(bool, usize)> = {
+        let ext = host.ext.lock();
+        ext.app_constrained_notifications
+            .iter()
+            .map(|&(c, _, _)| (true, c))
+            .chain(ext.app_state_notifications.iter().map(|&(c, _, _)| (false, c)))
+            .collect()
+    };
+    if cookies.is_empty() {
+        return 0;
+    }
+    let _frame = crate::threads::enter_host_frame();
+    let mut fired = 0usize;
+    for (is_constrained, cookie) in cookies {
+        let target = {
+            let ext = host.ext.lock();
+            let list = if is_constrained {
+                &ext.app_constrained_notifications
+            } else {
+                &ext.app_state_notifications
+            };
+            list.iter()
+                .find(|&&(c, _, _)| c == cookie)
+                .map(|&(_, r, ctx)| (r, ctx))
+        };
+        let Some((routine, context)) = target else {
+            continue;
+        };
+        if routine == 0 {
+            continue;
+        }
+        // SAFETY: Registered via `RegisterAppConstrainedChangeNotification` /
+        // `RegisterAppStateChangeNotification` as `extern "win64" fn(u8, *mut c_void)`.
+        let cb: unsafe extern "win64" fn(u8, *mut c_void) =
+            unsafe { std::mem::transmute(routine) };
+        // SAFETY: Invoking guest lifecycle callback outside all host locks under `HostFrameGuard`.
+        unsafe { cb(1u8, context as *mut c_void) };
+        fired += 1;
+    }
+    fired
 }
 
 /// `kernelbase!SetNamedPipeHandleState` (`extern "win64"`): offline unsupported stub.

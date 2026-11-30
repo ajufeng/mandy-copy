@@ -1,6 +1,6 @@
 //! Native Linux x86-64 **`extern "win64"`** NTUser window/message-loop shims
-//! (`ext-ms-win-rtcore-ntuser-*` / `user32`) and offline Media Foundation (`MFPlat.DLL`,
-//! `MFReadWrite.dll`) shims.
+//! (`ext-ms-win-rtcore-ntuser-*` / `user32`, ANSI `*A` + Wide `*W` + fit-to-screen clamping)
+//! and offline Media Foundation (`MFPlat.DLL`, `MFReadWrite.dll`) shims.
 
 #![allow(non_snake_case)]
 
@@ -9,8 +9,8 @@ use std::ffi::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::abi::{
-    ERROR_INVALID_PARAMETER, FALSE, TRUE, checked_mut, checked_ref, hle_ffi_guard,
-    read_ascii_z,
+    ERROR_INVALID_PARAMETER, FALSE, TRUE, checked_mut, checked_ref, hle_ffi_guard, read_ascii_z,
+    read_utf16_z,
 };
 use crate::host_state::with_active_host;
 use crate::threads::enter_host_frame;
@@ -20,6 +20,9 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
 const PM_REMOVE: u32 = 0x0001;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 
 const S_OK: i32 = 0;
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -43,10 +46,245 @@ pub struct WndClassExA {
     pub h_icon_sm: usize,
 }
 
+/// Windows x64 `WNDCLASSEXW` (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WndClassExW {
+    pub cb_size: u32,
+    pub style: u32,
+    pub lpfn_wnd_proc: *const c_void,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: usize,
+    pub h_icon: usize,
+    pub h_cursor: usize,
+    pub hbr_background: usize,
+    pub lpsz_menu_name: *const u16,
+    pub lpsz_class_name: *const u16,
+    pub h_icon_sm: usize,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<WndClassExA>() == 80);
+    assert!(std::mem::size_of::<WndClassExW>() == 80);
     assert!(std::mem::size_of::<Win32Msg>() == 48);
 };
+
+// ---- Fit-to-Screen Helpers -------------------------------------------------
+
+fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
+    let (w_str, h_str) = value.trim().split_once(['x', 'X'])?;
+    let w: i32 = w_str.trim().parse().ok()?;
+    let h: i32 = h_str.trim().parse().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn env_window_limit() -> Option<(i32, i32)> {
+    std::env::var("LEONIDA_WINDOW_MAX")
+        .ok()
+        .and_then(|v| parse_window_limit(&v))
+}
+
+/// Proportionally scales down oversized top-level `(x, y, width, height)` to fit within
+/// `(max_w, max_h)` and centers it, leaving smaller sizes or `CW_USEDEFAULT` (`<= 0`) untouched.
+pub fn fit_window_to_extent(
+    hwnd_parent: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    display_extent: Option<(i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    if hwnd_parent != 0 || width <= 0 || height <= 0 {
+        return (x, y, width, height);
+    }
+    let env_limit = env_window_limit();
+    let effective = match (display_extent, env_limit) {
+        (Some((dw, dh)), Some((ew, eh))) => Some((dw.min(ew), dh.min(eh))),
+        (Some(d), None) => Some(d),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    };
+    let Some((max_w, max_h)) = effective else {
+        return (x, y, width, height);
+    };
+    if max_w <= 0 || max_h <= 0 || (width <= max_w && height <= max_h) {
+        return (x, y, width, height);
+    }
+    let scale = f64::min(
+        f64::from(max_w) / f64::from(width),
+        f64::from(max_h) / f64::from(height),
+    );
+    let fitted_w = ((f64::from(width) * scale) as i32).clamp(1, max_w);
+    let fitted_h = ((f64::from(height) * scale) as i32).clamp(1, max_h);
+    let left = (max_w - fitted_w) / 2;
+    let top = (max_h - fitted_h) / 2;
+    (left, top, fitted_w, fitted_h)
+}
+
+fn register_class_inner(class_name: String, wnd_proc: usize) -> u16 {
+    with_active_host(0xC000u16, |host| {
+        let mut ext = host.ext.lock();
+        let lower = class_name.to_ascii_lowercase();
+        ext.ntuser_classes.insert(lower.clone(), wnd_proc);
+        ext.alloc_atom(lower)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_window_inner(
+    dw_ex_style: u32,
+    dw_style: u32,
+    raw_class: usize,
+    class_name: String,
+    title: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    hwnd_parent: usize,
+    default_proc: usize,
+) -> usize {
+    with_active_host(0, |host| {
+        let mut ext = host.ext.lock();
+        let resolved_name = if raw_class > 0 && raw_class < 0x10000 {
+            ext.ntuser_atoms
+                .get(&(raw_class as u16))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            class_name
+        };
+        let wnd_proc = ext
+            .ntuser_classes
+            .get(&resolved_name)
+            .copied()
+            .unwrap_or(default_proc);
+        let skip_fit = (dw_style & WS_CHILD) != 0 || (dw_ex_style & WS_EX_TOOLWINDOW) != 0;
+        let (fx, fy, fw, fh) = if skip_fit {
+            (x, y, width, height)
+        } else {
+            fit_window_to_extent(hwnd_parent, x, y, width, height, ext.ntuser_display_extent)
+        };
+        let hwnd = ext.alloc_hwnd();
+        ext.ntuser_windows.insert(
+            hwnd,
+            NtUserWindow {
+                wnd_proc,
+                title,
+                x: fx,
+                y: fy,
+                width: fw,
+                height: fh,
+                visible: false,
+                closed: false,
+                queue: VecDeque::new(),
+            },
+        );
+        hwnd
+    })
+}
+
+fn peek_message_inner(
+    out: &mut Win32Msg,
+    hwnd: usize,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove: bool,
+) -> bool {
+    let matches_filter = |m: u32| -> bool {
+        (msg_filter_min == 0 && msg_filter_max == 0)
+            || (m >= msg_filter_min && m <= msg_filter_max)
+    };
+    with_active_host(false, |host| {
+        let mut ext = host.ext.lock();
+        let target_keys: Vec<usize> = if hwnd != 0 {
+            vec![hwnd]
+        } else {
+            ext.ntuser_windows.keys().copied().collect()
+        };
+        for key in target_keys {
+            if let Some(win) = ext.ntuser_windows.get_mut(&key) {
+                if let Some(pos) = win.queue.iter().position(|m| matches_filter(m.message)) {
+                    let msg = if remove {
+                        win.queue.remove(pos).expect("index validated")
+                    } else {
+                        win.queue[pos]
+                    };
+                    *out = msg;
+                    return true;
+                }
+                if win.closed && matches_filter(WM_QUIT) {
+                    if remove {
+                        win.closed = false;
+                    }
+                    *out = Win32Msg {
+                        hwnd: key,
+                        message: WM_QUIT,
+                        _pad0: 0,
+                        wparam: 0,
+                        lparam: 0,
+                        time: 0,
+                        pt_x: 0,
+                        pt_y: 0,
+                        _pad1: 0,
+                    };
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn dispatch_to_wnd_proc(hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let proc_addr = with_active_host(0usize, |host| {
+        host.ext
+            .lock()
+            .ntuser_windows
+            .get(&hwnd)
+            .map_or(0, |w| w.wnd_proc)
+    });
+    if proc_addr == 0 {
+        return 0;
+    }
+    let _frame = enter_host_frame();
+    // SAFETY: Window class registered `WNDPROC` (`extern "win64" fn(usize, u32, usize, isize) -> isize`).
+    let f: unsafe extern "win64" fn(usize, u32, usize, isize) -> isize =
+        unsafe { std::mem::transmute(proc_addr) };
+    // SAFETY: Invoking window procedure outside host locks under `HostFrameGuard`.
+    unsafe { f(hwnd, msg, wparam, lparam) }
+}
+
+fn post_message_inner(hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> i32 {
+    with_active_host(FALSE, |host| {
+        let mut ext = host.ext.lock();
+        let target = if hwnd != 0 {
+            Some(hwnd)
+        } else {
+            ext.ntuser_windows.keys().next().copied()
+        };
+        if let Some(key) = target
+            && let Some(win) = ext.ntuser_windows.get_mut(&key)
+        {
+            win.queue.push_back(Win32Msg {
+                hwnd: key,
+                message: msg,
+                _pad0: 0,
+                wparam,
+                lparam,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+                _pad1: 0,
+            });
+            return TRUE;
+        }
+        drop(ext);
+        host.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        FALSE
+    })
+}
 
 // ---- NTUser / `user32` / `ext-ms-win-rtcore-ntuser-*` ----------------------
 
@@ -64,13 +302,25 @@ pub unsafe extern "win64" fn RegisterClassExA(lpwcx: *const WndClassExA) -> u16 
         // SAFETY: Bounded C string read for class name.
         let class_name = unsafe { read_ascii_z(wc.lpsz_class_name, 256) }
             .unwrap_or_else(|| String::from("LeonidaWindow"));
-        let wnd_proc = wc.lpfn_wnd_proc as usize;
-        with_active_host(0xC000u16, |host| {
-            let mut ext = host.ext.lock();
-            let lower = class_name.to_ascii_lowercase();
-            ext.ntuser_classes.insert(lower.clone(), wnd_proc);
-            ext.alloc_atom(lower)
-        })
+        register_class_inner(class_name, wc.lpfn_wnd_proc as usize)
+    })
+}
+
+/// `user32!RegisterClassExW` (`extern "win64"`).
+///
+/// # Safety
+/// `lpwcx` must point to a valid aligned readable [`WndClassExW`].
+pub unsafe extern "win64" fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16 {
+    hle_ffi_guard(0, || {
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(wc) = (unsafe { checked_ref(lpwcx) }) else {
+            with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+            return 0;
+        };
+        // SAFETY: Bounded UTF-16LE string read for class name.
+        let class_name = unsafe { read_utf16_z(wc.lpsz_class_name, 256) }
+            .unwrap_or_else(|| String::from("LeonidaWindow"));
+        register_class_inner(class_name, wc.lpfn_wnd_proc as usize)
     })
 }
 
@@ -81,15 +331,15 @@ pub unsafe extern "win64" fn RegisterClassExA(lpwcx: *const WndClassExA) -> u16 
 /// valid NUL-terminated C strings.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn CreateWindowExA(
-    _dw_ex_style: u32,
+    dw_ex_style: u32,
     lp_class_name: *const u8,
     lp_window_name: *const u8,
-    _dw_style: u32,
-    _x: i32,
-    _y: i32,
-    _width: i32,
-    _height: i32,
-    _hwnd_parent: usize,
+    dw_style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    hwnd_parent: usize,
     _h_menu: usize,
     _h_instance: usize,
     _lp_param: *mut c_void,
@@ -106,34 +356,68 @@ pub unsafe extern "win64" fn CreateWindowExA(
         };
         // SAFETY: Bounded C string read.
         let title = unsafe { read_ascii_z(lp_window_name, 256) }.unwrap_or_default();
-        with_active_host(0, |host| {
-            let mut ext = host.ext.lock();
-            let resolved_name = if raw_class > 0 && raw_class < 0x10000 {
-                ext.ntuser_atoms
-                    .get(&(raw_class as u16))
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                class_name
-            };
-            let wnd_proc = ext
-                .ntuser_classes
-                .get(&resolved_name)
-                .copied()
-                .unwrap_or(DefWindowProcA as *const () as usize);
-            let hwnd = ext.alloc_hwnd();
-            ext.ntuser_windows.insert(
-                hwnd,
-                NtUserWindow {
-                    wnd_proc,
-                    title,
-                    visible: false,
-                    closed: false,
-                    queue: VecDeque::new(),
-                },
-            );
-            hwnd
-        })
+        create_window_inner(
+            dw_ex_style,
+            dw_style,
+            raw_class,
+            class_name,
+            title,
+            x,
+            y,
+            width,
+            height,
+            hwnd_parent,
+            DefWindowProcA as *const () as usize,
+        )
+    })
+}
+
+/// `user32!CreateWindowExW` (`extern "win64"`): wide-char window creation with fit-to-screen
+/// downscale clamping when a 4K window exceeds the configured display extent.
+///
+/// # Safety
+/// `lp_class_name` and `lp_window_name` may be null, a registered class atom (`< 0x10000`), or
+/// valid NUL-terminated UTF-16LE strings.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn CreateWindowExW(
+    dw_ex_style: u32,
+    lp_class_name: *const u16,
+    lp_window_name: *const u16,
+    dw_style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    hwnd_parent: usize,
+    _h_menu: usize,
+    _h_instance: usize,
+    _lp_param: *mut c_void,
+) -> usize {
+    hle_ffi_guard(0, || {
+        let raw_class = lp_class_name as usize;
+        let class_name = if raw_class >= 0x10000 {
+            // SAFETY: Non-atom pointer (`>= 0x10000`) read with bounded UTF-16LE scan.
+            unsafe { read_utf16_z(lp_class_name, 256) }
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        // SAFETY: Bounded UTF-16LE string read.
+        let title = unsafe { read_utf16_z(lp_window_name, 256) }.unwrap_or_default();
+        create_window_inner(
+            dw_ex_style,
+            dw_style,
+            raw_class,
+            class_name,
+            title,
+            x,
+            y,
+            width,
+            height,
+            hwnd_parent,
+            DefWindowProcW as *const () as usize,
+        )
     })
 }
 
@@ -169,50 +453,63 @@ pub unsafe extern "win64" fn PeekMessageA(
         let Some(out) = (unsafe { checked_mut(lp_msg) }) else {
             return FALSE;
         };
-        let remove = (w_remove_msg & PM_REMOVE) != 0;
-        let matches_filter = |m: u32| -> bool {
-            (msg_filter_min == 0 && msg_filter_max == 0)
-                || (m >= msg_filter_min && m <= msg_filter_max)
+        i32::from(peek_message_inner(
+            out,
+            hwnd,
+            msg_filter_min,
+            msg_filter_max,
+            (w_remove_msg & PM_REMOVE) != 0,
+        ))
+    })
+}
+
+/// `user32!PeekMessageW` (`extern "win64"`).
+///
+/// # Safety
+/// `lp_msg` must point to a valid aligned writable [`Win32Msg`].
+pub unsafe extern "win64" fn PeekMessageW(
+    lp_msg: *mut Win32Msg,
+    hwnd: usize,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    w_remove_msg: u32,
+) -> i32 {
+    // SAFETY: `Win32Msg` has identical Win64 binary layout for ANSI and Wide message queues.
+    unsafe { PeekMessageA(lp_msg, hwnd, msg_filter_min, msg_filter_max, w_remove_msg) }
+}
+
+/// `user32!GetMessageW` (`extern "win64"`): dequeues the next matching message (`1` for normal
+/// messages, `0` for `WM_QUIT` or empty non-blocking queue, `-1` on invalid `lp_msg`).
+///
+/// # Safety
+/// `lp_msg` must point to a valid aligned writable [`Win32Msg`].
+pub unsafe extern "win64" fn GetMessageW(
+    lp_msg: *mut Win32Msg,
+    hwnd: usize,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+) -> i32 {
+    hle_ffi_guard(-1, || {
+        // SAFETY: Validated non-null and aligned by `checked_mut`.
+        let Some(out) = (unsafe { checked_mut(lp_msg) }) else {
+            with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+            return -1;
         };
-        with_active_host(FALSE, |host| {
-            let mut ext = host.ext.lock();
-            let target_keys: Vec<usize> = if hwnd != 0 {
-                vec![hwnd]
-            } else {
-                ext.ntuser_windows.keys().copied().collect()
-            };
-            for key in target_keys {
-                if let Some(win) = ext.ntuser_windows.get_mut(&key) {
-                    if let Some(pos) = win.queue.iter().position(|m| matches_filter(m.message)) {
-                        let msg = if remove {
-                            win.queue.remove(pos).expect("index validated")
-                        } else {
-                            win.queue[pos]
-                        };
-                        *out = msg;
-                        return TRUE;
-                    }
-                    if win.closed && matches_filter(WM_QUIT) {
-                        if remove {
-                            win.closed = false;
-                        }
-                        *out = Win32Msg {
-                            hwnd: key,
-                            message: WM_QUIT,
-                            _pad0: 0,
-                            wparam: 0,
-                            lparam: 0,
-                            time: 0,
-                            pt_x: 0,
-                            pt_y: 0,
-                            _pad1: 0,
-                        };
-                        return TRUE;
-                    }
-                }
-            }
-            FALSE
-        })
+        if peek_message_inner(out, hwnd, msg_filter_min, msg_filter_max, true) {
+            return i32::from(out.message != WM_QUIT);
+        }
+        *out = Win32Msg {
+            hwnd,
+            message: WM_QUIT,
+            _pad0: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _pad1: 0,
+        };
+        0
     })
 }
 
@@ -231,23 +528,17 @@ pub unsafe extern "win64" fn DispatchMessageA(lp_msg: *const Win32Msg) -> isize 
         let Some(&msg) = (unsafe { checked_ref(lp_msg) }) else {
             return 0;
         };
-        let proc_addr = with_active_host(0usize, |host| {
-            host.ext
-                .lock()
-                .ntuser_windows
-                .get(&msg.hwnd)
-                .map_or(0, |w| w.wnd_proc)
-        });
-        if proc_addr == 0 {
-            return 0;
-        }
-        let _frame = enter_host_frame();
-        // SAFETY: Window class registered `WNDPROC` (`extern "win64" fn(usize, u32, usize, isize) -> isize`).
-        let f: unsafe extern "win64" fn(usize, u32, usize, isize) -> isize =
-            unsafe { std::mem::transmute(proc_addr) };
-        // SAFETY: Invoking window procedure outside host locks.
-        unsafe { f(msg.hwnd, msg.message, msg.wparam, msg.lparam) }
+        dispatch_to_wnd_proc(msg.hwnd, msg.message, msg.wparam, msg.lparam)
     })
+}
+
+/// `user32!DispatchMessageW` (`extern "win64"`).
+///
+/// # Safety
+/// `lp_msg` must point to a valid aligned readable [`Win32Msg`].
+pub unsafe extern "win64" fn DispatchMessageW(lp_msg: *const Win32Msg) -> isize {
+    // SAFETY: `Win32Msg` has identical Win64 binary layout for ANSI and Wide message loops.
+    unsafe { DispatchMessageA(lp_msg) }
 }
 
 /// `user32!DefWindowProcA` (`extern "win64"`).
@@ -269,6 +560,26 @@ pub extern "win64" fn DefWindowProcA(
     })
 }
 
+/// `user32!DefWindowProcW` (`extern "win64"`).
+pub extern "win64" fn DefWindowProcW(
+    hwnd: usize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    DefWindowProcA(hwnd, msg, wparam, lparam)
+}
+
+/// `user32!SendMessageW` (`extern "win64"`): synchronously invokes `hwnd`'s window procedure.
+pub extern "win64" fn SendMessageW(hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    hle_ffi_guard(0, || dispatch_to_wnd_proc(hwnd, msg, wparam, lparam))
+}
+
+/// `user32!PostMessageW` (`extern "win64"`): posts a message onto `hwnd`'s queue.
+pub extern "win64" fn PostMessageW(hwnd: usize, msg: u32, wparam: usize, lparam: isize) -> i32 {
+    hle_ffi_guard(FALSE, || post_message_inner(hwnd, msg, wparam, lparam))
+}
+
 /// Host helper to enqueue a synthetic message (e.g., from Wayland close/input events) onto an HWND.
 pub fn enqueue_ntuser_message(hwnd: usize, msg: Win32Msg) -> bool {
     with_active_host(false, |host| {
@@ -285,6 +596,17 @@ pub fn enqueue_ntuser_message(hwnd: usize, msg: Win32Msg) -> bool {
 pub fn ntuser_window_title(hwnd: usize) -> Option<String> {
     with_active_host(None, |host| {
         host.ext.lock().ntuser_windows.get(&hwnd).map(|w| w.title.clone())
+    })
+}
+
+/// Host helper to inspect an NTUser window's fitted `(x, y, width, height)` geometry.
+pub fn ntuser_window_rect(hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+    with_active_host(None, |host| {
+        host.ext
+            .lock()
+            .ntuser_windows
+            .get(&hwnd)
+            .map(|w| (w.x, w.y, w.width, w.height))
     })
 }
 

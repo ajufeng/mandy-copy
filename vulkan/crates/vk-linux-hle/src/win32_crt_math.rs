@@ -14,6 +14,7 @@ use std::ptr;
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::win32_crt_stdio::set_crt_errno;
 
+const EDOM: i32 = 33;
 const ERANGE: i32 = 34;
 
 // ---- Math Shims (`extern "win64"`) -----------------------------------------
@@ -68,26 +69,101 @@ pub extern "win64" fn crt_isnan(x: f64) -> i32 {
     i32::from(x.is_nan())
 }
 
-pub extern "win64" fn crt_acosf(x: f32) -> f32 { x.acos() }
-pub extern "win64" fn crt_asinf(x: f32) -> f32 { x.asin() }
+#[inline]
+pub(crate) fn check_log_errno_f32(x: f32) {
+    if x == 0.0 {
+        set_crt_errno(ERANGE);
+    } else if x < 0.0 {
+        set_crt_errno(EDOM);
+    }
+}
+
+#[inline]
+pub(crate) fn check_log_errno_f64(x: f64) {
+    if x == 0.0 {
+        set_crt_errno(ERANGE);
+    } else if x < 0.0 {
+        set_crt_errno(EDOM);
+    }
+}
+
+#[inline]
+pub(crate) fn check_exp_errno_f32(x: f32, res: f32) -> f32 {
+    if x.is_finite() && (res.is_infinite() || res == 0.0) {
+        set_crt_errno(ERANGE);
+    }
+    res
+}
+
+#[inline]
+pub(crate) fn check_exp_errno_f64(x: f64, res: f64) -> f64 {
+    if x.is_finite() && (res.is_infinite() || res == 0.0) {
+        set_crt_errno(ERANGE);
+    }
+    res
+}
+
+#[inline]
+pub(crate) fn check_domain_errno_f32(x: f32, res: f32) -> f32 {
+    if !x.is_nan() && res.is_nan() {
+        set_crt_errno(EDOM);
+    }
+    res
+}
+
+#[inline]
+pub(crate) fn check_domain_errno_f64(x: f64, res: f64) -> f64 {
+    if !x.is_nan() && res.is_nan() {
+        set_crt_errno(EDOM);
+    }
+    res
+}
+
+pub extern "win64" fn crt_acosf(x: f32) -> f32 {
+    check_domain_errno_f32(x, x.acos())
+}
+pub extern "win64" fn crt_asinf(x: f32) -> f32 {
+    check_domain_errno_f32(x, x.asin())
+}
 pub extern "win64" fn crt_atan2f(y: f32, x: f32) -> f32 { y.atan2(x) }
 pub extern "win64" fn crt_atanf(x: f32) -> f32 { x.atan() }
 pub extern "win64" fn crt_cbrtf(x: f32) -> f32 { x.cbrt() }
-pub extern "win64" fn crt_exp2(x: f64) -> f64 { x.exp2() }
-pub extern "win64" fn crt_exp2f(x: f32) -> f32 { x.exp2() }
-pub extern "win64" fn crt_log10f(x: f32) -> f32 { x.log10() }
-pub extern "win64" fn crt_log2(x: f64) -> f64 { x.log2() }
-pub extern "win64" fn crt_log2f(x: f32) -> f32 { x.log2() }
-pub extern "win64" fn crt_sinhf(x: f32) -> f32 { x.sinh() }
+pub extern "win64" fn crt_exp2(x: f64) -> f64 {
+    check_exp_errno_f64(x, x.exp2())
+}
+pub extern "win64" fn crt_exp2f(x: f32) -> f32 {
+    check_exp_errno_f32(x, x.exp2())
+}
+pub extern "win64" fn crt_log10f(x: f32) -> f32 {
+    check_log_errno_f32(x);
+    x.log10()
+}
+pub extern "win64" fn crt_log2(x: f64) -> f64 {
+    check_log_errno_f64(x);
+    x.log2()
+}
+pub extern "win64" fn crt_log2f(x: f32) -> f32 {
+    check_log_errno_f32(x);
+    x.log2()
+}
+pub extern "win64" fn crt_sinhf(x: f32) -> f32 {
+    let res = x.sinh();
+    if x.is_finite() && (res.is_infinite() || (x != 0.0 && res == 0.0)) {
+        set_crt_errno(ERANGE);
+    }
+    res
+}
 
-/// `ucrtbase!lroundf` (`extern "win64"`): Win64 `long` is 32-bit `i32`; returns `i32::MIN` on
-/// NaN, infinity, or out-of-range finite values per C/MSVC `lroundf`.
+/// `ucrtbase!lroundf` (`extern "win64"`): Win64 `long` is 32-bit `i32`; returns `i32::MIN` and
+/// sets `EDOM` on NaN, infinity, or out-of-range finite values per C/MSVC `lroundf`.
 pub extern "win64" fn crt_lroundf(x: f32) -> i32 {
     if !x.is_finite() {
+        set_crt_errno(EDOM);
         return i32::MIN;
     }
     let rounded = f64::from(x).round();
     if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+        set_crt_errno(EDOM);
         return i32::MIN;
     }
     rounded as i32
@@ -150,6 +226,7 @@ pub extern "win64" fn crt_ldexp(x: f64, exp: i32) -> f64 {
         val *= f64::from_bits(0x7FE0_0000_0000_0000); // 2^1023
         rem -= 1023;
         if val.is_infinite() {
+            set_crt_errno(ERANGE);
             return val;
         }
     }
@@ -157,11 +234,16 @@ pub extern "win64" fn crt_ldexp(x: f64, exp: i32) -> f64 {
         val *= f64::from_bits(0x0010_0000_0000_0000); // 2^-1022
         rem += 1022;
         if val == 0.0 {
+            set_crt_errno(ERANGE);
             return val;
         }
     }
     let scale = f64::from_bits(((rem + 1023) as u64) << 52);
-    val * scale
+    let res = val * scale;
+    if res.is_infinite() || res == 0.0 {
+        set_crt_errno(ERANGE);
+    }
+    res
 }
 
 /// `ucrtbase!modf` (`extern "win64"`).
@@ -241,7 +323,11 @@ pub extern "win64" fn crt_nexttowardf(x: f32, y: f64) -> f32 {
 
 /// `ucrtbase!remainderf` (`extern "win64"`).
 pub extern "win64" fn crt_remainderf(x: f32, y: f32) -> f32 {
-    if !x.is_finite() || y == 0.0 || y.is_nan() {
+    if x.is_nan() || y.is_nan() {
+        return x + y;
+    }
+    if !x.is_finite() || y == 0.0 {
+        set_crt_errno(EDOM);
         return f32::NAN;
     }
     if y.is_infinite() {

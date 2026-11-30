@@ -11,6 +11,7 @@
 
 pub(crate) mod gamesave;
 mod gamesave_fs;
+pub(crate) mod p2_stubs;
 pub(crate) mod pkg_sys;
 pub(crate) mod store;
 pub(crate) mod store_ui;
@@ -283,6 +284,7 @@ const ALL_BINDINGS: &[&[RuntimeBinding]] = &[
     pkg_sys::BINDINGS,
     gamesave::BINDINGS,
     store_ui::BINDINGS,
+    p2_stubs::BINDINGS,
 ];
 
 fn lookup_runtime_object(class_id: &Guid, interface_id: &Guid) -> Option<&'static RuntimeObject> {

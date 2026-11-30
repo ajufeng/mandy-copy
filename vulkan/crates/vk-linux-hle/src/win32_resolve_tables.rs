@@ -458,12 +458,20 @@ pub(crate) fn resolve_advapi32(name: &str) -> Option<usize> {
 pub(crate) fn resolve_ntuser(name: &str) -> Option<usize> {
     let addr = match name {
         "RegisterClassExA" => win32_ntuser_mf::RegisterClassExA as *const () as usize,
+        "RegisterClassExW" => win32_ntuser_mf::RegisterClassExW as *const () as usize,
         "CreateWindowExA" => win32_ntuser_mf::CreateWindowExA as *const () as usize,
+        "CreateWindowExW" => win32_ntuser_mf::CreateWindowExW as *const () as usize,
         "ShowWindow" => win32_ntuser_mf::ShowWindow as *const () as usize,
         "PeekMessageA" => win32_ntuser_mf::PeekMessageA as *const () as usize,
+        "PeekMessageW" => win32_ntuser_mf::PeekMessageW as *const () as usize,
+        "GetMessageA" | "GetMessageW" => win32_ntuser_mf::GetMessageW as *const () as usize,
         "TranslateMessage" => win32_ntuser_mf::TranslateMessage as *const () as usize,
         "DispatchMessageA" => win32_ntuser_mf::DispatchMessageA as *const () as usize,
+        "DispatchMessageW" => win32_ntuser_mf::DispatchMessageW as *const () as usize,
         "DefWindowProcA" => win32_ntuser_mf::DefWindowProcA as *const () as usize,
+        "DefWindowProcW" => win32_ntuser_mf::DefWindowProcW as *const () as usize,
+        "SendMessageA" | "SendMessageW" => win32_ntuser_mf::SendMessageW as *const () as usize,
+        "PostMessageA" | "PostMessageW" => win32_ntuser_mf::PostMessageW as *const () as usize,
         _ => return None,
     };
     Some(addr)

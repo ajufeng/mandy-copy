@@ -219,14 +219,21 @@ pub struct Win32Msg {
     pub _pad1: u32,
 }
 
-/// Registered synthetic NTUser window tracked by `CreateWindowExA` / `PeekMessageA`.
+/// Registered synthetic NTUser window tracked by `CreateWindowExA` / `CreateWindowExW`.
 pub(crate) struct NtUserWindow {
     pub wnd_proc: usize,
     pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
     pub visible: bool,
     pub closed: bool,
     pub queue: VecDeque<Win32Msg>,
 }
+
+/// Registered app lifecycle notification `(cookie, routine, context)`.
+pub(crate) type AppNotificationEntry = (usize, usize, usize);
 
 /// Consolidated scoped host state for Wave 7B shims.
 pub(crate) struct Win32ExtState {
@@ -247,13 +254,14 @@ pub(crate) struct Win32ExtState {
     pub thread_priorities: FxHashMap<u32, i32>,
     pub thread_affinities: FxHashMap<u32, usize>,
     pub debug_output: Vec<String>,
-    pub app_state_cookies: FxHashMap<usize, usize>,
-    pub app_constrained_cookies: FxHashMap<usize, usize>,
+    pub app_state_notifications: Vec<AppNotificationEntry>,
+    pub app_constrained_notifications: Vec<AppNotificationEntry>,
     pub next_cookie: usize,
     pub ntuser_classes: FxHashMap<String, usize>,
     pub ntuser_atoms: FxHashMap<u16, String>,
     pub next_atom: u16,
     pub ntuser_windows: FxHashMap<usize, NtUserWindow>,
+    pub ntuser_display_extent: Option<(i32, i32)>,
     pub next_hwnd: usize,
     pub bcrypt_algs: FxHashMap<usize, String>,
     pub next_bcrypt_handle: usize,
@@ -280,13 +288,14 @@ impl Win32ExtState {
             thread_priorities: FxHashMap::default(),
             thread_affinities: FxHashMap::default(),
             debug_output: Vec::new(),
-            app_state_cookies: FxHashMap::default(),
-            app_constrained_cookies: FxHashMap::default(),
+            app_state_notifications: Vec::new(),
+            app_constrained_notifications: Vec::new(),
             next_cookie: 0x0050_0000,
             ntuser_classes: FxHashMap::default(),
             ntuser_atoms: FxHashMap::default(),
             next_atom: 0xC000,
             ntuser_windows: FxHashMap::default(),
+            ntuser_display_extent: None,
             next_hwnd: 0x0060_0000,
             bcrypt_algs: FxHashMap::default(),
             next_bcrypt_handle: 0x0070_0000,

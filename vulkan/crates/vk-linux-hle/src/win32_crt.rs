@@ -487,32 +487,88 @@ pub unsafe extern "win64" fn crt_time64(dest: *mut i64) -> i64 {
 
 // ---- Math Shims (`extern "win64"`) -----------------------------------------
 
+const CRT_EDOM: i32 = 33;
+const CRT_ERANGE: i32 = 34;
+
 pub extern "win64" fn crt_sin(x: f64) -> f64 { x.sin() }
 pub extern "win64" fn crt_cos(x: f64) -> f64 { x.cos() }
 pub extern "win64" fn crt_tan(x: f64) -> f64 { x.tan() }
-pub extern "win64" fn crt_asin(x: f64) -> f64 { x.asin() }
-pub extern "win64" fn crt_acos(x: f64) -> f64 { x.acos() }
+pub extern "win64" fn crt_asin(x: f64) -> f64 {
+    crate::win32_crt_math::check_domain_errno_f64(x, x.asin())
+}
+pub extern "win64" fn crt_acos(x: f64) -> f64 {
+    crate::win32_crt_math::check_domain_errno_f64(x, x.acos())
+}
 pub extern "win64" fn crt_atan(x: f64) -> f64 { x.atan() }
 pub extern "win64" fn crt_atan2(y: f64, x: f64) -> f64 { y.atan2(x) }
-pub extern "win64" fn crt_sqrt(x: f64) -> f64 { x.sqrt() }
-pub extern "win64" fn crt_pow(x: f64, y: f64) -> f64 { x.powf(y) }
-pub extern "win64" fn crt_exp(x: f64) -> f64 { x.exp() }
-pub extern "win64" fn crt_log(x: f64) -> f64 { x.ln() }
-pub extern "win64" fn crt_log10(x: f64) -> f64 { x.log10() }
+pub extern "win64" fn crt_sqrt(x: f64) -> f64 {
+    crate::win32_crt_math::check_domain_errno_f64(x, x.sqrt())
+}
+pub extern "win64" fn crt_pow(x: f64, y: f64) -> f64 {
+    let res = x.powf(y);
+    if x.is_finite() && y.is_finite() {
+        if res.is_nan() {
+            crate::win32_crt_stdio::set_crt_errno(CRT_EDOM);
+        } else if res.is_infinite() || (x != 0.0 && res == 0.0) {
+            crate::win32_crt_stdio::set_crt_errno(CRT_ERANGE);
+        }
+    }
+    res
+}
+pub extern "win64" fn crt_exp(x: f64) -> f64 {
+    crate::win32_crt_math::check_exp_errno_f64(x, x.exp())
+}
+pub extern "win64" fn crt_log(x: f64) -> f64 {
+    crate::win32_crt_math::check_log_errno_f64(x);
+    x.ln()
+}
+pub extern "win64" fn crt_log10(x: f64) -> f64 {
+    crate::win32_crt_math::check_log_errno_f64(x);
+    x.log10()
+}
 pub extern "win64" fn crt_floor(x: f64) -> f64 { x.floor() }
 pub extern "win64" fn crt_ceil(x: f64) -> f64 { x.ceil() }
-pub extern "win64" fn crt_fmod(x: f64, y: f64) -> f64 { x % y }
+pub extern "win64" fn crt_fmod(x: f64, y: f64) -> f64 {
+    if !x.is_nan() && !y.is_nan() && (y == 0.0 || x.is_infinite()) {
+        crate::win32_crt_stdio::set_crt_errno(CRT_EDOM);
+        return f64::NAN;
+    }
+    x % y
+}
 pub extern "win64" fn crt_fabs(x: f64) -> f64 { x.abs() }
 pub extern "win64" fn crt_sinf(x: f32) -> f32 { x.sin() }
 pub extern "win64" fn crt_cosf(x: f32) -> f32 { x.cos() }
 pub extern "win64" fn crt_tanf(x: f32) -> f32 { x.tan() }
-pub extern "win64" fn crt_sqrtf(x: f32) -> f32 { x.sqrt() }
-pub extern "win64" fn crt_powf(x: f32, y: f32) -> f32 { x.powf(y) }
-pub extern "win64" fn crt_expf(x: f32) -> f32 { x.exp() }
-pub extern "win64" fn crt_logf(x: f32) -> f32 { x.ln() }
+pub extern "win64" fn crt_sqrtf(x: f32) -> f32 {
+    crate::win32_crt_math::check_domain_errno_f32(x, x.sqrt())
+}
+pub extern "win64" fn crt_powf(x: f32, y: f32) -> f32 {
+    let res = x.powf(y);
+    if x.is_finite() && y.is_finite() {
+        if res.is_nan() {
+            crate::win32_crt_stdio::set_crt_errno(CRT_EDOM);
+        } else if res.is_infinite() || (x != 0.0 && res == 0.0) {
+            crate::win32_crt_stdio::set_crt_errno(CRT_ERANGE);
+        }
+    }
+    res
+}
+pub extern "win64" fn crt_expf(x: f32) -> f32 {
+    crate::win32_crt_math::check_exp_errno_f32(x, x.exp())
+}
+pub extern "win64" fn crt_logf(x: f32) -> f32 {
+    crate::win32_crt_math::check_log_errno_f32(x);
+    x.ln()
+}
 pub extern "win64" fn crt_floorf(x: f32) -> f32 { x.floor() }
 pub extern "win64" fn crt_ceilf(x: f32) -> f32 { x.ceil() }
-pub extern "win64" fn crt_fmodf(x: f32, y: f32) -> f32 { x % y }
+pub extern "win64" fn crt_fmodf(x: f32, y: f32) -> f32 {
+    if !x.is_nan() && !y.is_nan() && (y == 0.0 || x.is_infinite()) {
+        crate::win32_crt_stdio::set_crt_errno(CRT_EDOM);
+        return f32::NAN;
+    }
+    x % y
+}
 
 // ---- Offline Network Stubs (`ws2_32`, `winhttp`) ---------------------------
 

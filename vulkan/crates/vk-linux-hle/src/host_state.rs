@@ -361,6 +361,27 @@ impl HleHostState {
         self.fs_extra.lock().stderr_capture.clone()
     }
 
+    /// Fires registered `RegisterAppConstrainedChangeNotification` callbacks (`constrained = 1`)
+    /// followed by `RegisterAppStateChangeNotification` callbacks (`quiesced = 1`), strictly
+    /// outside host locks, so titles flush saves cleanly before window close.
+    pub fn fire_app_shutdown_notifications(&self) -> usize {
+        crate::win32_core_sys::fire_app_shutdown_notifications_for_host(self)
+    }
+
+    /// Configures the host display extent `(width, height)` used by `CreateWindowExA`/`W` to
+    /// proportionally clamp oversized top-level console windows (e.g. 4K on a 1080p display).
+    pub fn set_display_extent(&self, width: u32, height: u32) {
+        let clamped = if width > 0 && height > 0 {
+            Some((
+                width.min(i32::MAX as u32) as i32,
+                height.min(i32::MAX as u32) as i32,
+            ))
+        } else {
+            None
+        };
+        self.ext.lock().ntuser_display_extent = clamped;
+    }
+
     pub(crate) fn next_xmem_reservation_id(&self) -> u32 {
         self.next_xmem_reservation_id
             .fetch_add(1, Ordering::Relaxed)
@@ -575,6 +596,7 @@ impl Drop for HleHostState {
         //    threads BEFORE releasing virtual memory, physical pages, or heap allocations.
         self.task_queues.get_mut().shutdown_all();
         self.ext.get_mut().shutdown_all();
+        crate::xbox_shims_dispatch::chad::cleanup_host_chad(self as *const Self as usize);
         let ds_queues = std::mem::take(self.dstorage_queues.get_mut());
         for weak_q in ds_queues {
             if let Some(q) = weak_q.upgrade() {
