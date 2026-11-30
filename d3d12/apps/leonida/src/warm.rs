@@ -28,6 +28,8 @@ fn folder() -> Result<PathBuf> {
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
+    // A first run's cache has no pipelines folder yet (the game makes it), and the files below are opened in it.
+    std::fs::create_dir_all(&dir)?;
     if let Some(these) = these {
         return if store { store_these(&dir, &these) } else { make(&dir, &these) };
     }
