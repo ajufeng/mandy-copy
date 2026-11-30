@@ -1102,6 +1102,36 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         if done {
             crate::texture::host_written(output);
         }
+        // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
+        // and every title texture placed in it, through which later passes may read what the upscale wrote.
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if done
+                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+                && let Some((at, desc)) = crate::resource::texture_memory(output)
+            {
+                // SAFETY: the description's 56 bytes in the layout of its words.
+                let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+                let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+                let sharing: Vec<String> = crate::resource::textures_overlapping(at as u64, bytes)
+                    .into_iter()
+                    .map(|(t, a, w, h, f, written)| {
+                        format!("{t:#x} at {a:#x} {w}x{h} f{f}{}", if written { " written" } else { " filled" })
+                    })
+                    .collect();
+                tracing::info!(
+                    output = format_args!("{:#x}", output as usize),
+                    at = format_args!("{:#x}", at as usize),
+                    bytes,
+                    width = words[4],
+                    height = words[6],
+                    format = words[8],
+                    ?sharing,
+                    "the upscale's output and the title textures in its memory"
+                );
+            }
+        }
         state.replay(list);
     });
     done

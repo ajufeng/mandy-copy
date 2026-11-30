@@ -410,6 +410,10 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// [`Lower::load_uses`]'s index: per scalar load, (the descriptor's place in
+/// [`Resources::descriptors`], the instruction using it, the dword the source starts at).
+type LoadUses = HashMap<Site, Vec<(usize, Site, u8)>>;
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -461,6 +465,12 @@ struct Lower<'a> {
     /// first call of [`Self::computed_with`] (which scanned the whole program on every call,
     /// and again for each move it followed, before).
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
+    /// Which resource descriptors take each scalar load as (a leaf of) their source, gathered
+    /// on the first call of [`Self::load_uses`] (see there).
+    load_uses: OnceCell<LoadUses>,
+    /// The scalar loads a sampler's source is, gathered on the first call of
+    /// [`Self::is_sampler_load`].
+    sampler_loads: OnceCell<HashSet<Site>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -2816,6 +2826,8 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             numbers: OnceCell::new(),
             readers: OnceCell::new(),
+            load_uses: OnceCell::new(),
+            sampler_loads: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -4513,6 +4525,54 @@ impl<'a> Lower<'a> {
                 _ => false,
             }
         })
+    }
+
+    /// The resource descriptors that take the scalar load `of` as a leaf of their source, as
+    /// (the instruction using the descriptor, the dword of the load it starts at), in the
+    /// order of [`Resources::descriptors`] and one per descriptor (its first leaf that is the
+    /// load). [`Self::descriptor_data`] asks this of each descriptor load the code reads as
+    /// data, and of the other loads of the same address, and each ask walked every descriptor
+    /// of the program and built the vector of leaves of each: in the eleven pixel programs
+    /// that took longest to lower (some 800 descriptors each) nine tenths of the samples of the
+    /// translating thread were in those walks. The answers are the same (test
+    /// `the_index_of_load_uses_answers_as_the_scan_did`).
+    fn load_uses(&self, of: Site) -> impl Iterator<Item = (Site, u8)> + '_ {
+        let all = self.load_uses.get_or_init(|| {
+            let mut all = LoadUses::new();
+            for (n, d) in self.x.res.descriptors.iter().enumerate() {
+                if d.role != Role::Resource {
+                    continue;
+                }
+                d.source.for_each_leaf(&mut |leaf| {
+                    if let Source::Loaded { load, first } = *leaf {
+                        let at = all.entry(load).or_default();
+                        if at.last().is_none_or(|u| u.0 != n) {
+                            at.push((n, d.site, first));
+                        }
+                    }
+                });
+            }
+            all
+        });
+        all.get(&of).into_iter().flatten().map(|u| (u.1, u.2))
+    }
+
+    /// Whether the scalar load `load` is (a leaf of) a sampler's source: what
+    /// [`Self::descriptor_data`] and [`Self::unused_descriptor_kind`] leave alone as no view's.
+    fn is_sampler_load(&self, load: Site) -> bool {
+        self.sampler_loads
+            .get_or_init(|| {
+                let mut loads = HashSet::new();
+                for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Sampler) {
+                    d.source.for_each_leaf(&mut |leaf| {
+                        if let Source::Loaded { load, .. } = *leaf {
+                            loads.insert(load);
+                        }
+                    });
+                }
+                loads
+            })
+            .contains(&load)
     }
 
     /// Whether the image `src` names is one of 32-bit integers (one channel):
@@ -8602,18 +8662,7 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let uses = |of: Site| self.load_uses(of);
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
@@ -8673,13 +8722,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
-            if sampler {
+            if self.is_sampler_load(site) {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
@@ -8937,14 +8980,7 @@ impl<'a> Lower<'a> {
     ) -> Option<(u8, (u32, u32), Option<u32>, bool, Option<&'a UsedResource>)> {
         // Kept per lane and compared (`Resources::lane_copied`), or a sampler's: the cases
         // `descriptor_data` handles on their own.
-        if self.x.res.lane_copied.contains(&site)
-            || self.x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            })
-        {
+        if self.x.res.lane_copied.contains(&site) || self.is_sampler_load(site) {
             return None;
         }
         let used = self.used_kind(&Source::Loaded {
@@ -16337,6 +16373,176 @@ mod tests {
         ] {
             agree(words, layout, used, |_, _| {});
         }
+    }
+
+    /// [`super::Lower::load_uses`] and [`super::Lower::is_sampler_load`] answer from the
+    /// indexes they make on their first call as the scans of every descriptor they replace did
+    /// (kept here as they were): for the loads and descriptor sites of four of
+    /// `resource::tests`' waterfall loops, and for descriptors made up to hold every kind of
+    /// source: a load that two leaves of one descriptor name (its first leaf is the use), one
+    /// that two descriptors name (in the order of the descriptors), a sampler's load (not a
+    /// use), and leaves of the kinds that are no load's dwords.
+    #[test]
+    fn the_index_of_load_uses_answers_as_the_scan_did() {
+        use crate::ir::{Program, Value};
+        use crate::resource::tests::{
+            WATERFALL_FETCHED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32, WATERFALL_JOINED_WAVE32,
+            WATERFALL_PICKED_WAVE32,
+        };
+        use crate::resource::{Descriptor, Resources, Role, Site, Source};
+        use std::collections::HashMap;
+
+        // `load_uses` and `is_sampler_load` before the indexes.
+        fn uses_by_scan(res: &Resources, of: Site) -> Vec<(Site, u8)> {
+            res.descriptors
+                .iter()
+                .filter(|d| d.role == Role::Resource)
+                .filter_map(|d| {
+                    d.source.leaves().into_iter().find_map(|l| match *l {
+                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
+                        _ => None,
+                    })
+                })
+                .collect()
+        }
+        fn sampler_by_scan(res: &Resources, site: Site) -> bool {
+            res.descriptors.iter().any(|d| {
+                d.role == Role::Sampler
+                    && d.source
+                        .leaves()
+                        .into_iter()
+                        .any(|l| matches!(*l, Source::Loaded { load, .. } if load == site))
+            })
+        }
+        // `words` as `lower_wave` lowers a wave32 program, with the descriptors `more` makes up
+        // after the program's own, held by a lowering that has not begun: `check`.
+        fn held(
+            words: &[u32],
+            layout: Vec<RootParam>,
+            used: Vec<UsedResource>,
+            more: impl FnOnce(&Program) -> Vec<Descriptor>,
+            check: impl FnOnce(&Program, &Resources, &super::Lower<'_>),
+        ) {
+            let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout,
+                used,
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let mut res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let raised = io::raise(&p, &native).unwrap();
+            let made_up = more(&p);
+            res.descriptors.extend(made_up);
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &raised,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            };
+            let bad = HashMap::new();
+            let l = super::Lower::new(&parts, &bad, false);
+            check(&p, &res, &l);
+        }
+
+        // The waterfall loops: every site, as a load and as a use.
+        let mut with_uses = 0;
+        let mut samplers = 0;
+        for (words, (layout, used)) in [
+            (WATERFALL_PICKED_WAVE32, texture_tables()),
+            (WATERFALL_FETCHED_WAVE32, texture_tables()),
+            (WATERFALL_JOINED_WAVE32, texture_and_uav_tables()),
+            (WATERFALL_JOINED_MIXED_WAVE32, texture_and_uav_tables()),
+        ] {
+            held(words, layout, used, |_| vec![], |p, res, l| {
+                for (b, block) in p.blocks.iter().enumerate() {
+                    for i in 0..block.insts.len() {
+                        let site = (b, i);
+                        let uses: Vec<_> = l.load_uses(site).collect();
+                        assert_eq!(uses, uses_by_scan(res, site), "uses of the load at {site:?}");
+                        assert_eq!(
+                            l.is_sampler_load(site),
+                            sampler_by_scan(res, site),
+                            "{site:?} a sampler's load"
+                        );
+                        with_uses += usize::from(!uses.is_empty());
+                        samplers += usize::from(l.is_sampler_load(site));
+                    }
+                }
+            });
+        }
+        assert!(with_uses > 0 && samplers > 0, "{with_uses} loads used, {samplers} samplers'");
+
+        // Descriptors made up: three loads, and a value for the sources that name one.
+        let (l1, l2, l3, l4) = ((0, 1), (0, 2), (0, 3), (0, 4));
+        let words = [0xBE84_0380, S_ENDPGM]; // s_mov_b32 s4, 0
+        let more = |_: &Program| {
+            let v = Value(0);
+            let load = |load: Site, first: u8| Source::Loaded { load, first };
+            let at = |n: usize| (1, n);
+            let resource = |n: usize, source: Source| Descriptor { site: at(n), role: Role::Resource, source };
+            let sampler = |n: usize, source: Source| Descriptor { site: at(n), role: Role::Sampler, source };
+            vec![
+                resource(0, load(l1, 0)),
+                // Names l1 twice (the first, dword 2, is the use), l2 once, a constant and a
+                // load of l4 that is no descriptor's dwords.
+                resource(
+                    1,
+                    Source::Phi {
+                        block: 0,
+                        args: vec![
+                            load(l1, 2),
+                            Source::Select {
+                                scc: v,
+                                args: vec![load(l2, 0), load(l1, 4), Source::Constant(vec![1])],
+                            },
+                            Source::Fetched { load: l4, first: 0 },
+                        ],
+                    },
+                ),
+                // A lane mask and a join of lanes, one edge no lane takes.
+                resource(
+                    2,
+                    Source::Lanes {
+                        mask: v,
+                        args: vec![
+                            Source::Fetched { load: l1, first: 0 },
+                            Source::LanePhi { block: 0, args: vec![None, Some(load(l2, 1))] },
+                        ],
+                    },
+                ),
+                sampler(3, load(l3, 0)),
+                sampler(4, Source::Phi { block: 0, args: vec![load(l1, 0), load(l3, 2)] }),
+            ]
+        };
+        held(&words, vec![], vec![], more, |_, res, l| {
+            let at = |n: usize| (1, n);
+            let uses = |of: Site| l.load_uses(of).collect::<Vec<_>>();
+            assert_eq!(uses(l1), [(at(0), 0), (at(1), 2)]);
+            assert_eq!(uses(l2), [(at(1), 0), (at(2), 1)]);
+            assert_eq!(uses(l3), []);
+            assert_eq!(uses(l4), []);
+            assert_eq!(uses((0, 5)), []);
+            assert!(l.is_sampler_load(l1) && l.is_sampler_load(l3));
+            assert!(!l.is_sampler_load(l2) && !l.is_sampler_load(l4));
+            for site in [l1, l2, l3, l4, (0, 5), (7, 7)] {
+                assert_eq!(uses(site), uses_by_scan(res, site), "{site:?}");
+                assert_eq!(l.is_sampler_load(site), sampler_by_scan(res, site), "{site:?}");
+            }
+        });
     }
 
     #[test]

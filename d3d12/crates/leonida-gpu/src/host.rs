@@ -13154,6 +13154,9 @@ impl Host {
             // (A recorded frame's present time, for the time from a key to the frame that shows it.)
             #[cfg(feature = "diagnostics")]
             crate::capture::note_present(frame);
+            // (Every present's time with `LEONIDA_FRAME_TIMES=<file>`, for long frames counted one by one.)
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_frame_time(frame);
             #[cfg(feature = "diagnostics")]
             let capture = (crate::capture::wanted(frame) || shot.is_some())
                 .then(|| {

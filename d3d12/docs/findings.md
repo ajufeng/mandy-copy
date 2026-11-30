@@ -1426,6 +1426,32 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   the tour before the change (d233); the frames' scan shows reflections and leaves in fast turns, no black block.
   (The 340 to 430 draws a frame "dropped without a host pipeline" in every run, before and after, are the ray
   tracing structure builder's, left out on purpose while ray tracing is off.)
+- **Three list threads instead of eight on this six-core processor: fewer of the worst frames, a slower frame.**
+  KyleS98/VIctory-Neo 6eaa2f3 gives a six-core processor three (a quarter of its logical processors) after twice the
+  frames over 50 ms in camera turns with eight. Here, 20 camera sweeps as the owner plays (1080 to 1440 lines,
+  frame generation on), every present's time logged (`LEONIDA_FRAME_TIMES`, `G:\gta6port\tools\ftstats.py`, the last
+  90 s), two runs each in turns (d248 to d251): eight threads mean 79.4 and 77.2 ms, median 77.3 and 74.1, p99 129.4
+  and 134.7, frames over 150 ms 9 and 8; three threads mean 83.8 and 80.1, median 84.2 and 78.0, p99 115.5 and
+  131.0, over 150 ms 2 and 5 (over 100 ms 99 and 85 against 112 and 58). Some 4 ms a frame slower for fewer spikes
+  past 150 ms at this frame rate: `LEONIDA_THIN_THREADS` stays at eight.
+- **DLSS on Series X, the black world, where the upscale's output goes** (runs d246, d247, `-SeriesX -Dlss quality`):
+  the title's FidelityFX output is a title texture of R9G9B9E5 (format 67, 3840x2160, 33.4 MB at its address), its
+  host copy 16-bit float, and at the first upscales no other title texture lies in that memory (the new log line
+  "the upscale's output and the title textures in its memory"). The passes after the upscale work on two other
+  3840x2160 16-bit float textures in turns (ops 611 and 622 of `frame-1454-ops.txt`), whose tables name neither the
+  output nor its memory, and the frame's last pass reads no texture through a table: what carries the upscaled
+  picture to them is a view the program picks from the heap or one made later, which the op listing does not show.
+  Next: name the views picked from the heap in the listing, or log every 3840x2160 view made after the first upscale.
+  Then (run d252, the placed-view lead looked for whatever `LEONIDA_COPY_BACK` says, which brings back only textures
+  the title fills): no view is placed in the output's memory after the upscale writes it, so the passes after it
+  read the output texture itself through views picked from the heap, which the listing does not show. Left there.
+- **Settling copies in the card's memory instead of merging under the flights' writes costs this PC 53 ms a frame**
+  (`LEONIDA_MERGE_CARD_COPIES`, after vilocity ccb27fd, whose night walks found the merge tearing moving cars and
+  people into big flat triangles for single frames, at 16 ms a frame there). By turns of 4 s standing at 1080 to 1440
+  lines, no generated frames (run d253): with the merge the frame's median -52.82 +-1.22 ms, means -56.11 +-3.39, p90
+  -70.25 +-11.26, the card -8.58, the submitting thread +6.68; settled, 0.5 to 3 waits a frame for flights, 8 to 13 ms.
+  The merge stays on; the switch is there to tell a tear from it, and what is left is to find the bytes the merge gets
+  wrong (this save has no traffic to tear: a place with cars and people is needed to count tears).
 
 ## Mesh programs on 32-lane waves, and their own output counts (2026-11-28)
 
@@ -1471,3 +1497,31 @@ tour that made its pipelines): the card 49.8 -> 51.5 ms a frame, the indirect dr
 1.17 (114 -> 125 draws a frame), 89a622617919c92a 1.43 -> 1.44, 321d411b20a35ef9 0.48 -> 0.47. No gain on this
 card: the primitive stage that takes every slot costs NVIDIA less than the counts' barrier and group-shared word
 cost the programs. Left off. (The tour with it on, d157, drew as without.)
+
+## Where the translator's time goes (2026-11-30)
+
+`leonida translate <shaders.rpf>` with `LEONIDA_HOST_RDNA=1` over the whole archive (26,084 programs, 40.6 million
+IR instructions; 14,247 vertex and pixel, 2,682 compute, 8,765 mesh), `--release` at `497bdd039`, Ryzen 7 7800X3D
+with 16 threads: 65 s of wall clock and 890 s of CPU. Per stage, from timers around each call in a scratch build
+(not kept; CPU seconds summed over the threads): console decode 3, `spill::build` 98, `structure::structure` 330,
+`resource::track` 11, `io::raise` 9, `emit::emit` 521 (lowering proper 297, `Module::optimise` 196, the rest of the
+container 19).
+
+- **Structure is the stage that does not scale with size.** Its 330 s are 0.4 µs an instruction in a program of up to
+  1,000 instructions and 28 µs in the 720 programs of 10,000 to 30,000 (313 s of the 330, 2,682 compute programs
+  holding 320). `spill::build` (2.3 to 2.6 µs) and `optimise` (4 to 5 µs) stay linear; lowering goes from 2.6 to 14 µs
+  an instruction, with 18 programs over a second in `emit`: 13 pixel programs of 6,200 to 8,500 instructions (2.0 to
+  2.9 s each, in lowering proper) and 5 compute programs of 20,000 and more.
+- **Inside `structure_wide_host`** (28,146 rounds in all, 2 at most for one program): `masks_in_order` 145 s,
+  `finish` 114 s, `paths` 58 s, `check_joins` 12 s. The BDD behind them made 2.9 billion `ite` entries (42 % memo
+  hits), 504 million nodes over the 28,146 rounds, a memo of up to 2.8 million entries and 1.2 million nodes in one
+  program: about 110 ns an entry, the cost of a miss in a table of that size.
+- **`Bools::given` was 97 s of `finish`'s 114** (1.52 million calls, 5.4 million support variables, 10.7 million
+  `implies`, each a conjunction of the known condition with one atom built to compare with 0). It is now the
+  restriction of the function by the literals the condition forces (`Bools::forced`, one pass over the condition's
+  nodes, kept for the later calls on it), the same function: the DXIL of all 25,689 emitted programs (15,799 distinct)
+  hashes the same before and after in every run (5 runs of the old build, 4 of the new, 0 differences). Wall clock,
+  three alternating pairs: 65.2, 65.1 and 65.1 s -> 59.4, 59.5 and 61.6 s; CPU (user and kernel) 890, 894 and 889 s ->
+  818, 820 and 821 s.
+- Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
+  `spill::build` (98 s).

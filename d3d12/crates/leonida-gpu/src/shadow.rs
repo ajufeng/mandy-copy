@@ -2718,13 +2718,14 @@ fn note_stale(why: usize) {
 /// [`STALE_WHY`] in words (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stale_why() -> &'static str {
-    const WHY: [&str; 4] = [
+    const WHY: [&str; 5] = [
         "the memory is not watched",
         "the journal does not say what was written",
         "more changed runs than a submission sends up",
         "no snapshot",
+        "this kind of copy is settled (LEONIDA_MERGE_CARD_COPIES / _PC_COPIES)",
     ];
-    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(4)]
 }
 
 /// [`MERGED`], taken.
@@ -4662,6 +4663,21 @@ impl Shadow {
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             note_stale(0);
+            return true;
+        }
+        // `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of
+        // copy is settled instead of merged under the flights' writes. After voidopcode/vilocity ccb27fd (GPL-3.0):
+        // in its night walks with every frame looked at, the merge into copies in the card's memory was what tore
+        // moving cars, trailers and people into big flat triangles for single frames (3 of 1,322 frames merged, 0 of
+        // 1,032 settled; 0 of 2,331 in a longer walk), the same merge into copies in the PC's memory not; and it is
+        // what made a frame 16 ms shorter there (65 -> 49 ms), so it stays on by default.
+        let merge = if self.card.is_some() {
+            crate::toggled!("LEONIDA_MERGE_CARD_COPIES")
+        } else {
+            crate::toggled!("LEONIDA_MERGE_PC_COPIES")
+        };
+        if !merge {
+            note_stale(4);
             return true;
         }
         // The declared ranges overlap (views of the title's whole heap from

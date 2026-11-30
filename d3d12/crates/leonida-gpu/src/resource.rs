@@ -1489,6 +1489,27 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Diagnostics: the title textures whose memory overlaps `[at, at + bytes)`: (handle, address, width, height,
+/// format, written by the card as a target or store (not filled from title memory)). For the upscale probe: which
+/// textures share the memory of the upscale's output, through which later passes may read it.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn textures_overlapping(at: u64, bytes: u64) -> Vec<(usize, u64, u64, u32, u32, bool)> {
+    let mut out = Vec::new();
+    // Under the table's lock: a texture leaves it before it is freed.
+    let all = textures();
+    for &t in all.iter() {
+        let r = resource(t as This);
+        let a = r.data() as u64;
+        // SAFETY: the description's 56 bytes in the layout of its words.
+        let words = unsafe { std::ptr::from_ref(&r.desc).cast::<[u32; 14]>().read_unaligned() };
+        let size = placed_bytes(&words).unwrap_or(0).max(1);
+        if a < at.saturating_add(bytes) && at < a.saturating_add(size) {
+            out.push((t, a, r.desc.width, r.desc.height, r.desc.format, !fills(&r.desc)));
+        }
+    }
+    out
+}
+
 /// A title texture held alive ([`alias_of`]): a reference of ours, given
 /// back when this goes.
 #[cfg(windows)]

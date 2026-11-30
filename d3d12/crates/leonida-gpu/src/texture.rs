@@ -1162,10 +1162,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
-    // The copy reaches title memory now (`crate::texback`, `LEONIDA_COPY_BACK`).
-    if crate::texback::copies_back() {
-        return;
-    }
+    // The copy reaches title memory with `LEONIDA_COPY_BACK` (`crate::texback`), but only for textures the title
+    // fills: a texture the card renders to or an upscale writes (the black world of DLSS on Series X) is not copied
+    // back, so the lead is looked for whatever that switch says.
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
