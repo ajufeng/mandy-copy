@@ -212,6 +212,8 @@ pub unsafe extern "win64" fn RtlAddFunctionTable(
                 base_address,
                 entries,
             });
+            drop(tables);
+            host.sync_trap_modules_snapshot();
             1
         })
     })
@@ -228,7 +230,12 @@ pub extern "win64" fn RtlDeleteFunctionTable(function_table: *const RuntimeFunct
             let mut tables = host.unwind_tables.lock();
             let before = tables.len();
             tables.retain(|t| t.guest_table_addr != target);
-            u8::from(tables.len() < before)
+            let removed = tables.len() < before;
+            drop(tables);
+            if removed {
+                host.sync_trap_modules_snapshot();
+            }
+            u8::from(removed)
         })
     })
 }

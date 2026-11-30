@@ -37,6 +37,7 @@ use crate::ntdll::{RegisteredFunctionTable, StaticPdataEntry};
 use crate::pipewire_audio::PipeWireAudioSink;
 use crate::seh_unwind::VehRegistry;
 use crate::threads::GuestThreadRecord;
+use crate::trap_bridge::TrapState;
 use crate::vfs::SandboxedVfs;
 use crate::win32_ext_state::Win32ExtState;
 use crate::win32_fs_crt::HostFsExtra;
@@ -71,6 +72,7 @@ pub struct HleHostState {
     pub(crate) loaded_modules: Mutex<Option<Arc<LoadedModuleTable>>>,
     pub(crate) main_module_meta: Mutex<Option<MappedPeMetadata>>,
     pub(crate) main_module_name: Mutex<String>,
+    pub(crate) peb_ldr_addr: AtomicU64,
     pub(crate) static_tls_templates: Mutex<Vec<StaticTlsTemplate>>,
     pub(crate) threads: Mutex<Vec<Arc<GuestThreadRecord>>>,
     pub(crate) thread_descriptions: Mutex<FxHashMap<u32, String>>,
@@ -88,6 +90,7 @@ pub struct HleHostState {
     pub(crate) heap: Mutex<HostHeapTable>,
     pub(crate) sync: Mutex<HostSyncState>,
     pub(crate) veh: Mutex<VehRegistry>,
+    pub(crate) trap_state: TrapState,
     pub(crate) fs_extra: Mutex<HostFsExtra>,
     pub(crate) ext: Mutex<Win32ExtState>,
     pub(crate) vfs: Option<SandboxedVfs>,
@@ -127,6 +130,7 @@ impl HleHostState {
             loaded_modules: Mutex::new(None),
             main_module_meta: Mutex::new(None),
             main_module_name: Mutex::new(String::from("guest.exe")),
+            peb_ldr_addr: AtomicU64::new(0),
             static_tls_templates: Mutex::new(Vec::new()),
             threads: Mutex::new(Vec::new()),
             thread_descriptions: Mutex::new(FxHashMap::default()),
@@ -146,6 +150,7 @@ impl HleHostState {
             heap: Mutex::new(HostHeapTable::new()),
             sync: Mutex::new(HostSyncState::new()),
             veh: Mutex::new(VehRegistry::new()),
+            trap_state: TrapState::new(),
             fs_extra: Mutex::new(HostFsExtra::new()),
             ext: Mutex::new(Win32ExtState::new()),
             vfs,
@@ -225,6 +230,7 @@ impl HleHostState {
         } else {
             *self.main_module_meta.lock() = None;
         }
+        self.sync_trap_modules_snapshot();
         handle
     }
 
@@ -238,6 +244,7 @@ impl HleHostState {
             Arc::clone(guard.get_or_insert_with(|| Arc::new(LoadedModuleTable::new())))
         };
         table.register_named(name, module);
+        self.sync_trap_modules_snapshot();
         handle
     }
 
@@ -246,6 +253,8 @@ impl HleHostState {
     /// modules, and `RtlLookupFunctionEntry` / `NtQueryVirtualMemory` observe every mapped image.
     pub fn register_image_set(&self, image_set: &PeImageSet) {
         *self.main_module_meta.lock() = None;
+        self.peb_ldr_addr
+            .store(image_set.peb_ldr_addr(), Ordering::Release);
         *self.loaded_modules.lock() = Some(Arc::clone(image_set.module_table()));
         *self.static_tls_templates.lock() = image_set.tls_templates().to_vec();
         let mut pdata = self.static_pdata.lock();
@@ -273,11 +282,14 @@ impl HleHostState {
         drop(arena);
         let table = Arc::clone(image_set.module_table());
         mods.set_proc_lookup(Arc::new(move |dll, name| {
-            let hle = crate::resolver::LinuxHleResolver::new();
+            let hle = crate::resolver::LinuxHleResolver::new().with_api_tracing(true);
             table
                 .resolve_export_with_fallback(dll, name, Some(&hle))
                 .or_else(|| hle.resolve_export_by_name(dll, name))
         }));
+        drop(mods);
+        drop(pdata);
+        self.sync_trap_modules_snapshot();
     }
 
     /// Attaches a unified [`vk_memory::AddressSpace`] so `XMemVirtualAlloc`,
@@ -569,30 +581,6 @@ impl HleHostState {
         }
         Ok(prot_base)
     }
-
-    /// Ensures a reserved `XMemVirtualRegion` is split into 64 KiB placeholder granules.
-    pub(crate) fn ensure_xmem_split(
-        &self,
-        region: &mut XMemVirtualRegion,
-    ) -> Result<(), vk_os_pal::PalError> {
-        if region.split_into_granules || region.page_count <= 1 {
-            region.split_into_granules = true;
-            return Ok(());
-        }
-        let mut cur_base = region.base_va;
-        let mut rem_len = region.page_count * PAGE_GRANULARITY;
-        while rem_len > PAGE_GRANULARITY {
-            // SAFETY: `[cur_base, cur_base + rem_len)` is an exclusively owned unmapped placeholder.
-            let (_first, rest) = unsafe {
-                self.vmem
-                    .split_placeholder(cur_base, PAGE_GRANULARITY, rem_len)?
-            };
-            cur_base = rest.base_va;
-            rem_len = rest.byte_len;
-        }
-        region.split_into_granules = true;
-        Ok(())
-    }
 }
 
 impl Drop for HleHostState {
@@ -630,6 +618,27 @@ impl Drop for HleHostState {
             self.xmem_virtual.get_mut().drain().map(|(_, v)| v).collect();
         let opt_space = self.address_space.get_mut().clone();
         for reg in xregions {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(ref space) = opt_space {
+                    for (i, slot) in reg.slots.iter().enumerate() {
+                        if matches!(*slot, XMemSlotState::Mapped { .. }) {
+                            let va = reg.base_va + i * PAGE_GRANULARITY;
+                            if (va as u64) < MAX_GUEST_VA {
+                                let _ = space.unmap_va(va as u64);
+                            }
+                        }
+                    }
+                }
+                // SAFETY: On Linux, a single `munmap` over `[base_va, base_va + len)` cleanly
+                // unmaps both placeholders and mapped section views in O(1) syscalls.
+                unsafe {
+                    let _ = self
+                        .vmem
+                        .release_placeholder(reg.base_va, reg.page_count * PAGE_GRANULARITY);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             if !reg.split_into_granules && reg.slots.iter().all(|s| *s == XMemSlotState::Placeholder)
             {
                 // SAFETY: Unsplit placeholder region owned exclusively by `HleHostState`.

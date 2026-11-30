@@ -1533,3 +1533,220 @@ fn list_reset_first_cycle_reuses_slab_without_lag() {
         );
     }
 }
+
+/// Wave 8A: 32-byte Xbox console-extended `CreateDescriptorHeap` honors title-managed VA at
+/// `+0x10` when `+0x18` matches `num_descriptors * descriptor_increment_size(type)` (32 B for
+/// CBV/SRV/UAV/RTV/DSV, 16 B for Sampler), while plain 16-byte PC descriptors allocate owned
+/// backing without false-matching adjacent stack bytes.
+#[test]
+fn wave8a_console_extended_create_descriptor_heap_32b_and_pc_fallback() {
+    #[repr(C)]
+    struct ConsoleHeapDesc32 {
+        base: D3d12DescriptorHeapDesc,
+        title_va: u64,
+        byte_size: u64,
+    }
+
+    let dev_ptr = create_device_x(DeviceRuntimeConfig::default());
+    let dev = dev_ptr.as_raw();
+
+    type IncFn = unsafe extern "win64" fn(*mut DeviceXObject, u32) -> u32;
+    type CreateHeapFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        *const D3d12DescriptorHeapDesc,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> HResult;
+    type StartVaFn = unsafe extern "win64" fn(*mut HeapXObject) -> u64;
+
+    // SAFETY: Exercising live `extern "win64"` DeviceX / HeapX vtable slots.
+    unsafe {
+        let inc: IncFn = vtable_fn(dev, device_slots::GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE);
+        assert_eq!(inc(dev, 0), 32); // CBV/SRV/UAV
+        assert_eq!(inc(dev, 1), 16); // Sampler
+        assert_eq!(inc(dev, 2), 32); // RTV
+        assert_eq!(inc(dev, 3), 32); // DSV
+
+        let create_heap: CreateHeapFn = vtable_fn(dev, device_slots::CREATE_DESCRIPTOR_HEAP);
+
+        // 0. By default (`console_extended_descriptor_heap == false`), PC callers never read past
+        //    the 16-byte `D3d12DescriptorHeapDesc` and always get owned backing.
+        let pc_only = D3d12DescriptorHeapDesc {
+            heap_type: 0,
+            num_descriptors: 32,
+            flags: 1,
+            node_mask: 0,
+        };
+        let mut raw_default = std::ptr::null_mut();
+        assert_eq!(
+            create_heap(dev, &pc_only, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw_default),
+            S_OK
+        );
+        let default_heap = ComPtr::from_raw_owned(raw_default.cast::<HeapXObject>()).unwrap();
+        let cpu_fn0: StartVaFn =
+            vtable_fn(default_heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+        assert_ne!(cpu_fn0(default_heap.as_raw()), 0);
+
+        // Enable 32-byte Xbox console-extended descriptor heap mode (as `D3D12XboxCreateDevice` does).
+        dev_ptr.inner.state.set_console_extended_descriptor_heap(true);
+
+        // 1. Console-extended 32-byte desc for all 4 heap types returns exact title VA.
+        let cases: [(u32, u32, u32, u64); 4] = [
+            (0, 128, 1, 0x0000_000F_1000_0000),
+            (1, 64, 1, 0x0000_000F_1001_0000),
+            (2, 32, 0, 0x0000_000F_1002_0000),
+            (3, 16, 0, 0x0000_000F_1003_0000),
+        ];
+        for (heap_type, num_desc, flags, title_va) in cases {
+            let stride = u64::from(inc(dev, heap_type));
+            let desc32 = ConsoleHeapDesc32 {
+                base: D3d12DescriptorHeapDesc {
+                    heap_type,
+                    num_descriptors: num_desc,
+                    flags,
+                    node_mask: 0,
+                },
+                title_va,
+                byte_size: u64::from(num_desc) * stride,
+            };
+            let mut raw = std::ptr::null_mut();
+            assert_eq!(
+                create_heap(dev, &desc32.base, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw),
+                S_OK
+            );
+            let heap = ComPtr::from_raw_owned(raw.cast::<HeapXObject>()).unwrap();
+            let cpu_fn: StartVaFn =
+                vtable_fn(heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+            let gpu_fn: StartVaFn =
+                vtable_fn(heap.as_raw(), heap_slots::GET_GPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+            assert_eq!(cpu_fn(heap.as_raw()), title_va);
+            assert_eq!(gpu_fn(heap.as_raw()), title_va);
+        }
+
+        // 2. 32-byte console desc straddling a 4 KiB page boundary MUST succeed!
+        let mut two_pages = vec![0u8; 8192 + 4096];
+        let base_addr = two_pages.as_mut_ptr() as usize;
+        let next_page = (base_addr + 16 + 4095) & !4095usize;
+        assert!(
+            next_page - 16 >= base_addr && next_page + 16 <= base_addr + two_pages.len(),
+            "straddling descriptor must remain strictly inside allocated buffer"
+        );
+        let straddle_ptr = (next_page - 16) as *mut ConsoleHeapDesc32;
+        let straddle_va = 0x0000_000F_3000_0000u64;
+        straddle_ptr.write_unaligned(ConsoleHeapDesc32 {
+            base: D3d12DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 64,
+                flags: 1,
+                node_mask: 0,
+            },
+            title_va: straddle_va,
+            byte_size: 64 * 32,
+        });
+        let mut raw_straddle = std::ptr::null_mut();
+        assert_eq!(
+            create_heap(
+                dev,
+                straddle_ptr.cast::<D3d12DescriptorHeapDesc>(),
+                &IID_ID3D12_DESCRIPTOR_HEAP,
+                &mut raw_straddle
+            ),
+            S_OK
+        );
+        let straddle_heap = ComPtr::from_raw_owned(raw_straddle.cast::<HeapXObject>()).unwrap();
+        let cpu_fn_s: StartVaFn =
+            vtable_fn(straddle_heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+        assert_eq!(cpu_fn_s(straddle_heap.as_raw()), straddle_va);
+
+        // 3. Mismatched tail size falls back cleanly to owned PC heap backing.
+        let mismatched = ConsoleHeapDesc32 {
+            base: D3d12DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 64,
+                flags: 1,
+                node_mask: 0,
+            },
+            title_va: 0x0000_000F_2000_0000,
+            byte_size: 9999, // Does NOT equal 64 * 32
+        };
+        let mut raw_pc = std::ptr::null_mut();
+        assert_eq!(
+            create_heap(dev, &mismatched.base, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw_pc),
+            S_OK
+        );
+        let pc_heap = ComPtr::from_raw_owned(raw_pc.cast::<HeapXObject>()).unwrap();
+        let cpu_fn: StartVaFn =
+            vtable_fn(pc_heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+        let pc_va = cpu_fn(pc_heap.as_raw());
+        assert_ne!(pc_va, 0);
+        assert_ne!(pc_va, mismatched.title_va);
+
+        // 4. When `AddressSpace` is attached, unmapped title VAs fall back to owned backing while
+        //    VAs mapped in `AddressSpace::radix()` are honored directly.
+        let addr_space = Arc::new(
+            AddressSpace::try_new(
+                AddressSpaceConfig {
+                    max_frames: 64,
+                    ..Default::default()
+                },
+                Arc::new(VirtualPageProtectOps::new()),
+            )
+            .expect("address space"),
+        );
+        let mapped_va = vk_memory::VA_XMEM_START + 0x10_0000;
+        let mapped_frame = addr_space
+            .allocate_physical_frame(None, true, WritePolicy::CpuPreferred)
+            .expect("alloc phys page");
+        addr_space
+            .map_va(mapped_va, mapped_frame, 0, MAP_FLAG_IS_MEM_MAPPED)
+            .expect("map phys page");
+
+        let dev_as = create_device_x(DeviceRuntimeConfig {
+            address_space: Some(Arc::clone(&addr_space)),
+            ..DeviceRuntimeConfig::default()
+        });
+        dev_as.inner.state.set_console_extended_descriptor_heap(true);
+        let create_heap_as: CreateHeapFn =
+            vtable_fn(dev_as.as_raw(), device_slots::CREATE_DESCRIPTOR_HEAP);
+
+        let unmapped_desc = ConsoleHeapDesc32 {
+            base: D3d12DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 32,
+                flags: 1,
+                node_mask: 0,
+            },
+            title_va: vk_memory::VA_XMEM_START + 0x50_0000,
+            byte_size: 32 * 32,
+        };
+        let mut raw_unmapped = std::ptr::null_mut();
+        assert_eq!(
+            create_heap_as(dev_as.as_raw(), &unmapped_desc.base, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw_unmapped),
+            S_OK
+        );
+        let unmapped_heap = ComPtr::from_raw_owned(raw_unmapped.cast::<HeapXObject>()).unwrap();
+        let cpu_u: StartVaFn =
+            vtable_fn(unmapped_heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+        assert_ne!(cpu_u(unmapped_heap.as_raw()), unmapped_desc.title_va);
+
+        let mapped_desc = ConsoleHeapDesc32 {
+            base: D3d12DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 32,
+                flags: 1,
+                node_mask: 0,
+            },
+            title_va: mapped_va,
+            byte_size: 32 * 32,
+        };
+        let mut raw_mapped = std::ptr::null_mut();
+        assert_eq!(
+            create_heap_as(dev_as.as_raw(), &mapped_desc.base, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw_mapped),
+            S_OK
+        );
+        let mapped_heap = ComPtr::from_raw_owned(raw_mapped.cast::<HeapXObject>()).unwrap();
+        let cpu_m: StartVaFn =
+            vtable_fn(mapped_heap.as_raw(), heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START);
+        assert_eq!(cpu_m(mapped_heap.as_raw()), mapped_va);
+    }
+}

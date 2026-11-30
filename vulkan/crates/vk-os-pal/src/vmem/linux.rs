@@ -206,46 +206,52 @@ impl SectionBacking {
     }
 }
 
-/// Reserves or commits a strictly 64 KiB-aligned anonymous mapping via over-allocation and
-/// trimming of any non-64 KiB-aligned leading/trailing 4 KiB slack pages.
-fn mmap_aligned_64k(
+/// Reserves or commits an anonymous mapping aligned to `align` (power of two `>= 64 KiB`) via
+/// over-allocation and trimming of leading/trailing 4 KiB slack pages.
+fn mmap_aligned(
     hint_va: Option<usize>,
     byte_len: usize,
+    align: usize,
     prot: libc::c_int,
     extra_flags: libc::c_int,
 ) -> Result<usize, PalError> {
     check_nonzero_granularity("byte_len", byte_len)?;
-    if let Some(va) = hint_va {
-        let _ = check_va_range("hint_va", va, byte_len)?;
-        // First attempt exact non-clobbering placement via `MAP_FIXED_NOREPLACE`.
-        // SAFETY: `va` is 64 KiB-aligned, non-overflowing, and `MAP_FIXED_NOREPLACE` fails with
-        // `EEXIST` instead of overwriting any existing mapping.
-        let fixed = unsafe {
-            libc::mmap(
-                va as *mut libc::c_void,
-                byte_len,
-                prot,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | extra_flags,
-                -1,
-                0,
-            )
-        };
-        if fixed != libc::MAP_FAILED {
-            let addr = fixed as usize;
-            if addr == va {
-                return Ok(addr);
-            }
-            // Defensive cleanup if a kernel ignored `MAP_FIXED_NOREPLACE`.
-            // SAFETY: `fixed` was returned by `mmap` with length `byte_len`.
-            unsafe {
-                let _ = libc::munmap(fixed, byte_len);
+    if !align.is_power_of_two() || align < PAGE_GRANULARITY {
+        return Err(PalError::InvalidArgument {
+            detail: "alignment must be a power of two >= 64 KiB",
+        });
+    }
+    if let Some(hint) = hint_va {
+        let _ = check_va_range("hint_va", hint, byte_len)?;
+        if hint.is_multiple_of(align) {
+            // SAFETY: `MAP_FIXED_NOREPLACE` fails cleanly with `EEXIST` rather than clobbering
+            // any existing mapping; `hint` and `byte_len` are validated aligned.
+            let fixed = unsafe {
+                libc::mmap(
+                    hint as *mut libc::c_void,
+                    byte_len,
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | extra_flags,
+                    -1,
+                    0,
+                )
+            };
+            if fixed != libc::MAP_FAILED {
+                let addr = fixed as usize;
+                if addr == hint {
+                    return Ok(addr);
+                }
+                // SAFETY: Kernel returned a non-matching address; unmap before falling back.
+                unsafe {
+                    let _ = libc::munmap(fixed, byte_len);
+                }
             }
         }
     }
 
-    // Over-allocate by one 64 KiB granule so we can always carve an exact 64 KiB-aligned subrange.
+    // Over-allocate by `align` so we can always carve an exact `align`-aligned subrange.
     let alloc_len = byte_len
-        .checked_add(PAGE_GRANULARITY)
+        .checked_add(align)
         .ok_or(PalError::InvalidArgument {
             detail: "byte_len overflow adding alignment slack",
         })?;
@@ -266,7 +272,7 @@ fn mmap_aligned_64k(
     }
 
     let raw_addr = raw as usize;
-    let aligned_addr = (raw_addr + (PAGE_GRANULARITY - 1)) & !(PAGE_GRANULARITY - 1);
+    let aligned_addr = (raw_addr + (align - 1)) & !(align - 1);
     let prefix_len = aligned_addr - raw_addr;
     let suffix_addr = aligned_addr + byte_len;
     let suffix_len = (raw_addr + alloc_len) - suffix_addr;
@@ -286,6 +292,15 @@ fn mmap_aligned_64k(
     Ok(aligned_addr)
 }
 
+fn mmap_aligned_64k(
+    hint_va: Option<usize>,
+    byte_len: usize,
+    prot: libc::c_int,
+    extra_flags: libc::c_int,
+) -> Result<usize, PalError> {
+    mmap_aligned(hint_va, byte_len, PAGE_GRANULARITY, prot, extra_flags)
+}
+
 /// Native Linux implementation of [`VirtualMemoryPal`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostVirtualMemory;
@@ -295,6 +310,18 @@ impl HostVirtualMemory {
     #[inline]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Reserves an unbacked `PROT_NONE` placeholder aligned to `align` (power of two `>= 64 KiB`,
+    /// e.g. `2 MiB` for large-page Xbox reservations).
+    pub fn reserve_placeholder_aligned(
+        &self,
+        hint_va: Option<usize>,
+        byte_len: usize,
+        align: usize,
+    ) -> Result<PlaceholderHandle, PalError> {
+        let base_va = mmap_aligned(hint_va, byte_len, align, libc::PROT_NONE, libc::MAP_NORESERVE)?;
+        Ok(PlaceholderHandle { base_va, byte_len })
     }
 }
 

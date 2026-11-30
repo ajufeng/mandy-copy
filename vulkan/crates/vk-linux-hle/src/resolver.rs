@@ -41,6 +41,7 @@ pub struct LinuxHleResolver {
     overrides: FxHashMap<(String, String), usize>,
     unresolved_policy: UnresolvedImportPolicy,
     unresolved_log: Arc<Mutex<Vec<(String, String)>>>,
+    api_tracing: bool,
 }
 
 impl LinuxHleResolver {
@@ -52,6 +53,14 @@ impl LinuxHleResolver {
     /// Configures how unresolved imports are handled (`Error` strict default vs `LogAndStub`).
     pub fn with_unresolved_policy(mut self, policy: UnresolvedImportPolicy) -> Self {
         self.unresolved_policy = policy;
+        self
+    }
+
+    /// Enables or disables pure-`.text` W^X tail-call API tracing stubs that record every
+    /// resolved HLE import call into [`crate::api_trace`] (and emit stderr trace lines when
+    /// `LEONIDA_VK_TRACE_API=1`).
+    pub fn with_api_tracing(mut self, enabled: bool) -> Self {
+        self.api_tracing = enabled;
         self
     }
 
@@ -111,7 +120,7 @@ impl LinuxHleResolver {
                 "xmem" => resolve_xmem(name),
                 "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
                 "dstorage" | "dstorage_xs" => resolve_dstorage(name),
-                "xgameruntime" => resolve_xgameruntime(name),
+                "xgameruntime" | "gameplatformservices" => resolve_xgameruntime(name),
                 "xboxbvhbuilder" => resolve_bvh_builder(name),
                 "xinput1_4" | "xinput9_1_0" | "xinput1_3" => resolve_xinput(name),
                 "gameinput" => resolve_gameinput(name),
@@ -124,8 +133,11 @@ impl LinuxHleResolver {
         };
 
         let found = found.or_else(|| crate::xbox_shims_dispatch::resolve_xbox_ext(&norm_dll, name));
-        if found.is_some() {
-            return found;
+        if let Some(addr) = found {
+            if self.api_tracing {
+                return Some(crate::api_trace::wrap_resolved_export(&norm_dll, name, addr));
+            }
+            return Some(addr);
         }
         if self.unresolved_policy == UnresolvedImportPolicy::LogAndStub {
             tracing::warn!(
@@ -166,8 +178,12 @@ impl ImportResolver for LinuxHleResolver {
             }
             _ => None,
         };
-        if found.is_some() {
-            return found;
+        if let Some(addr) = found {
+            if self.api_tracing {
+                let sym = format!("#{ordinal}");
+                return Some(crate::api_trace::wrap_resolved_export(&norm_dll, &sym, addr));
+            }
+            return Some(addr);
         }
         if self.unresolved_policy == UnresolvedImportPolicy::LogAndStub {
             let sym = format!("#{ordinal}");
@@ -265,6 +281,8 @@ fn resolve_kernelbase(name: &str) -> Option<usize> {
         "ExitProcess" => win32_fs_crt::ExitProcess as *const () as usize,
         "CreateFileW" => kernelbase::CreateFileW as *const () as usize,
         "ReadFile" => kernelbase::ReadFile as *const () as usize,
+        "GetOverlappedResult" => kernelbase::GetOverlappedResult as *const () as usize,
+        "GetOverlappedResultEx" => kernelbase::GetOverlappedResultEx as *const () as usize,
         "WriteFile" => win32_fs_crt::WriteFile as *const () as usize,
         "SetFilePointerEx" => win32_fs_crt::SetFilePointerEx as *const () as usize,
         "GetFileSizeEx" => kernelbase::GetFileSizeEx as *const () as usize,
@@ -460,10 +478,10 @@ fn resolve_xmem(name: &str) -> Option<usize> {
     let addr = match name {
         "XMemAlloc" => xmem::XMemAlloc as *const () as usize,
         "XMemFree" => xmem::XMemFree as *const () as usize,
-        "XMemVirtualAlloc" => xmem::XMemVirtualAlloc as *const () as usize,
-        "XMemAllocatePhysicalPages" => xmem::XMemAllocatePhysicalPages as *const () as usize,
+        "XMemVirtualAlloc" => xmem::XMemVirtualAllocXbox as *const () as usize,
+        "XMemAllocatePhysicalPages" => xmem::XMemAllocatePhysicalPagesXbox as *const () as usize,
         "XMemFreePhysicalPages" => xmem::XMemFreePhysicalPages as *const () as usize,
-        "XMemMapPhysicalPages" => xmem::XMemMapPhysicalPages as *const () as usize,
+        "XMemMapPhysicalPages" => xmem::XMemMapPhysicalPagesXbox as *const () as usize,
         "XMemUnmapPhysicalPages" => xmem::XMemUnmapPhysicalPages as *const () as usize,
         _ => return None,
     };
@@ -479,6 +497,17 @@ fn resolve_d3d12(name: &str) -> Option<usize> {
 
 fn resolve_xgameruntime(name: &str) -> Option<usize> {
     let addr = match name {
+        "InitializeApiImpl" => crate::xgameruntime_api::InitializeApiImpl as *const () as usize,
+        "InitializeApiImplEx" => crate::xgameruntime_api::InitializeApiImplEx as *const () as usize,
+        "InitializeApiImplEx2" => {
+            crate::xgameruntime_api::InitializeApiImplEx2 as *const () as usize
+        }
+        "UninitializeApiImpl" => {
+            crate::xgameruntime_api::UninitializeApiImpl as *const () as usize
+        }
+        "QueryApiImpl" => crate::xgameruntime_api::QueryApiImpl as *const () as usize,
+        "GetApiVersionImpl" => crate::xgameruntime_api::GetApiVersionImpl as *const () as usize,
+        "XErrorReport" => crate::xgameruntime_api::XErrorReport as *const () as usize,
         "XSystemGetDeviceType" => xgameruntime::XSystemGetDeviceType as *const () as usize,
         "XSystemGetAnalyticsInfo" => xgameruntime::XSystemGetAnalyticsInfo as *const () as usize,
         "XGameRuntimeInitialize" => xgameruntime::XGameRuntimeInitialize as *const () as usize,

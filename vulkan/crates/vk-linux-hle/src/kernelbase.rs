@@ -19,10 +19,10 @@ use vk_os_pal::{
 
 use crate::abi::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
-    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COMMIT, MEM_DECOMMIT, MEM_LARGE_PAGES, MEM_RELEASE,
-    MEM_RESERVE, MEM_TOP_DOWN, MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0,
-    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, checked_ref, checked_slice, checked_write,
-    hle_ffi_guard, win32_prot_to_pal,
+    ERROR_TIMEOUT, FALSE, INFINITE, MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_LARGE_PAGES, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_TOP_DOWN,
+    MemoryBasicInformation, PAGE_NOACCESS, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, checked_ref, checked_slice, checked_write, hle_ffi_guard, win32_prot_to_pal,
 };
 use crate::host_state::{HandleEntry, current_tid_u32, with_active_host};
 use crate::threads::check_suspend_checkpoint;
@@ -31,8 +31,9 @@ use crate::win32_sync::SRW_EXCLUSIVE_BIT;
 pub use crate::host_state::{ActiveHleGuard, HleHostState};
 pub use crate::kernelbase_sys::{
     CreateFileW, GetCurrentProcessId, GetCurrentThreadId, GetFileSizeEx, GetLastError,
-    GetModuleHandleW, GetProcAddress, QueryPerformanceCounter, QueryPerformanceFrequency, ReadFile,
-    SetLastError, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+    GetModuleHandleW, GetOverlappedResult, GetOverlappedResultEx, GetProcAddress, Overlapped,
+    QueryPerformanceCounter, QueryPerformanceFrequency, ReadFile, SetLastError, TlsAlloc, TlsFree,
+    TlsGetValue, TlsSetValue,
 };
 pub use crate::ntdll::{
     GetSystemInfo, GlobalMemoryStatusEx, NtQueryVirtualMemory, RtlAddFunctionTable,
@@ -126,29 +127,80 @@ pub unsafe extern "win64" fn VirtualFree(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
+            if dw_free_type == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                || dw_free_type == (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+            {
+                if dw_size == 0
+                    || !addr.is_multiple_of(PAGE_GRANULARITY)
+                    || !dw_size.is_multiple_of(PAGE_GRANULARITY)
+                {
+                    host.set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
+                let Some(end) = addr.checked_add(dw_size) else {
+                    host.set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                };
+                // Check `XMemVirtualAlloc` placeholder reservations first (Win32/Xbox split/coalesce).
+                let mut xregions = host.xmem_virtual.lock();
+                if let Some(region) = xregions.values_mut().find(|r| {
+                    r.page_count
+                        .checked_mul(PAGE_GRANULARITY)
+                        .and_then(|bytes| r.base_va.checked_add(bytes))
+                        .is_some_and(|rend| addr >= r.base_va && end <= rend)
+                }) {
+                    if (dw_free_type & MEM_PRESERVE_PLACEHOLDER) != 0 {
+                        let start_slot = (addr - region.base_va) / PAGE_GRANULARITY;
+                        let count = dw_size / PAGE_GRANULARITY;
+                        for i in 0..count {
+                            let idx = start_slot + i;
+                            if matches!(region.slots[idx], crate::host_state::XMemSlotState::Mapped { .. }) {
+                                let target_va = region.base_va + idx * PAGE_GRANULARITY;
+                                host.sync_xmem_unmap_from_address_space(target_va);
+                                // SAFETY: Unmapping active 64 KiB view back to placeholder.
+                                let _ = unsafe { host.vmem.unmap_view(target_va, PAGE_GRANULARITY, true) };
+                                region.slots[idx] = crate::host_state::XMemSlotState::Placeholder;
+                            }
+                        }
+                    }
+                    return TRUE;
+                }
+                drop(xregions);
+                let regions = host.vmem_regions.lock();
+                if regions
+                    .values()
+                    .any(|r| addr >= r.base && end <= r.base.saturating_add(r.size))
+                {
+                    return TRUE;
+                }
+                host.set_last_error(ERROR_INVALID_ADDRESS);
+                return FALSE;
+            }
             if dw_free_type == MEM_RELEASE {
                 if dw_size != 0 {
                     host.set_last_error(ERROR_INVALID_PARAMETER);
                     return FALSE;
                 }
-                let Some(reg) = host.vmem_regions.lock().remove(&addr) else {
+                if let Some(reg) = host.vmem_regions.lock().remove(&addr) {
+                    // SAFETY: `reg` was exclusively tracked by `host.vmem_regions` and just removed.
+                    let res = unsafe {
+                        if reg.is_private_commit {
+                            host.vmem.release_private(reg.base, reg.size)
+                        } else {
+                            host.vmem.release_placeholder(reg.base, reg.size)
+                        }
+                    };
+                    if res.is_ok() {
+                        return TRUE;
+                    }
                     host.set_last_error(ERROR_INVALID_ADDRESS);
                     return FALSE;
-                };
-                // SAFETY: `reg` was exclusively tracked by `host.vmem_regions` and just removed.
-                let res = unsafe {
-                    if reg.is_private_commit {
-                        host.vmem.release_private(reg.base, reg.size)
-                    } else {
-                        host.vmem.release_placeholder(reg.base, reg.size)
-                    }
-                };
-                if res.is_ok() {
-                    TRUE
-                } else {
-                    host.set_last_error(ERROR_INVALID_ADDRESS);
-                    FALSE
                 }
+                if crate::xmem::free_xmem_virtual_region(host, addr) {
+                    return TRUE;
+                }
+                host.set_last_error(ERROR_INVALID_ADDRESS);
+                FALSE
             } else if dw_free_type == MEM_DECOMMIT {
                 let mut regions = host.vmem_regions.lock();
                 let Some(reg) = regions

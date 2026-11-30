@@ -2,7 +2,7 @@
 //! descriptor table, page-pool registry, and lazy fence-completion watcher shared by
 //! `DeviceX` and all child COM objects.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -240,6 +240,10 @@ pub struct DeviceState {
     /// Synchronizes `GetDevice` COM identity lookup against primary `DeviceXObject` teardown.
     pub(crate) owner_device_lock: Mutex<()>,
     pub(crate) owner_device_raw: AtomicUsize,
+    /// Enables 32-byte Xbox console-extended `CreateDescriptorHeap` tail probing (`+0x10` VA,
+    /// `+0x18` byte size). Defaults to `false` for 16-byte PC callers and enabled by live Xbox
+    /// guest PE execution (`leonida-vk::native_exec`).
+    pub console_extended_descriptor_heap: AtomicBool,
     next_resource_id: AtomicU64,
     next_pso_id: AtomicU64,
     next_fence_id: AtomicU64,
@@ -288,6 +292,7 @@ impl DeviceState {
             watcher_thread: Mutex::new(None),
             owner_device_lock: Mutex::new(()),
             owner_device_raw: AtomicUsize::new(0),
+            console_extended_descriptor_heap: AtomicBool::new(false),
             next_resource_id: AtomicU64::new(1),
             next_pso_id: AtomicU64::new(1),
             next_fence_id: AtomicU64::new(1),
@@ -312,6 +317,37 @@ impl DeviceState {
     pub(crate) fn clear_owner_device(&self) {
         let _guard = self.owner_device_lock.lock();
         self.owner_device_raw.store(0, Ordering::Release);
+    }
+
+    /// Enables or disables 32-byte Xbox console-extended `CreateDescriptorHeap` descriptor tail
+    /// interpretation (`+0x10` title VA, `+0x18` byte size).
+    pub fn set_console_extended_descriptor_heap(&self, enabled: bool) {
+        self.console_extended_descriptor_heap
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Validates a candidate title-managed descriptor heap VA `[va, va + len)` against canonical
+    /// user-space bounds and, when an [`AddressSpace`] is attached, verifies the start and end
+    /// pages are mapped in `AddressSpace::radix()`.
+    pub(crate) fn is_valid_console_heap_va(&self, va: u64, len: u64) -> bool {
+        if va < 0x10000 || !va.is_multiple_of(64) || (va >> 47) != 0 || len == 0 {
+            return false;
+        }
+        let Some(end) = va.checked_add(len) else {
+            return false;
+        };
+        if (end >> 47) != 0 {
+            return false;
+        }
+        if let Some(ref addr_space) = self.address_space {
+            let radix = addr_space.radix();
+            let first_mapped = radix.load(va).is_some_and(|leaf| leaf.is_mapped());
+            let last_mapped = radix.load(end - 1).is_some_and(|leaf| leaf.is_mapped());
+            if !first_mapped || !last_mapped {
+                return false;
+            }
+        }
+        true
     }
 
     /// Registers a live `HeapX` backing address range `[start_va, start_va + len_bytes)` so

@@ -47,6 +47,8 @@ pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 /// Win32 / Xbox memory allocation / free flags.
+pub const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
 pub const MEM_COMMIT: u32 = 0x0000_1000;
 pub const MEM_RESERVE: u32 = 0x0000_2000;
 pub const MEM_DECOMMIT: u32 = 0x0000_4000;
@@ -56,6 +58,12 @@ pub const MEM_FREE: u32 = 0x0001_0000;
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
 /// Win32 `MEM_TOP_DOWN` allocation hint.
 pub const MEM_TOP_DOWN: u32 = 0x0010_0000;
+/// Win32 / Xbox `MEM_REPLACE_PLACEHOLDER` (`0x0000_4000`).
+pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+/// Win32 / Xbox `MEM_RESERVE_PLACEHOLDER` (`0x0004_0000`).
+pub const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+/// Win32 / Xbox `MEM_PHYSICAL` (`0x0040_0000`; combined with `MEM_LARGE_PAGES` selects 64 KiB Xbox mode).
+pub const MEM_PHYSICAL: u32 = 0x0040_0000;
 /// Win32 `MEM_IMAGE` memory type.
 pub const MEM_IMAGE: u32 = 0x0100_0000;
 /// Xbox `MEM_GRAPHICS` unified GPU-visible memory hint (`0x1000_0000`).
@@ -64,6 +72,9 @@ pub const MEM_GRAPHICS: u32 = 0x1000_0000;
 pub const MEM_LARGE_PAGES: u32 = 0x2000_0000;
 /// Xbox `MEM_4MB_PAGES` (`0x8000_0000`).
 pub const MEM_4MB_PAGES: u32 = 0x8000_0000;
+
+/// Xbox `PAGE_GRAPHICS_*` protection modifier bitmask (`0x0000_0800..=0x0004_0000`).
+pub const PAGE_GRAPHICS_MASK: u32 = 0x0007_F800;
 
 /// Win32 thread creation flag: start suspended (`CREATE_SUSPENDED`).
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;

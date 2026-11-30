@@ -1,0 +1,370 @@
+//! Measured Xbox Series Win64-ABI `xmem.dll` virtual & physical memory entrypoints and
+//! subrange placeholder helpers backing [`crate::xmem`].
+//!
+//! Covers:
+//! - 5-arg `XMemVirtualAlloc(address, size, allocation_type, attributes, protect)` supporting
+//!   64 KiB (`MEM_LARGE_PAGES | MEM_PHYSICAL`), 2 MiB (`MEM_LARGE_PAGES`), placeholder
+//!   (`MEM_RESERVE_PLACEHOLDER` / `MEM_REPLACE_PLACEHOLDER`), in-place `MEM_COMMIT`, and
+//!   `PAGE_GRAPHICS_*` protection modifiers with strict CPU W^X enforcement.
+//! - 3-arg `XMemAllocatePhysicalPages(flags, *mut page_count, *mut page_array)`.
+//! - 3-arg `XMemMapPhysicalPages(va, page_count, page_array)` where `page_array == NULL` unmaps.
+
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use vk_memory::{VA_XMEM_MAX_END, VA_XMEM_START, WritePolicy};
+use vk_os_pal::{PAGE_GRANULARITY, PageProt, VirtualMemoryPal};
+
+use crate::abi::{
+    ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, FALSE,
+    MEM_4MB_PAGES, MEM_COMMIT, MEM_GRAPHICS, MEM_LARGE_PAGES, MEM_PHYSICAL,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_TOP_DOWN,
+    PAGE_GRAPHICS_MASK, PAGE_READWRITE, TRUE, checked_mut, hle_ffi_guard, win32_prot_to_pal,
+};
+use crate::host_state::{
+    HleHostState, XMemSlotState, XMemVirtualRegion, align_up_64k, with_active_host,
+};
+use crate::xmem::{XMemAllocatePhysicalPages, XMemMapPhysicalPages, XMemUnmapPhysicalPages};
+
+const ALIGN_2M: usize = 2 * 1024 * 1024;
+
+/// Bump cursor inside `[VA_XMEM_START, VA_XMEM_MAX_END)` (`[8 GiB, 1 TiB)`) so `XMemVirtualAlloc`
+/// reservations stay within the 40-bit Xbox GPU VA aperture whenever OS address space permits.
+static NEXT_XMEM_VA_HINT: AtomicUsize = AtomicUsize::new(VA_XMEM_START as usize);
+
+fn next_xmem_va_hint(len: usize, align: usize) -> Option<usize> {
+    let min_va = VA_XMEM_START as usize;
+    let max_va = VA_XMEM_MAX_END as usize;
+    let step = len.checked_add(align - 1)? & !(align - 1);
+    let mut cur = NEXT_XMEM_VA_HINT.load(Ordering::Relaxed);
+    for _ in 0..8 {
+        let aligned = (cur.max(min_va).checked_add(align - 1)?) & !(align - 1);
+        let next = aligned.checked_add(step)?;
+        let (candidate, new_cursor) = if next <= max_va {
+            (aligned, next)
+        } else {
+            let wrapped_next = min_va.checked_add(step)?;
+            if wrapped_next > max_va {
+                return None;
+            }
+            (min_va, wrapped_next)
+        };
+        match NEXT_XMEM_VA_HINT.compare_exchange_weak(
+            cur,
+            new_cursor,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(candidate),
+            Err(obs) => cur = obs,
+        }
+    }
+    None
+}
+
+impl HleHostState {
+    /// Ensures a reserved `XMemVirtualRegion` is split into 64 KiB placeholder granules.
+    pub(crate) fn ensure_xmem_split(
+        &self,
+        region: &mut XMemVirtualRegion,
+    ) -> Result<(), vk_os_pal::PalError> {
+        if region.split_into_granules || region.page_count <= 1 {
+            region.split_into_granules = true;
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux, `mmap(MAP_FIXED)` replaces any 64 KiB subrange inside a `PROT_NONE`
+            // placeholder atomically without OS VMA placeholder splits; O(1) even for 24 GiB.
+            region.split_into_granules = true;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut cur_base = region.base_va;
+            let mut rem_len = region.page_count * PAGE_GRANULARITY;
+            while rem_len > PAGE_GRANULARITY {
+                // SAFETY: `[cur_base, cur_base + rem_len)` is an exclusively owned placeholder.
+                let (_first, rest) = unsafe {
+                    self.vmem
+                        .split_placeholder(cur_base, PAGE_GRANULARITY, rem_len)?
+                };
+                cur_base = rest.base_va;
+                rem_len = rest.byte_len;
+            }
+            region.split_into_granules = true;
+            Ok(())
+        }
+    }
+}
+
+/// `xmem!XMemVirtualAlloc` (5-arg measured Xbox Win64 ABI: `address, size, allocation_type,
+/// attributes, protect`).
+///
+/// # Safety
+/// `lp_address` may be null or a guest address hint / existing placeholder subrange.
+pub unsafe extern "win64" fn XMemVirtualAllocXbox(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    ul_attributes: u64,
+    fl_protect: u32,
+) -> *mut c_void {
+    xmem_virtual_alloc_impl(
+        lp_address,
+        dw_size,
+        fl_allocation_type,
+        ul_attributes,
+        fl_protect,
+    )
+}
+
+/// `xmem!XMemAllocatePhysicalPages` (3-arg measured Xbox Win64 ABI: `flags, *mut page_count,
+/// *mut page_array`).
+///
+/// # Safety
+/// `page_count_inout` must be an aligned writable `*mut usize`; when `*page_count_inout > 0`,
+/// `page_array_out` must point to `*page_count_inout` writable `u64` entries.
+pub unsafe extern "win64" fn XMemAllocatePhysicalPagesXbox(
+    _flags: u64,
+    page_count_inout: *mut usize,
+    page_array_out: *mut u64,
+) -> i32 {
+    hle_ffi_guard(FALSE, || {
+        // SAFETY: Validated non-null and aligned by `checked_mut`.
+        let Some(count_ref) = (unsafe { checked_mut(page_count_inout) }) else {
+            with_active_host((), |host| host.set_last_error(ERROR_INVALID_PARAMETER));
+            return FALSE;
+        };
+        let requested = *count_ref;
+        // SAFETY: Forwarded with caller's `page_array_out` contract for `requested` pages.
+        let ok = unsafe { XMemAllocatePhysicalPages(requested, page_array_out) };
+        if ok != TRUE {
+            *count_ref = 0;
+        }
+        ok
+    })
+}
+
+/// `xmem!XMemMapPhysicalPages` (3-arg measured Xbox Win64 ABI: `va, page_count, page_array`;
+/// `page_array == NULL` unmaps `page_count` pages back to placeholders).
+///
+/// # Safety
+/// `[virtual_address, virtual_address + page_count * 64 KiB)` must lie inside an
+/// `XMemVirtualAlloc` region; when non-null, `page_array` must point to `page_count` page IDs.
+pub unsafe extern "win64" fn XMemMapPhysicalPagesXbox(
+    virtual_address: *mut c_void,
+    page_count: usize,
+    page_array: *const u64,
+) -> i32 {
+    if page_array.is_null() {
+        // SAFETY: Unmaps `page_count` pages at `virtual_address` back into placeholders.
+        unsafe { XMemUnmapPhysicalPages(virtual_address, page_count) }
+    } else {
+        // SAFETY: Maps `page_count` physical page IDs with read-write view protection.
+        unsafe { XMemMapPhysicalPages(virtual_address, page_count, page_array, PAGE_READWRITE) }
+    }
+}
+
+fn commit_subrange_locked(
+    host: &HleHostState,
+    region: &mut XMemVirtualRegion,
+    start_slot: usize,
+    sub_pages: usize,
+    prot: PageProt,
+) -> bool {
+    if host.ensure_xmem_split(region).is_err() {
+        return false;
+    }
+    let mut phys = host.xmem_phys.lock();
+    let mut new_ids: Vec<(usize, u64)> = Vec::new();
+    let mut ok = true;
+    for i in 0..sub_pages {
+        let slot_idx = start_slot + i;
+        if matches!(region.slots[slot_idx], XMemSlotState::Mapped { .. }) {
+            continue;
+        }
+        let Ok(page_id) = phys.alloc_page(&host.vmem) else {
+            ok = false;
+            break;
+        };
+        let Some(entry) = phys.get(page_id) else {
+            let _ = phys.free_page(page_id);
+            ok = false;
+            break;
+        };
+        let target_va = region.base_va + slot_idx * PAGE_GRANULARITY;
+        // SAFETY: `target_va` is a 64 KiB placeholder owned exclusively by `region`.
+        if unsafe {
+            host.vmem.map_section_view(
+                &entry.section,
+                entry.offset,
+                target_va,
+                PAGE_GRANULARITY,
+                prot,
+            )
+        }
+        .is_err()
+        {
+            let _ = phys.free_page(page_id);
+            ok = false;
+            break;
+        }
+        host.sync_xmem_map_to_address_space(
+            target_va,
+            page_id,
+            entry,
+            prot,
+            region.reservation_id,
+            slot_idx == 0,
+            region.write_policy,
+        );
+        region.slots[slot_idx] = XMemSlotState::Mapped { page_id, prot };
+        new_ids.push((slot_idx, page_id));
+    }
+    if !ok {
+        for (slot_idx, page_id) in new_ids {
+            let target_va = region.base_va + slot_idx * PAGE_GRANULARITY;
+            host.sync_xmem_unmap_from_address_space(target_va);
+            // SAFETY: Rolling back newly mapped slot owned by `region`.
+            let _ = unsafe { host.vmem.unmap_view(target_va, PAGE_GRANULARITY, true) };
+            region.slots[slot_idx] = XMemSlotState::Placeholder;
+            host.sync_xmem_free_page_in_address_space(page_id);
+            let _ = phys.free_page(page_id);
+        }
+        return false;
+    }
+    for (_, page_id) in new_ids {
+        region.owned_pages.push(page_id);
+    }
+    true
+}
+
+pub(crate) fn xmem_virtual_alloc_impl(
+    lp_address: *mut c_void,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    _ul_attributes: u64,
+    fl_protect: u32,
+) -> *mut c_void {
+    hle_ffi_guard(ptr::null_mut(), || {
+        with_active_host(ptr::null_mut(), |host| {
+            let action_mask = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER;
+            let xbox_mod_mask = MEM_LARGE_PAGES
+                | MEM_GRAPHICS
+                | MEM_4MB_PAGES
+                | MEM_TOP_DOWN
+                | MEM_PHYSICAL
+                | MEM_RESERVE_PLACEHOLDER;
+            if (fl_allocation_type & !(action_mask | xbox_mod_mask)) != 0
+                || (fl_allocation_type & action_mask) == 0
+                || ((fl_allocation_type & MEM_LARGE_PAGES) != 0
+                    && (fl_allocation_type & MEM_4MB_PAGES) != 0)
+            {
+                host.set_last_error(ERROR_INVALID_PARAMETER);
+                return ptr::null_mut();
+            }
+            let Some(aligned_len) = align_up_64k(dw_size) else {
+                host.set_last_error(ERROR_INVALID_PARAMETER);
+                return ptr::null_mut();
+            };
+            let cpu_prot = fl_protect & !PAGE_GRAPHICS_MASK;
+            let Some(prot) = win32_prot_to_pal(cpu_prot) else {
+                host.set_last_error(ERROR_INVALID_PARAMETER);
+                return ptr::null_mut();
+            };
+            let hint_raw = lp_address as usize;
+            let want_commit = (fl_allocation_type & MEM_COMMIT) != 0;
+            let want_replace = (fl_allocation_type & MEM_REPLACE_PLACEHOLDER) != 0;
+
+            if hint_raw != 0
+                && (want_replace || (want_commit && (fl_allocation_type & MEM_RESERVE) == 0))
+            {
+                if !hint_raw.is_multiple_of(PAGE_GRANULARITY) {
+                    host.set_last_error(ERROR_INVALID_PARAMETER);
+                    return ptr::null_mut();
+                }
+                let Some(req_end) = hint_raw.checked_add(aligned_len) else {
+                    host.set_last_error(ERROR_INVALID_PARAMETER);
+                    return ptr::null_mut();
+                };
+                let mut vregions = host.xmem_virtual.lock();
+                if let Some(region) = vregions.values_mut().find(|r| {
+                    r.page_count
+                        .checked_mul(PAGE_GRANULARITY)
+                        .and_then(|bytes| r.base_va.checked_add(bytes))
+                        .is_some_and(|end| hint_raw >= r.base_va && req_end <= end)
+                }) {
+                    if !want_commit {
+                        return hint_raw as *mut c_void;
+                    }
+                    let start_slot = (hint_raw - region.base_va) / PAGE_GRANULARITY;
+                    let sub_pages = aligned_len / PAGE_GRANULARITY;
+                    if commit_subrange_locked(host, region, start_slot, sub_pages, prot) {
+                        return hint_raw as *mut c_void;
+                    }
+                    host.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return ptr::null_mut();
+                }
+                if want_replace {
+                    host.set_last_error(ERROR_INVALID_ADDRESS);
+                    return ptr::null_mut();
+                }
+            }
+
+            let align = if (fl_allocation_type & MEM_LARGE_PAGES) != 0
+                && (fl_allocation_type & MEM_PHYSICAL) == 0
+            {
+                ALIGN_2M
+            } else {
+                PAGE_GRANULARITY
+            };
+            let hint = if hint_raw != 0 && hint_raw.is_multiple_of(PAGE_GRANULARITY) {
+                Some(hint_raw)
+            } else {
+                next_xmem_va_hint(aligned_len, align)
+            };
+            let reservation_id = host.next_xmem_reservation_id();
+            let write_policy = if (fl_allocation_type & MEM_GRAPHICS) != 0
+                || (fl_protect & PAGE_GRAPHICS_MASK) != 0
+            {
+                WritePolicy::GpuPreferred
+            } else {
+                WritePolicy::CpuPreferred
+            };
+
+            let Ok(ph) = host.vmem.reserve_placeholder_aligned(hint, aligned_len, align) else {
+                host.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return ptr::null_mut();
+            };
+            let page_count = aligned_len / PAGE_GRANULARITY;
+            let mut region = XMemVirtualRegion {
+                base_va: ph.base_va,
+                page_count,
+                slots: vec![XMemSlotState::Placeholder; page_count],
+                split_into_granules: page_count <= 1,
+                reservation_id,
+                write_policy,
+                owned_pages: if want_commit {
+                    Vec::with_capacity(page_count)
+                } else {
+                    Vec::new()
+                },
+            };
+            if want_commit && !commit_subrange_locked(host, &mut region, 0, page_count, prot) {
+                // SAFETY: `ph` was freshly reserved and never exposed to the guest.
+                unsafe {
+                    let _ = host.vmem.release_placeholder(ph.base_va, ph.byte_len);
+                }
+                host.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return ptr::null_mut();
+            }
+            let base = region.base_va;
+            host.xmem_virtual.lock().insert(base, region);
+            base as *mut c_void
+        })
+    })
+}

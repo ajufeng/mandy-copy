@@ -1,6 +1,7 @@
 //! Windows x86-64 SEH / VEH ABI structures, constants, compile-time layout assertions, and
 //! [`VehRegistry`] backing [`crate::seh_unwind`].
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
@@ -250,5 +251,136 @@ impl VehRegistry {
 
     pub(crate) fn snapshot(&self) -> Vec<usize> {
         self.handlers.iter().map(|&(_, addr)| addr).collect()
+    }
+}
+
+const MAX_SEH_RECURSION: u32 = 32;
+
+thread_local! {
+    static SEH_RECURSION_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(crate) struct SehDepthGuard;
+
+impl SehDepthGuard {
+    pub(crate) fn try_enter() -> Option<Self> {
+        SEH_RECURSION_DEPTH
+            .try_with(|d| {
+                let cur = d.get();
+                if cur >= MAX_SEH_RECURSION {
+                    None
+                } else {
+                    d.set(cur + 1);
+                    Some(Self)
+                }
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+impl Drop for SehDepthGuard {
+    fn drop(&mut self) {
+        let _ = SEH_RECURSION_DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Returns `true` when `[addr, addr + len)` is a valid canonical user-space address range above
+/// the 64 KiB null-guard region (`[0x1_0000, 0x0000_8000_0000_0000)`).
+#[inline]
+pub(crate) fn is_canonical_user_addr(addr: u64, len: u64) -> bool {
+    addr >= 0x1_0000
+        && (addr >> 47) == 0
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end >= addr && (end >> 47) == 0)
+}
+
+/// Async-signal-safe lookup of the active Win64 TEB `[StackLimit, StackBase)` via `ARCH_GET_GS`
+/// (returns `None` when no guest TEB is installed in `GS` or bounds are unpopulated).
+#[inline]
+pub(crate) fn current_teb_stack_bounds_signal_safe() -> Option<(u64, u64)> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        const ARCH_GET_GS: libc::c_int = 0x1004;
+        let mut gs_base: u64 = 0;
+        // SAFETY: Preserves thread-local `errno` across the raw `SYS_arch_prctl(ARCH_GET_GS)`
+        // syscall so signal handlers remain strictly async-signal-safe.
+        let rc = unsafe {
+            let errno_ptr = libc::__errno_location();
+            let saved = *errno_ptr;
+            let r = libc::syscall(
+                libc::SYS_arch_prctl,
+                ARCH_GET_GS,
+                (&mut gs_base as *mut u64).cast::<c_void>(),
+            );
+            *errno_ptr = saved;
+            r
+        };
+        if rc != 0 || !is_canonical_user_addr(gs_base, 0x38) {
+            return None;
+        }
+        // SAFETY: `gs_base` is a live canonical `GuestTeb` installed by `ScopedGuestGs`; verify
+        // `NtTib.Self` (`+0x30`) matches `gs_base` before trusting `StackBase`/`StackLimit`.
+        let (self_ptr, stack_base, stack_limit) = unsafe {
+            (
+                std::ptr::read_volatile((gs_base + 0x30) as *const u64),
+                std::ptr::read_volatile((gs_base + 0x08) as *const u64),
+                std::ptr::read_volatile((gs_base + 0x10) as *const u64),
+            )
+        };
+        if self_ptr == gs_base
+            && is_canonical_user_addr(stack_limit, 8)
+            && stack_base > stack_limit
+            && (stack_base >> 47) == 0
+        {
+            return Some((stack_limit, stack_base));
+        }
+        None
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
+/// Reads an 8-byte value from guest stack address `addr` (validating canonical user-space bounds
+/// and active Win64 TEB `[StackLimit, StackBase)` when installed).
+///
+/// # Safety
+/// When valid, `addr` must point to 8 readable stack bytes.
+#[inline]
+pub(crate) unsafe fn read_stack_u64(addr: u64) -> Option<u64> {
+    if !is_canonical_user_addr(addr, 8) {
+        return None;
+    }
+    if let Some((stack_limit, stack_base)) = current_teb_stack_bounds_signal_safe()
+        && (addr < stack_limit || addr.saturating_add(8) > stack_base)
+    {
+        return None;
+    }
+    let ptr = addr as *const u64;
+    // SAFETY: Validated canonical user-space address (and within active TEB stack bounds).
+    Some(unsafe { ptr.read_unaligned() })
+}
+
+pub(crate) fn check_rva_range(mapped_len: Option<usize>, rva: u64, bytes: usize) -> bool {
+    let Some(end) = rva.checked_add(bytes as u64) else {
+        return false;
+    };
+    match mapped_len {
+        Some(len) => end <= len as u64,
+        None => true,
+    }
+}
+
+pub(crate) fn unwind_code_slots(op: u8, op_info: usize) -> usize {
+    match op {
+        UWOP_PUSH_NONVOL | UWOP_ALLOC_SMALL | UWOP_SET_FPREG | UWOP_EPILOG
+        | UWOP_PUSH_MACHFRAME => 1,
+        UWOP_ALLOC_LARGE => if op_info == 0 { 2 } else { 3 },
+        UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 | UWOP_SPARE_CODE => 2,
+        UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3,
+        _ => 1,
     }
 }

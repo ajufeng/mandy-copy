@@ -133,8 +133,8 @@ impl Drop for OwnedAlignedBuffer {
 /// Returns the Xbox console descriptor handle increment size in bytes for `heap_type`:
 /// - `0` (CBV/SRV/UAV): **32 bytes**
 /// - `1` (Sampler): **16 bytes**
-/// - `2` (RTV): 64 bytes
-/// - `3` (DSV): 64 bytes
+/// - `2` (RTV): **32 bytes**
+/// - `3` (DSV): **32 bytes**
 #[inline]
 pub const fn descriptor_increment_size(heap_type: u32) -> u32 {
     match heap_type {

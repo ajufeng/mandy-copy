@@ -45,10 +45,10 @@ pub const D3D12XBOX_CHECKED_VERSION: u32 = 0x0002_0004;
 pub const XBOX_CBV_SRV_UAV_DESCRIPTOR_SIZE: u32 = 32;
 /// Xbox console Sampler descriptor increment size (16 bytes = 4 dwords S#).
 pub const XBOX_SAMPLER_DESCRIPTOR_SIZE: u32 = 16;
-/// CPU-side RTV descriptor increment size.
-pub const XBOX_RTV_DESCRIPTOR_SIZE: u32 = 64;
-/// CPU-side DSV descriptor increment size.
-pub const XBOX_DSV_DESCRIPTOR_SIZE: u32 = 64;
+/// Xbox console RTV descriptor increment size (32 bytes).
+pub const XBOX_RTV_DESCRIPTOR_SIZE: u32 = 32;
+/// Xbox console DSV descriptor increment size (32 bytes).
+pub const XBOX_DSV_DESCRIPTOR_SIZE: u32 = 32;
 
 /// 16-byte COM / Direct3D interface GUID in binary little-endian memory order.
 #[repr(C)]

@@ -105,7 +105,9 @@ pub(crate) fn execute_native_pe(
     let backends = interactive.attach_to_hle_host(&host_state);
     let _hle_guard = host_state.activate();
 
-    let resolver = LinuxHleResolver::new().with_unresolved_policy(params.unresolved_imports);
+    let resolver = LinuxHleResolver::new()
+        .with_unresolved_policy(params.unresolved_imports)
+        .with_api_tracing(true);
     let map_opts = MapOptions {
         unresolved_import_policy: params.unresolved_imports,
         ..MapOptions::default()
@@ -210,6 +212,17 @@ pub(crate) fn execute_native_pe(
     host_state.attach_address_space(Arc::clone(vk_host.address_space()));
     // Register main EXE + all sidecar DLLs (TLS templates, `.pdata`, exports, module handles).
     host_state.register_image_set(&image_set);
+    // Install RAII POSIX signal -> Win64 VEH/SEH guest trap bridge (drains in-flight handlers
+    // cleanly on drop before `host_state` or `vk_host` tear down).
+    let _trap_guard = host_state
+        .install_guest_trap_bridge()
+        .map_err(|e| format!("failed to install guest trap bridge: {e}"))?;
+    // Enable 32-byte Xbox console-extended `CreateDescriptorHeap` tail support for live guest PEs.
+    vk_host
+        .device_x()
+        .inner
+        .state
+        .set_console_extended_descriptor_heap(true);
     let _d3d12_guard = vk_host.activate_d3d12_device();
 
     // Create pinned guest thread context with multi-DLL static TLS, real OS stack bounds,

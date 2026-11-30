@@ -7,6 +7,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod abi;
+pub mod api_trace;
 #[forbid(unsafe_code)]
 pub mod bcpack;
 #[forbid(unsafe_code)]
@@ -30,6 +31,8 @@ pub mod resolver;
 mod seh_abi;
 pub mod seh_unwind;
 pub mod threads;
+pub mod trap_bridge;
+mod trap_state;
 pub mod vfs;
 pub mod win32_com_misc;
 pub mod win32_core_fs;
@@ -68,7 +71,9 @@ pub mod xaudio2_abi;
 pub mod xaudio2_codecs;
 mod xbox_shims_dispatch;
 pub mod xgameruntime;
+pub mod xgameruntime_api;
 pub mod xmem;
+mod xmem_vmem;
 mod xtaskqueue;
 #[forbid(unsafe_code)]
 pub mod zlib_inflate;
@@ -90,6 +95,11 @@ pub use abi::{
     TLS_OUT_OF_INDEXES, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     hle_ffi_guard,
 };
+pub use api_trace::{
+    HLE_TRACE_RING_LEN, HleTraceEntry, clear_hle_trace_ring, live_api_trace_enabled,
+    record_hle_call, refresh_live_api_trace_from_env, set_live_api_trace_enabled,
+    snapshot_recent_hle_calls,
+};
 pub use d3d12_bridge::{
     D3D12XBOX_CHECKED_VERSION, D3D12XboxCreateDevice, IID_ID3D12_DEVICE, IID_IUNKNOWN, S_OK,
     d3d12_xbox_create_device, d3d12_xbox_create_device_addr,
@@ -98,6 +108,7 @@ pub use gameinput_evdev::{EvdevGamepadManager, EvdevInputEvent};
 pub use host_state::{ActiveHleGuard, HleHostState, normalize_dll_name};
 pub use pipewire_audio::{AudioRingBuffer, PipeWireAudioSink, PipeWireSinkMode};
 pub use resolver::LinuxHleResolver;
+pub use trap_bridge::{GuestTrapBridgeGuard, TrapBridgeStats};
 pub use vfs::SandboxedVfs;
 pub use wayland_pipewire::{
     PipeWireAudioAdapter, PipeWireBackendKind, WaylandRuntimeProbe, WaylandSurfaceAdapter,

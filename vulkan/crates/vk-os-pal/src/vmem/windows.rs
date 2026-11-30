@@ -295,6 +295,16 @@ impl HostVirtualMemory {
     pub const fn new() -> Self {
         Self
     }
+
+    /// Reserves a virtual placeholder (delegates to 64 KiB placeholder reservation on Windows).
+    pub fn reserve_placeholder_aligned(
+        &self,
+        hint_va: Option<usize>,
+        byte_len: usize,
+        _align: usize,
+    ) -> Result<PlaceholderHandle, PalError> {
+        self.reserve_placeholder(hint_va, byte_len)
+    }
 }
 
 impl VirtualMemoryPal for HostVirtualMemory {

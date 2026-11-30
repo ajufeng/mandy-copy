@@ -10,7 +10,7 @@ use std::thread;
 
 use vk_linux_hle::{
     DELETE, ERROR_ACCESS_DENIED, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, FALSE, FILE_WRITE_DATA, GENERIC_ALL,
+    ERROR_NOT_ENOUGH_MEMORY, FALSE, FILE_WRITE_DATA, GENERIC_ALL,
     GENERIC_READ, HleHostState, INVALID_HANDLE_VALUE, LinuxHleResolver, MAXIMUM_ALLOWED,
     MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MemoryBasicInformation, OPEN_EXISTING,
     PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, SandboxedVfs,
@@ -285,29 +285,51 @@ fn adversarial_vfs_access_flags_readfile_and_xmem_atomicity() {
         assert_eq!(kernelbase::GetLastError(), ERROR_ACCESS_DENIED);
     }
 
-    // ReadFile rejects non-null overlapped & misaligned bytes_read WITHOUT advancing cursor.
+    // ReadFile rejects misaligned overlapped & misaligned bytes_read WITHOUT advancing cursor,
+    // and supports valid positioned OVERLAPPED reads without perturbing the sequential cursor.
     // SAFETY: Valid read-only open.
     let fh = unsafe {
         kernelbase::CreateFileW(ok_w.as_ptr(), GENERIC_READ, 0, ptr::null(), OPEN_EXISTING, 0, 0)
     };
     assert_ne!(fh, INVALID_HANDLE_VALUE);
-    let mut dummy_ov = 0u64;
+    let mut ov_misalign = [0u8; 40];
     let mut dst = [0u8; 4];
     let mut read_n = 0u32;
     assert_eq!(
-        // SAFETY: Non-null `lp_overlapped` must fail with ERROR_NOT_SUPPORTED.
+        // SAFETY: Misaligned `lp_overlapped` must fail with ERROR_INVALID_PARAMETER.
         unsafe {
             kernelbase::ReadFile(
                 fh,
                 dst.as_mut_ptr(),
                 4,
                 &mut read_n,
-                (&mut dummy_ov as *mut u64).cast::<c_void>(),
+                ov_misalign.as_mut_ptr().wrapping_add(1).cast::<c_void>(),
             )
         },
         FALSE
     );
-    assert_eq!(kernelbase::GetLastError(), ERROR_NOT_SUPPORTED);
+    assert_eq!(kernelbase::GetLastError(), ERROR_INVALID_PARAMETER);
+
+    let mut ov = kernelbase::Overlapped {
+        offset: 2,
+        ..kernelbase::Overlapped::default()
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned `Overlapped` reading at offset 2 without advancing sequential cursor.
+        unsafe {
+            kernelbase::ReadFile(
+                fh,
+                dst.as_mut_ptr(),
+                4,
+                &mut read_n,
+                (&mut ov as *mut kernelbase::Overlapped).cast::<c_void>(),
+            )
+        },
+        TRUE
+    );
+    assert_eq!(read_n, 4);
+    assert_eq!(ov.internal_high, 4);
+    assert_eq!(&dst, b"2345");
 
     // Misaligned `lp_number_of_bytes_read` must fail BEFORE advancing cursor.
     let mut unaligned_buf = [0u8; 8];

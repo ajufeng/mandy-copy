@@ -5,14 +5,17 @@
 
 use std::ffi::c_void;
 use std::io::Read;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+use std::mem::size_of;
 use std::ptr;
 use std::sync::Arc;
 
 use crate::abi::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_PROC_NOT_FOUND, ERROR_SUCCESS, FALSE,
-    INVALID_HANDLE_VALUE, OPEN_EXISTING, READ_ONLY_ACCESS_MASK, TLS_OUT_OF_INDEXES, TRUE,
-    checked_mut, checked_slice_mut, checked_write, hle_ffi_guard, read_ascii_z, read_utf16_z,
+    ERROR_NOT_ENOUGH_MEMORY, ERROR_PROC_NOT_FOUND, ERROR_SUCCESS, FALSE, INVALID_HANDLE_VALUE,
+    OPEN_EXISTING, READ_ONLY_ACCESS_MASK, TLS_OUT_OF_INDEXES, TRUE, checked_mut,
+    checked_slice_mut, checked_write, hle_ffi_guard, read_ascii_z, read_utf16_z,
 };
 use crate::host_state::{HandleEntry, current_tid_u32, with_active_host};
 
@@ -321,14 +324,32 @@ pub unsafe extern "win64" fn CreateFileW(
     })
 }
 
+/// Win64 `OVERLAPPED` structure (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Overlapped {
+    pub internal: usize,
+    pub internal_high: usize,
+    pub offset: u32,
+    pub offset_high: u32,
+    pub h_event: usize,
+}
+
+const _: () = {
+    assert!(size_of::<Overlapped>() == 32);
+};
+
 /// `kernelbase!ReadFile` (`extern "win64"`).
 ///
-/// Rejects non-null `lp_overlapped` (`ERROR_NOT_SUPPORTED`) and validates `lp_number_of_bytes_read`
-/// alignment before advancing the file cursor.
+/// Supports both sequential reads (`lp_overlapped == NULL`) and positioned synchronous-completion
+/// `OVERLAPPED` reads (`lp_overlapped != NULL`, reading at `Offset | (OffsetHigh << 32)` without
+/// perturbing the handle's sequential cursor, updating `Internal`/`InternalHigh`, and signaling
+/// `hEvent` when provided).
 ///
 /// # Safety
 /// `lp_buffer` must point to `n_number_of_bytes_to_read` writable bytes; `lp_number_of_bytes_read`
-/// may be null or a valid 4-byte aligned writable `*mut u32`.
+/// may be null or a valid 4-byte aligned writable `*mut u32`; `lp_overlapped` may be null or an
+/// 8-byte aligned writable `*mut Overlapped`.
 pub unsafe extern "win64" fn ReadFile(
     h_file: usize,
     lp_buffer: *mut u8,
@@ -338,11 +359,12 @@ pub unsafe extern "win64" fn ReadFile(
 ) -> i32 {
     hle_ffi_guard(FALSE, || {
         with_active_host(FALSE, |host| {
-            if !lp_overlapped.is_null() {
-                host.set_last_error(ERROR_NOT_SUPPORTED);
+            if !lp_number_of_bytes_read.is_null() && !lp_number_of_bytes_read.is_aligned() {
+                host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            if !lp_number_of_bytes_read.is_null() && !lp_number_of_bytes_read.is_aligned() {
+            let ov_ptr = lp_overlapped.cast::<Overlapped>();
+            if !ov_ptr.is_null() && !ov_ptr.is_aligned() {
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
@@ -357,20 +379,152 @@ pub unsafe extern "win64" fn ReadFile(
                 host.set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             };
-            let mut file = file_arc.lock();
-            match file.read(dst) {
-                Ok(n) => {
-                    // SAFETY: Verified null or 4-byte aligned up front.
-                    unsafe { checked_write(lp_number_of_bytes_read, n as u32) };
-                    TRUE
+
+            if !ov_ptr.is_null() {
+                // SAFETY: Validated non-null and 8-byte aligned above.
+                let ov = unsafe { &mut *ov_ptr };
+                let file_offset = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+                if file_offset.checked_add(dst.len() as u64).is_none() {
+                    host.set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
                 }
-                Err(_) => {
-                    host.set_last_error(ERROR_ACCESS_DENIED);
-                    FALSE
+                let mut total = 0usize;
+                let read_res: std::io::Result<()> = {
+                    #[cfg(unix)]
+                    let file = file_arc.lock();
+                    #[cfg(not(unix))]
+                    let mut file = file_arc.lock();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileExt;
+                        let mut res = Ok(());
+                        while total < dst.len() {
+                            let Some(cur_offset) = file_offset.checked_add(total as u64) else {
+                                res = Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                                break;
+                            };
+                            match file.read_at(&mut dst[total..], cur_offset) {
+                                Ok(0) => break,
+                                Ok(n) => total += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        res
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let saved = file.stream_position().ok();
+                        let mut res = file.seek(SeekFrom::Start(file_offset)).map(|_| ());
+                        if res.is_ok() {
+                            while total < dst.len() {
+                                match file.read(&mut dst[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => total += n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(pos) = saved {
+                            let _ = file.seek(SeekFrom::Start(pos));
+                        }
+                        res
+                    }
+                };
+                match read_res {
+                    Ok(()) => {
+                        ov.internal = 0; // STATUS_SUCCESS
+                        ov.internal_high = total;
+                        if ov.h_event != 0 {
+                            let ev_handle = ov.h_event & !1usize;
+                            if let Some(ev) = host.handles.lock().get_event(ev_handle) {
+                                let _ = ev.set_event();
+                            }
+                        }
+                        // SAFETY: Verified null or 4-byte aligned up front.
+                        unsafe { checked_write(lp_number_of_bytes_read, total as u32) };
+                        host.set_last_error(ERROR_SUCCESS);
+                        return TRUE;
+                    }
+                    Err(_) => {
+                        host.set_last_error(ERROR_ACCESS_DENIED);
+                        return FALSE;
+                    }
                 }
             }
+
+            let mut file = file_arc.lock();
+            let mut total = 0usize;
+            while total < dst.len() {
+                match file.read(&mut dst[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        host.set_last_error(ERROR_ACCESS_DENIED);
+                        return FALSE;
+                    }
+                }
+            }
+            // SAFETY: Verified null or 4-byte aligned up front.
+            unsafe { checked_write(lp_number_of_bytes_read, total as u32) };
+            TRUE
         })
     })
+}
+
+/// `kernelbase!GetOverlappedResult` (`extern "win64"`): reads `Overlapped.internal_high` since
+/// all HLE overlapped I/O completes synchronously.
+///
+/// # Safety
+/// `lp_overlapped` must be a valid aligned `*const Overlapped`; `lp_number_of_bytes_transferred`
+/// must be a valid aligned writable `*mut u32`.
+pub unsafe extern "win64" fn GetOverlappedResult(
+    _h_file: usize,
+    lp_overlapped: *const c_void,
+    lp_number_of_bytes_transferred: *mut u32,
+    _b_wait: i32,
+) -> i32 {
+    hle_ffi_guard(FALSE, || {
+        let ov_ptr = lp_overlapped.cast::<Overlapped>();
+        if ov_ptr.is_null()
+            || !ov_ptr.is_aligned()
+            || lp_number_of_bytes_transferred.is_null()
+            || !lp_number_of_bytes_transferred.is_aligned()
+        {
+            with_active_host((), |h| h.set_last_error(ERROR_INVALID_PARAMETER));
+            return FALSE;
+        }
+        // SAFETY: Validated non-null and 8-byte aligned above.
+        let bytes = unsafe { (*ov_ptr).internal_high }.min(u32::MAX as usize) as u32;
+        // SAFETY: Validated non-null and 4-byte aligned above.
+        unsafe { checked_write(lp_number_of_bytes_transferred, bytes) };
+        TRUE
+    })
+}
+
+/// `kernelbase!GetOverlappedResultEx` (`extern "win64"`).
+///
+/// # Safety
+/// Same as [`GetOverlappedResult`].
+pub unsafe extern "win64" fn GetOverlappedResultEx(
+    h_file: usize,
+    lp_overlapped: *const c_void,
+    lp_number_of_bytes_transferred: *mut u32,
+    _dw_milliseconds: u32,
+    b_alertable: i32,
+) -> i32 {
+    // SAFETY: Delegates directly to `GetOverlappedResult`.
+    unsafe { GetOverlappedResult(h_file, lp_overlapped, lp_number_of_bytes_transferred, b_alertable) }
 }
 
 /// `kernelbase!GetFileSizeEx` (`extern "win64"`).

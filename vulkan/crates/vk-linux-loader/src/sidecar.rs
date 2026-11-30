@@ -293,6 +293,7 @@ struct PendingModule {
     normalized_name: String,
     is_main: bool,
     has_tls: bool,
+    tls_index: u32,
     staged: StagedPeModule,
 }
 
@@ -388,8 +389,13 @@ pub(crate) fn load_executable_with_sidecars_impl(
     // 2. Topological dependency order (dependencies before dependents; cycles broken cleanly).
     let topo_order = compute_topological_order(&main_direct_sidecars, &discovered);
 
-    // 3. Phase 1: Stage all sidecars in dependency order + main EXE (allocating sequential TLS slots).
-    let mut next_tls_index = 0u32;
+    // 3. Phase 1: Stage all sidecars in dependency order + main EXE.
+    //    Windows `ntdll!LdrpInitializeProcess` ALWAYS assigns static TLS slot 0 (`gs:[0x58][0]`)
+    //    to the main executable so MSVC `/GA` binaries work alongside sidecar DLLs that have
+    //    their own `.tls` sections (assigned slots 1, 2, ...).
+    let main_has_tls = exe_pe.tls.is_some();
+    let main_tls_index = 0u32;
+    let mut next_tls_index = if main_has_tls { 1u32 } else { 0u32 };
     let mut pending: Vec<PendingModule> = Vec::with_capacity(topo_order.len() + 1);
 
     for norm in topo_order {
@@ -409,13 +415,12 @@ pub(crate) fn load_executable_with_sidecars_impl(
                 normalized_name: dll.normalized_name,
                 is_main: false,
                 has_tls,
+                tls_index,
                 staged,
             });
         }
     }
 
-    let main_has_tls = exe_pe.tls.is_some();
-    let main_tls_index = if main_has_tls { next_tls_index } else { 0 };
     let main_staged = StagedPeModule::stage_parsed(&exe_bytes, exe_pe, opts, main_tls_index)?;
     pending.push(PendingModule {
         name: exe_file_name,
@@ -423,8 +428,10 @@ pub(crate) fn load_executable_with_sidecars_impl(
         normalized_name: exe_norm,
         is_main: true,
         has_tls: main_has_tls,
+        tls_index: main_tls_index,
         staged: main_staged,
     });
+    let total_tls_slots = next_tls_index as usize;
 
     // 4. Phase 2a: Pre-snapshot immutable export tables across ALL staged modules (including
     //    each module itself) so circular forwarders (`A -> B!Fwd -> A!Sym`) and self-imports
@@ -457,13 +464,13 @@ pub(crate) fn load_executable_with_sidecars_impl(
 
     // 5. Phase 2b: Apply strict W^X `mprotect` on every staged module and assemble `PeImageSet`.
     let module_table = Arc::new(LoadedModuleTable::new());
-    let mut tls_templates = Vec::new();
+    let mut tls_templates = vec![crate::teb::StaticTlsTemplate::default(); total_tls_slots];
     let mut entries = Vec::with_capacity(pending.len());
 
     for item in pending {
         let mapped = Arc::new(item.staged.finalize_wx()?);
         if item.has_tls {
-            tls_templates.push(mapped.tls_template_spec());
+            tls_templates[item.tls_index as usize] = mapped.tls_template_spec();
         }
         module_table.register_named(&item.name, Arc::clone(&mapped));
         entries.push(LoadedEntry {

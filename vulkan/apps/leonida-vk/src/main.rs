@@ -10,6 +10,7 @@
 mod cli;
 mod diag_support;
 mod interactive;
+mod log_subscriber;
 mod native_exec;
 mod runner;
 
@@ -51,6 +52,7 @@ struct SelfTestCliReport {
 }
 
 fn main() -> ExitCode {
+    log_subscriber::init_stderr_tracing();
     match run_cli() {
         Ok(code) => code,
         Err(msg) => {

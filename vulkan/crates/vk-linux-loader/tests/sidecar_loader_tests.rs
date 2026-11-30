@@ -573,3 +573,55 @@ fn rejects_path_traversal_in_pe_import_dll_name() {
 
     let _ = fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn sidecar_tls_reserves_slot_zero_for_main_executable_with_tls() {
+    let root = unique_temp_dir("leonida_sidecar_tls0");
+    fs::create_dir_all(&root).expect("create temp root");
+
+    // Sidecar DLL with its own `.tls` template and an exported function.
+    let mut dll_b = SyntheticPeBuilder::new();
+    dll_b.set_tls(&[0xAA, 0xBB, 0xCC, 0xDD], &[]);
+    let dll_plan = dll_b.plan_layout();
+    dll_b.set_text(vec![0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3], 0);
+    dll_b.add_export("SidecarFn", dll_plan.text_rva);
+    let dll_built = dll_b.build();
+    assert_ne!(dll_built.tls_index_rva, 0, "sidecar DLL must have _tls_index");
+    fs::write(root.join("tls_sidecar.dll"), &dll_built.bytes).expect("write tls_sidecar.dll");
+
+    // Main executable ALSO has `.tls` and imports from `tls_sidecar.dll`.
+    let mut exe_b = SyntheticPeBuilder::new();
+    exe_b.set_tls(&[0x11, 0x22, 0x33, 0x44], &[]);
+    exe_b.add_import("tls_sidecar.dll", "SidecarFn");
+    exe_b.set_text(vec![0x31, 0xC0, 0xC3], 0);
+    let exe_built = exe_b.build();
+    assert_ne!(exe_built.tls_index_rva, 0, "main EXE must have _tls_index");
+    let exe_path = root.join("tls_main.exe");
+    fs::write(&exe_path, &exe_built.bytes).expect("write tls_main.exe");
+
+    let set = PeImageSet::load_executable_with_sidecars(&exe_path, &[], &TestHleResolver)
+        .expect("load main + tls sidecar");
+
+    // Main executable MUST own static TLS slot 0 (MSVC `/GA`), sidecar gets slot 1.
+    let main_base = set.resolve_module_handle("").expect("main handle");
+    let main_idx_ptr = (main_base + exe_built.tls_index_rva as usize) as *const u32;
+    // SAFETY: `tls_index_rva` lies inside the mapped `.data` section of the main module.
+    let main_tls_index = unsafe { std::ptr::read_unaligned(main_idx_ptr) };
+    assert_eq!(main_tls_index, 0, "main executable must own static TLS slot 0");
+
+    let sc_base = set
+        .resolve_module_handle("tls_sidecar.dll")
+        .expect("sidecar handle");
+    let sc_idx_ptr = (sc_base + dll_built.tls_index_rva as usize) as *const u32;
+    // SAFETY: `tls_index_rva` lies inside the mapped `.data` section of the sidecar DLL.
+    let sc_tls_index = unsafe { std::ptr::read_unaligned(sc_idx_ptr) };
+    assert_eq!(sc_tls_index, 1, "sidecar DLL must receive static TLS slot 1");
+
+    // Also verify `tls_templates()` has main EXE in slot 0 and sidecar in slot 1.
+    let tpls = set.tls_templates();
+    assert_eq!(tpls.len(), 2);
+    assert_eq!(tpls[0].raw_data, [0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(tpls[1].raw_data, [0xAA, 0xBB, 0xCC, 0xDD]);
+    drop(set);
+    let _ = fs::remove_dir_all(&root);
+}

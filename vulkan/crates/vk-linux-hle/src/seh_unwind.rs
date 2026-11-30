@@ -8,7 +8,6 @@
 
 #![allow(non_snake_case)]
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -17,6 +16,7 @@ use vk_linux_loader::RuntimeFunction;
 use crate::abi::{checked_mut, checked_ref, checked_slice, checked_write, hle_ffi_guard};
 use crate::host_state::with_active_host;
 use crate::ntdll::RtlLookupFunctionEntry;
+use crate::seh_abi::{SehDepthGuard, check_rva_range, read_stack_u64, unwind_code_slots};
 pub use crate::seh_abi::{
     CONTEXT_AMD64_FULL, Context, DISPOSITION_COLLIDED_UNWIND, DISPOSITION_CONTINUE_EXECUTION,
     DISPOSITION_CONTINUE_SEARCH, DISPOSITION_NESTED_EXCEPTION, DispatcherContext,
@@ -32,33 +32,6 @@ use crate::threads::enter_host_frame;
 
 const MAX_CHAIN_DEPTH: usize = 32;
 const MAX_UNWIND_FRAMES: usize = 256;
-const MAX_SEH_RECURSION: u32 = 32;
-
-thread_local! {
-    static SEH_RECURSION_DEPTH: Cell<u32> = const { Cell::new(0) };
-}
-
-struct SehDepthGuard;
-
-impl SehDepthGuard {
-    fn try_enter() -> Option<Self> {
-        SEH_RECURSION_DEPTH.with(|d| {
-            let cur = d.get();
-            if cur >= MAX_SEH_RECURSION {
-                None
-            } else {
-                d.set(cur + 1);
-                Some(Self)
-            }
-        })
-    }
-}
-
-impl Drop for SehDepthGuard {
-    fn drop(&mut self) {
-        SEH_RECURSION_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
 
 /// `kernelbase!AddVectoredExceptionHandler` / `ntdll!RtlAddVectoredExceptionHandler` (`extern "win64"`).
 pub extern "win64" fn AddVectoredExceptionHandler(
@@ -70,7 +43,10 @@ pub extern "win64" fn AddVectoredExceptionHandler(
             return ptr::null_mut();
         }
         with_active_host(ptr::null_mut(), |host| {
-            let h = host.veh.lock().add(first != 0, handler as usize);
+            let mut veh = host.veh.lock();
+            let h = veh.add(first != 0, handler as usize);
+            let snap = veh.snapshot();
+            host.trap_state.publish_veh_locked(&snap);
             h as *mut c_void
         })
     })
@@ -83,7 +59,13 @@ pub extern "win64" fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32
             return 0;
         }
         with_active_host(0, |host| {
-            u32::from(host.veh.lock().remove(handle as usize))
+            let mut veh = host.veh.lock();
+            let removed = veh.remove(handle as usize);
+            if removed {
+                let snap = veh.snapshot();
+                host.trap_state.publish_veh_locked(&snap);
+            }
+            u32::from(removed)
         })
     })
 }
@@ -191,41 +173,6 @@ fn lookup_module_mapped_len(image_base: u64) -> Option<usize> {
     })
 }
 
-fn check_rva_range(mapped_len: Option<usize>, rva: u64, bytes: usize) -> bool {
-    let Some(end) = rva.checked_add(bytes as u64) else {
-        return false;
-    };
-    match mapped_len {
-        Some(len) => end <= len as u64,
-        None => true,
-    }
-}
-
-fn unwind_code_slots(op: u8, op_info: usize) -> usize {
-    match op {
-        UWOP_PUSH_NONVOL | UWOP_ALLOC_SMALL | UWOP_SET_FPREG | UWOP_EPILOG
-        | UWOP_PUSH_MACHFRAME => 1,
-        UWOP_ALLOC_LARGE => if op_info == 0 { 2 } else { 3 },
-        UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 | UWOP_SPARE_CODE => 2,
-        UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => 3,
-        _ => 1,
-    }
-}
-
-/// Reads an 8-byte value from guest stack address `addr` (returns `None` on null/overflow).
-///
-/// # Safety
-/// When non-zero, `addr` must point to 8 readable stack bytes.
-#[inline]
-unsafe fn read_stack_u64(addr: u64) -> Option<u64> {
-    if addr == 0 {
-        return None;
-    }
-    let ptr = addr as *const u64;
-    // SAFETY: Caller guarantees guest stack pointer is readable.
-    Some(unsafe { ptr.read_unaligned() })
-}
-
 /// Decodes and applies one PE32+ x64 `UNWIND_INFO` record (following `UNW_FLAG_CHAININFO` up to
 /// `MAX_CHAIN_DEPTH`) to `ctx`, returning `(establisher_frame, language_handler, handler_data)`.
 ///
@@ -236,11 +183,40 @@ unsafe fn apply_unwind_info(
     handler_type: u32,
     image_base: u64,
     control_pc: u64,
+    func: RuntimeFunction,
+    ctx: &mut Context,
+    ctx_ptrs: Option<&mut KNonvolatileContextPointers>,
+) -> (u64, *const c_void, *mut c_void) {
+    let mapped_len = lookup_module_mapped_len(image_base);
+    // SAFETY: Forwarded with caller's invariants and resolved `mapped_len`.
+    unsafe {
+        apply_unwind_info_with_len(
+            handler_type,
+            image_base,
+            mapped_len,
+            control_pc,
+            func,
+            ctx,
+            ctx_ptrs,
+        )
+    }
+}
+
+/// Lock-free / async-signal-safe core of [`apply_unwind_info`] accepting a pre-resolved
+/// `mapped_len` so signal-handler SEH walking never acquires any mutex.
+///
+/// # Safety
+/// `image_base + unwind_info_rva` and the unwound stack addresses inside `ctx.rsp()` must be
+/// valid readable guest memory.
+pub(crate) unsafe fn apply_unwind_info_with_len(
+    handler_type: u32,
+    image_base: u64,
+    mapped_len: Option<usize>,
+    control_pc: u64,
     mut func: RuntimeFunction,
     ctx: &mut Context,
     mut ctx_ptrs: Option<&mut KNonvolatileContextPointers>,
 ) -> (u64, *const c_void, *mut c_void) {
-    let mapped_len = lookup_module_mapped_len(image_base);
     let mut establisher_frame = ctx.rsp();
     let mut establisher_computed = false;
     let mut mach_frame_applied = false;
@@ -723,33 +699,47 @@ pub unsafe extern "win64" fn RtlUnwindEx(
         };
 
         let _host_frame = enter_host_frame();
+        let active_trap_state = crate::trap_bridge::active_trap_state();
         for _ in 0..MAX_UNWIND_FRAMES {
             let control_pc = ctx.rip;
             let prev_rsp = ctx.rsp();
             if control_pc == 0 {
                 break;
             }
-            let mut image_base = 0u64;
-            // SAFETY: `image_base` is a valid aligned local.
-            let rf = unsafe { RtlLookupFunctionEntry(control_pc, &mut image_base, history_table) };
-            if rf.is_null() {
-                break;
-            }
-            let mut h_data = ptr::null_mut();
-            let mut est_frame = 0u64;
             let mut next_ctx = *ctx;
-            // SAFETY: `rf` and `next_ctx` are valid for unwinding.
-            let lang = unsafe {
-                RtlVirtualUnwind(
-                    u32::from(UNW_FLAG_UHANDLER),
-                    image_base,
-                    control_pc,
-                    rf,
-                    &mut next_ctx,
-                    &mut h_data,
-                    &mut est_frame,
-                    ptr::null_mut(),
-                )
+            let (image_base, rf, lang, h_data, est_frame) = if let Some(ts_ptr) = active_trap_state
+            {
+                // SAFETY: `ts_ptr` is live for the enclosing hardware-trap callback frame; zero
+                // locks are acquired inside the signal handler.
+                let Some((base, rf_ptr, lang, h_data, est_frame)) =
+                    (unsafe { crate::trap_bridge::unwind_step_signal_safe(ts_ptr, control_pc, &mut next_ctx) })
+                else {
+                    break;
+                };
+                (base, rf_ptr, lang, h_data, est_frame)
+            } else {
+                let mut image_base = 0u64;
+                // SAFETY: `image_base` is a valid aligned local.
+                let rf = unsafe { RtlLookupFunctionEntry(control_pc, &mut image_base, history_table) };
+                if rf.is_null() {
+                    break;
+                }
+                let mut h_data = ptr::null_mut();
+                let mut est_frame = 0u64;
+                // SAFETY: `rf` and `next_ctx` are valid for unwinding.
+                let lang = unsafe {
+                    RtlVirtualUnwind(
+                        u32::from(UNW_FLAG_UHANDLER),
+                        image_base,
+                        control_pc,
+                        rf,
+                        &mut next_ctx,
+                        &mut h_data,
+                        &mut est_frame,
+                        ptr::null_mut(),
+                    )
+                };
+                (image_base, rf, lang, h_data, est_frame)
             };
             let reached_target = target_frame_u64 != 0 && est_frame == target_frame_u64;
             if reached_target {
@@ -793,5 +783,6 @@ pub unsafe extern "win64" fn RtlUnwindEx(
         if target_ip_u64 != 0 {
             ctx.rip = target_ip_u64;
         }
+        crate::trap_bridge::notify_trap_unwind(ctx);
     });
 }

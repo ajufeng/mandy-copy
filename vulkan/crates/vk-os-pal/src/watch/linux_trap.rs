@@ -311,7 +311,8 @@ unsafe extern "C" fn guest_trap_trampoline(
         }
     }
 
-    // No callable previous handler: restore clean `SIG_DFL` and re-raise if non-hardware signal.
+    // No callable previous handler: restore clean `SIG_DFL` and re-raise for non-hardware signals
+    // or hardware traps (`SIGTRAP` / `int3`) whose `RIP` already advanced past the trap opcode.
     // SAFETY: `restore_signal_default` uses a zeroed `sigaction` with `SIG_DFL`.
     unsafe {
         restore_signal_default(sig);
@@ -319,7 +320,7 @@ unsafe extern "C" fn guest_trap_trampoline(
     in_flight.leave_now();
     errno_guard.restore_now();
 
-    if si_code <= 0 {
+    if si_code <= 0 || sig == libc::SIGTRAP {
         // SAFETY: `raise(sig)` is POSIX async-signal-safe.
         unsafe {
             let _ = libc::raise(sig);

@@ -270,6 +270,21 @@ impl LoadedModuleTable {
             .collect()
     }
 
+    /// Returns a snapshot of all currently registered `(name, module)` pairs.
+    pub fn snapshot_named_modules(&self) -> Vec<(String, Arc<MappedPeModule>)> {
+        self.modules
+            .read()
+            .iter()
+            .map(|e| {
+                let name = e
+                    .normalized_name
+                    .clone()
+                    .unwrap_or_else(|| format!("mod_{:#x}", e.module.mapped_base()));
+                (name, Arc::clone(&e.module))
+            })
+            .collect()
+    }
+
     /// Looks up the owning module base and [`RuntimeFunction`] covering absolute guest `rip`.
     pub fn lookup_runtime_function(&self, rip: usize) -> Option<(usize, RuntimeFunction)> {
         let guard = self.modules.read();

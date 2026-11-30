@@ -172,7 +172,7 @@ pub struct HostFrameGuard {
 /// `XTaskQueue` dispatch, `IXAudio2VoiceCallback`, or SEH/VEH handlers).
 #[inline]
 pub fn enter_host_frame() -> HostFrameGuard {
-    HOST_FRAME_DEPTH.set(HOST_FRAME_DEPTH.get().saturating_add(1));
+    let _ = HOST_FRAME_DEPTH.try_with(|c| c.set(c.get().saturating_add(1)));
     HostFrameGuard {
         _not_send: PhantomData,
     }
@@ -181,14 +181,14 @@ pub fn enter_host_frame() -> HostFrameGuard {
 impl Drop for HostFrameGuard {
     #[inline]
     fn drop(&mut self) {
-        HOST_FRAME_DEPTH.set(HOST_FRAME_DEPTH.get().saturating_sub(1));
+        let _ = HOST_FRAME_DEPTH.try_with(|c| c.set(c.get().saturating_sub(1)));
     }
 }
 
 /// Returns the current re-entrant Rust host-frame nesting depth on the calling thread.
 #[inline]
 pub fn host_frame_depth() -> u32 {
-    HOST_FRAME_DEPTH.get()
+    HOST_FRAME_DEPTH.try_with(Cell::get).unwrap_or(0)
 }
 
 /// Takes and clears any deferred guest [`ExitThread`] exit code recorded while inside a
@@ -401,11 +401,19 @@ fn run_guest_thread(launch: GuestThreadLaunch) {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    let _alt_stack = vk_os_pal::watch::SigAltStackGuard::install(0).ok();
+
     // Activate via `Weak<HleHostState>` so this guest thread NEVER holds a long-lived strong
     // `Arc<HleHostState>` that would prevent `HleHostState::drop` from running on the owner thread.
     let _hle_guard = HleHostState::activate_weak(host_weak);
     let mut ctx =
         GuestThreadContext::new_with_tls_modules(image_base, pid, u64::from(tid), &tls_templates);
+    ctx.set_process_heap(crate::win32_heap::DEFAULT_PROCESS_HEAP_HANDLE as u64);
+    let peb_ldr = with_active_host(0, |h| h.peb_ldr_addr.load(Ordering::Acquire));
+    if peb_ldr != 0 {
+        ctx.set_peb_ldr(peb_ldr);
+    }
 
     // Run `DLL_THREAD_ATTACH` TLS callbacks across all loaded modules before entering the guest
     // start routine (note: `call_tls_callbacks` installs `ScopedGuestGs` internally).
