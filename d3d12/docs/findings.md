@@ -1097,6 +1097,16 @@ the card's own 55 ms.
   the frame's median -0.83 +-0.16 ms (run d69) and -0.94 +-0.52 (d73), the submitting thread -0.49 +-0.12 and
   -0.74 +-0.62, the card's busy time -0.76 +-0.20 and -0.07 +-0.44. The launcher starts six
   (`LEONIDA_THIN_THREADS=6`); four against six is not measured yet.
+- **What a frame rate is measured against: the PC's own load.** After a power cut and restart (2026-11-29,
+  16:55) the same build that stood at 16.2 to 17.3 frames a second at the waterside save (runs d62 to d69, 15:07)
+  stood at 12.8 (d73, 17:06, no change of the layer in between): the process's CPU time 559 ms a frame against
+  420, the fault handler 39 ms against 27 for as many faults. Memory ran at its rated 5,200 MT/s, the processor at
+  4.7 GHz, the card at its usual 165 W in P0; what the restart brought back was the programs that start with
+  Windows: SignalRGB about 0.75 of a core by itself, Wallpaper Engine decoding its video on the card, a Roblox
+  client, BlueStacks' service and others, against a title whose threads already take 9 of the 12 logical cores.
+  Runs compared by turns or alternated within one sitting stay fair; frame rates of different sittings are only
+  compared with the PC's background as it was (`G:\gta6port\tools\run_fps.py` gives a run's frames a second, CPU
+  time and faults over its measured stretch).
 - **Open: the title's stores that change nothing.** The handler of the title's faults is entered 2,400 to 2,950
   times a frame, 26 to 51 ms of the title's threads' time (run d69), and only some 360 of them open a guarded
   block. The rest are single stores done beside the guards (`LEONIDA_STORE_BESIDE`): over that run 3.2 million
@@ -1104,9 +1114,20 @@ the card's own 55 ms.
   2,000 a frame. One place in the title's code made 3.7 million of the left-out ones and changed memory 30 times.
   The loader can rewrite such places at the start so that they read before they write and do not fault when nothing
   would change (`leonida-loader/src/write_sites.rs`, `LEONIDA_WRITE_SITES=<file>`: a run notes the places, the next
-  start rewrites them), but the launcher does not set it. To be measured: a start that notes the places, then
-  starts with them rewritten against starts without, and a check that the notes are only applied to the same
-  executable they were taken from.
+  start rewrites them), but the launcher does not set it. The three busiest places, 7.4 of the 10.8 million, are an
+  `or` of a byte with a constant (a flag set in a loop over objects), the kind it rewrites; the next ones are moves of
+  three or four bytes, too short for the jump. A noted place names the patched image, whose file name carries the
+  hash of the original executable (`PreparedImage::file_name`), so notes are not applied to another one. To be
+  measured: a start that notes the places, then starts with them rewritten against starts without.
+  The title's `memcpy` stores (the C runtime's, some 1.7 million of the run's faulting stores, mostly changing
+  memory) are what `LEONIDA_COPY_BESIDE` takes beside the guards; it was never measured either.
+  Measured (runs d113 to d116, standing at one save, on, off, off, on so that the driver's cache warming between
+  them favours neither): a start with the notes rewrote 11 places; the faults fell from 2,400 to 2,500 a frame to
+  1,400 to 1,470 and the stores left out for changing nothing from 10.8 million a run to 1.0 million, but the
+  handler's time only from 41.5 to 39.5 ms a frame (the faults gone were the cheap ones), and the frame did not
+  change: 12.88 and 12.85 frames a second with it, 12.69 and 12.89 without, over the stretches with no pipeline
+  compiled in the game. The frame waits on the card and the submitting thread, not on these faults. So the
+  launcher leaves `LEONIDA_WRITE_SITES` unset: a rewrite of the title's code at its start for no frame.
 - **Open: the copies behind aliased views could go.** The title reads R32_UINT textures its compute programs write
   through R9G9B9E5 views it places over them, and the host copies the texels into a texture of the view's format
   through a buffer (`texture::alias`; 1.0 ms of a timing run's frame for the 2560x1440 one, about 1.6 ms with the
