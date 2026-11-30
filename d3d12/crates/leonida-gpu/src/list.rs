@@ -1044,6 +1044,14 @@ pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
     upscale_now(this, up)
 }
 
+/// Leonida, diagnostics: an upscale [`upscale`] did not take was passed on to the title's own FidelityFX
+/// (`leonida-hle`'s `ffxDispatch` called the title's), the title saying it renders at `render`; for the information
+/// panel (`crate::host::hud`). Hidden, one load.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn upscale_passed_on(render: [u32; 2]) {
+    crate::host::hud::state::upscaled(crate::host::hud::state::Upscaled::Left, (render[0], render[1]));
+}
+
 /// [`upscale`], recorded now on the host list behind `this`.
 #[cfg(windows)]
 pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
@@ -1052,6 +1060,8 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let t = |a: u64| -> This { a as This };
     let (colour, output) = (t(up.colour), t(up.output));
     let mut done = false;
+    #[cfg(feature = "diagnostics")]
+    let mut by_dlss = false;
     with_state(this, |list, state| {
         let (Some(to), Some(from), Some(host)) = (
             crate::resource::host_resource(output),
@@ -1089,6 +1099,10 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 crate::fg::note_titles(up.depth, up.motion);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            by_dlss = done;
+        }
         if !done {
             done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
             // Frame generation's inputs from a stretched upscale as well (a DLSS one notes them itself): the
@@ -1104,6 +1118,12 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         state.replay(list);
     });
+    // Leonida: the information panel (`crate::host::hud`): which upscale is at work, and the render size of the call.
+    #[cfg(feature = "diagnostics")]
+    if done {
+        use crate::host::hud::state::{Upscaled, upscaled};
+        upscaled(if by_dlss { Upscaled::Dlss } else { Upscaled::Stretch }, (up.render[0], up.render[1]));
+    }
     done
 }
 

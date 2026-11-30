@@ -112,14 +112,14 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
     }
 }
 
-/// The pipeline for one target format.
-struct Pipeline {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    format: DXGI_FORMAT,
+/// The pipeline for one target format (the information panel, `super::hud`, draws with it too).
+pub(super) struct Pipeline {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
+    pub(super) format: DXGI_FORMAT,
 }
 
-fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pipeline> {
+pub(super) fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pipeline> {
     let vs = compile(windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
     let ps = compile(windows::core::s!("ps"), windows::core::s!("ps_5_1"))?;
     // SAFETY: the blobs' own bytes (the root signature is inside them);
@@ -189,7 +189,7 @@ struct Picture {
     turn: usize,
 }
 
-fn upload(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+pub(super) fn upload(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_UPLOAD,
         ..Default::default()
@@ -391,9 +391,9 @@ impl Overlay {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        // Below the numbers panel while that is shown (the menu only).
+        // Below the numbers panel or the information panel while one is shown (the menu only).
         #[cfg(feature = "diagnostics")]
-        let under = if is_menu { super::panel::lines_taken(height) } else { 0 };
+        let under = if is_menu { super::panel::lines_taken(height).max(super::hud::lines_taken(height)) } else { 0 };
         #[cfg(not(feature = "diagnostics"))]
         let under = {
             let _ = is_menu;
@@ -709,13 +709,11 @@ fn provide() {
         #[cfg(feature = "diagnostics")]
         {
             use std::sync::atomic::Ordering::Relaxed;
-            knobs::PANEL.provide(
-                || super::panel::shown().load(Relaxed),
-                |on| {
-                    super::panel::shown().store(on, Relaxed);
-                    Ok(())
-                },
-            );
+            // The numbers panel; in a run that asked for the information panel, its simple mode.
+            knobs::PANEL.provide(super::hud::knob_on, |on| {
+                super::hud::knob_turn(on);
+                Ok(())
+            });
             if crate::capture::folder().is_some() {
                 knobs::RECORD.provide(recording, set_recording);
             }

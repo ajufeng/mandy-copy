@@ -99,6 +99,10 @@ const UPSCALE: u64 = 0x0001_0001;
 type Dispatch = extern "system" fn(*mut *mut c_void, *const Header) -> u32;
 
 extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u32 {
+    // Diagnostics: the render size of an upscale neither DLSS nor the stretch took, told to the information
+    // panel once it is passed on to the title's own `ffxDispatch` (`leonida_gpu::list::upscale_passed_on`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut passed_on = None;
     if let Some(header) = read_header(desc) {
         static SEEN: AtomicU32 = AtomicU32::new(0);
         let first = SEEN.fetch_add(1, Ordering::Relaxed) < 4;
@@ -180,6 +184,10 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                 if leonida_gpu::list::upscale(d.list, &up) {
                     return 0;
                 }
+                #[cfg(feature = "diagnostics")]
+                {
+                    passed_on = Some(d.render);
+                }
             }
             if first {
                 tracing::warn!("upscale dispatch not stretched: left to the title's upscaler");
@@ -203,8 +211,14 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
             });
             ERROR
         }
-        // SAFETY: the title's own `ffxDispatch`, with its own arguments.
-        real => unsafe { std::mem::transmute::<usize, Dispatch>(real)(context, desc) },
+        real => {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if let Some(render) = passed_on {
+                leonida_gpu::list::upscale_passed_on(render);
+            }
+            // SAFETY: the title's own `ffxDispatch`, with its own arguments.
+            unsafe { std::mem::transmute::<usize, Dispatch>(real)(context, desc) }
+        }
     }
 }
 

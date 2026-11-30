@@ -4762,7 +4762,8 @@ impl State {
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if builder && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::drops::count(Kind::Dispatch, Why::BuilderOff);
             #[cfg(feature = "diagnostics")]
@@ -4771,6 +4772,11 @@ impl State {
                 self.list_dropped_roots([x, y, z]);
             }
             return;
+        }
+        // Leonida: the information panel's "RT" (`crate::host::hud`): a stage of the builder goes on; hidden, one load.
+        #[cfg(feature = "diagnostics")]
+        if builder {
+            crate::host::hud::state::builder_ran();
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
@@ -6490,9 +6496,15 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if builder && !crate::pipeline::builder_runs() {
             crate::drops::note(Why::BuilderOff);
             return false;
+        }
+        // Leonida: the information panel's "RT" (`crate::host::hud`): a stage of the builder goes on; hidden, one load.
+        #[cfg(feature = "diagnostics")]
+        if builder {
+            crate::host::hud::state::builder_ran();
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;

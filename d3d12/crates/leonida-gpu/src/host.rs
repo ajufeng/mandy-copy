@@ -5337,6 +5337,9 @@ pub(crate) mod indirects;
 mod font;
 #[cfg(feature = "diagnostics")]
 mod panel;
+// Leonida: the information panel (F3, in a run that asks for it), painted on a thread of its own.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod hud;
 // Frame-time percentiles and what stalls frames, with the frame-rate line.
 mod frametime;
 // Leonida: the F1 settings menu and the frame-rate line, in every build.
@@ -12300,6 +12303,9 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// Leonida: the information panel (`hud`).
+    #[cfg(feature = "diagnostics")]
+    hud: hud::gpu::Draw,
     menu: menu::Menu,
     /// Leonida: the trainer menu (`trainer`).
     trainer: trainer::Overlay,
@@ -13189,6 +13195,9 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, shown, format);
+            // Leonida: hidden, one atomic load; shown, a ready texture in one quad.
+            #[cfg(feature = "diagnostics")]
+            p.hud.draw(self, copy, &back, shown, format, (width, height), p.hwnd.0 as usize);
             p.menu.draw(self, copy, &back, shown, format);
             // Leonida: what the Lua mods draw, then the trainer menu, where the
             // panel and the F1 menu are put (so frame generation sees all alike).
@@ -13246,6 +13255,9 @@ impl Host {
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
             }
+            // Leonida: the information panel's upload copied in this list is free once this submission has finished.
+            #[cfg(feature = "diagnostics")]
+            p.hud.sent(flown);
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             #[cfg(feature = "diagnostics")]
@@ -13364,6 +13376,8 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                #[cfg(feature = "diagnostics")]
+                hud: hud::gpu::Draw::new(),
                 menu: menu::Menu::new(),
                 trainer: trainer::Overlay::new(height),
                 lua: trainer::Overlay::idle(),

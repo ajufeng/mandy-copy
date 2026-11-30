@@ -126,9 +126,10 @@ fn fps_line() -> Option<String> {
     if !fps_line_on().load(Ordering::Relaxed) {
         return None;
     }
-    // The stats panel has that corner (diagnostics builds, F3), and so has the trainer menu.
+    // The stats panel or the information panel has that corner while shown (diagnostics builds, F3), and so has
+    // the trainer menu.
     #[cfg(feature = "diagnostics")]
-    if super::panel::shown().load(Ordering::Relaxed) {
+    if super::hud::corner_taken() {
         return None;
     }
     if leonida_menu::work() & leonida_menu::DRAW != 0 {
@@ -377,6 +378,9 @@ impl Menu {
         if var == "LEONIDA_PANEL" {
             #[cfg(feature = "diagnostics")]
             super::panel::shown().store(!value.is_empty(), Ordering::Relaxed);
+            // A run that asked for the information panel hides it: the two never stand in the corner together.
+            #[cfg(feature = "diagnostics")]
+            super::hud::menu_switched();
         }
     }
 
@@ -391,6 +395,10 @@ impl Menu {
             self.values[i] = match item.var {
                 #[cfg(feature = "diagnostics")]
                 "LEONIDA_PANEL" if super::panel::shown().load(Ordering::Relaxed) => "1".to_owned(),
+                // Empty, or the information panel's value the run started with (kept: saved, it is no change).
+                #[cfg(feature = "diagnostics")]
+                "LEONIDA_PANEL" => super::hud::menu_value(),
+                #[cfg(not(feature = "diagnostics"))]
                 "LEONIDA_PANEL" => String::new(),
                 var => get(var),
             };

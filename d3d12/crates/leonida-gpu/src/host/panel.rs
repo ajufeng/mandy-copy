@@ -1,5 +1,7 @@
 //! Diagnostics: the run's numbers on the picture (`LEONIDA_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): white
+//! default; F3 shows and hides it while our window has the focus, or, with
+//! `LEONIDA_PANEL=fps`, `simple` or `cycle`, gives it its turn in the
+//! information panel's cycle, `super::hud`): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
@@ -35,9 +37,11 @@ const RIM: u32 = 3;
 /// at most half a second old.
 const UPLOADS: usize = 4;
 
+/// Shown from the start: the switch is on, and is not one of the
+/// information panel's values (which start that panel instead).
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LEONIDA_PANEL"))
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_PANEL") && !super::hud::active())
 }
 
 /// Whether it is shown now.
@@ -275,7 +279,11 @@ impl Panel {
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
         if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
+            if super::hud::active() {
+                super::hud::cycle();
+            } else {
+                shown().fetch_xor(true, Ordering::Relaxed);
+            }
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
