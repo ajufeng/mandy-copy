@@ -3,7 +3,7 @@
 
 use vk_rdna_decode::{MachineInst, Opcode, Operand};
 use vk_spv_ir::{
-    InstFlags, LoopControl, MemorySemantics, Op, Scope, SelectionControl, ValueId,
+    GlslOp, InstFlags, LoopControl, MemorySemantics, Op, Scope, SelectionControl, ValueId,
 };
 
 use super::LowerCtx;
@@ -350,6 +350,109 @@ fn emit_psb_cas(
     }
 }
 
+/// Emits an IEEE-754 `f32` atomic `fmin`/`fmax` CAS loop on a 4-byte-aligned
+/// `PhysicalStorageBuffer` address using `OpAtomicCompareExchange` + `GLSL.std.450` `NMin`/`NMax`
+/// (zero `ShaderAtomicFloat2EXT` dependency). Unaligned or guarded-out active lanes leave memory
+/// untouched and receive `0` when `glc` sets a destination VGPR.
+fn emit_psb_fminmax(
+    ctx: &mut LowerCtx<'_>,
+    base_addr: ValueId,
+    guard: ValueId,
+    val_u32: ValueId,
+    is_max: bool,
+    dst: Operand,
+) {
+    ctx.uses_psb = true;
+    ctx.has_mem_write = true;
+    ctx.has_coherent_mem_op = true;
+    let u32_ty = ctx.b.ty_u32();
+    let u64_ty = ctx.b.ty_u64();
+    let f32_ty = ctx.b.ty_f32();
+    let bool_ty = ctx.b.ty_bool();
+
+    // Natural 4-byte alignment required on GFX10.3 (`(addr & 3) == 0`).
+    let c3 = ctx.b.const_u64(3);
+    let c0_64 = ctx.b.const_u64(0);
+    let low2 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::BitwiseAnd(base_addr, c3));
+    let aligned = ctx.b.iequal(low2, c0_64);
+    let g_al = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(guard, aligned));
+    let full_guard = combine_addr_guard(ctx, base_addr, Some(g_al)).unwrap_or(g_al);
+
+    let hdr_blk = ctx.b.current_block();
+    let body_blk = ctx.b.create_block(Some("psb_fmm_ok"));
+    let merge_blk = ctx.b.create_block(Some("psb_fmm_end"));
+    ctx.b.set_lane_divergent_guard(body_blk, true);
+    ctx.b.selection_merge(merge_blk, SelectionControl::None);
+    ctx.b.branch_cond(full_guard, body_blk, merge_blk);
+
+    ctx.b.switch_to_block(body_blk);
+    let ptr = psb_elem_ptr(ctx, base_addr);
+    let val_f = ctx.b.bitcast(f32_ty, val_u32);
+    let init = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::AtomicLoad {
+            ptr,
+            scope: Scope::Device,
+            semantics: MemorySemantics::NONE,
+        },
+    );
+    let loop_entry = ctx.b.current_block();
+    let loop_hdr = ctx.b.create_block(Some("fmm_hdr"));
+    let loop_body = ctx.b.create_block(Some("fmm_body"));
+    let loop_cont = ctx.b.create_block(Some("fmm_cont"));
+    let loop_end = ctx.b.create_block(Some("fmm_end"));
+    for blk in [loop_hdr, loop_body, loop_cont, loop_end] {
+        ctx.b.set_lane_divergent_guard(blk, true);
+    }
+    ctx.b.branch(loop_hdr);
+
+    ctx.b.switch_to_block(loop_hdr);
+    let cur_phi = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::Phi(smallvec::SmallVec::new()));
+    ctx.b.loop_merge(loop_end, loop_cont, LoopControl::None);
+    ctx.b.branch(loop_body);
+
+    ctx.b.switch_to_block(loop_body);
+    let cur_f = ctx.b.bitcast(f32_ty, cur_phi);
+    let glsl_op = if is_max { GlslOp::NMax } else { GlslOp::NMin };
+    let next_f = ctx
+        .b
+        .glsl(f32_ty, glsl_op, &[cur_f, val_f], InstFlags::NO_CONTRACTION);
+    let next_u = ctx.b.bitcast(u32_ty, next_f);
+    let got = ctx.b.emit_val(
+        u32_ty,
+        InstFlags::NONE,
+        Op::AtomicCompareExchange {
+            ptr,
+            scope: Scope::Device,
+            equal_sem: MemorySemantics::NONE,
+            unequal_sem: MemorySemantics::NONE,
+            value: next_u,
+            comparator: cur_phi,
+        },
+    );
+    let ok = ctx.b.iequal(got, cur_phi);
+    ctx.b.branch_cond(ok, loop_end, loop_cont);
+
+    ctx.b.switch_to_block(loop_cont);
+    ctx.b.branch(loop_hdr);
+
+    let func_id = ctx.b.current_func();
+    let phi_id = ctx.b.module().func(func_id).block(loop_hdr).insts[0];
+    ctx.b.module_mut().func_mut(func_id).inst_mut(phi_id).op =
+        Op::Phi(smallvec::smallvec![(init, loop_entry), (got, loop_cont)]);
+
+    ctx.b.switch_to_block(loop_end);
+    ctx.b.branch(merge_blk);
+
+    ctx.b.switch_to_block(merge_blk);
+    let zero = ctx.b.const_u32(0);
+    let merged = ctx.b.phi(u32_ty, &[(cur_phi, loop_end), (zero, hdr_blk)]);
+    if !dst.is_none() {
+        ctx.write_op_u32_offset(dst, 0, merged);
+    }
+}
+
 fn emit_psb_bit_atomic_x2(
     ctx: &mut LowerCtx<'_>,
     base_addr: ValueId,
@@ -481,6 +584,17 @@ pub(crate) fn try_lower_flat_global_ext(
             );
             emit_psb_cas(ctx, base_addr, active, swap, cmp, is_f, inst.dst);
         }
+        Opcode::GlobalAtomicFmin
+        | Opcode::GlobalAtomicFmax
+        | Opcode::FlatAtomicFmin
+        | Opcode::FlatAtomicFmax => {
+            let val = ctx.read_op_u32(inst.src[1]);
+            let is_max = matches!(
+                inst.opcode,
+                Opcode::GlobalAtomicFmax | Opcode::FlatAtomicFmax
+            );
+            emit_psb_fminmax(ctx, base_addr, active, val, is_max, inst.dst);
+        }
         Opcode::GlobalAtomicAndX2
         | Opcode::GlobalAtomicOrX2
         | Opcode::GlobalAtomicXorX2
@@ -610,6 +724,28 @@ pub(crate) fn try_lower_buffer_ext(
             let cmp = ctx.read_op_u32_offset(inst.dst2, 1, false);
             let is_f = inst.opcode == Opcode::BufferAtomicFcmpswap;
             emit_psb_cas(ctx, base_addr, ok, swap, cmp, is_f, inst.dst);
+        }
+        Opcode::BufferAtomicFmin | Opcode::BufferAtomicFmax => {
+            // Overflow-proof 4-byte bounds check: `total_bytes64 >= 4 && off64 <= total_bytes64 - 4`.
+            let c4 = ctx.b.const_u64(4);
+            let ge4 = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::UGreaterThanEqual(total_bytes64, c4));
+            let max_off = ctx
+                .b
+                .emit_val(u64_ty, InstFlags::NONE, Op::ISub(total_bytes64, c4));
+            let le_max = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::ULessThanEqual(off64, max_off));
+            let in_b = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(ge4, le_max));
+            let ok = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
+            let val = ctx.read_op_u32(inst.dst2);
+            let is_max = inst.opcode == Opcode::BufferAtomicFmax;
+            emit_psb_fminmax(ctx, base_addr, ok, val, is_max, inst.dst);
         }
         Opcode::BufferAtomicAndX2 | Opcode::BufferAtomicOrX2 | Opcode::BufferAtomicXorX2 => {
             // Overflow-proof bounds check covering both dwords `[off64, off64 + 8)`:

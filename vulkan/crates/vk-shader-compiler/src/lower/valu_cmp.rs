@@ -1,12 +1,14 @@
-//! Vector comparison lowering (`v_cmp_*` and `v_cmpx_*` for f16/f32/f64/i32/u32/i64/u64).
+//! Vector comparison lowering (`v_cmp_*` and `v_cmpx_*` for f16/f32/f64/i16/u16/i32/u32/i64/u64 + `v_cmp_class_*`).
 
-use vk_rdna_decode::{MachineInst, Opcode, ValuMods};
+use vk_rdna_decode::{ExtMod, MachineInst, Opcode, ValuMods};
 use vk_spv_ir::{InstFlags, Op, ValueId};
 
 use super::LowerCtx;
-use super::valu_f16::read_valu_src_f16;
-use super::valu_f64::read_valu_src_f64;
-use super::valu_helpers::{default_vcc_op, read_valu_src_f32, read_valu_src_u32};
+use super::valu_f16::{read_valu_src_f16, read_valu_src_u16};
+use super::valu_f64::{read_valu_src_f64, read_valu_src_f64_bits};
+use super::valu_helpers::{
+    apply_dpp_src0, apply_sdwa_src, default_vcc_op, read_valu_src_f32, read_valu_src_u32,
+};
 use crate::error::CompileError;
 use crate::wave::{LaneMask, WaveOps};
 
@@ -47,10 +49,15 @@ enum CmpKind {
     F16(FloatCmp),
     F32(FloatCmp),
     F64(FloatCmp),
+    I16(IntCmp),
+    U16(IntCmp),
     I32(IntCmp),
     U32(IntCmp),
     I64(IntCmp),
     U64(IntCmp),
+    ClassF16,
+    ClassF32,
+    ClassF64,
 }
 
 fn classify_vcmp(opcode: Opcode) -> Option<(CmpKind, bool)> {
@@ -232,6 +239,42 @@ fn classify_vcmp(opcode: Opcode) -> Option<(CmpKind, bool)> {
         Opcode::VCmpTU64 => (U64(I::T), false),
         Opcode::VCmpxTU64 => (U64(I::T), true),
 
+        // --- I16 ---
+        Opcode::VCmpLtI16 => (I16(I::Lt), false),
+        Opcode::VCmpxLtI16 => (I16(I::Lt), true),
+        Opcode::VCmpEqI16 => (I16(I::Eq), false),
+        Opcode::VCmpxEqI16 => (I16(I::Eq), true),
+        Opcode::VCmpLeI16 => (I16(I::Le), false),
+        Opcode::VCmpxLeI16 => (I16(I::Le), true),
+        Opcode::VCmpGtI16 => (I16(I::Gt), false),
+        Opcode::VCmpxGtI16 => (I16(I::Gt), true),
+        Opcode::VCmpNeI16 => (I16(I::Ne), false),
+        Opcode::VCmpxNeI16 => (I16(I::Ne), true),
+        Opcode::VCmpGeI16 => (I16(I::Ge), false),
+        Opcode::VCmpxGeI16 => (I16(I::Ge), true),
+
+        // --- U16 ---
+        Opcode::VCmpLtU16 => (U16(I::Lt), false),
+        Opcode::VCmpxLtU16 => (U16(I::Lt), true),
+        Opcode::VCmpEqU16 => (U16(I::Eq), false),
+        Opcode::VCmpxEqU16 => (U16(I::Eq), true),
+        Opcode::VCmpLeU16 => (U16(I::Le), false),
+        Opcode::VCmpxLeU16 => (U16(I::Le), true),
+        Opcode::VCmpGtU16 => (U16(I::Gt), false),
+        Opcode::VCmpxGtU16 => (U16(I::Gt), true),
+        Opcode::VCmpNeU16 => (U16(I::Ne), false),
+        Opcode::VCmpxNeU16 => (U16(I::Ne), true),
+        Opcode::VCmpGeU16 => (U16(I::Ge), false),
+        Opcode::VCmpxGeU16 => (U16(I::Ge), true),
+
+        // --- Class F16 / F32 / F64 ---
+        Opcode::VCmpClassF16 => (ClassF16, false),
+        Opcode::VCmpxClassF16 => (ClassF16, true),
+        Opcode::VCmpClassF32 => (ClassF32, false),
+        Opcode::VCmpxClassF32 => (ClassF32, true),
+        Opcode::VCmpClassF64 => (ClassF64, false),
+        Opcode::VCmpxClassF64 => (ClassF64, true),
+
         _ => return None,
     };
     Some(res)
@@ -384,7 +427,171 @@ fn emit_int64_cmp(
     }
 }
 
-/// Lowers `v_cmp_*` and `v_cmpx_*` (f16/f32/f64/i32/u32/i64/u64). Returns `Ok(Some(()))` if handled.
+/// Evaluates the AMD RDNA2 10-bit `v_cmp_class_*` bitmask test (`mask & (1 << class_bit) != 0`).
+///
+/// Bit map (AMD GFX10.3 ISA):
+/// 0: sNaN, 1: qNaN, 2: -Inf, 3: -normal, 4: -subnormal,
+/// 5: -0.0, 6: +0.0, 7: +subnormal, 8: +normal, 9: +Inf.
+fn emit_class_test(
+    ctx: &mut LowerCtx<'_>,
+    is_neg: ValueId,
+    is_exp_max: ValueId,
+    is_exp_zero: ValueId,
+    is_mant_zero: ValueId,
+    is_qnan: ValueId,
+    mask: ValueId,
+) -> ValueId {
+    let bool_ty = ctx.b.ty_bool();
+    let c0 = ctx.b.const_u32(0);
+    let c1 = ctx.b.const_u32(1);
+    let c2 = ctx.b.const_u32(2);
+    let c3 = ctx.b.const_u32(3);
+    let c4 = ctx.b.const_u32(4);
+    let c5 = ctx.b.const_u32(5);
+    let c6 = ctx.b.const_u32(6);
+    let c7 = ctx.b.const_u32(7);
+    let c8 = ctx.b.const_u32(8);
+    let c9 = ctx.b.const_u32(9);
+
+    let inf_bit = ctx.b.select(is_neg, c2, c9);
+    let nan_bit = ctx.b.select(is_qnan, c1, c0);
+    let bit_if_max = ctx.b.select(is_mant_zero, inf_bit, nan_bit);
+
+    let zero_bit = ctx.b.select(is_neg, c5, c6);
+    let sub_bit = ctx.b.select(is_neg, c4, c7);
+    let bit_if_zero = ctx.b.select(is_mant_zero, zero_bit, sub_bit);
+
+    let bit_if_norm = ctx.b.select(is_neg, c3, c8);
+    let bit_non_max = ctx.b.select(is_exp_zero, bit_if_zero, bit_if_norm);
+    let class_bit = ctx.b.select(is_exp_max, bit_if_max, bit_non_max);
+
+    let shifted = ctx.b.shift_right_logical(mask, class_bit);
+    let bit = ctx.b.bitwise_and(shifted, c1);
+    ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(bit, c0))
+}
+
+fn emit_cmp_class_f32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) -> ValueId {
+    let u32_ty = ctx.b.ty_u32();
+    let bool_ty = ctx.b.ty_bool();
+    let mut bits = read_valu_src_u32(ctx, inst, 0);
+    if (mods.abs & 1) != 0 {
+        let m = ctx.b.const_u32(0x7FFF_FFFF);
+        bits = ctx.b.bitwise_and(bits, m);
+    }
+    if (mods.neg & 1) != 0 {
+        let s = ctx.b.const_u32(0x8000_0000);
+        bits = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::BitwiseXor(bits, s));
+    }
+    let mask = read_valu_src_u32(ctx, inst, 1);
+
+    let c0 = ctx.b.const_u32(0);
+    let c23 = ctx.b.const_u32(23);
+    let c31 = ctx.b.const_u32(31);
+    let c_ff = ctx.b.const_u32(0xFF);
+    let c_mant = ctx.b.const_u32(0x007F_FFFF);
+    let c_qbit = ctx.b.const_u32(0x0040_0000);
+
+    let sign = ctx.b.shift_right_logical(bits, c31);
+    let is_neg = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(sign, c0));
+    let exp_sh = ctx.b.shift_right_logical(bits, c23);
+    let exp = ctx.b.bitwise_and(exp_sh, c_ff);
+    let mant = ctx.b.bitwise_and(bits, c_mant);
+    let is_exp_max = ctx.b.iequal(exp, c_ff);
+    let is_exp_zero = ctx.b.iequal(exp, c0);
+    let is_mant_zero = ctx.b.iequal(mant, c0);
+    let qbit = ctx.b.bitwise_and(mant, c_qbit);
+    let is_qnan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(qbit, c0));
+    emit_class_test(ctx, is_neg, is_exp_max, is_exp_zero, is_mant_zero, is_qnan, mask)
+}
+
+fn emit_cmp_class_f16(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) -> ValueId {
+    let u32_ty = ctx.b.ty_u32();
+    let bool_ty = ctx.b.ty_bool();
+    let mut raw = ctx.read_op_u32_offset(inst.src[0], 0, true);
+    raw = apply_dpp_src0(ctx, inst, 0, raw);
+    let c16 = ctx.b.const_u32(16);
+    let c_ffff = ctx.b.const_u32(0xFFFF);
+    let mut bits = if let Some(ExtMod::Sdwa { src0_sel, .. }) = ctx.program.ext_mod(inst).copied() {
+        let ext = apply_sdwa_src(ctx, raw, src0_sel, false);
+        ctx.b.bitwise_and(ext, c_ffff)
+    } else if (mods.op_sel & 1) != 0 {
+        ctx.b.shift_right_logical(raw, c16)
+    } else {
+        ctx.b.bitwise_and(raw, c_ffff)
+    };
+    if (mods.abs & 1) != 0 {
+        let m = ctx.b.const_u32(0x7FFF);
+        bits = ctx.b.bitwise_and(bits, m);
+    }
+    if (mods.neg & 1) != 0 {
+        let s = ctx.b.const_u32(0x8000);
+        bits = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::BitwiseXor(bits, s));
+    }
+    // Per native RDNA2 hardware measurement (`docs/design.md`), `v_cmp_class_f16` `src1` is a
+    // 16-bit operand: float inline constants take their binary16 bits in `[15:0]` (`0` in `[31:16]`)
+    // before SDWA `src1_sel` or VOP3 `op_sel[1]`.
+    let raw_mask = ctx.read_op_u32_offset(inst.src[1], 0, true);
+    let mask = if let Some(ExtMod::Sdwa {
+        src1_sel,
+        src1_sext,
+        ..
+    }) = ctx.program.ext_mod(inst).copied()
+    {
+        apply_sdwa_src(ctx, raw_mask, src1_sel, src1_sext)
+    } else if ((mods.op_sel >> 1) & 1) != 0 {
+        ctx.b.shift_right_logical(raw_mask, c16)
+    } else {
+        ctx.b.bitwise_and(raw_mask, c_ffff)
+    };
+
+    let c0 = ctx.b.const_u32(0);
+    let c10 = ctx.b.const_u32(10);
+    let c15 = ctx.b.const_u32(15);
+    let c_1f = ctx.b.const_u32(0x1F);
+    let c_mant = ctx.b.const_u32(0x03FF);
+    let c_qbit = ctx.b.const_u32(0x0200);
+
+    let sign = ctx.b.shift_right_logical(bits, c15);
+    let is_neg = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(sign, c0));
+    let exp_sh = ctx.b.shift_right_logical(bits, c10);
+    let exp = ctx.b.bitwise_and(exp_sh, c_1f);
+    let mant = ctx.b.bitwise_and(bits, c_mant);
+    let is_exp_max = ctx.b.iequal(exp, c_1f);
+    let is_exp_zero = ctx.b.iequal(exp, c0);
+    let is_mant_zero = ctx.b.iequal(mant, c0);
+    let qbit = ctx.b.bitwise_and(mant, c_qbit);
+    let is_qnan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(qbit, c0));
+    emit_class_test(ctx, is_neg, is_exp_max, is_exp_zero, is_mant_zero, is_qnan, mask)
+}
+
+fn emit_cmp_class_f64(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) -> ValueId {
+    let bool_ty = ctx.b.ty_bool();
+    let (lo, hi) = read_valu_src_f64_bits(ctx, inst.src[0], mods, 0);
+    let mask = read_valu_src_u32(ctx, inst, 1);
+
+    let c0 = ctx.b.const_u32(0);
+    let c20 = ctx.b.const_u32(20);
+    let c31 = ctx.b.const_u32(31);
+    let c_7ff = ctx.b.const_u32(0x7FF);
+    let c_mant = ctx.b.const_u32(0x000F_FFFF);
+    let c_qbit = ctx.b.const_u32(0x0008_0000);
+
+    let sign = ctx.b.shift_right_logical(hi, c31);
+    let is_neg = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(sign, c0));
+    let exp_sh = ctx.b.shift_right_logical(hi, c20);
+    let exp = ctx.b.bitwise_and(exp_sh, c_7ff);
+    let mant_hi = ctx.b.bitwise_and(hi, c_mant);
+    let mant_or = ctx.b.bitwise_or(mant_hi, lo);
+    let is_exp_max = ctx.b.iequal(exp, c_7ff);
+    let is_exp_zero = ctx.b.iequal(exp, c0);
+    let is_mant_zero = ctx.b.iequal(mant_or, c0);
+    let qbit = ctx.b.bitwise_and(mant_hi, c_qbit);
+    let is_qnan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(qbit, c0));
+    emit_class_test(ctx, is_neg, is_exp_max, is_exp_zero, is_mant_zero, is_qnan, mask)
+}
+
+/// Lowers `v_cmp_*` and `v_cmpx_*` (f16/f32/f64/i16/u16/i32/u32/i64/u64 + `v_cmp_class_*`).
+/// Returns `Ok(Some(()))` if handled.
 pub(crate) fn try_lower_vcmp(
     ctx: &mut LowerCtx<'_>,
     inst: &MachineInst,
@@ -423,6 +630,16 @@ pub(crate) fn try_lower_vcmp(
                 emit_float_cmp(ctx, fc, a, b)
             }
         },
+        CmpKind::I16(ic) | CmpKind::U16(ic) => match ic {
+            IntCmp::F => ctx.b.const_bool(false),
+            IntCmp::T => ctx.b.const_bool(true),
+            _ => {
+                let signed = matches!(kind, CmpKind::I16(_));
+                let a = read_valu_src_u16(ctx, inst, 0, mods, signed);
+                let b = read_valu_src_u16(ctx, inst, 1, mods, signed);
+                emit_int32_cmp(ctx, ic, signed, a, b)
+            }
+        },
         CmpKind::I32(ic) | CmpKind::U32(ic) => match ic {
             IntCmp::F => ctx.b.const_bool(false),
             IntCmp::T => ctx.b.const_bool(true),
@@ -441,6 +658,9 @@ pub(crate) fn try_lower_vcmp(
                 emit_int64_cmp(ctx, ic, matches!(kind, CmpKind::I64(_)), a, b)
             }
         },
+        CmpKind::ClassF16 => emit_cmp_class_f16(ctx, inst, mods),
+        CmpKind::ClassF32 => emit_cmp_class_f32(ctx, inst, mods),
+        CmpKind::ClassF64 => emit_cmp_class_f64(ctx, inst, mods),
     };
 
     let active = ctx.read_active();

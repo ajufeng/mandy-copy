@@ -106,7 +106,7 @@ pub(crate) fn write_valu_dst_f16(
     write_valu_dst_u16(ctx, inst, h_u32, mods);
 }
 
-fn read_valu_src_u16(
+pub(crate) fn read_valu_src_u16(
     ctx: &mut LowerCtx<'_>,
     inst: &MachineInst,
     idx: usize,
@@ -333,6 +333,19 @@ pub(crate) fn try_lower_valu_f16(
                 GlslOp::Cos
             };
             let rf = ctx.b.glsl(f32_ty, gop, &[rad], InstFlags::NO_CONTRACTION);
+            let r = ctx
+                .b
+                .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FConvert(rf));
+            write_valu_dst_f16(ctx, inst, r, mods);
+        }
+        Opcode::VLdexpF16 => {
+            let a = read_valu_src_f16(ctx, inst, 0, mods);
+            let af = ctx
+                .b
+                .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FConvert(a));
+            let e_u = read_valu_src_u16(ctx, inst, 1, mods, true);
+            let e_i = ctx.b.bitcast(i32_ty, e_u);
+            let rf = super::valu_ext::emit_ldexp_f32(ctx, af, e_i);
             let r = ctx
                 .b
                 .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FConvert(rf));

@@ -278,12 +278,35 @@ fn control_flow(
     };
     match inst.opcode {
         op if op.is_endpgm() => Ok(Flow::Stop),
+        Opcode::SSethalt if (inst.src[0].imm_i32().unwrap_or(0) & 1) != 0 => Ok(Flow::Stop),
         Opcode::SBranch => Ok(Flow::Jump(resolve_rel16()?)),
         op if op.is_sopp_branch() => Ok(Flow::Branch(resolve_rel16()?)),
         Opcode::SCallB64 => Ok(Flow::Branch(resolve_rel16()?)),
-        Opcode::SSetpcB64 => match resolve_far_jump(inst, code_len, found, literals)? {
-            Some(target) => Ok(Flow::Jump(target)),
+        Opcode::SSetpcB64 => match resolve_pc_relative_iter(
+            inst,
+            found.range(..inst.pc).rev().map(|(_, i)| i),
+            literals,
+        ) {
+            Some(target) => {
+                if target < 0 || target as usize >= code_len || (target % 4) != 0 {
+                    return Err(DecodeError::BranchTargetOutOfBounds {
+                        pc: inst.pc,
+                        target,
+                    });
+                }
+                Ok(Flow::Jump(target as u32))
+            }
             None => Ok(Flow::Stop),
+        },
+        Opcode::SSwappcB64 => match resolve_pc_relative_iter(
+            inst,
+            found.range(..inst.pc).rev().map(|(_, i)| i),
+            literals,
+        ) {
+            Some(target) if target >= 0 && (target as usize) < code_len && (target % 4) == 0 => {
+                Ok(Flow::Branch(target as u32))
+            }
+            _ => Ok(Flow::Next),
         },
         _ => Ok(Flow::Next),
     }
@@ -320,73 +343,159 @@ fn match_reg_const_op(
     }
 }
 
-/// Match the exact contiguous 4-instruction far-jump sequence (`tools/rdna2spirv.py:19440-19457`):
-/// `s_getpc_b64 s[r:r+1]; s_add_u32|s_sub_u32 sr, sr, lo; s_addc_u32|s_subb_u32 s(r+1), s(r+1), hi; s_setpc_b64 s[r:r+1]`.
-fn match_far_jump_4(
-    getpc: &MachineInst,
-    lo_op: &MachineInst,
-    hi_op: &MachineInst,
-    setpc: &MachineInst,
-    literals: &[u32],
-) -> Option<i64> {
-    if getpc.next_pc() != lo_op.pc || lo_op.next_pc() != hi_op.pc || hi_op.next_pc() != setpc.pc {
-        return None;
+/// Returns `true` if operand `op` writes SGPR `reg` or `reg + 1`.
+fn op_writes_sgpr_pair(op: Operand, reg: u8) -> bool {
+    match op.kind() {
+        OperandKind::Sgpr { reg: d, dwords } => {
+            let d_end = u16::from(d) + u16::from(dwords.max(1));
+            let r0 = u16::from(reg);
+            let r1 = r0 + 1;
+            (u16::from(d) <= r0 && r0 < d_end) || (u16::from(d) <= r1 && r1 < d_end)
+        }
+        _ => false,
     }
-    if getpc.opcode != Opcode::SGetpcB64 || setpc.opcode != Opcode::SSetpcB64 {
-        return None;
-    }
-    let OperandKind::Sgpr { reg: r, dwords: 2 } = setpc.src[0].kind() else {
-        return None;
-    };
-    if !matches!(getpc.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 2 } if d == r) {
-        return None;
-    }
-    let hi_reg = r.checked_add(1)?;
-    let (is_sub, commutative) = match (lo_op.opcode, hi_op.opcode) {
-        (Opcode::SAddU32, Opcode::SAddcU32) => (false, true),
-        (Opcode::SSubU32, Opcode::SSubbU32) => (true, false),
-        _ => return None,
-    };
-    let lo = match_reg_const_op(lo_op, r, commutative, literals)?;
-    let hi = match_reg_const_op(hi_op, hi_reg, commutative, literals)?;
-    let mut k = i64::from(lo);
-    if hi == 0xFFFF_FFFF {
-        k -= 1i64 << 32;
-    } else if hi != 0 {
-        return None;
-    }
-    if is_sub {
-        k = -k;
-    }
-    Some(i64::from(getpc.next_pc()) + k)
 }
 
-/// Resolve far jumps (`s_getpc_b64` + `s_add/sub_u32` + `s_addc/subb_u32` + `s_setpc_b64`).
-fn resolve_far_jump(
-    setpc: &MachineInst,
-    code_len: usize,
-    found: &BTreeMap<u32, MachineInst>,
+/// Conservative check for whether an instruction can overwrite `SCC` (only SALU ops can write `SCC`).
+fn inst_may_write_scc(inst: &MachineInst) -> bool {
+    matches!(
+        inst.encoding,
+        Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk
+    ) && !matches!(
+        inst.opcode,
+        Opcode::SMovB32
+            | Opcode::SMovB64
+            | Opcode::SMovkI32
+            | Opcode::SCmovB32
+            | Opcode::SCmovB64
+            | Opcode::SCmovkI32
+            | Opcode::SCselectB32
+            | Opcode::SCselectB64
+            | Opcode::SMulI32
+            | Opcode::SMulkI32
+            | Opcode::SGetpcB64
+            | Opcode::SWaitcntVscnt
+            | Opcode::SWaitcntVmcnt
+            | Opcode::SWaitcntExpcnt
+            | Opcode::SWaitcntLgkmcnt
+    )
+}
+
+/// Resolve a PC-relative target for `s_setpc_b64` or `s_swappc_b64` computed from
+/// `s_getpc_b64 s[r:r+1]` + `s_add/sub_u32 sr, sr, lo` (+ optional `s_addc/subb_u32 s(r+1), s(r+1), hi`),
+/// enforcing strict program order (`getpc` -> `add/sub` -> `addc/subb` with no `SCC` clobber between
+/// low and high ops, and rejecting carry/borrow ops without a preceding low op).
+fn resolve_pc_relative_iter<'a>(
+    target_inst: &MachineInst,
+    prevs: impl Iterator<Item = &'a MachineInst>,
     literals: &[u32],
-) -> Result<Option<u32>, DecodeError> {
-    let Some((_, hi_op)) = found.range(..setpc.pc).next_back() else {
-        return Ok(None);
-    };
-    let Some((_, lo_op)) = found.range(..hi_op.pc).next_back() else {
-        return Ok(None);
-    };
-    let Some((_, getpc)) = found.range(..lo_op.pc).next_back() else {
-        return Ok(None);
-    };
-    let Some(target) = match_far_jump_4(getpc, lo_op, hi_op, setpc, literals) else {
-        return Ok(None);
-    };
-    if target < 0 || target as usize >= code_len || (target % 4) != 0 {
-        return Err(DecodeError::BranchTargetOutOfBounds {
-            pc: setpc.pc,
-            target,
-        });
+) -> Option<i64> {
+    if !matches!(target_inst.opcode, Opcode::SSetpcB64 | Opcode::SSwappcB64) {
+        return None;
     }
-    Ok(Some(target as u32))
+    let OperandKind::Sgpr {
+        reg: mut r,
+        dwords: 2,
+    } = target_inst.src[0].kind()
+    else {
+        return None;
+    };
+    let mut cur_pc = target_inst.pc;
+    let mut lo_imm: Option<u32> = None;
+    let mut hi_imm: Option<u32> = None;
+    let mut is_sub: Option<bool> = None;
+
+    for prev in prevs.take(24) {
+        if prev.next_pc() != cur_pc {
+            break;
+        }
+        cur_pc = prev.pc;
+        if prev.opcode == Opcode::SBranch
+            || prev.opcode.is_sopp_branch()
+            || prev.opcode.is_endpgm()
+            || matches!(
+                prev.opcode,
+                Opcode::SSetpcB64 | Opcode::SSwappcB64 | Opcode::SCallB64
+            )
+        {
+            break;
+        }
+        if prev.opcode == Opcode::SMovB64
+            && lo_imm.is_none()
+            && hi_imm.is_none()
+            && matches!(prev.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 2 } if d == r)
+            && let OperandKind::Sgpr {
+                reg: src_r,
+                dwords: 2,
+            } = prev.src[0].kind()
+        {
+            r = src_r;
+            continue;
+        }
+        if prev.opcode == Opcode::SGetpcB64
+            && matches!(prev.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 2 } if d == r)
+        {
+            // Never accept s_addc_u32/s_subb_u32 without a preceding s_add_u32/s_sub_u32!
+            if hi_imm.is_some() && lo_imm.is_none() {
+                return None;
+            }
+            let lo = lo_imm.unwrap_or(0);
+            let hi = hi_imm.unwrap_or(0);
+            let mut k = i64::from(lo);
+            if hi == 0xFFFF_FFFF {
+                k -= 1i64 << 32;
+            } else if hi != 0 {
+                return None;
+            }
+            if is_sub.unwrap_or(false) {
+                k = -k;
+            }
+            return Some(i64::from(prev.next_pc()) + k);
+        }
+        let Some(hi_reg) = r.checked_add(1) else {
+            break;
+        };
+        // Walking backward: `s_addc`/`s_subb` MUST be seen BEFORE `s_add`/`s_sub` (so it executes AFTER).
+        if hi_imm.is_none()
+            && lo_imm.is_none()
+            && matches!(prev.opcode, Opcode::SAddcU32 | Opcode::SSubbU32)
+        {
+            let sub = prev.opcode == Opcode::SSubbU32;
+            if let Some(v) = match_reg_const_op(prev, hi_reg, !sub, literals) {
+                hi_imm = Some(v);
+                is_sub = Some(sub);
+                continue;
+            }
+        }
+        if lo_imm.is_none() && matches!(prev.opcode, Opcode::SAddU32 | Opcode::SSubU32) {
+            let sub = prev.opcode == Opcode::SSubU32;
+            if is_sub.is_none_or(|s| s == sub)
+                && let Some(v) = match_reg_const_op(prev, r, !sub, literals)
+            {
+                lo_imm = Some(v);
+                is_sub = Some(sub);
+                continue;
+            }
+        }
+        // Any intervening SCC-writing op between `s_add`/`s_sub` and `s_addc`/`s_subb` clobbers carry/borrow.
+        if hi_imm.is_some() && lo_imm.is_none() && inst_may_write_scc(prev) {
+            break;
+        }
+        if op_writes_sgpr_pair(prev.dst, r) || op_writes_sgpr_pair(prev.dst2, r) {
+            break;
+        }
+    }
+    None
+}
+
+/// Resolve a PC-relative target for `insts[idx]` (`s_setpc_b64` or `s_swappc_b64`) in a decoded slice.
+pub fn resolve_pc_relative_target(
+    insts: &[MachineInst],
+    idx: usize,
+    literals: &[u32],
+) -> Option<i64> {
+    let target_inst = insts.get(idx)?;
+    resolve_pc_relative_iter(target_inst, insts[..idx].iter().rev(), literals)
 }
 
 /// Decode every RDNA2 instruction reachable from offset `0`, sorted by `pc`.
@@ -500,15 +609,8 @@ pub fn unpatch_int_mrt_exports(
             if let Ok(t) = u32::try_from(i64::from(br.next_pc()) + delta) {
                 branch_targets.insert(t);
             }
-        } else if br.opcode == Opcode::SSetpcB64
-            && idx >= 3
-            && let Some(t) = match_far_jump_4(
-                &prog.insts[idx - 3],
-                &prog.insts[idx - 2],
-                &prog.insts[idx - 1],
-                br,
-                &prog.literals,
-            )
+        } else if matches!(br.opcode, Opcode::SSetpcB64 | Opcode::SSwappcB64)
+            && let Some(t) = resolve_pc_relative_target(&prog.insts, idx, &prog.literals)
             && let Ok(t32) = u32::try_from(t)
         {
             branch_targets.insert(t32);

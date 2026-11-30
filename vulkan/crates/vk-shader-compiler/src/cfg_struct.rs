@@ -382,6 +382,9 @@ pub(crate) fn structurize_region(
                 out.push(RegionNode::Block(cur));
                 break;
             }
+            CfgTerm::Call { .. } | CfgTerm::IndirectReturn { .. } => {
+                return None;
+            }
             CfgTerm::Fallthrough(next) | CfgTerm::Jump(next) => {
                 out.push(RegionNode::Block(cur));
                 if Some(next) == active_loop || Some(next) == stop {

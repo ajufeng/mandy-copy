@@ -93,6 +93,7 @@ pub struct LowerCtx<'a> {
     scc_var: ValueId,
     m0_var: ValueId,
     /// Intra-block SSA register caches (flushed & invalidated at CFG join/loop boundaries).
+    ssa_cache_block: Option<(vk_spv_ir::FuncId, vk_spv_ir::BlockId)>,
     sgpr_ssa: FxHashMap<u8, ValueId>,
     vgpr_ssa: FxHashMap<u8, ValueId>,
     vcc_lo_ssa: Option<ValueId>,
@@ -152,6 +153,7 @@ impl<'a> LowerCtx<'a> {
             active_var,
             scc_var,
             m0_var,
+            ssa_cache_block: None,
             sgpr_ssa: FxHashMap::default(),
             vgpr_ssa: FxHashMap::default(),
             vcc_lo_ssa: None,
@@ -365,6 +367,7 @@ impl<'a> LowerCtx<'a> {
                                 }
                             }
                         }
+                        CfgTerm::Call { .. } | CfgTerm::IndirectReturn { .. } => {}
                     }
                 }
                 RegionNode::Selection {
@@ -388,20 +391,21 @@ impl<'a> LowerCtx<'a> {
 
                     let mut merge_has_pred = false;
                     self.b.switch_to_block(then_blk);
+                    self.invalidate_ssa_cache();
                     self.lower_region_list(then_region, enclosing_loop)?;
                     if !self.cur_block_terminated() {
-                        self.invalidate_ssa_cache();
                         self.b.branch(merge_blk);
                         merge_has_pred = true;
                     }
+                    self.invalidate_ssa_cache();
 
                     self.b.switch_to_block(else_blk);
                     self.lower_region_list(else_region, enclosing_loop)?;
                     if !self.cur_block_terminated() {
-                        self.invalidate_ssa_cache();
                         self.b.branch(merge_blk);
                         merge_has_pred = true;
                     }
+                    self.invalidate_ssa_cache();
 
                     self.b.switch_to_block(merge_blk);
                     self.invalidate_ssa_cache();
@@ -548,6 +552,16 @@ impl<'a> LowerCtx<'a> {
                     let f = self.b.const_u32(fallthrough as u32);
                     self.b.select(cv, t, f)
                 }
+                CfgTerm::Call {
+                    target,
+                    ret_pc,
+                    link_dst,
+                    ..
+                } => {
+                    self.write_pc_offset_to_reg(link_dst, ret_pc);
+                    self.b.const_u32(target as u32)
+                }
+                CfgTerm::IndirectReturn { src } => self.resolve_indirect_return_pc(src, c_done),
                 CfgTerm::EndPgm => c_done,
             };
             self.b.store(pc_var, next_pc, MemoryAccess::NONE);
@@ -653,6 +667,44 @@ impl<'a> LowerCtx<'a> {
         let bool_ty = self.b.ty_bool();
         self.b
             .emit_val(bool_ty, InstFlags::NONE, Op::INotEqual(combined, c0))
+    }
+
+    /// Writes `code_base + pc_offset` (64-bit) into a 2-dword SGPR pair destination (`s_getpc_b64` / `s_swappc_b64`).
+    pub(crate) fn write_pc_offset_to_reg(
+        &mut self,
+        dst: vk_rdna_decode::Operand,
+        pc_offset: u32,
+    ) {
+        let u32_ty = self.b.ty_u32();
+        let (cb_lo, cb_hi) = self.abi.load_code_base_pair(&mut self.b);
+        let next_pc = self.b.const_u32(pc_offset);
+        let pair_ty = scalar_ops::iadd_carry_ty(self);
+        let sum_st = self
+            .b
+            .emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(cb_lo, next_pc));
+        let lo = self.b.composite_extract(u32_ty, sum_st, &[0]);
+        let carry = self.b.composite_extract(u32_ty, sum_st, &[1]);
+        let hi = self.b.iadd(cb_hi, carry);
+        self.write_op_mask(dst, crate::wave::LaneMask { lo, hi: Some(hi) });
+    }
+
+    /// Resolves `s_setpc_b64 s[src:src+1]` against [`CfgAnalysis::call_return_sites`].
+    pub(crate) fn resolve_indirect_return_pc(
+        &mut self,
+        src: vk_rdna_decode::Operand,
+        c_done: ValueId,
+    ) -> ValueId {
+        let (src_lo, _) = self.read_op_pair(src);
+        let (cb_lo, _) = self.abi.load_code_base_pair(&mut self.b);
+        let rel_pc = self.b.isub(src_lo, cb_lo);
+        let mut next = c_done;
+        for &(ret_pc, ret_bid) in &self.cfg.call_return_sites {
+            let c_rpc = self.b.const_u32(ret_pc);
+            let hit = self.b.iequal(rel_pc, c_rpc);
+            let tgt = self.b.const_u32(ret_bid as u32);
+            next = self.b.select(hit, tgt, next);
+        }
+        next
     }
 
     #[inline]

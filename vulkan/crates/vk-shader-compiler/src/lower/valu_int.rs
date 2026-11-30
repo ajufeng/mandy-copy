@@ -4,7 +4,9 @@ use vk_rdna_decode::{Encoding, MachineInst, Opcode};
 use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId};
 
 use super::LowerCtx;
-use super::scalar_ops::iadd_carry_ty;
+use super::scalar_ops::{
+    iadd_carry_ty, shift_left_64_pair, shift_right_arith_64_pair, shift_right_logical_64_pair,
+};
 use super::valu_helpers::{
     default_vcc_op, emit_dot4_fallback, perm_select_byte, read_valu_src_u32, write_valu_dst_u32,
 };
@@ -304,6 +306,19 @@ pub(crate) fn try_lower_valu_int(
                 .b
                 .emit_val(i32_ty, InstFlags::NONE, Op::ShiftRightArithmetic(val, sh));
             ctx.write_op_i32(inst.dst, r);
+        }
+        Opcode::VLshlrevB64 | Opcode::VLshrrevB64 | Opcode::VAshrrevI64 => {
+            let raw_sh = read_s0(ctx);
+            let (lo, hi) = ctx.read_op_pair(inst.src[1]);
+            let c63 = ctx.b.const_u32(63);
+            let sh = ctx.b.bitwise_and(raw_sh, c63);
+            let (rlo, rhi) = match inst.opcode {
+                Opcode::VLshlrevB64 => shift_left_64_pair(ctx, lo, hi, sh),
+                Opcode::VLshrrevB64 => shift_right_logical_64_pair(ctx, lo, hi, sh),
+                _ => shift_right_arith_64_pair(ctx, lo, hi, sh),
+            };
+            ctx.write_op_u32_offset(inst.dst, 0, rlo);
+            ctx.write_op_u32_offset(inst.dst, 1, rhi);
         }
         Opcode::VMinU32 | Opcode::VMaxU32 => {
             let a = read_s0(ctx);

@@ -49,6 +49,11 @@ pub fn decode_src(
     match code {
         0..=127 => Ok(decode_sreg(code as u8, dw)),
         128..=208 | 240..=248 => Ok(Operand::inline_const(code as u8)),
+        235 => Ok(Operand::special(SpecialReg::SharedBase, 1)),
+        236 => Ok(Operand::special(SpecialReg::SharedLimit, 1)),
+        237 => Ok(Operand::special(SpecialReg::PrivateBase, 1)),
+        238 => Ok(Operand::special(SpecialReg::PrivateLimit, 1)),
+        239 => Ok(Operand::special(SpecialReg::PopsExitingWaveId, 1)),
         251 => Ok(Operand::special(SpecialReg::VccZ, 1)),
         252 => Ok(Operand::special(SpecialReg::ExecZ, 1)),
         253 => Ok(Operand::special(SpecialReg::Scc, 1)),

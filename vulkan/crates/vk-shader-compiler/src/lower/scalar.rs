@@ -38,6 +38,7 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
         | Opcode::SWaitIdle
         | Opcode::SClause
         | Opcode::SSetprio
+        | Opcode::SSethalt
         | Opcode::SSleep
         | Opcode::SIcacheInv
         | Opcode::SInstPrefetch
@@ -293,16 +294,38 @@ pub fn lower_scalar(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             Ok(())
         }
         Opcode::SGetpcB64 => {
-            let (cb_lo, cb_hi) = ctx.abi.load_code_base_pair(&mut ctx.b);
-            let next_pc = ctx.b.const_u32(inst.next_pc());
-            let pair_ty = iadd_carry_ty(ctx);
-            let sum_st = ctx
-                .b
-                .emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(cb_lo, next_pc));
-            let lo = ctx.b.composite_extract(u32_ty, sum_st, &[0]);
-            let carry = ctx.b.composite_extract(u32_ty, sum_st, &[1]);
-            let hi = ctx.b.iadd(cb_hi, carry);
-            ctx.write_op_mask(inst.dst, LaneMask { lo, hi: Some(hi) });
+            ctx.write_pc_offset_to_reg(inst.dst, inst.next_pc());
+            Ok(())
+        }
+        Opcode::SSwappcB64 => {
+            // Unresolved `s_swappc_b64` in a Vertex Shader calls the driver-generated fetch program
+            // (not present in the shader blob). Per the verified contract, input-signature register `r`
+            // component `c` is fetched from Vulkan `Location(r)` into `v(4 + 4*r + c)`.
+            if ctx.key.stage != ShaderStage::Vertex {
+                return Err(CompileError::UnsupportedOpcode {
+                    pc: inst.pc,
+                    encoding: inst.encoding,
+                    opcode: inst.opcode,
+                });
+            }
+            let vs_inputs = ctx.abi.meta.vs_inputs.clone();
+            for (reg, ctype) in vs_inputs {
+                if reg >= 63 {
+                    continue;
+                }
+                let (var, vec_ty, elem_ty) = ctx.abi.ensure_vs_input(&mut ctx.b, reg, ctype);
+                let vec_val = ctx.b.load(vec_ty, var, MemoryAccess::NONE, InstFlags::NONE);
+                for c in 0..4u32 {
+                    let comp = ctx.b.composite_extract(elem_ty, vec_val, &[c]);
+                    let bits = if elem_ty == u32_ty {
+                        comp
+                    } else {
+                        ctx.b.bitcast(u32_ty, comp)
+                    };
+                    ctx.write_vgpr_raw((4 + 4 * reg + c) as u8, bits);
+                }
+            }
+            ctx.write_pc_offset_to_reg(inst.dst, inst.next_pc());
             Ok(())
         }
 

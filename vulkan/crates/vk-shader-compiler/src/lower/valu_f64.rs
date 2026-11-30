@@ -74,6 +74,49 @@ pub(crate) fn read_valu_src_f64(
     val
 }
 
+/// Reads an `f64` VALU source operand as raw `(lo: u32, hi: u32)` bits (with `abs`/`neg` applied
+/// directly to the sign bit of `hi`), avoiding `Float64`/`Int64` capabilities for `v_cmp_class_f64`.
+pub(crate) fn read_valu_src_f64_bits(
+    ctx: &mut LowerCtx<'_>,
+    op: Operand,
+    mods: ValuMods,
+    idx: u8,
+) -> (ValueId, ValueId) {
+    let u32_ty = ctx.b.ty_u32();
+    let (lo, mut hi) = match op.kind() {
+        OperandKind::InlineConst { code } => {
+            let bits = if let Some(iv) = inline_const_i32(code) {
+                (iv as i64) as u64
+            } else {
+                inline_const_f64_bits(code).unwrap_or(0)
+            };
+            (
+                ctx.b.const_u32((bits & 0xFFFF_FFFF) as u32),
+                ctx.b.const_u32((bits >> 32) as u32),
+            )
+        }
+        OperandKind::LiteralIdx { idx: lit_idx } => {
+            let lit = ctx
+                .program
+                .literals
+                .get(lit_idx as usize)
+                .copied()
+                .unwrap_or(0);
+            (ctx.b.const_u32(0), ctx.b.const_u32(lit))
+        }
+        _ => ctx.read_op_pair(op),
+    };
+    if ((mods.abs >> idx) & 1) != 0 {
+        let mask = ctx.b.const_u32(0x7FFF_FFFF);
+        hi = ctx.b.bitwise_and(hi, mask);
+    }
+    if ((mods.neg >> idx) & 1) != 0 {
+        let sign = ctx.b.const_u32(0x8000_0000);
+        hi = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::BitwiseXor(hi, sign));
+    }
+    (lo, hi)
+}
+
 /// Applies `ValuMods` `omod`/`clamp` to an `f64` result and writes `(lo, hi)` to `dst`.
 pub(crate) fn write_valu_dst_f64(
     ctx: &mut LowerCtx<'_>,

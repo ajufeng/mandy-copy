@@ -699,3 +699,142 @@ fn fuzz_arbitrary_bytes_never_panic() {
         let _ = decode_reachable(&bytes, DecodeOptions::default());
     }
 }
+
+#[test]
+fn decode_special_src_operands_235_to_239() {
+    // SOP1 s_mov_b32 s0, <src>: hi9 = 0x17D, sdst = 0, opc = 0x03, ssrc0 = 235..=239.
+    let cases = [
+        (235u32, SpecialReg::SharedBase, "src_shared_base"),
+        (236u32, SpecialReg::SharedLimit, "src_shared_limit"),
+        (237u32, SpecialReg::PrivateBase, "src_private_base"),
+        (238u32, SpecialReg::PrivateLimit, "src_private_limit"),
+        (239u32, SpecialReg::PopsExitingWaveId, "src_pops_exiting_wave_id"),
+    ];
+    for (code, expected_reg, expected_name) in cases {
+        let w0 = (0x17Du32 << 23) | (0x03 << 8) | code;
+        let prog = decode_linear(&w0.to_le_bytes(), DecodeOptions::default()).unwrap();
+        assert_eq!(prog.insts.len(), 1);
+        assert_eq!(prog.insts[0].opcode, Opcode::SMovB32);
+        assert_eq!(
+            prog.insts[0].src[0].kind(),
+            OperandKind::SpecialReg {
+                reg: expected_reg,
+                dwords: 1,
+            }
+        );
+        assert_eq!(expected_reg.name(), expected_name);
+    }
+}
+
+#[test]
+fn decode_reachable_follows_swappc_in_blob_and_external() {
+    // 1. In-blob PC-relative s_swappc_b64 + s_setpc_b64 return:
+    //   0x00: s_getpc_b64 s[0:1]          (next = 0x04)
+    //   0x04: s_add_u32 s0, s0, 20        (inline 128+20=148 -> target = 0x04 + 20 = 0x18)
+    //   0x08: s_addc_u32 s1, s1, 0        (inline 128)
+    //   0x0C: s_swappc_b64 s[2:3], s[0:1] (opc=0x21, dst=s2, src0=s0; returns to 0x10)
+    //   0x10: s_endpgm
+    //   0x14: 0xFFFF_FFFF (unreachable data word between caller and callee!)
+    //   0x18: s_nop 0 (callee entry)
+    //   0x1C: s_setpc_b64 s[2:3] (callee return)
+    let words = [
+        (0x17Du32 << 23) | (0x1F << 8),
+        (0b10u32 << 30) | (148 << 8),
+        (0b10u32 << 30) | (0x04 << 23) | (1 << 16) | (128 << 8) | 1,
+        (0x17Du32 << 23) | (2 << 16) | (0x21 << 8),
+        (0x17Fu32 << 23) | (0x01 << 16),
+        0xFFFF_FFFFu32,
+        (0x17Fu32 << 23),
+        (0x17Du32 << 23) | (0x20 << 8) | 2,
+    ];
+    let prog = decode_reachable(&words_to_bytes(&words), DecodeOptions::default()).unwrap();
+    let pcs: Vec<u32> = prog.insts.iter().map(|i| i.pc).collect();
+    assert_eq!(pcs, vec![0x00, 0x04, 0x08, 0x0C, 0x10, 0x18, 0x1C]);
+
+    // 2. External VS fetch s_swappc_b64 (target in user SGPRs s[0:1], not PC-relative):
+    //    decode_reachable continues cleanly to the following instruction!
+    let ext_words = [
+        (0x17Du32 << 23) | (30 << 16) | (0x21 << 8), // s_swappc_b64 s[30:31], s[0:1]
+        (0x17Fu32 << 23) | (0x01 << 16),             // s_endpgm
+    ];
+    let ext = decode_reachable(&words_to_bytes(&ext_words), DecodeOptions::default()).unwrap();
+    assert_eq!(ext.insts.len(), 2);
+    assert_eq!(ext.insts[0].opcode, Opcode::SSwappcB64);
+    assert_eq!(ext.insts[1].opcode, Opcode::SEndpgm);
+}
+
+#[test]
+fn resolve_pc_relative_rejects_inverted_scc_clobber_and_dangling_carry_and_handles_sethalt() {
+    // 1. Inverted order (`s_addc_u32` BEFORE `s_add_u32`) must NOT resolve!
+    //   0x00: s_getpc_b64 s[0:1]
+    //   0x04: s_addc_u32 s1, s1, 0
+    //   0x08: s_add_u32 s0, s0, 20
+    //   0x0C: s_setpc_b64 s[0:1]
+    let inverted = [
+        (0x17Du32 << 23) | (0x1F << 8),
+        (0b10u32 << 30) | (0x04 << 23) | (1 << 16) | (128 << 8) | 1,
+        (0b10u32 << 30) | (148 << 8),
+        (0x17Du32 << 23) | (0x20 << 8),
+    ];
+    let inv_prog = decode_linear(&words_to_bytes(&inverted), DecodeOptions::default()).unwrap();
+    assert_eq!(
+        resolve_pc_relative_target(&inv_prog.insts, 3, &inv_prog.literals),
+        None,
+        "s_addc_u32 before s_add_u32 must be rejected"
+    );
+
+    // 2. Carry/borrow without low-half `s_add_u32`/`s_sub_u32` must NOT resolve!
+    let dangling_carry = [
+        (0x17Du32 << 23) | (0x1F << 8),
+        (0b10u32 << 30) | (0x04 << 23) | (1 << 16) | (128 << 8) | 1,
+        (0x17Du32 << 23) | (0x20 << 8),
+    ];
+    let dc_prog = decode_linear(&words_to_bytes(&dangling_carry), DecodeOptions::default()).unwrap();
+    assert_eq!(
+        resolve_pc_relative_target(&dc_prog.insts, 2, &dc_prog.literals),
+        None,
+        "s_addc_u32 without s_add_u32 must be rejected"
+    );
+
+    // 3. Intervening SCC-clobbering SALU (`s_add_u32 s4, s4, 1`) between `s_add_u32 s0` and
+    //    `s_addc_u32 s1` must NOT resolve!
+    let scc_clobber = [
+        (0x17Du32 << 23) | (0x1F << 8),
+        (0b10u32 << 30) | (148 << 8),                                  // s_add_u32 s0, s0, 20
+        (0b10u32 << 30) | (4 << 16) | (129 << 8) | 4,                  // s_add_u32 s4, s4, 1 (clobbers SCC!)
+        (0b10u32 << 30) | (0x04 << 23) | (1 << 16) | (128 << 8) | 1,   // s_addc_u32 s1, s1, 0
+        (0x17Du32 << 23) | (0x20 << 8),                                // s_setpc_b64 s[0:1]
+    ];
+    let sc_prog = decode_linear(&words_to_bytes(&scc_clobber), DecodeOptions::default()).unwrap();
+    assert_eq!(
+        resolve_pc_relative_target(&sc_prog.insts, 4, &sc_prog.literals),
+        None,
+        "SCC clobber between s_add_u32 and s_addc_u32 must be rejected"
+    );
+
+    // 4. Intervening SCC-preserving SALU (`s_mov_b32 s4, 0`) between `s_add_u32` and `s_addc_u32`
+    //    STILL resolves cleanly!
+    let scc_ok = [
+        (0x17Du32 << 23) | (0x1F << 8),                                // pc=0, next=4
+        (0b10u32 << 30) | (148 << 8),                                  // s_add_u32 s0, s0, 20 -> target=24
+        (0x17Du32 << 23) | (4 << 16) | (0x03 << 8) | 128,              // s_mov_b32 s4, 0 (preserves SCC)
+        (0b10u32 << 30) | (0x04 << 23) | (1 << 16) | (128 << 8) | 1,   // s_addc_u32 s1, s1, 0
+        (0x17Du32 << 23) | (0x20 << 8),                                // s_setpc_b64 s[0:1]
+    ];
+    let ok_prog = decode_linear(&words_to_bytes(&scc_ok), DecodeOptions::default()).unwrap();
+    assert_eq!(
+        resolve_pc_relative_target(&ok_prog.insts, 4, &ok_prog.literals),
+        Some(24)
+    );
+
+    // 5. `s_sethalt 0` falls through, `s_sethalt 1` stops reachability before trailing garbage.
+    let halt_words = [
+        (0x17Fu32 << 23) | (0x0D << 16),      // s_sethalt 0 (no-op, continues)
+        (0x17Fu32 << 23) | (0x0D << 16) | 1,  // s_sethalt 1 (halts wave -> Flow::Stop)
+        0xFFFF_FFFFu32,                       // unreachable trailing data
+    ];
+    let hp = decode_reachable(&words_to_bytes(&halt_words), DecodeOptions::default()).unwrap();
+    assert_eq!(hp.insts.len(), 2);
+    assert_eq!(hp.insts[0].opcode, Opcode::SSethalt);
+    assert_eq!(hp.insts[1].opcode, Opcode::SSethalt);
+}

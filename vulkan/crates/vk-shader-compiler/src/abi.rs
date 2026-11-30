@@ -33,6 +33,7 @@ pub struct ProgramMeta {
     pub mesh_topology: u8,
     pub osg1_targets: Vec<(u32, ComponentType, u8)>,
     pub ps_inputs: Vec<PsInputRecord>,
+    pub vs_inputs: Vec<(u32, ComponentType)>,
     pub gs_inputs: Vec<(u8, u32)>,
     pub gs_outputs: Vec<(u8, u32)>,
     pub stage_link: Option<StageLinkMap>,
@@ -60,6 +61,7 @@ impl ProgramMeta {
             mesh_topology: 2, // Triangles
             osg1_targets: Vec::new(),
             ps_inputs: Vec::new(),
+            vs_inputs: Vec::new(),
             gs_inputs: Vec::new(),
             gs_outputs: Vec::new(),
             stage_link: None,
@@ -83,6 +85,14 @@ impl ProgramMeta {
             }
         }
         osg1_targets.sort_by_key(|t| t.0);
+        let mut vs_inputs: Vec<(u32, ComponentType)> = header
+            .isg1
+            .iter()
+            .filter(|e| e.system_value == 0)
+            .map(|e| (e.register, e.component_type))
+            .collect();
+        vs_inputs.sort_by_key(|t| t.0);
+        vs_inputs.dedup_by_key(|t| t.0);
         let gs_inputs: Vec<(u8, u32)> = header
             .isg1
             .iter()
@@ -105,6 +115,7 @@ impl ProgramMeta {
             mesh_topology: header.mesh_topology,
             osg1_targets,
             ps_inputs: header.ps_inputs.clone(),
+            vs_inputs,
             gs_inputs,
             gs_outputs,
             stage_link: None,
@@ -155,6 +166,7 @@ pub struct ShaderAbi {
     pub base_instance: Option<ValueId>,
     pub pos_out: Option<ValueId>,
     pub param_outputs: [Option<ValueId>; 32],
+    pub vs_input_vars: FxHashMap<u32, (ValueId, TypeId)>,
     // MeshEXT staging (`Workgroup`) & outputs (strictly `%ms_cull` before `%ms_out_vtx`)
     pub ms_counts_wg: Option<ValueId>,
     pub ms_prim_written_wg: Option<ValueId>,
@@ -282,6 +294,7 @@ impl ShaderAbi {
             base_instance: None,
             pos_out: None,
             param_outputs: [None; 32],
+            vs_input_vars: FxHashMap::default(),
             ms_counts_wg: None,
             ms_prim_written_wg: None,
             ms_vtx_pos_wg: None,

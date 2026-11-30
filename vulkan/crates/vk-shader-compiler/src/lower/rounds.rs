@@ -219,6 +219,16 @@ impl LowerCtx<'_> {
                     let f = self.b.const_u32(fallthrough as u32);
                     self.b.select(cv, t, f)
                 }
+                CfgTerm::Call {
+                    target,
+                    ret_pc,
+                    link_dst,
+                    ..
+                } => {
+                    self.write_pc_offset_to_reg(link_dst, ret_pc);
+                    self.b.const_u32(target as u32)
+                }
+                CfgTerm::IndirectReturn { src } => self.resolve_indirect_return_pc(src, c_done),
                 CfgTerm::EndPgm => c_done,
             };
             self.b.store(pc_var, next_pc, MemoryAccess::NONE);
@@ -476,10 +486,15 @@ fn spill_live_values_into_post(
 
     if !prepended.is_empty() {
         let m = ctx.b.module_mut();
-        let pb = m.func_mut(func).block_mut(post_blk);
-        let old = std::mem::take(&mut pb.insts);
-        pb.insts = prepended;
-        pb.insts.extend(old);
+        let f = m.func_mut(func);
+        let insert_at = f
+            .block(post_blk)
+            .insts
+            .iter()
+            .take_while(|&&id| matches!(f.inst(id).op, Op::Phi(_)))
+            .count();
+        let pb = f.block_mut(post_blk);
+        pb.insts.splice(insert_at..insert_at, prepended);
     }
 
     if !remap.is_empty() {
@@ -563,9 +578,16 @@ fn ensure_available_in_post(
     );
     {
         let f = ctx.b.module_mut().func_mut(func);
+        let first_non_phi = f
+            .block(def_blk)
+            .insts
+            .iter()
+            .take_while(|&&id| matches!(f.inst(id).op, Op::Phi(_)))
+            .count();
         let blk = f.block_mut(def_blk);
         if let Some(pos) = blk.insts.iter().position(|&id| id == def_iid) {
-            blk.insts.insert(pos + 1, store_iid);
+            let insert_at = (pos + 1).max(first_non_phi);
+            blk.insts.insert(insert_at, store_iid);
         } else {
             blk.insts.push(store_iid);
         }

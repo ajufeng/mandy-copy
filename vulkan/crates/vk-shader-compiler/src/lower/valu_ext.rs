@@ -8,7 +8,7 @@ use vk_spv_ir::{GlslOp, InstFlags, MemoryAccess, Op, StorageClass, ValueId};
 
 use super::LowerCtx;
 use super::scalar_ops::{iadd_carry_ty, smul_hi_i32, umul_full_u32};
-use super::valu_helpers::{default_vcc_op, read_valu_src_u32, write_valu_dst_u32};
+use super::valu_helpers::{default_vcc_op, read_valu_src_f32, read_valu_src_u32, write_valu_dst_u32};
 use crate::error::CompileError;
 use crate::wave::{WaveOps, extract_lane_bit};
 
@@ -252,6 +252,16 @@ pub(crate) fn try_lower_valu_ext(
         Opcode::VDivFixupF32 => {
             lower_div_fixup_f32(ctx, inst, mods);
         }
+        Opcode::VCubeidF32 | Opcode::VCubescF32 | Opcode::VCubetcF32 | Opcode::VCubemaF32 => {
+            lower_cube_f32(ctx, inst, mods);
+        }
+        Opcode::VLdexpF32 => {
+            let x = read_valu_src_f32(ctx, inst, 0, mods);
+            let e_raw = read_valu_src_u32(ctx, inst, 1);
+            let e = ctx.b.bitcast(i32_ty, e_raw);
+            let r = emit_ldexp_f32(ctx, x, e);
+            ctx.write_f32_mod(inst.dst, r, mods);
+        }
         Opcode::VPermlane16B32 | Opcode::VPermlanex16B32 => {
             lower_permlane16(ctx, inst, mods);
         }
@@ -266,6 +276,127 @@ pub(crate) fn try_lower_valu_ext(
     }
 
     Ok(true)
+}
+
+fn lower_cube_f32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) {
+    let f32_ty = ctx.b.ty_f32();
+    let bool_ty = ctx.b.ty_bool();
+    let x = read_valu_src_f32(ctx, inst, 0, mods);
+    let y = read_valu_src_f32(ctx, inst, 1, mods);
+    let z = read_valu_src_f32(ctx, inst, 2, mods);
+
+    let ax = ctx.b.glsl(f32_ty, GlslOp::FAbs, &[x], InstFlags::NONE);
+    let ay = ctx.b.glsl(f32_ty, GlslOp::FAbs, &[y], InstFlags::NONE);
+    let az = ctx.b.glsl(f32_ty, GlslOp::FAbs, &[z], InstFlags::NONE);
+
+    // Major-axis priority: |z| >= |x| && |z| >= |y| -> Z; else |y| >= |x| -> Y; else X.
+    let zx = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::FOrdGreaterThanEqual(az, ax));
+    let zy = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::FOrdGreaterThanEqual(az, ay));
+    let zmaj = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(zx, zy));
+    let yx = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::FOrdGreaterThanEqual(ay, ax));
+    let not_z = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(zmaj));
+    let ymaj = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(not_z, yx));
+
+    let f0 = ctx.b.const_f32(0.0);
+    let pick = |ctx: &mut LowerCtx<'_>, zv: ValueId, yv: ValueId, xv: ValueId| -> ValueId {
+        let xy = ctx.b.select(ymaj, yv, xv);
+        ctx.b.select(zmaj, zv, xy)
+    };
+
+    let r = match inst.opcode {
+        Opcode::VCubemaF32 => {
+            // Major axis * 2.0 (signed), returning +0.0 whenever the selected major axis is +/-0.0.
+            let m = pick(ctx, z, y, x);
+            let is_z = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdEqual(m, f0));
+            let f2 = ctx.b.const_f32(2.0);
+            let m2 = ctx.b.fmul_no_contraction(m, f2);
+            ctx.b.select(is_z, f0, m2)
+        }
+        Opcode::VCubeidF32 => {
+            let xn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(x, f0));
+            let yn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(y, f0));
+            let zn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(z, f0));
+            let c0 = ctx.b.const_f32(0.0);
+            let c1 = ctx.b.const_f32(1.0);
+            let c2 = ctx.b.const_f32(2.0);
+            let c3 = ctx.b.const_f32(3.0);
+            let c4 = ctx.b.const_f32(4.0);
+            let c5 = ctx.b.const_f32(5.0);
+            let zv = ctx.b.select(zn, c5, c4);
+            let yv = ctx.b.select(yn, c3, c2);
+            let xv = ctx.b.select(xn, c1, c0);
+            pick(ctx, zv, yv, xv)
+        }
+        Opcode::VCubescF32 => {
+            let xn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(x, f0));
+            let zn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(z, f0));
+            let neg_x = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FNegate(x));
+            let neg_z = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FNegate(z));
+            let zv = ctx.b.select(zn, neg_x, x);
+            let xv = ctx.b.select(xn, z, neg_z);
+            pick(ctx, zv, x, xv)
+        }
+        _ => {
+            // VCubetcF32: +Z/-Z -> -y, +Y -> +z, -Y -> -z, +X/-X -> -y
+            let yn = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(y, f0));
+            let neg_y = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FNegate(y));
+            let neg_z = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FNegate(z));
+            let yv = ctx.b.select(yn, neg_z, z);
+            pick(ctx, neg_y, yv, neg_y)
+        }
+    };
+    ctx.write_f32_mod(inst.dst, r, mods);
+}
+
+/// Exact single-rounded IEEE-754 `ldexp(x, e)` (`x * 2^e`) using three exact normal power-of-2
+/// `FMul` steps (`e = e1 + e2 + e3`, each in `[-100, +100]`, applied `e3` -> `e2` -> `e1`).
+/// Preserves `±0.0`, `±Inf`, `NaN`, subnormals, and extreme `i32` exponents with zero UB.
+pub(crate) fn emit_ldexp_f32(ctx: &mut LowerCtx<'_>, x: ValueId, e_i32: ValueId) -> ValueId {
+    let i32_ty = ctx.b.ty_i32();
+    let u32_ty = ctx.b.ty_u32();
+    let f32_ty = ctx.b.ty_f32();
+    let c_min = ctx.b.const_i32(-278);
+    let c_max = ctx.b.const_i32(278);
+    let c_n100 = ctx.b.const_i32(-100);
+    let c_p100 = ctx.b.const_i32(100);
+    let c_bias = ctx.b.const_i32(127);
+    let c23 = ctx.b.const_u32(23);
+
+    let e_cl = ctx
+        .b
+        .glsl(i32_ty, GlslOp::SClamp, &[e_i32, c_min, c_max], InstFlags::NONE);
+    let e1 = ctx
+        .b
+        .glsl(i32_ty, GlslOp::SClamp, &[e_cl, c_n100, c_p100], InstFlags::NONE);
+    let rem1 = ctx.b.isub(e_cl, e1);
+    let e2 = ctx
+        .b
+        .glsl(i32_ty, GlslOp::SClamp, &[rem1, c_n100, c_p100], InstFlags::NONE);
+    let e3 = ctx.b.isub(rem1, e2);
+
+    let pow2 = |ctx: &mut LowerCtx<'_>, k: ValueId| -> ValueId {
+        let biased = ctx.b.iadd(k, c_bias);
+        let biased_u = ctx.b.bitcast(u32_ty, biased);
+        let bits = ctx.b.shift_left(biased_u, c23);
+        ctx.b.bitcast(f32_ty, bits)
+    };
+    let p3 = pow2(ctx, e3);
+    let p2 = pow2(ctx, e2);
+    let p1 = pow2(ctx, e1);
+
+    let t1 = ctx.b.fmul_no_contraction(x, p3);
+    let t2 = ctx.b.fmul_no_contraction(t1, p2);
+    ctx.b.fmul_no_contraction(t2, p1)
 }
 
 fn lower_div_fixup_f32(ctx: &mut LowerCtx<'_>, inst: &MachineInst, mods: ValuMods) {

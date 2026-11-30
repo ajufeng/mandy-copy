@@ -39,6 +39,19 @@ pub enum CfgTerm {
         taken: usize,
         fallthrough: usize,
     },
+    /// Resolved in-blob subroutine call (`s_swappc_b64` or `s_call_b64`): writes `code_base + ret_pc`
+    /// into `link_dst` and transfers control to `target`.
+    Call {
+        target: usize,
+        ret_block: Option<usize>,
+        ret_pc: u32,
+        link_dst: Operand,
+    },
+    /// Unresolved indirect return (`s_setpc_b64 s[src:src+1]`): dynamically dispatches
+    /// `src - code_base` against [`CfgAnalysis::call_return_sites`].
+    IndirectReturn {
+        src: Operand,
+    },
     /// Program termination (`s_endpgm*` / `s_code_end` / end of stream).
     EndPgm,
 }
@@ -95,6 +108,8 @@ pub struct CfgAnalysis {
     pub is_reducible: bool,
     pub schedule_mode: ScheduleMode,
     pub region_tree: Vec<RegionNode>,
+    /// `(ret_pc, ret_block_id)` return dispatch table for in-blob `s_swappc_b64` / `s_call_b64` calls.
+    pub call_return_sites: Vec<(u32, usize)>,
     pub has_barrier: bool,
     pub has_wqm: bool,
     pub disables_ftz32: bool,
@@ -139,6 +154,7 @@ impl CfgAnalysis {
         leaders.insert(0usize);
 
         let mut resolved_targets: FxHashMap<usize, u32> = FxHashMap::default();
+        let mut resolved_calls: FxHashMap<usize, u32> = FxHashMap::default();
         for (idx, inst) in program.insts.iter().enumerate() {
             if inst.opcode == Opcode::SBranch || inst.opcode.is_sopp_branch() {
                 let target_pc = resolve_rel16_target(inst)?;
@@ -153,8 +169,27 @@ impl CfgAnalysis {
                 if idx + 1 < program.insts.len() {
                     leaders.insert(idx + 1);
                 }
+            } else if inst.opcode == Opcode::SCallB64 {
+                let target_pc = resolve_rel16_target(inst)?;
+                if let Some(&target_idx) = pc_to_inst.get(&target_pc) {
+                    leaders.insert(target_idx);
+                    resolved_calls.insert(idx, target_pc);
+                    if idx + 1 < program.insts.len() {
+                        leaders.insert(idx + 1);
+                    }
+                }
+            } else if inst.opcode == Opcode::SSwappcB64 {
+                if let Some(target_pc) = resolve_pc_rel_target(program, idx)
+                    && let Some(&target_idx) = pc_to_inst.get(&target_pc)
+                {
+                    leaders.insert(target_idx);
+                    resolved_calls.insert(idx, target_pc);
+                    if idx + 1 < program.insts.len() {
+                        leaders.insert(idx + 1);
+                    }
+                }
             } else if inst.opcode == Opcode::SSetpcB64 {
-                if let Some(target_pc) = resolve_far_jump_pc(program, idx)
+                if let Some(target_pc) = resolve_pc_rel_target(program, idx)
                     && let Some(&target_idx) = pc_to_inst.get(&target_pc)
                 {
                     leaders.insert(target_idx);
@@ -163,7 +198,9 @@ impl CfgAnalysis {
                 if idx + 1 < program.insts.len() {
                     leaders.insert(idx + 1);
                 }
-            } else if inst.opcode.is_endpgm() && idx + 1 < program.insts.len() {
+            } else if (inst.opcode.is_endpgm() || is_halt_terminator(inst))
+                && idx + 1 < program.insts.len()
+            {
                 leaders.insert(idx + 1);
             }
         }
@@ -180,6 +217,7 @@ impl CfgAnalysis {
         let num_blocks = leader_vec.len();
         let mut blocks = Vec::with_capacity(num_blocks);
         let mut has_barrier = false;
+        let mut call_return_sites: Vec<(u32, usize)> = Vec::new();
 
         for bid in 0..num_blocks {
             let start = leader_vec[bid];
@@ -209,14 +247,32 @@ impl CfgAnalysis {
                 None
             };
 
-            let (body_end, term) = if last.opcode.is_endpgm() {
+            let (body_end, term) = if last.opcode.is_endpgm() || is_halt_terminator(last) {
                 (last_idx, CfgTerm::EndPgm)
             } else if last.opcode == Opcode::SBranch {
                 let tpc = resolved_targets[&last_idx];
                 (last_idx, CfgTerm::Jump(pc_to_block[&tpc]))
+            } else if let Some(&tpc) = resolved_calls.get(&last_idx) {
+                let target = pc_to_block[&tpc];
+                let ret_pc = last.next_pc();
+                let ret_block = pc_to_block.get(&ret_pc).copied();
+                if let Some(rb) = ret_block {
+                    call_return_sites.push((ret_pc, rb));
+                }
+                (
+                    last_idx,
+                    CfgTerm::Call {
+                        target,
+                        ret_block,
+                        ret_pc,
+                        link_dst: last.dst,
+                    },
+                )
             } else if last.opcode == Opcode::SSetpcB64 {
                 if let Some(&tpc) = resolved_targets.get(&last_idx) {
                     (last_idx, CfgTerm::Jump(pc_to_block[&tpc]))
+                } else if !resolved_calls.is_empty() {
+                    (last_idx, CfgTerm::IndirectReturn { src: last.src[0] })
                 } else {
                     return Err(CompileError::InvalidCfg {
                         pc: last.pc,
@@ -256,7 +312,17 @@ impl CfgAnalysis {
                         succs.push(fallthrough);
                     }
                 }
-                CfgTerm::EndPgm => {}
+                CfgTerm::Call {
+                    target, ret_block, ..
+                } => {
+                    succs.push(target);
+                    if let Some(rb) = ret_block
+                        && rb != target
+                    {
+                        succs.push(rb);
+                    }
+                }
+                CfgTerm::IndirectReturn { .. } | CfgTerm::EndPgm => {}
             }
 
             blocks.push(CfgBlock {
@@ -300,7 +366,7 @@ impl CfgAnalysis {
         } else {
             usize::from(key.max_structured_depth)
         };
-        let region_tree = if key.force_dispatch_loop || !is_reducible {
+        let region_tree = if key.force_dispatch_loop || !is_reducible || !call_return_sites.is_empty() {
             vec![RegionNode::DispatchLoop {
                 blocks: rpo.clone(),
             }]
@@ -336,6 +402,7 @@ impl CfgAnalysis {
             is_reducible,
             schedule_mode,
             region_tree,
+            call_return_sites,
             has_barrier,
             has_wqm,
             disables_ftz32,
@@ -472,6 +539,12 @@ fn scan_inst_properties(
     }
 }
 
+/// Returns `true` if `inst` is `s_sethalt` with bit 0 set (`imm & 1 != 0`), which halts the wave.
+#[inline]
+fn is_halt_terminator(inst: &MachineInst) -> bool {
+    inst.opcode == Opcode::SSethalt && (inst.src[0].imm_i32().unwrap_or(0) & 1) != 0
+}
+
 fn is_cross_lane_op(op: Opcode) -> bool {
     matches!(
         op,
@@ -509,47 +582,13 @@ fn resolve_rel16_target(inst: &MachineInst) -> Result<u32, CompileError> {
     })
 }
 
-fn resolve_far_jump_pc(program: &DecodedProgram, setpc_idx: usize) -> Option<u32> {
-    if setpc_idx < 3 {
-        return None;
-    }
-    let getpc = &program.insts[setpc_idx - 3];
-    let lo_op = &program.insts[setpc_idx - 2];
-    let hi_op = &program.insts[setpc_idx - 1];
-    let setpc = &program.insts[setpc_idx];
-    if getpc.opcode != Opcode::SGetpcB64 || setpc.opcode != Opcode::SSetpcB64 {
-        return None;
-    }
-    if getpc.next_pc() != lo_op.pc || lo_op.next_pc() != hi_op.pc || hi_op.next_pc() != setpc.pc {
-        return None;
-    }
-    let OperandKind::Sgpr { reg: r, dwords: 2 } = setpc.src[0].kind() else {
-        return None;
-    };
-    if !matches!(getpc.dst.kind(), OperandKind::Sgpr { reg: d, dwords: 2 } if d == r) {
-        return None;
-    }
-    let is_sub = match (lo_op.opcode, hi_op.opcode) {
-        (Opcode::SAddU32, Opcode::SAddcU32) => false,
-        (Opcode::SSubU32, Opcode::SSubbU32) => true,
-        _ => return None,
-    };
-    let get_imm = |op: Operand| {
-        program
-            .literal(op)
-            .or_else(|| op.imm_i32().map(|v| v as u32))
-    };
-    let lo = get_imm(lo_op.src[1]).or_else(|| (!is_sub).then(|| get_imm(lo_op.src[0])).flatten())?;
-    let hi = get_imm(hi_op.src[1]).or_else(|| (!is_sub).then(|| get_imm(hi_op.src[0])).flatten())?;
-    let mut k = i64::from(lo);
-    if hi == 0xFFFF_FFFF {
-        k -= 1i64 << 32;
-    } else if hi != 0 {
-        return None;
-    }
-    if is_sub {
-        k = -k;
-    }
-    u32::try_from(i64::from(getpc.next_pc()) + k).ok()
+/// Delegates to [`vk_rdna_decode::resolve_pc_relative_target`] so CFG and decoder stay 100% aligned.
+fn resolve_pc_rel_target(program: &DecodedProgram, inst_idx: usize) -> Option<u32> {
+    let target = vk_rdna_decode::resolve_pc_relative_target(
+        &program.insts,
+        inst_idx,
+        &program.literals,
+    )?;
+    u32::try_from(target).ok()
 }
 

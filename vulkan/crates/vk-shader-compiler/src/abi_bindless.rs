@@ -574,4 +574,35 @@ impl ShaderAbi {
 
         b.switch_to_block(pm);
     }
+
+    /// Lazily declares a Vertex Shader input attribute (`Location(reg)`) for fetch-program calls
+    /// (`s_swappc_b64` in VS) and returns `(var_id, vec4_ty, elem_ty)`.
+    pub fn ensure_vs_input(
+        &mut self,
+        b: &mut IrBuilder,
+        reg: u32,
+        ctype: vk_rdna_decode::ComponentType,
+    ) -> (ValueId, TypeId, TypeId) {
+        let elem_ty = match ctype {
+            vk_rdna_decode::ComponentType::Uint => b.ty_u32(),
+            vk_rdna_decode::ComponentType::Sint => b.ty_i32(),
+            _ => b.ty_f32(),
+        };
+        let vec_ty = b.ty_vec(elem_ty, 4);
+        if let Some(&(var, _)) = self.vs_input_vars.get(&reg) {
+            return (var, vec_ty, elem_ty);
+        }
+        let name = format!("vin{reg}");
+        let (_, var) = b.add_global(
+            StorageClass::Input,
+            vec_ty,
+            VarDecorations {
+                location: Some(reg),
+                ..Default::default()
+            },
+            Some(&name),
+        );
+        self.vs_input_vars.insert(reg, (var, vec_ty));
+        (var, vec_ty, elem_ty)
+    }
 }

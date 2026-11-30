@@ -24,6 +24,9 @@ pub enum SpecialReg {
     ExecZ = 10,
     LdsDirect = 11,
     Off = 12,
+    SharedBase = 13,
+    SharedLimit = 14,
+    PrivateBase = 15,
     Ttmp0 = 16,
     Ttmp1 = 17,
     Ttmp2 = 18,
@@ -40,6 +43,8 @@ pub enum SpecialReg {
     Ttmp13 = 29,
     Ttmp14 = 30,
     Ttmp15 = 31,
+    PrivateLimit = 32,
+    PopsExitingWaveId = 33,
 }
 
 impl SpecialReg {
@@ -82,7 +87,12 @@ impl SpecialReg {
             10 => Self::ExecZ,
             11 => Self::LdsDirect,
             12 => Self::Off,
+            13 => Self::SharedBase,
+            14 => Self::SharedLimit,
+            15 => Self::PrivateBase,
             16..=31 => Self::ttmp(v - 16),
+            32 => Self::PrivateLimit,
+            33 => Self::PopsExitingWaveId,
             _ => Self::Null,
         }
     }
@@ -104,6 +114,11 @@ impl SpecialReg {
             Self::ExecZ => "src_execz",
             Self::LdsDirect => "src_lds_direct",
             Self::Off => "off",
+            Self::SharedBase => "src_shared_base",
+            Self::SharedLimit => "src_shared_limit",
+            Self::PrivateBase => "src_private_base",
+            Self::PrivateLimit => "src_private_limit",
+            Self::PopsExitingWaveId => "src_pops_exiting_wave_id",
             Self::Ttmp0 => "ttmp0",
             Self::Ttmp1 => "ttmp1",
             Self::Ttmp2 => "ttmp2",

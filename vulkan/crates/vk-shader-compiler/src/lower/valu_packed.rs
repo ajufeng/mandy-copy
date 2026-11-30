@@ -5,8 +5,46 @@ use vk_spv_ir::{GlslOp, InstFlags, Op, ValueId};
 
 use super::LowerCtx;
 use super::valu_f16::write_valu_dst_u16;
-use super::valu_helpers::{read_valu_src_f32, read_valu_src_u32};
+use super::valu_helpers::{apply_dpp_src0, emit_fma_f32, read_valu_src_f32, read_valu_src_u32};
 use crate::error::CompileError;
+
+/// Reads source `idx` (`0..=2`) of `v_fma_mix_*` as `f32`, widening `f16` selected by `op_sel`
+/// when `op_sel_hi[idx] == 1`, then applying `abs` (`mods.abs` = `neg_hi`) and `neg` (`mods.neg` = `neg_lo`).
+///
+/// Per native RDNA2 `gfx1036` hardware measurement (`docs/shader_validation.md`), float inline
+/// constants with `op_sel_hi[idx] == 1` occupy `[15:0]` with `0x0000` in `[31:16]`, so
+/// `op_sel_hi = 1, op_sel = 1` selects `+0.0`.
+fn read_fma_mix_src(ctx: &mut LowerCtx<'_>, op: Operand, mods: ValuMods, idx: u8) -> ValueId {
+    let f32_ty = ctx.b.ty_f32();
+    let f16_ty = ctx.b.ty_f16();
+    let u16_ty = ctx.b.ty_u16();
+    let is_f16 = ((mods.op_sel_hi >> idx) & 1) != 0;
+    let mut val = if is_f16 {
+        let pick_hi = ((mods.op_sel >> idx) & 1) != 0;
+        let raw = ctx.read_op_u32_offset(op, 0, true);
+        let half_u32 = if pick_hi {
+            let c16 = ctx.b.const_u32(16);
+            ctx.b.shift_right_logical(raw, c16)
+        } else {
+            let c_ffff = ctx.b.const_u32(0xFFFF);
+            ctx.b.bitwise_and(raw, c_ffff)
+        };
+        let h_u16 = ctx.b.emit_val(u16_ty, InstFlags::NONE, Op::UConvert(half_u32));
+        let h_f16 = ctx.b.bitcast(f16_ty, h_u16);
+        ctx.b
+            .emit_val(f32_ty, InstFlags::NO_CONTRACTION, Op::FConvert(h_f16))
+    } else {
+        let bits = ctx.read_op_u32(op);
+        ctx.b.bitcast(f32_ty, bits)
+    };
+    if ((mods.abs >> idx) & 1) != 0 {
+        val = ctx.b.glsl(f32_ty, GlslOp::FAbs, &[val], InstFlags::NONE);
+    }
+    if ((mods.neg >> idx) & 1) != 0 {
+        val = ctx.b.emit_val(f32_ty, InstFlags::NONE, Op::FNegate(val));
+    }
+    val
+}
 
 fn read_pk_f16_pair(
     ctx: &mut LowerCtx<'_>,
@@ -137,6 +175,51 @@ pub(crate) fn try_lower_valu_packed(
     let bool_ty = ctx.b.ty_bool();
 
     match inst.opcode {
+        // --- VOP3P Mixed-Precision FMA (`v_fma_mix_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16`) ---
+        Opcode::VFmaMixF32 | Opcode::VFmaMixloF16 | Opcode::VFmaMixhiF16 => {
+            let a = read_fma_mix_src(ctx, inst.src[0], mods, 0);
+            let b = read_fma_mix_src(ctx, inst.src[1], mods, 1);
+            let c = read_fma_mix_src(ctx, inst.src[2], mods, 2);
+            let mut r = emit_fma_f32(ctx, a, b, c);
+            if mods.clamp {
+                // DX10_CLAMP=1: map NaN -> +0.0 before GLSL.std.450 FClamp.
+                let f0 = ctx.b.const_f32(0.0);
+                let f1 = ctx.b.const_f32(1.0);
+                let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(r));
+                let safe = ctx.b.select(is_nan, f0, r);
+                r = ctx.b.glsl(
+                    f32_ty,
+                    GlslOp::FClamp,
+                    &[safe, f0, f1],
+                    InstFlags::NO_CONTRACTION,
+                );
+            }
+            if inst.opcode == Opcode::VFmaMixF32 {
+                let bits = ctx.b.bitcast(u32_ty, r);
+                ctx.write_op_u32(inst.dst, bits);
+            } else {
+                let u16_ty = ctx.b.ty_u16();
+                let h_f16 = ctx
+                    .b
+                    .emit_val(f16_ty, InstFlags::NO_CONTRACTION, Op::FConvert(r));
+                let h_u16 = ctx.b.bitcast(u16_ty, h_f16);
+                let h_u32 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::UConvert(h_u16));
+                let old = ctx.read_op_u32(inst.dst);
+                let merged = if inst.opcode == Opcode::VFmaMixhiF16 {
+                    let c_ffff = ctx.b.const_u32(0xFFFF);
+                    let c16 = ctx.b.const_u32(16);
+                    let lo = ctx.b.bitwise_and(old, c_ffff);
+                    let hi = ctx.b.shift_left(h_u32, c16);
+                    ctx.b.bitwise_or(lo, hi)
+                } else {
+                    let c_hi = ctx.b.const_u32(0xFFFF_0000);
+                    let hi = ctx.b.bitwise_and(old, c_hi);
+                    ctx.b.bitwise_or(hi, h_u32)
+                };
+                ctx.write_op_u32(inst.dst, merged);
+            }
+        }
+
         // --- Packed VOP3P F16x2 ---
         Opcode::VPkAddF16 | Opcode::VPkMulF16 | Opcode::VPkMaxF16 | Opcode::VPkMinF16 => {
             let (a0, a1) = read_pk_f16_pair(ctx, inst.src[0], mods, 0);
@@ -162,6 +245,45 @@ pub(crate) fn try_lower_valu_packed(
             let (a0, a1) = read_pk_f16_pair(ctx, inst.src[0], mods, 0);
             let (b0, b1) = read_pk_f16_pair(ctx, inst.src[1], mods, 1);
             let (c0, c1) = read_pk_f16_pair(ctx, inst.src[2], mods, 2);
+            let r0 = ctx
+                .b
+                .glsl(f16_ty, GlslOp::Fma, &[a0, b0, c0], InstFlags::NO_CONTRACTION);
+            let r1 = ctx
+                .b
+                .glsl(f16_ty, GlslOp::Fma, &[a1, b1, c1], InstFlags::NO_CONTRACTION);
+            write_pk_f16_pair(ctx, inst.dst, r0, r1, mods.clamp);
+        }
+        Opcode::VPkFmacF16 => {
+            // VOP2 `v_pk_fmac_f16 vdst, src0, vsrc1`: dual-f16 FMA into `vdst`.
+            // Per native RDNA2 `gfx1036` hardware, inline float constants occupy `[15:0]`
+            // with `0x0000` (`+0.0`) in `[31:16]`.
+            let u16_ty = ctx.b.ty_u16();
+            let c16 = ctx.b.const_u32(16);
+            let c_ffff = ctx.b.const_u32(0xFFFF);
+            let unpack_pair = |ctx: &mut LowerCtx<'_>, raw: ValueId, idx: u8| -> (ValueId, ValueId) {
+                let lo_u32 = ctx.b.bitwise_and(raw, c_ffff);
+                let hi_u32 = ctx.b.shift_right_logical(raw, c16);
+                let lo_u16 = ctx.b.emit_val(u16_ty, InstFlags::NONE, Op::UConvert(lo_u32));
+                let hi_u16 = ctx.b.emit_val(u16_ty, InstFlags::NONE, Op::UConvert(hi_u32));
+                let mut lo = ctx.b.bitcast(f16_ty, lo_u16);
+                let mut hi = ctx.b.bitcast(f16_ty, hi_u16);
+                if ((mods.abs >> idx) & 1) != 0 {
+                    lo = ctx.b.glsl(f16_ty, GlslOp::FAbs, &[lo], InstFlags::NONE);
+                    hi = ctx.b.glsl(f16_ty, GlslOp::FAbs, &[hi], InstFlags::NONE);
+                }
+                if ((mods.neg >> idx) & 1) != 0 {
+                    lo = ctx.b.emit_val(f16_ty, InstFlags::NONE, Op::FNegate(lo));
+                    hi = ctx.b.emit_val(f16_ty, InstFlags::NONE, Op::FNegate(hi));
+                }
+                (lo, hi)
+            };
+            let raw0_in = ctx.read_op_u32_offset(inst.src[0], 0, true);
+            let raw0 = apply_dpp_src0(ctx, inst, 0, raw0_in);
+            let raw1 = ctx.read_op_u32_offset(inst.src[1], 0, true);
+            let rawc = ctx.read_op_u32_offset(inst.dst, 0, true);
+            let (a0, a1) = unpack_pair(ctx, raw0, 0);
+            let (b0, b1) = unpack_pair(ctx, raw1, 1);
+            let (c0, c1) = unpack_pair(ctx, rawc, 2);
             let r0 = ctx
                 .b
                 .glsl(f16_ty, GlslOp::Fma, &[a0, b0, c0], InstFlags::NO_CONTRACTION);

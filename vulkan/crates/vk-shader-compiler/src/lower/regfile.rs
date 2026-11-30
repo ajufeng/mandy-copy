@@ -22,6 +22,18 @@ impl LowerCtx<'_> {
         self.active_ssa = None;
         self.scc_ssa = None;
         self.m0_ssa = None;
+        self.ssa_cache_block = None;
+    }
+
+    /// Ensures the intra-block SSA register cache belongs to the current SPIR-V block,
+    /// preventing any value defined in another block from violating SSA dominance.
+    #[inline]
+    fn sync_ssa_cache_block(&mut self) {
+        let cur = (self.b.current_func(), self.b.current_block());
+        if self.ssa_cache_block != Some(cur) {
+            self.invalidate_ssa_cache();
+            self.ssa_cache_block = Some(cur);
+        }
     }
 
     fn ensure_sgpr_var(&mut self, reg: u8) -> ValueId {
@@ -85,6 +97,7 @@ impl LowerCtx<'_> {
         if usize::from(reg) >= NUM_SGPRS {
             return self.b.const_u32(0);
         }
+        self.sync_ssa_cache_block();
         if let Some(&v) = self.sgpr_ssa.get(&reg) {
             return v;
         }
@@ -107,12 +120,14 @@ impl LowerCtx<'_> {
         if usize::from(reg) >= NUM_SGPRS {
             return;
         }
+        self.sync_ssa_cache_block();
         let var = self.ensure_sgpr_var(reg);
         self.b.store(var, val, MemoryAccess::NONE);
         self.sgpr_ssa.insert(reg, val);
     }
 
     pub fn read_vgpr(&mut self, reg: u8) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(&v) = self.vgpr_ssa.get(&reg) {
             return v;
         }
@@ -125,6 +140,7 @@ impl LowerCtx<'_> {
 
     /// Writes a VGPR unconditionally (used in entry prologue).
     pub fn write_vgpr_raw(&mut self, reg: u8, val: ValueId) {
+        self.sync_ssa_cache_block();
         let var = self.ensure_vgpr_var(reg);
         self.b.store(var, val, MemoryAccess::NONE);
         self.vgpr_ssa.insert(reg, val);
@@ -140,6 +156,7 @@ impl LowerCtx<'_> {
     }
 
     pub fn read_vcc_lo(&mut self) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(v) = self.vcc_lo_ssa {
             return v;
         }
@@ -152,11 +169,13 @@ impl LowerCtx<'_> {
     }
 
     pub fn write_vcc_lo(&mut self, val: ValueId) {
+        self.sync_ssa_cache_block();
         self.b.store(self.vcc_lo_var, val, MemoryAccess::NONE);
         self.vcc_lo_ssa = Some(val);
     }
 
     pub fn read_vcc_hi(&mut self) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(v) = self.vcc_hi_ssa {
             return v;
         }
@@ -169,11 +188,13 @@ impl LowerCtx<'_> {
     }
 
     pub fn write_vcc_hi(&mut self, val: ValueId) {
+        self.sync_ssa_cache_block();
         self.b.store(self.vcc_hi_var, val, MemoryAccess::NONE);
         self.vcc_hi_ssa = Some(val);
     }
 
     pub fn read_active(&mut self) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(v) = self.active_ssa {
             return v;
         }
@@ -186,11 +207,13 @@ impl LowerCtx<'_> {
     }
 
     pub fn write_active(&mut self, val: ValueId) {
+        self.sync_ssa_cache_block();
         self.b.store(self.active_var, val, MemoryAccess::NONE);
         self.active_ssa = Some(val);
     }
 
     pub fn read_scc(&mut self) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(v) = self.scc_ssa {
             return v;
         }
@@ -203,11 +226,13 @@ impl LowerCtx<'_> {
     }
 
     pub fn write_scc(&mut self, val: ValueId) {
+        self.sync_ssa_cache_block();
         self.b.store(self.scc_var, val, MemoryAccess::NONE);
         self.scc_ssa = Some(val);
     }
 
     pub fn read_m0(&mut self) -> ValueId {
+        self.sync_ssa_cache_block();
         if let Some(v) = self.m0_ssa {
             return v;
         }
@@ -220,6 +245,7 @@ impl LowerCtx<'_> {
     }
 
     pub fn write_m0(&mut self, val: ValueId) {
+        self.sync_ssa_cache_block();
         self.b.store(self.m0_var, val, MemoryAccess::NONE);
         self.m0_ssa = Some(val);
     }
@@ -297,6 +323,18 @@ impl LowerCtx<'_> {
                     let var = self.ensure_ttmp_var(base.wrapping_add(offset));
                     let u32_ty = self.b.ty_u32();
                     self.b.load(u32_ty, var, MemoryAccess::NONE, InstFlags::NONE)
+                }
+                (
+                    SpecialReg::SharedBase
+                    | SpecialReg::SharedLimit
+                    | SpecialReg::PrivateBase
+                    | SpecialReg::PrivateLimit
+                    | SpecialReg::PopsExitingWaveId,
+                    _,
+                ) => {
+                    // Aperture base/limit registers and POPS exiting wave ID lower to 0
+                    // (POPS ordering is handled at pipeline/interlock level; 0 = no collision).
+                    self.b.const_u32(0)
                 }
                 _ => self.b.const_u32(0),
             },
