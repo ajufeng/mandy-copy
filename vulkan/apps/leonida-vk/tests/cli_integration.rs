@@ -49,6 +49,11 @@ fn cli_help_and_version_exit_zero() {
     assert!(stdout.contains("--execute"));
     assert!(stdout.contains("--vfs-root"));
     assert!(stdout.contains("--crash-dir"));
+    assert!(stdout.contains("--window"));
+    assert!(stdout.contains("--width"));
+    assert!(stdout.contains("--height"));
+    assert!(stdout.contains("--title"));
+    assert!(stdout.contains("--no-audio"));
 
     let ver = bin_cmd().arg("--version").output().expect("run --version");
     assert!(ver.status.success());
@@ -100,6 +105,14 @@ fn cli_self_test_json_passes_with_zero_vvl_errors() {
     assert_eq!(val["clear_copy_ok"].as_bool(), Some(true));
     assert_eq!(val["timeline_fence_ok"].as_bool(), Some(true));
     assert_eq!(val["mailbox_compose_ok"].as_bool(), Some(true));
+    assert_eq!(val["gpu_detile_ok"].as_bool(), Some(true));
+    assert!(val["gpu_detile_dispatches"].as_u64().unwrap_or(0) >= 2);
+    assert!(val["cpu_detile_fallbacks"].as_u64().unwrap_or(0) >= 2);
+    assert!(val["detile_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(val["wayland_headless_fallback_ok"].as_bool(), Some(true));
+    assert_eq!(val["evdev_synthetic_input_ok"].as_bool(), Some(true));
+    assert_eq!(val["xaudio2_ring_mix_ok"].as_bool(), Some(true));
+    assert_eq!(val["xaudio2_mixed_frames"].as_u64(), Some(64));
     assert_eq!(val["validation_errors"].as_u64(), Some(0));
     assert!(val["telemetry"]["submits_total"].as_u64().unwrap_or(0) >= 1);
     assert!(val["api_events_recorded"].as_u64().unwrap_or(0) >= 1);

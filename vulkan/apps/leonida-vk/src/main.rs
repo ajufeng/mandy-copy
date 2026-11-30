@@ -9,6 +9,7 @@
 
 mod cli;
 mod diag_support;
+mod interactive;
 mod runner;
 
 use std::path::PathBuf;
@@ -30,12 +31,17 @@ use diag_support::{
     WrittenCrashBundle, attach_crash_bundle_on_error, load_diag_report, render_diag_text,
     resolve_crash_dir, validate_crash_dir, write_and_verify_crash_bundle,
 };
+use interactive::run_wave5_self_test;
 use runner::{RunOptions, execute_run, print_run_text};
 
 #[derive(Serialize)]
 struct SelfTestCliReport {
     #[serde(flatten)]
     report: SelfTestReport,
+    wayland_headless_fallback_ok: bool,
+    evdev_synthetic_input_ok: bool,
+    xaudio2_ring_mix_ok: bool,
+    xaudio2_mixed_frames: usize,
     diag_config: DiagConfig,
     diag_warnings: Vec<DiagConfigWarning>,
     telemetry: TelemetrySnapshot,
@@ -76,6 +82,11 @@ fn run_cli() -> Result<ExitCode, String> {
         CliCommand::Run {
             pe_path,
             headless,
+            window,
+            width,
+            height,
+            title,
+            no_audio,
             execute,
             vfs_root,
             crash_dir,
@@ -83,6 +94,11 @@ fn run_cli() -> Result<ExitCode, String> {
         } => cmd_run(RunOptions {
             pe_path,
             headless,
+            window,
+            width,
+            height,
+            title,
+            no_audio,
             execute,
             vfs_root,
             crash_dir,
@@ -233,7 +249,7 @@ fn cmd_self_test(crash_dir: Option<PathBuf>, json: bool) -> Result<ExitCode, Str
         [0, 0],
     );
 
-    let report = match run_headless_self_test(DeviceSelection::from_env(), ValidationMode::Auto) {
+    let mut report = match run_headless_self_test(DeviceSelection::from_env(), ValidationMode::Auto) {
         Ok(r) => r,
         Err(e) => {
             let err_msg = e.to_string();
@@ -249,9 +265,18 @@ fn cmd_self_test(crash_dir: Option<PathBuf>, json: bool) -> Result<ExitCode, Str
         }
     };
 
+    let wave5 = run_wave5_self_test();
+    for msg in &wave5.details {
+        report.details.push(format!("wave5: {msg}"));
+    }
+    report.passed = report.passed && wave5.all_passed();
+
     telemetry.inc_submits(1);
     if report.compute_shader_ok {
         telemetry.inc_dispatches(1);
+    }
+    if report.gpu_detile_dispatches > 0 {
+        telemetry.inc_dispatches(report.gpu_detile_dispatches);
     }
     telemetry.record_present(Duration::from_millis(report.elapsed_ms));
     api_ring.push(
@@ -295,6 +320,10 @@ fn cmd_self_test(crash_dir: Option<PathBuf>, json: bool) -> Result<ExitCode, Str
 
     let cli_report = SelfTestCliReport {
         report,
+        wayland_headless_fallback_ok: wave5.wayland_headless_fallback_ok,
+        evdev_synthetic_input_ok: wave5.evdev_synthetic_input_ok,
+        xaudio2_ring_mix_ok: wave5.xaudio2_ring_mix_ok,
+        xaudio2_mixed_frames: wave5.mixed_frames,
         diag_config: diag.config,
         diag_warnings: diag.warnings,
         telemetry: telemetry_snapshot,
@@ -314,6 +343,16 @@ fn cmd_self_test(crash_dir: Option<PathBuf>, json: bool) -> Result<ExitCode, Str
         println!("  clear/copy   : {}", r.clear_copy_ok);
         println!("  timeline     : {}", r.timeline_fence_ok);
         println!("  mailbox      : {}", r.mailbox_compose_ok);
+        println!(
+            "  gpu_detile   : {} (gpu={}, cpu_fallback={}, bytes={})",
+            r.gpu_detile_ok, r.gpu_detile_dispatches, r.cpu_detile_fallbacks, r.detile_bytes
+        );
+        println!("  wayland_fb   : {}", cli_report.wayland_headless_fallback_ok);
+        println!("  evdev_input  : {}", cli_report.evdev_synthetic_input_ok);
+        println!(
+            "  xaudio2_mix  : {} (frames={})",
+            cli_report.xaudio2_ring_mix_ok, cli_report.xaudio2_mixed_frames
+        );
         println!("  vvl_errors   : {}", r.validation_errors);
         for d in &r.details {
             println!("  detail       : {d}");

@@ -19,6 +19,10 @@ use crate::diag_support::{
     WrittenCrashBundle, attach_crash_bundle_on_error, load_diag_report, resolve_crash_dir,
     validate_crash_dir, write_and_verify_crash_bundle,
 };
+use crate::interactive::{
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_TITLE, DEFAULT_WINDOW_WIDTH, InteractiveBackends,
+    InteractiveConfig, InteractiveSession,
+};
 
 /// Options passed to [`execute_run`].
 #[derive(Clone, Debug)]
@@ -27,6 +31,16 @@ pub struct RunOptions {
     pub pe_path: PathBuf,
     /// Run in headless mode without creating a presentation window.
     pub headless: bool,
+    /// Opt-in interactive Wayland presentation window (`--window`).
+    pub window: bool,
+    /// Optional surface width in physical pixels (`--width`).
+    pub width: Option<u32>,
+    /// Optional surface height in physical pixels (`--height`).
+    pub height: Option<u32>,
+    /// Optional interactive window title (`--title`).
+    pub title: Option<String>,
+    /// Disable PipeWire audio output and force `SilentAudioSink` fallback (`--no-audio`).
+    pub no_audio: bool,
     /// Map and execute the PE32+ natively on Linux x86-64 (zero Wine).
     pub execute: bool,
     /// Optional read-only canonicalized VFS root jail for guest file I/O.
@@ -83,6 +97,12 @@ pub struct RunReport {
     pub status: String,
     /// Whether headless mode was requested.
     pub headless: bool,
+    /// Active presentation mode (`"wayland"` or `"headless"`).
+    pub presentation_mode: String,
+    /// Active audio backend (`"pipewire"` or `"silent"`).
+    pub audio_backend: String,
+    /// Active input backend (`"evdev"` or `"synthetic"`).
+    pub input_backend: String,
     /// Whether native Linux x86-64 guest PE execution ran to completion.
     pub executed: bool,
     /// Return value from the guest PE32+ entry point when `executed == true`.
@@ -214,6 +234,19 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
         ],
     );
 
+    let interactive_cfg = InteractiveConfig {
+        window: opts.window,
+        headless: opts.headless,
+        width: opts.width.unwrap_or(DEFAULT_WINDOW_WIDTH),
+        height: opts.height.unwrap_or(DEFAULT_WINDOW_HEIGHT),
+        title: opts
+            .title
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WINDOW_TITLE.to_owned()),
+        no_audio: opts.no_audio,
+    };
+    let mut interactive = InteractiveSession::open(&interactive_cfg)?;
+
     let mut executed = false;
     let mut entry_exit_code = None;
     let mut tls_callbacks_invoked = 0usize;
@@ -221,11 +254,12 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
     let mut relocated = None;
     let mut ntsync_backend = None;
 
-    if opts.execute {
+    let backends = if opts.execute {
         match execute_native_pe(
             &opts.pe_path,
             &bytes,
             canonical_vfs_root.as_deref(),
+            &mut interactive,
             &api_ring,
             &telemetry,
         ) {
@@ -236,6 +270,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
                 mapped_base_hex = Some(format!("{:#018x}", outcome.mapped_base));
                 relocated = Some(outcome.relocated);
                 ntsync_backend = Some(outcome.ntsync_backend);
+                outcome.backends
             }
             Err(err_msg) => {
                 telemetry.record_frame_duration(run_start.elapsed());
@@ -252,7 +287,10 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
                 ));
             }
         }
-    }
+    } else {
+        interactive.probe_standalone()
+    };
+    drop(interactive);
 
     telemetry.record_frame_duration(run_start.elapsed());
     let telemetry_snapshot = telemetry.snapshot();
@@ -284,6 +322,9 @@ pub fn execute_run(opts: &RunOptions) -> Result<RunReport, String> {
             "validated".to_owned()
         },
         headless: opts.headless,
+        presentation_mode: backends.presentation_mode,
+        audio_backend: backends.audio_backend,
+        input_backend: backends.input_backend,
         executed,
         entry_exit_code,
         tls_callbacks_invoked,
@@ -335,6 +376,10 @@ pub fn print_run_text(report: &RunReport) {
         report.entry_exit_code,
         report.tls_callbacks_invoked
     );
+    println!(
+        "Interactive    : presentation={} audio={} input={}",
+        report.presentation_mode, report.audio_backend, report.input_backend
+    );
     if let Some(ref base) = report.mapped_base_hex {
         println!(
             "Mapping        : base={} relocated={:?} ntsync={}",
@@ -367,6 +412,7 @@ struct NativeExecOutcome {
     mapped_base: usize,
     relocated: bool,
     ntsync_backend: String,
+    backends: InteractiveBackends,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -374,6 +420,7 @@ fn execute_native_pe(
     pe_path: &Path,
     bytes: &[u8],
     vfs_root: Option<&Path>,
+    interactive: &mut InteractiveSession,
     api_ring: &ApiTraceRing,
     telemetry: &TelemetryRecorder,
 ) -> Result<NativeExecOutcome, String> {
@@ -388,6 +435,7 @@ fn execute_native_pe(
         None => HleHostState::new(),
     };
     let ntsync_backend = format!("{:?}", host_state.ntsync_backend());
+    let backends = interactive.attach_to_hle_host(&host_state);
     let _hle_guard = host_state.activate();
 
     let resolver = LinuxHleResolver::new();
@@ -436,6 +484,8 @@ fn execute_native_pe(
     }
     .map_err(|e| format!("entry point execution failed: {e}"))?;
 
+    interactive.pump_and_stop(&host_state);
+
     telemetry.inc_submits(1);
     api_ring.push(
         ApiEventKind::SignalFence,
@@ -450,6 +500,7 @@ fn execute_native_pe(
         mapped_base: module.mapped_base(),
         relocated: module.is_relocated(),
         ntsync_backend,
+        backends,
     })
 }
 
@@ -458,6 +509,7 @@ fn execute_native_pe(
     _pe_path: &Path,
     _bytes: &[u8],
     _vfs_root: Option<&Path>,
+    _interactive: &mut InteractiveSession,
     _api_ring: &ApiTraceRing,
     _telemetry: &TelemetryRecorder,
 ) -> Result<NativeExecOutcome, String> {
@@ -536,10 +588,16 @@ mod tests {
 
         let ring = ApiTraceRing::with_capacity(16);
         let telemetry = TelemetryRecorder::new();
+        let mut interactive = InteractiveSession::open(&InteractiveConfig {
+            no_audio: true,
+            ..InteractiveConfig::default()
+        })
+        .expect("headless interactive session");
         let err = execute_native_pe(
             Path::new("bad_entry.exe"),
             &built.bytes,
             None,
+            &mut interactive,
             &ring,
             &telemetry,
         )

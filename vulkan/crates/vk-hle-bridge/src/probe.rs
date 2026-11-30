@@ -26,6 +26,7 @@ use vk_pipelines::CompilePriority;
 use vk_present::{PresentSync, SurfaceExtent};
 use vk_scheduler::{FenceId, WaitSet};
 
+use crate::detile_bridge::run_detile_self_test;
 use crate::error::BridgeError;
 use crate::runtime_host::{RuntimeConfig, VulkanRuntimeHost};
 
@@ -126,6 +127,10 @@ pub struct SelfTestReport {
     pub clear_copy_ok: bool,
     pub timeline_fence_ok: bool,
     pub mailbox_compose_ok: bool,
+    pub gpu_detile_ok: bool,
+    pub gpu_detile_dispatches: u64,
+    pub cpu_detile_fallbacks: u64,
+    pub detile_bytes: u64,
     pub validation_errors: u64,
     pub elapsed_ms: u64,
     pub details: Vec<String>,
@@ -284,6 +289,7 @@ pub fn synthetic_rdna2_store_lanes_kernel() -> Vec<u8> {
 /// 2. GPU `ClearRenderTargetView` + `CopyBufferRegion` replay + exact readback.
 /// 3. Timeline fence signal & wait retirement (Console Fence Slot 12).
 /// 4. 3-slot `ComposeRing` + `PresentComposer` + `PresentWorker` headless mailbox compose readback.
+/// 5. Wave 4C GPU Async-Compute detile vs CPU fallback bit-exact verification via `BridgeDetileDispatcher`.
 pub fn run_headless_self_test(
     selection: DeviceSelection,
     validation: ValidationMode,
@@ -442,6 +448,16 @@ pub fn run_headless_self_test(
         details.push("mailbox compose captured frame missing or green pixel mismatch".to_owned());
     }
 
+    // 5. Wave 4C GPU Async-Compute detile vs CPU fallback bit-exact verification.
+    let detile_summary = run_detile_self_test(Arc::clone(host.device()), &host.scheduler_handle())?;
+    let gpu_detile_ok = detile_summary.passed;
+    let gpu_detile_dispatches = detile_summary.gpu_detile_dispatches;
+    let cpu_detile_fallbacks = detile_summary.cpu_detile_fallbacks;
+    let detile_bytes = detile_summary.bytes_detiled;
+    for msg in detile_summary.details {
+        details.push(format!("detile: {msg}"));
+    }
+
     let inst = Arc::clone(host.instance());
     drop(host);
     let validation_errors = inst.validation_error_count();
@@ -455,6 +471,7 @@ pub fn run_headless_self_test(
         && clear_copy_ok
         && timeline_fence_ok
         && mailbox_compose_ok
+        && gpu_detile_ok
         && validation_errors == 0;
 
     Ok(SelfTestReport {
@@ -465,6 +482,10 @@ pub fn run_headless_self_test(
         clear_copy_ok,
         timeline_fence_ok,
         mailbox_compose_ok,
+        gpu_detile_ok,
+        gpu_detile_dispatches,
+        cpu_detile_fallbacks,
+        detile_bytes,
         validation_errors,
         elapsed_ms: start.elapsed().as_millis() as u64,
         details,

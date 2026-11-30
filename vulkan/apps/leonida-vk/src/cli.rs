@@ -29,13 +29,17 @@ COMMANDS:
 
     self-test [--crash-dir <DIR>] [--json]
         Boot VulkanRuntimeHost headless and execute a live GPU compute +
-        clear/copy + timeline fence + 3-slot mailbox compose self-test,
-        recording telemetry and optional verified crash-bundle output.
+        clear/copy + timeline fence + 3-slot mailbox compose + GPU Async-Compute
+        detile + Wave 5A Wayland/evdev/XAudio2 self-test, recording telemetry
+        and optional verified crash-bundle output.
 
-    run <PE_PATH> [--headless] [--execute] [--vfs-root <DIR>] [--crash-dir <DIR>] [--json]
+    run <PE_PATH> [--headless | --window] [--width <PX>] [--height <PX>]
+        [--title <TITLE>] [--no-audio] [--execute] [--vfs-root <DIR>]
+        [--crash-dir <DIR>] [--json]
         Parse a Windows/Xbox x64 PE32+ executable via vk-linux-loader, probe
-        the host Vulkan/PAL runtime, and (with --execute on Linux x86-64) map
-        and execute the guest PE natively with vk-linux-hle and zero Wine.
+        the host Vulkan/PAL runtime, wire Wayland/evdev/PipeWire interactive
+        host backends on Linux, and (with --execute on Linux x86-64) map and
+        execute the guest PE natively with vk-linux-hle and zero Wine.
 
     diag [--json]
         Inspect active LEONIDA_VK_* diagnostic, bisection, strategy override,
@@ -78,8 +82,19 @@ pub enum CliCommand {
     Run {
         /// Path to the x86-64 PE32+ executable file.
         pe_path: PathBuf,
-        /// Run without creating a presentation window.
+        /// Run without creating a presentation window (mutually exclusive with `--window`).
         headless: bool,
+        /// Opt-in interactive Wayland presentation window (auto-falls back to headless if no
+        /// compositor is reachable; mutually exclusive with `--headless`).
+        window: bool,
+        /// Optional window/surface width in physical pixels (`1..=16384`).
+        width: Option<u32>,
+        /// Optional window/surface height in physical pixels (`1..=16384`).
+        height: Option<u32>,
+        /// Optional interactive window title.
+        title: Option<String>,
+        /// Disable PipeWire audio output and force `SilentAudioSink` ring fallback.
+        no_audio: bool,
         /// Map and execute the PE32+ natively on Linux x86-64 (zero Wine).
         execute: bool,
         /// Optional read-only canonicalized VFS root jail for guest file I/O.
@@ -115,6 +130,10 @@ pub enum CliError {
     #[error("duplicate option: `{0}`")]
     DuplicateFlag(&'static str),
 
+    /// Two mutually exclusive flags were supplied together.
+    #[error("conflicting options: `{0}` cannot be combined with `{1}`")]
+    ConflictingFlags(&'static str, &'static str),
+
     /// A flag received a syntactically or semantically invalid value.
     #[error("invalid value `{value}` for `{flag}`")]
     InvalidValue {
@@ -134,6 +153,9 @@ fn set_bool_flag(slot: &mut bool, flag: &'static str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Maximum accepted interactive surface dimension in physical pixels.
+pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
+
 /// Consumes a required path argument for `flag`, rejecting empty strings, flag-like tokens
 /// (starting with `-`), and duplicate occurrences of `flag`.
 fn take_unique_path_value(
@@ -149,6 +171,56 @@ fn take_unique_path_value(
         return Err(CliError::MissingValue(flag));
     }
     *slot = Some(PathBuf::from(v));
+    Ok(())
+}
+
+/// Consumes a required positive pixel dimension (`1..=16384`) for `--width` or `--height`,
+/// rejecting duplicates, missing values, flag-swallowing tokens, zero, and out-of-range values.
+fn take_unique_dimension_value(
+    slot: &mut Option<u32>,
+    it: &mut impl Iterator<Item = String>,
+    flag: &'static str,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::DuplicateFlag(flag));
+    }
+    let v = it.next().ok_or(CliError::MissingValue(flag))?;
+    if v.is_empty()
+        || v.starts_with("--")
+        || (v.starts_with('-')
+            && (v.len() == 1 || !v[1..].bytes().all(|b| b.is_ascii_digit())))
+    {
+        return Err(CliError::MissingValue(flag));
+    }
+    let n = v.parse::<u32>().map_err(|_| CliError::InvalidValue {
+        flag,
+        value: v.clone(),
+    })?;
+    if n == 0 || n > MAX_WINDOW_DIMENSION {
+        return Err(CliError::InvalidValue { flag, value: v });
+    }
+    *slot = Some(n);
+    Ok(())
+}
+
+/// Consumes a required window title string for `--title`, rejecting duplicates, empty strings,
+/// flag-swallowing tokens (starting with `-`), and control characters.
+fn take_unique_title_value(
+    slot: &mut Option<String>,
+    it: &mut impl Iterator<Item = String>,
+    flag: &'static str,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::DuplicateFlag(flag));
+    }
+    let v = it.next().ok_or(CliError::MissingValue(flag))?;
+    if v.is_empty() || v.starts_with('-') {
+        return Err(CliError::MissingValue(flag));
+    }
+    if v.chars().any(char::is_control) {
+        return Err(CliError::InvalidValue { flag, value: v });
+    }
+    *slot = Some(v);
     Ok(())
 }
 
@@ -262,6 +334,11 @@ fn parse_warm(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliEr
 fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut pe_path: Option<PathBuf> = None;
     let mut headless = false;
+    let mut window = false;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut title: Option<String> = None;
+    let mut no_audio = false;
     let mut execute = false;
     let mut vfs_root: Option<PathBuf> = None;
     let mut crash_dir: Option<PathBuf> = None;
@@ -269,6 +346,11 @@ fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliErr
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--headless" => set_bool_flag(&mut headless, "--headless")?,
+            "--window" => set_bool_flag(&mut window, "--window")?,
+            "--width" => take_unique_dimension_value(&mut width, it, "--width")?,
+            "--height" => take_unique_dimension_value(&mut height, it, "--height")?,
+            "--title" => take_unique_title_value(&mut title, it, "--title")?,
+            "--no-audio" => set_bool_flag(&mut no_audio, "--no-audio")?,
             "--execute" => set_bool_flag(&mut execute, "--execute")?,
             "--vfs-root" => take_unique_path_value(&mut vfs_root, it, "--vfs-root")?,
             "--crash-dir" => take_unique_path_value(&mut crash_dir, it, "--crash-dir")?,
@@ -286,10 +368,18 @@ fn parse_run(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliErr
             }
         }
     }
+    if headless && window {
+        return Err(CliError::ConflictingFlags("--headless", "--window"));
+    }
     let pe_path = pe_path.ok_or(CliError::MissingValue("<pe-path>"))?;
     Ok(CliCommand::Run {
         pe_path,
         headless,
+        window,
+        width,
+        height,
+        title,
+        no_audio,
         execute,
         vfs_root,
         crash_dir,
@@ -368,9 +458,43 @@ mod tests {
             CliCommand::Run {
                 pe_path: PathBuf::from("game.exe"),
                 headless: true,
+                window: false,
+                width: None,
+                height: None,
+                title: None,
+                no_audio: false,
                 execute: true,
                 vfs_root: Some(PathBuf::from("/tmp/vfs")),
                 crash_dir: Some(PathBuf::from("/tmp/crashes")),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "run",
+                "game.exe",
+                "--window",
+                "--width",
+                "1920",
+                "--height",
+                "1080",
+                "--title",
+                "Leonida Interactive",
+                "--no-audio",
+                "--json",
+            ])
+            .unwrap(),
+            CliCommand::Run {
+                pe_path: PathBuf::from("game.exe"),
+                headless: false,
+                window: true,
+                width: Some(1920),
+                height: Some(1080),
+                title: Some("Leonida Interactive".to_owned()),
+                no_audio: true,
+                execute: false,
+                vfs_root: None,
+                crash_dir: None,
                 json: true,
             }
         );
@@ -552,6 +676,94 @@ mod tests {
         assert!(matches!(
             parse_args(["run", "app.exe", "--crash-dir", "/tmp/a", "--crash-dir", "/tmp/b"]),
             Err(CliError::DuplicateFlag("--crash-dir"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--window", "--window"]),
+            Err(CliError::DuplicateFlag("--window"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--no-audio", "--no-audio"]),
+            Err(CliError::DuplicateFlag("--no-audio"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width", "800", "--width", "1280"]),
+            Err(CliError::DuplicateFlag("--width"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--height", "600", "--height", "720"]),
+            Err(CliError::DuplicateFlag("--height"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title", "A", "--title", "B"]),
+            Err(CliError::DuplicateFlag("--title"))
+        ));
+    }
+
+    #[test]
+    fn validates_interactive_run_flags_and_mutual_exclusion() {
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--headless", "--window"]),
+            Err(CliError::ConflictingFlags("--headless", "--window"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--window", "--headless"]),
+            Err(CliError::ConflictingFlags("--headless", "--window"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width"]),
+            Err(CliError::MissingValue("--width"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width", "--json"]),
+            Err(CliError::MissingValue("--width"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width", "0"]),
+            Err(CliError::InvalidValue { flag: "--width", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width", "99999"]),
+            Err(CliError::InvalidValue { flag: "--width", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--width", "-100"]),
+            Err(CliError::InvalidValue { flag: "--width", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--height", "--no-audio"]),
+            Err(CliError::MissingValue("--height"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--height", "0"]),
+            Err(CliError::InvalidValue { flag: "--height", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title"]),
+            Err(CliError::MissingValue("--title"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title", "--json"]),
+            Err(CliError::MissingValue("--title"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title", ""]),
+            Err(CliError::MissingValue("--title"))
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title", "bad\ntitle"]),
+            Err(CliError::InvalidValue { flag: "--title", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--title", "bad\0title"]),
+            Err(CliError::InvalidValue { flag: "--title", .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--height", "16384"]),
+            Ok(CliCommand::Run { height: Some(16_384), .. })
+        ));
+        assert!(matches!(
+            parse_args(["run", "app.exe", "--height", "16385"]),
+            Err(CliError::InvalidValue { flag: "--height", .. })
         ));
     }
 }

@@ -5,8 +5,9 @@
 //! 1. Stop [`PresentWorker`] (`shutdown()`, joining `vk-present-worker` and draining present queue).
 //! 2. Drain & shutdown [`QueueScheduler`] (`shutdown()`, joining physical queue-owner threads,
 //!    calling `device.wait_idle()`, destroying `TimelinePool` & `ZeroPage`).
-//! 3. Drain & drop [`LiveVulkanSubmitter`] (`ReplayContext`, per-queue `VkCommandPool`s,
-//!    owned BDA buffers, render textures, and pipeline references).
+//! 3. Drain & drop [`LiveVulkanSubmitter`] and [`BridgeDetileDispatcher`] (`ReplayContext`,
+//!    per-queue `VkCommandPool`s, `GpuDetilePipeline`, owned BDA buffers, render textures, and
+//!    pipeline references).
 //! 4. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and
 //!    [`SurfaceHost`].
 //! 5. Drop `DeviceX` (`ComPtr<DeviceVtable, DeviceXInner>` and its `DeviceState` fence watcher).
@@ -55,6 +56,7 @@ use vk_scheduler::{QueueScheduler, SchedulerConfig, SchedulerHandle, WaitSet};
 use vk_textures::{FormatSupport, TextureRegistry, dxgi_to_vk};
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
+use crate::detile_bridge::{BridgeDetileDispatcher, DetileDispatchPolicy};
 use crate::error::BridgeError;
 use crate::present_bridge::{ComposeCommandPool, PresentBridge};
 use crate::submitter::{LiveVulkanSubmitter, SubmitSegmentOutcome};
@@ -105,6 +107,8 @@ pub struct RuntimeConfig {
     pub compile_gate: CompileGateConfig,
     /// Optional pipeline compiler worker count override.
     pub compiler_workers: Option<usize>,
+    /// GPU Async-Compute vs CPU Xbox texture detile policy (`LEONIDA_VK_FORCE_CPU_DETILE`).
+    pub detile_policy: DetileDispatchPolicy,
 }
 
 impl Default for RuntimeConfig {
@@ -129,6 +133,7 @@ impl Default for RuntimeConfig {
             snapshot_ring_bytes: DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES,
             compile_gate: CompileGateConfig::default(),
             compiler_workers: None,
+            detile_policy: DetileDispatchPolicy::from_env(),
         }
     }
 }
@@ -140,6 +145,7 @@ pub struct VulkanRuntimeHost {
     present_worker: Option<PresentWorker>,
     scheduler: Option<QueueScheduler>,
     submitter: Option<Arc<LiveVulkanSubmitter>>,
+    detile_dispatcher: Option<Arc<BridgeDetileDispatcher>>,
     present_bridge: Option<Arc<PresentBridge>>,
     headless_host: Option<Arc<HeadlessSurfaceHost>>,
     surface_host: Option<Arc<dyn SurfaceHost>>,
@@ -282,13 +288,17 @@ impl VulkanRuntimeHost {
         let scheduler = QueueScheduler::spawn(Arc::clone(&device), sched_cfg)?;
         let sched_handle = scheduler.handle();
 
-        // Live command-IR replay & submission engine.
+        // Live command-IR replay & submission engine + GPU Async-Compute texture detiler.
         let submitter = Arc::new(LiveVulkanSubmitter::new(
             Arc::clone(&device),
             Arc::clone(&pipeline_layout),
             Some(bindless_set.set()),
             sched_handle.clone(),
             Arc::clone(&submit_gate),
+        )?);
+        let detile_dispatcher = Arc::new(BridgeDetileDispatcher::new(
+            Arc::clone(&device),
+            config.detile_policy,
         )?);
 
         // Presentation: 3-slot ComposeRing + PresentComposer + FramePacer + PresentWorker.
@@ -372,6 +382,7 @@ impl VulkanRuntimeHost {
             present_worker: Some(present_worker),
             scheduler: Some(scheduler),
             submitter: Some(submitter),
+            detile_dispatcher: Some(detile_dispatcher),
             present_bridge: Some(present_bridge),
             headless_host,
             surface_host: Some(surface_host),
@@ -459,6 +470,11 @@ impl VulkanRuntimeHost {
     /// Returns the [`LiveVulkanSubmitter`].
     pub fn submitter(&self) -> &Arc<LiveVulkanSubmitter> {
         self.submitter.as_ref().expect("host live")
+    }
+
+    /// Returns the GPU Async-Compute / CPU fallback [`BridgeDetileDispatcher`].
+    pub fn detile_dispatcher(&self) -> &Arc<BridgeDetileDispatcher> {
+        self.detile_dispatcher.as_ref().expect("host live")
     }
 
     /// Returns the 3-slot [`ComposeRing`].
@@ -663,12 +679,14 @@ impl Drop for VulkanRuntimeHost {
         if let Some(sched) = self.scheduler.take() {
             sched.shutdown();
         }
-        // 3. Drain & drop `LiveVulkanSubmitter` (destroys per-queue `VkCommandPool`s,
-        //    `ReplayContext` internal pipelines, owned BDA buffers, render textures, PSOs).
+        // 3. Drain & drop `LiveVulkanSubmitter` and `BridgeDetileDispatcher` (destroys per-queue
+        //    `VkCommandPool`s, `ReplayContext` internal pipelines, `GpuDetilePipeline`, owned BDA
+        //    buffers, render textures, PSOs).
         if let Some(sub) = self.submitter.take() {
             sub.drain_and_destroy_pools();
             drop(sub);
         }
+        drop(self.detile_dispatcher.take());
         // 4. Drop `PresentBridge` (`ComposeCommandPool`, `PresentComposer`, `ComposeRing`) and surface.
         drop(self.present_bridge.take());
         drop(self.headless_host.take());

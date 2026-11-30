@@ -11,6 +11,7 @@
 
 pub mod aot_warmer;
 pub mod compile_gate_adapter;
+pub mod detile_bridge;
 pub mod error;
 mod present_bridge;
 pub mod probe;
@@ -20,6 +21,11 @@ mod submitter_helpers;
 
 pub use aot_warmer::{AotManifestEntry, AotPipelineManifest, AotPipelineWarmer, AotWarmConfig, WarmReport};
 pub use compile_gate_adapter::{PipelineSubmitGate, ResolvedPipeline, SubmitGateStats};
+pub use detile_bridge::{
+    BridgeDetileDispatcher, DetileDispatchPolicy, DetileMetricsSnapshot, DetileOutcome,
+    DetilePath, DetileSelfTestSummary, DetileUploadOutcome, ENV_FORCE_CPU_DETILE,
+    device_supports_gpu_detile, is_swizzle_gpu_eligible, run_detile_self_test,
+};
 pub use error::BridgeError;
 pub use probe::{
     PlatformProbeReport, ProbeReport, QueuePlanReport, QueueSlotReport, SelfTestReport,
