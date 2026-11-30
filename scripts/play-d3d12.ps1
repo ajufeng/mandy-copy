@@ -38,6 +38,8 @@
 #                made before the title starts (minutes the first time, seconds after)
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
+# -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
+#                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
 #
 # Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files
 # are there), keeps the caches and saves under -Data, and hands everything else to d3d12\scripts\play-nvidia.ps1:
@@ -67,7 +69,8 @@ param(
     [switch]$Capture,
     [switch]$NoPrecompile,
     [switch]$Log,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$PcGlyphs = ''
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,4 +109,5 @@ foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
+if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

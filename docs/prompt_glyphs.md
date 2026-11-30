@@ -3,8 +3,9 @@
 The title draws its button prompts from one Scaleform movie, and it has only the Xbox set: the dump holds no
 PlayStation or keyboard glyphs. This note records the movie's format, which export is which button and who asks for
 them, measured on the user's own `data.rpf`. It holds no shapes. `tools/ps_prompt_glyphs.py` builds an original
-PlayStation set, `tools/pc_prompt_glyphs.py` a keyboard-and-mouse set from pictures the player supplies, and the runtime
-serves the one for the device in use.
+PlayStation set, `tools/pc_prompt_glyphs.py` a keyboard-and-mouse set from its own built-in key caps or from pictures
+the player supplies, `tools/prompt_glyph_movies.py` builds both where the runtime looks (from the D3D12 launcher and
+make_game.py's runtime stage), and the runtime serves the one for the device in use.
 
 ## The movie
 
@@ -118,11 +119,56 @@ subclasses, no `Main` behaviour, no sound hook); whether the title's loader need
 
 ## The keyboard and mouse replacement
 
-`tools/pc_prompt_glyphs.py` (standard library only) turns a folder of pictures, one `*Main_Button_<N>.png` per N, into
-the shapes of the same 38 sprites. The pictures are the player's: the set this was written for was drawn by a friend
-of the user from scratch (W/A/S/D and arrow keys with one or more keys lit, a mouse in a circle for the right stick,
-key caps for the face buttons and shoulders), its licence is not stated, and neither the pictures nor a movie built
-from them is in the repository.
+`tools/pc_prompt_glyphs.py` (standard library only) turns pictures, one per N, into the shapes of the same 38 sprites:
+its own built-in set unless a folder of the player's pictures (`*Main_Button_<N>.png`) is named with `--glyphs`. The
+first set it was written for was drawn by a friend of the user from scratch (W/A/S/D and arrow keys with one or more
+keys lit, a mouse in a circle for the right stick, key caps for the face buttons and shoulders); its licence is not
+stated, and neither those pictures nor a movie built from them is in the repository.
+
+### The built-in set
+
+Key caps, arrow keys and a mouse drawn by the tool itself (`builtin`, `BUILTIN`): rounded rectangles, quadratic
+curves, polygons and a stroke font of its own (16 capitals), painted with exact-area anti-aliasing into the same
+in-memory 4x pictures (264 x 264) that the tracer reads from a player's folder, so the two take one path. No picture,
+font, Pillow or game file is needed. Black rim (heavier at the bottom, the cap's edge), white face, black label; the
+lit mouse button is the grey (103, 103, 103); the movement arrows around the mouse are white with a black edge, so
+they show on a dark scene and a light one.
+
+| N | shows | N | shows |
+|---|---|---|---|
+| 4, 5, 6, 7 | the up, down, left, right arrow key | 25 | C |
+| 8, 9 | the four arrow keys (inverted T) | 21-24, 26, 29, 59 | the mouse, arrows four ways |
+| 10 / 11 | up over down / left beside right | 27 / 28 | the mouse, arrows up and down / left and right |
+| 12, 13, 14, 15 | W, S, A, D | 30, 31 | SPACE, CTRL (wide caps) |
+| 16 | SHIFT (a wide cap) | 32, 33 | R, F |
+| 17, 20, 58 | W over A S D (inverted T) | 34 / 36 | TAB (a wide cap) / Q |
+| 18 / 19 | W over S / A beside D | 35 / 37 | the mouse, right / left button lit |
+| | | 38, 39 | ESC, M |
+
+The keys are those of the runtime's on-foot keyboard table (`gameinput/kbm.rs`, `SHARED` and `FOOT_ONLY`) for the pad
+input of each Xbox glyph; `tests/test_pc_prompt_glyphs.py` reads that table and fails when a label no longer matches.
+Checked on 2026-11-29: every slot matched (Y is both F and E on foot; the cap shows F, the key that enters and
+leaves vehicles in both tables).
+
+**Size.** Players found an earlier set "covered other UI". Measured on the user's movie (each Xbox sprite drawn at 4x
+with `tools/xbox_prompt_glyphs.py`, opaque bounds and covered area counted; only the numbers are kept, as
+`XBOX_AREA` in the tool): the Xbox glyphs are not drawn small inside the canvas. The face buttons, sticks, Menu and
+View are discs of diameter 64 that touch all four edges (3,216 canvas pixels, a 3-pixel black ring around a white
+disc of diameter 58); the D-pad is a cross that reaches the same edges (2,339-2,345); the bumpers are 64 x 39 at
+y 12.5..51.5 (2,161), the triggers 61 x 64 (3,496-3,534), the stick presses 64 x 62 (2,534). A square cap of 64 fills
+the corners the disc leaves empty, and so it reads larger than the glyph it replaces. Every built-in picture
+therefore stays inside the outline of its slot's Xbox glyph (the circle of radius 32, or the slot's bounds for 16, 25
+and 34-37) and covers no more of the canvas than that glyph: a single cap is 48 x 48 (2,235 pixels, against 2,341 for
+the D-pad and 3,216 for a disc), clusters and pairs 1,120-1,212, the wide caps 56-60 wide and 30-34 tall (never taller
+than a single cap) with a smaller font for the long names (SHIFT, SPACE, CTRL, TAB; ESC keeps a square cap), TAB and Q
+inside the bumpers' band, the mice 648 and 1,543. `footprint()` measures it and the test asserts it for every slot.
+The sprites keep the Xbox glyphs' bounds (the invisible rectangle), so where a prompt's text is laid out does not move.
+
+**Built, over the user's movie (2026-11-29):** 7,456 bytes of shapes and sprites of the 15,226 (7,770 to spare);
+drawn back, 0.12 % to 0.61 % of a glyph's opaque area differs from its picture, one pixel in all more than half wrong
+(N 16). The tool takes a few seconds for the whole set.
+
+### From pictures to shapes (either set)
 
 - **Pictures.** 8-bit PNG, the 64 x 64 canvas with one more canvas pixel on every side, at a whole multiple (264 x 264
   is 4x), three flat colours with anti-aliased edges: black, white and the grey (103, 103, 103).
@@ -149,9 +195,14 @@ from them is in the repository.
   of them).
 
 ```
+python -I tools/pc_prompt_glyphs.py --from-archive "<package>/data.rpf" --out pc_prompt_glyphs.gfx     # built-in set
 python -I tools/pc_prompt_glyphs.py --glyphs <folder> --from-archive "<package>/data.rpf" --out pc_prompt_glyphs.gfx
+python -I tools/pc_prompt_glyphs.py --sheet sheet.png --pictures <folder>   # the built-in set drawn back, and as PNGs
 python -I tools/pc_prompt_glyphs.py --selftest      # pictures made by the tool itself, no game file
 ```
+
+The numbers under "Size" and "Check" in this list are for the friend's set; the built-in set's are in the section
+above.
 
 ## How the runtime swaps the movie
 
@@ -178,11 +229,28 @@ contents is not touched or needed.
   movie once, about 3 s after it starts: one `the title reads its glyph movie` line in the log of a 15 minute session
   with the menus opened (2026-11-27). Picking up another device later does not show until the next start; see the
   last section.
-- **Builds.** `python -I tools/ps_prompt_glyphs.py --from-archive "<package>/data.rpf" --out ps_prompt_glyphs.gfx` builds
+- **Built for every player.** `tools/prompt_glyph_movies.py --game <package>` writes both movies into `d3d12/target`
+  (above `target/diag` and `target/release`, so either build finds them; ignored by git): the keyboard one from the
+  built-in set (or `--pc-glyphs <folder>`), the PlayStation one, each over the title's movie in `<package>/data.rpf`
+  and, if that cannot be read, the standalone movie padded to 28,148 bytes. `d3d12\scripts\play-nvidia.ps1` (and so
+  `scripts\play-d3d12.ps1` and the `play-*` scripts, which go through it; `-PcGlyphs <folder>` for your pictures) runs
+  it before each start when Python is there, and make_game.py runs it in its runtime stage (`--pc-glyphs DIR`). It
+  prints nothing when there is nothing to do and never stops the start or the build: a set it cannot build keeps the
+  Xbox glyphs. A movie of the player's is never touched: a set is skipped while its variable is set (in the launcher,
+  `-More @{LEONIDA_PC_GLYPHS=...}`, since it clears the window's other `LEONIDA_*` variables), and when a movie file
+  this step did not write is in any folder the runtime searches, where this step's own copy is removed so it cannot
+  come first. What it wrote is told by `<movie>.stamp` beside it (the movie's SHA-256 and a digest of the tools, the
+  archive's size and time and the pictures); its own movie is rebuilt only when that digest changes. A cargo clean
+  removes them with `target\`; the next start builds them again.
+- **Builds by hand.** `python -I tools/ps_prompt_glyphs.py --from-archive "<package>/data.rpf" --out ps_prompt_glyphs.gfx` builds
   over the title's own movie: the shapes are replaced and every other tag (the ActionScript, export and class tables) is
   kept as it is, so the title's code finds the symbols as before. The output holds those tags of the game's movie: keep it
   on your PC, never commit it. `--pad-inflated 28148 --out ps_prompt_glyphs.gfx` builds the standalone movie
   (with its own ActionScript block, which has never run in the title) padded to the same length.
+  `--mono` draws the PlayStation glyphs in a look close to the PS5's own prompts: white keys and discs with black
+  symbols, and the d-pad as the DualSense's four separate arrow keys pointing at the middle (the pressed ones white,
+  the rest grey). Its sprites have no see-through box behind them: a highlight's colour change showed that box as a
+  black halo.
 - **Checking it.** Run with `LEONIDA_PROMPTS=playstation` (or `keyboard`) and look in the log for
   `prompt glyphs: PlayStation movie loaded` (or `keyboard movie loaded`) and `prompt glyphs: the title reads its glyph
   movie`, which names the family and the glyphs served. If the second line never appears, the title does not read the

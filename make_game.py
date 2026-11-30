@@ -3103,6 +3103,19 @@ def runtime(game: str, out: str, v: dict, runtime_build: str | None = None, jobs
         log(f"runtime: built. Inspect the game's imports with Wine:\n  {shlex.join([start, '--dry-run'])}")
 
 
+def prompt_glyphs(game: str, pc_glyphs: str | None = None) -> None:
+    """Builds the keyboard-and-mouse and PlayStation button prompt movies the D3D12 runtime serves
+    (docs/prompt_glyphs.md) into d3d12/target, where leonida.exe looks for them: the built-in key caps or the
+    player's own pictures (--pc-glyphs), over the title's movie in <game>/data.rpf. A movie the player made is left
+    alone, one this step made is rebuilt only when its inputs change, and nothing is printed when there is nothing
+    to do. Never fails the build: the title then shows its Xbox glyphs."""
+    try:
+        import prompt_glyph_movies
+        prompt_glyph_movies.build_movies(game, pc_pictures=pc_glyphs, log=log)
+    except Exception as e:  # noqa: BLE001 (button prompts are not worth stopping a build for)
+        log(f"prompt glyphs: not built ({e}); the title shows its Xbox glyphs")
+
+
 def nonempty_path(text: str) -> str:
     """--game/--out/--work/--runtime-build: an empty value would read as 'not given' and fall back to a default."""
     if text.strip() == "":
@@ -3458,7 +3471,8 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True) -> None:
+                     fallbacks: tuple[str, ...], overlap: bool = True, sdl3: bool = True,
+                     pc_glyphs: str | None = None) -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     split = shader_asset_jobs(stages, jobs, overlap)
@@ -3472,6 +3486,7 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
 
     def fn_runtime():
+        prompt_glyphs(game, pc_glyphs)
         runtime(game, out, v, runtime_build, jobs, work=work, sdl3=sdl3)
 
     def fn_pipelines():
@@ -3595,6 +3610,10 @@ def main() -> int:
     ap.add_argument("--no-sdl3", action="store_true",
                     help="on Windows, build the runtime without downloading SDL3: no GameInput shim, so no controller, "
                          "keyboard or mouse input unless SDL3 is installed (docs/gameinput.md)")
+    ap.add_argument("--pc-glyphs", metavar="DIR", type=nonempty_path,
+                    help="the runtime stage builds the keyboard-and-mouse prompt movie for the D3D12 runtime from "
+                         "these pictures of yours (one *Main_Button_<N>.png per N, docs/prompt_glyphs.md) instead "
+                         "of the built-in key caps")
     ap.add_argument("--runtime-build", metavar="DIR", type=nonempty_path,
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
                          "instead of building it (off Windows: instead of the clang-cl + xwin cross-build); "
@@ -3699,6 +3718,9 @@ def main() -> int:
         if inside:
             fail("--out and --work must be outside the game folder.")
     runtime_build = os.path.abspath(a.runtime_build) if a.runtime_build else None
+    pc_glyphs = os.path.abspath(a.pc_glyphs) if a.pc_glyphs else None
+    if pc_glyphs and not os.path.isdir(pc_glyphs):
+        fail(f"--pc-glyphs: {pc_glyphs} is not a folder")
     if a.stages is None and os.name != "nt" and not runtime_build:
         lacking = cross_build_missing()
         if lacking:
@@ -3773,13 +3795,15 @@ def main() -> int:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3,
+                             pc_glyphs=pc_glyphs)
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
         with PlainStageLogs(build_stages, os.path.join(work, "logs")):
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3)
+                             fallbacks=fallbacks, overlap=overlap, sdl3=not a.no_sdl3,
+                             pc_glyphs=pc_glyphs)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

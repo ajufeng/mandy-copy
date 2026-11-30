@@ -9661,7 +9661,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // (After maren-halv/VIctory-DXR dd83629.) A step reads title memory: a copy there that is left out of the copy-back is not any more.
                     crate::shadow::elide::cpu_read(src, len);
                     // Renderer port #7: into a heap's records, the rounds
@@ -9707,7 +9707,7 @@ impl HostList {
                     let titles = !free && p.titles(air);
                     batch.fill();
                     if free || titles {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if titles {
                         static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10326,6 +10326,19 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if copy_scoped() || scoped.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "title writes of the steps per frame (LEONIDA_COPY_SCOPED is {}): {:.0} forgot only the copies refreshed ahead that they \
+             touch (a forgetting of all of them not made), {:.0} copies kept, {:.0} forgotten; {:.0} forgot all of them (shown at too \
+             many places)",
+            if copy_scoped() { "on" } else { "off" },
+            scoped[0],
+            scoped[1],
+            scoped[3],
+            scoped[2],
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -10486,6 +10499,47 @@ thread_local! {
     /// With [`batch_kept`]: the last submission's [`Batch`] on this thread,
     /// emptied, with the room its tables and lists grew to.
     static SPARE_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a step that writes title memory at a known place (a title's buffer
+/// copy, a copy at its place in a list) forgets only the copies refreshed ahead
+/// of the steps whose range it may change, the bytes at its place and wherever
+/// else the title shows their pages (`LEONIDA_COPY_SCOPED=1`; off by default;
+/// `LEONIDA_AB` can name it). Only with the submission's one asking
+/// (`crate::watch::once`): what a later refresh would find otherwise is what
+/// that asking and the write's own note (`crate::watch::wrote`) say, and for
+/// the copies left alone they say nothing new.
+///
+/// Every such step forgot all of them ([`Batch::title_written`]): the
+/// refreshes behind it were gathered, asked about and flushed again, each
+/// flush a fork and join of the helper threads, for copies whose bytes it
+/// cannot have changed. A step that runs our code ([`Step::Run`]) writes where
+/// is not known, and still forgets all of them.
+fn copy_scoped() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_COPY_SCOPED") {
+        return on && crate::watch::once();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_COPY_SCOPED").is_some_and(|v| v == "1")) && crate::watch::once()
+}
+
+/// Since the last frame-rate line, of steps that wrote title memory with
+/// copies refreshed ahead ([`copy_scoped`]): those that kept some (a forgetting
+/// of all of them not made), the copies kept, those that forgot all of them
+/// as the place was shown at too many others, and the copies forgotten.
+static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The title memory a write of `[at, at + len)` may change, in order and
+/// joined: those bytes, and every 64 KiB page at another address that shows
+/// one of their pages; `None` if that is more than a few pages (then any).
+fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    const MOST: usize = 256;
+    let end = at.checked_add(len)?;
+    let others = crate::inplace::shown_anywhere_else(at, end, MOST)?;
+    let mut places = Vec::with_capacity(1 + others.len());
+    join_ranges(&mut places, std::iter::once((at, end)).chain(others.into_iter().map(|page| (page, page.saturating_add(crate::watch::PAGE)))));
+    Some(places)
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -11224,6 +11278,40 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] before a step that writes title memory
+    /// `[at, at + len)` and nothing else (a title's buffer copy, a copy at its
+    /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
+    /// that write may change are refreshed again by the steps behind it.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !copy_scoped() {
+            self.title_written();
+            return;
+        }
+        self.flush();
+        self.textures.clear();
+        self.forget_ahead(written_places(at, len).as_deref());
+    }
+
+    /// The copies refreshed ahead whose range touches `places` (in order,
+    /// joined) are not any more; all of them if `places` is `None`.
+    fn forget_ahead(&mut self, places: Option<&[(usize, usize)]>) {
+        let Some(places) = places else {
+            if !self.ahead.is_empty() {
+                SCOPED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            self.ahead.clear();
+            return;
+        };
+        if self.ahead.is_empty() {
+            return;
+        }
+        let before = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| !touches(places, from, to));
+        SCOPED[0].fetch_add(1, Ordering::Relaxed);
+        SCOPED[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+        SCOPED[3].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -13934,6 +14022,74 @@ mod refresh_tests {
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
             }
         }
+    }
+
+    /// `LEONIDA_COPY_SCOPED`: a title write forgets the copies refreshed ahead
+    /// whose range it touches, and keeps the others; a refresh of a kept one is
+    /// not gathered again, one of a forgotten one is. Without a place known,
+    /// all are forgotten.
+    #[test]
+    fn a_scoped_title_write_keeps_the_copies_it_does_not_touch() {
+        let data = memory(4 * PAGE);
+        let region = title(4 * PAGE, false);
+        // SAFETY: inside the test's memory.
+        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
+        let (a, b, c) = (copy(0), copy(1), copy(2));
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let mut batch = Batch::default();
+        batch.front = true;
+        for s in [&a, &b, &c] {
+            let start = s.span().0 as usize;
+            batch.ahead.insert(key(s), (start, start + PAGE));
+        }
+        // A write of 16 bytes in the middle of b's range.
+        let places = super::written_places(region + PAGE + 100, 16).expect("no views here");
+        batch.forget_ahead(Some(&places));
+        let mut kept: Vec<usize> = batch.ahead.keys().copied().collect();
+        kept.sort_unstable();
+        let mut want = vec![key(&a), key(&c)];
+        want.sort_unstable();
+        assert_eq!(kept, want);
+        // One that ends where a's range begins touches nothing.
+        batch.forget_ahead(Some(&[(region - 16, region)]));
+        assert_eq!(batch.ahead.len(), 2);
+        // Behind the write: a's refresh is known done, b's is gathered.
+        batch.add(&a, region + 10, 100);
+        batch.add(&b, region + PAGE + 10, 100);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &b));
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.forget_ahead(None);
+        assert!(batch.ahead.is_empty());
+    }
+
+    /// `LEONIDA_COPY_SCOPED`: a page the title shows at two addresses, written
+    /// through one, forgets a copy refreshed ahead at the other.
+    #[test]
+    fn a_scoped_title_write_forgets_copies_of_its_pages_elsewhere() {
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: a section of our own, shown twice.
+        let (one, two) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            assert!(one != 0 && two != 0);
+            crate::title_memory_section(section as usize, LEN as u64, true);
+            for at in [one, two] {
+                crate::title_memory_remapped(at, LEN);
+                crate::title_memory_view(at, LEN, section as usize, 0);
+            }
+            (one, two)
+        };
+        let places = super::written_places(one + PAGE + 8, 8).expect("two views only");
+        assert!(super::touches(&places, two + PAGE, two + PAGE + 1), "the page at the other view");
+        assert!(!super::touches(&places, two, two + PAGE), "not the other page there");
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, (two + PAGE + 4000, two + PAGE + 5000));
+        batch.ahead.insert(2, (two, two + 100));
+        batch.forget_ahead(Some(&places));
+        assert_eq!(batch.ahead.keys().copied().collect::<Vec<_>>(), [2]);
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it

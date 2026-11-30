@@ -216,16 +216,53 @@ the title's. A panic in our own work stops the work and not the title.
 (what the runtime sees: threads, whether the work ran at once or at the queue's point of rest, the ped, its
 position and forward vector, wanted level, clock, the weather types, the cheat table), `cheat <n>`, `wanted <n>`,
 `time <h> [m [s]]`, `hours <n>`, `pause <0|1>`, `weather <index|NAME|freeze|free>`, `nudge <dx> <dy> <dz>
-[frames]`. Everything asked and done is written to `%TEMP%\leonida-actions\log.txt` (addresses of the run: not
-for the repository).
+[frames]`, `spawn <model name|0x key>` (a vehicle of any model, by the spawn the vehicle cheats call), `god <0|1>`
+and `native <0x hash> [slots]` (below). Everything asked and done is written to `%TEMP%\leonida-actions\log.txt`
+(addresses of the run: not for the repository).
+
+### Any vehicle, and the natives by their handlers (2026-11-30)
+
+The nine vehicle cheats are each `mov rcx, <model key>` and a call of one function: `spawn` calls that function
+(taken from the cheats' own code through the table) with another model's key, the low 64 bits of
+MurmurHash3_x64_128 (seed 0) of the lower-cased model name (one cheat's key is that hash of its model's name).
+
+The script natives turned out to be findable after all, by their handlers' shape rather than any table: each
+handler checks its argument count first and, on a negative one, stores its native's own 64-bit hash where the
+result goes. `leonida_loader::natives` reads that hash from every handler (6,000 and more in 1.0.2.1, the start of
+each from the unwind table), so a native is called by its hash: `god` is SET_ENTITY_INVINCIBLE on PLAYER_PED_ID's
+reference, both by the hashes of modpapi/scripthook-vi's native database (CC BY 4.0). The shape, the call context
+and the model key's form are kylepelham/El1xr's findings (GPL-3.0). Unit-tested and checked against the executable;
+god mode not yet seen in the running title.
+
+Seen in the running title (2026-11-30, run d179, the game actions' first run in the world, a script of commands):
+every place found; the weather forced to RAIN (previous, next and forced all its type) and let go; the time set to
+22:00 and back to 12:00; the wanted level raised to 2 and cleared (the title's state read 2, then 0); the health
+cheat run; `spawn sanchez` and `spawn airbus` asked of the spawn the cheats call (taken from their code, the same
+function El1xr's trainer calls): a motorbike on the minimap beside the player, and the airport bus (a model none of
+the nine cheats holds) in the air just ahead of the player on the deck, falling. All of it ran on the title's thread
+at the queue's point of rest, not in the hook's own call. The HUD kept two red stars after the wanted level was
+cleared by the title's function (its state read 0): a clear now also calls CLEAR_PLAYER_WANTED_LEVEL on the
+player's reference.
+
+Teleports go through the title's own teleport now when its natives are found: `teleport <x> <y> <z>`, and the
+menu's Teleport page, call SET_ENTITY_COORDS on PLAYER_PED_ID's reference (the place as four packed floats, the
+axis flags off and the area cleared), in place of the write of the ped's position below.
+
+Seen in the running title (run d195): 6,805 natives found by their handlers; PLAYER_PED_ID gave a reference of
+two slots; god mode on and off with it; and the teleport moved the player at once, but into the bay far from the
+deck: the place the actions had read (the ped's +0x70) is not in the world's coordinates. The title keeps an
+entity's place relative to an origin of its own, and GET_ENTITY_COORDS turns it into the world's (the native
+database says the command decodes +0x70). So the place the actions give (`game_actions::position`, the info line,
+the Teleport page's own place and its saved spots) is now GET_ENTITY_COORDS on the player, read on the title's
+thread a few times a second, and `lift <metres>` sets the player that far above it.
 
 ## What is not there yet, and why
 
-God mode, stamina, fast run and swim, super jump, invisibility, ragdoll, the vehicle items other than the nine
-spawns, every weapon item, moon gravity, traffic, pedestrians, police, blackout, strong wind, moving the player
-(teleports), HUD and radio. These items go through `GameActions` (`actions.rs`); for them the backend answers
-with the reason, and the menu shows them dimmed with that reason in the help box. The title's functions for them
-were not looked for one by one: the cheat table has none of them, and the script commands (below) have no names.
+Stamina, fast run and swim, super jump, invisibility, ragdoll, every weapon item, moon gravity, traffic,
+pedestrians, police, blackout, strong wind, HUD and radio, and the menu's own item for any vehicle (the run script
+has it). These items go through `GameActions` (`actions.rs`); for
+them the backend answers with the reason, and the menu shows them dimmed with that reason in the help box. Most of
+them are natives now within reach (above); each needs its hash and its arguments checked.
 
 Moving the player: the ped and its position are known now (above), but the title's function that moves a ped was
 not found. Looked for among the script commands (below) by their arguments: 46 commands take a 16-byte handle,

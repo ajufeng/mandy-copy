@@ -54,6 +54,8 @@
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
 #                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
+# -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
+#                  instead of the built-in key caps
 # -DryRun          prints the settings this start would run with (after the F1 menu's saved ones) and stops: nothing
 #                  is built or started
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -82,6 +84,7 @@ param(
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
+    [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
     [switch]$DryRun
 )
@@ -232,6 +235,13 @@ $settings = @{
     # (+-1.7) mean, -6.0 (+-3.3) p90, of 63-69. Its fallback made 7,528 view records no store told of (about one a
     # frame; writers outside the title's image), the player saw no flicker and no black textures.
     LEONIDA_PORT_DESCRIPTORS = '1'
+    # Leonida: a title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it
+    # touches (host.rs title_written_at), not all of them. Series X, RX 6800, from a new game (2026-11-29, run ab-06,
+    # LEONIDA_AB in turns of 4 s, 185 world phases): the frame -2.2 ms (+-1.0) median, -2.5 (+-1.2) mean, -3.4 (+-2.4)
+    # p90, of 59-62; about 13 scoped forgettings a frame kept ~1,600 copies, none fell back to forgetting all.
+    # (In the same run LEONIDA_REFRESH_NEXT, the next submission's front spans refreshed early by helpers, found
+    # ~24 spans and no bytes to copy and cost +1.2 ms (+-0.7); LEONIDA_WIDE_SPIN=30 -0.6 (+-1.8). Both left off.)
+    LEONIDA_COPY_SCOPED = '1'
     # Leonida: the light stand-in stays on while the rays are off (below). Off, with every ray missing, shade went
     # black and the sky white (run n1, 453 frames); on, the same view is lit as on the console. What the title left
     # is kept up to 2 times the estimate (ambient.rs).
@@ -246,6 +256,11 @@ $settings = @{
     # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
     # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
     LEONIDA_THIN_THREADS = '6'
+    # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
+    # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
+    # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture
+    # late or wrong. '0' in -More: every texture hashed every turn, as before.
+    LEONIDA_TEXTURE_HASH_BACKOFF = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
     # Leonida: reflections no brighter than half the room's light (ambient.rs, after CS_UpdateHistory). Without rays
@@ -600,6 +615,29 @@ Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyC
 $paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+# Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
+# pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), and this builds both into
+# target\ from the built-in key caps (or -PcGlyphs) over the title's own glyph movie, read from the copy's
+# data.rpf. Seconds, and only when one is missing or its tool changed; a movie of yours (anywhere the layer looks,
+# or LEONIDA_PC_GLYPHS / LEONIDA_PS_GLYPHS in -More) is left alone. Needs Python; without it the Xbox glyphs stay.
+$glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
+# python before py, and two minutes at most: where py is the Python install manager's alias, its first run waits for
+# an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
+# time, 2026-11-30); python, the same manager's, ran the tool.
+$python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ((Test-Path $glyphTool) -and $python) {
+    $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
+    if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
+    if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
+    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    try {
+        $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
+        if (-not $glyphRun.WaitForExit(120000)) {
+            & taskkill.exe /T /F /PID $glyphRun.Id 2>&1 | Out-Null
+            Write-Host 'Button prompts: not built (the tool had not finished after two minutes); the title shows its Xbox glyphs.'
+        }
+    } catch { Write-Host "Button prompts: not built ($_); the title shows its Xbox glyphs." }
+}
 # The title's own graphics settings (storage\settings\settings.xml in the data folder). It writes the file with its
 # console defaults whenever it exits by itself: ray-traced dynamic shadows on, two samples of screen-space
 # occlusion, motion blur, full detail and grass distances. -More @{LEONIDA_TITLE_GRAPHICS='performance'} writes the

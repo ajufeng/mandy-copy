@@ -850,6 +850,30 @@ so card memory cannot be mapped at the title's own addresses there either.
 
 Picture faults found on the way:
 
+- **DLSS on Series X: the world black under the HUD** (2026-11-29, run d120: `-SeriesX -Dlss quality`, which makes
+  the title upscale through FidelityFX, `LEONIDA_FSR_UPSCALER=1`, with DLSS in that call's place). Every recorded
+  frame of the run is black but for the HUD. The DLSS feature is made (2,560x1,440 to 3,840x2,160, HDR, depth
+  inverted, auto exposure, quality mode, colour format 10) and no evaluation fails (the once-only warning of a failed
+  one never comes), and the output is marked as written on the host (`texture::host_written`), so what it is given
+  is black or a parameter blacks it. To tell which: the same start with the stretch in DLSS's place and the upscale
+  probe (`xstretch`, `LEONIDA_UPSCALE_PROBE=1`): lit there means DLSS's numbers (pre-exposure, exposure), black means
+  the title's colour on that path. The default Series X path (the title's own upscaler) is not affected.
+  Followed up (2026-11-30): with the stretch the world is black as with DLSS (d155), so not DLSS's numbers. Nor the
+  colour input: no target of the title lies in its memory (a test build that would read through one found none,
+  d174), and saved at the end of a frame (`LEONIDA_DUMP_TARGETS`, every 2560x1440 target of two frames, d175) it holds
+  the lit world, HDR, as the title renders it. With every 3840x2160 target of a frame asked for (d194) none was saved:
+  in that frame the title renders to and writes no texture of the output's size, and the upscale's output is written
+  by our pass alone. What the title reads the world from after the upscale is still to be found; one lead is the
+  size: its upscaler was made for its shipped 1280x720 to 1920x1080 while the output is 3840x2160 here, so a later
+  pass that reads that memory through a texture of its own of another size would find title memory nobody wrote
+  (black), and the alias lookup asks for the same size. The frame's op list (`frame-<n>-ops.txt`) stops after
+  2,641 operations, before the lighting and post-processing, so it cannot show those passes as it is.
+- **The G-buffer's velocity target holds the camera's motion** (checked 2026-11-29 on the slow turn's dump of
+  2026-11-29, `slowdmp`: the format-34 target of the pass frame generation tags, mid-turn): the wall, the floor and
+  the trees, none of which move, carry motion, strongest at the nearest surfaces. So frame generation on Series X
+  (`LEONIDA_FG_GBUFFER`) is given the camera's motion and not only that of moving things; what ghosts in generated
+  frames at the launcher's default is the base rate (about 14 rendered frames a second, so each generated frame
+  stands between two pictures some 70 ms apart), not motion missing from its inputs.
 - **Frame generation tagged another pass's depth and motion vectors now and then.** The title fills a second pass
   that looks like the G-buffer to the test in `State::set_targets` (four or more targets, motion vectors among them, a
   depth of their size): 960x960, a probe's. Whichever was recorded last was tagged, and recorded at once on the thin
@@ -1128,6 +1152,21 @@ the card's own 55 ms.
   change: 12.88 and 12.85 frames a second with it, 12.69 and 12.89 without, over the stretches with no pipeline
   compiled in the game. The frame waits on the card and the submitting thread, not on these faults. So the
   launcher leaves `LEONIDA_WRITE_SITES` unset: a rewrite of the title's code at its start for no frame.
+  `LEONIDA_COPY_BESIDE` (the title's `memcpy`, `memmove` and `memset` through the runtime's own, which write
+  beside the guards), by turns of 4 s standing, two runs (d117): the frame's median -0.64 +-0.48 and -0.25 +-0.49
+  ms, means -0.34 +-0.47 and -0.10 +-0.45, the submitting thread -0.73 +-0.37 and -0.26 +-0.37, the card -0.31 and
+  -0.22. The same way both times but within the spread: a few tenths of a millisecond at most, for the title's copies
+  taken over. Left off.
+  Shader writes declared over the write-combined parts of copies that are not write-combined whole, left on the card
+  as `LEONIDA_WC_NO_BACK` leaves whole ones (after kylepelham/El1xr's `VICTORY_SKIP_WC_BACK`), by turns of 4 s
+  standing, two runs (d128): +0.19 +-0.67 and +0.40 +-0.50 ms, and 0.0 MB a frame ever declared in such parts. What
+  the title's shaders write in write-combined memory lies in copies that are write-combined whole, which the switch
+  that exists already leaves on the card: the per-part form was taken out again.
+  `LEONIDA_TEXTURE_HASH_BACKOFF` (a texture whose bytes hashed the same four turns running is hashed one turn in 16),
+  by turns of 4 s standing, two runs (d118): the frame's median -1.67 +-0.81 and -0.76 +-0.82 ms, means -1.61 +-0.78
+  and -1.00 +-0.90, the submitting thread -2.88 +-0.50 and -2.62 +-0.49, the card -0.58 and -0.27. A gain of about a
+  millisecond a frame, three of the submitting thread; what it risks is a quiet texture's change seen up to 16 turns
+  late, which a tour with it on is to show.
 - **Open: the copies behind aliased views could go.** The title reads R32_UINT textures its compute programs write
   through R9G9B9E5 views it places over them, and the host copies the texels into a texture of the view's format
   through a buffer (`texture::alias`; 1.0 ms of a timing run's frame for the 2560x1440 one, about 1.6 ms with the
@@ -1158,3 +1197,67 @@ the card's own 55 ms.
   about one launch in three there). Written down from a reviewed spec: the write is noted at the writing list's
   submission only while the texture is still the title's (a texture released and made again at its address does
   not inherit it).
+- **R9G9B9E5 views read in place cost the card less, not the frame** (PR #2660, `LEONIDA_ALIAS_CAST`, on), by turns
+  of 4 s standing, two runs (d156): the card -1.73 +-1.38 and -1.31 +-0.30 ms a frame, the frame's median +0.34
+  +-0.32 and -0.46 +-0.32 ms, the submitting thread -0.06 +-0.30 and -0.29 +-0.31. The frame here waits for the
+  submitting thread (0.0 ms on the card in the frame line), so the card's 1.3 ms shows only once that thread is
+  quicker. Kept on.
+- **Where the submitting thread's time goes, sampled (2026-11-30, the merged build 31439e0b4, standing, Series X,
+  frame generation; `LEONIDA_PROFILE` every 4 ms from 200 to 260 s, runs d180 and d181).** The submitting thread is
+  busy 68% of its samples and waits 32%. Of its waits, 53% are in `queue::ahead_of_frame` (the list ahead of each
+  frame: the views' pool looking at the heap's slots), about 12 ms of a frame of some 80; 20% in `Host::submit`
+  helping the wide pool refresh copies and waiting for its last jobs; 5% in a descriptor drop; 2% for landing jobs.
+  Its work (inclusive): `Host::submit` 66%, `ahead_of_frame` 25%, the wide refreshes 13%, `stale_under_flights` 7%,
+  the write watch 6%, the driver 6-7%, `merge_under_writes` 6%, the present 6%. Meanwhile our helper pools stand
+  idle: landing 97.8% of their samples waiting, records (9 threads) 99.7%, the wide pool 94.6%, picked textures
+  99.9%, the heap sync 95%; the six list threads are busy 76%, of it the tables (`State::tables` 6.3% self,
+  `descriptor::view_at` 5.3%, the per-recording views 4.0%). So the frame stands on one thread waiting for pools
+  that are mostly asleep: main's wider pools and the list ahead split in two (`whab1`/`whab2` by turns) are the
+  first thing to measure, and the views made by a list thread kept past its recording (the VIctory team's table
+  view memo with epochs, through kylepelham/El1xr) the next, once epochs are kept for every change of a texture's or
+  a buffer's host copy.
+- **After a translator change the world waits for the pipelines the warm did not make.** Standing and touring with
+  chain30's build (new translations): pipelines not made within their 10 s wait (`LEONIDA_PIPELINE_WAIT_MS=10000`,
+  each waited for once) were 10 in the second run (d173), 55 in the third (d154) and none in the fifth and sixth
+  (d156). Two timelines of the third run, at 200 and 280 s, each hold a frame of about 10 s, 9,933 and 8,646 ms of
+  it on one pipeline worker: the frame's whole budget spent on pipelines `warm --used` had not made (mostly mesh and
+  pixel programs). It ends as runs add them to the used list; until then a measured run is not one, so after a
+  translator change the measured runs come after tours.
+
+## Mesh programs on 32-lane waves, and their own output counts (2026-11-28)
+
+The indirect mesh draws (ExecuteIndirect kind 10) are 26 to 35 ms of a timing run's 53 to 65 ms frame on the
+RTX 4060 Ti, so whether their translation pays for the console's wave size, as the compute programs did before the
+paired form, was counted: `leonida translate` with `LEONIDA_HOST_WAVE=32` and `LEONIDA_SHADER_CENSUS` over the
+1,078 mesh programs eight runs of 2026-11-28 translated (their `shader translated stage="mesh"` lines).
+
+- **All 1,078 are wave64** on the console (`FLAG_WAVE32` clear). The six heaviest are groups of 128 threads (two
+  console waves) with maxima of 128 vertices and 128 primitives, the title's vertex programs wrapped as mesh
+  programs (`MS_VS_*`, `MSNC_VS_*`): lane n makes vertex n and primitive n of a meshlet whose counts its header
+  holds.
+- **Their translations pay nothing for it.** No group-shared memory (none of the six heaviest asks for LDS; 9 of
+  the 1,078 have LDS instructions), no group barrier, no ballot, no exchange between host waves: a mesh lane is
+  taken as itself (`Lower::lane_index`: the flat thread id & 63), and cross-lane operations in a mesh program are
+  refused (`cross_lane`), which none of them uses. The only wave operation is `WaveReadLaneFirst` (7,676 over the
+  1,078; 39 in `MSNC_VS_LinearDepthSkin` 910b4be059bfb28f, 71 in `MS_VS_PropFoliageDeferred` adc5c689b0552cc2),
+  the same on a host of any wave size: the console's waterfall loops over per-lane descriptors and its uniform
+  tests. So a paired or wave-wide form has nothing to take away from them.
+- What the translation does pay is elsewhere: the skinned programs are long (910b4be059bfb28f: about 3,000 console
+  instructions, 7,300 DXIL ones, 14 loops, 9 of them waterfall loops; the foliage ones twice that), the legacy
+  multiplies are a compare pair and a select each, and the counts were the declared maxima (below).
+
+**`LEONIDA_MESH_COUNTS=1` (off by default): the program's own counts.** The console asks for its group's vertices
+and primitives in one lane (`s_sendmsg` GS_ALLOC_REQ, M0 = primitives << 12 | vertices, in the title's programs
+the meshlet header's counts); without the switch the host is told 128 and 128 and every slot starts culled, so its
+primitive stage takes all 128 slots of every group. With it (`emit/mesh_counts.rs`) the counts are set in the
+deepest block before the request that every thread runs once, no loop before it, that comes before every export;
+M0 is made there again from the scalar instructions between, the group's first thread (the console's request lane)
+gives it to the group through one group-shared dword and a group barrier, and outputs past the counts are not
+written. A program without such a place keeps the maxima (`LEONIDA_WAVE_WHY=1` prints `MESH-COUNTS at the maxima:
+<why>`). The shader cache keys on the switch like on every `LEONIDA_*` switch the translator reads. Checked with
+hand-written programs (the place and the chain; dxil.dll's validator; on WARP a group that asks for no primitive
+draws nothing, as on the console, where the maxima draw every lane's). Not counted yet: how many of the 1,078 get
+their own counts (`LEONIDA_MESH_COUNTS=1 LEONIDA_WAVE_WHY=1 LEONIDA_HOST_WAVE=32 leonida translate --validate
+<shaders.rpf>`), and what it saves on the card: the GPU timing lines of 910b4be059bfb28f, ff2afa5e9a460ff0,
+adc5c689b0552cc2, 89a622617919c92a, 321d411b20a35ef9 and db875f50a166bd91 with and without it, with the
+translations and pipelines made ahead (`leonida shaders`, `leonida warm --used`) under the same setting.

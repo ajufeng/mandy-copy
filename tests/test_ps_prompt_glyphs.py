@@ -205,5 +205,48 @@ class OverAMovie(unittest.TestCase):
         self.assertEqual(sorted(g.exports_of(tags_).values()), N)
 
 
+class MonoLook(unittest.TestCase):
+    """--mono: the PS5-like look (white keys, black symbols, the DualSense d-pad)."""
+
+    def setUp(self):
+        import importlib
+        self.m = importlib.import_module("ps_prompt_glyphs")
+        self.saved = {k: getattr(self.m, k) for k in ("PANEL", "RIM", "INK", "GREY", "LIT", "BLUE", "RED", "PINK", "GREEN", "MONO")}
+        self.m.mono()
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(self.m, k, v)
+
+    def colours(self, n):
+        movie = self.m.Movie()
+        glyph = self.m.build_sprite(movie, n)
+        by_id = {sid: body for sid, body in movie.shapes.values()}
+        out = []
+        for cid, _, _ in glyph.items:
+            body = by_id[cid]
+            nb = body[2] >> 3
+            off = 2 + (5 + 4 * nb + 7) // 8
+            self.assertEqual(body[off], 1, "one fill style")
+            out.append(tuple(body[off + 2:off + 6]))
+        return out
+
+    def test_no_see_through_box_behind_a_glyph(self):
+        for n in N:
+            self.assertNotIn((0, 0, 0, 0), self.colours(n), n)
+
+    def test_the_dpad_is_four_keys_the_pressed_ones_white(self):
+        white, grey = (255, 255, 255, 255), self.m.DIM
+        self.assertEqual(self.colours(4), [white, grey, grey, grey])  # up
+        self.assertEqual(self.colours(7), [grey, grey, grey, white])  # right
+        self.assertEqual(self.colours(10), [white, white, grey, grey])  # up/down
+        self.assertEqual(self.colours(8), [white] * 4)  # idle
+        self.assertEqual(self.colours(9), [white] * 4)  # all
+
+    def test_the_mono_movie_builds(self):
+        data = self.m.build()
+        self.assertEqual(data[:3], b"GFX")
+
+
 if __name__ == "__main__":
     unittest.main()
