@@ -348,6 +348,11 @@ const AHEAD_FRAMES: u64 = 8;
 /// (buffers, textures).
 pub(crate) static AHEAD_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Top-up passes only: incremental buffer sweeps, whole sweep fallbacks,
+/// slots visited, refresh spans emitted, buffer and texture nanoseconds.
+#[cfg(feature = "diagnostics")]
+pub(crate) static TOP_UP_SPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Whether the lists ahead of frames make pass `which` (0: the buffers', 1:
 /// the textures') over the heap at `at` ([`passes_ahead`]); if not, the list
 /// that asks makes it for itself, as before: the switch is off, another heap
@@ -514,8 +519,17 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart, mode: A
     let do_buffers = buffers && part != AheadPart::Textures;
     let mut stage = crate::timeline::span("ahead of a frame: the heap's buffer views");
     if do_buffers {
-        for (shadow, from, to) in heap_buffer_pass(heap, host, frame, mode) {
-            shadow.refresh(list, from, to - from);
+        let spans = heap_buffer_pass(heap, host, frame, mode);
+        #[cfg(feature = "diagnostics")]
+        if mode == AheadMode::TopUp {
+            TOP_UP_SPLIT[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        }
+        if crate::toggled!("LEONIDA_HEAP_REFRESH_BATCH", default = false) {
+            list.defer_heap_refreshes(spans);
+        } else {
+            for (shadow, from, to) in spans {
+                shadow.refresh(list, from, to - from);
+            }
         }
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
     }
@@ -536,6 +550,15 @@ pub(crate) fn record_passes_ahead_part(list: &HostList, part: AheadPart, mode: A
         PASS_BUDGET.set(None);
     }
     stage.end();
+    #[cfg(feature = "diagnostics")]
+    if mode == AheadMode::TopUp {
+        if do_buffers {
+            TOP_UP_SPLIT[4].fetch_add((refreshed - began).as_nanos() as u64, Ordering::Relaxed);
+        }
+        if do_textures {
+            TOP_UP_SPLIT[5].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     if buffers && do_textures {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1605,7 +1628,7 @@ mod heap_sweep;
 #[cfg(test)]
 mod heap_sweep_tests;
 
-/// The incremental mode is chosen once and keeps its own heap state.
+/// Each backend holds the complete observations for one heap.
 enum SweepState<T> {
     Legacy(SweepRanges<T>),
     Indexed(heap_sweep::IndexedSweep<T>),
@@ -1641,6 +1664,32 @@ impl<T> SweepState<T> {
         }
     }
 
+    /// At a phase transition, transfer the ranges already observed while the
+    /// heap's sweep lock is held. The next pass consumes only its usual
+    /// changed slots. No descriptor is reread and the round stays in step.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn change_backend(&mut self, indexed: bool) {
+        if matches!(self, Self::Indexed(_)) == indexed {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let mut next = Self::new(indexed);
+        match self {
+            Self::Legacy(sweep) => {
+                for (slot, range) in sweep.ranges.0.iter_mut().enumerate() {
+                    if let Some(range) = range.take() {
+                        next.set(slot as u32, Some(range));
+                    }
+                }
+            }
+            Self::Indexed(sweep) => sweep.take_slots(|slot, range| next.set(slot, Some(range))),
+        }
+        *self = next;
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(indexed, ms = began.elapsed().as_secs_f64() * 1000.0, "heap span backend changed for a timing turn");
+    }
+
     fn snapshot(&mut self) -> SweepSnapshot<'_, T> {
         match self {
             Self::Legacy(sweep) => {
@@ -1655,8 +1704,7 @@ impl<T> SweepState<T> {
     }
 }
 
-/// Choosing the heap backend is a one-time decision. A legacy A/B phase can
-/// change later, so the legacy path must own both phases of that experiment.
+/// A legacy span A/B requires the legacy backend throughout its turns.
 fn indexed_sweep_allowed(
     requested: bool,
     legacy_in_ab: impl FnOnce() -> bool,
@@ -1788,6 +1836,10 @@ fn top_up_spans<T>(early: &[Span<T>], now: &SweepSnapshot<'_, T>) -> Vec<Span<T>
 /// ([`AheadMode::TopUp`]), and the slots they looked at.
 pub(crate) static HEAP_TOP_UPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TOP_UP_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Wall time for the incremental pass after its slots have been recorded.
+#[cfg(feature = "diagnostics")]
+pub(crate) static TOP_UP_FINISH_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl<T> HeapRanges<T> {
     #[cfg(test)]
@@ -2185,6 +2237,10 @@ fn heap_buffer_pass(
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    if let Some(indexed) = crate::ab::pick("LEONIDA_INDEX_HEAP_SPANS") {
+        kept.ranges.change_backend(indexed_sweep_allowed(indexed, sweep_spans_in_ab, sweep_spans));
+    }
     let changed = host.buffer_changes();
     // The top-up of an early pass (`AheadMode::TopUp`): the slots written
     // since, and no part of the others (the early pass had this round's).
@@ -2212,6 +2268,11 @@ fn heap_buffer_pass(
     } else {
         changed
     };
+    #[cfg(feature = "diagnostics")]
+    if mode == AheadMode::TopUp {
+        TOP_UP_SPLIT[usize::from(!top_up)].fetch_add(1, Ordering::Relaxed);
+        TOP_UP_SPLIT[2].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    }
     if !top_up {
         kept.passes += 1;
     }
@@ -2317,13 +2378,25 @@ fn heap_buffer_pass(
     if top_up {
         // What the early list refreshes as it is now, it refreshes when the
         // line sends it, right before this one.
+        #[cfg(feature = "diagnostics")]
+        let snapshot_at = std::time::Instant::now();
         let done = early.take().unwrap_or_default();
         for span in top_up_spans(&done, &spans) {
             found.push(clamped_heap_refresh(&span));
         }
+        #[cfg(feature = "diagnostics")]
+        let compared_at = std::time::Instant::now();
         drop(spans);
         drop(kept);
+        #[cfg(feature = "diagnostics")]
+        let released_at = std::time::Instant::now();
         crate::watch::look_at_holes();
+        #[cfg(feature = "diagnostics")]
+        for (total, elapsed) in TOP_UP_FINISH_NS.iter().zip([
+            snapshot_at - looked, compared_at - snapshot_at, released_at - compared_at, released_at.elapsed(),
+        ]) {
+            total.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        }
         HEAP_TOP_UPS.fetch_add(1, Ordering::Relaxed);
         HEAP_TOP_UP_SLOTS.fetch_add(slots.len() as u64, Ordering::Relaxed);
         return found;
@@ -4056,7 +4129,7 @@ impl State {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            let ahead = host.texture_slots_ahead(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
@@ -5632,12 +5705,11 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let Some((buffer, gpu)) = list.constant_upload(address as usize, size, slot) else {
                             host.make_null(index);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {

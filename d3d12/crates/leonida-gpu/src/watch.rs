@@ -30,6 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+pub(crate) mod summary;
+pub(crate) mod group_hints;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -73,6 +76,7 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         let latest = before.max(now);
+        summary::note(page, latest);
         self.written.insert(page, latest);
         self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
@@ -180,6 +184,20 @@ impl Notes {
         self.read(shard_of(page)).parts_since(page, taken)
     }
 
+    /// Read adjacent entries belonging to the same shard under one read
+    /// lock. Preserve caller order, including repeated pages and later
+    /// visits to a shard, and release the lock before taking another one.
+    fn batched_parts(&self, pages: &[(usize, u64)]) -> (Vec<u16>, usize) {
+        let mut out = Vec::with_capacity(pages.len());
+        let mut locks = 0;
+        for chunk in pages.chunk_by(|a, b| shard_of(a.0) == shard_of(b.0)) {
+            let shard = self.read(shard_of(chunk[0].0));
+            out.extend(chunk.iter().map(|&(page, taken)| shard.parts_since(page, taken)));
+            locks += 1;
+        }
+        (out, locks)
+    }
+
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
@@ -208,6 +226,39 @@ impl Notes {
                 s.max_written <= floor || s.written.range(first..last).all(|(&p, &w)| w <= floor || pred(p, w))
             }),
         }
+    }
+
+    fn newer_range(&self, first: usize, last: usize, floor: u64) -> Vec<(usize, u64)> {
+        let mut notes = Vec::new();
+        self.all_newer(first, last, floor, |page, stamp| {
+            notes.push((page, stamp));
+            true
+        });
+        if pieces(first, last).is_none() {
+            notes.sort_unstable();
+        }
+        notes
+    }
+
+    fn copies_cover(&self, first: usize, taken: &[u64]) -> bool {
+        taken.is_empty() || self.each(first, first + taken.len(), |p, stamp| stamp <= taken[p - first])
+    }
+
+    /// Written pages newer than their individual copies, in page order.
+    /// The caller has already checked for pages without a copy.
+    fn changes_since_copies(&self, first: usize, taken: &[u64]) -> Vec<usize> {
+        let mut changed = Vec::new();
+        let last = first + taken.len();
+        self.each(first, last, |page, stamp| {
+            if stamp > taken[page - first] {
+                changed.push(page);
+            }
+            true
+        });
+        if pieces(first, last).is_none() {
+            changed.sort_unstable();
+        }
+        changed
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -318,8 +369,17 @@ impl Held<'_> {
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
+    if pages.len() > 1 && crate::toggled!("LEONIDA_PART_READ_BATCH", default = false) {
+        let (parts, _locks) = j.notes.batched_parts(pages);
+        #[cfg(feature = "diagnostics")]
+        PART_LOCKS_AVOIDED.fetch_add((pages.len() - _locks) as u64, std::sync::atomic::Ordering::Relaxed);
+        return parts;
+    }
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
 }
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static PART_LOCKS_AVOIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
@@ -878,8 +938,9 @@ pub(crate) fn ask_ahead(ranges: impl Iterator<Item = (usize, usize)>) {
     // Held until the answers are noted: everything, or what is asked about.
     let _held = if own { Ok(AskingMany::hold(runs.iter().map(|r| (r[2], r[3])).collect())) } else { Err(Asking::hold_all()) };
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut hints = group_hints::Queries::new();
     for &[i, k, ..] in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        ask_run(&pieces[i..k], &mut asked, &mut written, &mut hints);
     }
     note_hot(&written);
     let asked = Ahead::of(asked);
@@ -1237,20 +1298,25 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+fn ask_run(
+    pieces: &[(usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    hints: &mut group_hints::Queries,
+) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
+    if let Some(pages) = hints.group(first, last, || kernel_written(first, last)) {
         written.extend(pages);
         asked.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    ask_run(a, asked, written, hints);
+    ask_run(b, asked, written, hints);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1262,6 +1328,21 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+}
+
+/// The same standing asking as `asked`. A flight check only needs to know
+/// if a page has changed. Stop at the first such note, without sorting or
+/// allocating a vector. The caller has checked that every page was copied.
+pub(crate) fn flight_pages_clean(start: usize, end: usize, first_copy: usize, taken: &[u64]) -> bool {
+    let j = journal();
+    j.ahead.holds(start / PAGE, end.div_ceil(PAGE)) && j.notes.copies_cover(first_copy, taken)
+}
+
+/// The standing asking and exactly its pages newer than their copies. A
+/// range outside that asking still needs the kernel or guard path in `writes`.
+pub(crate) fn ahead_changes(first: usize, taken: &[u64]) -> Option<(u64, Vec<usize>)> {
+    let j = journal();
+    j.ahead.holds(first, first + taken.len()).then(|| (j.ahead_asked, j.notes.changes_since_copies(first, taken)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1381,6 +1462,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// The same standing asking as the early return in `writes`, for a range
+/// whose copy already includes every note through `floor`. It must still
+/// include that floor when applying the result.
+pub(crate) fn newer_ahead(start: usize, end: usize, floor: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    let first = start / PAGE;
+    let last = end.div_ceil(PAGE);
+    let journal = journal();
+    (floor != 0 && journal.ahead.holds(first, last))
+        .then(|| (journal.ahead_asked, journal.notes.newer_range(first, last, floor)))
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1402,6 +1494,9 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    if summary::covered(first, taken, ranged) {
+        return true;
+    }
     // A note at or under the oldest taking (or the whole range's) is covered
     // by every page's own, so a part with nothing newer is not looked at.
     let floor = if ranged != 0 {
@@ -4571,6 +4666,56 @@ fn writable_region(at: usize) -> bool {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn flight_page_checks_match_materialized_notes_across_shards() {
+        let mut notes = Notes::new();
+        let stride = 1usize << SHARD_SHIFT;
+        let full = (4 * SHARDS + 1) * stride;
+        for p in (0..full).step_by(31) {
+            notes.note(p, WHOLE, 1 + p as u64 % 5);
+        }
+        for (first, len) in [(10, 0), (8, 45), (stride - 3, 300), (0, full)] {
+            let entries = notes.range(first, first + len);
+            for copied in [1, 4, 5, 19] {
+                let taken: Vec<_> = (0..len).map(|i| copied + (i % 3) as u64).collect();
+                let expected = entries.iter().all(|&(p, n)| n <= taken[p - first]);
+                assert_eq!(notes.copies_cover(first, &taken), expected);
+                let expected: Vec<_> = entries.iter().filter(|&&(p, n)| n > taken[p - first]).map(|&(p, _)| p).collect();
+                assert_eq!(notes.changes_since_copies(first, &taken), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn newer_range_keeps_all_recent_pages_in_order_across_repeated_shards() {
+        let mut notes = Notes::new();
+        let stride = 1usize << SHARD_SHIFT;
+        for i in (0..SHARDS * 2 + 3).rev() {
+            notes.note(i * stride + 1, WHOLE, (i % 7 + 1) as u64);
+            notes.note(i * stride + 2, WHOLE, 4);
+        }
+        for (first, last) in [(1, 10), (stride - 5, stride * 3), (0, (SHARDS * 2 + 3) * stride)] {
+            for floor in [0, 3, 4, 7] {
+                let expected: Vec<_> = notes.range(first, last).into_iter().filter(|&(_, stamp)| stamp > floor).collect();
+                assert_eq!(notes.newer_range(first, last, floor), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_parts_preserve_order_across_shards_and_repeated_pages() {
+        let mut notes = Notes::new();
+        let boundary = 1usize << SHARD_SHIFT;
+        let distant = boundary * SHARDS;
+        for (page, parts, stamp) in [(0, 1, 5), (0, 4, 7), (boundary, 8, 8), (distant, 2, 9)] {
+            notes.note(page, parts, stamp);
+        }
+        let pages = [(0, 2), (0, 6), (distant, 1), (boundary, 7), (boundary + 1, 5), (0, 8)];
+        let expected: Vec<_> = pages.iter().map(|&(page, taken)| notes.parts_since(page, taken)).collect();
+        assert_eq!(notes.batched_parts(&pages), (expected, 3));
+        assert_eq!(notes.batched_parts(&[]), (Vec::new(), 0));
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {

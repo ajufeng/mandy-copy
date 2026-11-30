@@ -15,6 +15,8 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+mod dirty_ranges;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -417,7 +419,7 @@ struct Card {
     before: Mutex<Option<ID3D12Resource>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
-    dirty: Mutex<Vec<(usize, usize)>>,
+    dirty: Mutex<dirty_ranges::DirtyRanges>,
     /// With [`relay`]: the offsets that went from `dirty` to the card's
     /// side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
@@ -452,8 +454,9 @@ impl Card {
         if fast && !self.has_dirty.load(Ordering::Acquire) && !self.has_sent.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let indexed = crate::toggled!("LEONIDA_DIRTY_RANGE_INDEX", default = false);
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skip = dirty.near(from, to, indexed);
         if !fast || self.has_sent.load(Ordering::Acquire) {
             let sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
             sent.near(fetched_after, from, to, &mut skip);
@@ -589,6 +592,15 @@ fn explicit_card_buffers_mb() -> Option<u64> {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static RECENT_PAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static FLIGHT_PAGE_CHECKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static MERGE_NOTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -2508,6 +2520,8 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`LEONIDA_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    dirty_ranges::line(frames);
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
         return;
@@ -4616,11 +4630,56 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+        if refresh_dirty() && crate::toggled!("LEONIDA_FLIGHT_PAGE_CHECK", default = false) {
+            return busy.into_iter().any(|(a, e)| {
+                let clean = match copied.span(base, a, e) {
+                    Some((lo, hi)) => copied.range_all_copied(lo, hi)
+                        && crate::watch::flight_pages_clean(a, e, base + lo, &copied.pages[lo..=hi]),
+                    None => crate::watch::flight_pages_clean(a, e, base, &[]),
+                };
+                #[cfg(feature = "diagnostics")]
+                FLIGHT_PAGE_CHECKS[usize::from(clean)].fetch_add(1, Ordering::Relaxed);
+                !clean
+            });
+        }
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) if refresh_dirty() => copied.has_stale_in(base, a, e, &written),
             Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
             None => true,
         })
+    }
+
+    /// The asking and stale pages for one pending range. If fully copied and
+    /// covered by the standing asking, compare the journal's entries directly
+    /// against the copy. Uncopied pages and fresh askings use the full planner.
+    fn merge_stale_pages(&self, base: usize, a: usize, e: usize, direct: bool) -> Option<(u64, Vec<usize>)> {
+        if direct {
+            let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+            let first = a / PAGE;
+            let last = e.div_ceil(PAGE);
+            debug_assert!(first >= base && first < last);
+            if let Some(taken) = copied.pages.get(first - base..last - base)
+                && copied.range_all_copied(first - base, last - base - 1)
+                && let Some((now, stale)) = crate::watch::ahead_changes(first, taken)
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    MERGE_NOTES[0].fetch_add(1, Ordering::Relaxed);
+                    MERGE_NOTES[1].fetch_add(stale.len() as u64, Ordering::Relaxed);
+                }
+                return Some((now, stale));
+            }
+            #[cfg(feature = "diagnostics")]
+            MERGE_NOTES[2].fetch_add(1, Ordering::Relaxed);
+        }
+        let (now, written) = crate::watch::writes(a, e, true)?;
+        let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+        let stale = if refresh_dirty() {
+            copied.stale_pages_in(base, a, e, &written)
+        } else {
+            stale_pages_in(base, &copied.pages, a, e, &written)
+        };
+        Some((now, stale))
     }
 
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
@@ -4669,6 +4728,7 @@ impl Shadow {
         // copy in the PC's memory in the snapshot.
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
+        let direct = crate::toggled!("LEONIDA_MERGE_NOTES", default = false);
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -4676,17 +4736,9 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let Some((now, stale)) = self.merge_stale_pages(base, a, e, direct) else {
                 note_stale(1);
                 return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
-                if refresh_dirty() {
-                    copied.stale_pages_in(base, a, e, &written)
-                } else {
-                    stale_pages_in(base, &copied.pages, a, e, &written)
-                }
             };
             if stale.is_empty() {
                 continue;
@@ -4908,15 +4960,48 @@ impl Shadow {
         same
     }
 
+    /// Take the dirty pages from a standing asking when the copy still
+    /// contains the entire requested range through a known generation.
+    /// If that coverage changed during the query, repeat the ordinary
+    /// unfiltered asking. It also handles any region not asked ahead.
+    fn update_watched(&self, from: usize, to: usize) -> Option<usize> {
+        let mut filtered = None;
+        if crate::toggled!("LEONIDA_RECENT_PAGES", default = false) && crate::watch::light() {
+            let floor = self.copied.read().unwrap_or_else(|e| e.into_inner()).ranged(from, to);
+            if floor != 0 {
+                filtered = crate::watch::newer_ahead(from, to, floor)
+                    .map(|(now, notes)| (now, notes, floor));
+            }
+        }
+        loop {
+            let (now, written, floor) = match filtered.take() {
+                Some(known) => known,
+                None => {
+                    let (now, written) = crate::watch::writes(from, to, true)?;
+                    (now, written, 0)
+                }
+            };
+            // A range whose blocks rest after a write has no guard now.
+            let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+            self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+            if let Some(bytes) = self.copy_stale(from, to, now, &written, floor) {
+                #[cfg(feature = "diagnostics")]
+                if floor != 0 {
+                    RECENT_PAGES[0].fetch_add(1, Ordering::Relaxed);
+                    RECENT_PAGES[1].fetch_add(written.len() as u64, Ordering::Relaxed);
+                }
+                return Some(bytes);
+            }
+            #[cfg(feature = "diagnostics")]
+            RECENT_PAGES[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
-                // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+            if let Some(copied) = self.update_watched(from, to) {
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4998,7 +5083,7 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], floor: u64) -> Option<usize> {
         let base = self.start as usize / PAGE;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         // The page state stays locked until the planned copies are done and
@@ -5011,6 +5096,9 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { copied.ranged(from, to) } else { 0 };
+        if ranged < floor {
+            return None;
+        }
         let (runs, again_at) = if refresh_dirty() {
             // The pages never copied and those written, not every page.
             copied.plan_stale(base, start, end, from, to, now, ranged, written)
@@ -5070,7 +5158,7 @@ impl Shadow {
                 copied.ranged[1] = (from, to, now);
             }
         }
-        bytes
+        Some(bytes)
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -5298,10 +5386,7 @@ impl Shadow {
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for (from, to) in runs {
-            match dirty.last_mut() {
-                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-                _ => dirty.push((from, to)),
-            }
+            dirty.put(from, to);
         }
         card.has_dirty.store(true, Ordering::Release);
         // (Under the lock: what takes the list sees it or finds it set. And
@@ -5327,7 +5412,7 @@ impl Shadow {
         if queued {
             c.touched.store(false, Ordering::Release);
         }
-        let ranges = joined(std::mem::take(&mut *dirty));
+        let ranges = joined(dirty.take());
         if relay() {
             let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
             sent.forget(fetched);
@@ -5393,7 +5478,7 @@ impl Shadow {
             if refresh_dirty() && !c.has_dirty.load(Ordering::Acquire) {
                 return Vec::new();
             }
-            c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            c.dirty.lock().unwrap_or_else(|e| e.into_inner()).all().to_vec()
         })
     }
 
@@ -5659,7 +5744,7 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        let ranges = dirty.take();
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
         sent.note(number, ranges.clone());
@@ -5672,7 +5757,7 @@ impl Shadow {
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        let ranges = dirty.take();
         card.has_dirty.store(false, Ordering::Release);
         ranges
     }
@@ -5873,7 +5958,7 @@ mod land_tests {
                     bytes(at).copy_from_slice(&title);
                     bytes(shadow.data as usize).copy_from_slice(&held);
                     let card = shadow.card.as_ref().expect("made with one");
-                    *card.dirty.lock().unwrap() = dirty.clone();
+                    *card.dirty.lock().unwrap() = super::dirty_ranges::DirtyRanges::from_ranges(dirty.clone());
                     card.has_dirty.store(!dirty.is_empty(), Ordering::Release);
                     let sent_runs = super::SentRuns::of(&sent);
                     card.has_sent.store(!sent_runs.0.is_empty(), Ordering::Release);
@@ -5937,7 +6022,7 @@ mod land_tests {
                     let card = shadow.card.as_ref().expect("made with one");
                     let mut dirty = card.dirty.lock().unwrap();
                     let mut sent = card.sent.lock().unwrap();
-                    sent.note(9, std::mem::take(&mut *dirty));
+                    sent.note(9, dirty.take());
                     card.has_sent.store(!sent.0.is_empty(), Ordering::Release);
                     card.has_dirty.store(false, Ordering::Release);
                 }
@@ -7157,6 +7242,27 @@ mod refresh_dirty_tests {
                 assert!(cp.range_all_copied(0, pages - 1));
                 assert_eq!(cp.next_uncopied(0, pages - 1), None);
             }
+        }
+    }
+
+    #[test]
+    fn recent_pages_match_the_full_plan_with_a_range_floor() {
+        let base = 32;
+        let start = base * PAGE;
+        let end = start + 10 * PAGE;
+        let all: Vec<_> = (0..10).map(|i| (base + i, (i % 6 + 1) as u64)).collect();
+        for floor in [1, 3, 6] {
+            let newer: Vec<_> = all.iter().copied().filter(|&(_, stamp)| stamp > floor).collect();
+            let mut full = CopiedState::new(10);
+            let mut filtered = CopiedState::new(10);
+            for n in [2, 6, 7] {
+                full.set(n, 5);
+                filtered.set(n, 5);
+            }
+            let args = (start + 113, end - 201);
+            assert_eq!(full.plan_stale(base, start, end, args.0, args.1, 10, floor, &all),
+                       filtered.plan_stale(base, start, end, args.0, args.1, 10, floor, &newer));
+            assert_eq!(full.pages, filtered.pages);
         }
     }
 

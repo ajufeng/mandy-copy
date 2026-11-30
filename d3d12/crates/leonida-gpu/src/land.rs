@@ -332,9 +332,15 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.each_while(count, f, || ());
+    }
+
+    /// Helpers begin these independent jobs while the caller does `other`,
+    /// then the caller helps finish them. Neither callback re-enters this pool.
+    fn each_while<R>(&self, count: usize, f: &(dyn Fn(usize) + Sync), other: impl FnOnce() -> R) -> R {
         if count < 2 || self.threads < 2 {
             (0..count).for_each(f);
-            return;
+            return other();
         }
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
@@ -350,10 +356,12 @@ impl Pool {
             (1..count).for_each(|_| self.more.notify_one());
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = other();
             loop {
                 let Some((_, i)) = take(&mut self.state()) else { break };
                 f(i);
             }
+            result
         }));
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
@@ -363,10 +371,9 @@ impl Pool {
         }
         let panicked = state.panicked;
         drop(state);
-        if let Err(panic) = ran {
-            std::panic::resume_unwind(panic);
-        }
+        let result = ran.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         assert!(!panicked, "a job of landing panicked");
+        result
     }
 }
 
@@ -389,12 +396,16 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
 /// (`LEONIDA_UNDER_THREADS`, 6 with this one).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    each_under_while(count, f, || ());
+}
+
+pub(crate) fn each_under_while<R>(count: usize, f: &(dyn Fn(usize) + Sync), other: impl FnOnce() -> R) -> R {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("LEONIDA_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
         Pool::new("leonida-under", threads.clamp(1, 16))
     })
-    .each(count, f);
+    .each_while(count, f, other)
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads

@@ -181,16 +181,40 @@ struct Copy {
 }
 
 /// Where a submission's bytes are taken to.
-pub(super) struct Own {
+pub(super) struct Own<'a> {
     memory: Memory,
     copies: Vec<Copy>,
+    pending: Vec<WordJob<'a>>,
 }
+
+type WordJob<'a> = (usize, &'a [(usize, usize)], usize);
+
+/// Sources are mapped CPU sides and destinations are disjoint assigned
+/// intervals in the submission's upload. Both are kept until the pool joins.
+fn pack_words((from, ranges, dst): WordJob<'_>) {
+    let mut to = dst as *mut [u32; 2];
+    for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+        for offset in (a..b).step_by(4) {
+            // SAFETY: the layout reserves one pair per word in these ranges.
+            unsafe {
+                let word = ((from + offset) as *const u32).read_unaligned();
+                to.write([offset as u32, word]);
+                to = to.add(1);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) static STAGED_WORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+pub(super) static PACK_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take<'a>(host: &Host, dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own<'a>> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -227,33 +251,45 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
-        }
+    let words = copies.iter().map(|c| u64::from(c.pairs.1)).sum::<u64>();
+    let pending = if work.len() >= 2 && words >= 4096 && crate::toggled!("LEONIDA_LINE_STAGES", default = false) && !upcheck::on() {
+        #[cfg(feature = "diagnostics")]
+        STAGED_WORDS.fetch_add(words, Ordering::Relaxed);
+        work
+    } else {
+        crate::land::each_under(work.len(), &|i| pack_words(work[i]));
+        Vec::new()
     };
-    crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(words, Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, pending })
 }
 
-impl Own {
+impl Own<'_> {
+    /// The recorder only names upload offsets. The borrowed ranges and upload
+    /// stay live through the worker join, including a failed close or unwind.
+    /// The card can first read the words after this returns.
+    pub(super) fn pack_while<R>(&self, record: impl FnOnce() -> R) -> R {
+        if self.pending.is_empty() { return record() }
+        #[cfg(feature = "diagnostics")]
+        let mut recorded = None;
+        let result = crate::land::each_under_while(self.pending.len(), &|i| pack_words(self.pending[i]), || {
+            let result = record();
+            #[cfg(feature = "diagnostics")]
+            { recorded = Some(std::time::Instant::now()); }
+            result
+        });
+        #[cfg(feature = "diagnostics")]
+        if let Some(recorded) = recorded {
+            let elapsed = recorded.elapsed();
+            STATS[3].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+            PACK_WAIT_NS.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        }
+        result
+    }
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -325,5 +361,27 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_word_jobs_write_exact_pairs_and_keep_their_boundaries() {
+        let source = [11u32, 23, 37, 41, 53, 61];
+        let mut output = [[u32::MAX; 2]; 7];
+        let from = source.as_ptr() as usize;
+        let to = output.as_mut_ptr();
+        let first = [(0, 8), (9, 11), (0, 0)];
+        let second = [(12, 16), (16, 24)];
+        let jobs = [
+            (from, &first[..], to.wrapping_add(1) as usize),
+            (from, &second[..], to.wrapping_add(3) as usize),
+        ];
+        let closed = crate::land::each_under_while(jobs.len(), &|i| pack_words(jobs[i]), || 42);
+        assert_eq!(closed, 42);
+        assert_eq!(output, [[u32::MAX; 2], [0, 11], [4, 23], [12, 41], [16, 53], [20, 61], [u32::MAX; 2]]);
     }
 }

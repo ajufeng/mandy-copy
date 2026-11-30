@@ -898,6 +898,37 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+// Updated under the card clock's state lock. A stale observation can only
+// change the size of a group of otherwise independently valid submissions.
+static CARD_QUEUE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diagnostics")]
+static IDLE_JOINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Send a small group while the previous work has already drained from the
+/// GPU. A later part stays in its original queue until the next prepare.
+fn could_split_idle_group(parts: usize, limit: usize) -> bool {
+    parts >= 2 && parts < limit
+}
+
+pub(crate) fn defer_idle_join(parts: usize, limit: usize) -> bool {
+    if !could_split_idle_group(parts, limit) || !crate::toggled!("LEONIDA_IDLE_JOINS", default = false)
+        || !CARD_QUEUE_EMPTY.load(Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    IDLE_JOINS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn an_idle_join_can_only_shorten_a_group_with_a_pair_already_ready() {
+    assert!(!could_split_idle_group(1, 8));
+    assert!(could_split_idle_group(2, 8));
+    assert!(!could_split_idle_group(2, 2));
+    assert!(!could_split_idle_group(2, 1));
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -967,6 +998,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked()));
+            CARD_QUEUE_EMPTY.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -2714,6 +2746,7 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    grouped_hash: Option<ID3D12PipelineState>,
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2759,16 +2792,30 @@ ByteAddressBuffer now : register(t0);
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
-groupshared uint4 parts[64];
+#ifndef HASH_PIECES
+#define HASH_PIECES 1
+#endif
+groupshared uint4 parts[64 * HASH_PIECES];
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(64, HASH_PIECES, 1)]
+#if HASH_PIECES == 1
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
-    uint piece = first + id.x;
+    uint index = id.x;
+    uint piece = first + index;
+#else
+void main(uint3 id : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+    uint thread = lane.x;
+    uint index = id.x * HASH_PIECES + lane.y;
+    uint piece = first + min(index, pieces - 1u);
+#endif
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+#if HASH_PIECES > 1
+    if (index >= pieces) hi = 0u;
+#endif
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
     // Eight loads at once: one after the other, each waits for memory.
@@ -2804,19 +2851,32 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#if HASH_PIECES == 1
     parts[thread] = h;
+#else
+    parts[lane.y * 64u + thread] = h;
+#endif
     GroupMemoryBarrierWithGroupSync();
+#if HASH_PIECES == 1
     if (thread != 0u) return;
-    h = parts[0];
+    uint base = 0u;
+#else
+    // Lanes from one wave fold the separate pieces, in original hash order.
+    index = id.x * HASH_PIECES + thread;
+    if (lane.y != 0u || thread >= HASH_PIECES || index >= pieces) return;
+    piece = first + index;
+    uint base = thread * 64u;
+#endif
+    h = parts[base];
     [loop]
     for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = (h ^ parts[base + i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        differs.Store(out_at + index * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
         if (compare == 2u) hashes.Store4(piece * 16u, h);
@@ -2825,6 +2885,23 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 "#;
+
+pub(crate) fn grouped_hash_source() -> String {
+    format!("#define HASH_PIECES 4\n{CARD_COMPARE}")
+}
+
+fn grouped_hash_requested() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        // A replay associates the ordinary compare with its dispatch dimensions.
+        if crate::replay::record::on() { return false }
+        if crate::ab::bit("LEONIDA_HASH_GROUPS").is_some() { return true }
+    }
+    crate::toggled!("LEONIDA_HASH_GROUPS", default = false)
+}
+
+#[cfg(feature = "diagnostics")]
+static GROUPED_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
@@ -2839,16 +2916,16 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
-    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, pieces_per_group: u32) {
+    let most = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION * pieces_per_group;
     let mut done = 0;
     while done < span.pieces {
-        let n = (span.pieces - done).min(MOST);
+        let n = (span.pieces - done).min(most);
         let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            list.Dispatch(n, 1, 1);
+            list.Dispatch(n.div_ceil(pieces_per_group), 1, 1);
         }
         done += n;
     }
@@ -3116,6 +3193,7 @@ impl Spans {
 
 #[derive(Default)]
 struct Deferred {
+    shared_constants: shared_constants::Book<shared_constants::Upload>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3180,6 +3258,20 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn append_heap_refreshes(&mut self, spans: Vec<aside::Refresh>) {
+        self.copies.reserve(spans.len());
+        self.refreshed.reserve(spans.len());
+        for (shadow, from, to) in spans {
+            let address = from as usize;
+            let len = (to - from) as usize;
+            if self.refreshed.insert((std::sync::Arc::as_ptr(&shadow) as usize, address, len)) {
+                self.copies.push(Step::Refresh(shadow, address, len));
+            }
+        }
+    }
+}
+
+impl Deferred {
     /// Title memory updated when these texture readbacks land.
     fn readback_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.backs
@@ -3203,6 +3295,7 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.shared_constants.invalidate(self.copies.len());
     }
 }
 
@@ -5023,6 +5116,8 @@ fn late_line(frames: f64) {
         }
     }
     card_steps::log(frames);
+    #[cfg(feature = "diagnostics")]
+    shared_constants::line(frames);
     read_backs_line(frames);
     batch_scratch_line(frames);
     allocator_trim_line();
@@ -5066,10 +5161,14 @@ pub(crate) mod awake;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod buffers_made;
 mod card_steps;
+mod shared_constants;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
 mod front;
+#[cfg(feature = "diagnostics")]
+mod constant_counts;
+mod refresh_timing;
 mod next;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -5602,6 +5701,7 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        CARD_QUEUE_EMPTY.store(false, Ordering::Relaxed);
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -5670,12 +5770,25 @@ impl Host {
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
+            let grouped_hash = if grouped_hash_requested() {
+                let made = compile(&grouped_hash_source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                    .and_then(|bytes| self.device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    }));
+                if let Err(error) = &made {
+                    tracing::warn!(%error, "the four-piece buffer compare could not be made; using the original compare");
+                }
+                made.ok()
+            } else { None };
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
+                grouped_hash,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
@@ -5755,8 +5868,8 @@ impl Host {
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+            let mut record = || -> windows::core::Result<ID3D12CommandList> {
+                unsafe {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
@@ -5834,20 +5947,26 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            card_pass(list, &run, size as u32, 0, 0, 1);
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })()
+                    list.cast()
+                }
             };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            let recorded = match &own {
+                Some(upload) => upload.pack_while(record),
+                None => record(),
+            };
+            match recorded {
+                // SAFETY: all upload jobs have joined and the list is closed.
+                Ok(list) => unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) },
+                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
             used.push((false, sync));
         }
         drop(order);
+        let sends = own.map(send::Own::memory);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -5855,7 +5974,7 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            sends: own.map(send::Own::memory),
+            sends,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5947,10 +6066,23 @@ impl Host {
                             mode: if flown && !r.picked { 2 } else { 1 },
                         })
                     });
+                    let alternate = work.grouped_hash.as_ref().filter(|_| {
+                        #[cfg(feature = "diagnostics")]
+                        if crate::replay::record::on() { return false }
+                        crate::toggled!("LEONIDA_HASH_GROUPS", default = false)
+                    });
+                    let mut grouped_bound = false;
                     for pass in joined_compares(passes, compare_join()) {
+                        let grouped = alternate.filter(|_| pass.span.pieces >= 8);
+                        if grouped.is_some() != grouped_bound {
+                            list.SetPipelineState(grouped.unwrap_or(&work.pso));
+                            grouped_bound = grouped.is_some();
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if grouped_bound { GROUPED_PIECES.fetch_add(u64::from(pass.span.pieces), Ordering::Relaxed); }
                         list.SetComputeRootShaderResourceView(1, pass.buffer);
                         list.SetComputeRootUnorderedAccessView(2, pass.hashes);
-                        card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
+                        card_pass(list, &pass.span, pass.size, pass.at, pass.mode, if grouped_bound { 4 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -7937,6 +8069,8 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
+        let end = deferred.copies.len();
+        deferred.shared_constants.invalidate(end);
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
@@ -8592,7 +8726,7 @@ impl HostList {
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         self.deferred()
             .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1, None))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
@@ -8618,6 +8752,14 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// The ahead list is private to its recorder. Its heap pass produces one
+    /// clipped range per copy and writes these steps consecutively, so one
+    /// lock covers all the inserts. Keep the usual refreshed keys for any
+    /// later reader of the list and move the references into the steps.
+    pub(crate) fn defer_heap_refreshes(&self, spans: Vec<aside::Refresh>) {
+        self.deferred().append_heap_refreshes(spans);
     }
 
     /// Shaders recorded in this list may write `[address, address + len)` of title memory
@@ -9164,7 +9306,11 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        #[cfg(feature = "diagnostics")]
+        constant_counts::record(&deferred.copies);
+        let mut filled = shared_constants::Filled::new(&deferred.shared_constants);
+        for (i, step) in deferred.copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -9195,13 +9341,18 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                &Step::Fill(dst, src, len, ref to) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
                     }
                     crate::shadow::elide::cpu_read(src, len);
                     crate::port::filled(src, len);
+                    if let Some(card_steps::FillTo::Slot(_, _, Some(group))) = to
+                        && filled.already(*group)
+                    {
+                        continue;
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -9315,6 +9466,9 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        #[cfg(feature = "diagnostics")]
+        filled.report(&deferred.shared_constants);
+        drop(deferred);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -9805,6 +9959,43 @@ impl Split {
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    let avoided = crate::watch::PART_LOCKS_AVOIDED.swap(0, Ordering::Relaxed);
+    if avoided > 0 {
+        tracing::info!("LEONIDA_PART_READ_BATCH: {:.0} repeated page-journal read locks avoided per frame", avoided as f64 / frames);
+    }
+    let words = send::STAGED_WORDS.swap(0, Ordering::Relaxed);
+    let wait = send::PACK_WAIT_NS.swap(0, Ordering::Relaxed);
+    if words != 0 {
+        tracing::info!("LEONIDA_LINE_STAGES: {:.0} changed words per frame packed beside upload-list recording; {:.2} ms finishing the pack after recording", words as f64 / frames, wait as f64 / 1e6 / frames);
+    }
+    let grouped = GROUPED_PIECES.swap(0, Ordering::Relaxed);
+    if grouped != 0 {
+        tracing::info!("LEONIDA_HASH_GROUPS: {:.0} 64 KiB pieces compared four to a group per frame", grouped as f64 / frames);
+    }
+    let shorter = IDLE_JOINS.swap(0, Ordering::Relaxed) as f64 / frames;
+    if shorter > 0.0 {
+        tracing::info!("LEONIDA_IDLE_JOINS: {shorter:.2} following parts per frame left queued while the card had drained");
+    }
+    crate::watch::summary::line(frames);
+    let [changed, clean] = crate::shadow::FLIGHT_PAGE_CHECKS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if clean + changed > 0.0 {
+        tracing::info!("LEONIDA_FLIGHT_PAGE_CHECK: {clean:.0} clean ranges and {changed:.0} possible changes per frame");
+    }
+    let [direct, stale, fallback] = crate::shadow::MERGE_NOTES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if direct + fallback > 0.0 {
+        tracing::info!("LEONIDA_MERGE_NOTES: {direct:.1} pending ranges filtered directly, {stale:.1} stale pages, {fallback:.1} ordinary queries per frame");
+    }
+    let [ranges, pages, retried] = crate::shadow::RECENT_PAGES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if ranges + retried > 0.0 {
+        tracing::info!("LEONIDA_RECENT_PAGES: {ranges:.0} ranges refreshed from {pages:.0} recent journal notes per frame, {retried:.1} ordinary retries");
+    }
+    crate::watch::group_hints::line(frames);
+    refresh_timing::line();
+    constant_counts::line(frames);
+    if crate::toggled!("LEONIDA_PLACED_LOOKUP", default = false) {
+        let (hits, misses) = crate::resource::placed_lookup_totals();
+        tracing::info!("LEONIDA_PLACED_LOOKUP: {hits} thread-local hits and {misses} registry lookups since launch");
+    }
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
@@ -10959,6 +11150,7 @@ impl Batch {
         due: Vec<std::sync::Arc<crate::texture::Staging>>,
         planning: crate::timeline::Span,
     ) {
+        let timing = refresh_timing::Sample::begin(refresh_timing::Kind::Front);
         planning.end();
         self.front = true;
         for (shadow, from, to) in &spans {
@@ -10993,19 +11185,19 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        timing.run(spans.len() + due.len(), move |i, timer| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
+                timer.texture(|| due[i].refresh());
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+            if many && timer.lookup(|| shadow.nothing_new(*from, *to - *from)) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            Self::update(shadow, *from, *to);
+            timer.update(|| Self::update(shadow, *from, *to));
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -11131,6 +11323,7 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
+        let timing = refresh_timing::Sample::begin(refresh_timing::Kind::Ordinary);
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
@@ -11168,14 +11361,14 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                timing.run(refreshes.len(), move |i, timer| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    if (refreshes.len() > FEW || beside) && timer.lookup(|| shadow.nothing_new(*from, *to - *from)) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    Self::update(shadow, *from, *to);
+                    timer.update(|| Self::update(shadow, *from, *to));
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -12015,6 +12208,13 @@ impl Meter {
             );
             crate::tiles::status();
             {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let saved = crate::descriptor::host::DUE_SCAN_SAVED.swap(0, Ordering::Relaxed);
+                    if saved > 0 {
+                        tracing::info!("LEONIDA_TEXTURE_QUEUE_SCAN: {saved} duplicate slot observations avoided since the last queue report");
+                    }
+                }
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                 let [same, parts, tails] =
@@ -13448,7 +13648,7 @@ mod refresh_sweep;
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::Batch;
+    use super::{Batch, Deferred, Step};
     use crate::shadow::Shadow;
     use std::sync::Arc;
     use windows_sys::Win32::System::Memory::{
@@ -13557,6 +13757,27 @@ mod refresh_tests {
             batch.flush();
         }
         crate::watch::ask_once_end();
+    }
+
+    #[test]
+    fn heap_refresh_batch_preserves_order_and_existing_keys() {
+        let mut bytes = [0u8; 64];
+        let a = Shadow::unbacked(4096, bytes.as_mut_ptr(), 64, false);
+        let b = Shadow::unbacked(4096, bytes.as_mut_ptr(), 64, false);
+        let mut list = Deferred::default();
+        list.refreshed.insert((std::sync::Arc::as_ptr(&a) as usize, 4096, 32));
+        list.append_heap_refreshes(vec![
+            (a.clone(), 4096, 4128),
+            (b.clone(), 4096, 4128),
+            (a.clone(), 4097, 4128),
+            (b.clone(), 4096, 4128),
+        ]);
+        let kept: Vec<_> = list.copies.iter().map(|step| {
+            let Step::Refresh(copy, start, len) = step else { panic!("expected a refresh") };
+            (std::sync::Arc::as_ptr(copy), *start, *len)
+        }).collect();
+        assert_eq!(kept, [(std::sync::Arc::as_ptr(&b), 4096, 32), (std::sync::Arc::as_ptr(&a), 4097, 31)]);
+        assert_eq!(list.refreshed.len(), 3);
     }
 
     /// Whatever is written where, by the title or by us, and whichever

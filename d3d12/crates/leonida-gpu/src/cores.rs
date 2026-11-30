@@ -123,6 +123,10 @@ pub(crate) struct Priority {
 }
 
 impl Priority {
+    pub(crate) fn normal() -> Self {
+        Self { applied: Some(false) }
+    }
+
     pub(crate) fn new() -> Self {
         let mut priority = Self { applied: None };
         priority.keep();
@@ -130,17 +134,22 @@ impl Priority {
     }
 
     pub(crate) fn keep(&mut self) {
+        self.set(helpers_raised());
+    }
+
+    pub(crate) fn set(&mut self, on: bool) -> bool {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
         if self.applied == Some(on) {
-            return;
+            return on;
         }
         let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
         // SAFETY: our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-        self.applied = Some(on);
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0 {
+            self.applied = Some(on);
+        }
+        self.applied == Some(true)
     }
 }
 

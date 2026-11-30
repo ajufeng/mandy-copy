@@ -997,6 +997,10 @@ void main() {
                 if software != (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
                     return None;
                 }
+                if !software {
+                    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    println!("measurement adapter: {} ({:04x}:{:04x})", String::from_utf16_lossy(&desc.Description[..end]), desc.VendorId, desc.DeviceId);
+                }
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
@@ -1195,12 +1199,22 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
+        test_card_compare(crate::host::CARD_COMPARE, 1);
+    }
+
+    #[test]
+    fn warp_four_piece_compare_matches_the_cpu_and_preserves_the_tail() {
+        test_card_compare(&crate::host::grouped_hash_source(), 4);
+    }
+
+    fn test_card_compare(source: &str, pieces_per_group: u32) {
         let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("SKIP: WARP unavailable for the hash comparison");
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let compare = compile_cs(&warp.device, source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
-        const PIECES: u32 = 3;
+        const PIECES: u32 = 7;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
@@ -1208,37 +1222,41 @@ void main() {
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
-        // One pass over the three pieces; what it left in `differs` (7s
-        // where it stored nothing).
+        // A partial last group in the grouped variant. Keep two canaries
+        // outside the result span, and check the hash of every real piece.
         let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
             // SAFETY: our open list, live buffers, the compare's own root
             // signature; the mappings hold what is read and written.
             unsafe {
-                for piece in 0..PIECES as usize {
+                for piece in 0..PIECES as usize + 2 {
                     differs_ptr.cast::<u32>().add(piece).write_volatile(7);
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                let constants = [0u32, 0, size as u32, PIECES, 4, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES, 1, 1);
+                warp.list.Dispatch(PIECES.div_ceil(pieces_per_group), 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
-            let found = [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() });
-            if mode == 0 {
-                return found;
-            }
+            let result = |i| unsafe { differs_ptr.cast::<u32>().add(i).read_volatile() };
+            assert_eq!((result(0), result(PIECES as usize + 1)), (7, 7));
+            let found: [u32; PIECES as usize] = std::array::from_fn(|piece| result(piece + 1));
             // Above the flag, the hash: as `host::torn` makes it of the bytes.
             for (piece, d) in found.iter().enumerate() {
+                if mode == 0 {
+                    assert_eq!(*d, 7);
+                    continue;
+                }
                 // SAFETY: inside the mapping, which the card has read.
                 let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
                 assert_eq!(d >> 1, crate::host::piece_hash(bytes), "piece {piece}");
+                if piece != 1 { assert_eq!(d & 1, 0); }
             }
-            found.map(|d| d & 1)
+            [0, 1, 2].map(|i| if mode == 0 { found[i] } else { found[i] & 1 })
         };
         let at = PIECE + 1234;
         // SAFETY (each): inside the mapping.
@@ -1275,8 +1293,10 @@ void main() {
             return;
         };
         let other = std::env::var("LEONIDA_BENCH_CS").ok().map(|f| std::fs::read_to_string(f).unwrap());
-        let source: &'static str = other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
-        let walked_alone = source.contains("SV_DispatchThreadID");
+        let grouped = (other.is_none() && std::env::var_os("LEONIDA_BENCH_HASH_GROUPS").is_some_and(|value| value == "1"))
+            .then(crate::host::grouped_hash_source);
+        let source = other.as_deref().or(grouped.as_deref()).unwrap_or(crate::host::CARD_COMPARE);
+        let group_size = if grouped.is_some() { 4 } else if source.contains("SV_DispatchThreadID") { 64 } else { 1 };
         let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
         let hashes = gpu.default_uav(64 << 10);
@@ -1297,7 +1317,7 @@ void main() {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
                             let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
                             gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
+                            gpu.list.Dispatch(pieces.div_ceil(group_size), 1, 1);
                         }
                         gpu.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,

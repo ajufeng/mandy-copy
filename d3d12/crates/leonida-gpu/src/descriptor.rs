@@ -429,15 +429,24 @@ pub(crate) fn sync_heaps() {
         }
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
+        let wait_bits = crate::toggled!("LEONIDA_HEAP_WAIT_BITS", default = false);
+        let before = host.copied_before(frame, wait_bits);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+            let mut local = 0;
             for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    if wait_bits {
+                        local += 1;
+                    } else {
+                        of_tables.fetch_add(1, Relaxed);
+                    }
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
+            }
+            if local != 0 {
+                of_tables.fetch_add(local, Relaxed);
             }
         });
         let of_tables = of_tables.into_inner();
@@ -560,6 +569,10 @@ pub(crate) fn sync_heaps() {
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
+        #[cfg(feature = "diagnostics")]
+        let fixed = copied.fixed && matches!(step, 16 | 32);
+        #[cfg(feature = "diagnostics")]
+        let looked_before = looked;
         drop(copied);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -578,6 +591,10 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
+        #[cfg(feature = "diagnostics")]
+        if fixed {
+            FAST_SCAN[0].fetch_add(looked - looked_before, Relaxed);
+        }
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
             for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
@@ -650,6 +667,16 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [fixed, unique] = [0, 1].map(|i| FAST_SCAN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        if fixed != 0 || unique != 0 {
+            tracing::info!("heap records per frame: {:.0} scanned at a fixed width, {:.0} mature slots collected by bits",
+                fixed as f64 / frames, unique as f64 / frames);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    host::membership_line(frames);
     let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -691,6 +718,9 @@ pub(crate) fn sync_line(frames: f64) {
         split[4] / 1e6 / frames
     );
 }
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static FAST_SCAN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
 /// `range_end` is exclusive.

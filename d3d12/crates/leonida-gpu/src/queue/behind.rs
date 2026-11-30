@@ -596,6 +596,9 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
+                if crate::host::defer_idle_join(count, most) {
+                    return Err(next);
+                }
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
@@ -1171,7 +1174,7 @@ struct AheadEntry<L> {
     was_early: bool,
     /// Its top-up was asked for.
     topped: bool,
-    /// The heaps' number ([`super::ahead_heaps`]) when its early recording
+    /// The heaps' number ([`crate::draw::ahead_heaps_gone`]) when its early recording
     /// began: a heap let go since may be one it looked at.
     heaps: u64,
     lists: Vec<L>,
@@ -1194,11 +1197,14 @@ pub(super) struct AheadSlot<L> {
     entries: std::collections::VecDeque<AheadEntry<L>>,
     /// The frame the line sends: its presents so far.
     pub(super) line: u64,
+    /// The opening pass for this frame has finished recording, including
+    /// any whole pass the line had to record after a heap went away.
+    captured: bool,
 }
 
 impl<L> AheadSlot<L> {
     pub(super) const fn new() -> Self {
-        AheadSlot { entries: std::collections::VecDeque::new(), line: 0 }
+        AheadSlot { entries: std::collections::VecDeque::new(), line: 0, captured: false }
     }
 
     /// Lists of frames the line has not taken.
@@ -1209,19 +1215,24 @@ impl<L> AheadSlot<L> {
     /// The line's present: the frame after it is the one it sends now.
     pub(super) fn presented(&mut self) -> u64 {
         self.line += 1;
+        self.captured = false;
         self.line
+    }
+
+    /// Called by the line after its inline fallback has finished.
+    pub(super) fn captured_here(&mut self) {
+        self.captured = true;
     }
 
     /// At the title's first submission of `frame`: whether its early
     /// recording was asked for. Not if the line is in that frame already, nor
-    /// with [`AHEAD_DEPTH`] frames waiting, nor while a frame between the
-    /// line's and this one has no list asked for yet (its list, asked at the
-    /// line's present, would come after this one's).
+    /// beyond the queue's window. A request may span a missing frame:
+    /// [`Self::next_job`] waits for its opening pass to finish.
     pub(super) fn begin_early(&mut self, frame: u64, heaps: u64) -> bool {
         if frame <= self.line || self.entries.len() >= AHEAD_DEPTH || self.entries.iter().any(|e| e.frame >= frame) {
             return false;
         }
-        if (self.line + 1..frame).any(|g| !self.entries.iter().any(|e| e.frame == g)) {
+        if frame - self.line > AHEAD_DEPTH as u64 {
             return false;
         }
         self.entries.push_back(AheadEntry {
@@ -1274,15 +1285,17 @@ impl<L> AheadSlot<L> {
     /// if anything. The oldest first; an early one only once every frame's
     /// before it is recorded and topped up.
     pub(super) fn next_job(&mut self) -> Option<(u64, AheadKind)> {
-        let mut settled = true;
         for entry in self.entries.iter_mut() {
+            // A future request consumes dirty slots and textures. Only the
+            // immediate successor can do that, and only once the line has
+            // taken its own lists (including a possible inline fallback).
+            let ready = entry.frame <= self.line || (self.captured && entry.frame == self.line + 1);
             if let AheadStage::Asked(kind) = entry.stage
-                && (kind != AheadKind::Early || settled)
+                && ready
             {
                 entry.stage = AheadStage::Recording(kind);
                 return Some((entry.frame, kind));
             }
-            settled &= entry.stage == AheadStage::Recorded && !entry.early;
         }
         None
     }
@@ -1338,6 +1351,7 @@ impl<L> AheadSlot<L> {
                 record_here = gone;
             }
         }
+        self.captured = !record_here;
         AheadTake::Take { lists, early, record_here }
     }
 }
@@ -1715,6 +1729,7 @@ mod ahead_tests {
     #[test]
     fn an_early_list_goes_with_its_top_up() {
         let mut slot = Slot::new();
+        slot.captured_here();
         assert!(slot.begin_early(1, 0));
         assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
         assert_eq!(record(&mut slot), None, "nothing more until the line's present");
@@ -1730,6 +1745,7 @@ mod ahead_tests {
     #[test]
     fn a_present_during_the_early_recording_asks_for_the_top_up_behind_it() {
         let mut slot = Slot::new();
+        slot.captured_here();
         assert!(slot.begin_early(1, 0));
         assert_eq!(slot.next_job(), Some((1, AheadKind::Early)));
         slot.presented();
@@ -1755,22 +1771,22 @@ mod ahead_tests {
         assert_eq!(slot.depth(), AHEAD_DEPTH);
         assert!(!slot.begin_early(4, 0), "deeper than the title can run ahead");
         assert_eq!(record(&mut slot), Some((1, AheadKind::Full)));
+        assert_eq!(slot.take(0), take(&["whole 1"], false, false));
         assert_eq!(record(&mut slot), Some((2, AheadKind::Early)));
         assert_eq!(record(&mut slot), None, "frame 3's waits for frame 2's top-up");
-        assert_eq!(slot.take(0), take(&["whole 1"], false, false));
         // The line's present of frame 1: frame 2's top-up, then frame 3 early.
         slot.presented();
         assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
         assert_eq!(record(&mut slot), Some((2, AheadKind::TopUp)));
+        assert_eq!(slot.take(0), take(&["early 2", "top-up 2"], true, false));
         assert_eq!(record(&mut slot), Some((3, AheadKind::Early)));
         assert!(slot.begin_early(4, 0), "room again");
-        assert_eq!(slot.take(0), take(&["early 2", "top-up 2"], true, false));
         slot.presented();
         assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
         assert_eq!(slot.take(0), AheadTake::Wait);
         assert_eq!(record(&mut slot), Some((3, AheadKind::TopUp)));
-        assert_eq!(record(&mut slot), Some((4, AheadKind::Early)));
         assert_eq!(slot.take(0), take(&["early 3", "top-up 3"], true, false));
+        assert_eq!(record(&mut slot), Some((4, AheadKind::Early)));
         slot.presented();
         assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
         assert_eq!(record(&mut slot), Some((4, AheadKind::TopUp)));
@@ -1778,18 +1794,21 @@ mod ahead_tests {
         assert_eq!(slot.depth(), 0);
     }
 
-    /// A frame between the line's and the one the title begins has no list
-    /// asked for yet (refused while the line was further behind): no early
-    /// recording, that frame's whole list would come after it. Nor one for a
-    /// frame the line is in already.
+    /// A missing request doesn't block later requests or let the worker
+    /// consume dirty slots ahead of the missing frame's whole pass.
     #[test]
     fn no_early_recording_past_a_frame_without_a_list() {
         let mut slot = Slot::new();
-        assert!(!slot.begin_early(2, 0), "frame 1 has none");
-        assert!(slot.begin_early(1, 0));
-        assert!(slot.begin_early(2, 0));
+        slot.captured_here();
+        assert!(slot.begin_early(2, 0), "frame 1 has none");
         assert!(!slot.begin_early(2, 0), "begun once");
+        assert_eq!(record(&mut slot), None);
         slot.presented();
+        assert_eq!(record(&mut slot), None, "present has not asked for the whole list yet");
+        assert_eq!(slot.at_present(), Some(AheadKind::Full));
+        assert_eq!(record(&mut slot), Some((1, AheadKind::Full)));
+        assert_eq!(slot.take(0), take(&["whole 1"], false, false));
+        assert_eq!(record(&mut slot), Some((2, AheadKind::Early)));
         slot.presented();
         assert!(!slot.begin_early(2, 0), "the line is in it");
     }
@@ -1800,12 +1819,17 @@ mod ahead_tests {
     #[test]
     fn an_early_list_from_a_heap_gone_falls_back() {
         let mut slot = Slot::new();
+        slot.captured_here();
         assert!(slot.begin_early(1, 7));
         assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
         slot.presented();
         assert_eq!(slot.at_present(), Some(AheadKind::TopUp));
         assert_eq!(record(&mut slot), Some((1, AheadKind::TopUp)));
         assert_eq!(slot.take(8), take(&["early 1", "top-up 1"], false, true));
+        assert!(slot.begin_early(2, 8));
+        assert_eq!(record(&mut slot), None, "the inline fallback still needs the dirty slots");
+        slot.captured_here();
+        assert_eq!(record(&mut slot), Some((2, AheadKind::Early)));
     }
 
     /// Nothing of the line's present came between the early recording and the
@@ -1814,6 +1838,7 @@ mod ahead_tests {
     #[test]
     fn a_take_without_a_present_tops_up_first() {
         let mut slot = Slot::new();
+        slot.captured_here();
         assert!(slot.begin_early(1, 0));
         assert_eq!(record(&mut slot), Some((1, AheadKind::Early)));
         slot.line = 1;

@@ -71,6 +71,14 @@ fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
     (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
 }
 
+/// Counts real title presents within the target intervals, plus the slow tail.
+/// `summary` already ordered these frame times.
+fn budget(sorted: &[f32]) -> (usize, usize, f32, f32) {
+    let on_time = sorted.partition_point(|&ms| ms <= 1000.0 / 30.0);
+    let within_40 = sorted.partition_point(|&ms| ms <= 40.0);
+    (on_time, within_40, sorted.get(sorted.len() * 99 / 100).copied().unwrap_or_default(), sorted.last().copied().unwrap_or_default())
+}
+
 /// Intervals in order: the mean change from one to the next (jitter) and their spread (standard
 /// deviation), ms.
 fn jitter(intervals: &[f32]) -> (f32, f32) {
@@ -137,6 +145,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (shown_jitter, shown_spread) = jitter(&p.shown);
     let shown_mean = p.shown.iter().sum::<f32>() / p.shown.len().max(1) as f32;
     let (mean, median, most) = summary(&mut p.frames);
+    if crate::toggled!("LEONIDA_FRAME_BUDGET", default = false) {
+        let (on_time, within_40, p99, worst) = budget(&p.frames);
+        tracing::info!("A/B frame budget phase {} bits {was}: {on_time}/{} at 30 fps or faster, {within_40} within 40 ms, p99 {p99:.1} ms, longest {worst:.1} ms", p.number, p.frames.len());
+    }
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
         "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
@@ -159,6 +171,12 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_budget_counts_real_presents_at_each_limit() {
+        assert_eq!(budget(&[]), (0, 0, 0.0, 0.0));
+        assert_eq!(budget(&[16.0, 33.333, 33.34, 40.0, 65.0]), (2, 4, 65.0, 65.0));
+    }
 
     #[test]
     fn switches_and_seconds_are_read_and_frames_summed_up() {

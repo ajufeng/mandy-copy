@@ -3341,6 +3341,148 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PlacedLookupEntry {
+    address: u64,
+    raw: [u32; 14],
+    resource: usize,
+}
+
+#[cfg(windows)]
+struct PlacedLookup {
+    entries: [std::cell::Cell<PlacedLookupEntry>; Self::SLOTS],
+    #[cfg(feature = "diagnostics")]
+    pending: [std::cell::Cell<u64>; 2],
+}
+
+#[cfg(windows)]
+impl PlacedLookup {
+    const SLOT_BITS: u32 = 7;
+    const SLOTS: usize = 1 << Self::SLOT_BITS;
+
+    const fn new() -> Self {
+        Self {
+            entries: [const {
+                std::cell::Cell::new(PlacedLookupEntry {
+                    address: 0,
+                    raw: [0; 14],
+                    resource: 0,
+                })
+            }; Self::SLOTS],
+            #[cfg(feature = "diagnostics")]
+            pending: [const { std::cell::Cell::new(0) }; 2],
+        }
+    }
+
+    fn slot(address: u64) -> usize {
+        // Take the high bits of the product so aligned addresses spread across the table.
+        let mixed = (address ^ (address >> 19)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> (u64::BITS - Self::SLOT_BITS)) as usize
+    }
+
+    fn get(&self, slot: usize, address: u64, raw: &[u32; 14]) -> Option<usize> {
+        let entry = self.entries[slot].get();
+        (entry.resource != 0 && entry.address == address && entry.raw == *raw)
+            .then_some(entry.resource)
+    }
+
+    fn remember(&self, slot: usize, address: u64, raw: &[u32; 14], resource: usize) {
+        debug_assert_ne!(resource, 0);
+        self.entries[slot].set(PlacedLookupEntry {
+            address,
+            raw: *raw,
+            resource,
+        });
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn count(&self, hit: bool) {
+        const BATCH: u64 = 64;
+        let kind = usize::from(!hit);
+        let count = self.pending[kind].get() + 1;
+        self.pending[kind].set(count % BATCH);
+        if count == BATCH {
+            PLACED_LOOKUP_TOTALS[kind].fetch_add(BATCH, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    // The map owns the title resources for the run. Host copies are acquired separately.
+    static PLACED_LOOKUP: PlacedLookup = const { PlacedLookup::new() };
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static PLACED_LOOKUP_TOTALS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Lookup hits and misses published so far, excluding each thread's partial batches.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_lookup_totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PLACED_LOOKUP_TOTALS[0].load(Relaxed),
+        PLACED_LOOKUP_TOTALS[1].load(Relaxed),
+    )
+}
+
+#[cfg(all(windows, test))]
+mod placed_lookup_tests {
+    use super::PlacedLookup;
+
+    #[test]
+    fn an_empty_slot_misses_then_the_resource_hits() {
+        let cache = PlacedLookup::new();
+        assert!(!std::mem::needs_drop::<PlacedLookup>());
+        let address = 0x1_0000;
+        let raw = [3; 14];
+        let slot = PlacedLookup::slot(address);
+
+        assert_eq!(cache.get(slot, address, &raw), None);
+        cache.remember(slot, address, &raw, 1);
+        assert_eq!(cache.get(slot, address, &raw), Some(1));
+    }
+
+    #[test]
+    fn raw_filler_words_are_part_of_the_key() {
+        let cache = PlacedLookup::new();
+        let address = 0x1_0000;
+        let slot = PlacedLookup::slot(address);
+        let raw = [3; 14];
+        cache.remember(slot, address, &raw, 1);
+
+        for word in [1, 13] {
+            let mut twin = raw;
+            twin[word] = 4;
+            assert_eq!(cache.get(slot, address, &twin), None);
+        }
+    }
+
+    #[test]
+    fn a_colliding_address_replaces_the_entry_and_misses_for_the_old_one() {
+        let cache = PlacedLookup::new();
+        let align = 0x1_0000;
+        let raw = [3; 14];
+        let mut seen = [0; PlacedLookup::SLOTS];
+        let (slot, first, second) = (1..=PlacedLookup::SLOTS as u64 + 1)
+            .find_map(|i| {
+                let address = i * align;
+                let slot = PlacedLookup::slot(address);
+                let previous = std::mem::replace(&mut seen[slot], address);
+                (previous != 0).then_some((slot, previous, address))
+            })
+            .unwrap();
+
+        cache.remember(slot, first, &raw, 1);
+        assert_eq!(cache.get(slot, second, &raw), None);
+        cache.remember(slot, second, &raw, 2);
+        assert_eq!(cache.get(slot, first, &raw), None);
+        assert_eq!(cache.get(slot, second, &raw), Some(2));
+    }
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
 /// only: nothing outside `copystat` (itself diagnostics-only) consumes
@@ -3434,6 +3576,26 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if !crate::toggled!("LEONIDA_PLACED_LOOKUP", default = false) {
+        return texture_at_slow(address, desc);
+    }
+    PLACED_LOOKUP.with(|cache| {
+        let slot = PlacedLookup::slot(address);
+        let found = cache.get(slot, address, desc);
+        #[cfg(feature = "diagnostics")]
+        cache.count(found.is_some());
+        if let Some(resource) = found {
+            return Some(resource as This);
+        }
+        // Only remember a successful lookup after its raw description has gone through diagnostics.
+        let resource = texture_at_slow(address, desc)?;
+        cache.remember(slot, address, desc, resource as usize);
+        Some(resource)
+    })
+}
+
+#[cfg(windows)]
+fn texture_at_slow(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in

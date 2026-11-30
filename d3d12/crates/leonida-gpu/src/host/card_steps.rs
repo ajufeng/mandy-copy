@@ -188,9 +188,9 @@ const MOST: usize = 12288;
 /// them.
 #[derive(Clone)]
 pub(super) enum FillTo {
-    /// A descriptor slot that shows the fill's memory, and nothing else does
-    /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    /// The descriptor (title heap and slot) redirected when the card brings
+    /// the bytes. A shared CPU upload group still has one record per slot.
+    Slot(usize, u32, Option<std::num::NonZeroU32>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -1061,7 +1061,7 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                    Some(FillTo::Slot(heap, index, _)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
                 },

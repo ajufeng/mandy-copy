@@ -48,6 +48,29 @@ fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
 }
 
 #[test]
+fn index_turns_preserve_changed_revisited_and_absent_slots() {
+    let a = std::sync::Arc::new(1);
+    let b = std::sync::Arc::new(2);
+    let mut sweep = SweepState::new(false);
+    let mut expected = BTreeMap::new();
+    for slot in 0..130u32 {
+        let span = (if slot % 3 == 0 { b.clone() } else { a.clone() }, u64::from(slot), u64::from(slot + 30));
+        sweep.set(slot, Some(span.clone()));
+        expected.insert(slot, span);
+    }
+    for indexed in [true, false, true, false] {
+        let part = if indexed { 0 } else { 7 };
+        sweep.forget_part(part);
+        expected.retain(|slot, _| slot % super::PARTS as u32 != part);
+        let new = (b.clone(), 2048, 4096);
+        sweep.set(part, Some(new.clone()));
+        expected.insert(part, new);
+        sweep.change_backend(indexed);
+        assert_eq!(ordered(pass(&mut sweep, std::iter::empty())), oracle(&expected));
+    }
+}
+
+#[test]
 fn indexed_sweep_selector_preserves_legacy_overrides() {
     use super::indexed_sweep_allowed;
 

@@ -523,6 +523,8 @@ static AHEAD_THREAD: AtomicBool = AtomicBool::new(false);
 /// lists ahead of frames, and the lists it sent.
 #[cfg(windows)]
 static AHEAD_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(all(windows, feature = "diagnostics"))]
+static AHEAD_RAISED: AtomicU64 = AtomicU64::new(0);
 
 /// Since the last frame-rate line (`LEONIDA_AHEAD_EARLY`): lists sent that
 /// were recorded early (with their top-up), frames whose list was recorded
@@ -584,7 +586,7 @@ const TOP_UP_MICROS: usize = 4;
 /// behind the title: early lists wait for up to `behind::AHEAD_DEPTH` frames,
 /// each recorded once the one before is topped up and each topped up at its
 /// own present. Where no early recording could be begun (that many frames
-/// waiting, or a frame between without a list yet), the whole list is
+/// waiting, or the line is already in that frame), the whole list is
 /// recorded from the present, as before, and counted; an early one begun on
 /// a heap let go since is sent and its frame's list recorded whole where it is
 /// sent. `LEONIDA_AB` can switch it.
@@ -686,6 +688,8 @@ fn ahead_of_frame(host: &crate::host::Host) {
                         // `LEONIDA_PASSES_AHEAD=2`): recorded here, behind
                         // what is there.
                         lists.extend(crate::list::ahead_of_frame());
+                        lock(&AHEAD.0).0.captured_here();
+                        AHEAD.1.notify_all();
                     }
                     break lists;
                 }
@@ -779,6 +783,7 @@ fn ahead_begin() {
     STARTED.call_once(|| {
         let worker = || {
             crate::cores::keep_on_fast_cores("leonida-ahead");
+            let mut priority = crate::cores::Priority::normal();
             // The line waits for this thread: it does not wait for the line.
             behind::no_drain_here();
             loop {
@@ -791,6 +796,12 @@ fn ahead_begin() {
                         ahead = AHEAD.1.wait(ahead).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                // A full pass or top-up was requested at present. A speculative
+                // early pass need not compete at the submitting thread's priority.
+                let _raised = priority.set(kind != behind::AheadKind::Early
+                    && crate::toggled!("LEONIDA_AHEAD_PRIORITY", default = false));
+                #[cfg(feature = "diagnostics")]
+                if _raised { AHEAD_RAISED.fetch_add(1, Ordering::Relaxed); }
                 let mode = match kind {
                     behind::AheadKind::Full => crate::draw::AheadMode::Whole,
                     behind::AheadKind::Early => crate::draw::AheadMode::Early,
@@ -855,15 +866,38 @@ fn ahead_begin() {
 /// For the frame-rate line.
 #[cfg(windows)]
 fn ahead_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [delta, whole, slots, spans, buffers, textures] =
+            crate::draw::TOP_UP_SPLIT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+        let [snapshot, compare, release, holes] =
+            crate::draw::TOP_UP_FINISH_NS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+        if snapshot + compare + release + holes > 0.0 {
+            tracing::info!("incremental buffer finish per frame: {snapshot:.3} ms collecting spans, {compare:.3} comparing the early list, {release:.3} releasing the sweep, {holes:.3} checking known holes");
+        }
+        if delta + whole > 0.0 || textures > 0.0 {
+            tracing::info!("ahead top-ups per frame: {delta:.2} incremental buffer sweeps, {whole:.2} whole, {slots:.0} slots checked, {spans:.0} spans emitted, {:.2} ms in buffer preparation and {:.2} ms in textures",
+                buffers / 1e6, textures / 1e6);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let raised = AHEAD_RAISED.swap(0, Ordering::Relaxed) as f64 / frames;
+        if raised > 0.0 {
+            tracing::info!("LEONIDA_AHEAD_PRIORITY: {raised:.2} requested passes per frame ran above normal priority");
+        }
+    }
     if !crate::draw::passes_ahead() {
         return;
     }
     let [lists, micros, buffers, textures] = [0, 1, 2, 3].map(|i| crate::draw::AHEAD_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let [waited, sent] = [0, 1].map(|i| AHEAD_WAITED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let [early, fell_back, refused, early_us, top_up_us, begun, depths, _, heap_gone] =
-        std::array::from_fn(|i| AHEAD_EARLY_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let deepest = AHEAD_EARLY_STATS[EARLY_DEEPEST].swap(0, Ordering::Relaxed);
+    let counts = AHEAD_EARLY_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    let deepest = counts[EARLY_DEEPEST];
+    let [early, fell_back, refused, early_us, top_up_us, begun, depths, _, heap_gone] = counts.map(|n| n as f64 / frames);
     let depth = if begun > 0.0 { depths / begun } else { 0.0 };
+    let top_ups = crate::draw::HEAP_TOP_UPS.swap(0, Ordering::Relaxed);
+    let slots = crate::draw::HEAP_TOP_UP_SLOTS.swap(0, Ordering::Relaxed) as f64 / top_ups.max(1) as f64;
     tracing::info!(
         "lists of ours ahead of a frame's first submission, for its passes over the heap's views (LEONIDA_PASSES_AHEAD=0: in the \
          list that asks first; 2: recorded where they are sent): {lists:.2} recorded a frame in {:.1} ms, {sent:.2} sent; the \
@@ -871,7 +905,7 @@ fn ahead_line(frames: f64) {
          {textures:.2} (textures) a frame; recorded early (LEONIDA_AHEAD_EARLY={}): {early:.2} a frame, {:.1} ms early and \
          {:.1} ms topped up from the line's present; frames waiting when one was begun {depth:.2} on average, {deepest} at most \
          (of {}); fallen back to the whole list there {fell_back:.2}, early ones not begun at the title's first submission \
-         {refused:.2} (that many frames waiting, or one between without a list), early ones whose heap was let go {heap_gone:.2}",
+         {refused:.2} (already reached, already queued, or outside the window), early ones whose heap was let go {heap_gone:.2}; {slots:.0} slots examined per top-up",
         micros / 1000.0,
         waited / 1000.0,
         u8::from(ahead_early_on()),

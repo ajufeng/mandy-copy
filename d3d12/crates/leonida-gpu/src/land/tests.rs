@@ -4,6 +4,23 @@ use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, Map
 
 struct Random(u64);
 
+#[test]
+fn staged_jobs_join_even_when_recording_fails_and_after_a_panic() {
+    let pool = Pool::new("leonida-staged-test", 3);
+    let calls = AtomicUsize::new(0);
+    let write = |_: usize| { calls.fetch_add(1, Ordering::Relaxed); };
+    let closed: Result<(), u32> = pool.each_while(13, &write, || Err(17));
+    assert_eq!(closed, Err(17));
+    assert_eq!(calls.load(Ordering::Relaxed), 13);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.each_while(13, &write, || panic!("recording stopped"));
+    }));
+    assert!(failed.is_err());
+    let before = calls.load(Ordering::Relaxed);
+    pool.each(13, &write);
+    assert_eq!(calls.load(Ordering::Relaxed), before + 13);
+}
+
 impl Random {
     fn next(&mut self) -> usize {
         self.0 ^= self.0 << 13;

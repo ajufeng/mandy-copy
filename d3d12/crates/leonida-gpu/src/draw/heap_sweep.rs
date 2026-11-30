@@ -214,6 +214,20 @@ impl<T> IndexedSweep<T> {
         self.views -= 1;
     }
 
+    /// Reconstruct the observed slots for a diagnostic switch of backends.
+    /// Finish a partially revisited part first so removed views stay absent.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn take_slots(&mut self, mut visit: impl FnMut(u32, Span<T>)) {
+        self.finish();
+        for (part_index, part) in self.parts.iter().enumerate() {
+            for (row, &slot) in part.slots.iter().enumerate().filter(|(_, slot)| **slot != 0) {
+                let member = &self.members[(slot - 1) as usize];
+                let copy = self.copies[member.copy as usize].as_ref().expect("live member has a copy");
+                visit((row * PARTS + part_index) as u32, (copy.span.0.clone(), member.from, member.to));
+            }
+        }
+    }
+
     pub(super) fn finish(&mut self) {
         for p in 0..PARTS {
             if !std::mem::take(&mut self.parts[p].revisiting) {
