@@ -107,7 +107,8 @@ TABLE_FORCED = re.compile(r"\[rt\] d3d12: descriptor table: (plain|tagged) \(LEO
 SLOT_FAIL = re.compile(r"\[rt\] d3d12_xs: slot (\d+) call \d+ failed with (0x[0-9a-fA-F]{8})")
 NO_COMPUTE = re.compile(r"\[rt\] d3d12: no translated compute shader for ")
 BUILD_START = re.compile(r"\[rt\] d3d12: compute pipeline \S+ \(\d+ B SPIR-V, [^)]*\) build starts")
-BUILD_SLOW = re.compile(r"\[rt\] d3d12: compute pipeline \S+ took [0-9.]+ s to build")
+# "to build" is the line of older logs. The line now names where the pipeline came from, and only a compile is a build.
+BUILD_SLOW = re.compile(r"\[rt\] d3d12: compute pipeline \S+ took [0-9.]+ s to (?:build|obtain from a compile) ")
 TRACE = re.compile(r"\[d3d12-trace\] #\d+ (.+) (failed|unsupported|refused|partial)\s*$")
 GATE = re.compile(r"\[rt\] submit-lock: thread \d+ is waiting at the compile gate")
 STALL = re.compile(r"\[rt\] device-fault: submitted dispatch ")   # also printed for a plain stall

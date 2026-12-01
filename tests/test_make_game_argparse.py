@@ -571,7 +571,8 @@ class WavValidationTest(unittest.TestCase):
             with patch("make_game.rpf9dump", return_value="fake_dump"), patch("make_game.log"), \
                     patch("make_game.py") as mock_py:
                 make_game.assets(game, work, wav=False, jobs=3)
-            mock_py.assert_any_call("awc_opus.py", os.path.join(audio, "awc"), os.path.join(audio, "ogg"), "--jobs", "3")
+            mock_py.assert_any_call("awc_opus.py", os.path.join(audio, "awc"), os.path.join(audio, "ogg"), "--jobs", "3",
+                                        "--skip-existing")
 
     def test_assets_without_wav_skips_audio_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
