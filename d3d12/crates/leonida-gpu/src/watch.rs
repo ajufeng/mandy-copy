@@ -2203,15 +2203,19 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written.
+/// 4 KiB pages they found written; and the `VirtualQuery` callers pinned by
+/// name (note 0016's D0 storm attribution): [`is_view`], [`uncommitted_end`],
+/// [`readable_view`], [`allocation_end`], [`rearm_guard`] and
+/// [`writable_region`], and in `inplace` the range [`kind_of`] and
+/// [`private_whole`] asks.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const ASK_NAMES: [&str; 13] = [
+pub(crate) const ASK_NAMES: [&str; 21] = [
     "kernel_asks",
     "kernel_kib",
     "ranges_by_bits",
@@ -2225,22 +2229,30 @@ pub(crate) const ASK_NAMES: [&str; 13] = [
     "kernel_asks_refused",
     "kernel_ask_ns",
     "pages_written",
+    "view_questions",
+    "uncommitted_end_asks",
+    "readable_view_asks",
+    "allocation_end_asks",
+    "rearm_guard_asks",
+    "writable_region_asks",
+    "kind_of_asks",
+    "private_whole_asks",
 ];
 
 #[cfg(feature = "diagnostics")]
-fn tally(what: usize, n: u64) {
+pub(crate) fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 21] {
     crate::ab::take(&ASKS, &ASKS_TAKEN)
 }
 
 /// [`ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn ask_totals() -> [u64; 13] {
+pub(crate) fn ask_totals() -> [u64; 21] {
     crate::ab::load(&ASKS)
 }
 
@@ -3219,6 +3231,8 @@ fn is_view(start: usize, end: usize) -> bool {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        #[cfg(feature = "diagnostics")]
+        tally(13, 1);
         if n == 0 {
             return false;
         }
@@ -3419,6 +3433,8 @@ fn uncommitted_end(block: usize) -> usize {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+    #[cfg(feature = "diagnostics")]
+    tally(14, 1);
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
@@ -4083,6 +4099,7 @@ fn readable_view(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     #[cfg(feature = "diagnostics")]
     {
+        tally(15, 1);
         fault_count(FA_REGIONS, 1);
         fault_count(FA_REGIONS_NS, began.elapsed().as_nanos() as u64);
     }
@@ -4349,6 +4366,8 @@ fn allocation_end(at: usize, inside: usize) -> usize {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+        #[cfg(feature = "diagnostics")]
+        tally(16, 1);
         (n != 0 && info.AllocationBase as usize == at)
             .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
     };
@@ -4643,6 +4662,8 @@ fn rearm_guard(at: Option<usize>) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        tally(17, 1);
         // SAFETY: valid out pointers of the right size; the protection change is of one page, and
         // only if that page is committed.
         unsafe {
@@ -4694,6 +4715,7 @@ fn writable_region(at: usize) -> bool {
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     #[cfg(feature = "diagnostics")]
     {
+        tally(18, 1);
         fault_count(FA_REGIONS, 1);
         fault_count(FA_REGIONS_NS, began.elapsed().as_nanos() as u64);
     }

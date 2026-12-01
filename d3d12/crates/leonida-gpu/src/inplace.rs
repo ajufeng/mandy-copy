@@ -682,6 +682,8 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    #[cfg(feature = "diagnostics")]
+    crate::watch::tally(20, 1);
     n != 0
         && info.State == mem::MEM_COMMIT
         && info.Type == mem::MEM_PRIVATE
@@ -1179,6 +1181,8 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    #[cfg(feature = "diagnostics")]
+    crate::watch::tally(19, 1);
     if n == 0 {
         return 5;
     }
