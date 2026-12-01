@@ -13,12 +13,12 @@ SHELLS = [shell for name in ("powershell", "pwsh") if (shell := shutil.which(nam
 class SmoothMotionHelpTests(unittest.TestCase):
     def test_help_returns_before_driver_setup(self):
         for shell in SHELLS:
-            for flag in ("-Help", "-?"):
-                with self.subTest(shell=shell, flag=flag):
+            for args in ("-Help", "-Help -Exe 'a b.exe'", "-Help -State on", "-? -State on"):
+                with self.subTest(shell=shell, args=args):
                     command = (
                         "$ErrorActionPreference = 'Stop'; "
                         "function Add-Type { throw 'help reached NVAPI setup' }; "
-                        f"& ./scripts/smooth-motion.ps1 {flag} -State on"
+                        f"& ./scripts/smooth-motion.ps1 {args}"
                     )
                     run = subprocess.run(
                         [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
