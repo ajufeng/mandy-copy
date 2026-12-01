@@ -131,10 +131,18 @@ the comment says so and why.
 - Exempt: docs, tests, a mod shipped disabled, and tools that neither the game's build nor a run of it uses. A tool
   the build uses is not exempt.
 - A run that did not start is not a run. Check the log and the time in the world before you write "no device loss".
+- If the gate never reaches the world (ERROR after `-MaxMinutes`), run plain `main` the same way on the same machine.
+  The pull request must reach at least the same stage, as fast, with no new crash or device loss, and the merge comment
+  names that stage. If `main` reaches the world and the pull request does not, it fails. If neither reaches it, a human
+  maintainer decides.
+- A change to the `rdna2spirv` translator also reports the translated and `spirv-val`-valid counts before and after on
+  a slice of the corpus, as [AGENTS.md](../AGENTS.md#test-without-the-game-first) asks: a drop in either is a
+  regression. A new rule goes into the contract table of [design.md](design.md).
 - After a translator change the first start translates every shader again. Count the steady seconds of a second, warm
   run.
 - Say what moved on the screen if the change touches the picture, and compare with `main` on the same scene. A run
-  without a loss does not show a picture that is wrong. Never post a screenshot.
+  without a loss does not show a picture that is wrong. Never post a
+  screenshot on GitHub; pictures to compare are shared privately.
 - One run of several pull requests together passes all of them, each at its current head and all named in the comment.
   If it fails, split them to find which one.
 - One run is an observation: enough to block a merge, not enough to prove a cause.
@@ -143,16 +151,20 @@ the comment says so and why.
 
 ## When CI is red
 
-- **Red on the pull request:** do not merge. If the red comes only from an old base, the author merges `main`, or the
-  pull request is closed and reopened to run CI again on the same head. A Runtime job that is also red on `main`'s
+- **Red on the pull request:** do not merge. If the red comes only from an old base, the author merges `main`. Do not
+  close and reopen it to run CI again: GitHub refuses the reopening when the author is at the repository's limit of
+  open pull requests. A Runtime job that is also red on `main`'s
   last Runtime run (some are, see [testing.md](testing.md)) is compared with it and named to the other maintainers.
   Naming it is not an agreement: it blocks until the human maintainers agree.
 - **Red on `main`:** do not merge. Tell the other maintainers the failing test, the commit and what the log says. Read
   the log before calling it a known flake.
-- A failure the human maintainers agree to ignore is named exactly (test, system, until when), in writing, where the
-  others can read it. Nobody widens that agreement alone.
-- Green CI is not everything: it runs none of the Rust tests under `d3d12/`. Look at the jobs that ran, and run the
-  crate's tests yourself.
+- A failure the human maintainers agree to ignore is named exactly (test, system, until when), in writing, in the
+  newest coordination issue. Nobody widens that agreement alone.
+- The runtime's `ctest` may run in parallel (`--parallel`), where the real-time tests (`xmem`, `silent_audio`) can fail
+  on their own: such a failure is run again alone before it counts as red.
+- Green CI is not everything. An old head can be green without the `d3d12` job, which is newer, and on the hosted
+  runners the tests that need a graphics card, or one of a given maker, return without testing. Look at the jobs that
+  ran, and run the crate's tests yourself on a machine with a card.
 - The fix or the revert of the red on `main` is the exception: it may be merged while `main` is red, agreed by a human
   maintainer other than its author.
 
@@ -179,7 +191,8 @@ to Xbox Live or Rockstar services.
   something important, which here means that a human maintainer who is not the author agreed in writing. The
   independent checks still apply.
 - One pull request at a time, then wait for `main`'s CI before the next (a docs-only merge starts none).
-- If a maintainer has asked for a pause (one area, or everything), it holds until the same maintainer lifts it.
+- If a maintainer has asked for a pause (one area, or everything), it holds until the same maintainer lifts it, or
+  until two other human maintainers agree in writing to lift it.
 
 ## Closing a pull request
 
