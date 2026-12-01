@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-673 names; 633 have a sentence of a comment below, the others no comment or only a bare list.
+674 names; 634 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -21,7 +21,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +39 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +40 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +4 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -452,7 +452,8 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_READ_BACK` | see the code |  |  |  | `leonida-gpu/list.rs` | `LEONIDA_READ_BACK=0` leaves them unmade, as before. |
 | `LEONIDA_READ_BACK_POOL` | on, `0` turns it off | yes |  |  | `leonida-gpu/host.rs` | Whether a list's read-back buffers are kept, when the list is reset, for the next read backs of their sizes (`LEONIDA_READ_BACK_POOL=0`: each is made for its read back and let go with its list, as before; `LEONIDA_AB` ca... |
 | `LEONIDA_READ_ZERO_GAPS` | see the code |  |  |  | `leonida-gpu/host.rs` | ...ite over all of a texture's bytes less at each read of it (`LEONIDA_READ_ZERO_GAPS=0`: the whole buffer first, as before).... |
-| `LEONIDA_REAPER` | see the code | yes |  |  | `leonida-gpu/host.rs` | Whether what the host is done with is let go of on a thread of its own ([`reaper`]; on by default, `LEONIDA_REAPER=0` turns it off; `LEONIDA_AB` can turn it on and off while the title runs). |
+| `LEONIDA_REAPER` | see the code | yes |  |  | `leonida-gpu/host.rs` +1 | Whether what the host is done with is let go of on a thread of its own ([`reaper`]; on by default, `LEONIDA_REAPER=0` turns it off; `LEONIDA_AB` can turn it on and off while the title runs). |
+| `LEONIDA_REAPER_LIMIT` | see the code | yes |  |  | `leonida-gpu/host.rs` +1 | The bound on the reaper thread's line, as [`REAPING`] counts it (`LEONIDA_REAPER_LIMIT=&lt;things&gt;`, 4,096 by default; `0`: no bound, as before; `LEONIDA_AB` can turn the bound on and off while the title runs). |
 | `LEONIDA_RECHECK_SOON` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a texture found changed with nothing to tell of it is looked at again in the next frame (`LEONIDA_RECHECK_SOON=0`: after four, as before). |
 | `LEONIDA_RECORD_ALWAYS` | see the code |  |  |  | `leonida-gpu/replay/record.rs` | From `LEONIDA_RECORD`, `LEONIDA_RECORD_AT` (seconds, or `f&lt;frame&gt;`), `LEONIDA_RECORD_FRAMES` and `LEONIDA_RECORD_ALWAYS=1`. |
 | `LEONIDA_RECORD_AT` | see the code |  |  |  | `leonida-gpu/replay/record.rs` | From `LEONIDA_RECORD`, `LEONIDA_RECORD_AT` (seconds, or `f&lt;frame&gt;`), `LEONIDA_RECORD_FRAMES` and `LEONIDA_RECORD_ALWAYS=1`. |
