@@ -3,7 +3,7 @@
 //! `DeviceX` and all child COM objects.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,7 +21,9 @@ use vk_present::{
     Clock, FrameEventKind, FramePacer, FrameStatMask, FrameStatistic, FrameWaitFlags,
     FrameWaitOutcome, PacerStatus, PresentSync, PresentTiming,
 };
-use vk_scheduler::{FENCE_DEVICE_LOST_VALUE, FenceId, FenceRegistry, SchedulerHandle};
+use vk_scheduler::{
+    FENCE_DEVICE_LOST_VALUE, FenceId, FenceRegistry, LogicalQueueId, SchedulerHandle,
+};
 use vk_textures::TextureRegistry;
 
 use crate::abi::ConsoleAbiEra;
@@ -293,6 +295,7 @@ pub struct DeviceState {
     next_cmd_sig_id: AtomicU64,
     next_query_heap_id: AtomicU64,
     next_root_sig_id: AtomicU64,
+    next_logical_queue_id: AtomicU32,
     next_page_pool_handle: AtomicUsize,
     next_synthetic_va: AtomicU64,
 }
@@ -345,6 +348,7 @@ impl DeviceState {
             next_cmd_sig_id: AtomicU64::new(1),
             next_query_heap_id: AtomicU64::new(1),
             next_root_sig_id: AtomicU64::new(1),
+            next_logical_queue_id: AtomicU32::new(1),
             next_page_pool_handle: AtomicUsize::new(1),
             next_synthetic_va: AtomicU64::new(
                 VA_SYNTHETIC_TEX_START + u64::from(SYNTHETIC_TEX_KEY_ALIGN),
@@ -557,6 +561,17 @@ impl DeviceState {
     #[inline]
     pub fn alloc_root_sig_id(&self) -> RootSignatureId {
         RootSignatureId(self.next_root_sig_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Allocates the next non-zero monotonic [`LogicalQueueId`] for a new `QueueX`.
+    #[inline]
+    pub fn alloc_logical_queue_id(&self) -> LogicalQueueId {
+        loop {
+            let id = self.next_logical_queue_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return LogicalQueueId(id);
+            }
+        }
     }
 
     /// Allocates the next non-zero monotonic page-pool registration handle (DeviceX slot 74).

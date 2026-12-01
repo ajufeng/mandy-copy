@@ -453,16 +453,28 @@ impl PipelineSubmitGate {
             self.pso_waits.fetch_add(1, Ordering::Relaxed);
             // Wait strictly WITHOUT holding `self.pending_psos` or any other lock so
             // independent queues (e.g. Queue B) proceed completely unblocked.
-            let compiled = match ticket.wait() {
-                Ok(c) => c,
-                Err(err) => {
-                    // Evict failed entries so they do not stay stuck in `pending_psos`.
-                    self.mark_ready(id);
-                    return Err(BridgeError::PipelineNotReady {
-                        id,
-                        detail: err.to_string(),
-                    });
+            let wait_start = std::time::Instant::now();
+            let compiled = loop {
+                if let Some(res) = ticket.wait_timeout(std::time::Duration::from_secs(3)) {
+                    match res {
+                        Ok(c) => break c,
+                        Err(err) => {
+                            // Evict failed entries so they do not stay stuck in `pending_psos`.
+                            self.mark_ready(id);
+                            return Err(BridgeError::PipelineNotReady {
+                                id,
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
                 }
+                tracing::debug!(
+                    pso_id = id.0,
+                    ?kind,
+                    waited_ms = wait_start.elapsed().as_millis(),
+                    stats = ?self.library.as_ref().map(|l| l.stats()),
+                    "PipelineSubmitGate: still waiting on pending PSO compilation"
+                );
             };
             resolved.push(ResolvedPipeline {
                 id,

@@ -20,6 +20,10 @@ use crate::host_state::{HleHostState, current_tid_u32};
 use crate::pipewire_audio::PipeWireSinkMode;
 use crate::wayland_window::WaylandWindow;
 
+/// Lock-free polling callback returning `(generation, FpsSnapshot)` for dynamic window title updates.
+pub type FpsTitlePoller =
+    Arc<dyn Fn() -> Option<(u64, vk_present::FpsSnapshot)> + Send + Sync>;
+
 /// Configuration for [`HostMediaRuntime`] background threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMediaConfig {
@@ -119,6 +123,18 @@ impl HostMediaRuntime {
         window: Option<Arc<Mutex<WaylandWindow>>>,
         config: HostMediaConfig,
     ) -> Self {
+        Self::start_with_fps_title(host, window, config, String::new(), None)
+    }
+
+    /// Starts background media threads with an optional lock-free FPS poller that updates the
+    /// Wayland window title dynamically (`<base_title> — <fps> FPS (<ms> ms)`) on the pump thread.
+    pub fn start_with_fps_title(
+        host: &Arc<HleHostState>,
+        window: Option<Arc<Mutex<WaylandWindow>>>,
+        config: HostMediaConfig,
+        base_title: String,
+        fps_poller: Option<FpsTitlePoller>,
+    ) -> Self {
         let shared = MediaShared::new();
         let host_weak = Arc::downgrade(host);
 
@@ -141,7 +157,9 @@ impl HostMediaRuntime {
             let interval = config.input_poll_interval.max(Duration::from_millis(1));
             thread::Builder::new()
                 .name("leonida-media-pump".to_string())
-                .spawn(move || run_input_pump_loop(hw, window, s, interval))
+                .spawn(move || {
+                    run_input_pump_loop(hw, window, s, interval, base_title, fps_poller)
+                })
                 .ok()
         } else {
             None
@@ -258,15 +276,33 @@ fn run_input_pump_loop(
     window: Option<Arc<Mutex<WaylandWindow>>>,
     shared: Arc<MediaShared>,
     interval: Duration,
+    base_title: String,
+    fps_poller: Option<FpsTitlePoller>,
 ) {
     let mut events = Vec::new();
+    let mut title_buf = String::with_capacity(base_title.len() + 32);
+    let mut last_fps_gen = 0u64;
     loop {
         let Some(host) = host_weak.upgrade() else {
             break;
         };
         events.clear();
         if let Some(ref win_arc) = window {
-            win_arc.lock().poll_events(&mut events);
+            let mut win = win_arc.lock();
+            win.poll_events(&mut events);
+            if let Some(ref poll_fps) = fps_poller
+                && let Some((generation, snap)) = poll_fps()
+                && generation != last_fps_gen
+            {
+                last_fps_gen = generation;
+                let prefix = if base_title.is_empty() {
+                    "Leonida"
+                } else {
+                    base_title.as_str()
+                };
+                vk_present::format_window_title(prefix, snap, &mut title_buf);
+                win.set_title(&title_buf);
+            }
         }
         let pumped = events.len() as u64;
         {

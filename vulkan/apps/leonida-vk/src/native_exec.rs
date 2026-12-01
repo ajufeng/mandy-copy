@@ -176,8 +176,9 @@ impl<'a> ScopedMediaRuntimeGuard<'a> {
     fn start(
         interactive: &'a mut InteractiveSession,
         host_state: &std::sync::Arc<vk_linux_hle::HleHostState>,
+        fps_poller: Option<vk_linux_hle::FpsTitlePoller>,
     ) -> Self {
-        interactive.start_media_runtime(host_state);
+        interactive.start_media_runtime_with_fps(host_state, fps_poller);
         Self {
             interactive,
             active: true,
@@ -312,16 +313,35 @@ pub(crate) fn execute_native_pe(
 
     // Boot live `VulkanRuntimeHost` attached to the Wayland/Headless `SurfaceHost` and route
     // guest `d3d12_x!D3D12XboxCreateDevice` calls to `vk_host.device_x()`.
+    let half_cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        / 2;
+    let avail_ram = vk_pipelines::query_available_host_memory_bytes().unwrap_or(0);
+    // On high-RAM hosts (>= 24 GiB available), relax the conservative 512x SPIR-V RAM multiplier
+    // (~4x headroom) so multi-core shader compilation saturates up to `half_cores` workers.
+    let large_budget = (avail_ram >= 24 * 1024 * 1024 * 1024)
+        .then(|| avail_ram.saturating_mul(2));
     let mut rt_cfg = RuntimeConfig {
         app_name: "leonida-vk".to_owned(),
         surface_extent: interactive.surface_extent(),
         validation: ValidationMode::Auto,
         synchronization_validation: true,
         device_selection: DeviceSelection::from_env(),
-        enable_capture_readback: interactive.is_headless(),
+        enable_capture_readback: interactive.is_headless()
+            || std::env::var(vk_present::ENV_DUMP_FRAMES_DIR)
+                .is_ok_and(|v| !v.trim().is_empty()),
         max_frames: retail_max_frames_from_env(),
+        compiler_workers: Some(half_cores.clamp(2, 16)),
+        large_module_max_inflight: Some(half_cores.clamp(4, 16)),
+        large_module_ram_budget_bytes: large_budget,
         ..RuntimeConfig::default()
     };
+    if let Some(dir) = std::env::var_os("LEONIDA_VK_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        rt_cfg.cache_root_dir = Some(PathBuf::from(dir));
+    }
     if let Some(dir) = std::env::var_os("LEONIDA_SHADERS") {
         let p = PathBuf::from(dir);
         let idx = p.join("index.json");
@@ -398,7 +418,10 @@ pub(crate) fn execute_native_pe(
     // guard declared strictly AFTER `vk_host`, `_d3d12_guard`, and `thread_ctx` so even on
     // panic unwind the background threads stop & join BEFORE `VulkanRuntimeHost` / `WaylandWindow`
     // tear down.
-    let media_guard = ScopedMediaRuntimeGuard::start(interactive, &host_state);
+    let present_handle = vk_host.present_handle().clone();
+    let fps_poller: vk_linux_hle::FpsTitlePoller =
+        Arc::new(move || present_handle.latest_fps());
+    let media_guard = ScopedMediaRuntimeGuard::start(interactive, &host_state, Some(fps_poller));
 
     let guest_result: Result<(usize, usize, i32), String> = (|| {
         // SAFETY: Native guest execution was explicitly requested via `--execute`, establishing

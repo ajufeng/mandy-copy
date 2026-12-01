@@ -321,6 +321,11 @@ impl HostVirtualMemory {
         align: usize,
     ) -> Result<PlaceholderHandle, PalError> {
         let base_va = mmap_aligned(hint_va, byte_len, align, libc::PROT_NONE, libc::MAP_NORESERVE)?;
+        // SAFETY: `base_va..base_va + byte_len` was just mapped; `MADV_DONTDUMP` excludes
+        // multi-GiB sparse guest reservations from kernel core dumps (best-effort advisory).
+        unsafe {
+            let _ = libc::madvise(base_va as *mut libc::c_void, byte_len, libc::MADV_DONTDUMP);
+        }
         Ok(PlaceholderHandle { base_va, byte_len })
     }
 }
@@ -332,6 +337,11 @@ impl VirtualMemoryPal for HostVirtualMemory {
         byte_len: usize,
     ) -> Result<PlaceholderHandle, PalError> {
         let base_va = mmap_aligned_64k(hint_va, byte_len, libc::PROT_NONE, libc::MAP_NORESERVE)?;
+        // SAFETY: `base_va..base_va + byte_len` was just mapped; `MADV_DONTDUMP` excludes
+        // multi-GiB sparse guest reservations from kernel core dumps (best-effort advisory).
+        unsafe {
+            let _ = libc::madvise(base_va as *mut libc::c_void, byte_len, libc::MADV_DONTDUMP);
+        }
         Ok(PlaceholderHandle { base_va, byte_len })
     }
 

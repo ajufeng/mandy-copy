@@ -18,6 +18,21 @@ use vk_memory::{PAGE_SHIFT, PAGE_SIZE, PhysFrameId};
 #[repr(transparent)]
 pub struct FenceId(pub u64);
 
+/// Independent logical command-queue lane identifier (`ID3D12CommandQueue` instance).
+///
+/// Distinct guest command queues of the same [`vk_backend::QueueRole`] (for example,
+/// multiple concurrent async-compute queues) maintain separate FIFO gate lanes in
+/// [`crate::GateEngine`] so a `WaitValue` stall on one compute queue never falsely blocks
+/// independent sibling compute queues before dispatching onto the shared physical `VkQueue`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct LogicalQueueId(pub u32);
+
+impl LogicalQueueId {
+    /// Default legacy single-lane identifier per [`vk_backend::QueueRole`].
+    pub const DEFAULT: Self = Self(0);
+}
+
 /// Device-removed sentinel value stored into every Console Fence Slot 12 word on
 /// `VK_ERROR_DEVICE_LOST` or actor panic (`~0u64` / `u64::MAX`, matching Xbox D3D12-X).
 pub const FENCE_DEVICE_LOST_VALUE: u64 = u64::MAX;

@@ -12,7 +12,7 @@ use vk_backend::QueueRole;
 use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
 use vk_memory::SubmissionSnapshot;
 use vk_pipelines::{BlobAPsoState, DerivedPsoOverride, GraphicsFixedState};
-use vk_scheduler::{SchedulerError, SubmissionReceipt};
+use vk_scheduler::{LogicalQueueId, SchedulerError, SubmissionReceipt};
 
 use crate::types::{D3d12HeapDesc, D3d12HeapProperties, D3d12ResourceDesc};
 
@@ -27,6 +27,17 @@ pub trait CommandReplayHook: Send + Sync {
         list: Arc<RecordedCommandList>,
         snapshot: Option<SubmissionSnapshot>,
     ) -> Result<Vec<SubmissionReceipt>, SchedulerError>;
+
+    /// Replays all segments of `list` on independent logical queue lane `(role, logical_queue_id)`.
+    fn submit_recorded_list_on_lane(
+        &self,
+        role: QueueRole,
+        _logical_queue_id: LogicalQueueId,
+        list: Arc<RecordedCommandList>,
+        snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<Vec<SubmissionReceipt>, SchedulerError> {
+        self.submit_recorded_list(role, list, snapshot)
+    }
 
     /// Queries a hardware-calibrated `(gpu_timestamp, cpu_timestamp)` pair via
     /// `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps`, returning `None` if

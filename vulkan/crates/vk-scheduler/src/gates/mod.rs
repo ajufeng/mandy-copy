@@ -7,7 +7,7 @@ mod watchdog;
 
 pub use memory::{
     AtomicValueMemory, CanonicalValueKey, FENCE_DEVICE_LOST_VALUE, FenceId, FenceRegistry,
-    GateCompareOp, GatePredicate, NullValueMemory, ValueMemory, WriteValueSpec,
+    GateCompareOp, GatePredicate, LogicalQueueId, NullValueMemory, ValueMemory, WriteValueSpec,
     extract_segment_writes,
 };
 pub use watchdog::{
@@ -25,7 +25,9 @@ use vk_backend::QueueRole;
 use vk_cmd_ir::{GpuVa, ValueSize, WriteValueFlags};
 
 use crate::timeline::{ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, QueueTicket, WaitSet, queue_role_index};
-use watchdog::AddressBudgetState;
+use watchdog::{
+    AddressBudgetState, FenceEval, GateEval, evaluate_fence_wait, evaluate_wait_gate,
+};
 
 /// Default title stall watchdog timeout before an unmet gate is force-released (plan §3.5).
 pub const DEFAULT_STALL_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
@@ -194,8 +196,17 @@ pub(super) struct QueuedGateEntry<T> {
     pub(super) kind: GateOpKind<T>,
     pub(super) held_since: Option<Instant>,
     pub(super) last_sample_at: Option<Instant>,
+    /// Accumulated held duration strictly while `gpu_idle == true` (so active PSO compilation
+    /// or GPU work on another queue never trips `stall_timeout` or `present_blocked_grace`).
+    pub(super) idle_held_elapsed: Duration,
     pub(super) idle_elapsed: Duration,
     pub(super) paused_elapsed: Duration,
+}
+
+pub(super) struct QueueLane<T> {
+    pub(super) role: QueueRole,
+    pub(super) logical_id: LogicalQueueId,
+    pub(super) entries: VecDeque<QueuedGateEntry<T>>,
 }
 
 /// Ready item popped from a queue's FIFO by [`GateEngine::pump`].
@@ -237,7 +248,9 @@ pub(super) struct FenceState {
 /// Never blocks the calling thread and uses zero internal locks.
 pub struct GateEngine<T> {
     pub(super) config: GateConfig,
-    pub(super) queues: [VecDeque<QueuedGateEntry<T>>; QUEUE_ROLE_COUNT],
+    /// Per-`(QueueRole, LogicalQueueId)` independent FIFO lanes (`0..QUEUE_ROLE_COUNT` are the
+    /// permanent `LogicalQueueId::DEFAULT` lanes for each `QueueRole`).
+    pub(super) lanes: Vec<QueueLane<T>>,
     pub(super) in_flight_writes: FxHashMap<CanonicalValueKey, SmallVec<[InFlightWrite; 2]>>,
     pub(super) fences: FxHashMap<FenceId, FenceState>,
     pub(in crate::gates) budget_states: FxHashMap<CanonicalValueKey, AddressBudgetState>,
@@ -256,9 +269,17 @@ impl<T> GateEngine<T> {
     /// Creates a new [`GateEngine`] sharing an addressable [`FenceRegistry`] with
     /// [`crate::SchedulerHandle`] for Console Fence Slot 12 value words.
     pub fn with_fence_registry(config: GateConfig, fence_registry: Arc<FenceRegistry>) -> Self {
+        let lanes = ALL_QUEUE_ROLES
+            .iter()
+            .map(|&role| QueueLane {
+                role,
+                logical_id: LogicalQueueId::DEFAULT,
+                entries: VecDeque::new(),
+            })
+            .collect();
         Self {
             config,
-            queues: core::array::from_fn(|_| VecDeque::new()),
+            lanes,
             in_flight_writes: FxHashMap::default(),
             fences: FxHashMap::default(),
             budget_states: FxHashMap::default(),
@@ -305,33 +326,128 @@ impl<T> GateEngine<T> {
         self.present_queued
     }
 
-    /// Enqueues a [`GateOpKind`] at the tail of `role`'s FIFO (strictly non-blocking).
+    /// Enqueues a [`GateOpKind`] at the tail of `role`'s default FIFO lane (strictly non-blocking).
     pub fn enqueue(&mut self, role: QueueRole, kind: GateOpKind<T>) {
-        self.queues[queue_role_index(role)].push_back(QueuedGateEntry {
+        self.enqueue_on_lane(role, LogicalQueueId::DEFAULT, kind);
+    }
+
+    /// Enqueues a [`GateOpKind`] at the tail of the independent `(role, logical_id)` FIFO lane.
+    pub fn enqueue_on_lane(
+        &mut self,
+        role: QueueRole,
+        logical_id: LogicalQueueId,
+        kind: GateOpKind<T>,
+    ) {
+        let lane_idx = if logical_id == LogicalQueueId::DEFAULT {
+            queue_role_index(role)
+        } else if let Some(idx) = self
+            .lanes
+            .iter()
+            .position(|l| l.role == role && l.logical_id == logical_id)
+        {
+            idx
+        } else {
+            self.lanes.push(QueueLane {
+                role,
+                logical_id,
+                entries: VecDeque::new(),
+            });
+            self.lanes.len() - 1
+        };
+        self.lanes[lane_idx].entries.push_back(QueuedGateEntry {
             kind,
             held_since: None,
             last_sample_at: None,
+            idle_held_elapsed: Duration::ZERO,
             idle_elapsed: Duration::ZERO,
             paused_elapsed: Duration::ZERO,
         });
     }
 
-    /// Returns the total number of queued items across all 5 queues.
+    /// Returns the total number of queued items across all active queue lanes.
     pub fn pending_count(&self) -> usize {
-        self.queues.iter().map(VecDeque::len).sum()
+        self.lanes.iter().map(|l| l.entries.len()).sum()
     }
 
-    /// Returns the number of queued items on `role`.
+    /// Returns the number of queued items across all lanes targeting `role`.
     #[inline]
     pub fn queue_len(&self, role: QueueRole) -> usize {
-        self.queues[queue_role_index(role)].len()
+        self.lanes
+            .iter()
+            .filter(|l| l.role == role)
+            .map(|l| l.entries.len())
+            .sum()
     }
 
-    /// Returns `true` if at least one queue currently has a held gate at its head.
+    /// Returns `true` if at least one active lane currently has a held gate at its head.
     pub fn has_held_gates(&self) -> bool {
-        self.queues
+        self.lanes
             .iter()
-            .any(|q| q.front().is_some_and(|e| e.held_since.is_some()))
+            .any(|l| l.entries.front().is_some_and(|e| e.held_since.is_some()))
+    }
+
+    /// Returns total queued entries across all active lanes.
+    pub fn total_held_entries(&self) -> usize {
+        self.lanes.iter().map(|l| l.entries.len()).sum()
+    }
+
+    /// Formats concise per-lane diagnostics for any currently held gates (for debug tracing).
+    pub fn held_lane_diagnostics(&self, now: Instant, memory: &dyn ValueMemory) -> Vec<String> {
+        let mut out = Vec::new();
+        for lane in &self.lanes {
+            let Some(head) = lane.entries.front() else {
+                continue;
+            };
+            let wall_ms = head
+                .held_since
+                .map_or(0, |t| now.saturating_duration_since(t).as_millis());
+            let idle_ms = head.idle_held_elapsed.as_millis();
+            match &head.kind {
+                GateOpKind::Work { gate: Some(p), .. } => {
+                    let cur = memory.read_value(p.va, p.size);
+                    let key = memory.canonical_key(p.va);
+                    let writers = self.in_flight_writes.get(&key).map_or(0, |v| v.len());
+                    out.push(format!(
+                        "{:?}#{} len={} WaitValue(va={:#x} op={:?} target={} cur={:?} writers={} wall={}ms idle={}ms)",
+                        lane.role,
+                        lane.logical_id.0,
+                        lane.entries.len(),
+                        p.va.0,
+                        p.op,
+                        p.value,
+                        cur,
+                        writers,
+                        wall_ms,
+                        idle_ms,
+                    ));
+                }
+                GateOpKind::FenceWait { fence_id, value, .. } => {
+                    let cur = self.fences.get(fence_id).map_or(0, |f| f.completed_value);
+                    out.push(format!(
+                        "{:?}#{} len={} FenceWait(id={:?} target={} cur={} wall={}ms idle={}ms)",
+                        lane.role,
+                        lane.logical_id.0,
+                        lane.entries.len(),
+                        fence_id,
+                        value,
+                        cur,
+                        wall_ms,
+                        idle_ms,
+                    ));
+                }
+                _ => {
+                    out.push(format!(
+                        "{:?}#{} len={} Other(wall={}ms idle={}ms)",
+                        lane.role,
+                        lane.logical_id.0,
+                        lane.entries.len(),
+                        wall_ms,
+                        idle_ms,
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// Records that GPU work submitted on `ticket` will execute `writes`.
@@ -486,9 +602,9 @@ impl<T> GateEngine<T> {
         let budget_cfg = self.config.value_wait_budget;
         let mut ready = Vec::new();
 
-        for role in ALL_QUEUE_ROLES {
-            let q_idx = queue_role_index(role);
-            while let Some(front) = self.queues[q_idx].front_mut() {
+        for lane_idx in 0..self.lanes.len() {
+            let role = self.lanes[lane_idx].role;
+            while let Some(front) = self.lanes[lane_idx].entries.front_mut() {
                 let mut satisfied_wait_key: Option<CanonicalValueKey> = None;
                 let decision = match &front.kind {
                     GateOpKind::DeferredPageMapping { .. }
@@ -557,26 +673,36 @@ impl<T> GateEngine<T> {
                     self.note_budget_satisfied(key);
                 }
 
-                let entry = self.queues[q_idx].pop_front().expect("checked front");
+                let entry = self.lanes[lane_idx].entries.pop_front().expect("checked front");
                 ready.push(entry_into_ready(role, entry.kind, resolution, relay_waits));
             }
         }
 
-        if !ready.is_empty() {
-            return ready;
-        }
-        if let Some(released) = self.try_release_unmet(now, memory, gpu_idle) {
+        if ready.is_empty()
+            && let Some(released) = self.try_release_unmet(now, memory, gpu_idle)
+        {
             ready.push(released);
+        }
+        // Prune drained dynamic logical lanes (`idx >= QUEUE_ROLE_COUNT`) to keep lane count bounded.
+        if self.lanes.len() > QUEUE_ROLE_COUNT {
+            let mut idx = QUEUE_ROLE_COUNT;
+            while idx < self.lanes.len() {
+                if self.lanes[idx].entries.is_empty() {
+                    self.lanes.swap_remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
         }
         ready
     }
 
-    /// Drains all remaining queued/held payloads across all queues (shutdown / DeviceLost).
+    /// Drains all remaining queued/held payloads across all lanes (shutdown / DeviceLost).
     pub fn drain_all(&mut self) -> Vec<(QueueRole, T)> {
         let mut out = Vec::new();
-        for role in ALL_QUEUE_ROLES {
-            let q = &mut self.queues[queue_role_index(role)];
-            while let Some(entry) = q.pop_front() {
+        for lane in &mut self.lanes {
+            let role = lane.role;
+            while let Some(entry) = lane.entries.pop_front() {
                 let payload = match entry.kind {
                     GateOpKind::Work { payload, .. }
                     | GateOpKind::DeferredPageMapping { payload }
@@ -586,6 +712,7 @@ impl<T> GateEngine<T> {
                 out.push((role, payload));
             }
         }
+        self.lanes.truncate(QUEUE_ROLE_COUNT);
         self.in_flight_writes.clear();
         self.present_queued = false;
         out
@@ -605,6 +732,9 @@ fn advance_held_timers<T>(
     }
     let dt = now.saturating_duration_since(front.last_sample_at.unwrap_or(now));
     front.last_sample_at = Some(now);
+    if gpu_idle {
+        front.idle_held_elapsed = front.idle_held_elapsed.saturating_add(dt);
+    }
     if let Some(cfg) = budget_cfg {
         if gpu_idle {
             front.idle_elapsed = front.idle_elapsed.saturating_add(dt);
@@ -675,97 +805,4 @@ fn entry_into_ready<T>(
             is_deferred_page_mapping: false,
         },
     }
-}
-
-enum GateEval {
-    SatisfiedMemory,
-    Relay(QueueTicket),
-    Pending,
-}
-
-fn evaluate_wait_gate(
-    pred: GatePredicate,
-    in_flight_writes: &FxHashMap<CanonicalValueKey, SmallVec<[InFlightWrite; 2]>>,
-    memory: &dyn ValueMemory,
-) -> GateEval {
-    if pred.op == GateCompareOp::Always {
-        return GateEval::SatisfiedMemory;
-    }
-    if pred.op == GateCompareOp::Never {
-        return GateEval::Pending;
-    }
-
-    let key = memory.canonical_key(pred.va);
-
-    // Tier 2: Check in-flight submitted GPU writes for `key` (respecting intervening writes,
-    // width compatibility, and multi-queue ordering).
-    if let Some(writes) = in_flight_writes.get(&key)
-        && !writes.is_empty()
-    {
-        // Concurrent in-flight writes from >1 distinct QueueRole are unordered on the GPU;
-        // wait until they retire rather than falsely relaying onto one queue's ticket.
-        let first_role = writes[0].ticket.role;
-        if writes.iter().any(|w| w.ticket.role != first_role) {
-            return GateEval::Pending;
-        }
-        if let Some(latest) = writes.iter().max_by_key(|w| w.seq) {
-            // A 32-bit WriteValue32 only modifies the low 32 bits; if a 64-bit WaitValue64
-            // tests any bit in the upper 32 bits, refuse early relay and wait for retirement.
-            if pred.size == ValueSize::U64
-                && latest.size == ValueSize::U32
-                && (pred.mask >> 32) != 0
-            {
-                return GateEval::Pending;
-            }
-            return match latest.flags {
-                WriteValueFlags::Immediate => {
-                    if pred.is_satisfied_by(latest.value) {
-                        GateEval::Relay(latest.ticket)
-                    } else {
-                        GateEval::Pending
-                    }
-                }
-                WriteValueFlags::GpuTimestamp | WriteValueFlags::QpcTimestamp => GateEval::Pending,
-            };
-        }
-    }
-
-    // Tier 1: Atomic memory read of guest VA.
-    if let Some(observed) = memory.read_value(pred.va, pred.size)
-        && pred.is_satisfied_by(observed)
-    {
-        return GateEval::SatisfiedMemory;
-    }
-
-    GateEval::Pending
-}
-
-enum FenceEval {
-    Satisfied,
-    Relay(QueueTicket),
-    Pending,
-}
-
-fn evaluate_fence_wait(
-    fences: &FxHashMap<FenceId, FenceState>,
-    fence_id: FenceId,
-    target_value: u64,
-) -> FenceEval {
-    if target_value == 0 {
-        return FenceEval::Satisfied;
-    }
-    let Some(state) = fences.get(&fence_id) else {
-        return FenceEval::Pending;
-    };
-    if state.completed_value >= target_value {
-        return FenceEval::Satisfied;
-    }
-    if let Some(&(_, ticket)) = state
-        .in_flight_signals
-        .iter()
-        .find(|&&(sig_val, _)| sig_val >= target_value)
-    {
-        return FenceEval::Relay(ticket);
-    }
-    FenceEval::Pending
 }

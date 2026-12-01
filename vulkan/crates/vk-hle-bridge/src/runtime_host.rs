@@ -201,13 +201,20 @@ impl VulkanRuntimeHost {
         if let Some(workers) = config.compiler_workers {
             pool_cfg.worker_count = workers.max(1);
         }
+        let mut large_gate_cfg = vk_pipelines::LargeModuleGateConfig::default();
+        if let Some(max_inflight) = config.large_module_max_inflight {
+            large_gate_cfg.max_inflight = max_inflight.max(1);
+        }
+        if let Some(budget) = config.large_module_ram_budget_bytes {
+            large_gate_cfg.ram_budget_bytes = Some(budget);
+        }
         let lib_cfg = PipelineLibraryConfig {
             cache_root_dir: config.cache_root_dir.clone(),
             enable_gpl_fast_link: config.enable_gpl_fast_link,
             enable_background_lto_upgrade: false,
             pool: pool_cfg,
             compile_gate: config.compile_gate,
-            ..PipelineLibraryConfig::default()
+            large_module_gate: large_gate_cfg,
         };
         let pipeline_library = Arc::new(PipelineLibrary::new(
             Arc::clone(&device),

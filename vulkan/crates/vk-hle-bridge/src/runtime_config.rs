@@ -58,6 +58,10 @@ pub struct RuntimeConfig {
     pub compile_gate: CompileGateConfig,
     /// Optional pipeline compiler worker count override.
     pub compiler_workers: Option<usize>,
+    /// Optional `LargeModuleGate` concurrent large-SPIR-V compile cap override.
+    pub large_module_max_inflight: Option<usize>,
+    /// Optional `LargeModuleGate` host-RAM budget override in bytes (`None` = 75% available RAM).
+    pub large_module_ram_budget_bytes: Option<u64>,
     /// GPU Async-Compute vs CPU Xbox texture detile policy (`LEONIDA_VK_FORCE_CPU_DETILE`).
     pub detile_policy: DetileDispatchPolicy,
 }
@@ -85,6 +89,8 @@ impl Default for RuntimeConfig {
             snapshot_ring_bytes: DEFAULT_RUNTIME_SNAPSHOT_RING_BYTES,
             compile_gate: CompileGateConfig::default(),
             compiler_workers: None,
+            large_module_max_inflight: None,
+            large_module_ram_budget_bytes: None,
             detile_policy: DetileDispatchPolicy::from_env(),
         }
     }

@@ -12,7 +12,7 @@ use vk_cmd_ir::RecordedCommandList;
 use vk_memory::{PhysFrameId, SubmissionSnapshot, SubmitCreditPermit, SubmitCredits};
 
 use crate::error::SchedulerError;
-use crate::gates::{FenceId, extract_segment_writes};
+use crate::gates::{FenceId, LogicalQueueId, extract_segment_writes};
 use crate::sparse::SparseBatch;
 use crate::timeline::QueueTicket;
 
@@ -21,6 +21,22 @@ use super::{
     CALLER_WAIT_SLICE, DeferredPageMappingOp, LIFECYCLE_DEVICE_LOST, LIFECYCLE_SHUTTING_DOWN,
     SchedulerStats, SharedState, SubmissionReceipt, SubmitWork,
 };
+
+/// RAII guard marking that a host thread is actively preparing or compiling a GPU submission
+/// (`ExecuteCommandLists` / PSO materialization).
+///
+/// While at least one guard is live, the scheduler does not consider the GPU idle-stalled,
+/// preventing `WaitValue` stall/present watchdogs from prematurely releasing gates while a
+/// producer queue is compiling shaders or recording its `WriteValue` command buffer.
+pub struct SubmissionActivityGuard {
+    shared: Arc<SharedState>,
+}
+
+impl Drop for SubmissionActivityGuard {
+    fn drop(&mut self) {
+        self.shared.active_submissions.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Cheap `Clone + Send + Sync` handle to the single-owner [`super::QueueScheduler`] actor.
 #[derive(Clone)]
@@ -152,16 +168,41 @@ impl SchedulerHandle {
         self.submit_recorded_list_with_snapshot(role, list, touched_frames, None)
     }
 
+    /// Marks that the caller thread is actively preparing/compiling a submission until the
+    /// returned [`SubmissionActivityGuard`] is dropped (zero locks, zero allocations).
+    pub fn begin_submission_activity(&self) -> SubmissionActivityGuard {
+        self.shared.active_submissions.fetch_add(1, Ordering::AcqRel);
+        SubmissionActivityGuard {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Splits a [`RecordedCommandList`] along its `WaitValue` segments and enqueues the entire
-    /// list on `role` non-blockingly under a **single** pre-lock [`SubmitCreditPermit`].
-    ///
-    /// When `snapshot` is `Some`, it is attached to segment 0 and its embedded pre-lock permit
-    /// covers the entire multi-segment list without acquiring any additional credit (preventing
-    /// self-deadlock when `list.segments().len() > credit_capacity` with shared `SubmitCredits`).
-    /// When `snapshot` is `None`, acquires one pre-lock credit for the entire list.
+    /// list on `(role, LogicalQueueId::DEFAULT)` non-blockingly under a **single** pre-lock
+    /// [`SubmitCreditPermit`].
     pub fn submit_recorded_list_with_snapshot(
         &self,
         role: QueueRole,
+        list: Arc<RecordedCommandList>,
+        touched_frames: SmallVec<[PhysFrameId; 8]>,
+        snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<SmallVec<[SubmissionReceipt; 2]>, SchedulerError> {
+        self.submit_recorded_list_on_lane(
+            role,
+            LogicalQueueId::DEFAULT,
+            list,
+            touched_frames,
+            snapshot,
+        )
+    }
+
+    /// Splits a [`RecordedCommandList`] along its `WaitValue` segments and enqueues the entire
+    /// list on independent logical queue lane `(role, logical_queue_id)` non-blockingly under
+    /// a **single** pre-lock [`SubmitCreditPermit`].
+    pub fn submit_recorded_list_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         list: Arc<RecordedCommandList>,
         touched_frames: SmallVec<[PhysFrameId; 8]>,
         mut snapshot: Option<SubmissionSnapshot>,
@@ -184,6 +225,7 @@ impl SchedulerHandle {
             work.writes = extract_segment_writes(&list, seg);
             work.recorded_list = Some(Arc::clone(&list));
             work.snapshot = snapshot.take();
+            work.logical_queue_id = logical_queue_id;
             let (reply, rx) = crossbeam_channel::bounded(1);
             receipts.push(SubmissionReceipt {
                 rx,
@@ -201,6 +243,7 @@ impl SchedulerHandle {
         }
         self.send_msg(SchedulerMsg::SubmitRecordedList {
             role,
+            logical_queue_id,
             segments,
             permit,
         })?;
@@ -241,10 +284,26 @@ impl SchedulerHandle {
         role: QueueRole,
         op: DeferredPageMappingOp,
     ) -> Result<SubmissionReceipt, SchedulerError> {
+        // SAFETY: Caller upholds `enqueue_deferred_page_mapping_on_lane`'s safety contract.
+        unsafe { self.enqueue_deferred_page_mapping_on_lane(role, LogicalQueueId::DEFAULT, op) }
+    }
+
+    /// Queues a deferred `CopyPageMappingsBatchX` operation strictly behind any held gates
+    /// currently pending on `(role, logical_queue_id)`.
+    ///
+    /// # Safety
+    /// Same raw-handle safety invariants as [`Self::enqueue_deferred_page_mapping`].
+    pub unsafe fn enqueue_deferred_page_mapping_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
+        op: DeferredPageMappingOp,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
         let permit = self.acquire_credit()?;
         let (reply, rx) = crossbeam_channel::bounded(1);
         self.send_msg(SchedulerMsg::DeferredPageMapping {
             role,
+            logical_queue_id,
             op,
             permit: Some(permit),
             reply,
@@ -261,8 +320,24 @@ impl SchedulerHandle {
         role: QueueRole,
         cb: Box<dyn FnOnce() + Send>,
     ) -> Result<SubmissionReceipt, SchedulerError> {
+        self.enqueue_deferred_callback_on_lane(role, LogicalQueueId::DEFAULT, cb)
+    }
+
+    /// Safe convenience wrapper queueing a host-only deferred callback on `(role, logical_queue_id)`.
+    pub fn enqueue_deferred_callback_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
+        cb: Box<dyn FnOnce() + Send>,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
         // SAFETY: `DeferredPageMappingOp::Callback` contains zero raw Vulkan handles.
-        unsafe { self.enqueue_deferred_page_mapping(role, DeferredPageMappingOp::Callback(cb)) }
+        unsafe {
+            self.enqueue_deferred_page_mapping_on_lane(
+                role,
+                logical_queue_id,
+                DeferredPageMappingOp::Callback(cb),
+            )
+        }
     }
 
     /// Enqueues a D3D12 Wait-before-Signal fence wait on `role`.
@@ -272,10 +347,22 @@ impl SchedulerHandle {
         fence_id: FenceId,
         value: u64,
     ) -> Result<SubmissionReceipt, SchedulerError> {
+        self.enqueue_fence_wait_on_lane(role, LogicalQueueId::DEFAULT, fence_id, value)
+    }
+
+    /// Enqueues a D3D12 Wait-before-Signal fence wait on `(role, logical_queue_id)`.
+    pub fn enqueue_fence_wait_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
+        fence_id: FenceId,
+        value: u64,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
         let permit = self.acquire_credit()?;
         let (reply, rx) = crossbeam_channel::bounded(1);
         self.send_msg(SchedulerMsg::FenceWait {
             role,
+            logical_queue_id,
             fence_id,
             value,
             permit: Some(permit),
@@ -295,12 +382,24 @@ impl SchedulerHandle {
         fence_id: FenceId,
         value: u64,
     ) -> Result<SubmissionReceipt, SchedulerError> {
+        self.enqueue_fence_signal_on_lane(role, LogicalQueueId::DEFAULT, fence_id, value)
+    }
+
+    /// Enqueues a D3D12 GPU fence signal on `(role, logical_queue_id)`.
+    pub fn enqueue_fence_signal_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
+        fence_id: FenceId,
+        value: u64,
+    ) -> Result<SubmissionReceipt, SchedulerError> {
         if let Some(err) = self.shared.current_error() {
             return Err(err);
         }
         let (reply, rx) = crossbeam_channel::bounded(1);
         self.send_msg(SchedulerMsg::FenceSignal {
             role,
+            logical_queue_id,
             fence_id,
             value,
             reply,

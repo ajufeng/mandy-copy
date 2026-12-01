@@ -1,7 +1,7 @@
 //! Cloneable [`PresentHandle`], worker configuration/statistics, and per-slot command pool.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ash::vk;
@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use vk_backend::VulkanDevice;
 
 use crate::error::{PresentError, VkResultExt};
+use crate::fps::FpsSnapshot;
 use crate::mailbox::COMPOSE_SLOT_COUNT;
 use crate::swapchain::{SimulatedWsiFault, SwapchainConfig, SwapchainState, SwapchainStats};
 
@@ -77,6 +78,12 @@ pub(super) struct SharedWorkerState {
     pub(super) device_lost: AtomicBool,
     pub(super) shutdown: AtomicBool,
     pub(super) target_format: AtomicI32,
+    /// Packed `(fps_tenths: u32) | ((avg_frame_ms_tenths: u32) << 32)` for lock-free reads.
+    fps_packed: AtomicU64,
+    fps_sample_frames: AtomicU32,
+    fps_total_frames: AtomicU64,
+    /// Monotonically incremented each time a rolling FPS window completes (`0` = none yet).
+    fps_generation: AtomicU64,
     loss_reason: Mutex<Option<String>>,
 }
 
@@ -86,7 +93,63 @@ impl SharedWorkerState {
             device_lost: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             target_format: AtomicI32::new(initial_format.as_raw()),
+            fps_packed: AtomicU64::new(0),
+            fps_sample_frames: AtomicU32::new(0),
+            fps_total_frames: AtomicU64::new(0),
+            fps_generation: AtomicU64::new(0),
             loss_reason: Mutex::new(None),
+        }
+    }
+
+    /// Publishes a completed rolling-window [`FpsSnapshot`] lock-free without allocating using an
+    /// odd/even seqlock on `fps_generation` so concurrent readers never observe torn fields.
+    pub(super) fn publish_fps(&self, snap: FpsSnapshot) {
+        let fps_tenths = (snap.fps.clamp(0.0, 999_999.9) * 10.0).round() as u32;
+        let ms_tenths = (snap.avg_frame_ms.clamp(0.0, 999_999.9) * 10.0).round() as u32;
+        let packed = u64::from(fps_tenths) | (u64::from(ms_tenths) << 32);
+        let seq = self.fps_generation.load(Ordering::Relaxed);
+        // Transition even -> odd (writer active).
+        self.fps_generation.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.fps_packed.store(packed, Ordering::Relaxed);
+        self.fps_sample_frames
+            .store(snap.sample_frames.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+        self.fps_total_frames.store(snap.total_frames, Ordering::Relaxed);
+        // Transition odd -> next even (snapshot consistent).
+        self.fps_generation.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reads the latest published `(generation, FpsSnapshot)` without locking, allocating, or
+    /// tearing across concurrent rolling-window publications.
+    pub(super) fn latest_fps(&self) -> Option<(u64, FpsSnapshot)> {
+        loop {
+            let seq1 = self.fps_generation.load(Ordering::Acquire);
+            if seq1 == 0 {
+                return None;
+            }
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let packed = self.fps_packed.load(Ordering::Relaxed);
+            let sample_frames = u64::from(self.fps_sample_frames.load(Ordering::Relaxed));
+            let total_frames = self.fps_total_frames.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.fps_generation.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                let fps_tenths = packed as u32;
+                let ms_tenths = (packed >> 32) as u32;
+                return Some((
+                    seq1 >> 1,
+                    FpsSnapshot {
+                        fps: f64::from(fps_tenths) / 10.0,
+                        avg_frame_ms: f64::from(ms_tenths) / 10.0,
+                        sample_frames,
+                        total_frames,
+                    },
+                ));
+            }
+            std::hint::spin_loop();
         }
     }
 
@@ -216,6 +279,13 @@ impl PresentHandle {
     #[inline]
     pub fn target_format(&self) -> vk::Format {
         vk::Format::from_raw(self.shared.target_format.load(Ordering::Acquire))
+    }
+
+    /// Returns the latest rolling-window `(generation, FpsSnapshot)` published by `PresentWorker`,
+    /// or `None` until the first rolling window completes (lock-free, zero allocations).
+    #[inline]
+    pub fn latest_fps(&self) -> Option<(u64, FpsSnapshot)> {
+        self.shared.latest_fps()
     }
 }
 

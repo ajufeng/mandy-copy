@@ -35,7 +35,7 @@ pub mod timeline;
 pub use actor::{
     DEFAULT_SHUTDOWN_WAIT_TIMEOUT, DeferredPageMappingOp, DispatchOutcome, OnDispatchedCallback,
     QUEUE_OWNER_HANDOFF_DEPTH, QueueScheduler, SchedulerConfig, SchedulerHandle, SchedulerStats,
-    SubmissionReceipt, SubmitWork,
+    SubmissionActivityGuard, SubmissionReceipt, SubmitWork,
 };
 pub use error::SchedulerError;
 pub use gates::{
@@ -44,8 +44,8 @@ pub use gates::{
     DEFAULT_VALUE_WAIT_DEMOTED_BUDGET, DEFAULT_VALUE_WAIT_DEMOTE_THRESHOLD,
     DEFAULT_VALUE_WAIT_IDLE_BUDGET, DEFAULT_VALUE_WAIT_PAUSE_CAP, FENCE_DEVICE_LOST_VALUE, FenceId,
     FenceRegistry, GateCompareOp, GateConfig, GateEngine, GateOpKind, GatePredicate,
-    GateResolution, GateStats, NullValueMemory, ReadyGateItem, UnmetReleaseReason, ValueMemory,
-    ValueWaitBudgetConfig, WriteValueSpec, extract_segment_writes,
+    GateResolution, GateStats, LogicalQueueId, NullValueMemory, ReadyGateItem, UnmetReleaseReason,
+    ValueMemory, ValueWaitBudgetConfig, WriteValueSpec, extract_segment_writes,
 };
 pub use sparse::{SparseBatch, SparseBindOp, SparseBindPlan, SparseCoordinator};
 pub use submit_gate::{NoopSubmitGate, SubmitGate, SubmitGateGuard};

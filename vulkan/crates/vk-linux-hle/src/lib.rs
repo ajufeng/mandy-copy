@@ -120,6 +120,8 @@ pub use wayland_pipewire::{
     PipeWireAudioAdapter, PipeWireBackendKind, WaylandRuntimeProbe, WaylandSurfaceAdapter,
     WaylandSurfaceMode, probe_wayland_runtime,
 };
-pub use media_runtime::{HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
+pub use media_runtime::{
+    FpsTitlePoller, HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot,
+};
 pub use wayland_window::{KeepAliveSurfaceHost, WaylandWindow, WaylandWindowConfig};
 pub use xaudio2::mix_host_xaudio2_frames;

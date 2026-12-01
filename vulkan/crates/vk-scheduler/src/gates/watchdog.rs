@@ -4,16 +4,18 @@
 
 use std::time::{Duration, Instant};
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vk_backend::QueueRole;
 use vk_cmd_ir::{ValueSize, WriteValueFlags};
 
-use crate::timeline::{
-    ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, WaitSet, queue_role_from_index, queue_role_index,
-};
+use crate::timeline::{QUEUE_ROLE_COUNT, QueueTicket, WaitSet};
 
-use super::memory::{CanonicalValueKey, GatePredicate, ValueMemory};
-use super::{GateEngine, GateOpKind, GateResolution, ReadyGateItem, UnmetReleaseReason};
+use super::memory::{CanonicalValueKey, FenceId, GateCompareOp, GatePredicate, ValueMemory};
+use super::{
+    FenceState, GateEngine, GateOpKind, GateResolution, InFlightWrite, ReadyGateItem,
+    UnmetReleaseReason,
+};
 
 /// Default idle budget for optional retail value-wait budget mode (v4.1 §1.9: 200 ms).
 pub const DEFAULT_VALUE_WAIT_IDLE_BUDGET: Duration = Duration::from_millis(200);
@@ -118,12 +120,12 @@ impl<T> GateEngine<T> {
     ///     standard title stall watchdog timeout exceeded while `gpu_idle == true`.
     pub(super) fn try_release_unmet(
         &mut self,
-        now: Instant,
+        _now: Instant,
         memory: &dyn ValueMemory,
         gpu_idle: bool,
     ) -> Option<ReadyGateItem<T>> {
         // (a) Deterministic cross-queue dependency cycle detection.
-        if let Some((victim_role, involved_queues)) = self.detect_cycle(memory) {
+        if let Some((victim_lane, victim_role, involved_queues)) = self.detect_cycle(memory) {
             tracing::warn!(
                 ?victim_role,
                 ?involved_queues,
@@ -132,7 +134,7 @@ impl<T> GateEngine<T> {
             self.stats.cycle_releases += 1;
             self.stats.quiescence_heuristic_releases += 1;
             return Some(self.pop_unmet(
-                victim_role,
+                victim_lane,
                 UnmetReleaseReason::CrossQueueCycle { involved_queues },
             ));
         }
@@ -140,10 +142,11 @@ impl<T> GateEngine<T> {
         // (b) Present queued with zero runnable work across all queues and all GPU queues idle.
         if self.present_queued
             && gpu_idle
-            && let Some((victim_role, waited)) = self.oldest_held_gate(now, false)
+            && let Some((victim_lane, victim_role, waited)) = self.oldest_held_gate(false)
             && waited >= self.config.present_blocked_grace
         {
-            let gate_info = self.queues[queue_role_index(victim_role)]
+            let gate_info = self.lanes[victim_lane]
+                .entries
                 .front()
                 .and_then(|e| match &e.kind {
                     GateOpKind::Work { gate, .. } => *gate,
@@ -159,12 +162,12 @@ impl<T> GateEngine<T> {
             );
             self.stats.present_blocked_releases += 1;
             self.stats.quiescence_heuristic_releases += 1;
-            return Some(self.pop_unmet(victim_role, UnmetReleaseReason::PresentBlocked));
+            return Some(self.pop_unmet(victim_lane, UnmetReleaseReason::PresentBlocked));
         }
 
         // (c) Optional retail value-wait idle budget mode for held `WaitValue` gates.
         if let Some(budget_cfg) = self.config.value_wait_budget
-            && let Some((victim_role, key, pred, waited)) =
+            && let Some((victim_lane, victim_role, key, pred, waited)) =
                 self.find_expired_value_wait_budget(budget_cfg, memory, gpu_idle)
         {
             let entry = self.budget_states.entry(key).or_default();
@@ -188,7 +191,7 @@ impl<T> GateEngine<T> {
             self.stats.value_wait_budget_releases += 1;
             self.stats.quiescence_heuristic_releases += 1;
             return Some(self.pop_unmet(
-                victim_role,
+                victim_lane,
                 UnmetReleaseReason::ValueWaitBudget {
                     waited,
                     demoted: is_demoted,
@@ -197,13 +200,11 @@ impl<T> GateEngine<T> {
         }
 
         // (c') Standard title stall watchdog timeout — gated on `gpu_idle` so long-running
-        // in-flight GPU passes / GpuTimestamp writes are never prematurely released (plan §3.5).
-        // When `value_wait_budget` is active, `WaitValue` gates are bounded strictly by `(c)`
-        // (`max_pause_duration + idle_budget`) and excluded here so `(c')` never steals their
-        // idle budget; non-budget gates (such as `FenceWait`) still use `(c')`.
+        // in-flight GPU passes, PSO compilations, or GpuTimestamp writes are never prematurely
+        // released (plan §3.5).
         if gpu_idle
-            && let Some((victim_role, waited)) =
-                self.oldest_held_gate(now, self.config.value_wait_budget.is_some())
+            && let Some((victim_lane, victim_role, waited)) =
+                self.oldest_held_gate(self.config.value_wait_budget.is_some())
             && waited >= self.config.stall_timeout
         {
             tracing::warn!(
@@ -214,7 +215,7 @@ impl<T> GateEngine<T> {
             self.stats.watchdog_releases += 1;
             self.stats.quiescence_heuristic_releases += 1;
             return Some(self.pop_unmet(
-                victim_role,
+                victim_lane,
                 UnmetReleaseReason::StallWatchdog { waited },
             ));
         }
@@ -227,11 +228,11 @@ impl<T> GateEngine<T> {
         cfg: ValueWaitBudgetConfig,
         memory: &dyn ValueMemory,
         gpu_idle: bool,
-    ) -> Option<(QueueRole, CanonicalValueKey, GatePredicate, Duration)> {
-        let mut best: Option<(QueueRole, Instant, CanonicalValueKey, GatePredicate, Duration)> =
+    ) -> Option<(usize, QueueRole, CanonicalValueKey, GatePredicate, Duration)> {
+        let mut best: Option<(usize, QueueRole, Instant, CanonicalValueKey, GatePredicate, Duration)> =
             None;
-        for role in ALL_QUEUE_ROLES {
-            let Some(front) = self.queues[queue_role_index(role)].front() else {
+        for (lane_idx, lane) in self.lanes.iter().enumerate() {
+            let Some(front) = lane.entries.front() else {
                 continue;
             };
             let Some(since) = front.held_since else {
@@ -259,23 +260,19 @@ impl<T> GateEngine<T> {
             }
             let replace = match best {
                 None => true,
-                Some((_, best_since, ..)) => since < best_since,
+                Some((_, _, best_since, ..)) => since < best_since,
             };
             if replace {
-                best = Some((role, since, key, pred, front.idle_elapsed));
+                best = Some((lane_idx, lane.role, since, key, pred, front.idle_elapsed));
             }
         }
-        best.map(|(role, _, key, pred, waited)| (role, key, pred, waited))
+        best.map(|(lane_idx, role, _, key, pred, waited)| (lane_idx, role, key, pred, waited))
     }
 
-    fn oldest_held_gate(
-        &self,
-        now: Instant,
-        skip_budget_wait_values: bool,
-    ) -> Option<(QueueRole, Duration)> {
-        let mut best: Option<(QueueRole, Instant)> = None;
-        for role in ALL_QUEUE_ROLES {
-            if let Some(front) = self.queues[queue_role_index(role)].front()
+    fn oldest_held_gate(&self, skip_budget_wait_values: bool) -> Option<(usize, QueueRole, Duration)> {
+        let mut best: Option<(usize, QueueRole, Instant, Duration)> = None;
+        for (lane_idx, lane) in self.lanes.iter().enumerate() {
+            if let Some(front) = lane.entries.front()
                 && let Some(since) = front.held_since
             {
                 if skip_budget_wait_values
@@ -285,20 +282,22 @@ impl<T> GateEngine<T> {
                 }
                 let replace = match best {
                     None => true,
-                    Some((_, best_since)) => since < best_since,
+                    Some((_, _, best_since, _)) => since < best_since,
                 };
                 if replace {
-                    best = Some((role, since));
+                    best = Some((lane_idx, lane.role, since, front.idle_held_elapsed));
                 }
             }
         }
-        best.map(|(role, since)| (role, now.saturating_duration_since(since)))
+        best.map(|(lane_idx, role, _, waited)| (lane_idx, role, waited))
     }
 
-    fn pop_unmet(&mut self, role: QueueRole, reason: UnmetReleaseReason) -> ReadyGateItem<T> {
-        let entry = self.queues[queue_role_index(role)]
+    fn pop_unmet(&mut self, lane_idx: usize, reason: UnmetReleaseReason) -> ReadyGateItem<T> {
+        let role = self.lanes[lane_idx].role;
+        let entry = self.lanes[lane_idx]
+            .entries
             .pop_front()
-            .expect("victim queue must be non-empty");
+            .expect("victim lane must be non-empty");
         match entry.kind {
             GateOpKind::Work {
                 writes, payload, ..
@@ -345,23 +344,21 @@ impl<T> GateEngine<T> {
         }
     }
 
-    /// Detects a directed cross-queue dependency cycle among currently held queues.
+    /// Detects a directed cross-lane dependency cycle among currently held logical queue lanes.
     ///
-    /// Same-queue edges are intentionally excluded so monotonic CPU->GPU->CPU handshakes
-    /// are never misclassified as cycles. Furthermore, any queue whose wait target currently
+    /// Same-lane edges are intentionally excluded so monotonic CPU->GPU->CPU handshakes
+    /// are never misclassified as cycles. Furthermore, any lane whose wait target currently
     /// has an active in-flight GPU producer (`in_flight_writes` or `in_flight_signals`) is
     /// excluded so in-flight GPU work can finish legitimately before declaring deadlock.
-    ///
-    /// Returns `(victim_role, involved_queues)` where `victim_role` is deterministically chosen
-    /// as the oldest held queue in the cycle (tie-breaking by lowest [`QueueRole`] index).
     fn detect_cycle(
         &self,
         memory: &dyn ValueMemory,
-    ) -> Option<(QueueRole, SmallVec<[QueueRole; QUEUE_ROLE_COUNT]>)> {
-        let mut adj = [0u8; QUEUE_ROLE_COUNT];
+    ) -> Option<(usize, QueueRole, SmallVec<[QueueRole; QUEUE_ROLE_COUNT]>)> {
+        let n = self.lanes.len();
+        let mut adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); n];
 
-        for waiter in 0..QUEUE_ROLE_COUNT {
-            let Some(front) = self.queues[waiter].front() else {
+        for waiter in 0..n {
+            let Some(front) = self.lanes[waiter].entries.front() else {
                 continue;
             };
             if front.held_since.is_none() {
@@ -376,14 +373,14 @@ impl<T> GateEngine<T> {
                     if self.in_flight_writes.contains_key(&wait_key) {
                         continue;
                     }
-                    for (producer, prod_queue) in self.queues.iter().enumerate() {
-                        // Only track cross-queue edges so a monotonic CPU->GPU->CPU handshake
-                        // (`WaitValue(X >= 1)` followed by `WriteValue(X = 2)` on the same queue)
+                    for (producer, prod_lane) in self.lanes.iter().enumerate() {
+                        // Only track cross-lane edges so a monotonic CPU->GPU->CPU handshake
+                        // (`WaitValue(X >= 1)` followed by `WriteValue(X = 2)` on the same lane)
                         // is never misclassified as a cycle.
                         if producer == waiter {
                             continue;
                         }
-                        let produces = prod_queue.iter().any(|entry| {
+                        let produces = prod_lane.entries.iter().any(|entry| {
                             let GateOpKind::Work { writes, .. } = &entry.kind else {
                                 return false;
                             };
@@ -405,7 +402,7 @@ impl<T> GateEngine<T> {
                             })
                         });
                         if produces {
-                            adj[waiter] |= 1u8 << producer;
+                            adj[waiter].push(producer);
                         }
                     }
                 }
@@ -420,11 +417,11 @@ impl<T> GateEngine<T> {
                     }) {
                         continue;
                     }
-                    for (producer, prod_queue) in self.queues.iter().enumerate() {
+                    for (producer, prod_lane) in self.lanes.iter().enumerate() {
                         if producer == waiter {
                             continue;
                         }
-                        let produces = prod_queue.iter().any(|entry| {
+                        let produces = prod_lane.entries.iter().any(|entry| {
                             matches!(
                                 entry.kind,
                                 GateOpKind::FenceSignal {
@@ -435,7 +432,7 @@ impl<T> GateEngine<T> {
                             )
                         });
                         if produces {
-                            adj[waiter] |= 1u8 << producer;
+                            adj[waiter].push(producer);
                         }
                     }
                 }
@@ -443,26 +440,21 @@ impl<T> GateEngine<T> {
             }
         }
 
-        let mut color = [0u8; QUEUE_ROLE_COUNT];
-        let mut stack: SmallVec<[usize; QUEUE_ROLE_COUNT]> = SmallVec::new();
+        let mut color = vec![0u8; n];
+        let mut stack: Vec<usize> = Vec::with_capacity(n);
 
         fn dfs(
             u: usize,
-            adj: &[u8; QUEUE_ROLE_COUNT],
-            color: &mut [u8; QUEUE_ROLE_COUNT],
-            stack: &mut SmallVec<[usize; QUEUE_ROLE_COUNT]>,
-        ) -> Option<SmallVec<[usize; QUEUE_ROLE_COUNT]>> {
+            adj: &[SmallVec<[usize; 4]>],
+            color: &mut [u8],
+            stack: &mut Vec<usize>,
+        ) -> Option<Vec<usize>> {
             color[u] = 1;
             stack.push(u);
-            for v in 0..QUEUE_ROLE_COUNT {
-                if (adj[u] & (1u8 << v)) == 0 {
-                    continue;
-                }
+            for &v in &adj[u] {
                 if color[v] == 1 {
                     let pos = stack.iter().position(|&x| x == v).expect("in stack");
-                    let mut cycle = SmallVec::new();
-                    cycle.extend_from_slice(&stack[pos..]);
-                    return Some(cycle);
+                    return Some(stack[pos..].to_vec());
                 }
                 if color[v] == 0
                     && let Some(cycle) = dfs(v, adj, color, stack)
@@ -475,10 +467,10 @@ impl<T> GateEngine<T> {
             None
         }
 
-        let mut found_cycle: Option<SmallVec<[usize; QUEUE_ROLE_COUNT]>> = None;
-        for start in 0..QUEUE_ROLE_COUNT {
+        let mut found_cycle: Option<Vec<usize>> = None;
+        for start in 0..n {
             if color[start] == 0
-                && adj[start] != 0
+                && !adj[start].is_empty()
                 && let Some(cycle) = dfs(start, &adj, &mut color, &mut stack)
             {
                 found_cycle = Some(cycle);
@@ -489,15 +481,17 @@ impl<T> GateEngine<T> {
         let cycle_indices = found_cycle?;
         let mut involved: SmallVec<[QueueRole; QUEUE_ROLE_COUNT]> = SmallVec::new();
         let mut victim_idx = cycle_indices[0];
-        let mut victim_since = self.queues[victim_idx]
+        let mut victim_since = self.lanes[victim_idx]
+            .entries
             .front()
             .and_then(|e| e.held_since);
 
         for &idx in &cycle_indices {
-            if let Some(role) = queue_role_from_index(idx) {
+            let role = self.lanes[idx].role;
+            if !involved.contains(&role) {
                 involved.push(role);
             }
-            let since = self.queues[idx].front().and_then(|e| e.held_since);
+            let since = self.lanes[idx].entries.front().and_then(|e| e.held_since);
             let better = match (since, victim_since) {
                 (Some(s), Some(vs)) => s < vs || (s == vs && idx < victim_idx),
                 (Some(_), None) => true,
@@ -509,287 +503,96 @@ impl<T> GateEngine<T> {
             }
         }
 
-        Some((queue_role_from_index(victim_idx)?, involved))
+        Some((victim_idx, self.lanes[victim_idx].role, involved))
     }
+}
+
+pub(super) enum GateEval {
+    SatisfiedMemory,
+    Relay(QueueTicket),
+    Pending,
+}
+
+pub(super) fn evaluate_wait_gate(
+    pred: GatePredicate,
+    in_flight_writes: &FxHashMap<CanonicalValueKey, SmallVec<[InFlightWrite; 2]>>,
+    memory: &dyn ValueMemory,
+) -> GateEval {
+    if pred.op == GateCompareOp::Always {
+        return GateEval::SatisfiedMemory;
+    }
+    if pred.op == GateCompareOp::Never {
+        return GateEval::Pending;
+    }
+
+    let key = memory.canonical_key(pred.va);
+
+    if let Some(writes) = in_flight_writes.get(&key)
+        && !writes.is_empty()
+    {
+        let first_role = writes[0].ticket.role;
+        if writes.iter().any(|w| w.ticket.role != first_role) {
+            return GateEval::Pending;
+        }
+        if let Some(latest) = writes.iter().max_by_key(|w| w.seq) {
+            if pred.size == ValueSize::U64
+                && latest.size == ValueSize::U32
+                && (pred.mask >> 32) != 0
+            {
+                return GateEval::Pending;
+            }
+            return match latest.flags {
+                WriteValueFlags::Immediate => {
+                    if pred.is_satisfied_by(latest.value) {
+                        GateEval::Relay(latest.ticket)
+                    } else {
+                        GateEval::Pending
+                    }
+                }
+                WriteValueFlags::GpuTimestamp | WriteValueFlags::QpcTimestamp => GateEval::Pending,
+            };
+        }
+    }
+
+    if let Some(observed) = memory.read_value(pred.va, pred.size)
+        && pred.is_satisfied_by(observed)
+    {
+        return GateEval::SatisfiedMemory;
+    }
+
+    GateEval::Pending
+}
+
+pub(super) enum FenceEval {
+    Satisfied,
+    Relay(QueueTicket),
+    Pending,
+}
+
+pub(super) fn evaluate_fence_wait(
+    fences: &FxHashMap<FenceId, FenceState>,
+    fence_id: FenceId,
+    target_value: u64,
+) -> FenceEval {
+    if target_value == 0 {
+        return FenceEval::Satisfied;
+    }
+    let Some(state) = fences.get(&fence_id) else {
+        return FenceEval::Pending;
+    };
+    if state.completed_value >= target_value {
+        return FenceEval::Satisfied;
+    }
+    if let Some(&(_, ticket)) = state
+        .in_flight_signals
+        .iter()
+        .find(|&&(sig_val, _)| sig_val >= target_value)
+    {
+        return FenceEval::Relay(ticket);
+    }
+    FenceEval::Pending
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gates::{
-        AtomicValueMemory, CanonicalValueKey, GateCompareOp, GateConfig, GatePredicate,
-        WriteValueSpec,
-    };
-    use crate::timeline::QueueTicket;
-    use vk_cmd_ir::{GpuVa, ValueSize};
-    use vk_memory::PhysFrameId;
-
-    #[test]
-    fn compare_op_evaluates_all_eight_ops_and_widths() {
-        let ops = [
-            (GateCompareOp::Always, 0u64, 1u64, true),
-            (GateCompareOp::Never, 1, 1, false),
-            (GateCompareOp::Equal, 5, 5, true),
-            (GateCompareOp::Equal, 5, 6, false),
-            (GateCompareOp::NotEqual, 5, 6, true),
-            (GateCompareOp::Less, 4, 5, true),
-            (GateCompareOp::LessOrEqual, 5, 5, true),
-            (GateCompareOp::Greater, 6, 5, true),
-            (GateCompareOp::GreaterOrEqual, 5, 5, true),
-        ];
-        for (op, obs, exp, want) in ops {
-            assert_eq!(op.eval(obs, exp, u64::MAX, ValueSize::U64), want);
-        }
-        assert!(GateCompareOp::Equal.eval(0xDEAD_0000_0000_0042, 0x0042, u64::MAX, ValueSize::U32));
-        assert!(!GateCompareOp::Equal.eval(0xDEAD_0000_0000_0042, 0x0042, u64::MAX, ValueSize::U64));
-    }
-
-    #[test]
-    fn timestamp_write_cannot_release_value_specific_wait_early() {
-        let mem = AtomicValueMemory::new();
-        let va = GpuVa(0x1_0000);
-        let mut engine = GateEngine::new(GateConfig::default());
-        let now = Instant::now();
-
-        engine.on_gpu_writes_submitted(
-            QueueTicket::new(QueueRole::AsyncCompute, 3),
-            &[WriteValueSpec {
-                va,
-                value: 1,
-                size: ValueSize::U64,
-                flags: WriteValueFlags::GpuTimestamp,
-            }],
-            &mem,
-        );
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va,
-                    1,
-                    GateCompareOp::GreaterOrEqual,
-                    ValueSize::U64,
-                )),
-                writes: SmallVec::new(),
-                payload: 99u32,
-            },
-        );
-        assert!(engine.pump(now, &mem, false).is_empty());
-
-        engine.on_queue_completed(QueueRole::AsyncCompute, 3, &mem);
-        mem.store_u64(va, 12345);
-        let ready = engine.pump(now, &mem, true);
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].payload, 99);
-        assert_eq!(ready[0].resolution, GateResolution::SatisfiedByCpuPoll);
-    }
-
-    #[test]
-    fn alias_va_write_relays_to_wait_on_different_va_sharing_canonical_key() {
-        let mem = AtomicValueMemory::new();
-        let va_a = GpuVa(0x20_0010);
-        let va_b = GpuVa(0x80_0010);
-        let canonical = CanonicalValueKey {
-            frame_id: PhysFrameId(5),
-            page_offset: 0x10,
-        };
-        mem.register_alias(va_a, canonical);
-        mem.register_alias(va_b, canonical);
-
-        let mut engine = GateEngine::new(GateConfig::default());
-        let now = Instant::now();
-
-        engine.on_gpu_writes_submitted(
-            QueueTicket::new(QueueRole::AsyncCopy, 7),
-            &[WriteValueSpec {
-                va: va_a,
-                value: 0xCAFE,
-                size: ValueSize::U32,
-                flags: WriteValueFlags::Immediate,
-            }],
-            &mem,
-        );
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_b,
-                    0xCAFE,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
-                writes: SmallVec::new(),
-                payload: 1u32,
-            },
-        );
-        let ready = engine.pump(now, &mem, false);
-        assert_eq!(ready.len(), 1);
-        assert_eq!(
-            ready[0].relay_waits.get(QueueRole::AsyncCopy).unwrap().ticket,
-            QueueTicket::new(QueueRole::AsyncCopy, 7)
-        );
-    }
-
-    #[test]
-    fn value_wait_budget_idle_pause_cap_demotion_and_late_meet_restoration() {
-        let mem = AtomicValueMemory::new();
-        let va_early = GpuVa(0x90_0000);
-        let va_target = GpuVa(0x91_0000);
-        let key_target = mem.canonical_key(va_target);
-
-        let budget_cfg = ValueWaitBudgetConfig {
-            idle_budget: Duration::from_millis(200),
-            max_pause_duration: Duration::from_millis(400),
-            demote_after_timeouts: 2,
-            demoted_budget: Duration::ZERO,
-            restore_on_late_meet: true,
-        };
-        let cfg = GateConfig {
-            stall_timeout: Duration::from_secs(60),
-            present_blocked_grace: Duration::from_secs(60),
-            ..GateConfig::default()
-        }
-        .with_value_wait_budget(budget_cfg);
-
-        let mut engine = GateEngine::new(cfg);
-        let t0 = Instant::now();
-
-        // 1. Enqueue earlier gate followed by target gate on Direct.
-        //    Target's 200 ms budget MUST start ONLY after earlier gate opens!
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_early,
-                    1,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
-                writes: SmallVec::new(),
-                payload: 1u32,
-            },
-        );
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_target,
-                    7,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
-                writes: SmallVec::new(),
-                payload: 2u32,
-            },
-        );
-
-        assert!(engine.pump(t0, &mem, true).is_empty());
-        // Advance 150 ms while early gate holds queue: target is NOT at front yet.
-        assert!(engine.pump(t0 + Duration::from_millis(150), &mem, true).is_empty());
-        // Open early gate at t0 + 150 ms -> early gate pops, target starts at t0 + 150 ms!
-        mem.store_u32(va_early, 1);
-        let r_early = engine.pump(t0 + Duration::from_millis(150), &mem, true);
-        assert_eq!(r_early.len(), 1);
-        assert_eq!(r_early[0].payload, 1);
-
-        // 100 ms idle on target (< 200 ms): must stay held!
-        assert!(engine.pump(t0 + Duration::from_millis(250), &mem, true).is_empty());
-
-        // Pause for 300 ms while `!gpu_idle` (< 400 ms pause cap): idle_elapsed stays 100 ms!
-        assert!(engine.pump(t0 + Duration::from_millis(550), &mem, false).is_empty());
-
-        // Another 250 ms while `!gpu_idle`: hits 400 ms pause cap after 100 ms, then 150 ms
-        // overflows into idle_elapsed (100 + 150 = 250 ms >= 200 ms) -> Timeout #1!
-        let r_to1 = engine.pump(t0 + Duration::from_millis(800), &mem, false);
-        assert_eq!(r_to1.len(), 1);
-        assert_eq!(r_to1[0].payload, 2);
-        assert!(matches!(
-            r_to1[0].resolution,
-            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget {
-                demoted: false,
-                ..
-            })
-        ));
-        assert!(!engine.is_address_demoted(key_target));
-
-        // 2. Second timeout on `va_target` triggers demotion (`demote_after_timeouts = 2`).
-        let t2 = t0 + Duration::from_secs(2);
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_target,
-                    7,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
-                writes: SmallVec::new(),
-                payload: 3u32,
-            },
-        );
-        assert!(engine.pump(t2, &mem, true).is_empty());
-        let r_to2 = engine.pump(t2 + Duration::from_millis(200), &mem, true);
-        assert_eq!(r_to2.len(), 1);
-        assert!(matches!(
-            r_to2[0].resolution,
-            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget {
-                demoted: true,
-                ..
-            })
-        ));
-        assert!(engine.is_address_demoted(key_target));
-        assert_eq!(engine.stats().budget_demotions, 1);
-
-        // 3. While demoted, a new unmet wait releases immediately when `gpu_idle` (0 ms budget).
-        let t3 = t0 + Duration::from_secs(3);
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(
-                    va_target,
-                    7,
-                    GateCompareOp::Equal,
-                    ValueSize::U32,
-                )),
-                writes: SmallVec::new(),
-                payload: 4u32,
-            },
-        );
-        let r_demoted = engine.pump(t3, &mem, true);
-        assert_eq!(r_demoted.len(), 1);
-        assert_eq!(r_demoted[0].payload, 4);
-        assert!(matches!(
-            r_demoted[0].resolution,
-            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget {
-                demoted: true,
-                ..
-            })
-        ));
-
-        // 4. Late meet: value 7 finally lands in memory -> next pump restores full 200 ms budget!
-        mem.store_u32(va_target, 7);
-        assert!(engine.pump(t3 + Duration::from_millis(10), &mem, true).is_empty());
-        assert!(!engine.is_address_demoted(key_target));
-        assert_eq!(engine.stats().budget_restorations, 1);
-
-        // Subsequent unmet wait (`value == 8`) must once again wait the full 200 ms budget!
-        let t4 = t0 + Duration::from_secs(4);
-        engine.enqueue(
-            QueueRole::Direct,
-            GateOpKind::Work {
-                gate: Some(GatePredicate::new(va_target, 8, GateCompareOp::Equal, ValueSize::U32)),
-                writes: SmallVec::new(),
-                payload: 5u32,
-            },
-        );
-        assert!(engine.pump(t4, &mem, true).is_empty());
-        assert!(engine.pump(t4 + Duration::from_millis(199), &mem, true).is_empty());
-        let r_restored = engine.pump(t4 + Duration::from_millis(200), &mem, true);
-        assert_eq!(r_restored.len(), 1);
-        assert_eq!(r_restored[0].payload, 5);
-        assert!(matches!(
-            r_restored[0].resolution,
-            GateResolution::ReleasedUnmet(UnmetReleaseReason::ValueWaitBudget { demoted: false, .. })
-        ));
-    }
-}
+#[path = "watchdog_tests.rs"]
+mod tests;

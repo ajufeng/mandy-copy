@@ -574,6 +574,8 @@ impl TargetCaps {
             depth24_export: DepthQuantMode::None,
             hdr_clamp_enabled: false,
             nan_scrub: false,
+            uint_mrt_mask: 0,
+            sint_mrt_mask: 0,
         }
     }
 }

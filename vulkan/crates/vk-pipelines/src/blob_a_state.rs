@@ -150,53 +150,80 @@ pub fn color_write_mask_from_nibble(nibble: u8) -> vk::ColorComponentFlags {
     flags
 }
 
-/// Returns `true` if `fmt` is an integer color attachment format (blending forbidden by Vulkan spec).
-pub fn is_integer_vk_format(fmt: vk::Format) -> bool {
+/// Returns `true` if `fmt` is an unsigned-integer (`*_UINT`) color attachment format.
+pub fn is_uint_vk_format(fmt: vk::Format) -> bool {
     matches!(
         fmt,
         vk::Format::R8_UINT
-            | vk::Format::R8_SINT
             | vk::Format::R8G8_UINT
-            | vk::Format::R8G8_SINT
             | vk::Format::R8G8B8_UINT
-            | vk::Format::R8G8B8_SINT
             | vk::Format::B8G8R8_UINT
-            | vk::Format::B8G8R8_SINT
             | vk::Format::R8G8B8A8_UINT
-            | vk::Format::R8G8B8A8_SINT
             | vk::Format::B8G8R8A8_UINT
-            | vk::Format::B8G8R8A8_SINT
             | vk::Format::A8B8G8R8_UINT_PACK32
-            | vk::Format::A8B8G8R8_SINT_PACK32
             | vk::Format::A2R10G10B10_UINT_PACK32
-            | vk::Format::A2R10G10B10_SINT_PACK32
             | vk::Format::A2B10G10R10_UINT_PACK32
-            | vk::Format::A2B10G10R10_SINT_PACK32
             | vk::Format::R16_UINT
-            | vk::Format::R16_SINT
             | vk::Format::R16G16_UINT
-            | vk::Format::R16G16_SINT
             | vk::Format::R16G16B16_UINT
-            | vk::Format::R16G16B16_SINT
             | vk::Format::R16G16B16A16_UINT
-            | vk::Format::R16G16B16A16_SINT
             | vk::Format::R32_UINT
-            | vk::Format::R32_SINT
             | vk::Format::R32G32_UINT
-            | vk::Format::R32G32_SINT
             | vk::Format::R32G32B32_UINT
-            | vk::Format::R32G32B32_SINT
             | vk::Format::R32G32B32A32_UINT
-            | vk::Format::R32G32B32A32_SINT
             | vk::Format::R64_UINT
-            | vk::Format::R64_SINT
             | vk::Format::R64G64_UINT
-            | vk::Format::R64G64_SINT
             | vk::Format::R64G64B64_UINT
-            | vk::Format::R64G64B64_SINT
             | vk::Format::R64G64B64A64_UINT
+    )
+}
+
+/// Returns `true` if `fmt` is a signed-integer (`*_SINT`) color attachment format.
+pub fn is_sint_vk_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_SINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R8G8B8_SINT
+            | vk::Format::B8G8R8_SINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::B8G8R8A8_SINT
+            | vk::Format::A8B8G8R8_SINT_PACK32
+            | vk::Format::A2R10G10B10_SINT_PACK32
+            | vk::Format::A2B10G10R10_SINT_PACK32
+            | vk::Format::R16_SINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R16G16B16_SINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R32_SINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::R64_SINT
+            | vk::Format::R64G64_SINT
+            | vk::Format::R64G64B64_SINT
             | vk::Format::R64G64B64A64_SINT
     )
+}
+
+/// Returns `true` if `fmt` is an integer color attachment format (blending forbidden by Vulkan spec).
+pub fn is_integer_vk_format(fmt: vk::Format) -> bool {
+    is_uint_vk_format(fmt) || is_sint_vk_format(fmt)
+}
+
+/// Computes `(uint_mrt_mask, sint_mrt_mask)` bitmasks across up to 8 color attachment formats
+/// (`bit i == 1` when MRT `i` has a `*_UINT` or `*_SINT` format respectively).
+pub fn compute_mrt_int_masks(color_formats: &[vk::Format]) -> (u8, u8) {
+    let mut uint_mask = 0u8;
+    let mut sint_mask = 0u8;
+    for (idx, &fmt) in color_formats.iter().take(8).enumerate() {
+        if is_uint_vk_format(fmt) {
+            uint_mask |= 1u8 << idx;
+        } else if is_sint_vk_format(fmt) {
+            sint_mask |= 1u8 << idx;
+        }
+    }
+    (uint_mask, sint_mask)
 }
 
 fn rdna_blend_factor(f: u32, alpha: bool) -> vk::BlendFactor {

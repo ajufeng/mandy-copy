@@ -655,10 +655,14 @@ impl ListXInner {
 
     /// Records `WriteValue32` / `WriteValue64` (slots 71–72 / older 69–70).
     pub(crate) fn record_write_value(&self, va: u64, value: u64, size: ValueSize, flags: u32) {
-        let ir_flags = match flags {
-            1 => WriteValueFlags::GpuTimestamp,
-            2 => WriteValueFlags::QpcTimestamp,
-            _ => WriteValueFlags::Immediate,
+        let ir_flags = if size == ValueSize::U64 {
+            match flags {
+                1 => WriteValueFlags::GpuTimestamp,
+                2 => WriteValueFlags::QpcTimestamp,
+                _ => WriteValueFlags::Immediate,
+            }
+        } else {
+            WriteValueFlags::Immediate
         };
         let _ = self
             .recorder

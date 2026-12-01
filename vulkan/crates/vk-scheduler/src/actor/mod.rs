@@ -22,12 +22,12 @@ mod owner_exec;
 mod queue_owner;
 mod worker;
 
-pub use handle::SchedulerHandle;
+pub use handle::{SchedulerHandle, SubmissionActivityGuard};
 pub use queue_owner::QUEUE_OWNER_HANDOFF_DEPTH;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ use vk_memory::{
 use crate::error::SchedulerError;
 use crate::gates::{
     FenceRegistry, GateConfig, GateEngine, GatePredicate, GateResolution, GateStats,
-    NullValueMemory, ValueMemory, WriteValueSpec,
+    LogicalQueueId, NullValueMemory, ValueMemory, WriteValueSpec,
 };
 use crate::sparse::{SparseBatch, SparseCoordinator};
 use crate::submit_gate::{NoopSubmitGate, SubmitGate};
@@ -164,6 +164,8 @@ pub struct SubmitWork {
     pub recorded_list: Option<Arc<RecordedCommandList>>,
     /// Optional submission-point memory snapshot carrying its own pre-lock `SubmitCreditPermit`.
     pub snapshot: Option<SubmissionSnapshot>,
+    /// Independent logical guest queue lane (`LogicalQueueId::DEFAULT` for legacy callers).
+    pub logical_queue_id: LogicalQueueId,
     /// Optional dispatch notification callback.
     pub on_dispatched: Option<OnDispatchedCallback>,
 }
@@ -180,6 +182,7 @@ impl Default for SubmitWork {
             writes: SmallVec::new(),
             recorded_list: None,
             snapshot: None,
+            logical_queue_id: LogicalQueueId::DEFAULT,
             on_dispatched: None,
         }
     }
@@ -297,6 +300,9 @@ pub(in crate::actor) struct SharedState {
     pub(in crate::actor) mock_sync: Option<Arc<MockTimelineSync>>,
     pub(in crate::actor) owner_meta: RwLock<Option<QueueOwnerMetadata>>,
     pub(in crate::actor) owner_backpressure_events: AtomicU64,
+    /// Number of host threads actively preparing/compiling a submission (`ExecuteCommandLists` /
+    /// PSO materialization). While `> 0`, held gates are not idle-stalled.
+    pub(in crate::actor) active_submissions: AtomicU32,
 }
 
 impl SharedState {
@@ -473,6 +479,7 @@ impl QueueScheduler {
             mock_sync,
             owner_meta: RwLock::new(None),
             owner_backpressure_events: AtomicU64::new(0),
+            active_submissions: AtomicU32::new(0),
         })
     }
 

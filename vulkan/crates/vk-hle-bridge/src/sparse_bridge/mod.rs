@@ -70,6 +70,14 @@ pub struct PreparedReadbackBatch {
     pub copies: Vec<PreparedReadbackCopy>,
 }
 
+struct TrackedOverflowBuffer {
+    timeline: u64,
+    /// Per-submission `(role, dispatched_ticket)` allowing immediate out-of-order destruction
+    /// when a submission retires even while an unrelated earlier gate is still parked.
+    ticket: Option<(QueueRole, Arc<AtomicU64>)>,
+    buffer: LiveRingBuffer,
+}
+
 struct SparseBridgeInner {
     arena: LiveSparseArena,
     pool: LiveBackingPool,
@@ -80,14 +88,33 @@ struct SparseBridgeInner {
     /// `track_submission_ticket` or `abort_submission` (prevents concurrent threads from
     /// prematurely reclaiming an actively-recording submission's staging/overflow buffers).
     preparing_timelines: FxHashSet<u64>,
-    in_flight_timelines: VecDeque<(u64, QueueRole, Arc<AtomicU64>)>,
-    overflow_staging: VecDeque<(u64, LiveRingBuffer)>,
+    /// Timelines currently preparing that actually allocated bytes from the persistent `StagingRing`.
+    preparing_ring_timelines: FxHashSet<u64>,
+    /// `(bridge_timeline, role, dispatched_ticket, pins_staging_ring)`.
+    in_flight_timelines: VecDeque<(u64, QueueRole, Arc<AtomicU64>, bool)>,
+    overflow_staging: VecDeque<TrackedOverflowBuffer>,
     /// Frames & filtered-heap page VAs whose GPU zero-fills were scheduled in a preparing
     /// submission; restored if the submission aborts before `scheduler.submit()`.
     pending_zero_by_timeline: FxHashMap<u64, (Vec<FrameHandle>, Vec<u64>)>,
     direct_upload_bytes: u64,
     staged_upload_bytes: u64,
     descriptor_patches_applied: u64,
+}
+
+impl SparseBridgeInner {
+    /// Returns `true` if any Vulkan submission is actively running on GPU or currently recording.
+    ///
+    /// Parked gate entries (`dispatched_ticket == 0`) have not been submitted to Vulkan yet and
+    /// will run strictly after any host-coherent direct writes flushed prior to their submission,
+    /// so they do not force unrelated queues off the `RebarHostSparse` direct-write fast path.
+    #[inline]
+    fn has_active_gpu_work(&self) -> bool {
+        !self.preparing_timelines.is_empty()
+            || self
+                .in_flight_timelines
+                .iter()
+                .any(|(_, _, cell, _)| cell.load(Ordering::Acquire) > 0)
+    }
 }
 
 /// Thread-safe coordinator owning the live sparse BDA arena, 32 MiB backing units,
@@ -159,6 +186,7 @@ impl LiveSparseBridge {
                 writeback: GpuWriteBackQueue::default(),
                 next_bridge_timeline: 1,
                 preparing_timelines: FxHashSet::default(),
+                preparing_ring_timelines: FxHashSet::default(),
                 in_flight_timelines: VecDeque::new(),
                 overflow_staging: VecDeque::new(),
                 pending_zero_by_timeline: FxHashMap::default(),
@@ -303,8 +331,7 @@ impl LiveSparseBridge {
 
         let mut g = self.inner.lock();
         self.reclaim_completed_locked(&mut g);
-        let any_gpu_in_flight =
-            !g.in_flight_timelines.is_empty() || !g.preparing_timelines.is_empty();
+        let any_gpu_in_flight = g.has_active_gpu_work();
         let patches = g
             .filter
             .sync_raw_slice(raw_va, raw_bytes, |slot_va, _| resolved.get(&slot_va).copied());
@@ -332,7 +359,11 @@ impl LiveSparseBridge {
         g_ref.staged_upload_bytes += batch.staged_bytes;
         g_ref.descriptor_patches_applied += batch.descriptor_patches;
         for overflow in batch.overflow_buffers.drain(..) {
-            g_ref.overflow_staging.push_back((timeline, overflow));
+            g_ref.overflow_staging.push_back(TrackedOverflowBuffer {
+                timeline,
+                ticket: None,
+                buffer: overflow,
+            });
         }
         Ok(batch)
     }
@@ -490,8 +521,7 @@ impl LiveSparseBridge {
             let mut g = self.inner.lock();
             self.reclaim_completed_locked(&mut g);
             let dirty_page_vas = collect_dirty_page_vas(&g.pool, &bound_page_updates, &aspace_dirty, owned_snap.as_ref().map(|s| &s.delta));
-            let any_gpu_in_flight =
-                !g.in_flight_timelines.is_empty() || !g.preparing_timelines.is_empty();
+            let any_gpu_in_flight = g.has_active_gpu_work();
             let timeline = g.next_bridge_timeline;
             g.next_bridge_timeline += 1;
             g.preparing_timelines.insert(timeline);
@@ -535,6 +565,9 @@ impl LiveSparseBridge {
                     }
                 }
             }
+            if upload_batch.uses_staging_ring {
+                g.preparing_ring_timelines.insert(timeline);
+            }
             if !upload_batch.gpu_zeroed_frames.is_empty()
                 || !upload_batch.gpu_zeroed_filtered_vas.is_empty()
             {
@@ -550,7 +583,11 @@ impl LiveSparseBridge {
             g.staged_upload_bytes += upload_batch.staged_bytes;
             g.descriptor_patches_applied += upload_batch.descriptor_patches;
             for overflow in upload_batch.overflow_buffers.drain(..) {
-                g.overflow_staging.push_back((timeline, overflow));
+                g.overflow_staging.push_back(TrackedOverflowBuffer {
+                    timeline,
+                    ticket: None,
+                    buffer: overflow,
+                });
             }
             (upload_batch, dirty_page_vas, timeline)
         };
@@ -650,9 +687,19 @@ impl LiveSparseBridge {
     ) {
         let mut g = self.inner.lock();
         g.preparing_timelines.remove(&bridge_timeline);
+        let pins_staging_ring = g.preparing_ring_timelines.remove(&bridge_timeline);
         g.pending_zero_by_timeline.remove(&bridge_timeline);
-        g.in_flight_timelines
-            .push_back((bridge_timeline, role, dispatched_ticket));
+        for entry in &mut g.overflow_staging {
+            if entry.timeline == bridge_timeline && entry.ticket.is_none() {
+                entry.ticket = Some((role, Arc::clone(&dispatched_ticket)));
+            }
+        }
+        g.in_flight_timelines.push_back((
+            bridge_timeline,
+            role,
+            dispatched_ticket,
+            pins_staging_ring,
+        ));
     }
 
     /// Cleans up planned readbacks & transient overflow staging buffers for a `bridge_timeline`
@@ -664,16 +711,17 @@ impl LiveSparseBridge {
         }
         let mut g = self.inner.lock();
         g.preparing_timelines.remove(&bridge_timeline);
+        g.preparing_ring_timelines.remove(&bridge_timeline);
         if let Some((frames, filtered_vas)) = g.pending_zero_by_timeline.remove(&bridge_timeline) {
             g.pool.restore_pending_zeros(frames, filtered_vas);
         }
         g.writeback.abort_timeline(bridge_timeline);
         let mut keep = VecDeque::with_capacity(g.overflow_staging.len());
-        while let Some((tl, buf)) = g.overflow_staging.pop_front() {
-            if tl == bridge_timeline {
-                buf.destroy(&self.device);
+        while let Some(entry) = g.overflow_staging.pop_front() {
+            if entry.timeline == bridge_timeline {
+                entry.buffer.destroy(&self.device);
             } else {
-                keep.push_back((tl, buf));
+                keep.push_back(entry);
             }
         }
         g.overflow_staging = keep;
@@ -731,7 +779,7 @@ impl LiveSparseBridge {
 
     fn reclaim_completed_locked(&self, g: &mut SparseBridgeInner) {
         // Drain ALL completed submissions (handles cross-queue & out-of-order completion cleanly).
-        g.in_flight_timelines.retain(|&(_, role, ref cell)| {
+        g.in_flight_timelines.retain(|&(_, role, ref cell, _)| {
             let val = cell.load(Ordering::Acquire);
             if val == 0 {
                 return true;
@@ -742,20 +790,59 @@ impl LiveSparseBridge {
                 .unwrap_or(false)
         });
 
-        // Single contiguous safe watermark strictly `<` preparing, in-flight, and pending writebacks.
+        // Single contiguous safe watermark strictly `<` ring-using preparing/in-flight submissions
+        // and pending writebacks. Zero-ring parked gates (e.g. AsyncCompute waiting on Direct's
+        // WriteValue64) never freeze StagingRing reclamation!
         let min_active = g
-            .preparing_timelines
+            .preparing_ring_timelines
             .iter()
             .copied()
-            .chain(g.in_flight_timelines.iter().map(|&(tl, _, _)| tl))
+            .chain(
+                g.in_flight_timelines
+                    .iter()
+                    .filter(|e| e.3)
+                    .map(|&(tl, _, _, _)| tl),
+            )
             .chain(g.writeback.min_pending_timeline())
             .min();
         let safe_tl = min_active.unwrap_or(g.next_bridge_timeline).saturating_sub(1);
+        // Separate conservative watermark over ALL preparing & in-flight timelines (regardless of
+        // `pins_staging_ring`) for standalone `ticket: None` overflow buffers so non-ring GPU work
+        // can never have its descriptor-sync overflow buffer reclaimed prematurely.
+        let min_all_active = g
+            .preparing_timelines
+            .iter()
+            .copied()
+            .chain(g.in_flight_timelines.iter().map(|&(tl, _, _, _)| tl))
+            .chain(g.writeback.min_pending_timeline())
+            .min();
+        let safe_untracked_tl = min_all_active
+            .unwrap_or(g.next_bridge_timeline)
+            .saturating_sub(1);
 
-        // Destroy ALL overflow staging buffers whose timeline `<= safe_tl` (order-independent).
+        // Destroy each overflow staging buffer immediately when its own GPU ticket retires
+        // (out-of-order across queues), or via `safe_untracked_tl` for standalone descriptor-sync buffers.
         let mut keep = VecDeque::with_capacity(g.overflow_staging.len());
-        while let Some((tl, buf)) = g.overflow_staging.pop_front() {
-            if tl <= safe_tl { buf.destroy(&self.device); } else { keep.push_back((tl, buf)); }
+        while let Some(entry) = g.overflow_staging.pop_front() {
+            let retired = match &entry.ticket {
+                Some((role, cell)) => {
+                    let val = cell.load(Ordering::Acquire);
+                    val > 0
+                        && self
+                            .scheduler
+                            .wait_ticket(QueueTicket::new(*role, val), Duration::ZERO)
+                            .unwrap_or(false)
+                }
+                None => {
+                    !g.preparing_timelines.contains(&entry.timeline)
+                        && entry.timeline <= safe_untracked_tl
+                }
+            };
+            if retired {
+                entry.buffer.destroy(&self.device);
+            } else {
+                keep.push_back(entry);
+            }
         }
         g.overflow_staging = keep;
 
@@ -779,12 +866,13 @@ impl LiveSparseBridge {
         }
         let _ = self.device.wait_idle();
         let mut g = self.inner.lock();
-        while let Some((_, buf)) = g.overflow_staging.pop_front() {
-            buf.destroy(&self.device);
+        while let Some(entry) = g.overflow_staging.pop_front() {
+            entry.buffer.destroy(&self.device);
         }
         g.arena.destroy(&self.device);
         g.pool.destroy();
         g.preparing_timelines.clear();
+        g.preparing_ring_timelines.clear();
         g.pending_zero_by_timeline.clear();
         g.in_flight_timelines.clear();
         self.bound_pages.write().clear();

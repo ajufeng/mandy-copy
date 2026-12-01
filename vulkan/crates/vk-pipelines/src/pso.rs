@@ -15,8 +15,9 @@ use vk_spv_ir::{
 use crate::provider::hash_spirv_words;
 
 pub use crate::blob_a_state::{
-    BlobAPsoState, color_write_mask_from_nibble, decode_blob_b_to_vk, dxgi_format_component_type,
-    dxgi_format_to_vk, is_integer_vk_format,
+    BlobAPsoState, color_write_mask_from_nibble, compute_mrt_int_masks, decode_blob_b_to_vk,
+    dxgi_format_component_type, dxgi_format_to_vk, is_integer_vk_format, is_sint_vk_format,
+    is_uint_vk_format,
 };
 pub use crate::handles::{CompiledPipeline, OwnedShaderModule};
 pub use crate::pso_build::{

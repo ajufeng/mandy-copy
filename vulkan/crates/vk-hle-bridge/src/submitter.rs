@@ -20,8 +20,8 @@ use vk_replay::{
     VulkanSubAllocator,
 };
 use vk_scheduler::{
-    ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, SchedulerHandle, SubmissionReceipt, SubmitWork, WaitSet,
-    extract_segment_writes, queue_role_index,
+    ALL_QUEUE_ROLES, LogicalQueueId, QUEUE_ROLE_COUNT, SchedulerHandle, SubmissionReceipt,
+    SubmitWork, WaitSet, extract_segment_writes, queue_role_index,
 };
 use vk_textures::TextureRegistry;
 
@@ -467,11 +467,13 @@ impl LiveVulkanSubmitter {
     }
 
     /// Replays segment `seg_idx` of `list` into a primary `VkCommandBuffer` on `role` and
-    /// enqueues it **non-blockingly** onto `vk-scheduler` (never blocking on `receipt.wait()` so
-    /// multi-segment `WaitValue` chains cannot self-deadlock).
-    pub fn enqueue_recorded_segment(
+    /// Replays segment `seg_idx` of `list` into a primary `VkCommandBuffer` on `role` and
+    /// enqueues it **non-blockingly** onto `vk-scheduler` on `(role, logical_queue_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_recorded_segment_inner(
         &self,
         role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         list: Arc<RecordedCommandList>,
         seg_idx: usize,
         extra_waits: WaitSet,
@@ -483,6 +485,8 @@ impl LiveVulkanSubmitter {
                 "LiveVulkanSubmitter shut down".into(),
             ));
         }
+        let activity = self.scheduler.begin_submission_activity();
+        let t0 = std::time::Instant::now();
         let seg = list.segments().get(seg_idx).ok_or_else(|| {
             BridgeError::InvalidArgument(format!("segment index {seg_idx} out of bounds"))
         })?;
@@ -491,7 +495,9 @@ impl LiveVulkanSubmitter {
         if let Some(hook) = self.pipeline_hook.read().as_ref().and_then(Weak::upgrade) {
             hook.materialize_for_segment(&list, seg);
         }
+        let t1 = std::time::Instant::now();
         let resolved_psos = self.submit_gate.await_segment_pipelines(&list, seg)?;
+        let t2 = std::time::Instant::now();
         if !resolved_psos.is_empty() {
             {
                 let mut owned = self.owned_pipelines.write();
@@ -519,10 +525,12 @@ impl LiveVulkanSubmitter {
         //     any pool or resource locks. Arm RAII abort guard so any error before `scheduler.submit`
         //     cleans up planned readbacks / overflow staging buffers cleanly.
         let sparse_sync = self.prepare_sparse_sync(snapshot)?;
+        let t3 = std::time::Instant::now();
         let bridge_timeline = sparse_sync.as_ref().map_or(0, |s| s.bridge_timeline);
         let abort_guard = crate::submitter_sparse::SparseAbortGuard::arm(self, bridge_timeline);
         let cpu_tex_uploads =
             self.prepare_cpu_texture_uploads(role, &list, seg, sparse_sync.as_ref());
+        let t4 = std::time::Instant::now();
         // 1.6 Plan post-segment GPU-to-CPU `ReadbackRing` copies strictly OUTSIDE `qpool`.
         let dispatched_ticket = Arc::new(AtomicU64::new(0));
         let planned_readbacks = self.plan_sparse_post_readbacks(
@@ -638,6 +646,7 @@ impl LiveVulkanSubmitter {
         work.entry_gate = seg.entry_wait.map(Into::into);
         work.writes = extract_segment_writes(&list, seg);
         work.recorded_list = Some(Arc::clone(&list));
+        work.logical_queue_id = logical_queue_id;
         work.on_dispatched = Some(Box::new(move |ticket, _, _| {
             latest_all[role_idx].fetch_max(ticket.value, Ordering::Release);
             ticket_cell.store(ticket.value, Ordering::Release);
@@ -655,6 +664,11 @@ impl LiveVulkanSubmitter {
                 }
             }
         }
+
+        // Host-side PSO compilation and command recording are complete; release the submission
+        // activity guard strictly BEFORE potentially credit-blocking `scheduler.submit()` so
+        // `GateEngine` never misclassifies a blocked submitter as actively compiling.
+        drop(activity);
 
         // SAFETY: `cmd` is executable on `role`'s family; `cmd`, `scratch_batch`, and `list` are
         // already retained in `qpool.in_flight` until `dispatched_ticket` retires on GPU. No
@@ -676,38 +690,23 @@ impl LiveVulkanSubmitter {
         }
 
         self.total_replayed_segments.fetch_add(1, Ordering::Relaxed);
-        Ok((receipt, replay_stats))
-    }
-
-    /// Replays and enqueues every segment of `list` non-blockingly on `role` (returns one
-    /// [`SubmissionReceipt`] per segment without blocking on `receipt.wait()`).
-    pub fn enqueue_recorded_list(
-        &self,
-        role: QueueRole,
-        list: Arc<RecordedCommandList>,
-        extra_waits: WaitSet,
-        touched_frames: &[PhysFrameId],
-        mut snapshot: Option<SubmissionSnapshot>,
-    ) -> Result<Vec<SubmissionReceipt>, BridgeError> {
-        let seg_count = list.segments().len();
-        let mut receipts = Vec::with_capacity(seg_count);
-        for seg_idx in 0..seg_count {
-            let waits = if seg_idx == 0 {
-                extra_waits.clone()
-            } else {
-                WaitSet::new()
-            };
-            let (receipt, _) = self.enqueue_recorded_segment(
-                role,
-                Arc::clone(&list),
-                seg_idx,
-                waits,
-                touched_frames,
-                snapshot.take(),
-            )?;
-            receipts.push(receipt);
+        let total_ms = t0.elapsed().as_millis();
+        if total_ms >= 50 {
+            tracing::debug!(
+                ?role,
+                lane = logical_queue_id.0,
+                total_ms,
+                mat_ms = t1.duration_since(t0).as_millis(),
+                pso_ms = t2.duration_since(t1).as_millis(),
+                sparse_ms = t3.duration_since(t2).as_millis(),
+                tex_ms = t4.duration_since(t3).as_millis(),
+                rec_sub_ms = t4.elapsed().as_millis(),
+                resolved_psos = resolved_psos.len(),
+                cmds = seg.command_end.saturating_sub(seg.command_start),
+                "slow LiveVulkanSubmitter segment"
+            );
         }
-        Ok(receipts)
+        Ok((receipt, replay_stats))
     }
 
     /// Reclaims all retired command buffers, `ScratchBatch`es, and deferred-dropped resources

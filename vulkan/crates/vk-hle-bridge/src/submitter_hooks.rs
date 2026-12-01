@@ -520,15 +520,32 @@ impl CommandReplayHook for LiveVulkanSubmitter {
         list: Arc<RecordedCommandList>,
         snapshot: Option<SubmissionSnapshot>,
     ) -> Result<Vec<SubmissionReceipt>, SchedulerError> {
-        self.enqueue_recorded_list(role, list, WaitSet::new(), &[], snapshot)
-            .map_err(|err| {
-                tracing::warn!(?role, error = %err, "LiveVulkanSubmitter::submit_recorded_list failed");
-                match err {
-                    BridgeError::Scheduler(s) => s,
-                    BridgeError::DeviceLost(msg) => SchedulerError::device_lost(msg, None),
-                    other => SchedulerError::InvalidArgument(other.to_string()),
-                }
-            })
+        self.submit_recorded_list_on_lane(role, vk_scheduler::LogicalQueueId::DEFAULT, list, snapshot)
+    }
+
+    fn submit_recorded_list_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: vk_scheduler::LogicalQueueId,
+        list: Arc<RecordedCommandList>,
+        snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<Vec<SubmissionReceipt>, SchedulerError> {
+        self.enqueue_recorded_list_on_lane(
+            role,
+            logical_queue_id,
+            list,
+            WaitSet::new(),
+            &[],
+            snapshot,
+        )
+        .map_err(|err| {
+            tracing::warn!(?role, ?logical_queue_id, error = %err, "LiveVulkanSubmitter::submit_recorded_list failed");
+            match err {
+                BridgeError::Scheduler(s) => s,
+                BridgeError::DeviceLost(msg) => SchedulerError::device_lost(msg, None),
+                other => SchedulerError::InvalidArgument(other.to_string()),
+            }
+        })
     }
 
     fn query_clock_calibration(&self) -> Option<(u64, u64)> {

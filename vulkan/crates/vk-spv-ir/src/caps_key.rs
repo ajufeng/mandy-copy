@@ -51,6 +51,10 @@ pub struct SpecializationKey {
     /// `true` for PS HDR clamp (continuous threshold lives in `SpecId` 3).
     pub hdr_clamp_enabled: bool,
     pub nan_scrub: bool,
+    /// Bitmask of Fragment MRT slots (`0..8`) bound to unsigned-integer (`*_UINT`) attachments.
+    pub uint_mrt_mask: u8,
+    /// Bitmask of Fragment MRT slots (`0..8`) bound to signed-integer (`*_SINT`) attachments.
+    pub sint_mrt_mask: u8,
 }
 
 impl SpecializationKey {
@@ -168,6 +172,12 @@ impl SpecializationKey {
                 "lower_addr64 == false (64-bit addresses) requires caps.shader_int64".to_string(),
             ));
         }
+        if (self.uint_mrt_mask & self.sint_mrt_mask) != 0 {
+            return Err(TargetCapsError::IncompatibleSpecialization(format!(
+                "uint_mrt_mask ({:#04x}) and sint_mrt_mask ({:#04x}) must be disjoint",
+                self.uint_mrt_mask, self.sint_mrt_mask
+            )));
+        }
         Ok(())
     }
 
@@ -216,6 +226,8 @@ impl SpecializationKey {
             depth24_export,
             hdr_clamp_enabled,
             nan_scrub,
+            uint_mrt_mask,
+            sint_mrt_mask,
         } = *self;
 
         let mut buf = Vec::with_capacity(96);
@@ -273,6 +285,8 @@ impl SpecializationKey {
         buf.push(depth24_export as u8);
         buf.push(u8::from(hdr_clamp_enabled));
         buf.push(u8::from(nan_scrub));
+        buf.push(uint_mrt_mask);
+        buf.push(sint_mrt_mask);
         SpecKeyDigest(blake3_hash(&buf))
     }
 }

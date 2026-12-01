@@ -64,6 +64,11 @@ pub struct PreparedUploadBatch {
     /// Transient non-sparse staging buffers allocated when `StagingRing` wrap/overflow would
     /// otherwise collide with still-in-flight GPU staging bytes or earlier copies in this batch.
     pub overflow_buffers: Vec<LiveRingBuffer>,
+    /// Next 16-byte-aligned write offset inside `overflow_buffers.last()` so burst overflow
+    /// slices coalesce into a single `VkBuffer`/`VkDeviceMemory` instead of 1 alloc per slice.
+    pub overflow_write_head: u64,
+    /// `true` iff at least one copy in this batch wrote into the persistent `StagingRing`.
+    pub uses_staging_ring: bool,
     pub touched_frames: Vec<PhysFrameId>,
     pub direct_bytes: u64,
     pub staged_bytes: u64,
@@ -166,6 +171,7 @@ pub(crate) fn stage_slice_safe(
     if !overflow_active {
         let staging = pool.ensure_staging_ring()?;
         staging.write(device, chunk.staging_offset, slice)?;
+        batch.uses_staging_ring = true;
         batch.staged_copies.push(PreparedStagedCopy {
             src_buffer: staging.buffer,
             staging_offset: chunk.staging_offset,
@@ -175,26 +181,47 @@ pub(crate) fn stage_slice_safe(
         });
     } else {
         // Ring free headroom exhausted (burst > 128 MiB or earlier GPU submits still in flight):
-        // keep routing ALL subsequent chunks into transient staging buffers until every pre-wrap
-        // GPU submission has retired (`safe_tl >= staging_overflow_until_timeline`).
+        // coalesce all overflow slices in this batch into 2 MiB+ transient staging buffers so a
+        // burst never allocates 1 `VkDeviceMemory` per 256 B slice.
         pool.staging_overflow_until_timeline =
             pool.staging_overflow_until_timeline.max(bridge_timeline);
-        let overflow = LiveRingBuffer::new(
-            device,
-            (slice.len() as u64).max(16),
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
-        overflow.write(device, 0, slice)?;
+        const OVERFLOW_CHUNK_MIN_BYTES: u64 = 2 * 1024 * 1024;
+        let slice_len = slice.len() as u64;
+        let aligned_off = (batch.overflow_write_head + 15) & !15;
+        let can_reuse = batch
+            .overflow_buffers
+            .last()
+            .is_some_and(|b| aligned_off.saturating_add(slice_len) <= b.size);
+        let (src_buffer, staging_offset) = if can_reuse {
+            let buf = batch
+                .overflow_buffers
+                .last()
+                .expect("checked overflow buffer present");
+            buf.write(device, aligned_off, slice)?;
+            batch.overflow_write_head = aligned_off + slice_len;
+            (buf.buffer, aligned_off)
+        } else {
+            let alloc_bytes = slice_len.max(OVERFLOW_CHUNK_MIN_BYTES);
+            let overflow = LiveRingBuffer::new(
+                device,
+                alloc_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )?;
+            overflow.write(device, 0, slice)?;
+            let buf_raw = overflow.buffer;
+            batch.overflow_buffers.push(overflow);
+            batch.overflow_write_head = slice_len;
+            (buf_raw, 0)
+        };
         batch.staged_copies.push(PreparedStagedCopy {
-            src_buffer: overflow.buffer,
-            staging_offset: 0,
+            src_buffer,
+            staging_offset,
             dst_buffer,
             dst_offset,
-            size: slice.len() as u64,
+            size: slice_len,
         });
-        batch.overflow_buffers.push(overflow);
     }
     batch.staged_bytes += slice.len() as u64;
     Ok(())
@@ -698,7 +725,7 @@ mod tests {
 
         // 3. Very next chunk reports `requires_recycle_submit = false` (StagingRing reset internally),
         //    but overflow is STILL active (`2 > last_reclaimed_timeline == 0`), so it MUST ALSO
-        //    route to a dedicated overflow buffer and NEVER touch `ring_buf`!
+        //    route to the overflow buffer (coalesced at offset 64) and NEVER touch `ring_buf`!
         let c2 = StagingChunk {
             src_offset: 0,
             staging_offset: 64,
@@ -708,7 +735,9 @@ mod tests {
         stage_slice_safe(&dev, &mut pool, c2, &[0x33u8; 64], vk::Buffer::null(), 128, 2, &mut batch)
             .expect("c2");
         assert_ne!(batch.staged_copies[2].src_buffer, ring_buf);
-        assert_eq!(batch.overflow_buffers.len(), 2);
+        assert_eq!(batch.overflow_buffers.len(), 1);
+        assert_eq!(batch.staged_copies[2].src_buffer, batch.overflow_buffers[0].buffer);
+        assert_eq!(batch.staged_copies[2].staging_offset, 64);
 
         // 4. Once timeline 2 retires and overflow clears, persistent StagingRing resumes cleanly.
         pool.last_reclaimed_timeline = 2;
@@ -722,7 +751,7 @@ mod tests {
         stage_slice_safe(&dev, &mut pool, c3, &[0x44u8; 64], vk::Buffer::null(), 192, 3, &mut batch)
             .expect("c3");
         assert_eq!(batch.staged_copies[3].src_buffer, ring_buf);
-        assert_eq!(batch.overflow_buffers.len(), 2);
+        assert_eq!(batch.overflow_buffers.len(), 1);
 
         for buf in batch.overflow_buffers.drain(..) {
             buf.destroy(&dev);

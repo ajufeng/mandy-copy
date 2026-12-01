@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ash::vk;
 use crossbeam_channel::RecvTimeoutError;
@@ -16,6 +17,7 @@ use vk_backend::{QueueHandle, VulkanDevice};
 
 use crate::composer::record_blit_present_target;
 use crate::error::{PresentError, VkResultExt};
+use crate::fps::FpsTracker;
 use crate::mailbox::{
     COMPOSE_SLOT_COUNT, ComposeRing, DrainRecoveryReason, PoppedPresentSlot, submit_on_queue,
 };
@@ -74,6 +76,7 @@ impl PresentWorker {
                         frames_processed: 0,
                         drain_recoveries: 0,
                         focus_transitions: 0,
+                        fps_tracker: FpsTracker::default(),
                     };
                     runner.run(&rx);
                 }));
@@ -147,6 +150,7 @@ struct WorkerRunner<C: Clock + 'static> {
     frames_processed: u64,
     drain_recoveries: u64,
     focus_transitions: u64,
+    fps_tracker: FpsTracker,
 }
 
 impl<C: Clock + 'static> WorkerRunner<C> {
@@ -577,6 +581,20 @@ impl<C: Clock + 'static> WorkerRunner<C> {
                     self.pacer.commit_present_token(slot.meta.frame_token, sync);
                 } else {
                     self.pacer.note_untokened_present();
+                }
+
+                let fps_upd = self.fps_tracker.record_frame(Instant::now());
+                if let Some(snap) = fps_upd.window_snapshot {
+                    self.shared.publish_fps(snap);
+                    if fps_upd.should_log {
+                        tracing::info!(
+                            fps = format_args!("{:.1}", snap.fps),
+                            avg_frame_ms = format_args!("{:.1}", snap.avg_frame_ms),
+                            sample_frames = snap.sample_frames,
+                            total_frames = snap.total_frames,
+                            "present FPS"
+                        );
+                    }
                 }
 
                 // 7. If capture readback is active, wait for `present_val` and deliver pixels.

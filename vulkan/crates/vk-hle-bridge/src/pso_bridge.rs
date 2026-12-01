@@ -2,18 +2,18 @@
 //! (`Create*PipelineState*`, `Deserialize*PipelineStateX`) -> `OfflineSpirvProvider` /
 //! `OnlineRustSpirvProvider` -> [`vk_pipelines::PipelineLibrary`] -> [`crate::LiveVulkanSubmitter`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use ash::vk;
-use parking_lot::{Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use parking_lot::{Condvar, Mutex, RwLock};
+use rustc_hash::{FxHashMap, FxHashSet};
 use vk_cmd_ir::{PipelineId, RecordedCommandList, Segment};
 use vk_d3d12x::{GuestComputePsoRequest, GuestGraphicsPsoRequest, PipelineCreationHook};
 use vk_pipelines::{
     ColorBlendAttachment, CompilePriority, ComputePsoDesc, DerivedPsoOverride, GraphicsPsoDesc,
     LookupResult, OfflineSpirvProvider, OnlineRustSpirvProvider, PipelineLibrary, PsoSideEffects,
-    ShaderProvider, ShaderRequest, ShaderStageInput, ShaderStageKind,
+    ShaderProvider, ShaderRequest, ShaderStageInput, ShaderStageKind, compute_mrt_int_masks,
 };
 use vk_rdna_decode::{
     ProgramHeader, ShaderStage as DecodeStage, WaveSize as DecodeWaveSize, decode_blob_b,
@@ -45,6 +45,55 @@ enum DeferredPso {
     },
 }
 
+enum DeferredSlot {
+    Pending(DeferredPso),
+    InFlight,
+}
+
+enum DirectMaterializeJob {
+    Compute(PipelineId, GuestComputePsoRequest),
+    Graphics(PipelineId, Box<GuestGraphicsPsoRequest>),
+}
+
+/// RAII guard guaranteeing a claimed [`DeferredSlot::InFlight`] entry is always removed and
+/// waiters on `deferred_done` are always notified even if compilation panics.
+struct DeferredInFlightGuard<'a> {
+    hook: &'a BridgePipelineHook,
+    id: PipelineId,
+}
+
+impl Drop for DeferredInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.hook.finish_deferred(self.id);
+    }
+}
+
+/// Outer RAII backstop ensuring every `InFlight` ID claimed by `materialize_for_segment` is
+/// cleaned up and waiters notified even if a helper thread panics before unstarted slots run.
+struct DeferredBatchGuard<'a> {
+    hook: &'a BridgePipelineHook,
+    ids: Vec<PipelineId>,
+}
+
+impl Drop for DeferredBatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut map = self.hook.deferred_state.lock();
+        let mut removed = false;
+        for id in &self.ids {
+            if map.remove(id).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.hook.deferred_count.store(map.len(), Ordering::Release);
+            self.hook.deferred_done.notify_all();
+        }
+    }
+}
+
 /// Live [`PipelineCreationHook`] implementation bridging `DeviceX` PSO creation into
 /// `PipelineLibrary` + `PipelineSubmitGate` + `LiveVulkanSubmitter`.
 pub struct BridgePipelineHook {
@@ -55,14 +104,14 @@ pub struct BridgePipelineHook {
     submitter: Weak<LiveVulkanSubmitter>,
     default_wave_probe: vk_shader_compiler::ShaderManifest,
     native_probe_cache: RwLock<FxHashMap<[u8; 32], (DecodeWaveSize, bool)>>,
-    /// Serializes deferred PSO materialization and derived-PSO patching so no concurrent queue
-    /// can observe a TOCTOU gap between removing `id` from `deferred_psos` and registering it in
-    /// `submitter` / `submit_gate`.
-    materialize_lock: Mutex<()>,
-    /// Deferred slot-57/67 pipeline-library PSOs. Entries stay present (with `None` payload while
-    /// actively compiling under `materialize_lock`) until registration finishes so fast-path
-    /// `contains_key` checks never return early while compilation is still in flight.
-    deferred_psos: RwLock<FxHashMap<PipelineId, Option<DeferredPso>>>,
+    cached_format_support: OnceLock<FormatSupport>,
+    /// Deferred slot-57/67 pipeline-library PSOs (`Pending` or currently `InFlight` on a
+    /// materialization worker). Removing an entry after registration and notifying
+    /// `deferred_done` guarantees zero TOCTOU gaps while letting independent PSOs translate in
+    /// parallel across host CPU cores.
+    deferred_state: Mutex<FxHashMap<PipelineId, DeferredSlot>>,
+    deferred_done: Condvar,
+    deferred_count: AtomicUsize,
     /// Retained graphics PSO descriptors keyed by `PipelineId` so `CreateDerivedPipelineState`
     /// (slot 55) clones and patches base state rather than silently aliasing.
     compiled_graphics_descs: RwLock<FxHashMap<PipelineId, CompiledGraphicsMeta>>,
@@ -87,51 +136,227 @@ impl BridgePipelineHook {
             submitter,
             default_wave_probe,
             native_probe_cache: RwLock::new(FxHashMap::default()),
-            materialize_lock: Mutex::new(()),
-            deferred_psos: RwLock::new(FxHashMap::default()),
+            cached_format_support: OnceLock::new(),
+            deferred_state: Mutex::new(FxHashMap::default()),
+            deferred_done: Condvar::new(),
+            deferred_count: AtomicUsize::new(0),
             compiled_graphics_descs: RwLock::new(FxHashMap::default()),
             compiled_psos: AtomicU64::new(0),
             enqueued_psos: AtomicU64::new(0),
         }
     }
 
-    /// Materializes any deferred Xbox pipeline-library PSOs referenced by `segment` before
-    /// `PipelineSubmitGate::await_segment_pipelines` runs.
-    pub(crate) fn materialize_for_segment(&self, list: &RecordedCommandList, segment: &Segment) {
-        let required = PipelineSubmitGate::extract_segment_pipelines(list, segment);
-        for id in required {
-            if !self.deferred_psos.read().contains_key(&id) {
-                continue;
+    #[allow(clippy::too_many_arguments)]
+    fn claim_deferred_locked(
+        map: &mut FxHashMap<PipelineId, DeferredSlot>,
+        id: PipelineId,
+        depth: u8,
+        visiting: &mut FxHashSet<PipelineId>,
+        direct_jobs: &mut Vec<DirectMaterializeJob>,
+        derived_jobs: &mut Vec<(PipelineId, PipelineId, Vec<DerivedPsoOverride>)>,
+        await_ids: &mut Vec<PipelineId>,
+        removed_pending: &mut bool,
+    ) {
+        if !visiting.insert(id) {
+            // Break cyclic derived PSO references cleanly without self-awaiting.
+            return;
+        }
+        if depth > 8 {
+            // Only remove unowned `Pending` slots; never remove another thread's `InFlight` slot.
+            if matches!(map.get(&id), Some(DeferredSlot::Pending(_))) {
+                map.remove(&id);
+                *removed_pending = true;
             }
-            let _guard = self.materialize_lock.lock();
-            self.materialize_pipeline_locked(id, 0);
+            visiting.remove(&id);
+            return;
+        }
+        match map.get_mut(&id) {
+            None => {}
+            Some(DeferredSlot::InFlight) => {
+                await_ids.push(id);
+            }
+            Some(slot @ DeferredSlot::Pending(_)) => {
+                let DeferredSlot::Pending(entry) =
+                    std::mem::replace(slot, DeferredSlot::InFlight)
+                else {
+                    unreachable!("matched Pending");
+                };
+                match entry {
+                    DeferredPso::Compute(req) => {
+                        direct_jobs.push(DirectMaterializeJob::Compute(id, req));
+                    }
+                    DeferredPso::Graphics(req) => {
+                        direct_jobs.push(DirectMaterializeJob::Graphics(id, req));
+                    }
+                    DeferredPso::Derived { base_id, overrides } => {
+                        Self::claim_deferred_locked(
+                            map,
+                            base_id,
+                            depth + 1,
+                            visiting,
+                            direct_jobs,
+                            derived_jobs,
+                            await_ids,
+                            removed_pending,
+                        );
+                        derived_jobs.push((id, base_id, overrides));
+                    }
+                }
+            }
+        }
+        visiting.remove(&id);
+    }
+
+    fn finish_deferred(&self, id: PipelineId) {
+        let mut map = self.deferred_state.lock();
+        if map.remove(&id).is_some() {
+            self.deferred_count.store(map.len(), Ordering::Release);
+        }
+        self.deferred_done.notify_all();
+    }
+
+    fn run_direct_job(&self, job: DirectMaterializeJob) {
+        match job {
+            DirectMaterializeJob::Compute(id, req) => {
+                let _guard = DeferredInFlightGuard { hook: self, id };
+                self.compile_compute_pso(req);
+            }
+            DirectMaterializeJob::Graphics(id, req) => {
+                let _guard = DeferredInFlightGuard { hook: self, id };
+                self.compile_graphics_pso(*req);
+            }
         }
     }
 
-    fn materialize_pipeline_locked(&self, id: PipelineId, depth: u8) {
-        if depth > 8 {
-            self.deferred_psos.write().remove(&id);
+    /// Materializes any deferred Xbox pipeline-library PSOs referenced by `segment` before
+    /// `PipelineSubmitGate::await_segment_pipelines` runs.
+    ///
+    /// Translates independent compute/graphics PSOs in parallel across host CPU cores so large
+    /// first-time shader bursts (e.g. 200+ 3D-pass shaders) never serialize on one thread.
+    pub(crate) fn materialize_for_segment(&self, list: &RecordedCommandList, segment: &Segment) {
+        if self.deferred_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        // Take payload while keeping `id` in `deferred_psos` until registration completes so any
-        // concurrent queue seeing `contains_key(&id) == true` serializes on `materialize_lock`.
-        let entry = self
-            .deferred_psos
-            .write()
-            .get_mut(&id)
-            .and_then(Option::take);
-        let Some(entry) = entry else {
+        let required = PipelineSubmitGate::extract_segment_pipelines(list, segment);
+        if required.is_empty() {
             return;
-        };
-        match entry {
-            DeferredPso::Compute(req) => self.compile_compute_pso(req),
-            DeferredPso::Graphics(req) => self.compile_graphics_pso(*req),
-            DeferredPso::Derived { base_id, overrides } => {
-                self.materialize_pipeline_locked(base_id, depth + 1);
-                self.compile_derived_from_base(base_id, id, &overrides);
+        }
+
+        let mut direct_jobs = Vec::new();
+        let mut derived_jobs = Vec::new();
+        let mut await_ids = Vec::new();
+        {
+            let mut map = self.deferred_state.lock();
+            let mut visiting = FxHashSet::default();
+            let mut removed_pending = false;
+            for id in required {
+                Self::claim_deferred_locked(
+                    &mut map,
+                    id,
+                    0,
+                    &mut visiting,
+                    &mut direct_jobs,
+                    &mut derived_jobs,
+                    &mut await_ids,
+                    &mut removed_pending,
+                );
+            }
+            self.deferred_count.store(map.len(), Ordering::Release);
+            if removed_pending {
+                self.deferred_done.notify_all();
             }
         }
-        self.deferred_psos.write().remove(&id);
+
+        // Track every ID owned by this invocation so cyclic/duplicate references never self-wait.
+        let mut owned_derived_ids: FxHashSet<PipelineId> =
+            derived_jobs.iter().map(|&(id, _, _)| id).collect();
+        let mut owned_all_ids: FxHashSet<PipelineId> = owned_derived_ids.clone();
+        for job in &direct_jobs {
+            match job {
+                DirectMaterializeJob::Compute(id, _) | DirectMaterializeJob::Graphics(id, _) => {
+                    owned_all_ids.insert(*id);
+                }
+            }
+        }
+        await_ids.retain(|id| !owned_all_ids.contains(id));
+        let mut batch_cleanup = DeferredBatchGuard {
+            hook: self,
+            ids: owned_all_ids.iter().copied().collect(),
+        };
+
+        if direct_jobs.len() == 1 {
+            if let Some(job) = direct_jobs.pop() {
+                self.run_direct_job(job);
+            }
+        } else if direct_jobs.len() > 1 {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .clamp(2, 16);
+            let total_participants = direct_jobs.len().min(max_workers);
+            let helper_threads = total_participants.saturating_sub(1);
+            let job_slots: Vec<Mutex<Option<DirectMaterializeJob>>> =
+                direct_jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+            let next_idx = AtomicUsize::new(0);
+
+            std::thread::scope(|scope| {
+                for _ in 0..helper_threads {
+                    let jobs_ref = &job_slots;
+                    let idx_ref = &next_idx;
+                    let _ = std::thread::Builder::new()
+                        .name("leonida-pso-mat".to_owned())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let i = idx_ref.fetch_add(1, Ordering::AcqRel);
+                                let Some(slot) = jobs_ref.get(i) else {
+                                    break;
+                                };
+                                if let Some(job) = slot.lock().take() {
+                                    self.run_direct_job(job);
+                                }
+                            }
+                        });
+                }
+                // Caller participates too (guarantees progress even if thread spawn fails).
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::AcqRel);
+                    let Some(slot) = job_slots.get(i) else {
+                        break;
+                    };
+                    if let Some(job) = slot.lock().take() {
+                        self.run_direct_job(job);
+                    }
+                }
+            });
+        }
+
+        // Guard every remaining derived ID so unwinding mid-loop never leaks `InFlight` markers.
+        let mut derived_guards: Vec<DeferredInFlightGuard<'_>> = derived_jobs
+            .iter()
+            .map(|&(id, _, _)| DeferredInFlightGuard { hook: self, id })
+            .collect();
+        for ((derived_id, base_id, overrides), guard) in
+            derived_jobs.into_iter().zip(derived_guards.drain(..))
+        {
+            if !owned_derived_ids.contains(&base_id) {
+                let mut map = self.deferred_state.lock();
+                while map.contains_key(&base_id) {
+                    self.deferred_done.wait(&mut map);
+                }
+            }
+            self.compile_derived_from_base(base_id, derived_id, &overrides);
+            drop(guard);
+            owned_derived_ids.remove(&derived_id);
+        }
+        batch_cleanup.ids.clear();
+
+        if !await_ids.is_empty() {
+            let mut map = self.deferred_state.lock();
+            while await_ids.iter().any(|id| map.contains_key(id)) {
+                self.deferred_done.wait(&mut map);
+            }
+        }
     }
 
     fn compile_derived_from_base(
@@ -246,6 +471,7 @@ impl BridgePipelineHook {
         stage: ShaderStageKind,
         header: Option<&ProgramHeader<'_>>,
         pso_id: u64,
+        mrt_int_masks: (u8, u8),
     ) -> Option<(ShaderStageInput, bool)> {
         if bytes.is_empty() {
             return None;
@@ -258,7 +484,11 @@ impl BridgePipelineHook {
         } else {
             self.default_wave_probe.program_wave
         };
-        let spec_key = target_caps.default_specialization_key(stage.into(), wave);
+        let mut spec_key = target_caps.default_specialization_key(stage.into(), wave);
+        if stage == ShaderStageKind::Fragment {
+            spec_key.uint_mrt_mask = mrt_int_masks.0;
+            spec_key.sint_mrt_mask = mrt_int_masks.1;
+        }
 
         // Fast-path: raw little-endian SPIR-V module supplied directly by guest/harness.
         if let Some(input) = decode_raw_spirv_stage(bytes, spec_key.digest()) {
@@ -279,8 +509,29 @@ impl BridgePipelineHook {
         {
             art
         } else {
+            tracing::trace!(
+                pso_id,
+                stage = ?stage,
+                bytes_len = bytes.len(),
+                wave = ?wave,
+                "BridgePipelineHook translating shader blob"
+            );
+            let t_tr = std::time::Instant::now();
             match self.online_provider.resolve_with_header(&req, header) {
-                Ok(art) => art,
+                Ok(art) => {
+                    let tr_ms = t_tr.elapsed().as_millis();
+                    if tr_ms >= 200 {
+                        tracing::debug!(
+                            pso_id,
+                            stage = ?stage,
+                            bytes_len = bytes.len(),
+                            spirv_words = art.spirv.len(),
+                            tr_ms,
+                            "slow RDNA2->SPIR-V shader translation"
+                        );
+                    }
+                    art
+                }
                 Err(err) => {
                     tracing::debug!(
                         pso_id,
@@ -323,6 +574,7 @@ impl BridgePipelineHook {
             ShaderStageKind::Compute,
             parsed_header.as_ref(),
             req.id.0,
+            (0, 0),
         ) else {
             return;
         };
@@ -429,6 +681,7 @@ impl BridgePipelineHook {
                     ShaderStageKind::Vertex,
                     synth_hdr.as_ref(),
                     req.id.0,
+                    (0, 0),
                 ) else {
                     return;
                 };
@@ -444,7 +697,7 @@ impl BridgePipelineHook {
                     return;
                 }
                 let Some((inp, writes)) =
-                    self.resolve_stage_input(ms_bytes, ShaderStageKind::Mesh, None, req.id.0)
+                    self.resolve_stage_input(ms_bytes, ShaderStageKind::Mesh, None, req.id.0, (0, 0))
                 else {
                     return;
                 };
@@ -487,36 +740,18 @@ impl BridgePipelineHook {
             && submitter.device.caps().geometry_shader
             && let Some(gs_bytes) = req.gs.as_deref()
         {
-            match self.resolve_stage_input(gs_bytes, ShaderStageKind::Geometry, None, req.id.0) {
+            match self.resolve_stage_input(
+                gs_bytes,
+                ShaderStageKind::Geometry,
+                None,
+                req.id.0,
+                (0, 0),
+            ) {
                 Some((inp, w)) => (Some(inp), w),
                 None => return,
             }
         } else {
             (None, false)
-        };
-
-        let (ps_input, ps_writes, ps_code_base) = match ps_blob {
-            Some((bytes, ps_va)) => match self.resolve_stage_input(
-                bytes,
-                ShaderStageKind::Fragment,
-                None,
-                req.id.0,
-            ) {
-                Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
-                None => {
-                    tracing::debug!(
-                        pso_id = req.id.0,
-                        "provided fragment shader blob failed to resolve; aborting graphics PSO registration"
-                    );
-                    return;
-                }
-            },
-            None => (None, false, 0),
-        };
-        let code_base = if primary_code_base != 0 {
-            primary_code_base
-        } else {
-            ps_code_base
         };
 
         let is_mesh = ms_input.is_some();
@@ -525,11 +760,7 @@ impl BridgePipelineHook {
             task_shader: ts_input,
             mesh_shader: ms_input,
             geometry_shader: gs_input,
-            fragment_shader: ps_input,
-            side_effects: PsoSideEffects {
-                writes_uav_or_bda: pre_writes || ts_writes || gs_writes || ps_writes,
-                ..PsoSideEffects::default()
-            },
+            fragment_shader: None,
             ..GraphicsPsoDesc::default()
         };
         if let Some(ref bb) = blob_b {
@@ -557,16 +788,51 @@ impl BridgePipelineHook {
         if let Some(ref blob_a) = req.blob_a_state {
             desc.apply_blob_a(blob_a);
         }
+
+        // Propagate PSO integer RTV attachment formats (`*_UINT` / `*_SINT`, e.g. `R32G32_UINT`)
+        // into fragment-shader compilation so raw native PS blobs emit matching integer outputs.
+        let mrt_int_masks = compute_mrt_int_masks(&desc.rendering.color_formats);
+        let (ps_input, ps_writes, ps_code_base) = match ps_blob {
+            Some((bytes, ps_va)) => match self.resolve_stage_input(
+                bytes,
+                ShaderStageKind::Fragment,
+                None,
+                req.id.0,
+                mrt_int_masks,
+            ) {
+                Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
+                None => {
+                    tracing::debug!(
+                        pso_id = req.id.0,
+                        "provided fragment shader blob failed to resolve; aborting graphics PSO registration"
+                    );
+                    return;
+                }
+            },
+            None => (None, false, 0),
+        };
+        let code_base = if primary_code_base != 0 {
+            primary_code_base
+        } else {
+            ps_code_base
+        };
+        desc.fragment_shader = ps_input;
+        desc.side_effects = PsoSideEffects {
+            writes_uav_or_bda: pre_writes || ts_writes || gs_writes || ps_writes,
+            ..PsoSideEffects::default()
+        };
         // Normalize DSV and `A8_UNORM` attachment formats against live device format support so
         // PSOs match the fallback Vulkan format selected by `OwnedGpuImage::from_d3d12_desc`.
-        // SAFETY: `physical_device` belongs to `instance`.
-        let fmt_support = unsafe {
-            FormatSupport::probe(
-                submitter.device.instance().raw(),
-                submitter.device.physical_device(),
-                submitter.device.caps(),
-            )
-        };
+        let fmt_support = *self.cached_format_support.get_or_init(|| {
+            // SAFETY: `physical_device` belongs to `instance`.
+            unsafe {
+                FormatSupport::probe(
+                    submitter.device.instance().raw(),
+                    submitter.device.physical_device(),
+                    submitter.device.caps(),
+                )
+            }
+        });
         if !fmt_support.a8_unorm {
             for cf in &mut desc.rendering.color_formats {
                 if *cf == vk::Format::A8_UNORM_KHR {
@@ -623,9 +889,9 @@ impl PipelineCreationHook for BridgePipelineHook {
     fn on_create_compute_pso(&self, req: GuestComputePsoRequest) {
         if req.cs.is_none() && req.kind6.is_some() {
             // Defer Xbox slot-67 pipeline-library deserializations until first draw/dispatch use.
-            self.deferred_psos
-                .write()
-                .insert(req.id, Some(DeferredPso::Compute(req)));
+            let mut map = self.deferred_state.lock();
+            map.insert(req.id, DeferredSlot::Pending(DeferredPso::Compute(req)));
+            self.deferred_count.store(map.len(), Ordering::Release);
             return;
         }
         self.compile_compute_pso(req);
@@ -638,9 +904,12 @@ impl PipelineCreationHook for BridgePipelineHook {
         {
             // Defer Xbox slot-57 pipeline-library deserializations until first draw use so loading
             // tens of thousands of precompiled library PSOs does not block the guest render thread.
-            self.deferred_psos
-                .write()
-                .insert(req.id, Some(DeferredPso::Graphics(Box::new(req))));
+            let mut map = self.deferred_state.lock();
+            map.insert(
+                req.id,
+                DeferredSlot::Pending(DeferredPso::Graphics(Box::new(req))),
+            );
+            self.deferred_count.store(map.len(), Ordering::Release);
             return;
         }
         self.compile_graphics_pso(req);
@@ -652,17 +921,26 @@ impl PipelineCreationHook for BridgePipelineHook {
         derived_id: PipelineId,
         overrides: &[DerivedPsoOverride],
     ) {
-        if self.deferred_psos.read().contains_key(&base_id) {
-            let _guard = self.materialize_lock.lock();
-            if self.deferred_psos.read().contains_key(&base_id) {
-                self.deferred_psos.write().insert(
-                    derived_id,
-                    Some(DeferredPso::Derived {
-                        base_id,
-                        overrides: overrides.to_vec(),
-                    }),
-                );
-                return;
+        if self.deferred_count.load(Ordering::Acquire) > 0 {
+            let mut map = self.deferred_state.lock();
+            loop {
+                match map.get(&base_id) {
+                    Some(DeferredSlot::Pending(_)) => {
+                        map.insert(
+                            derived_id,
+                            DeferredSlot::Pending(DeferredPso::Derived {
+                                base_id,
+                                overrides: overrides.to_vec(),
+                            }),
+                        );
+                        self.deferred_count.store(map.len(), Ordering::Release);
+                        return;
+                    }
+                    Some(DeferredSlot::InFlight) => {
+                        self.deferred_done.wait(&mut map);
+                    }
+                    None => break,
+                }
             }
         }
         self.compile_derived_from_base(base_id, derived_id, overrides);

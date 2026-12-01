@@ -514,6 +514,10 @@ impl SurfaceHost for WaylandSurfaceHost {
     fn drain_events(&self) -> Vec<SurfaceEvent> {
         std::mem::take(&mut *self.events.lock())
     }
+
+    fn on_frame_captured(&self, frame: CapturedFrame) {
+        crate::frame_dump::maybe_dump_captured_frame(&frame);
+    }
 }
 
 /// Native Windows Win32 [`SurfaceHost`] strictly backed by `VK_KHR_win32_surface`.
@@ -658,6 +662,10 @@ impl SurfaceHost for Win32SurfaceHost {
 
     fn drain_events(&self) -> Vec<SurfaceEvent> {
         std::mem::take(&mut *self.events.lock())
+    }
+
+    fn on_frame_captured(&self, frame: CapturedFrame) {
+        crate::frame_dump::maybe_dump_captured_frame(&frame);
     }
 }
 

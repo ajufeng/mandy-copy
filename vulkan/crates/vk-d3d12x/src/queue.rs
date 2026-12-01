@@ -14,6 +14,7 @@ use vk_backend::QueueRole;
 use vk_cmd_ir::{CommandListType, RecordedCommandList};
 use vk_memory::{FrameHandle, MAP_FLAG_IS_MEM_MAPPED, PAGE_SIZE};
 use vk_present::{PresentSync, decide_present_sync};
+use vk_scheduler::{LogicalQueueId, SchedulerHandle};
 
 use crate::abi::{ConsoleAbiEra, VtableBuilder, queue_slots};
 use crate::com::{ComClass, ComObject, ComPtr, RawVtable, VtableSlot};
@@ -51,6 +52,9 @@ pub struct QueueXInner {
     pub _pad0: u32,
     pub desc: D3d12CommandQueueDesc,
     pub role: QueueRole,
+    /// Independent logical gate lane ID so distinct `QueueX` instances of the same `QueueRole`
+    /// (e.g., multiple compute queues) never block each other's `WaitValue` gates.
+    pub logical_queue_id: LogicalQueueId,
     pub device: Arc<DeviceState>,
     pub submitted_lists: AtomicU64,
     pub presents: AtomicU64,
@@ -82,11 +86,13 @@ impl QueueXInner {
             _ => CommandListType::Direct,
         };
         let role = QueueRole::from_command_list_type(list_type);
+        let logical_queue_id = device.alloc_logical_queue_id();
         Self {
             queue_type: desc.queue_type,
             _pad0: 0,
             desc,
             role,
+            logical_queue_id,
             device,
             submitted_lists: AtomicU64::new(0),
             presents: AtomicU64::new(0),
@@ -132,11 +138,17 @@ impl QueueXInner {
             // Step 3: Replay into live Vulkan command buffers when `command_replay` is wired,
             // otherwise fall back to pure scheduler enqueue (standalone `vk-d3d12x` tests).
             let submit_res = if let Some(ref replay) = self.device.command_replay {
-                replay.submit_recorded_list(self.role, Arc::clone(list), snapshot)
+                replay.submit_recorded_list_on_lane(
+                    self.role,
+                    self.logical_queue_id,
+                    Arc::clone(list),
+                    snapshot,
+                )
             } else if let Some(ref sched) = self.device.scheduler {
                 sched
-                    .submit_recorded_list_with_snapshot(
+                    .submit_recorded_list_on_lane(
                         self.role,
+                        self.logical_queue_id,
                         Arc::clone(list),
                         SmallVec::new(),
                         snapshot,
@@ -263,7 +275,12 @@ unsafe extern "win64" fn queue_signal(
             return DXGI_ERROR_DEVICE_REMOVED;
         }
         if let Some(ref sched) = inner.device.scheduler {
-            match sched.enqueue_fence_signal(inner.role, fence_inner.id, value) {
+            match sched.enqueue_fence_signal_on_lane(
+                inner.role,
+                inner.logical_queue_id,
+                fence_inner.id,
+                value,
+            ) {
                 Ok(_receipt) => {
                     fence_inner.notify_gpu_signal_queued();
                     S_OK
@@ -321,7 +338,12 @@ unsafe extern "win64" fn queue_wait(
             return DXGI_ERROR_DEVICE_REMOVED;
         }
         if let Some(ref sched) = inner.device.scheduler {
-            match sched.enqueue_fence_wait(inner.role, fence_inner.id, value) {
+            match sched.enqueue_fence_wait_on_lane(
+                inner.role,
+                inner.logical_queue_id,
+                fence_inner.id,
+                value,
+            ) {
                 Ok(_receipt) => S_OK,
                 Err(err) if err.is_device_lost() => {
                     inner.device.mark_device_lost();
@@ -553,8 +575,9 @@ unsafe extern "win64" fn queue_copy_page_mappings_batch_x(
         // Queue behind held work on this queue in strict FIFO order via `vk-scheduler`.
         if let Some(ref sched) = inner.device.scheduler {
             let addr_space = inner.device.address_space.clone();
-            let _ = sched.enqueue_deferred_callback(
+            let _ = sched.enqueue_deferred_callback_on_lane(
                 inner.role,
+                inner.logical_queue_id,
                 Box::new(move || {
                     apply_page_mapping_ops(addr_space.as_deref(), &ops);
                 }),
@@ -670,10 +693,20 @@ unsafe extern "win64" fn queue_present_x(
             inner.device.frame_pacer.note_untokened_present();
             PresentSync::Vblank
         };
-        if let Some(ref sched) = inner.device.scheduler {
-            let _ = sched.notify_present(true);
-        }
         if let Some(ref cb) = inner.device.on_present {
+            // RAII guard: mark Present queued strictly while `on_present` is actively waiting on
+            // the Direct chain, and always clear `present_queued = false` when it returns so
+            // subsequent frames' `WaitValue` gates are never falsely force-released after 50 ms.
+            struct PresentNotifyGuard<'a>(&'a SchedulerHandle);
+            impl Drop for PresentNotifyGuard<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.notify_present(false);
+                }
+            }
+            let _present_guard = inner.device.scheduler.as_ref().map(|sched| {
+                let _ = sched.notify_present(true);
+                PresentNotifyGuard(sched)
+            });
             cb(PresentEvent {
                 plane_count,
                 primary_resource,
@@ -691,78 +724,28 @@ unsafe extern "win64" fn queue_present_x(
 const fn build_queue_vtable(era: ConsoleAbiEra) -> QueueVtable {
     let mut b = VtableBuilder::<{ queue_slots::TABLE_LEN }>::new_d3d12_object::<QueueXInner>()
         .with_slot(queue_slots::GET_DEVICE, queue_get_device as VtableSlot)
-        .with_slot(
-            queue_slots::EXECUTE_COMMAND_LISTS,
-            queue_execute_command_lists as VtableSlot,
-        )
+        .with_slot(queue_slots::EXECUTE_COMMAND_LISTS, queue_execute_command_lists as VtableSlot)
         .with_slot(queue_slots::SET_MARKER, queue_debug_marker as VtableSlot)
         .with_slot(queue_slots::BEGIN_EVENT, queue_debug_marker as VtableSlot)
         .with_slot(queue_slots::END_EVENT, queue_end_event as VtableSlot);
     if era.is_newer() {
         b = b
-            .with_slot(
-                queue_slots::NEWER_CONSOLE_NOOP_14,
-                queue_console_noop_ok as VtableSlot,
-            )
-            .with_slot(
-                queue_slots::NEWER_CONSOLE_NOOP_15,
-                queue_console_noop_ok as VtableSlot,
-            );
+            .with_slot(queue_slots::NEWER_CONSOLE_NOOP_14, queue_console_noop_ok as VtableSlot)
+            .with_slot(queue_slots::NEWER_CONSOLE_NOOP_15, queue_console_noop_ok as VtableSlot);
     }
-    b
-        // Shifted slots (>= 14 in Older -> +2 in Newer):
-        .with_queue_slot(era, queue_slots::OLDER_SIGNAL, queue_signal as VtableSlot)
+    // Shifted slots (>= 14 in Older -> +2 in Newer):
+    b.with_queue_slot(era, queue_slots::OLDER_SIGNAL, queue_signal as VtableSlot)
         .with_queue_slot(era, queue_slots::OLDER_WAIT, queue_wait as VtableSlot)
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_GET_TIMESTAMP_FREQUENCY,
-            queue_get_timestamp_frequency as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_GET_CLOCK_CALIBRATION,
-            queue_get_clock_calibration as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_GET_DESC,
-            queue_get_desc as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_SUSPEND_X,
-            queue_console_noop_ok as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_RESUME_X,
-            queue_console_noop_ok as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_SIGNAL_X,
-            queue_signal_x as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_COPY_PAGE_MAPPINGS_BATCH_X,
-            queue_copy_page_mappings_batch_x as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_PRESENT_X,
-            queue_present_x as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_SIGNAL2_X,
-            queue_signal2_x as VtableSlot,
-        )
-        .with_queue_slot(
-            era,
-            queue_slots::OLDER_EXECUTE_COMMAND_LISTS_X,
-            queue_execute_command_lists_x as VtableSlot,
-        )
+        .with_queue_slot(era, queue_slots::OLDER_GET_TIMESTAMP_FREQUENCY, queue_get_timestamp_frequency as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_GET_CLOCK_CALIBRATION, queue_get_clock_calibration as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_GET_DESC, queue_get_desc as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_SUSPEND_X, queue_console_noop_ok as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_RESUME_X, queue_console_noop_ok as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_SIGNAL_X, queue_signal_x as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_COPY_PAGE_MAPPINGS_BATCH_X, queue_copy_page_mappings_batch_x as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_PRESENT_X, queue_present_x as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_SIGNAL2_X, queue_signal2_x as VtableSlot)
+        .with_queue_slot(era, queue_slots::OLDER_EXECUTE_COMMAND_LISTS_X, queue_execute_command_lists_x as VtableSlot)
         .build()
 }
 

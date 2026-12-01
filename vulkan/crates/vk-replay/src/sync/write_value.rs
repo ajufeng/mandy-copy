@@ -175,15 +175,11 @@ impl WriteValueEngine {
                         },
                         false,
                     ));
-                } else {
-                    if matches!(queue_role, QueueRole::AsyncCopy | QueueRole::SparseBind) {
-                        return Err(ReplayError::InvalidArgument(format!(
-                            "WriteValue Immediate BDA compute fallback at {va:?} is unsupported on transfer-only queue {queue_role:?}"
-                        )));
-                    }
-                    let bda = resources
-                        .resolve_bda(va)
-                        .ok_or(ReplayError::UnresolvableVa(va))?;
+                } else if matches!(queue_role, QueueRole::AsyncCopy | QueueRole::SparseBind) {
+                    return Err(ReplayError::InvalidArgument(format!(
+                        "WriteValue Immediate BDA compute fallback at {va:?} is unsupported on transfer-only queue {queue_role:?}"
+                    )));
+                } else if let Some(bda) = resources.resolve_bda(va) {
                     if !bda.is_multiple_of(4) {
                         return Err(ReplayError::InvalidArgument(format!(
                             "WriteValue Immediate resolved BDA {bda:#x} must be 4-byte aligned"
@@ -199,6 +195,20 @@ impl WriteValueEngine {
                     // SAFETY: `cmd` is recording outside dynamic rendering and `bda` is 4-byte aligned.
                     unsafe { self.bda_pipeline.dispatch(cmd, as_bytes(&push), 1, 1, 1) };
                     used_compute = true;
+                } else {
+                    // Host-only / non-sparse title memory VA (no GPU VkBuffer or BDA backing):
+                    // `vk-scheduler`'s `GateEngine` still relays in-flight writes across queues
+                    // and mirrors the immediate value into `AddressSpaceValueMemory` on retirement.
+                    return Ok((
+                        RecordedWriteValue {
+                            va,
+                            value,
+                            size,
+                            flags,
+                            timestamp_slot: None,
+                        },
+                        false,
+                    ));
                 }
 
                 // Post-write `sync2` barrier making the written value visible to all commands.

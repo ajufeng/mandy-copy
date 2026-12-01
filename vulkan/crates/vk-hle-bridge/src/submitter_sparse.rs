@@ -13,7 +13,8 @@ use vk_cmd_ir::{
     TextureCopyLocation,
 };
 use vk_memory::{AddressSpace, PhysFrameId, SubmissionSnapshot};
-use vk_scheduler::{DispatchOutcome, FenceId, WaitSet};
+use vk_replay::ReplayStats;
+use vk_scheduler::{DispatchOutcome, FenceId, LogicalQueueId, SubmissionReceipt, WaitSet};
 use vk_textures::TextureRegistry;
 
 use crate::bindless_descriptors::BridgeDescriptorManager;
@@ -52,6 +53,81 @@ impl Drop for SparseAbortGuard<'_> {
 }
 
 impl LiveVulkanSubmitter {
+    /// Replays segment `seg_idx` of `list` into a primary `VkCommandBuffer` on `role` and
+    /// enqueues it **non-blockingly** onto `vk-scheduler` (never blocking on `receipt.wait()` so
+    /// multi-segment `WaitValue` chains cannot self-deadlock).
+    pub fn enqueue_recorded_segment(
+        &self,
+        role: QueueRole,
+        list: Arc<RecordedCommandList>,
+        seg_idx: usize,
+        extra_waits: WaitSet,
+        touched_frames: &[PhysFrameId],
+        snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<(SubmissionReceipt, ReplayStats), BridgeError> {
+        self.enqueue_recorded_segment_inner(
+            role,
+            LogicalQueueId::DEFAULT,
+            list,
+            seg_idx,
+            extra_waits,
+            touched_frames,
+            snapshot,
+        )
+    }
+
+    /// Replays and enqueues every segment of `list` non-blockingly on `role` (default lane).
+    pub fn enqueue_recorded_list(
+        &self,
+        role: QueueRole,
+        list: Arc<RecordedCommandList>,
+        extra_waits: WaitSet,
+        touched_frames: &[PhysFrameId],
+        snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<Vec<SubmissionReceipt>, BridgeError> {
+        self.enqueue_recorded_list_on_lane(
+            role,
+            LogicalQueueId::DEFAULT,
+            list,
+            extra_waits,
+            touched_frames,
+            snapshot,
+        )
+    }
+
+    /// Replays and enqueues every segment of `list` non-blockingly on independent logical queue
+    /// lane `(role, logical_queue_id)`.
+    pub fn enqueue_recorded_list_on_lane(
+        &self,
+        role: QueueRole,
+        logical_queue_id: LogicalQueueId,
+        list: Arc<RecordedCommandList>,
+        extra_waits: WaitSet,
+        touched_frames: &[PhysFrameId],
+        mut snapshot: Option<SubmissionSnapshot>,
+    ) -> Result<Vec<SubmissionReceipt>, BridgeError> {
+        let seg_count = list.segments().len();
+        let mut receipts = Vec::with_capacity(seg_count);
+        for seg_idx in 0..seg_count {
+            let waits = if seg_idx == 0 {
+                extra_waits.clone()
+            } else {
+                WaitSet::new()
+            };
+            let (receipt, _) = self.enqueue_recorded_segment_inner(
+                role,
+                logical_queue_id,
+                Arc::clone(&list),
+                seg_idx,
+                waits,
+                touched_frames,
+                snapshot.take(),
+            )?;
+            receipts.push(receipt);
+        }
+        Ok(receipts)
+    }
+
     /// Attaches the live [`LiveSparseBridge`] and installs its sparse arena chunk bindings and
     /// `heap_base` into `ReplayResourceTable`.
     pub fn attach_sparse_bridge(

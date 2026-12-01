@@ -7,7 +7,7 @@ use vk_backend::QueueRole;
 use vk_memory::{PhysFrameId, SubmitCreditPermit};
 
 use crate::error::SchedulerError;
-use crate::gates::FenceId;
+use crate::gates::{FenceId, LogicalQueueId};
 use crate::sparse::SparseBatch;
 use crate::timeline::QueueTicket;
 
@@ -41,6 +41,7 @@ pub(super) enum SchedulerMsg {
     },
     SubmitRecordedList {
         role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         segments: SmallVec<[RecordedSegmentItem; 2]>,
         permit: Option<SubmitCreditPermit>,
     },
@@ -51,12 +52,14 @@ pub(super) enum SchedulerMsg {
     },
     DeferredPageMapping {
         role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         op: DeferredPageMappingOp,
         permit: Option<SubmitCreditPermit>,
         reply: ReplyTx<DispatchOutcome>,
     },
     FenceWait {
         role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         fence_id: FenceId,
         value: u64,
         permit: Option<SubmitCreditPermit>,
@@ -64,6 +67,7 @@ pub(super) enum SchedulerMsg {
     },
     FenceSignal {
         role: QueueRole,
+        logical_queue_id: LogicalQueueId,
         fence_id: FenceId,
         value: u64,
         reply: ReplyTx<DispatchOutcome>,

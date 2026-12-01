@@ -244,10 +244,14 @@ impl AotPipelineWarmer {
                         }
                     };
                     let fs_input = if let Some(fid) = fs_id {
-                        let fs_key = target_caps.default_specialization_key(
+                        let mut fs_key = target_caps.default_specialization_key(
                             ShaderStageKind::Fragment.into(),
                             default_wave,
                         );
+                        let (uint_mask, sint_mask) =
+                            vk_pipelines::compute_mrt_int_masks(&[color_format]);
+                        fs_key.uint_mrt_mask = uint_mask;
+                        fs_key.sint_mrt_mask = sint_mask;
                         match provider.resolve(&ShaderRequest {
                             shader_id: fid,
                             raw_rdna_bytes: None,

@@ -59,6 +59,7 @@ impl SchedulerActor {
             .max(Duration::from_micros(50));
         let poll_max = self.gates.config().poll_interval_max.max(poll_min);
         let mut poll_interval = poll_min;
+        let mut last_diag = Instant::now();
 
         while !self.exiting {
             let should_poll = !self.is_device_lost()
@@ -108,6 +109,30 @@ impl SchedulerActor {
             if !self.exiting && !self.is_device_lost() {
                 self.owners.flush_all_backlogs(&self.shared);
                 self.poll_completions_and_pump();
+                if tracing::enabled!(tracing::Level::DEBUG)
+                    && last_diag.elapsed() >= Duration::from_secs(2)
+                    && (self.gates.has_held_gates()
+                        || self.has_unretired_submitted_gpu_work()
+                        || self.shared.active_submissions.load(Ordering::Acquire) > 0)
+                {
+                    last_diag = Instant::now();
+                    let completed = self.last_known_completed;
+                    let submitted = self.backend.last_submitted_array();
+                    let owners_in_flight = self.owners.total_in_flight();
+                    let active_submissions = self.shared.active_submissions.load(Ordering::Acquire);
+                    let lanes = self
+                        .gates
+                        .held_lane_diagnostics(last_diag, &*self.value_memory);
+                    tracing::debug!(
+                        owners_in_flight,
+                        active_submissions,
+                        present_queued = self.gates.is_present_queued(),
+                        ?submitted,
+                        ?completed,
+                        held_lanes = ?lanes,
+                        "vk-scheduler heartbeat"
+                    );
+                }
             }
         }
 
@@ -256,54 +281,21 @@ impl SchedulerActor {
         }
 
         match msg {
-            SchedulerMsg::SubmitWork {
-                role,
-                work,
-                permit,
-                reply,
-            } => {
+            SchedulerMsg::SubmitWork { role, work, permit, reply } => {
                 drop(permit);
-                let gate = work.entry_gate;
-                let writes = work.writes.clone();
-                self.gates.enqueue(
-                    role,
-                    GateOpKind::Work {
-                        gate,
-                        writes,
-                        payload: QueuedPayload {
-                            reply,
-                            inner: QueuedInner::Work(work),
-                        },
-                    },
-                );
+                let (lane, gate, writes) = (work.logical_queue_id, work.entry_gate, work.writes.clone());
+                let payload = QueuedPayload { reply, inner: QueuedInner::Work(work) };
+                self.gates.enqueue_on_lane(role, lane, GateOpKind::Work { gate, writes, payload });
             }
-            SchedulerMsg::SubmitRecordedList {
-                role,
-                segments,
-                permit,
-            } => {
+            SchedulerMsg::SubmitRecordedList { role, logical_queue_id, segments, permit } => {
                 drop(permit);
                 for seg in segments {
-                    let gate = seg.work.entry_gate;
-                    let writes = seg.work.writes.clone();
-                    self.gates.enqueue(
-                        role,
-                        GateOpKind::Work {
-                            gate,
-                            writes,
-                            payload: QueuedPayload {
-                                reply: seg.reply,
-                                inner: QueuedInner::Work(seg.work),
-                            },
-                        },
-                    );
+                    let (gate, writes) = (seg.work.entry_gate, seg.work.writes.clone());
+                    let payload = QueuedPayload { reply: seg.reply, inner: QueuedInner::Work(seg.work) };
+                    self.gates.enqueue_on_lane(role, logical_queue_id, GateOpKind::Work { gate, writes, payload });
                 }
             }
-            SchedulerMsg::SubmitSparse {
-                batch,
-                permit,
-                reply,
-            } => {
+            SchedulerMsg::SubmitSparse { batch, permit, reply } => {
                 drop(permit);
                 self.poll_completions_and_pump();
                 if self.is_device_lost() {
@@ -312,60 +304,19 @@ impl SchedulerActor {
                 }
                 self.dispatch_sparse_batch(&batch, GateResolution::Ungated, reply);
             }
-            SchedulerMsg::DeferredPageMapping {
-                role,
-                op,
-                permit,
-                reply,
-            } => {
+            SchedulerMsg::DeferredPageMapping { role, logical_queue_id, op, permit, reply } => {
                 drop(permit);
-                self.gates.enqueue(
-                    role,
-                    GateOpKind::DeferredPageMapping {
-                        payload: QueuedPayload {
-                            reply,
-                            inner: QueuedInner::DeferredMapping(op),
-                        },
-                    },
-                );
+                let payload = QueuedPayload { reply, inner: QueuedInner::DeferredMapping(op) };
+                self.gates.enqueue_on_lane(role, logical_queue_id, GateOpKind::DeferredPageMapping { payload });
             }
-            SchedulerMsg::FenceWait {
-                role,
-                fence_id,
-                value,
-                permit,
-                reply,
-            } => {
+            SchedulerMsg::FenceWait { role, logical_queue_id, fence_id, value, permit, reply } => {
                 drop(permit);
-                self.gates.enqueue(
-                    role,
-                    GateOpKind::FenceWait {
-                        fence_id,
-                        value,
-                        payload: QueuedPayload {
-                            reply,
-                            inner: QueuedInner::FenceOp,
-                        },
-                    },
-                );
+                let payload = QueuedPayload { reply, inner: QueuedInner::FenceOp };
+                self.gates.enqueue_on_lane(role, logical_queue_id, GateOpKind::FenceWait { fence_id, value, payload });
             }
-            SchedulerMsg::FenceSignal {
-                role,
-                fence_id,
-                value,
-                reply,
-            } => {
-                self.gates.enqueue(
-                    role,
-                    GateOpKind::FenceSignal {
-                        fence_id,
-                        value,
-                        payload: QueuedPayload {
-                            reply,
-                            inner: QueuedInner::FenceOp,
-                        },
-                    },
-                );
+            SchedulerMsg::FenceSignal { role, logical_queue_id, fence_id, value, reply } => {
+                let payload = QueuedPayload { reply, inner: QueuedInner::FenceOp };
+                self.gates.enqueue_on_lane(role, logical_queue_id, GateOpKind::FenceSignal { fence_id, value, payload });
             }
             SchedulerMsg::RegisterFence {
                 fence_id,
@@ -606,12 +557,26 @@ impl SchedulerActor {
             let Some(completed) = self.poll_completions_only() else {
                 return;
             };
-            let gpu_idle =
-                self.owners.total_in_flight() == 0 && self.backend.is_gpu_idle(&completed);
+            let owners_in_flight = self.owners.total_in_flight();
+            let backend_idle = self.backend.is_gpu_idle(&completed);
+            let active_submissions = self.shared.active_submissions.load(Ordering::Acquire);
+            let gpu_idle = owners_in_flight == 0 && backend_idle && active_submissions == 0;
             let ready = self
                 .gates
                 .pump(Instant::now(), &*self.value_memory, gpu_idle);
             if ready.is_empty() {
+                if self.gates.has_held_gates() {
+                    tracing::trace!(
+                        gpu_idle,
+                        owners_in_flight,
+                        backend_idle,
+                        active_submissions,
+                        held = self.gates.total_held_entries(),
+                        submitted = ?self.backend.last_submitted_array(),
+                        completed = ?completed,
+                        "vk-scheduler: gates held after pump"
+                    );
+                }
                 break;
             }
 

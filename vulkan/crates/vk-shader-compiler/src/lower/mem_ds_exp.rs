@@ -306,6 +306,74 @@ pub(crate) fn lds_write_u32(
 // EXP (PS MRT / mrtz / null, VS pos/param, MS pos/prim)
 // ---------------------------------------------------------------------------
 
+/// Reads 4 integer MRT export lanes (`u32` when `!signed`, `i32` when `signed`) from an `EXP`
+/// instruction, handling both uncompressed 32-bit exports (e.g. `R32G32_UINT`, treating `off`
+/// channels as `0`) and compressed 2x16-bit packed integer exports (`compr`).
+fn read_exp_int_lanes(
+    ctx: &mut LowerCtx<'_>,
+    inst: &MachineInst,
+    compr: bool,
+    signed: bool,
+) -> [ValueId; 4] {
+    let u32_ty = ctx.b.ty_u32();
+    let i32_ty = ctx.b.ty_i32();
+    let read_raw = |ctx: &mut LowerCtx<'_>, op: vk_rdna_decode::Operand| -> ValueId {
+        if matches!(
+            op.kind(),
+            OperandKind::SpecialReg {
+                reg: SpecialReg::Off,
+                ..
+            } | OperandKind::None
+        ) {
+            ctx.b.const_u32(0)
+        } else {
+            ctx.read_op_u32(op)
+        }
+    };
+    let raw_lanes = if compr {
+        let p0 = read_raw(ctx, inst.src[0]);
+        let p1 = read_raw(ctx, inst.src[2]);
+        let c16 = ctx.b.const_u32(16);
+        let mask = ctx.b.const_u32(0xFFFF);
+        let lo0 = ctx.b.bitwise_and(p0, mask);
+        let hi0 = ctx.b.shift_right_logical(p0, c16);
+        let lo1 = ctx.b.bitwise_and(p1, mask);
+        let hi1 = ctx.b.shift_right_logical(p1, c16);
+        if signed {
+            let sext = |ctx: &mut LowerCtx<'_>, u: ValueId| -> ValueId {
+                let shl = ctx.b.shift_left(u, c16);
+                let as_i = ctx.b.bitcast(i32_ty, shl);
+                ctx.b.emit_val(i32_ty, InstFlags::NONE, Op::ShiftRightArithmetic(as_i, c16))
+            };
+            return [
+                sext(ctx, lo0),
+                sext(ctx, hi0),
+                sext(ctx, lo1),
+                sext(ctx, hi1),
+            ];
+        }
+        [lo0, hi0, lo1, hi1]
+    } else {
+        [
+            read_raw(ctx, inst.src[0]),
+            read_raw(ctx, inst.src[1]),
+            read_raw(ctx, inst.src[2]),
+            read_raw(ctx, inst.src[3]),
+        ]
+    };
+    if signed {
+        [
+            ctx.b.bitcast(i32_ty, raw_lanes[0]),
+            ctx.b.bitcast(i32_ty, raw_lanes[1]),
+            ctx.b.bitcast(i32_ty, raw_lanes[2]),
+            ctx.b.bitcast(i32_ty, raw_lanes[3]),
+        ]
+    } else {
+        let _ = u32_ty;
+        raw_lanes
+    }
+}
+
 pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileError> {
     let flags = inst.mem_flags();
     let OperandKind::ExportTarget { target, .. } = inst.dst2.kind() else {
@@ -363,21 +431,11 @@ pub(crate) fn lower_exp(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<()
                 .unwrap_or(ComponentType::Float);
             let val = match ctype {
                 ComponentType::Uint => {
-                    let c = [
-                        ctx.read_op_u32(inst.src[0]),
-                        ctx.read_op_u32(inst.src[1]),
-                        ctx.read_op_u32(inst.src[2]),
-                        ctx.read_op_u32(inst.src[3]),
-                    ];
+                    let c = read_exp_int_lanes(ctx, inst, flags.compr, false);
                     ctx.b.composite_construct(out_ty, &c)
                 }
                 ComponentType::Sint => {
-                    let c = [
-                        ctx.read_op_i32(inst.src[0]),
-                        ctx.read_op_i32(inst.src[1]),
-                        ctx.read_op_i32(inst.src[2]),
-                        ctx.read_op_i32(inst.src[3]),
-                    ];
+                    let c = read_exp_int_lanes(ctx, inst, flags.compr, true);
                     ctx.b.composite_construct(out_ty, &c)
                 }
                 _ => {

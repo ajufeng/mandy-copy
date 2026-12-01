@@ -19,7 +19,7 @@ use vk_linux_hle::xaudio2::{
     XAudio2Buffer, XAudio2Create,
 };
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use vk_linux_hle::{HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
+use vk_linux_hle::{FpsTitlePoller, HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
 use vk_linux_hle::{
     ERROR_SUCCESS, EvdevInputEvent, HleHostState, PipeWireSinkMode, S_OK, WaylandWindow,
 };
@@ -95,6 +95,8 @@ pub struct InteractiveSession {
     #[cfg(target_os = "linux")]
     no_audio: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    base_title: String,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     surface_extent: SurfaceExtent,
     presentation_mode: &'static str,
 }
@@ -137,6 +139,8 @@ impl InteractiveSession {
             window: Arc::new(PalMutex::new(window)),
             initial_events,
             no_audio: cfg.no_audio,
+            #[cfg(target_arch = "x86_64")]
+            base_title: cfg.title.clone(),
             #[cfg(target_arch = "x86_64")]
             surface_extent: SurfaceExtent::new(
                 surface_extent.width.max(1),
@@ -252,14 +256,20 @@ impl InteractiveSession {
 
     /// Starts Wave 6C's live [`HostMediaRuntime`] background threads (Wayland event pump +
     /// `evdev` gamepad polling + continuous 48 kHz `XAudio2` -> PipeWire mixing) while guest code
-    /// executes.
+    /// executes, with optional live FPS window-title updates.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub fn start_media_runtime(&mut self, host_state: &Arc<HleHostState>) {
+    pub fn start_media_runtime_with_fps(
+        &mut self,
+        host_state: &Arc<HleHostState>,
+        fps_poller: Option<FpsTitlePoller>,
+    ) {
         let _ = self.stop_media_runtime();
-        let runtime = HostMediaRuntime::start(
+        let runtime = HostMediaRuntime::start_with_fps_title(
             host_state,
             Some(Arc::clone(&self.window)),
             HostMediaConfig::default(),
+            self.base_title.clone(),
+            fps_poller,
         );
         self.media_runtime = Some(runtime);
     }

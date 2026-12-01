@@ -9,7 +9,8 @@ use std::ptr;
 use vk_os_pal::{WindowEvent, WindowExtent};
 
 use crate::wayland_ffi::{
-    WL_SEAT_CAPABILITY_KEYBOARD, WL_SEAT_CAPABILITY_POINTER, WlArgument, WlKeyboardListener, WlLib,
+    WL_SEAT_CAPABILITY_KEYBOARD, WL_SEAT_CAPABILITY_POINTER,
+    WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, WlArgument, WlKeyboardListener, WlLib,
     WlPointerListener, WlRegistryListener, WlSeatListener, XdgShellTables, XdgSurfaceListener,
     XdgToplevelListener, XdgWmBaseListener, on_noop_0, on_noop_cstr, on_noop_ii, on_noop_p,
     on_noop_u, on_noop_u5, on_noop_ui, on_noop_uu,
@@ -23,8 +24,11 @@ const BTN_MIDDLE: u32 = 274;
 struct CallbackState {
     lib: *const WlLib,
     xdg: *const XdgShellTables,
+    display: *mut c_void,
     compositor: *mut c_void,
     xdg_wm_base: *mut c_void,
+    cursor_shape_manager: *mut c_void,
+    cursor_shape_device: *mut c_void,
     seat: *mut c_void,
     seat_version: u32,
     keyboard: *mut c_void,
@@ -36,6 +40,20 @@ struct CallbackState {
     last_pointer_x: Option<f32>,
     last_pointer_y: Option<f32>,
     events: Vec<WindowEvent>,
+}
+
+fn ensure_cursor_shape_device(state: &mut CallbackState, lib: &WlLib, xdg: &XdgShellTables) {
+    if state.cursor_shape_device.is_null()
+        && !state.cursor_shape_manager.is_null()
+        && !state.pointer.is_null()
+    {
+        state.cursor_shape_device = lib.marshal_new_proxy(
+            state.cursor_shape_manager,
+            1,
+            &xdg.cursor_shape_device_iface,
+            &mut [WlArgument { n: 0 }, WlArgument { o: state.pointer }],
+        );
+    }
 }
 
 static REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
@@ -123,6 +141,18 @@ unsafe extern "C" fn on_registry_global(
                 state.seat = bound;
                 state.seat_version = ver;
                 lib.add_static_listener(bound, &SEAT_LISTENER, data);
+            }
+        }
+        "wp_cursor_shape_manager_v1" if state.cursor_shape_manager.is_null() => {
+            let bound = lib.bind_global(
+                registry,
+                name,
+                &xdg.cursor_shape_manager_iface,
+                version.min(1),
+            );
+            if !bound.is_null() {
+                state.cursor_shape_manager = bound;
+                ensure_cursor_shape_device(state, lib, xdg);
             }
         }
         _ => {}
@@ -215,8 +245,13 @@ unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, seat: *mut c_void, 
         if !p.is_null() {
             lib.add_static_listener(p, &POINTER_LISTENER, data);
             state.pointer = p;
+            // SAFETY: `state.xdg` outlives the Wayland display connection.
+            let xdg = unsafe { &*state.xdg };
+            ensure_cursor_shape_device(state, lib, xdg);
         }
     } else if (caps & WL_SEAT_CAPABILITY_POINTER) == 0 && !state.pointer.is_null() {
+        lib.destroy_opcode_zero(state.cursor_shape_device);
+        state.cursor_shape_device = ptr::null_mut();
         lib.destroy_release_or_proxy(state.pointer, 1, ver >= 3);
         state.pointer = ptr::null_mut();
     }
@@ -282,7 +317,7 @@ unsafe extern "C" fn on_keyboard_key(
 unsafe extern "C" fn on_pointer_enter(
     data: *mut c_void,
     _: *mut c_void,
-    _: u32,
+    serial: u32,
     _: *mut c_void,
     x: i32,
     y: i32,
@@ -292,6 +327,25 @@ unsafe extern "C" fn on_pointer_enter(
         let state = unsafe { &mut *data.cast::<CallbackState>() };
         state.last_pointer_x = Some(wl_fixed_to_f32(x));
         state.last_pointer_y = Some(wl_fixed_to_f32(y));
+        if !state.cursor_shape_device.is_null() {
+            // SAFETY: `state.lib` and `state.display` are live for the duration of callbacks.
+            unsafe {
+                let lib = &*state.lib;
+                lib.marshal_void(
+                    state.cursor_shape_device,
+                    1,
+                    &mut [
+                        WlArgument { u: serial },
+                        WlArgument {
+                            u: WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+                        },
+                    ],
+                );
+                if !state.display.is_null() {
+                    let _ = (lib.display_flush)(state.display);
+                }
+            }
+        }
     }
 }
 
@@ -393,9 +447,9 @@ impl LiveWaylandClient {
     pub(crate) fn connect(config: &WaylandWindowConfig) -> Option<Self> {
         let lib = WlLib::load_raw()?;
         // SAFETY: `lib` is exclusively owned and non-null.
-        let (surface_iface, display_connect) =
-            unsafe { ((*lib).surface_iface, (*lib).display_connect) };
-        let xdg_tables = XdgShellTables::new_raw(surface_iface);
+        let (surface_iface, pointer_iface, display_connect) =
+            unsafe { ((*lib).surface_iface, (*lib).pointer_iface, (*lib).display_connect) };
+        let xdg_tables = XdgShellTables::new_raw(surface_iface, pointer_iface);
         // SAFETY: `wl_display_connect(NULL)` connects to `$WAYLAND_DISPLAY`.
         let display = unsafe { display_connect(ptr::null()) };
         if display.is_null() {
@@ -410,8 +464,11 @@ impl LiveWaylandClient {
         let cb_state = Box::into_raw(Box::new(CallbackState {
             lib: lib.cast_const(),
             xdg: xdg_tables.cast_const(),
+            display,
             compositor: ptr::null_mut(),
             xdg_wm_base: ptr::null_mut(),
+            cursor_shape_manager: ptr::null_mut(),
+            cursor_shape_device: ptr::null_mut(),
             seat: ptr::null_mut(),
             seat_version: 0,
             keyboard: ptr::null_mut(),
@@ -595,14 +652,17 @@ impl LiveWaylandClient {
 impl Drop for LiveWaylandClient {
     fn drop(&mut self) {
         // Strict reverse creation order:
-        // wl_pointer -> wl_keyboard -> xdg_toplevel -> xdg_surface -> wl_surface
-        // -> xdg_wm_base -> wl_seat -> wl_compositor -> wl_registry -> wl_display_disconnect
+        // wp_cursor_shape_device_v1 -> wl_pointer -> wl_keyboard -> xdg_toplevel -> xdg_surface
+        // -> wl_surface -> xdg_wm_base -> wl_seat -> wl_compositor -> wp_cursor_shape_manager_v1
+        // -> wl_registry -> wl_display_disconnect
         // -> drop `cb_state` -> drop `xdg_tables` -> drop `lib` (`dlclose`).
         // SAFETY: `self.lib` and `self.cb_state` are valid owning raw pointers created in `connect`.
         unsafe {
             let lib = &*self.lib;
             let cb = &mut *self.cb_state;
             let seat_ver = cb.seat_version;
+            lib.destroy_opcode_zero(cb.cursor_shape_device);
+            cb.cursor_shape_device = ptr::null_mut();
             lib.destroy_release_or_proxy(cb.pointer, 1, seat_ver >= 3);
             cb.pointer = ptr::null_mut();
             lib.destroy_release_or_proxy(cb.keyboard, 0, seat_ver >= 3);
@@ -622,10 +682,13 @@ impl Drop for LiveWaylandClient {
                 (lib.proxy_destroy)(cb.compositor);
                 cb.compositor = ptr::null_mut();
             }
+            lib.destroy_opcode_zero(cb.cursor_shape_manager);
+            cb.cursor_shape_manager = ptr::null_mut();
             if !self.registry.is_null() {
                 (lib.proxy_destroy)(self.registry);
                 self.registry = ptr::null_mut();
             }
+            cb.display = ptr::null_mut();
             if !self.display.is_null() {
                 (lib.display_disconnect)(self.display);
                 self.display = ptr::null_mut();

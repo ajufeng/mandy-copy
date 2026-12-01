@@ -10,6 +10,8 @@ use std::ptr;
 pub(crate) const WL_MARSHAL_FLAG_DESTROY: u32 = 1 << 0;
 pub(crate) const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 pub(crate) const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+/// `wp_cursor_shape_device_v1::shape::default` (`cursor-shape-v1` protocol v1).
+pub(crate) const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -357,27 +359,35 @@ impl Drop for WlLib {
     }
 }
 
-/// Heap-pinned `xdg-shell` protocol interface tables (`xdg_wm_base`, `xdg_surface`,
-/// `xdg_toplevel`, stable v1..v2).
+/// Heap-pinned `xdg-shell` (v1..v2) and `cursor-shape-v1` (v1) protocol interface tables.
 pub(crate) struct XdgShellTables {
     null_types: [*const WlInterface; 4],
     get_xdg_surface_types: [*const WlInterface; 2],
     get_toplevel_types: [*const WlInterface; 1],
+    get_cursor_pointer_types: [*const WlInterface; 2],
     wm_base_requests: [WlMessage; 4],
     wm_base_events: [WlMessage; 1],
     surface_requests: [WlMessage; 5],
     surface_events: [WlMessage; 1],
     toplevel_requests: [WlMessage; 14],
     toplevel_events: [WlMessage; 2],
+    cursor_manager_requests: [WlMessage; 2],
+    cursor_device_requests: [WlMessage; 2],
     pub wm_base_iface: WlInterface,
     pub surface_iface: WlInterface,
     pub toplevel_iface: WlInterface,
+    pub cursor_shape_manager_iface: WlInterface,
+    pub cursor_shape_device_iface: WlInterface,
 }
 
 impl XdgShellTables {
-    /// Allocates heap-pinned `xdg-shell` interface tables and returns an owning raw pointer
-    /// (never wrapped back into `Box` until [`Self::destroy`] after `wl_display_disconnect`).
-    pub(crate) fn new_raw(wl_surface_iface: *const WlInterface) -> *mut Self {
+    /// Allocates heap-pinned `xdg-shell` and `cursor-shape-v1` interface tables and returns an
+    /// owning raw pointer (never wrapped back into `Box` until [`Self::destroy`] after
+    /// `wl_display_disconnect`).
+    pub(crate) fn new_raw(
+        wl_surface_iface: *const WlInterface,
+        wl_pointer_iface: *const WlInterface,
+    ) -> *mut Self {
         let empty_msg = WlMessage {
             name: c"".as_ptr(),
             signature: c"".as_ptr(),
@@ -395,12 +405,15 @@ impl XdgShellTables {
             null_types: [ptr::null(); 4],
             get_xdg_surface_types: [ptr::null(), wl_surface_iface],
             get_toplevel_types: [ptr::null()],
+            get_cursor_pointer_types: [ptr::null(), wl_pointer_iface],
             wm_base_requests: [empty_msg; 4],
             wm_base_events: [empty_msg; 1],
             surface_requests: [empty_msg; 5],
             surface_events: [empty_msg; 1],
             toplevel_requests: [empty_msg; 14],
             toplevel_events: [empty_msg; 2],
+            cursor_manager_requests: [empty_msg; 2],
+            cursor_device_requests: [empty_msg; 2],
             wm_base_iface: empty_iface,
             surface_iface: WlInterface {
                 name: c"xdg_surface".as_ptr(),
@@ -408,6 +421,16 @@ impl XdgShellTables {
             },
             toplevel_iface: WlInterface {
                 name: c"xdg_toplevel".as_ptr(),
+                ..empty_iface
+            },
+            cursor_shape_manager_iface: WlInterface {
+                name: c"wp_cursor_shape_manager_v1".as_ptr(),
+                version: 1,
+                ..empty_iface
+            },
+            cursor_shape_device_iface: WlInterface {
+                name: c"wp_cursor_shape_device_v1".as_ptr(),
+                version: 1,
                 ..empty_iface
             },
         }));
@@ -418,8 +441,11 @@ impl XdgShellTables {
             let null_t = ptr::addr_of!((*raw).null_types).cast::<*const WlInterface>();
             (*raw).get_xdg_surface_types[0] = ptr::addr_of!((*raw).surface_iface);
             (*raw).get_toplevel_types[0] = ptr::addr_of!((*raw).toplevel_iface);
+            (*raw).get_cursor_pointer_types[0] = ptr::addr_of!((*raw).cursor_shape_device_iface);
             let get_xdg_t = ptr::addr_of!((*raw).get_xdg_surface_types).cast::<*const WlInterface>();
             let get_top_t = ptr::addr_of!((*raw).get_toplevel_types).cast::<*const WlInterface>();
+            let get_cur_t =
+                ptr::addr_of!((*raw).get_cursor_pointer_types).cast::<*const WlInterface>();
 
             (*raw).wm_base_requests = [
                 WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: null_t },
@@ -464,6 +490,14 @@ impl XdgShellTables {
                 WlMessage { name: c"configure".as_ptr(), signature: c"iia".as_ptr(), types: null_t },
                 WlMessage { name: c"close".as_ptr(), signature: c"".as_ptr(), types: null_t },
             ];
+            (*raw).cursor_manager_requests = [
+                WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: null_t },
+                WlMessage { name: c"get_pointer".as_ptr(), signature: c"no".as_ptr(), types: get_cur_t },
+            ];
+            (*raw).cursor_device_requests = [
+                WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: null_t },
+                WlMessage { name: c"set_shape".as_ptr(), signature: c"uu".as_ptr(), types: null_t },
+            ];
             (*raw).wm_base_iface = WlInterface {
                 name: c"xdg_wm_base".as_ptr(),
                 version: 2,
@@ -487,6 +521,22 @@ impl XdgShellTables {
                 methods: ptr::addr_of!((*raw).toplevel_requests).cast(),
                 event_count: 2,
                 events: ptr::addr_of!((*raw).toplevel_events).cast(),
+            };
+            (*raw).cursor_shape_manager_iface = WlInterface {
+                name: c"wp_cursor_shape_manager_v1".as_ptr(),
+                version: 1,
+                method_count: 2,
+                methods: ptr::addr_of!((*raw).cursor_manager_requests).cast(),
+                event_count: 0,
+                events: ptr::null(),
+            };
+            (*raw).cursor_shape_device_iface = WlInterface {
+                name: c"wp_cursor_shape_device_v1".as_ptr(),
+                version: 1,
+                method_count: 2,
+                methods: ptr::addr_of!((*raw).cursor_device_requests).cast(),
+                event_count: 0,
+                events: ptr::null(),
             };
         }
         raw

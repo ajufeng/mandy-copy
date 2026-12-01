@@ -55,6 +55,10 @@ impl ProgramMeta {
         } else {
             0
         };
+        let mut osg1_targets = Vec::new();
+        if key.stage == ShaderStage::Fragment {
+            apply_key_mrt_int_masks(&mut osg1_targets, key.uint_mrt_mask, key.sint_mrt_mask);
+        }
         Self {
             stage: key.stage,
             wave_size: key.program_wave,
@@ -67,7 +71,7 @@ impl ProgramMeta {
             max_vertices: 64,
             max_primitives: 64,
             mesh_topology: 2, // Triangles
-            osg1_targets: Vec::new(),
+            osg1_targets,
             ps_inputs: Vec::new(),
             vs_inputs: Vec::new(),
             gs_inputs: Vec::new(),
@@ -114,6 +118,9 @@ impl ProgramMeta {
             if elem.system_value == 64 && elem.semantic_index < 8 {
                 osg1_targets.push((elem.semantic_index, elem.component_type, elem.mask & 0xF));
             }
+        }
+        if key.stage == ShaderStage::Fragment {
+            apply_key_mrt_int_masks(&mut osg1_targets, key.uint_mrt_mask, key.sint_mrt_mask);
         }
         osg1_targets.sort_by_key(|t| t.0);
         let mut vs_inputs: Vec<(u32, ComponentType)> = header
@@ -751,5 +758,29 @@ impl ShaderAbi {
         }
         let bound = b.const_u32(self.lds_bound_dwords);
         Some(b.uless_than(dword_idx, bound))
+    }
+}
+
+/// Applies PSO-derived Fragment MRT integer masks (`uint_mrt_mask` / `sint_mrt_mask`) onto
+/// `osg1_targets` so raw native PS blobs (without DXBC `OSG1`) and integer RTV bindings always
+/// declare matching `OpTypeVector %u32 4` / `OpTypeVector %i32 4` fragment outputs.
+fn apply_key_mrt_int_masks(
+    osg1_targets: &mut Vec<(u32, ComponentType, u8)>,
+    uint_mrt_mask: u8,
+    sint_mrt_mask: u8,
+) {
+    for mrt in 0..8u32 {
+        let ctype = if ((uint_mrt_mask >> mrt) & 1) != 0 {
+            ComponentType::Uint
+        } else if ((sint_mrt_mask >> mrt) & 1) != 0 {
+            ComponentType::Sint
+        } else {
+            continue;
+        };
+        if let Some(existing) = osg1_targets.iter_mut().find(|t| t.0 == mrt) {
+            existing.1 = ctype;
+        } else {
+            osg1_targets.push((mrt, ctype, 0xF));
+        }
     }
 }
