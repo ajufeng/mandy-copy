@@ -106,6 +106,7 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
 | `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
+| `-Ultrawide 3440x1440\|3840x1080\|5120x1440` | native Series X ultrawide, with `-HudPosition center\|edges` for the gameplay HUD ([details](docs/ultrawide.md)) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
 | `-NoPrecompile` | start at once, without translating the shaders first |
 | `-Capture` | F9 in the game saves that frame |

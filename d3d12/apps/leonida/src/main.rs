@@ -6,6 +6,10 @@
 mod agility;
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod heap_budget;
+#[cfg(windows)]
+mod ultrawide;
 mod leonida;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod native_scan;
@@ -196,6 +200,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(&cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Translate { .. }) {
+        if let Some(profile) = ultrawide::Profile::requested()? {
+            profile.configure_shaders();
+        }
+    }
     match cli.command {
         Command::Inspect {
             file,

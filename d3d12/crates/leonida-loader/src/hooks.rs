@@ -125,15 +125,17 @@ fn parse_output(text: &str) -> Option<(u32, u32)> {
 /// The bytes the title reserves for its two scanout buffers of `width` x `height`: RGBA8 in the console's 64 KiB
 /// tiling (128x128 texels a tile), together rounded up to 2 MiB. 0x4000000 for 3840x2160, the title's own figure.
 fn scanout_pool_bytes(width: u32, height: u32) -> u32 {
-    const TWO_MIB: u64 = 2 << 20;
-    let tiles = u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128));
-    ((tiles * 65536 * 2).div_ceil(TWO_MIB) * TWO_MIB) as u32
+    display_pair_bytes((width, height)).next_multiple_of(2 << 20)
+}
+
+fn display_pair_bytes((width, height): (u32, u32)) -> u32 {
+    width.div_ceil(128) * height.div_ceil(128) * 65536 * 2
 }
 
 /// The patches for an output of `width` x `height` in place of 3840x2160: the mode row, the scanout
 /// reservation that fits it, and the Settings viewport pointed at the mode row (it reads a pair of its own
 /// otherwise). All three or none ([`apply_all`]).
-fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
+pub(super) fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
     let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
     let reservation = |bytes: u32| [&[0xB9][..], &bytes.to_le_bytes()].concat();
     let viewport = (OUTPUT_ROW as i64 - (SETTINGS_VIEWPORT as i64 + 8)) as i32;
@@ -159,12 +161,21 @@ fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
     ]
 }
 
+/// The legacy UI allocates two canvas surfaces in the scanout pool.
+pub(super) fn use_legacy_ui(patches: &mut Vec<OwnedPatch>, output: (u32, u32), layout: (u32, u32)) {
+    let reservation = (display_pair_bytes(output) + display_pair_bytes(layout)).next_multiple_of(2 << 20);
+    for patch in patches.iter_mut().filter(|patch| patch.rva == SCANOUT_RESERVATION) {
+        patch.new[1..].copy_from_slice(&reservation.to_le_bytes());
+    }
+    patches.retain(|patch| patch.rva != SETTINGS_VIEWPORT);
+}
+
 /// A patch whose bytes are computed at load time.
-struct OwnedPatch {
-    what: &'static str,
-    rva: usize,
-    expect: Vec<u8>,
-    new: Vec<u8>,
+pub(super) struct OwnedPatch {
+    pub(super) what: &'static str,
+    pub(super) rva: usize,
+    pub(super) expect: Vec<u8>,
+    pub(super) new: Vec<u8>,
 }
 
 impl OwnedPatch {
@@ -374,12 +385,21 @@ fn parse_scale(text: &str) -> Option<f32> {
     (0.2..=1.0).contains(&v).then_some(v)
 }
 
+/// Upper bound for the scene when the title chooses the dynamic scale.
+pub fn render_scale_cap() -> f32 {
+    let scale = std::env::var(RENDER_SCALE_ENV).ok().and_then(|v| parse_scale(&v));
+    let fsr = std::env::var_os(FSR_UPSCALER_ENV).is_some_and(|v| v == "1")
+        && !std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0");
+    scale.filter(|scale| !fsr || FSR_SCALES.iter().any(|(v, _)| (v - scale).abs() < 1e-3))
+        .unwrap_or(1.0)
+}
+
 /// Applies the resolution levers asked for in the environment
 /// ([`RENDER_SCALE_ENV`], [`OWN_UPSCALER_ENV`], [`FSR_UPSCALER_ENV`], [`OUTPUT_ENV`]). Returns how many applied.
 ///
 /// # Safety
 /// As `disarm_watchdog`.
-pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
+pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash, native_output_patched: bool) -> usize {
     let scale = std::env::var(RENDER_SCALE_ENV).ok().filter(|v| !v.trim().is_empty());
     let min = std::env::var(RENDER_SCALE_MIN_ENV).ok().filter(|v| !v.trim().is_empty());
     let pinned = scale.as_deref().and_then(parse_scale).is_some();
@@ -398,7 +418,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         return 0;
     }
     let mut applied = 0;
-    if let Some(text) = output {
+    if let Some(text) = output.filter(|_| !native_output_patched) {
         match parse_output(&text) {
             // The title's own output.
             Some((3840, 2160)) => {}

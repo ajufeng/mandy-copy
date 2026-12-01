@@ -27,8 +27,9 @@
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
 # -Fullscreen    the game's window borderless over its whole monitor (Alt+Enter switches while it runs)
-# -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
-#                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
+# -Ultrawide     native Series X output: 3440x1440, 3840x1080, 5120x1440, or off.
+# -HudPosition   center (default) or edges for the ultrawide gameplay HUD.
+# -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto. -PresentScale fits or stretches the picture.
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
 # -Lowest        the lowest height of the title's own dynamic resolution (1080 by default on Series X): it renders
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
@@ -59,6 +60,8 @@ param(
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
     [switch]$Fullscreen,
+    [ValidateSet('', 'off', '3440x1440', '3840x1080', '5120x1440')][string]$Ultrawide = '',
+    [ValidateSet('', 'center', 'edges')][string]$HudPosition = '',
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
@@ -76,6 +79,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$nativeOutputAsked = $Ultrawide -and $Ultrawide -ne 'off'
+if ($SeriesS -and $nativeOutputAsked) { throw 'Native ultrawide requires Series X.' }
 $repo = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $repo "d3d12"
 $exe = Join-Path $runtime "target\diag\leonida.exe"
@@ -103,6 +108,8 @@ if (-not $SeriesS) {
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
+if ($Ultrawide) { $launch.Ultrawide = $Ultrawide }
+if ($HudPosition) { $launch.HudPosition = $HudPosition }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
 foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
@@ -117,4 +124,5 @@ if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 $launch.Typed = @($PSBoundParameters.Keys | ForEach-Object {
     switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
 })
+if ($nativeOutputAsked -and 'SeriesX' -notin $launch.Typed) { $launch.Typed += 'SeriesX' }
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

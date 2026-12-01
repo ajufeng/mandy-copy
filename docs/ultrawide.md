@@ -1,5 +1,31 @@
 # Ultrawide (21:9, 32:9)
 
+## Native Series X output in the Direct3D 12 runtime
+
+Select **Series X ultrawide output** in the launcher or **Series X Ultrawide** in F1, then start or restart the game.
+The presets are 3440×1440 (21:9), 3840×1080 (32:9), and 5120×1440 (32:9). They use the retail 1.0.2.1 executable
+from your local package. The **Ultrawide HUD** setting places the gameplay HUD in the center or at the edges.
+The pause map uses the wider canvas and startup and loading artwork stays centered.
+
+```powershell
+scripts\play-d3d12.ps1 -Game "E:\path\to\package" -Ultrawide 5120x1440 -HudPosition edges
+```
+
+```sh
+scripts/play-linux.sh /path/to/game_scarlett_master.exe --series-x --ultrawide 3440x1440 --hud-position center
+```
+
+For manual starts, set `LEONIDA_NATIVE_ULTRAWIDE` to a preset and use Series X. `LEONIDA_HUD_POSITION=edges`
+selects the edge HUD, and `LEONIDA_ULTRAWIDE_HUD=0` keeps the stock HUD layout. The window follows the output's
+aspect by default and the existing window shape and fit settings can still override it.
+
+The preset sizes the Xbox display surfaces independently of the scene render scale. The runtime increases the
+render-target and scene-pool budgets when the scene can exceed the stock 2560×1440 pixel count. For scenes wider than
+4096 pixels it translates the retail directional shadow-list shaders with a wider horizontal field and a distinct
+shader-cache key. When Windows reports insufficient commit, lower the render scale or increase the page file.
+
+The notes below describe Mandy's earlier window-only controls and the experiments that led to native output.
+
 How the output size goes from the window to the title and back to the screen, and what the opt-in ultrawide settings
 change. **Measured** means a run, a test or the code shows it (file:line quoted, line numbers as of this note);
 **hypothesis** means nobody has checked it yet.

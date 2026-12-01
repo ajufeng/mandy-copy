@@ -95,7 +95,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
     }
     // SAFETY: just mapped, and no title code has run.
-    let levers = unsafe { crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash) };
+    let levers = unsafe {
+        crate::hooks::resolution_levers(loaded.base(), &prepared.original_hash, prepared.native_output_patched)
+    };
     if levers > 0 {
         tracing::warn!(
             applied = levers,

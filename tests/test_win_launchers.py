@@ -85,6 +85,56 @@ $options = @{
             for args in restart_args[1:]:
                 self.assertNotRegex(args, r"(?:^| )-MotionBlur(?: |$)")
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_native_ultrawide_preserves_render_height_and_f1_restart_choices(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            (root / "leonida-settings.txt").write_text(
+                "LEONIDA_NATIVE_ULTRAWIDE=5120x1440\nLEONIDA_HUD_POSITION=center\n", encoding="utf-8", newline="\n"
+            )
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    NoDlss = $true
+    NoFrameGen = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+    SeriesX = $true
+    Resolution = '1080'
+    Ultrawide = '3840x1080'
+    HudPosition = 'edges'
+}
+& $env:TEST_NVIDIA_LAUNCHER @options
+& $env:TEST_NVIDIA_LAUNCHER @options -MenuRestart
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            lines = result.stdout.splitlines()
+            for key, values in {
+                "LEONIDA_NATIVE_ULTRAWIDE": ["3840x1080", "5120x1440"],
+                "LEONIDA_HUD_POSITION": ["edges", "center"],
+                "LEONIDA_RENDER_SCALE": ["1", "0.75"],
+            }.items():
+                self.assertEqual([line.split("=", 1)[1] for line in lines if line.startswith(key + "=")], values)
+            self.assertFalse(any(line.startswith("LEONIDA_OUTPUT=") for line in lines))
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")

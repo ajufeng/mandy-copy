@@ -112,6 +112,16 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(command, ["sh", os.path.join("/r", "scripts", "play-linux.sh"),
                                    os.path.join("/g", launcher.EXPECTED_EXE), "--series-x"])
 
+    def test_ultrawide_is_forwarded_on_both_platforms_and_skipped_for_series_s(self):
+        selected = launcher.normalise(settings(ultrawide="5120x1440", hud_position="edges"))
+        windows = launcher.play_command(selected, windows=True)
+        linux = launcher.play_command(selected, windows=False)
+        self.assertEqual(windows[-4:], ["-Ultrawide", "5120x1440", "-HudPosition", "edges"])
+        self.assertEqual(linux[-5:], ["--series-x", "--ultrawide", "5120x1440", "--hud-position", "edges"])
+        selected["series_s"] = True
+        self.assertEqual(launcher.switch_args(selected), ["-SeriesS"])
+        self.assertEqual(launcher.normalise(settings(ultrawide="8192x2048"))["ultrawide"], "")
+
     def test_no_game_folder_is_refused(self):
         with self.assertRaises(ValueError):
             launcher.play_command(settings(game_dir="  "), windows=True)

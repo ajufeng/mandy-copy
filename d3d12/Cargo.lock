@@ -282,6 +282,7 @@ dependencies = [
  "leonida-shader",
  "memchr",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

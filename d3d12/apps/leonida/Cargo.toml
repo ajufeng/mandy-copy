@@ -23,6 +23,9 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+
 [features]
 # NVIDIA DLSS for the title's upscale (LEONIDA_UPSCALE=dlss); needs LEONIDA_DLSS_SDK.
 dlss = ["leonida-gpu/dlss"]

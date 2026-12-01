@@ -13770,6 +13770,24 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_placed(
+            texture,
+            state,
+            overlay,
+            [crate::compose::Placement::WHOLE; 2],
+            frame,
+            crate::compose::FrameUi::capture(false),
+        )
+    }
+
+    pub(crate) fn present_placed(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        placement: [crate::compose::Placement; 2],
+        frame: u64,
+        ui: crate::compose::FrameUi,    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         // Leonida: whether the title presents the interface on a plane of its own (what frame generation could be
@@ -13794,16 +13812,55 @@ impl Host {
                 }
             }
         }
+        let source_placement = placement;
+        let mut placement = placement;
+        let mut overlay_centered = false;
+        let mut wide_overlay = false;
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
+            let base_fmt = crate::compose::view(&desc)?;
+            let over_fmt = crate::compose::view(&over_desc)?;
+            if crate::compose::center_series_x_ui() {
+                let (width, height) = crate::world_marker::canvas_size();
+                wide_overlay = width > 3840
+                    && (over_desc.Width, over_desc.Height) == (width as u64, height as u32)
+                    && placement[1].is_whole(over_desc.Width, over_desc.Height);
+                let original = placement[1];
+                let output = (desc.Width, desc.Height);
+                placement[1] = if wide_overlay && ui.centers_wide_overlay() {
+                    original.center_startup_ui(output)
+                } else {
+                    original.center_legacy_ui((over_desc.Width, over_desc.Height), output)
+                };
+                overlay_centered = original != placement[1];
+            }
             Some((
                 over,
                 D3D12_RESOURCE_STATES(over_state as i32),
-                crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
+                base_fmt,
+                over_fmt,
             ))
         });
+        let markers = if crate::world_marker::enabled() {
+            planes.and_then(|(over, ..)| crate::world_marker::layer(over))
+        } else {
+            None
+        };
+        let edges = wide_overlay && std::env::var_os("LEONIDA_HUD_POSITION").is_some_and(|v| v == "edges");
+        let hud_layout = crate::compose::HudLayout::for_present(
+            overlay_centered,
+            wide_overlay,
+            ui,
+            edges,
+            (desc.Width, desc.Height),
+        );
+        let over_read = if hud_layout.uses_split() {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         let format = if planes.is_some() {
             planes_format(crate::fg::active(), present_tenbit(), TEN_REFUSED.load(Ordering::Relaxed))
         } else {
@@ -13881,7 +13938,7 @@ impl Host {
                     // Once: the planes are composed into 8 bits from now on.
                     tracing::warn!(error = %e, "the swap chain does not take 10 bits a channel: the two planes are composed into 8, as before");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, overlay, frame);
+                    return self.present_placed(texture, state_u32, overlay, source_placement, frame, ui);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
@@ -13948,8 +14005,16 @@ impl Host {
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    if over_state != over_read {
+                        pre.push(transition(over, over_state, over_read));
+                    }
+                    if let Some(markers) = &markers {
+                        copy.keep(markers);
+                        pre.push(transition(
+                            markers,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
                     list.ResourceBarrier(&pre);
@@ -13962,7 +14027,10 @@ impl Host {
                         self,
                         compose_slot,
                         list,
-                        [(texture, base_fmt), (over, over_fmt)],
+                        (texture, base_fmt, placement[0]),
+                        Some((over, over_fmt, placement[1])),
+                        markers.as_ref(),
+                        hud_layout,
                         &back,
                         ((placed.left, placed.top), (width, height)),
                     ) {
@@ -13987,8 +14055,15 @@ impl Host {
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                    if over_state != over_read {
+                        post.push(transition(over, over_read, over_state));
+                    }
+                    if let Some(markers) = &markers {
+                        post.push(transition(
+                            markers,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        ));
                     }
                     post.push(transition(
                         &back,
@@ -14114,7 +14189,8 @@ impl Host {
             }
             // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
             // last on the list before `Present`. Series S's base plane is the colour without the interface.
-            let hudless = (composed && whole).then_some((texture, state_u32));
+            let hudless = (composed && whole && placement[0].is_whole(desc.Width, desc.Height))
+                .then_some((texture, state_u32));
             crate::fsr::before_present(
                 &self.device,
                 &p.swap_chain,

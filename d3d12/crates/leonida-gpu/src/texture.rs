@@ -1525,6 +1525,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // dedicated per-list upload buffer through the list's GPU fence so
     // concurrent frames never overwrite each other or stall on staging hashes.
     if staging.movie_plane() {
+        crate::compose::note_movie_upload();
         let (at, len) = staging.memory();
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;

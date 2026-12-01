@@ -1000,6 +1000,65 @@ struct RetailPlane {
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
 #[cfg(windows)]
+fn placement(parameters: *const Plane, index: usize, texture: This) -> crate::compose::Placement {
+    let mut whole = crate::compose::Placement::WHOLE;
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>();
+    let mut bytes = [0; size_of::<RetailPlane>()];
+    if parameters.is_null() || !crate::host::read_into(at, &mut bytes) {
+        return whole;
+    }
+    // SAFETY: the bytes of a `RetailPlane`, copied.
+    let plane = unsafe { bytes.as_ptr().cast::<RetailPlane>().read_unaligned() };
+    let size = crate::resource::host_resource(texture).map(|t| {
+        // SAFETY: a live host resource.
+        let d = unsafe { t.GetDesc() };
+        (d.Width, d.Height)
+    });
+    if !plane.source_rects.is_null()
+        && let Some((width, height)) = size
+    {
+        let mut rect = [0; 16];
+        if crate::host::read_into(plane.source_rects.cast(), &mut rect) {
+            let r: [i32; 4] = std::array::from_fn(|i| {
+                i32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            whole.source = source_rect(r, width, height);
+        }
+    }
+    if !plane.destination.is_null() {
+        let mut rect = [0; 16];
+        if crate::host::read_into(plane.destination.cast(), &mut rect) {
+            let r: [f32; 4] = std::array::from_fn(|i| {
+                f32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            whole.dest = dest_rect(r);
+        }
+    }
+    whole
+}
+
+/// A source rectangle (left, top, right, bottom) inside a `width` by
+/// `height` texture, with an area.
+#[cfg(windows)]
+fn source_rect([l, t, r, b]: [i32; 4], width: u64, height: u32) -> Option<[i32; 4]> {
+    let inside =
+        0 <= l && l < r && i64::from(r) <= width as i64 && 0 <= t && t < b && b as u32 <= height;
+    inside.then_some([l, t, r, b])
+}
+
+/// A place on the screen (fractions: left, top, right, bottom) inside it,
+/// with an area.
+#[cfg(windows)]
+fn dest_rect([l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
+    let unit = |v: f32| (0.0..=1.0).contains(&v);
+    let inside = [l, t, r, b].into_iter().all(unit) && l < r && t < b;
+    inside.then_some([l, t, r, b])
+}
+
+#[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
     // caller using a different layout can still present its base plane safely.
@@ -1227,7 +1286,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(windows, feature = "diagnostics"))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1364,11 +1423,22 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let placement = placements(
+            plane_parameters,
+            base_res,
+            overlay.as_ref().map(|(r, ..)| *r as This),
+        );
+        let ui = crate::compose::FrameUi::capture(crate::compose::movie_active(frame));
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
+            Shown {
+                frame,
+                resource,
+                ui,
+                placement,
+            },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1400,11 +1470,22 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        let placement = placements(
+            plane_parameters,
+            Some(resource),
+            overlay.as_ref().map(|(r, ..)| *r),
+        );
+        let ui = crate::compose::FrameUi::capture(crate::compose::movie_active(frame));
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
+            Shown {
+                frame,
+                resource: resource as usize,
+                ui,
+                placement,
+            },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1438,6 +1519,24 @@ fn frame_ends() {
 struct Shown {
     frame: u64,
     resource: usize,
+    ui: crate::compose::FrameUi,
+    placement: [crate::compose::Placement; 2],
+}
+
+#[cfg(windows)]
+fn placements(
+    parameters: *const Plane,
+    base: Option<This>,
+    over: Option<This>,
+) -> [crate::compose::Placement; 2] {
+    use crate::compose::Placement;
+    if !crate::world_marker::enabled() || over.is_none() {
+        return [Placement::WHOLE; 2];
+    }
+    [
+        base.map_or(Placement::WHOLE, |r| placement(parameters, 0, r)),
+        over.map_or(Placement::WHOLE, |r| placement(parameters, 1, r)),
+    ]
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1451,7 +1550,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.ui);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

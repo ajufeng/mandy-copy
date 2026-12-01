@@ -54,14 +54,28 @@ pub fn run(
     leonida_hle::modules::lifecycle::wait_for_previous();
     let cfg = leonida_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = leonida_loader::prepare(&original)?;
+    let mut prepared = leonida_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match leonida_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    let native = super::ultrawide::Profile::requested()?;
+    let (images, wide_ui) = if let Some(profile) = native {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "native ultrawide requires Series X");
+        let layout = profile.prepare(&mut prepared, execute)?;
+        profile.configure_shaders();
+        leonida_gpu::aspect::set_native_output(profile.output());
+        let (width, height) = profile.output();
+        println!("display        Series X native ultrawide {width}x{height}");
+        // Both the display and the heap patches contribute to the cached image bytes.
+        let variant = blake3::hash(&prepared.bytes).to_hex();
+        let folder = cfg.cache_subdir(&format!("images/ultrawide-{}", &variant[..16]))?;
+        (folder, layout.map(|layout| (profile.output(), layout)))
+    } else {
+        (cfg.cache_subdir("images")?, None)
+    };
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = leonida_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -72,6 +86,11 @@ pub fn run(
     drop(prepared);
     drop(original);
     leonida_hle::runtime::set_main_image(image.base());
+    if execute && let Some((output, layout)) = wide_ui {
+        // SAFETY: the display profile has verified this build, and the title has not run.
+        unsafe { leonida_hle::ultrawide::install(image.base(), output, layout) }
+            .map_err(anyhow::Error::msg)?;
+    }
     // Where the Lua mods' memory scan looks (`LEONIDA_LUA=0`: nothing reads it).
     leonida_lua::set_image(image.base(), image.info().size_of_image as usize);
     leonida_hle::runtime::set_image_path(image.base(), exe);

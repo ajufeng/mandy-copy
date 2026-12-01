@@ -3,7 +3,7 @@
 # the package (scripts/fetch_vkd3d_proton.py puts it in vkd3d-proton/ beside this script), so nothing else needs to be
 # downloaded for Direct3D 12. Wine itself and a Vulkan driver (Mesa or NVIDIA's) are the system's.
 #
-#   ./play-linux.sh /path/to/your/game_scarlett_master.exe [--series-x]
+#   ./play-linux.sh /path/to/your/game_scarlett_master.exe [--series-x] [--ultrawide 3440x1440] [--hud-position edges]
 #
 # Leonida keeps its own Wine prefix (LEONIDA_WINEPREFIX, default ~/.local/share/leonida/prefix): the bundled
 # d3d12.dll and d3d12core.dll are installed there and preferred over Wine's (WINEDLLOVERRIDES), so no other prefix
@@ -11,13 +11,36 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 /path/to/game_scarlett_master.exe [--series-x]" >&2
+    echo "usage: $0 /path/to/game_scarlett_master.exe [--series-x] [--ultrawide WIDTHxHEIGHT|off] [--hud-position center|edges]" >&2
     exit 2
 fi
 game_exe=$1
 shift
 console=series-s
-if [ "${1:-}" = "--series-x" ]; then console=series-x; fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --series-x)
+            console=series-x ;;
+        --ultrawide)
+            case "${2:-}" in
+                off|3440x1440|3840x1080|5120x1440) export LEONIDA_NATIVE_ULTRAWIDE="$2" ;;
+                *) echo "--ultrawide wants off, 3440x1440, 3840x1080, or 5120x1440" >&2; exit 2 ;;
+            esac
+            shift ;;
+        --hud-position)
+            case "${2:-}" in
+                center|edges) export LEONIDA_HUD_POSITION="$2" ;;
+                *) echo "--hud-position wants center or edges" >&2; exit 2 ;;
+            esac
+            shift ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+case "${LEONIDA_NATIVE_ULTRAWIDE:-}" in
+    ''|off|0) ;;
+    *) [ "$console" = series-x ] || { echo "Native ultrawide requires --series-x" >&2; exit 2; } ;;
+esac
 [ -f "$game_exe" ] || { echo "No $game_exe" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")" && pwd)

@@ -22,6 +22,8 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    #[cfg(windows)]
+    pub(crate) native_output_patched: bool,
 }
 
 impl PreparedImage {
@@ -107,6 +109,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     }
 
     Ok(PreparedImage {
+        #[cfg(windows)]
+        native_output_patched: false,
         info,
         bytes,
         original_hash: blake3::hash(original),

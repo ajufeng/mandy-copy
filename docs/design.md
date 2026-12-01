@@ -292,6 +292,10 @@ Test shaders are in `<work>\gputest`.
 
 ### Translator status and runtime contract
 
+| Direct3D 12 shader rule | Contract and evidence |
+|---|---|
+| Wide directional shadow lists | The Series X retail shader writers and readers use 9 horizontal and 7 vertical tile-coordinate bits above a 4096-pixel scene width. The rewrite checks both the shader digest and the words it replaces. The wide layout has a separate shader-cache key. Synthetic writer and reader fixtures in `d3d12/crates/leonida-shader/src/emit/wide_shadow_tiles.rs` check the packing and that mismatched words are left intact. |
+
 Full corpus (verified pixel-shader inputs incl. front face, ACO-confirmed 16-bit semantics, `vcc_hi` as an SGPR,
 code-embedded data via `s_getpc_b64`, global memory, exact packed-f16 modifiers): **All 26,503 shaders translate and pass `spirv-val`** (Vulkan 1.2 target, `--allow-offset-texture-operand`): 2,236 VS, 12,101 PS, 2,689 CS, 9,282 mesh, 195 geometry. `spirv/index.json` lists each one's requirements. Output:
 `<work>\shaders\spirv\` (`.spvasm` + `.spv`), and the log is `<work>\shaders\spirv_run.log`.

@@ -24,7 +24,8 @@ Standard library only (`tools/leonida_launcher.py`).
 - **Settings**: the game folder (a picker, and a check that `game_scarlett_master.exe` is in it), the data folder
   (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
   `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), `-SeriesX`, `-Quality`, `-Resolution`
-  (default = none), `-Capture`, `-Log`. On Linux only the game folder and Series X are used.
+  (default = none), `-Capture`, `-Log`. Series X offers native 21:9 and 32:9 outputs and a center or edge HUD
+  under [Ultrawide](ultrawide.md). Linux supports the game folder, Series X and the native ultrawide options.
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
 - **Saves**: the D3D12 runtime's saves under the data folder, `<data>\data\7952987A\saves\<user id>\<configuration>\<Name>~<FNV-1a 64

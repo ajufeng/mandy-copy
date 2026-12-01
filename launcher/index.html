@@ -420,7 +420,7 @@ for (const img of document.querySelectorAll("img[data-logo]")) {
 // The keys are those of the launcher's settings file (tools/leonida_launcher.py). Two controls stand for two keys
 // each: `console` (series_s, series_x) and `upscale` (dlss, off = -NoDlss, and dlss_mode, -Dlss <mode>).
 const DEFAULTS = { game_dir: "", data_dir: "", mods_dir: "", background: "", series_s: false, series_x: false, dlss: true, dlss_mode: "", resolution: "",
-  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
+  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ultrawide: "", hud_position: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
   capture: false, log: false };
 const GROUPS = [
   { title: "Folders", fields: [
@@ -432,6 +432,10 @@ const GROUPS = [
   { title: "Picture", fields: [
     { key: "console", kind: "seg", label: "Console profile", options: [["x", "Series X"], ["s", "Series S"]],
       help: "Series X renders 2560x1440 for a 3840x2160 output. Series S is lighter: the game's own 720p picture, taken to 1080p." },
+    { key: "ultrawide", kind: "seg", label: "Native ultrawide output", when: s => consoleOf(s) === "x",
+      options: [["", "Default"], ["off", "Off"], ["3440x1440", "3440×1440"], ["3840x1080", "3840×1080"], ["5120x1440", "5120×1440"]] },
+    { key: "hud_position", kind: "seg", label: "Ultrawide HUD", when: s => consoleOf(s) === "x" && s.ultrawide !== "off",
+      options: [["", "Default"], ["center", "Center"], ["edges", "Screen edges"]] },
     { key: "upscale", kind: "seg", label: "Upscaling", windows: true,
       options: [["default", "Default"], ["quality", "DLSS Quality"], ["balanced", "Balanced"], ["performance", "Performance"], ["ultra", "Ultra"], ["off", "Off"]],
       help: "Default is the game's own upscaler on Series X. A DLSS mode renders at 1440, 1296, 1080 or 720 lines of the 2160. Off stretches the picture." },
@@ -446,8 +450,8 @@ const GROUPS = [
     { key: "smooth_motion", kind: "switch", label: "NVIDIA Smooth Motion", windows: true,
       help: "The driver shows twice the frames (RTX 40 and 50). One start with it ended after 2.4 s on 27 Nov 2026." } ] },
   { title: "Window", fields: [
-    { key: "aspect", kind: "seg", label: "Shape", windows: true, options: [["", "16:9"], ["21:9", "21:9"], ["32:9", "32:9"], ["auto", "The screen's"]], help: "The game still draws 16:9." },
-    { key: "present_scale", kind: "seg", label: "The 16:9 picture in it", windows: true, options: [["", "Centred, black bars"], ["stretch", "Stretched"]], when: s => !!s.aspect },
+    { key: "aspect", kind: "seg", label: "Shape", windows: true, options: [["", "Game output"], ["21:9", "21:9"], ["32:9", "32:9"], ["auto", "The screen's"]] },
+    { key: "present_scale", kind: "seg", label: "Picture fitting", windows: true, options: [["", "Centred, black bars"], ["stretch", "Stretched"]], when: s => !!s.aspect },
     { key: "adapter", kind: "text", label: "Graphics card", windows: true, placeholder: "Windows' default card",
       help: "On a PC with more than one: part of its name (5060) or its index (#1)." } ] },
   { title: "Start", fields: [
@@ -484,6 +488,8 @@ function switchArgs(s) {
   if (s.series_x && !s.series_s) a.push("-SeriesX");
   if (s.quality) a.push("-Quality");
   if (s.resolution && !(s.dlss && s.dlss_mode)) a.push("-Resolution", s.resolution);
+  if (!s.series_s && s.ultrawide) a.push("-Ultrawide", s.ultrawide);
+  if (!s.series_s && s.hud_position) a.push("-HudPosition", s.hud_position);
   if (s.aspect) { a.push("-Aspect", s.aspect); if (s.present_scale) a.push("-PresentScale", s.present_scale); }
   if (s.adapter.trim()) a.push("-Adapter", s.adapter.trim());
   if (s.capture) a.push("-Capture");
@@ -504,7 +510,8 @@ function facts(s) {
     : s.resolution ? s.resolution + " lines, game's upscaler"
     : lighter ? "720p to 1080p" : "1440 lines, game's upscaler";
   const frames = (s.frame_gen ? "Frame generation " + s.frame_gen + "x" : "No generated frames") + (s.smooth_motion ? ", Smooth Motion" : "");
-  const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", black bars") : "16:9";
+  const nativeOutput = !lighter && s.ultrawide && s.ultrawide !== "off" ? s.ultrawide : "";
+  const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", fitted") : nativeOutput || "Game output";
   const start = s.precompile ? "Shaders prepared first" : "Starts at once";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
           ["Window", shape], ["Start", start + (s.capture ? ", F9 captures" : "") + (s.log ? ", log file" : "")]];

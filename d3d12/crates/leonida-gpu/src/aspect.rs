@@ -17,6 +17,13 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Keeps the top-level window in the native output's shape by default.
+pub fn set_native_output(output: (u32, u32)) {
+    let _ = NATIVE_OUTPUT.set(output);
+}
+
 /// What `LEONIDA_ASPECT` can say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Asked {
@@ -59,12 +66,14 @@ pub fn resolve(asked: Option<Asked>, screen: Option<(u32, u32)>) -> Option<f64> 
 pub fn asked() -> Option<f64> {
     static ASKED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        let text = std::env::var("LEONIDA_ASPECT").ok()?;
-        let asked = parse(&text);
-        if asked.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "off" | "none") {
-            tracing::warn!(text, "LEONIDA_ASPECT wants 21:9, 32:9, W:H, a number from 1 to 4, or auto; ignored");
-        }
-        resolve(asked, screen())
+        let shape = std::env::var("LEONIDA_ASPECT").ok().and_then(|text| {
+            let asked = parse(&text);
+            if asked.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "off" | "none") {
+                tracing::warn!(text, "LEONIDA_ASPECT wants 21:9, 32:9, W:H, a number from 1 to 4, or auto; ignored");
+            }
+            resolve(asked, screen())
+        });
+        shape.or_else(|| NATIVE_OUTPUT.get().map(|&(w, h)| f64::from(w) / f64::from(h)))
     })
 }
 

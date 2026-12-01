@@ -695,13 +695,25 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod wide_shadow_tiles;
+
+/// Whether the directional-shadow list uses wider tile coordinates.
+pub fn wide_shadow_tiles_enabled() -> bool {
+    wide_shadow_tiles::on()
+}
+
+/// Selects the wide directional-shadow layout before shader translation starts.
+pub fn enable_wide_shadow_tiles() {
+    wide_shadow_tiles::enable();
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -713,6 +725,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if wide_shadow_tiles_enabled() {
+        wide_shadow_tiles::rewrite(c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

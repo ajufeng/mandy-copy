@@ -69,7 +69,9 @@ const ITEMS: &[Item] = &[
     // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
     Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR 3 FRAME GEN 2X (RTX 20/30)", values: UNSET_ON, live: false },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
-    Item { var: "LEONIDA_ASPECT", label: "WINDOW SHAPE", values: &[("", "16:9 (GAME)"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "AS THE SCREEN")], live: false },
+    Item { var: "LEONIDA_NATIVE_ULTRAWIDE", label: "SERIES X ULTRAWIDE", values: &[("", "OFF"), ("3440x1440", "3440x1440"), ("3840x1080", "3840x1080"), ("5120x1440", "5120x1440")], live: false },
+    Item { var: "LEONIDA_HUD_POSITION", label: "ULTRAWIDE HUD", values: &[("", "CENTER"), ("edges", "SCREEN EDGES")], live: true },
+    Item { var: "LEONIDA_ASPECT", label: "WINDOW SHAPE", values: &[("", "GAME OUTPUT"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "AS THE SCREEN")], live: false },
     Item { var: "LEONIDA_PRESENT_SCALE", label: "PICTURE IN ANOTHER SHAPE", values: &[("", "BY WINDOW SHAPE"), ("fit", "BARS"), ("stretch", "STRETCH")], live: true },
     // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
     // switches while it runs either way.
@@ -119,7 +121,11 @@ const ITEMS: &[Item] = &[
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
 fn get(var: &str) -> String {
-    std::env::var(var).unwrap_or_default()
+    let value = std::env::var(var).unwrap_or_default();
+    match (var, value.as_str()) {
+        ("LEONIDA_NATIVE_ULTRAWIDE", "off" | "0") | ("LEONIDA_HUD_POSITION", "center") => String::new(),
+        _ => value,
+    }
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed

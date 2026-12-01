@@ -42,6 +42,10 @@ pub(crate) fn counts() -> (u64, u64) {
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 fn build() -> [u8; 32] {
+    build_for_shadow_layout(leonida_shader::emit::wide_shadow_tiles_enabled())
+}
+
+fn build_for_shadow_layout(wide: bool) -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
@@ -106,6 +110,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if wide {
+        hash.update(b"LEONIDA_WIDE_SHADOW_TILES=1\0");
+    }
     for value in leonida_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -638,6 +645,13 @@ mod tests {
             }],
             half_views: vec![(0, 8), (4, 0)],
         }
+    }
+
+    #[test]
+    fn wide_shadow_tiles_have_a_separate_cache_key() {
+        let compact = build_for_shadow_layout(false);
+        assert_ne!(compact, build_for_shadow_layout(true));
+        assert_eq!(build_for_shadow_layout(false), compact);
     }
 
     #[test]

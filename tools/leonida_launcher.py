@@ -36,6 +36,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
 FRAME_GEN = (0, 2, 3, 4, 5, 6)
+ULTRAWIDE_OUTPUTS = ("", "off", "3440x1440", "3840x1080", "5120x1440")
+HUD_POSITIONS = ("", "center", "edges")
 PRESENT_SCALES = ("", "fit", "stretch")
 ASPECT = re.compile(r"^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$")   # the script's own pattern for -Aspect
 ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a card's name, or #<index>
@@ -55,6 +57,8 @@ DEFAULTS: dict = {
     "series_s": False,       # -SeriesS (the script's default is Series X)
     "dlss_mode": "",         # -Dlss <mode>, empty = the profile's own path
     "frame_gen": 0,          # -FrameGen <n>, 0 = off
+    "ultrawide": "",         # -Ultrawide <output>, empty = follow the F1 settings
+    "hud_position": "",      # -HudPosition <position>, empty = follow the F1 settings
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
@@ -62,7 +66,7 @@ DEFAULTS: dict = {
 }
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES}
+                 "present_scale": PRESENT_SCALES, "ultrawide": ULTRAWIDE_OUTPUTS, "hud_position": HUD_POSITIONS}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 
 
@@ -149,6 +153,11 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-Quality")
     if settings["resolution"] and not (settings["dlss"] and settings["dlss_mode"]):
         args += ["-Resolution", settings["resolution"]]   # the script wants it left out with a DLSS mode
+    if not settings["series_s"]:
+        if settings["ultrawide"]:
+            args += ["-Ultrawide", settings["ultrawide"]]
+        if settings["hud_position"]:
+            args += ["-HudPosition", settings["hud_position"]]
     if settings["aspect"]:
         args += ["-Aspect", settings["aspect"]]
         if settings["present_scale"]:
@@ -173,10 +182,14 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
         if settings["data_dir"].strip():
             command += ["-Data", settings["data_dir"].strip()]
         return command + switch_args(settings)
-    # scripts/play-linux.sh takes the executable and --series-x; the other options are Windows launcher switches.
     command = ["sh", os.path.join(repo, "scripts", "play-linux.sh"), os.path.join(game, EXPECTED_EXE)]
-    if settings["series_x"]:
+    if settings["series_x"] or (not settings["series_s"] and settings["ultrawide"] not in ("", "off")):
         command.append("--series-x")
+    if not settings["series_s"]:
+        if settings["ultrawide"]:
+            command += ["--ultrawide", settings["ultrawide"]]
+        if settings["hud_position"]:
+            command += ["--hud-position", settings["hud_position"]]
     return command
 
 
@@ -695,9 +708,18 @@ def run_gui() -> int:
             ttk.Combobox(options, textvariable=res, state="readonly", width=12,
                          values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=4, column=1, sticky="w",
                                                                                   pady=(10, 0))
+            for row, key, label, values in (
+                (5, "ultrawide", "Series X ultrawide output", ULTRAWIDE_OUTPUTS),
+                (6, "hud_position", "Ultrawide HUD position", HUD_POSITIONS),
+            ):
+                ttk.Label(options, text=label).grid(row=row, column=0, sticky="w", pady=(6, 0))
+                var = tk.StringVar(value=self.settings[key] or "default")
+                self.vars[key] = var
+                ttk.Combobox(options, textvariable=var, state="readonly", width=12,
+                             values=["default", *values[1:]]).grid(row=row, column=1, sticky="w", pady=(6, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
-                          "game folder and the Series X profile; the other options are for Windows.",
+                          "game folder, Series X profile and ultrawide settings.",
                           style="Muted.TLabel", wraplength=720).grid(row=9, column=0, columnspan=3, sticky="w",
                                                                      pady=(10, 0))
             buttons = ttk.Frame(inner)
@@ -724,7 +746,7 @@ def run_gui() -> int:
         def collect_settings(self):
             for key, var in self.vars.items():
                 value = var.get()
-                if key == "resolution":
+                if key in ("resolution", "ultrawide", "hud_position"):
                     value = "" if value == "default" else value
                 self.settings[key] = value.strip() if isinstance(value, str) else value
             self.settings = normalise(self.settings)
