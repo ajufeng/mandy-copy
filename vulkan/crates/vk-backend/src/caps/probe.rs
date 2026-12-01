@@ -7,7 +7,9 @@ use vk_memory::{MemoryHeapInfo, MemoryTypeInfo};
 
 use super::vk_ext::{
     PhysicalDeviceMaintenance7FeaturesKHR, PhysicalDeviceMaintenance7PropertiesKHR,
-    PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDeviceVulkan14Features,
+    PhysicalDeviceMaintenance8FeaturesKHR, PhysicalDeviceMaintenance10FeaturesKHR,
+    PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDeviceShaderFmaFeaturesKHR,
+    PhysicalDeviceVulkan14Features,
 };
 use super::{
     DescriptorLimits, DeviceCapabilities, DeviceIdentity, DeviceTier, PNextChainPlan,
@@ -123,6 +125,13 @@ impl DeviceCapabilities {
         let mut interlock_feat = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
         let mut sliced_3d_feat = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
         let mut maint5_feat = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let mut swapchain_maint1_feat =
+            vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+        let mut xfb_feat = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+        let mut shader_fma_feat = PhysicalDeviceShaderFmaFeaturesKHR::default();
+        let mut shader_clock_feat = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
+        let mut maint8_feat = PhysicalDeviceMaintenance8FeaturesKHR::default();
+        let mut maint10_feat = PhysicalDeviceMaintenance10FeaturesKHR::default();
 
         // Never chain both `PhysicalDeviceVulkan14Features` and any promoted-to-1.4 extension
         // feature struct (`HostImageCopyFeaturesEXT`, `Maintenance5FeaturesKHR`,
@@ -218,6 +227,24 @@ impl DeviceCapabilities {
         }
         if !query_v14_features && chain_plan.khr_maintenance5 {
             feat2 = feat2.push_next(&mut maint5_feat);
+        }
+        if chain_plan.khr_swapchain_maintenance1 || chain_plan.ext_swapchain_maintenance1 {
+            feat2 = feat2.push_next(&mut swapchain_maint1_feat);
+        }
+        if chain_plan.ext_transform_feedback {
+            feat2 = feat2.push_next(&mut xfb_feat);
+        }
+        if chain_plan.khr_shader_fma {
+            feat2 = feat2.push_next(&mut shader_fma_feat);
+        }
+        if chain_plan.khr_shader_clock {
+            feat2 = feat2.push_next(&mut shader_clock_feat);
+        }
+        if chain_plan.khr_maintenance8 {
+            feat2 = feat2.push_next(&mut maint8_feat);
+        }
+        if chain_plan.khr_maintenance10 {
+            feat2 = feat2.push_next(&mut maint10_feat);
         }
         let f10 = if effective_api >= vk::API_VERSION_1_1 {
             // SAFETY: Every chained pNext struct is strictly validated against `chain_plan`.
@@ -490,7 +517,10 @@ impl DeviceCapabilities {
             tier: DeviceTier::Unsupported,
             sparse_binding: f10.sparse_binding == vk::TRUE,
             sparse_residency_buffer: f10.sparse_residency_buffer == vk::TRUE,
+            sparse_residency_image2_d: f10.sparse_binding == vk::TRUE
+                && f10.sparse_residency_image2_d == vk::TRUE,
             sparse_residency_aliased: f10.sparse_residency_aliased == vk::TRUE,
+            robust_buffer_access: f10.robust_buffer_access == vk::TRUE,
             residency_non_resident_strict: props10.sparse_properties.residency_non_resident_strict
                 == vk::TRUE,
             geometry_shader: f10.geometry_shader == vk::TRUE,
@@ -584,6 +614,9 @@ impl DeviceCapabilities {
             supported_subgroup_ops: props11.subgroup_supported_operations,
             mesh_shader: chain_plan.ext_mesh_shader && mesh_feat.mesh_shader == vk::TRUE,
             task_shader: chain_plan.ext_mesh_shader && mesh_feat.task_shader == vk::TRUE,
+            mesh_shader_queries: chain_plan.ext_mesh_shader
+                && mesh_feat.mesh_shader == vk::TRUE
+                && mesh_feat.mesh_shader_queries == vk::TRUE,
             image_view_min_lod: chain_plan.ext_image_view_min_lod
                 && min_lod_feat.min_lod == vk::TRUE,
             shader_image_atomic_int64,
@@ -595,6 +628,9 @@ impl DeviceCapabilities {
             min_imported_host_pointer_alignment: ext_host_mem_props
                 .min_imported_host_pointer_alignment,
             null_descriptor: chain_plan.ext_robustness2 && robust2_feat.null_descriptor == vk::TRUE,
+            robust_buffer_access2: chain_plan.ext_robustness2
+                && f10.robust_buffer_access == vk::TRUE
+                && robust2_feat.robust_buffer_access2 == vk::TRUE,
             conditional_rendering: chain_plan.ext_conditional_rendering
                 && cond_render_feat.conditional_rendering == vk::TRUE,
             dynamic_rendering_unused_attachments: chain_plan
@@ -636,6 +672,28 @@ impl DeviceCapabilities {
             maintenance5_via_vulkan14,
             a8_unorm_supported,
             swapchain: chain_plan.khr_swapchain,
+            depth_range_unrestricted: chain_plan.ext_depth_range_unrestricted,
+            swapchain_maintenance1: (chain_plan.khr_swapchain_maintenance1
+                || chain_plan.ext_swapchain_maintenance1)
+                && swapchain_maint1_feat.swapchain_maintenance1 == vk::TRUE,
+            swapchain_maintenance1_khr: chain_plan.khr_swapchain_maintenance1
+                && swapchain_maint1_feat.swapchain_maintenance1 == vk::TRUE,
+            calibrated_timestamps: chain_plan.khr_calibrated_timestamps
+                || chain_plan.ext_calibrated_timestamps,
+            calibrated_timestamps_khr: chain_plan.khr_calibrated_timestamps,
+            transform_feedback: chain_plan.ext_transform_feedback
+                && xfb_feat.transform_feedback == vk::TRUE,
+            geometry_streams: chain_plan.ext_transform_feedback
+                && f10.geometry_shader == vk::TRUE
+                && xfb_feat.geometry_streams == vk::TRUE,
+            shader_fma_float32: chain_plan.khr_shader_fma
+                && shader_fma_feat.shader_fma_float32 == vk::TRUE,
+            shader_subgroup_clock: chain_plan.khr_shader_clock
+                && shader_clock_feat.shader_subgroup_clock == vk::TRUE,
+            shader_device_clock: chain_plan.khr_shader_clock
+                && shader_clock_feat.shader_device_clock == vk::TRUE,
+            maintenance8: chain_plan.khr_maintenance8 && maint8_feat.maintenance8 == vk::TRUE,
+            maintenance10: chain_plan.khr_maintenance10 && maint10_feat.maintenance10 == vk::TRUE,
             d16_unorm_s8_uint_supported,
             ms_fallback_samples,
             max_push_constants_size: limits.max_push_constants_size,

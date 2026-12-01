@@ -10,8 +10,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 use parking_lot::Mutex;
 
-use crate::caps::c_char_array_to_str;
+use crate::caps::{KHR_SURFACE_MAINTENANCE1_NAME, c_char_array_to_str};
 use crate::error::{BackendError, VkResultExt};
+
+/// Which `surface_maintenance1` instance extension variant is active on [`VulkanInstance`].
+///
+/// `VK_KHR_surface_maintenance1` and `VK_EXT_surface_maintenance1` are strictly mutually
+/// exclusive and both require `VK_KHR_get_surface_capabilities2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SurfaceMaintenance1Variant {
+    /// Neither `VK_KHR_surface_maintenance1` nor `VK_EXT_surface_maintenance1` is enabled.
+    #[default]
+    None,
+    /// `VK_KHR_surface_maintenance1` is enabled (preferred over EXT).
+    Khr,
+    /// `VK_EXT_surface_maintenance1` is enabled (mutually-exclusive fallback).
+    Ext,
+}
+
+/// Selects the spec-valid `surface_maintenance1` instance extension variant from `avail_exts`.
+///
+/// Strictly requires `get_surface_capabilities2_enabled == true` and prefers KHR over EXT.
+pub fn select_surface_maintenance1(
+    avail_exts: &BTreeSet<String>,
+    get_surface_capabilities2_enabled: bool,
+) -> SurfaceMaintenance1Variant {
+    if !get_surface_capabilities2_enabled {
+        return SurfaceMaintenance1Variant::None;
+    }
+    if KHR_SURFACE_MAINTENANCE1_NAME
+        .to_str()
+        .is_ok_and(|s| avail_exts.contains(s))
+    {
+        SurfaceMaintenance1Variant::Khr
+    } else if vk::EXT_SURFACE_MAINTENANCE1_NAME
+        .to_str()
+        .is_ok_and(|s| avail_exts.contains(s))
+    {
+        SurfaceMaintenance1Variant::Ext
+    } else {
+        SurfaceMaintenance1Variant::None
+    }
+}
 
 /// Environment variable enabling `VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils`.
 pub const ENV_VK_VALIDATION: &str = "LEONIDA_VK_VALIDATION";
@@ -139,6 +179,8 @@ pub struct VulkanInstance {
     validation_active: bool,
     sync_validation_active: bool,
     swapchain_colorspace_enabled: bool,
+    get_surface_capabilities2_enabled: bool,
+    surface_maintenance1: SurfaceMaintenance1Variant,
     debug_utils: Option<ash::ext::debug_utils::Instance>,
     debug_messenger: vk::DebugUtilsMessengerEXT,
     /// Boxed state pointed to by debug-utils `pUserData`.
@@ -218,15 +260,37 @@ impl VulkanInstance {
         }
 
         let mut swapchain_colorspace_enabled = false;
-        if config.surface_mode != SurfaceMode::Headless && config.request_swapchain_colorspace {
-            let cs_name = vk::EXT_SWAPCHAIN_COLORSPACE_NAME;
-            if cs_name
+        let mut get_surface_capabilities2_enabled = false;
+        let mut surface_maintenance1 = SurfaceMaintenance1Variant::None;
+        if config.surface_mode != SurfaceMode::Headless {
+            if config.request_swapchain_colorspace {
+                let cs_name = vk::EXT_SWAPCHAIN_COLORSPACE_NAME;
+                if cs_name
+                    .to_str()
+                    .map(|s| avail_exts.contains(s))
+                    .unwrap_or(false)
+                {
+                    enabled_exts.push(cs_name.as_ptr());
+                    swapchain_colorspace_enabled = true;
+                }
+            }
+            if vk::KHR_GET_SURFACE_CAPABILITIES2_NAME
                 .to_str()
-                .map(|s| avail_exts.contains(s))
-                .unwrap_or(false)
+                .is_ok_and(|s| avail_exts.contains(s))
             {
-                enabled_exts.push(cs_name.as_ptr());
-                swapchain_colorspace_enabled = true;
+                enabled_exts.push(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME.as_ptr());
+                get_surface_capabilities2_enabled = true;
+            }
+            surface_maintenance1 =
+                select_surface_maintenance1(&avail_exts, get_surface_capabilities2_enabled);
+            match surface_maintenance1 {
+                SurfaceMaintenance1Variant::Khr => {
+                    enabled_exts.push(KHR_SURFACE_MAINTENANCE1_NAME.as_ptr());
+                }
+                SurfaceMaintenance1Variant::Ext => {
+                    enabled_exts.push(vk::EXT_SURFACE_MAINTENANCE1_NAME.as_ptr());
+                }
+                SurfaceMaintenance1Variant::None => {}
             }
         }
 
@@ -270,7 +334,11 @@ impl VulkanInstance {
             .to_str()
             .map(|s| avail_exts.contains(s))
             .unwrap_or(false);
-        let enable_debug_utils = want_validation && has_debug_utils;
+        // Always enable `VK_EXT_debug_utils` whenever offered so RenderDoc/PIX object labels and
+        // queue/command markers work in non-validation runs too; only attach a validation
+        // messenger when `want_validation` is true.
+        let enable_debug_utils = has_debug_utils;
+        let enable_debug_messenger = want_validation && enable_debug_utils;
         if enable_debug_utils {
             enabled_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
@@ -305,7 +373,7 @@ impl VulkanInstance {
             .application_info(&app_info)
             .enabled_extension_names(&enabled_exts)
             .enabled_layer_names(&enabled_layers);
-        if enable_debug_utils {
+        if enable_debug_messenger {
             create_info = create_info.push_next(&mut messenger_ci);
         }
         if enable_sync_validation {
@@ -325,18 +393,22 @@ impl VulkanInstance {
 
         let (debug_utils, debug_messenger) = if enable_debug_utils {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
-            let persistent_ci = build_messenger_create_info(validation_state);
-            // SAFETY: `instance` is valid and `validation_state` outlives `debug_messenger`.
-            match unsafe { loader.create_debug_utils_messenger(&persistent_ci, None) } {
-                Ok(messenger) => (Some(loader), messenger),
-                Err(res) => {
-                    // SAFETY: Clean teardown of partially constructed instance before freeing state.
-                    unsafe {
-                        instance.destroy_instance(None);
-                        drop(Box::from_raw(validation_state));
+            if enable_debug_messenger {
+                let persistent_ci = build_messenger_create_info(validation_state);
+                // SAFETY: `instance` is valid and `validation_state` outlives `debug_messenger`.
+                match unsafe { loader.create_debug_utils_messenger(&persistent_ci, None) } {
+                    Ok(messenger) => (Some(loader), messenger),
+                    Err(res) => {
+                        // SAFETY: Clean teardown of partially constructed instance before freeing state.
+                        unsafe {
+                            instance.destroy_instance(None);
+                            drop(Box::from_raw(validation_state));
+                        }
+                        return Err(BackendError::vk("vkCreateDebugUtilsMessengerEXT", res));
                     }
-                    return Err(BackendError::vk("vkCreateDebugUtilsMessengerEXT", res));
                 }
+            } else {
+                (Some(loader), vk::DebugUtilsMessengerEXT::null())
             }
         } else {
             (None, vk::DebugUtilsMessengerEXT::null())
@@ -350,6 +422,8 @@ impl VulkanInstance {
             validation_active,
             sync_validation_active: enable_sync_validation,
             swapchain_colorspace_enabled,
+            get_surface_capabilities2_enabled,
+            surface_maintenance1,
             debug_utils,
             debug_messenger,
             validation_state,
@@ -396,6 +470,38 @@ impl VulkanInstance {
     #[inline]
     pub fn is_swapchain_colorspace_enabled(&self) -> bool {
         self.swapchain_colorspace_enabled
+    }
+
+    /// Returns `true` if `VK_KHR_get_surface_capabilities2` is enabled on this instance.
+    #[inline]
+    pub fn is_get_surface_capabilities2_enabled(&self) -> bool {
+        self.get_surface_capabilities2_enabled
+    }
+
+    /// Returns which `surface_maintenance1` instance extension variant (`None`, `Khr`, or `Ext`)
+    /// is enabled on this instance.
+    #[inline]
+    pub fn surface_maintenance1(&self) -> SurfaceMaintenance1Variant {
+        self.surface_maintenance1
+    }
+
+    /// Returns `true` if `VK_EXT_debug_utils` is enabled on this instance (including when
+    /// validation is disabled, enabling RenderDoc/PIX object labels and markers).
+    #[inline]
+    pub fn is_debug_utils_enabled(&self) -> bool {
+        self.debug_utils.is_some()
+    }
+
+    /// Returns `true` if a `VkDebugUtilsMessengerEXT` validation callback is registered.
+    #[inline]
+    pub fn is_debug_messenger_active(&self) -> bool {
+        self.debug_messenger != vk::DebugUtilsMessengerEXT::null()
+    }
+
+    /// Returns the loaded `VK_EXT_debug_utils` instance loader when enabled.
+    #[inline]
+    pub fn debug_utils(&self) -> Option<&ash::ext::debug_utils::Instance> {
+        self.debug_utils.as_ref()
     }
 
     /// Returns the atomic count of Vulkan validation error messages observed so far.

@@ -168,3 +168,36 @@ fn separate_front_back_stencil_ref_tracks_dirty_state() {
     assert_eq!(cache.stencil_ref, Some((0x12, 0xAB)));
     assert!(cache.emitted_stencil_dirty);
 }
+
+#[test]
+fn depth_range_unrestricted_allows_extended_bounds_and_rejects_non_finite() {
+    let ext_vp = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+        min_depth: -0.5,
+        max_depth: 1.5,
+    };
+    let unrestricted = to_vk_viewport_with_depth_range(ext_vp, true);
+    assert_eq!(unrestricted.min_depth, -0.5);
+    assert_eq!(unrestricted.max_depth, 1.5);
+
+    let restricted = to_vk_viewport_with_depth_range(ext_vp, false);
+    assert_eq!(restricted.min_depth, 0.0);
+    assert_eq!(restricted.max_depth, 1.0);
+
+    // Non-finite depth values MUST always be rejected regardless of `depth_range_unrestricted`.
+    for unrestricted_flag in [false, true] {
+        assert_eq!(sanitize_depth(f32::NAN, 0.0, unrestricted_flag), 0.0);
+        assert_eq!(sanitize_depth(f32::INFINITY, 1.0, unrestricted_flag), 1.0);
+        assert_eq!(
+            sanitize_depth(f32::NEG_INFINITY, 0.0, unrestricted_flag),
+            0.0
+        );
+    }
+    assert_eq!(sanitize_depth(-0.5, 0.0, true), -0.5);
+    assert_eq!(sanitize_depth(1.5, 1.0, true), 1.5);
+    assert_eq!(sanitize_depth(-0.5, 0.0, false), 0.0);
+    assert_eq!(sanitize_depth(1.5, 1.0, false), 1.0);
+}

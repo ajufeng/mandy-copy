@@ -50,6 +50,7 @@ pub use surface::{
 };
 pub use swapchain::{
     AcquiredTarget, SimulatedWsiFault, SwapchainConfig, SwapchainManager, SwapchainState,
-    SwapchainStats, bytes_per_pixel,
+    SwapchainStats, bytes_per_pixel, can_switch_present_mode_inline,
+    negotiate_compatible_present_modes,
 };
 pub use worker::{PresentHandle, PresentWorker, PresentWorkerConfig, PresentWorkerStats};

@@ -116,6 +116,8 @@ pub struct SwapchainStats {
     pub minimized_skips: u64,
     /// Total HDR/SDR color-space switches performed.
     pub color_space_switches: u64,
+    /// Total inline per-present mode switches performed via `swapchain_maintenance1`.
+    pub present_mode_switches: u64,
     /// Total successfully presented frames.
     pub presented_frames: u64,
 }
@@ -193,6 +195,66 @@ pub(super) fn select_present_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> 
         }
     }
     vk::PresentModeKHR::FIFO
+}
+
+/// Returns `true` for standard core-WSI swapchain present modes that carry no extra device
+/// feature or `minImageCount == 1` prerequisites (`IMMEDIATE`, `MAILBOX`, `FIFO`, `FIFO_RELAXED`).
+///
+/// Explicitly excludes `VK_PRESENT_MODE_FIFO_LATEST_READY_KHR` (`1000361000`, which requires the
+/// `presentModeFifoLatestReady` feature per `VUID-VkSwapchainPresentModesCreateInfoKHR-presentModeFifoLatestReady-10160`)
+/// and `SHARED_*_REFRESH_KHR` (which conflict with `minImageCount >= 3` per `VUID-01383`).
+#[inline]
+const fn is_core_swapchain_present_mode(mode: vk::PresentModeKHR) -> bool {
+    matches!(
+        mode,
+        vk::PresentModeKHR::IMMEDIATE
+            | vk::PresentModeKHR::MAILBOX
+            | vk::PresentModeKHR::FIFO
+            | vk::PresentModeKHR::FIFO_RELAXED
+    )
+}
+
+/// Filters and deduplicates `queried_compatible` modes returned by
+/// `VkSurfacePresentModeCompatibilityKHR/EXT` against `surface_modes` and standard core-WSI
+/// present modes, ensuring `initial_mode` is present per
+/// `VUID-VkSwapchainPresentModesCreateInfoEXT-None-07762` while never smuggling extension-gated
+/// modes (e.g. `FIFO_LATEST_READY_KHR` or `SHARED_*_REFRESH_KHR`).
+///
+/// Returns an empty vector if `initial_mode` is not a core mode or is absent from either
+/// `surface_modes` or `queried_compatible` (caller then omits `VkSwapchainPresentModesCreateInfoEXT`).
+pub fn negotiate_compatible_present_modes(
+    initial_mode: vk::PresentModeKHR,
+    surface_modes: &[vk::PresentModeKHR],
+    queried_compatible: &[vk::PresentModeKHR],
+) -> Vec<vk::PresentModeKHR> {
+    if !is_core_swapchain_present_mode(initial_mode)
+        || !surface_modes.contains(&initial_mode)
+        || !queried_compatible.contains(&initial_mode)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(queried_compatible.len());
+    out.push(initial_mode);
+    for &mode in queried_compatible {
+        if is_core_swapchain_present_mode(mode)
+            && surface_modes.contains(&mode)
+            && !out.contains(&mode)
+        {
+            out.push(mode);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `desired_mode` can be switched inline via `VkSwapchainPresentModeInfoEXT/KHR`
+/// without recreating the swapchain (`VUID-VkSwapchainPresentModeInfoEXT-pPresentModes-07761`).
+#[inline]
+pub fn can_switch_present_mode_inline(
+    swapchain_maintenance1: bool,
+    desired_mode: vk::PresentModeKHR,
+    compatible_modes: &[vk::PresentModeKHR],
+) -> bool {
+    swapchain_maintenance1 && compatible_modes.contains(&desired_mode)
 }
 
 /// Selects a spec-valid `VkCompositeAlphaFlagBitsKHR` from `supported` (VUID-01280):
@@ -341,5 +403,77 @@ mod tests {
         .unwrap();
         assert!(usage_full.contains(vk::ImageUsageFlags::TRANSFER_SRC));
         assert!(can_rb_full);
+    }
+
+    #[test]
+    fn swapchain_maintenance1_present_mode_negotiation_and_inline_switch() {
+        let surface_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        // Duplicates and unsupported surface modes are filtered; initial mode comes first.
+        let queried = [
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::FIFO_RELAXED, // not in surface_modes -> dropped
+        ];
+        let compat = negotiate_compatible_present_modes(
+            vk::PresentModeKHR::FIFO,
+            &surface_modes,
+            &queried,
+        );
+        assert_eq!(
+            compat,
+            vec![vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]
+        );
+        assert!(can_switch_present_mode_inline(
+            true,
+            vk::PresentModeKHR::MAILBOX,
+            &compat
+        ));
+        assert!(!can_switch_present_mode_inline(
+            false,
+            vk::PresentModeKHR::MAILBOX,
+            &compat
+        ));
+        assert!(!can_switch_present_mode_inline(
+            true,
+            vk::PresentModeKHR::IMMEDIATE,
+            &compat
+        ));
+
+        // If queried_compatible omits initial_mode, returns empty (clean fallback without pNext).
+        let missing_initial = negotiate_compatible_present_modes(
+            vk::PresentModeKHR::IMMEDIATE,
+            &surface_modes,
+            &[vk::PresentModeKHR::FIFO],
+        );
+        assert!(missing_initial.is_empty());
+
+        // Extension-gated modes (`FIFO_LATEST_READY_KHR` = 1000361000, `SHARED_*_REFRESH_KHR`)
+        // MUST be filtered out even when advertised in both `surface_modes` and `queried_compatible`
+        // (`VUID-VkSwapchainPresentModesCreateInfoKHR-presentModeFifoLatestReady-10160`, `VUID-01383`).
+        let fifo_latest_ready = vk::PresentModeKHR::from_raw(1_000_361_000);
+        let extended_surface_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            fifo_latest_ready,
+            vk::PresentModeKHR::SHARED_DEMAND_REFRESH,
+            vk::PresentModeKHR::SHARED_CONTINUOUS_REFRESH,
+        ];
+        let filtered = negotiate_compatible_present_modes(
+            vk::PresentModeKHR::FIFO,
+            &extended_surface_modes,
+            &extended_surface_modes,
+        );
+        assert_eq!(
+            filtered,
+            vec![vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]
+        );
+        assert!(!filtered.contains(&fifo_latest_ready));
+        assert!(!filtered.contains(&vk::PresentModeKHR::SHARED_DEMAND_REFRESH));
+        assert!(!filtered.contains(&vk::PresentModeKHR::SHARED_CONTINUOUS_REFRESH));
     }
 }

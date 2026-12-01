@@ -1,5 +1,7 @@
-//! Clean Vulkan 1.3.289+ (`VK_KHR_maintenance7`) and Vulkan 1.4 (`VkPhysicalDeviceVulkan14Features`)
-//! `#[repr(C)]` FFI structures not yet present in `ash 0.38.0+1.3.281`.
+//! Clean Vulkan 1.3.289+ (`VK_KHR_maintenance7/8/10`, `VK_KHR_shader_fma`,
+//! `VK_KHR_surface_maintenance1`, `VK_KHR_swapchain_maintenance1`) and Vulkan 1.4
+//! (`VkPhysicalDeviceVulkan14Features`) `#[repr(C)]` FFI structures not yet present in
+//! `ash 0.38.0+1.3.281`.
 //!
 //! Layouts and `sType` values match Khronos `vulkan_core.h` (Vulkan 1.4.363) byte-for-byte.
 
@@ -10,8 +12,18 @@ use ash::vk;
 
 /// Extension name string for `VK_KHR_maintenance7`.
 pub const KHR_MAINTENANCE7_NAME: &CStr = c"VK_KHR_maintenance7";
+/// Extension name string for `VK_KHR_maintenance8`.
+pub const KHR_MAINTENANCE8_NAME: &CStr = c"VK_KHR_maintenance8";
+/// Extension name string for `VK_KHR_maintenance10`.
+pub const KHR_MAINTENANCE10_NAME: &CStr = c"VK_KHR_maintenance10";
+/// Extension name string for `VK_KHR_shader_fma`.
+pub const KHR_SHADER_FMA_NAME: &CStr = c"VK_KHR_shader_fma";
 /// Extension name string for `VK_KHR_pipeline_binary`.
 pub const KHR_PIPELINE_BINARY_NAME: &CStr = c"VK_KHR_pipeline_binary";
+/// Extension name string for `VK_KHR_surface_maintenance1`.
+pub const KHR_SURFACE_MAINTENANCE1_NAME: &CStr = c"VK_KHR_surface_maintenance1";
+/// Extension name string for `VK_KHR_swapchain_maintenance1`.
+pub const KHR_SWAPCHAIN_MAINTENANCE1_NAME: &CStr = c"VK_KHR_swapchain_maintenance1";
 
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_FEATURES_KHR`.
 const STYPE_MAINTENANCE7_FEATURES_KHR: vk::StructureType =
@@ -19,6 +31,15 @@ const STYPE_MAINTENANCE7_FEATURES_KHR: vk::StructureType =
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR`.
 const STYPE_MAINTENANCE7_PROPERTIES_KHR: vk::StructureType =
     vk::StructureType::from_raw(1_000_562_001);
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR`.
+const STYPE_MAINTENANCE8_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_574_000);
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR`.
+const STYPE_SHADER_FMA_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_579_000);
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_FEATURES_KHR`.
+const STYPE_MAINTENANCE10_FEATURES_KHR: vk::StructureType =
+    vk::StructureType::from_raw(1_000_630_000);
 /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR`.
 const STYPE_PIPELINE_BINARY_FEATURES_KHR: vk::StructureType =
     vk::StructureType::from_raw(1_000_483_000);
@@ -238,3 +259,121 @@ unsafe impl vk::TaggedStructure for PhysicalDevicePipelineBinaryFeaturesKHR<'_> 
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {}
 // SAFETY: Khronos spec defines `VkPhysicalDevicePipelineBinaryFeaturesKHR` extending `DeviceCreateInfo`.
 unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDevicePipelineBinaryFeaturesKHR<'_> {}
+
+/// `VkPhysicalDeviceShaderFmaFeaturesKHR` (`VK_KHR_shader_fma`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalDeviceShaderFmaFeaturesKHR<'a> {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub shader_fma_float16: vk::Bool32,
+    pub shader_fma_float32: vk::Bool32,
+    pub shader_fma_float64: vk::Bool32,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+impl Default for PhysicalDeviceShaderFmaFeaturesKHR<'_> {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_SHADER_FMA_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            shader_fma_float16: vk::FALSE,
+            shader_fma_float32: vk::FALSE,
+            shader_fma_float64: vk::FALSE,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl PhysicalDeviceShaderFmaFeaturesKHR<'_> {
+    #[inline]
+    pub fn shader_fma_float32(mut self, value: bool) -> Self {
+        self.shader_fma_float32 = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+}
+
+// SAFETY: `#[repr(C)]` struct begins with `(s_type, p_next)` matching Khronos `vulkan_core.h`.
+unsafe impl vk::TaggedStructure for PhysicalDeviceShaderFmaFeaturesKHR<'_> {
+    const STRUCTURE_TYPE: vk::StructureType = STYPE_SHADER_FMA_FEATURES_KHR;
+}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceShaderFmaFeaturesKHR` extending `Features2`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceShaderFmaFeaturesKHR<'_> {}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceShaderFmaFeaturesKHR` extending `DeviceCreateInfo`.
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceShaderFmaFeaturesKHR<'_> {}
+
+/// `VkPhysicalDeviceMaintenance8FeaturesKHR` (`VK_KHR_maintenance8`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalDeviceMaintenance8FeaturesKHR<'a> {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub maintenance8: vk::Bool32,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+impl Default for PhysicalDeviceMaintenance8FeaturesKHR<'_> {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_MAINTENANCE8_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            maintenance8: vk::FALSE,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl PhysicalDeviceMaintenance8FeaturesKHR<'_> {
+    #[inline]
+    pub fn maintenance8(mut self, value: bool) -> Self {
+        self.maintenance8 = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+}
+
+// SAFETY: `#[repr(C)]` struct begins with `(s_type, p_next)` matching Khronos `vulkan_core.h`.
+unsafe impl vk::TaggedStructure for PhysicalDeviceMaintenance8FeaturesKHR<'_> {
+    const STRUCTURE_TYPE: vk::StructureType = STYPE_MAINTENANCE8_FEATURES_KHR;
+}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceMaintenance8FeaturesKHR` extending `Features2`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceMaintenance8FeaturesKHR<'_> {}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceMaintenance8FeaturesKHR` extending `DeviceCreateInfo`.
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceMaintenance8FeaturesKHR<'_> {}
+
+/// `VkPhysicalDeviceMaintenance10FeaturesKHR` (`VK_KHR_maintenance10`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalDeviceMaintenance10FeaturesKHR<'a> {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub maintenance10: vk::Bool32,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+impl Default for PhysicalDeviceMaintenance10FeaturesKHR<'_> {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_MAINTENANCE10_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            maintenance10: vk::FALSE,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl PhysicalDeviceMaintenance10FeaturesKHR<'_> {
+    #[inline]
+    pub fn maintenance10(mut self, value: bool) -> Self {
+        self.maintenance10 = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+}
+
+// SAFETY: `#[repr(C)]` struct begins with `(s_type, p_next)` matching Khronos `vulkan_core.h`.
+unsafe impl vk::TaggedStructure for PhysicalDeviceMaintenance10FeaturesKHR<'_> {
+    const STRUCTURE_TYPE: vk::StructureType = STYPE_MAINTENANCE10_FEATURES_KHR;
+}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceMaintenance10FeaturesKHR` extending `Features2`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceMaintenance10FeaturesKHR<'_> {}
+// SAFETY: Khronos spec defines `VkPhysicalDeviceMaintenance10FeaturesKHR` extending `DeviceCreateInfo`.
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceMaintenance10FeaturesKHR<'_> {}

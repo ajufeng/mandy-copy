@@ -147,7 +147,9 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         tier: DeviceTier::HeadlessBringUp,
         sparse_binding: true,
         sparse_residency_buffer: true,
+        sparse_residency_image2_d: false,
         sparse_residency_aliased: false,
+        robust_buffer_access: false,
         residency_non_resident_strict: false,
         geometry_shader: false,
         shader_int64: false,
@@ -227,6 +229,7 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         supported_subgroup_ops: vk::SubgroupFeatureFlags::empty(),
         mesh_shader: false,
         task_shader: false,
+        mesh_shader_queries: false,
         image_view_min_lod: false,
         shader_image_atomic_int64: false,
         barycentric: false,
@@ -235,6 +238,7 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         ext_external_memory_host: false,
         min_imported_host_pointer_alignment: 4096,
         null_descriptor: false,
+        robust_buffer_access2: false,
         conditional_rendering: false,
         dynamic_rendering_unused_attachments: false,
         graphics_pipeline_library: false,
@@ -273,6 +277,18 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         maintenance5_via_vulkan14: false,
         a8_unorm_supported: false,
         swapchain: false,
+        depth_range_unrestricted: false,
+        swapchain_maintenance1: false,
+        swapchain_maintenance1_khr: false,
+        calibrated_timestamps: false,
+        calibrated_timestamps_khr: false,
+        transform_feedback: false,
+        geometry_streams: false,
+        shader_fma_float32: false,
+        shader_subgroup_clock: false,
+        shader_device_clock: false,
+        maintenance8: false,
+        maintenance10: false,
         d16_unorm_s8_uint_supported: false,
         ms_fallback_samples: [vk::SampleCountFlags::TYPE_1; 3],
         max_push_constants_size: 160,
@@ -291,7 +307,7 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
     let base_mask = base.feature_extension_mask();
     let base_hash = compute_cache_identity_hash(&base, DriverQuirks::default(), &[]);
     type CapToggle = (&'static str, fn(&mut DeviceCapabilities));
-    let toggles: [CapToggle; 25] = [
+    let toggles: [CapToggle; 39] = [
         ("texture_compression_bc", |c| c.texture_compression_bc = true),
         ("shader_sampled_image_array_dynamic_indexing", |c| {
             c.shader_sampled_image_array_dynamic_indexing = true
@@ -337,6 +353,24 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         ("image_sliced_view_of_3d", |c| c.image_sliced_view_of_3d = true),
         ("maintenance5", |c| c.maintenance5 = true),
         ("a8_unorm_supported", |c| c.a8_unorm_supported = true),
+        ("sparse_residency_image2_d", |c| {
+            c.sparse_residency_image2_d = true
+        }),
+        ("robust_buffer_access", |c| c.robust_buffer_access = true),
+        ("depth_range_unrestricted", |c| {
+            c.depth_range_unrestricted = true
+        }),
+        ("mesh_shader_queries", |c| c.mesh_shader_queries = true),
+        ("robust_buffer_access2", |c| c.robust_buffer_access2 = true),
+        ("swapchain_maintenance1", |c| c.swapchain_maintenance1 = true),
+        ("calibrated_timestamps", |c| c.calibrated_timestamps = true),
+        ("transform_feedback", |c| c.transform_feedback = true),
+        ("geometry_streams", |c| c.geometry_streams = true),
+        ("shader_fma_float32", |c| c.shader_fma_float32 = true),
+        ("shader_subgroup_clock", |c| c.shader_subgroup_clock = true),
+        ("shader_device_clock", |c| c.shader_device_clock = true),
+        ("maintenance8", |c| c.maintenance8 = true),
+        ("maintenance10", |c| c.maintenance10 = true),
     ];
 
     let mut seen_bits = BTreeSet::new();

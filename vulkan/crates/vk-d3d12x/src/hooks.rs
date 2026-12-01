@@ -27,6 +27,13 @@ pub trait CommandReplayHook: Send + Sync {
         list: Arc<RecordedCommandList>,
         snapshot: Option<SubmissionSnapshot>,
     ) -> Result<Vec<SubmissionReceipt>, SchedulerError>;
+
+    /// Queries a hardware-calibrated `(gpu_timestamp, cpu_timestamp)` pair via
+    /// `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps`, returning `None` if
+    /// unavailable (falling back to a monotonic synthetic clock in `QueueX::GetClockCalibration`).
+    fn query_clock_calibration(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Live Vulkan backing details returned by [`ResourceCreationHook`] on resource/heap creation.

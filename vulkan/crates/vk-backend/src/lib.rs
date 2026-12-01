@@ -33,9 +33,10 @@ pub use bindless::{
 };
 pub use caps::{
     DEFAULT_SPARSE_HEADROOM_BYTES, DEFAULT_TARGET_APERTURE_BYTES, DescriptorLimits,
-    DeviceCapabilities, DeviceIdentity, DeviceTier, KHR_MAINTENANCE7_NAME,
-    KHR_PIPELINE_BINARY_NAME, PNextChainPlan, REBAR_MIN_HEAP_BYTES, VulkanMemoryFacts,
-    summarize_memory_heaps,
+    DeviceCapabilities, DeviceIdentity, DeviceTier, KHR_MAINTENANCE7_NAME, KHR_MAINTENANCE8_NAME,
+    KHR_MAINTENANCE10_NAME, KHR_PIPELINE_BINARY_NAME, KHR_SHADER_FMA_NAME,
+    KHR_SURFACE_MAINTENANCE1_NAME, KHR_SWAPCHAIN_MAINTENANCE1_NAME, PNextChainPlan,
+    REBAR_MIN_HEAP_BYTES, VulkanMemoryFacts, summarize_memory_heaps,
 };
 pub use descriptor_filter::{
     DESCRIPTOR_FILTER_GUARD_TAIL_BYTES, DESCRIPTOR_SLOT_BYTES, DescriptorFilterEngine,
@@ -43,14 +44,16 @@ pub use descriptor_filter::{
     FilteredDescriptorPatch, FilteredHeapSpan, TSHARP_INDEX_TAG_NIBBLE, is_candidate_gfx10_tsharp,
 };
 pub use device::{
-    DeviceConfig, DeviceExtensions, DeviceFaultReport, DeviceQueues, DeviceSelection,
-    ENV_DEVICE_FAULT, ENV_VK_DEVICE, MemoryBudgetSnapshot, QueueHandle, QueuePlan, QueueRole,
-    QueueSlotPlan, VulkanDevice, compute_cache_identity_hash,
+    CalibratedTimestampSample, CalibratedTimestampsDevice, DeviceConfig, DeviceExtensions,
+    DeviceFaultReport, DeviceQueues, DeviceSelection, ENV_DEVICE_FAULT, ENV_VK_DEVICE,
+    MemoryBudgetSnapshot, QueueHandle, QueuePlan, QueueRole, QueueSlotPlan, VulkanDevice,
+    compute_cache_identity_hash, select_calibrated_host_time_domain,
+    select_device_swapchain_maintenance1,
 };
 pub use error::BackendError;
 pub use instance::{
-    ENV_VK_VALIDATION, InstanceConfig, SurfaceMode, VALIDATION_LAYER_NAME, ValidationMode,
-    VulkanInstance,
+    ENV_VK_VALIDATION, InstanceConfig, SurfaceMaintenance1Variant, SurfaceMode,
+    VALIDATION_LAYER_NAME, ValidationMode, VulkanInstance, select_surface_maintenance1,
 };
 pub use quirks::{
     DriverQuirks, ENV_REQUIRE_DESCRIPTOR_POOL_HOST_RESET, ENV_SPARSE_UNBIND_ZERO_PAGE,

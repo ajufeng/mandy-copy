@@ -4,15 +4,20 @@
 mod config;
 mod queues;
 mod select;
+mod timestamps;
 
 pub use config::{
     DeviceConfig, DeviceExtensions, DeviceFaultReport, DeviceSelection, ENV_DEVICE_FAULT,
     ENV_VK_DEVICE, MemoryBudgetSnapshot,
 };
 pub use queues::{DeviceQueues, QueueHandle, QueuePlan, QueueRole, QueueSlotPlan};
-pub use select::compute_cache_identity_hash;
+pub use select::{compute_cache_identity_hash, select_device_swapchain_maintenance1};
+pub use timestamps::{
+    CalibratedTimestampSample, CalibratedTimestampsDevice, select_calibrated_host_time_domain,
+};
 
 use select::select_physical_device;
+use timestamps::{load_calibrated_timestamps, query_calibrated_pair};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,8 +26,9 @@ use ash::vk;
 use vk_memory::{ArenaCapabilities, LEVEL_SWAPCHAIN, LeveledLock};
 
 use crate::caps::vk_ext::{
-    PhysicalDeviceMaintenance7FeaturesKHR, PhysicalDevicePipelineBinaryFeaturesKHR,
-    PhysicalDeviceVulkan14Features,
+    PhysicalDeviceMaintenance7FeaturesKHR, PhysicalDeviceMaintenance8FeaturesKHR,
+    PhysicalDeviceMaintenance10FeaturesKHR, PhysicalDevicePipelineBinaryFeaturesKHR,
+    PhysicalDeviceShaderFmaFeaturesKHR, PhysicalDeviceVulkan14Features,
 };
 use crate::caps::{DeviceCapabilities, VulkanMemoryFacts, c_char_array_to_str};
 use crate::error::{BackendError, VkResultExt};
@@ -124,7 +130,22 @@ impl VulkanDevice {
                 name: "VK_KHR_swapchain".into(),
             });
         }
-        let enable_mesh_ext = caps.mesh_shader || caps.task_shader;
+        let enable_mesh_ext = caps.mesh_shader || caps.task_shader || caps.mesh_shader_queries;
+        let enable_robustness2 = caps.null_descriptor || caps.robust_buffer_access2;
+        let enable_transform_feedback = caps.transform_feedback || caps.geometry_streams;
+        let enable_shader_clock = caps.shader_subgroup_clock || caps.shader_device_clock;
+        // `VK_KHR_swapchain_maintenance1` strictly requires `VK_KHR_surface_maintenance1`, and
+        // `VK_EXT_swapchain_maintenance1` strictly requires `VK_EXT_surface_maintenance1` (+ swapchain).
+        // Resolve mutually exclusively against `instance.surface_maintenance1()` so an ICD
+        // advertising both KHR & EXT cleanly falls back to EXT when the loader only exposes EXT.
+        let (enable_swapchain_maintenance1, enable_swapchain_maintenance1_khr) =
+            select_device_swapchain_maintenance1(
+                enable_swapchain,
+                caps.swapchain_maintenance1,
+                caps.chain_plan.khr_swapchain_maintenance1,
+                caps.chain_plan.ext_swapchain_maintenance1,
+                instance.surface_maintenance1(),
+            );
         let enable_capture_replay =
             config.enable_capture_replay && caps.buffer_device_address_capture_replay;
         let enable_device_fault = config.enable_device_fault && caps.device_fault;
@@ -146,11 +167,14 @@ impl VulkanDevice {
         // so `device.caps()`, `arena_capabilities()`, `cache_identity_hash()`, and `ZeroPage`
         // never diverge.
         caps.swapchain = enable_swapchain;
+        caps.swapchain_maintenance1 = enable_swapchain_maintenance1;
+        caps.swapchain_maintenance1_khr = enable_swapchain_maintenance1_khr;
         caps.buffer_device_address_capture_replay = enable_capture_replay;
         caps.device_fault = enable_device_fault;
         if !enable_mesh_ext {
             caps.mesh_shader = false;
             caps.task_shader = false;
+            caps.mesh_shader_queries = false;
         }
 
         let (enabled_ext_ptrs, enabled_extensions) = select::collect_device_extensions(
@@ -166,7 +190,9 @@ impl VulkanDevice {
         let features10 = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(caps.sparse_binding)
             .sparse_residency_buffer(caps.sparse_residency_buffer)
+            .sparse_residency_image2_d(caps.sparse_residency_image2_d)
             .sparse_residency_aliased(caps.sparse_residency_aliased)
+            .robust_buffer_access(caps.robust_buffer_access)
             .geometry_shader(caps.geometry_shader)
             .shader_int64(caps.shader_int64)
             .shader_int16(caps.shader_int16)
@@ -254,7 +280,8 @@ impl VulkanDevice {
 
         let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(caps.mesh_shader)
-            .task_shader(caps.task_shader);
+            .task_shader(caps.task_shader)
+            .mesh_shader_queries(caps.mesh_shader_queries);
         let mut min_lod_feat =
             vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(caps.image_view_min_lod);
         let mut img_atomic64_feat = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
@@ -263,8 +290,9 @@ impl VulkanDevice {
             .fragment_shader_barycentric(caps.barycentric);
         let mut fault_feat =
             vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(enable_device_fault);
-        let mut robust2_feat =
-            vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(caps.null_descriptor);
+        let mut robust2_feat = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_buffer_access2(caps.robust_buffer_access2)
+            .null_descriptor(caps.null_descriptor);
         let mut cond_render_feat = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default()
             .conditional_rendering(caps.conditional_rendering);
         let mut unused_att_feat =
@@ -318,6 +346,20 @@ impl VulkanDevice {
             .fragment_shader_pixel_interlock(caps.fragment_shader_pixel_interlock);
         let mut sliced_3d_feat = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default()
             .image_sliced_view_of3_d(caps.image_sliced_view_of_3d);
+        let mut swapchain_maint1_feat = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+            .swapchain_maintenance1(caps.swapchain_maintenance1);
+        let mut xfb_feat = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
+            .transform_feedback(caps.transform_feedback)
+            .geometry_streams(caps.geometry_streams);
+        let mut shader_fma_feat = PhysicalDeviceShaderFmaFeaturesKHR::default()
+            .shader_fma_float32(caps.shader_fma_float32);
+        let mut shader_clock_feat = vk::PhysicalDeviceShaderClockFeaturesKHR::default()
+            .shader_subgroup_clock(caps.shader_subgroup_clock)
+            .shader_device_clock(caps.shader_device_clock);
+        let mut maint8_feat =
+            PhysicalDeviceMaintenance8FeaturesKHR::default().maintenance8(caps.maintenance8);
+        let mut maint10_feat =
+            PhysicalDeviceMaintenance10FeaturesKHR::default().maintenance10(caps.maintenance10);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features10);
         let mut create_info = vk::DeviceCreateInfo::default()
@@ -343,7 +385,7 @@ impl VulkanDevice {
         if enable_device_fault {
             create_info = create_info.push_next(&mut fault_feat);
         }
-        if caps.null_descriptor {
+        if enable_robustness2 {
             create_info = create_info.push_next(&mut robust2_feat);
         }
         if caps.conditional_rendering {
@@ -400,6 +442,24 @@ impl VulkanDevice {
         }
         if caps.image_sliced_view_of_3d {
             create_info = create_info.push_next(&mut sliced_3d_feat);
+        }
+        if caps.swapchain_maintenance1 {
+            create_info = create_info.push_next(&mut swapchain_maint1_feat);
+        }
+        if enable_transform_feedback {
+            create_info = create_info.push_next(&mut xfb_feat);
+        }
+        if caps.shader_fma_float32 {
+            create_info = create_info.push_next(&mut shader_fma_feat);
+        }
+        if enable_shader_clock {
+            create_info = create_info.push_next(&mut shader_clock_feat);
+        }
+        if caps.maintenance8 {
+            create_info = create_info.push_next(&mut maint8_feat);
+        }
+        if caps.maintenance10 {
+            create_info = create_info.push_next(&mut maint10_feat);
         }
 
         // SAFETY: All enabled extensions and features were probed as supported on `physical_device`.
@@ -459,6 +519,25 @@ impl VulkanDevice {
             None
         };
 
+        let (calibrated_timestamps, calibrated_host_time_domain) = if caps.calibrated_timestamps {
+            // SAFETY: `physical_device` and `device` are valid and the matching calibrated
+            // timestamps extension (`KHR` vs `EXT`) was enabled above.
+            match unsafe {
+                load_calibrated_timestamps(
+                    instance.entry(),
+                    instance.raw(),
+                    physical_device,
+                    &device,
+                    caps.calibrated_timestamps_khr,
+                )
+            } {
+                Some((loader, domain)) => (Some(loader), Some(domain)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let extensions = DeviceExtensions {
             swapchain: enable_swapchain
                 .then(|| ash::khr::swapchain::Device::new(instance.raw(), &device)),
@@ -471,6 +550,11 @@ impl VulkanDevice {
                 .then(|| ash::ext::host_image_copy::Device::new(instance.raw(), &device)),
             maintenance5: enable_ext_maintenance5
                 .then(|| ash::khr::maintenance5::Device::new(instance.raw(), &device)),
+            debug_utils: instance
+                .is_debug_utils_enabled()
+                .then(|| ash::ext::debug_utils::Device::new(instance.raw(), &device)),
+            calibrated_timestamps,
+            calibrated_host_time_domain,
             get_device_fault_info,
         };
 
@@ -596,6 +680,20 @@ impl VulkanDevice {
             .map(|i| (budget_props.heap_budget[i], budget_props.heap_usage[i]))
             .collect();
         Some(MemoryBudgetSnapshot { heaps })
+    }
+
+    /// Queries a paired hardware GPU + host timestamp via `VK_KHR_calibrated_timestamps` (or
+    /// `VK_EXT_calibrated_timestamps` fallback), returning `Ok(None)` if unavailable.
+    pub fn query_calibrated_timestamps(
+        &self,
+    ) -> Result<Option<CalibratedTimestampSample>, BackendError> {
+        let (Some(loader), Some(host_domain)) = (
+            self.extensions.calibrated_timestamps.as_ref(),
+            self.extensions.calibrated_host_time_domain,
+        ) else {
+            return Ok(None);
+        };
+        query_calibrated_pair(loader, host_domain).map(Some)
     }
 
     /// Queries GPU fault diagnostics via `VK_EXT_device_fault` (intended after `DEVICE_LOST`).

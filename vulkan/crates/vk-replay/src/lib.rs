@@ -91,7 +91,7 @@ pub use shaders::{
 };
 pub use state::{
     ReplayStateCache, SamplePositionsState, StateCacheStats, USER_ROOT_DWORDS,
-    map_primitive_topology,
+    map_primitive_topology, sanitize_depth, to_vk_viewport, to_vk_viewport_with_depth_range,
 };
 pub use sync::{
     RecordedWriteValue, WriteValueEngine, emit_global_pipeline_sync, emit_resource_barriers,

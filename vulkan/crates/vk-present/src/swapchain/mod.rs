@@ -5,7 +5,7 @@ mod types;
 
 pub use types::{
     AcquiredTarget, SimulatedWsiFault, SwapchainConfig, SwapchainState, SwapchainStats,
-    bytes_per_pixel,
+    bytes_per_pixel, can_switch_present_mode_inline, negotiate_compatible_present_modes,
 };
 
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::error::PresentError;
 use crate::mailbox::submit_on_queue;
 use crate::surface::{SurfaceColorSpace, SurfaceExtent, SurfaceHost};
 
-use types::OffscreenTargetImage;
+use types::{OffscreenTargetImage, select_present_mode};
 
 pub struct SwapchainManager {
     pub(super) device: Arc<VulkanDevice>,
@@ -53,6 +53,10 @@ pub struct SwapchainManager {
     pub(super) requested_extent: SurfaceExtent,
     pub(super) requested_color_space: SurfaceColorSpace,
     pub(super) vsync: bool,
+    pub(super) available_present_modes: Vec<vk::PresentModeKHR>,
+    pub(super) compatible_present_modes: Vec<vk::PresentModeKHR>,
+    pub(super) active_present_mode: vk::PresentModeKHR,
+    pub(super) pending_present_mode: Option<vk::PresentModeKHR>,
     pub(super) stats: SwapchainStats,
 }
 
@@ -97,6 +101,10 @@ impl SwapchainManager {
             requested_extent: SurfaceExtent::new(0, 0),
             requested_color_space: SurfaceColorSpace::SdrSrgb,
             vsync: config.vsync,
+            available_present_modes: Vec::new(),
+            compatible_present_modes: Vec::new(),
+            active_present_mode: vk::PresentModeKHR::FIFO,
+            pending_present_mode: None,
             stats: SwapchainStats::default(),
         };
 
@@ -151,6 +159,25 @@ impl SwapchainManager {
     #[inline]
     pub fn stats(&self) -> SwapchainStats {
         self.stats
+    }
+
+    /// Returns the compatible swapchain present modes passed to `vkCreateSwapchainKHR` via
+    /// `VkSwapchainPresentModesCreateInfoEXT/KHR` (empty when `swapchain_maintenance1` is off).
+    #[inline]
+    pub fn compatible_present_modes(&self) -> &[vk::PresentModeKHR] {
+        &self.compatible_present_modes
+    }
+
+    /// Returns the currently active `VkPresentModeKHR`.
+    #[inline]
+    pub fn active_present_mode(&self) -> vk::PresentModeKHR {
+        self.active_present_mode
+    }
+
+    /// Returns the pending inline `VkPresentModeKHR` switch queued for the next `queue_present`.
+    #[inline]
+    pub fn pending_present_mode(&self) -> Option<vk::PresentModeKHR> {
+        self.pending_present_mode
     }
 
     /// Marks the swapchain needing recreation (e.g. after resize or color-space event).
@@ -219,6 +246,28 @@ impl SwapchainManager {
         }
 
         let desired_cs = self.host.color_space();
+        // When `VK_KHR/EXT_swapchain_maintenance1` is active and ONLY `vsync` changed to a
+        // compatible present mode, switch inline via `VkSwapchainPresentModeInfoEXT/KHR` without
+        // recreating the swapchain!
+        if !self.host.is_headless()
+            && self.state == SwapchainState::Ready
+            && desired_extent == self.requested_extent
+            && desired_cs == self.requested_color_space
+            && vsync != self.vsync
+        {
+            let desired_mode = select_present_mode(&self.available_present_modes, vsync);
+            if can_switch_present_mode_inline(
+                self.device.caps().swapchain_maintenance1,
+                desired_mode,
+                &self.compatible_present_modes,
+            ) {
+                self.vsync = vsync;
+                self.pending_present_mode =
+                    (desired_mode != self.active_present_mode).then_some(desired_mode);
+                return Ok(true);
+            }
+        }
+
         let (needs_recreate, cs_changed) = should_recreate_for_request(
             self.state,
             desired_extent,
@@ -462,10 +511,23 @@ impl SwapchainManager {
         let wait_sems = [target.present_ready_sem.unwrap_or(vk::Semaphore::null())];
         let swapchains = [self.swapchain];
         let image_indices = [target.image_index];
-        let present_info = vk::PresentInfoKHR::default()
+        let switching_mode = self.pending_present_mode.filter(|&mode| {
+            can_switch_present_mode_inline(
+                self.device.caps().swapchain_maintenance1,
+                mode,
+                &self.compatible_present_modes,
+            )
+        });
+        let switch_modes = [switching_mode.unwrap_or(self.active_present_mode)];
+        let mut present_mode_info =
+            vk::SwapchainPresentModeInfoEXT::default().present_modes(&switch_modes);
+        let mut present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait_sems)
             .swapchains(&swapchains)
             .image_indices(&image_indices);
+        if switching_mode.is_some() {
+            present_info = present_info.push_next(&mut present_mode_info);
+        }
 
         let res = if self.present_queue.dedicated {
             // SAFETY: Dedicated present queue requires no cross-role host lock; `present_info`
@@ -481,6 +543,11 @@ impl SwapchainManager {
         match res {
             Ok(suboptimal) => {
                 self.stats.presented_frames += 1;
+                if let Some(new_mode) = switching_mode {
+                    self.active_present_mode = new_mode;
+                    self.pending_present_mode = None;
+                    self.stats.present_mode_switches += 1;
+                }
                 if suboptimal {
                     self.stats.suboptimal_count += 1;
                     self.state = SwapchainState::NeedsRecreate;

@@ -3,6 +3,7 @@
 use ash::vk;
 
 use crate::caps::DEFAULT_TARGET_APERTURE_BYTES;
+use crate::device::timestamps::CalibratedTimestampsDevice;
 use crate::quirks::QuirkOverrides;
 
 /// Environment variable overriding physical device selection:
@@ -129,6 +130,12 @@ pub struct DeviceExtensions {
     pub host_image_copy: Option<ash::ext::host_image_copy::Device>,
     /// `VK_KHR_maintenance5` loader (when enabled via extension; exposes `vkCmdBindIndexBuffer2KHR`).
     pub maintenance5: Option<ash::khr::maintenance5::Device>,
+    /// `VK_EXT_debug_utils` device loader (object naming & queue/command markers when enabled on instance).
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// `VK_KHR_calibrated_timestamps` / `VK_EXT_calibrated_timestamps` loader when enabled.
+    pub calibrated_timestamps: Option<CalibratedTimestampsDevice>,
+    /// Selected host `VkTimeDomainKHR` paired with `DEVICE` for calibrated timestamp queries.
+    pub calibrated_host_time_domain: Option<vk::TimeDomainKHR>,
     /// `vkGetDeviceFaultInfoEXT` function pointer (when `VK_EXT_device_fault` is enabled).
     pub get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
 }

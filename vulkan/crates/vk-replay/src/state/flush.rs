@@ -13,8 +13,8 @@ use crate::resources::{ReplayPipelineEntry, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
 use super::{
-    ReplayStateCache, USER_ROOT_DWORDS, clamp_depth, is_zero_viewport, map_primitive_topology,
-    to_vk_viewport,
+    ReplayStateCache, USER_ROOT_DWORDS, is_zero_viewport, map_primitive_topology, sanitize_depth,
+    to_vk_viewport_with_depth_range,
 };
 
 impl ReplayStateCache {
@@ -132,11 +132,14 @@ impl ReplayStateCache {
                 });
             } else {
                 for &vp in &self.viewports[..target_vp_count] {
-                    scratch.viewports.push(to_vk_viewport(vp));
+                    scratch
+                        .viewports
+                        .push(to_vk_viewport_with_depth_range(vp, caps.depth_range_unrestricted));
                 }
             }
             // SAFETY: `scratch.viewports` is non-empty (`1..=max_vp`), every viewport has positive
-            // `width` (`VUID-VkViewport-width-01770`), and depth is clamped to `[0.0, 1.0]`.
+            // `width` (`VUID-VkViewport-width-01770`), and depth is finite (clamped to `[0.0, 1.0]`
+            // unless `VK_EXT_depth_range_unrestricted` is enabled).
             unsafe {
                 if caps.extended_dynamic_state {
                     raw.cmd_set_viewport_with_count(cmd, &scratch.viewports);
@@ -242,11 +245,12 @@ impl ReplayStateCache {
         }
         if self.emitted_depth_bounds_dirty && caps.depth_bounds {
             let (min, max) = self.depth_bounds.unwrap_or((0.0, 1.0));
-            let clamped_min = clamp_depth(min, 0.0);
-            let clamped_max = clamp_depth(max, 1.0);
-            // SAFETY: `caps.depth_bounds` is enabled on this device and bounds are clamped to
-            // `[0.0, 1.0]` (`VUID-vkCmdSetDepthBounds-minDepthBounds-00600`/`00601`).
-            unsafe { raw.cmd_set_depth_bounds(cmd, clamped_min, clamped_max) };
+            let sanitized_min = sanitize_depth(min, 0.0, caps.depth_range_unrestricted);
+            let sanitized_max = sanitize_depth(max, 1.0, caps.depth_range_unrestricted);
+            // SAFETY: `caps.depth_bounds` is enabled on this device and bounds are finite
+            // (clamped to `[0.0, 1.0]` unless `VK_EXT_depth_range_unrestricted` is enabled per
+            // `VUID-vkCmdSetDepthBounds-minDepthBounds-00600`/`00601`).
+            unsafe { raw.cmd_set_depth_bounds(cmd, sanitized_min, sanitized_max) };
             self.emitted_depth_bounds_dirty = false;
         }
 

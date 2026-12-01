@@ -20,7 +20,10 @@ pub(crate) use types::c_char_array_to_str;
 pub use types::{
     DescriptorLimits, DeviceIdentity, DeviceTier, PNextChainPlan, summarize_memory_heaps,
 };
-pub use vk_ext::{KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME};
+pub use vk_ext::{
+    KHR_MAINTENANCE7_NAME, KHR_MAINTENANCE8_NAME, KHR_MAINTENANCE10_NAME, KHR_PIPELINE_BINARY_NAME,
+    KHR_SHADER_FMA_NAME, KHR_SURFACE_MAINTENANCE1_NAME, KHR_SWAPCHAIN_MAINTENANCE1_NAME,
+};
 
 /// Alias matching architecture plan terminology for `vk_memory::MemoryCapabilities`.
 pub type VulkanMemoryFacts = MemoryCapabilities;
@@ -50,8 +53,12 @@ pub struct DeviceCapabilities {
     pub sparse_binding: bool,
     /// Core `sparseResidencyBuffer`.
     pub sparse_residency_buffer: bool,
+    /// Core `sparseResidencyImage2D` (gated on `sparseBinding`).
+    pub sparse_residency_image2_d: bool,
     /// Core `sparseResidencyAliased`.
     pub sparse_residency_aliased: bool,
+    /// Core `robustBufferAccess`.
+    pub robust_buffer_access: bool,
     /// `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`.
     pub residency_non_resident_strict: bool,
     /// Core `geometryShader`.
@@ -220,6 +227,8 @@ pub struct DeviceCapabilities {
     pub mesh_shader: bool,
     /// `VK_EXT_mesh_shader::taskShader` (strictly separate from `mesh_shader`!).
     pub task_shader: bool,
+    /// `VK_EXT_mesh_shader::meshShaderQueries`.
+    pub mesh_shader_queries: bool,
     /// `VK_EXT_image_view_min_lod::minLod`.
     pub image_view_min_lod: bool,
     /// `VK_EXT_shader_image_atomic_int64::shaderImageInt64Atomics` AND `R64_UINT` optimal storage atomic support.
@@ -236,6 +245,8 @@ pub struct DeviceCapabilities {
     pub min_imported_host_pointer_alignment: u64,
     /// `VK_EXT_robustness2::nullDescriptor`.
     pub null_descriptor: bool,
+    /// `VK_EXT_robustness2::robustBufferAccess2` (requires Core 1.0 `robustBufferAccess`).
+    pub robust_buffer_access2: bool,
     /// `VK_EXT_conditional_rendering::conditionalRendering`.
     pub conditional_rendering: bool,
     /// `VK_EXT_dynamic_rendering_unused_attachments::dynamicRenderingUnusedAttachments`.
@@ -314,6 +325,30 @@ pub struct DeviceCapabilities {
     pub a8_unorm_supported: bool,
     /// `VK_KHR_swapchain` available / enabled.
     pub swapchain: bool,
+    /// `VK_EXT_depth_range_unrestricted` available / enabled.
+    pub depth_range_unrestricted: bool,
+    /// `VK_KHR_swapchain_maintenance1` or `VK_EXT_swapchain_maintenance1` (`swapchainMaintenance1`).
+    pub swapchain_maintenance1: bool,
+    /// `true` when `VK_KHR_swapchain_maintenance1` is selected (vs EXT fallback).
+    pub swapchain_maintenance1_khr: bool,
+    /// `VK_KHR_calibrated_timestamps` or `VK_EXT_calibrated_timestamps` available / enabled.
+    pub calibrated_timestamps: bool,
+    /// `true` when `VK_KHR_calibrated_timestamps` is selected (vs EXT fallback).
+    pub calibrated_timestamps_khr: bool,
+    /// `VK_EXT_transform_feedback::transformFeedback`.
+    pub transform_feedback: bool,
+    /// `VK_EXT_transform_feedback::geometryStreams` (gated on `geometryShader`).
+    pub geometry_streams: bool,
+    /// `VK_KHR_shader_fma::shaderFmaFloat32`.
+    pub shader_fma_float32: bool,
+    /// `VK_KHR_shader_clock::shaderSubgroupClock`.
+    pub shader_subgroup_clock: bool,
+    /// `VK_KHR_shader_clock::shaderDeviceClock`.
+    pub shader_device_clock: bool,
+    /// `VK_KHR_maintenance8::maintenance8`.
+    pub maintenance8: bool,
+    /// `VK_KHR_maintenance10::maintenance10`.
+    pub maintenance10: bool,
 
     // --- Formats, Limits & Memory ---
     /// Native `VK_FORMAT_D16_UNORM_S8_UINT` depth-stencil attachment support.
@@ -584,6 +619,20 @@ impl DeviceCapabilities {
             self.image_sliced_view_of_3d,
             self.maintenance5,
             self.a8_unorm_supported,
+            self.sparse_residency_image2_d,
+            self.robust_buffer_access,
+            self.depth_range_unrestricted,
+            self.mesh_shader_queries,
+            self.robust_buffer_access2,
+            self.swapchain_maintenance1,
+            self.calibrated_timestamps,
+            self.transform_feedback,
+            self.geometry_streams,
+            self.shader_fma_float32,
+            self.shader_subgroup_clock,
+            self.shader_device_clock,
+            self.maintenance8,
+            self.maintenance10,
         ];
         debug_assert!(flags.len() <= 128);
         let mut mask = 0u128;

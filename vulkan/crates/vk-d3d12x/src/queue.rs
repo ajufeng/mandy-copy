@@ -370,11 +370,23 @@ unsafe extern "win64" fn queue_get_clock_calibration(
         let Some(q) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        let elapsed_ns = clock_calibration_epoch().elapsed().as_nanos();
-        // QPC runs at 10 MHz (`10_000_000` ticks/sec); GPU ticks scale by `timestamp_frequency_hz`.
-        let cpu_ticks = ((elapsed_ns / 100) as u64).max(1);
-        let freq = u128::from(q.inner.device.timestamp_frequency_hz.max(1));
-        let gpu_ticks = ((elapsed_ns.saturating_mul(freq) / 1_000_000_000) as u64).max(1);
+        let (gpu_ticks, cpu_ticks) = if let Some((gpu, cpu)) = q
+            .inner
+            .device
+            .command_replay
+            .as_ref()
+            .and_then(|replay| replay.query_clock_calibration())
+        {
+            (gpu, cpu)
+        } else {
+            let elapsed_ns = clock_calibration_epoch().elapsed().as_nanos();
+            // Fallback when `VK_KHR/EXT_calibrated_timestamps` is unavailable:
+            // QPC runs at 10 MHz (`10_000_000` ticks/sec); GPU ticks scale by `timestamp_frequency_hz`.
+            let cpu = ((elapsed_ns / 100) as u64).max(1);
+            let freq = u128::from(q.inner.device.timestamp_frequency_hz.max(1));
+            let gpu = ((elapsed_ns.saturating_mul(freq) / 1_000_000_000) as u64).max(1);
+            (gpu, cpu)
+        };
         // SAFETY: `checked_write` validates non-null and alignment.
         if !unsafe { checked_write(p_gpu_timestamp, gpu_ticks) } {
             return E_INVALIDARG;

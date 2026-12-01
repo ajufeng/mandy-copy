@@ -6,7 +6,10 @@ use std::ffi::CStr;
 use ash::vk;
 use vk_memory::{MemoryHeapInfo, MemoryTypeInfo};
 
-use super::vk_ext::{KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME};
+use super::vk_ext::{
+    KHR_MAINTENANCE7_NAME, KHR_MAINTENANCE8_NAME, KHR_MAINTENANCE10_NAME, KHR_PIPELINE_BINARY_NAME,
+    KHR_SHADER_FMA_NAME, KHR_SWAPCHAIN_MAINTENANCE1_NAME,
+};
 
 /// Hardware capability tier classified strictly from probed features & limits (plan §3.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +100,27 @@ pub struct PNextChainPlan {
     pub khr_maintenance5: bool,
     /// `VK_KHR_swapchain` advertised.
     pub khr_swapchain: bool,
+    /// `VK_EXT_depth_range_unrestricted` advertised.
+    pub ext_depth_range_unrestricted: bool,
+    /// `VK_KHR_swapchain_maintenance1` + `VK_KHR_swapchain` advertised.
+    pub khr_swapchain_maintenance1: bool,
+    /// `VK_EXT_swapchain_maintenance1` + `VK_KHR_swapchain` advertised (mutually-exclusive
+    /// selection against `instance.surface_maintenance1()` happens in `VulkanDevice::new`).
+    pub ext_swapchain_maintenance1: bool,
+    /// `VK_KHR_calibrated_timestamps` advertised (preferred over EXT).
+    pub khr_calibrated_timestamps: bool,
+    /// `VK_EXT_calibrated_timestamps` advertised (mutually exclusive with KHR).
+    pub ext_calibrated_timestamps: bool,
+    /// `VK_EXT_transform_feedback` advertised.
+    pub ext_transform_feedback: bool,
+    /// `VK_KHR_shader_fma` advertised.
+    pub khr_shader_fma: bool,
+    /// `VK_KHR_shader_clock` advertised.
+    pub khr_shader_clock: bool,
+    /// `VK_KHR_maintenance8` advertised.
+    pub khr_maintenance8: bool,
+    /// `VK_KHR_maintenance10` advertised (gated on Vulkan 1.3 core `format_feature_flags2`).
+    pub khr_maintenance10: bool,
 }
 
 impl PNextChainPlan {
@@ -114,6 +138,8 @@ impl PNextChainPlan {
         let v13 = api_version >= vk::API_VERSION_1_3;
         let v14 = api_version >= vk::make_api_version(0, 1, 4, 0);
         let khr_vad = has(vk::KHR_VERTEX_ATTRIBUTE_DIVISOR_NAME);
+        let khr_swapchain = has(ash::khr::swapchain::NAME);
+        let khr_cal_ts = has(vk::KHR_CALIBRATED_TIMESTAMPS_NAME);
 
         Self {
             // PhysicalDeviceVulkan11Features/Properties were introduced in Vulkan 1.2!
@@ -155,7 +181,17 @@ impl PNextChainPlan {
             ext_conservative_rasterization: has(vk::EXT_CONSERVATIVE_RASTERIZATION_NAME),
             ext_image_sliced_view_of_3d: has(vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME),
             khr_maintenance5: has(vk::KHR_MAINTENANCE5_NAME),
-            khr_swapchain: has(ash::khr::swapchain::NAME),
+            khr_swapchain,
+            ext_depth_range_unrestricted: has(vk::EXT_DEPTH_RANGE_UNRESTRICTED_NAME),
+            khr_swapchain_maintenance1: khr_swapchain && has(KHR_SWAPCHAIN_MAINTENANCE1_NAME),
+            ext_swapchain_maintenance1: khr_swapchain && has(vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME),
+            khr_calibrated_timestamps: khr_cal_ts,
+            ext_calibrated_timestamps: !khr_cal_ts && has(vk::EXT_CALIBRATED_TIMESTAMPS_NAME),
+            ext_transform_feedback: has(vk::EXT_TRANSFORM_FEEDBACK_NAME),
+            khr_shader_fma: has(KHR_SHADER_FMA_NAME),
+            khr_shader_clock: has(vk::KHR_SHADER_CLOCK_NAME),
+            khr_maintenance8: has(KHR_MAINTENANCE8_NAME),
+            khr_maintenance10: v13 && has(KHR_MAINTENANCE10_NAME),
         }
     }
 }

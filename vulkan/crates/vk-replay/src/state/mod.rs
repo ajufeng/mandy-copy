@@ -573,23 +573,31 @@ pub(super) fn is_zero_viewport(vp: Viewport) -> bool {
         || vp.height <= 0.0
 }
 
-/// Clamps a depth value to `[0.0, 1.0]` when `VK_EXT_depth_range_unrestricted` is not enabled.
+/// Sanitizes a viewport or depth-bounds depth value: always replaces non-finite (`NaN`/`±Inf`)
+/// values with `fallback`, and clamps finite values to `[0.0, 1.0]` only when
+/// `depth_range_unrestricted` (`VK_EXT_depth_range_unrestricted`) is `false`.
 #[inline]
-pub(super) fn clamp_depth(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
+pub fn sanitize_depth(v: f32, fallback: f32, depth_range_unrestricted: bool) -> f32 {
+    if !v.is_finite() {
         fallback
+    } else if depth_range_unrestricted {
+        v
+    } else {
+        v.clamp(0.0, 1.0)
     }
 }
 
 /// Translates a D3D12 Y-up clip-space [`Viewport`] to a Vulkan 1.1+ negative-height `vk::Viewport`
-/// (matching `vkd3d-proton`), clamping depth to `[0.0, 1.0]` and replacing degenerate/zero-sized
-/// viewports with a VUID-valid `1x1` placeholder (paired with an empty scissor during flush).
+/// (matching `vkd3d-proton`), clamping depth to `[0.0, 1.0]` when `!depth_range_unrestricted`
+/// (always rejecting non-finite depth values) and replacing degenerate/zero-sized viewports with
+/// a VUID-valid `1x1` placeholder (paired with an empty scissor during flush).
 #[inline]
-pub fn to_vk_viewport(vp: Viewport) -> vk::Viewport {
-    let min_depth = clamp_depth(vp.min_depth, 0.0);
-    let max_depth = clamp_depth(vp.max_depth, 1.0);
+pub fn to_vk_viewport_with_depth_range(
+    vp: Viewport,
+    depth_range_unrestricted: bool,
+) -> vk::Viewport {
+    let min_depth = sanitize_depth(vp.min_depth, 0.0, depth_range_unrestricted);
+    let max_depth = sanitize_depth(vp.max_depth, 1.0, depth_range_unrestricted);
     if is_zero_viewport(vp) {
         vk::Viewport {
             x: 0.0,
@@ -609,6 +617,12 @@ pub fn to_vk_viewport(vp: Viewport) -> vk::Viewport {
             max_depth,
         }
     }
+}
+
+/// Translates a D3D12 [`Viewport`] to a Vulkan `vk::Viewport` with `[0.0, 1.0]` depth clamping.
+#[inline]
+pub fn to_vk_viewport(vp: Viewport) -> vk::Viewport {
+    to_vk_viewport_with_depth_range(vp, false)
 }
 
 /// Maps a D3D12-X [`PrimitiveTopology`] to the Vulkan `vk::PrimitiveTopology` used for native

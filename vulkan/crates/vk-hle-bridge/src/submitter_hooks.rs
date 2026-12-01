@@ -530,6 +530,17 @@ impl CommandReplayHook for LiveVulkanSubmitter {
                 }
             })
     }
+
+    fn query_clock_calibration(&self) -> Option<(u64, u64)> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.device
+            .query_calibrated_timestamps()
+            .ok()
+            .flatten()
+            .map(|sample| (sample.gpu_timestamp, sample.host_timestamp))
+    }
 }
 
 impl ResourceCreationHook for LiveVulkanSubmitter {

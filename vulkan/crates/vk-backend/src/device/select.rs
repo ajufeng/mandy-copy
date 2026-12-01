@@ -4,11 +4,41 @@ use std::ffi::{CStr, c_char};
 
 use ash::vk;
 
-use crate::caps::vk_ext::{KHR_MAINTENANCE7_NAME, KHR_PIPELINE_BINARY_NAME};
+use crate::caps::vk_ext::{
+    KHR_MAINTENANCE7_NAME, KHR_MAINTENANCE8_NAME, KHR_MAINTENANCE10_NAME, KHR_PIPELINE_BINARY_NAME,
+    KHR_SHADER_FMA_NAME, KHR_SWAPCHAIN_MAINTENANCE1_NAME,
+};
 use crate::caps::{DeviceCapabilities, DeviceTier};
 use crate::device::DeviceSelection;
 use crate::error::BackendError;
+use crate::instance::SurfaceMaintenance1Variant;
 use crate::quirks::DriverQuirks;
+
+/// Resolves the mutually-exclusive `(enable_swapchain_maintenance1, use_khr)` pair by matching
+/// the physical device's advertised KHR/EXT swapchain-maintenance1 extensions against the active
+/// `surface_maintenance1` variant enabled on `VulkanInstance`.
+///
+/// Guarantees `VK_KHR_swapchain_maintenance1` is only enabled when `VK_KHR_surface_maintenance1`
+/// is active, `VK_EXT_swapchain_maintenance1` is only enabled when `VK_EXT_surface_maintenance1`
+/// is active (even when the ICD advertises both KHR and EXT), and neither is enabled without
+/// `VK_KHR_swapchain` + the `swapchainMaintenance1` feature bit.
+#[inline]
+pub fn select_device_swapchain_maintenance1(
+    enable_swapchain: bool,
+    feature_supported: bool,
+    dev_has_khr: bool,
+    dev_has_ext: bool,
+    inst_variant: SurfaceMaintenance1Variant,
+) -> (bool, bool) {
+    if !enable_swapchain || !feature_supported {
+        return (false, false);
+    }
+    match inst_variant {
+        SurfaceMaintenance1Variant::Khr if dev_has_khr => (true, true),
+        SurfaceMaintenance1Variant::Ext if dev_has_ext => (true, false),
+        _ => (false, false),
+    }
+}
 
 /// Collects the deduplicated list of optional device extensions enabled for `caps`.
 pub(crate) fn collect_device_extensions(
@@ -53,7 +83,7 @@ pub(crate) fn collect_device_extensions(
     if caps.ext_external_memory_host {
         push(vk::EXT_EXTERNAL_MEMORY_HOST_NAME);
     }
-    if caps.null_descriptor {
+    if caps.null_descriptor || caps.robust_buffer_access2 {
         push(vk::EXT_ROBUSTNESS2_NAME);
     }
     if caps.conditional_rendering {
@@ -115,6 +145,38 @@ pub(crate) fn collect_device_extensions(
     }
     if caps.maintenance7 {
         push(KHR_MAINTENANCE7_NAME);
+    }
+    if caps.depth_range_unrestricted {
+        push(vk::EXT_DEPTH_RANGE_UNRESTRICTED_NAME);
+    }
+    if caps.swapchain_maintenance1 {
+        if caps.swapchain_maintenance1_khr {
+            push(KHR_SWAPCHAIN_MAINTENANCE1_NAME);
+        } else {
+            push(vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
+        }
+    }
+    if caps.calibrated_timestamps {
+        if caps.calibrated_timestamps_khr {
+            push(vk::KHR_CALIBRATED_TIMESTAMPS_NAME);
+        } else {
+            push(vk::EXT_CALIBRATED_TIMESTAMPS_NAME);
+        }
+    }
+    if caps.transform_feedback || caps.geometry_streams {
+        push(vk::EXT_TRANSFORM_FEEDBACK_NAME);
+    }
+    if caps.shader_fma_float32 {
+        push(KHR_SHADER_FMA_NAME);
+    }
+    if caps.shader_subgroup_clock || caps.shader_device_clock {
+        push(vk::KHR_SHADER_CLOCK_NAME);
+    }
+    if caps.maintenance8 {
+        push(KHR_MAINTENANCE8_NAME);
+    }
+    if caps.maintenance10 {
+        push(KHR_MAINTENANCE10_NAME);
     }
     (ptrs, names)
 }

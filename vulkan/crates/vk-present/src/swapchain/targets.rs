@@ -1,6 +1,7 @@
 //! WSI `VkSwapchainKHR` and headless offscreen target allocation/destruction helpers.
 
 use ash::vk;
+use vk_backend::{SurfaceMaintenance1Variant, VulkanDevice};
 
 use crate::error::{PresentError, VkResultExt};
 use crate::mailbox::find_memory_type;
@@ -8,7 +9,8 @@ use crate::surface::{SurfaceColorSpace, SurfaceExtent};
 
 use super::types::{
     OffscreenTargetImage, SwapchainState, destroy_offscreen_vec, destroy_semaphore_vec,
-    select_composite_alpha, select_present_mode, select_surface_format, select_swapchain_usage,
+    negotiate_compatible_present_modes, select_composite_alpha, select_present_mode,
+    select_surface_format, select_swapchain_usage,
 };
 use super::SwapchainManager;
 
@@ -109,6 +111,14 @@ impl SwapchainManager {
         self.requested_extent = extent;
         self.requested_color_space = color_space;
         self.vsync = vsync;
+        self.available_present_modes.clear();
+        self.compatible_present_modes.clear();
+        self.active_present_mode = if vsync {
+            vk::PresentModeKHR::FIFO
+        } else {
+            vk::PresentModeKHR::IMMEDIATE
+        };
+        self.pending_present_mode = None;
         Ok(())
     }
 
@@ -179,6 +189,8 @@ impl SwapchainManager {
 
         let (chosen_fmt, negotiated_cs) = select_surface_format(&formats, desired_cs)?;
         let present_mode = select_present_mode(&modes, vsync);
+        let compatible_present_modes =
+            query_compatible_present_modes(&self.device, self.surface, present_mode, &modes);
         let mut image_count = caps.min_image_count.max(3);
         if caps.max_image_count > 0 {
             image_count = image_count.min(caps.max_image_count);
@@ -188,7 +200,9 @@ impl SwapchainManager {
             select_swapchain_usage(caps.supported_usage_flags, self.config.enable_readback)?;
         let composite_alpha = select_composite_alpha(caps.supported_composite_alpha)?;
 
-        let create_info = vk::SwapchainCreateInfoKHR::default()
+        let mut present_modes_ci = vk::SwapchainPresentModesCreateInfoEXT::default()
+            .present_modes(&compatible_present_modes);
+        let mut create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(image_count)
             .image_format(chosen_fmt.format)
@@ -201,6 +215,9 @@ impl SwapchainManager {
             .composite_alpha(composite_alpha)
             .present_mode(present_mode)
             .clipped(true);
+        if !compatible_present_modes.is_empty() {
+            create_info = create_info.push_next(&mut present_modes_ci);
+        }
 
         // SAFETY: All queried capabilities, format, extent, and usage flags are valid for `self.surface`.
         let swapchain = unsafe {
@@ -263,12 +280,19 @@ impl SwapchainManager {
         self.requested_extent = desired_extent;
         self.requested_color_space = desired_cs;
         self.vsync = vsync;
+        self.available_present_modes = modes;
+        self.compatible_present_modes = compatible_present_modes;
+        self.active_present_mode = present_mode;
+        self.pending_present_mode = None;
         Ok(())
     }
 
     pub(super) fn destroy_swapchain_and_targets(&mut self) {
         self.readback = None;
         self.supports_readback_copy = false;
+        self.available_present_modes.clear();
+        self.compatible_present_modes.clear();
+        self.pending_present_mode = None;
         destroy_offscreen_vec(&self.device, &mut self.headless_images);
 
         // Teardown order (VUID-vkDestroySemaphore-semaphore-05149):
@@ -297,4 +321,67 @@ impl SwapchainManager {
             self.surface = vk::SurfaceKHR::null();
         }
     }
+}
+
+/// Queries compatible swapchain present modes via `VK_KHR_get_surface_capabilities2` +
+/// `VK_KHR/EXT_surface_maintenance1` when `swapchain_maintenance1` is enabled on `device`.
+fn query_compatible_present_modes(
+    device: &VulkanDevice,
+    surface: vk::SurfaceKHR,
+    initial_mode: vk::PresentModeKHR,
+    surface_modes: &[vk::PresentModeKHR],
+) -> Vec<vk::PresentModeKHR> {
+    let instance = device.instance();
+    if !device.caps().swapchain_maintenance1
+        || !instance.is_get_surface_capabilities2_enabled()
+        || instance.surface_maintenance1() == SurfaceMaintenance1Variant::None
+    {
+        return Vec::new();
+    }
+    let caps2_loader =
+        ash::khr::get_surface_capabilities2::Instance::new(instance.entry(), instance.raw());
+    let pd = device.physical_device();
+
+    let mut mode_info = vk::SurfacePresentModeEXT::default().present_mode(initial_mode);
+    let surface_info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(surface)
+        .push_next(&mut mode_info);
+
+    let mut compat = vk::SurfacePresentModeCompatibilityEXT::default();
+    let mut caps2 = vk::SurfaceCapabilities2KHR::default().push_next(&mut compat);
+    // SAFETY: `VK_KHR_get_surface_capabilities2` and `surface_maintenance1` are enabled on
+    // `instance`; step 1 queries `present_mode_count` with null `p_present_modes`.
+    if unsafe {
+        caps2_loader
+            .get_physical_device_surface_capabilities2(pd, &surface_info, &mut caps2)
+            .is_err()
+    } {
+        return Vec::new();
+    }
+    let count = compat.present_mode_count as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let mut raw_modes = vec![vk::PresentModeKHR::FIFO; count];
+    let mut mode_info2 = vk::SurfacePresentModeEXT::default().present_mode(initial_mode);
+    let surface_info2 = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(surface)
+        .push_next(&mut mode_info2);
+    let mut compat2 = vk::SurfacePresentModeCompatibilityEXT {
+        present_mode_count: count as u32,
+        p_present_modes: raw_modes.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut caps2_fill = vk::SurfaceCapabilities2KHR::default().push_next(&mut compat2);
+    // SAFETY: `raw_modes` has length `count` matching step 1 and stays live through the call.
+    if unsafe {
+        caps2_loader
+            .get_physical_device_surface_capabilities2(pd, &surface_info2, &mut caps2_fill)
+            .is_err()
+    } {
+        return Vec::new();
+    }
+    raw_modes.truncate((compat2.present_mode_count as usize).min(count));
+    negotiate_compatible_present_modes(initial_mode, surface_modes, &raw_modes)
 }
