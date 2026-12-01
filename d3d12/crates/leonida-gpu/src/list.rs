@@ -20,6 +20,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+#[cfg(windows)]
+mod groups;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -898,6 +900,41 @@ const UAV_BARRIER: Barrier = Barrier {
     second: 0,
     last: 0,
 };
+
+/// Records the wait a barrier group or a pipeline sync of the title's asks
+/// for into its host list: for everything where it comes after draws into
+/// targets (`targets`: [`groups`]) and the list drew since its last
+/// (`crate::draw::State::wait_for_targets`), else for every shader write
+/// ([`UAV_BARRIER`]; not where the list has nothing to wait for:
+/// `State::wait_for_writes`).
+#[cfg(windows)]
+fn wait(this: This, list: &crate::host::HostList, targets: bool) {
+    let (mut writes, mut all) = (true, false);
+    with_state(this, |list, state| {
+        writes = state.wait_for_writes(list);
+        all = targets && state.wait_for_targets(list);
+    });
+    // (A test's count of the two, on its thread.)
+    #[cfg(test)]
+    let count = |which: usize| {
+        let mut waits = groups::TEST_WAITS.get();
+        waits[which] += 1;
+        groups::TEST_WAITS.set(waits);
+    };
+    if all && let Some(host) = crate::host::host() {
+        #[cfg(test)]
+        count(0);
+        list.wait_for_everything(host);
+    } else if writes {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        #[cfg(test)]
+        count(1);
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+}
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -1824,6 +1861,8 @@ extern "system" fn resolve(
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
+        // (A write into a target: `crate::draw::State::wait_for_targets`.)
+        with_state(this, |_, state| state.targets_written());
         crate::texture::host_written(dst);
         crate::texture::host_write_listed(list, dst, to);
         #[cfg(feature = "diagnostics")]
@@ -1902,6 +1941,8 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        // (A write into a target: `crate::draw::State::wait_for_targets`.)
+        with_state(this, |_, state| state.targets_written());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
@@ -1952,6 +1993,7 @@ extern "system" fn clear_dsv(
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
         ensure_state(list, record.resource, DEPTH_WRITE);
+        with_state(this, |_, state| state.targets_written());
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2082,7 +2124,11 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
 /// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
+/// no other wait between its stages), and what was drawn into targets where
+/// that is waited for ([`groups`]: every sync, as the Vulkan layer takes
+/// each for a barrier on everything, `runtime/shims/d3d12_xs_device.cpp`
+/// `record_console_pipeline_sync`; which flags name the targets' caches is
+/// not measured).
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
@@ -2090,10 +2136,6 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     {
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            // (Not where the list has nothing to wait for:
-            // `State::wait_for_writes`.)
-            let needed = wait_for_writes(this);
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
@@ -2112,12 +2154,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            if needed {
-                // SAFETY: the same layout; no resource named.
-                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { list.list.ResourceBarrier(&[barrier]) };
-            }
+            wait(this, list, groups::waits());
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2726,33 +2763,86 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// write (the title's buffer barriers order compute passes); and what the
+/// groups ask of the textures the host draws into, which a shader that
+/// picks its views from the heap reads with no host use to move them
+/// ([`groups`]).
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    {
+        // SAFETY: the title's groups, as it passes them.
+        let (words, len) = unsafe { groups::words(count, groups) };
+        barrier_groups_words(this, &words[..len]);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+/// [`barrier_groups`] of a call as [`groups::words`] wrote it down (a list
+/// whose calls are only written down does it later, on a thread of ours):
+/// the group count, whether a wait for every target is asked, and the
+/// textures to move to a read state.
+#[cfg(windows)]
+pub(super) fn barrier_groups_words(this: This, w: &[u64]) {
+    let count = w.first().copied().unwrap_or(0);
     // Diagnostics: counted, and left out under `LEONIDA_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
-    #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        // (Not where the list has nothing to wait for:
-        // `State::wait_for_writes`.)
-        if wait_for_writes(this) {
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let mut targets = w.get(1).is_some_and(|&flags| flags & groups::EVERY != 0);
+        for named in w.get(2..).unwrap_or_default().chunks_exact(2) {
+            let (resource, state) = (named[0] as This, named[1] as u32);
+            // The host's texture of that name, if all of it is the barrier's: a host texture
+            // has one state (as for the title's legacy barriers, `host_barrier`), and what
+            // is drawn into another level or slice next would move all of it back.
+            let copy = if crate::resource::is_resource(resource) { crate::resource::made_copy(resource) } else { None };
+            let host = crate::host::host();
+            let whole = copy.is_some_and(|copy| {
+                state & groups::PART == 0 || host.is_some_and(|host| one_subresource(host, &copy.texture))
+            });
+            if whole {
+                ensure_state(list, resource, state & !(groups::DRAWN | groups::PART));
+                crate::draw::TARGET_WAITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                // (Nothing of that name to move, be it that the host has made no texture
+                // for it: what was drawn into it is waited for.)
+                targets |= state & groups::DRAWN != 0;
+            }
         }
+        wait(this, list, targets);
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
+}
+
+/// Whether a host texture is one subresource (one level, one slice, one
+/// plane, as the card counts its format's): a barrier on a part of it is
+/// then on all of it.
+#[cfg(windows)]
+fn one_subresource(host: &crate::host::Host, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    // SAFETY: a plain query.
+    let desc = unsafe { texture.GetDesc() };
+    // (A volume's levels are one slice each.)
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize };
+    if desc.MipLevels != 1 || slices != 1 {
+        return false;
+    }
+    // (Depth with stencil is two planes. Not said: not taken for one.)
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+    // SAFETY: a plain query that fills our structure.
+    let said = unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+    };
+    said.is_ok() && info.PlaneCount == 1
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

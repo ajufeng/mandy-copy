@@ -673,8 +673,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // What the groups ask of targets is read now, while the title's array is there.
+    // SAFETY: the title's groups, as it passes them.
+    let (words, len) = unsafe { super::groups::words(count, groups) };
+    front(this).put(BARRIER_GROUPS, &words[..len]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -845,7 +848,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => super::barrier_groups_words(list, w),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1074,5 +1077,60 @@ mod tests {
         let order: Vec<Arc<Recording>> = std::iter::from_fn(|| take_ready(&mut ready)).collect();
         let at = |r: &Arc<Recording>| order.iter().position(|o| Arc::ptr_eq(o, r));
         assert_eq!([at(&waited), at(&first), at(&second)], [Some(0), Some(1), Some(2)]);
+    }
+
+    /// A call of the enhanced barriers is done from what was read of its groups when it was
+    /// written down (the title's arrays may be gone by then): the texture one names is moved
+    /// to the state its readers need, and one that names none waits for what was drawn. All
+    /// the words of a call that names more textures than fit are written and read back; with
+    /// the switch off a call is its group count alone, as before there was one.
+    #[test]
+    fn enhanced_barriers_are_done_from_what_was_written_down() {
+        use super::super::groups::tests::{Bits, TARGET, card, drawn_then_read, left, release, run};
+        use super::super::groups::tests::{many_drawn_then_read, title_list, title_target};
+        use super::super::groups::{EVERY, TEST_WAITS, WORDS, words};
+        let Some(host) = card() else {
+            return; // no host GPU here
+        };
+        let _both = Bits::set(3);
+        let title = title_list();
+        let colour = title_target(false, 1);
+        let host_list = super::super::host_list(title.1).expect("a host list");
+        // As a draw does for its targets (`State::prepare_for`).
+        super::super::ensure_state(host_list, colour, TARGET);
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        for resource in [colour, std::ptr::null()] {
+            // (As `barrier_groups` writes a call down; the groups go at the end of the turn.)
+            let groups = drawn_then_read(resource);
+            // SAFETY: a group of this test, with its barrier.
+            let (one, len) = unsafe { words(1, groups.0.as_ptr().cast()) };
+            f.put(BARRIER_GROUPS, &one[..len]);
+        }
+        {
+            let (group, _barriers) = many_drawn_then_read(colour, WORDS);
+            // SAFETY: a group of this test, with its barriers.
+            let (all, len) = unsafe { words(1, group.as_ptr().cast()) };
+            assert_eq!((len, all[1]), (WORDS, EVERY), "as many as fit, and a wait for the others");
+            f.put(BARRIER_GROUPS, &all[..len]);
+            let _off = Bits::set(0);
+            // SAFETY: as above.
+            let (count, len) = unsafe { words(1, group.as_ptr().cast()) };
+            f.put(BARRIER_GROUPS, &count[..len]);
+        }
+        let stream = std::mem::take(&mut f.words);
+        assert_eq!(
+            stream.len(),
+            (1 + 4) + (1 + 2) + (1 + WORDS) + (1 + 1),
+            "a texture and its state; only the wait; all that fit; the group count alone"
+        );
+        let waits = TEST_WAITS.get();
+        assert_eq!(translate(title.1, &stream, || false), (4, false));
+        let recorded = TEST_WAITS.get();
+        // (For everything once: nothing was drawn between the two calls that ask for it.)
+        assert_eq!([recorded[0] - waits[0], recorded[1] - waits[1]], [1, 3], "for everything, else for shader writes");
+        assert_eq!(left(host_list, colour, TARGET), Some(0x40 | 0x80));
+        run(host, &[title]);
+        release(title);
     }
 }

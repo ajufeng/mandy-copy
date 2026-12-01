@@ -1027,7 +1027,9 @@ fn barrier_merge() -> bool {
 static WAITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// For the frame-rate line: what became of the title's waits for every
-/// shader write.
+/// shader write, and for what was drawn into targets. And, with the first,
+/// what `LEONIDA_HOST_WAVE32=1` came to on this card (the translator's
+/// switch: `leonida_shader::emit::host_wave32`).
 pub(crate) fn waits_line(frames: f64) {
     let [recorded, left_out, could] = [0, 1, 2].map(|i| WAITS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if recorded + left_out > 0.0 {
@@ -1037,7 +1039,38 @@ pub(crate) fn waits_line(frames: f64) {
             u8::from(barrier_merge())
         );
     }
+    let [all, left_out, named] = [0, 1, 2].map(|i| TARGET_WAITS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if all + left_out + named > 0.0 {
+        tracing::info!(
+            "the title's waits for what was drawn into targets per frame (LEONIDA_TARGET_BARRIERS; without it \
+             none): {all:.0} recorded for every target, {left_out:.0} left out with nothing drawn since the last; \
+             {named:.0} textures its barriers left to be read (each moved to that state unless it was in it)"
+        );
+    }
+    if let Some([card, taken]) = leonida_shader::emit::host_wave32() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if card == taken {
+                tracing::info!(
+                    "LEONIDA_HOST_WAVE32=1 changes nothing here: not an AMD card with waves of 32 to 64 lanes (its \
+                     widest wave has {card})"
+                );
+            } else {
+                tracing::info!(
+                    "LEONIDA_HOST_WAVE32=1: programs are translated for waves of {taken} lanes on this card, whose \
+                     widest wave has {card}; one the forms for {taken} lanes cannot take is refused, as on a card \
+                     of {taken} lanes"
+                );
+            }
+        });
+    }
 }
+
+/// Since the last frame-rate line: the title's waits for what was drawn into targets
+/// (`crate::list::groups`) that were recorded for every target, those left out
+/// ([`State::wait_for_targets`]), and the textures its barriers left to be read (each asked
+/// to be in its read state: a move unless it was there).
+pub(crate) static TARGET_WAITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Since the last frame-rate line: the title's direct dispatches recorded, by the groups each
 /// runs (none, 1, up to 16, up to 256, up to 4,096, more), and those of them whose program can
@@ -1122,6 +1155,10 @@ pub(crate) struct State {
     /// recorded since can write through unordered access
     /// ([`State::wait_for_writes`]).
     waited: bool,
+    /// The host list has had a wait for what was drawn into targets, and
+    /// nothing recorded since draws, clears or resolves into one
+    /// ([`State::wait_for_targets`]).
+    targets_waited: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2751,6 +2788,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         // Another host list, or one a pass of ours wrote in (an upscale).
         self.waited = false;
+        self.targets_waited = false;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3068,6 +3106,11 @@ impl State {
         // ([`State::wait_for_writes`]).
         if compute || p.stages.iter().any(|stage| stage.translated().writes) {
             self.waited = false;
+        }
+        // What is drawn with it is drawn into the targets: the title's next
+        // wait for those is one ([`State::wait_for_targets`]).
+        if !compute {
+            self.targets_waited = false;
         }
         #[cfg(feature = "diagnostics")]
         if batch_why() {
@@ -6316,6 +6359,32 @@ impl State {
             }
         }
         self.waited = true;
+        needed
+    }
+
+    /// A clear or a resolve into a target was recorded: the title's next
+    /// wait for what was drawn into targets is one
+    /// ([`State::wait_for_targets`]; a draw says so where it binds).
+    pub(crate) fn targets_written(&mut self) {
+        self.targets_waited = false;
+    }
+
+    /// The title asks for what was drawn into targets to be there for what
+    /// reads them next (`crate::list::groups`): whether a wait for it is to
+    /// be recorded into `list`. Not if the list has had one and has recorded
+    /// no draw, clear or resolve into a target since: between two waits of a
+    /// host list only what it records itself comes, and what other lists
+    /// drew before it is behind its first wait, which is always recorded.
+    pub(crate) fn wait_for_targets(&mut self, list: &HostList) -> bool {
+        const WAIT_USE: usize = usize::MAX - 0x7b;
+        // Another host list (a new one after a cut, or this one after its
+        // reset): what ran before it is not known here.
+        if list.first_use(WAIT_USE) {
+            self.targets_waited = false;
+        }
+        let needed = !self.targets_waited;
+        TARGET_WAITS[usize::from(!needed)].fetch_add(1, Ordering::Relaxed);
+        self.targets_waited = true;
         needed
     }
 

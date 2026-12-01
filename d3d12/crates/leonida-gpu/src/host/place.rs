@@ -312,6 +312,15 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    /// Records a wait for everything recorded so far, what was drawn into
+    /// targets too ([`wait_for_all`]), at this place of the list: where the
+    /// title's barriers and pipeline syncs ask for one behind its draws
+    /// (`crate::list::groups`).
+    pub(crate) fn wait_for_everything(&self, host: &Host) {
+        // SAFETY: an open list: the title records into it.
+        unsafe { wait_for_all(host, &self.list) };
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
