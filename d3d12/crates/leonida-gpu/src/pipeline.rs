@@ -809,7 +809,10 @@ pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) 
                     let mut shaders = p.shaders.clone();
                     shaders[ps?] = shaders[ps?].masked(leonida_shader::emit::PixelMask { position_row });
                     let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                    let masked = Arc::new(make::Pending::new(shaders.clone(), graphics));
+                    // Noted as a pipeline of its own, so that the precompile makes it ahead.
+                    known::note(masked.key(), &shaders, masked.graphics.as_deref());
+                    Some(masked)
                 })
                 .as_ref()?
         }

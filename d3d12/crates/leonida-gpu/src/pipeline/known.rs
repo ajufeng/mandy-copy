@@ -17,6 +17,13 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! A masked twin (`super::host_pipeline_masked`, a pixel shader translated for
+//! draws under the console's sample mask) is noted too, the first time a draw
+//! asks for one: its pixel shader's stage carries [`MASKED`] and the mask's
+//! position row follows the hash. Its key is the twin's, the one the used list
+//! (`early-pipelines.txt`) names, so `leonida warm --used` makes it ahead
+//! instead of a draw making it in play, which waits for it.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -36,6 +43,9 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+/// In a pipeline entry, on a stage's number: the shader is a masked twin, and its mask's position
+/// row (`u32::MAX` for none) follows the hash.
+const MASKED: u8 = 0x80;
 
 /// `LEONIDA_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -103,10 +113,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
-        entry.extend(hash);
+        let (stage, hash) = put_shader(&mut entry, s);
         if book.shaders.insert(hash) {
             let new = &mut book.new[0];
             new.push(stage);
@@ -122,6 +129,19 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
     book.added += 1;
+}
+
+/// A shader of a pipeline entry: its stage (with [`MASKED`] on a masked twin's), its container's
+/// hash and, on a masked twin, its mask's position row. Its stage's number and its hash.
+fn put_shader(entry: &mut Vec<u8>, s: &Shader) -> (u8, [u8; 32]) {
+    let hash = *blake3::hash(&s.container).as_bytes();
+    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
+    entry.push(stage | if s.mask.is_some() { MASKED } else { 0 });
+    entry.extend(hash);
+    if let Some(mask) = s.mask {
+        entry.extend(mask.position_row.unwrap_or(u32::MAX).to_le_bytes());
+    }
+    (stage, hash)
 }
 
 /// Writes what was noted.
@@ -332,7 +352,15 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let shader = super::shader(STAGES.get(usize::from(head[0] & !MASKED))?, &read(&hash)?);
+        shaders.push(if head[0] & MASKED != 0 {
+            let (row, after) = rest.split_first_chunk::<4>()?;
+            rest = after;
+            let row = u32::from_le_bytes(*row);
+            shader.masked(leonida_shader::emit::PixelMask { position_row: (row != u32::MAX).then_some(row) })
+        } else {
+            shader
+        });
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -521,6 +549,32 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn a_masked_twin_comes_back_masked() {
+        use leonida_shader::emit::PixelMask;
+        let vertex = super::super::shader("vertex", b"known-test vertex");
+        let pixel = super::super::shader("pixel", b"known-test pixel");
+        let containers: HashMap<[u8; 32], Vec<u8>> = [&vertex, &pixel]
+            .iter()
+            .map(|s| (*blake3::hash(&s.container).as_bytes(), s.container.clone()))
+            .collect();
+        for position_row in [Some(3), None] {
+            let mask = PixelMask { position_row };
+            let mut entry = vec![0u8; 16];
+            entry.push(2);
+            put_shader(&mut entry, &vertex);
+            put_shader(&mut entry, &pixel.masked(mask));
+            entry.push(0);
+            let (shaders, graphics) = parse(&entry, &mut |h| containers.get(h).cloned()).expect("whole");
+            assert!(graphics.is_none());
+            let forms: Vec<_> = shaders.iter().map(|s| (s.stage, s.mask)).collect();
+            assert_eq!(forms, [("vertex", None), ("pixel", Some(mask))]);
+            assert_eq!(shaders[1].container, pixel.container);
+            // Cut inside the position row: not read.
+            assert!(parse(&entry[..entry.len() - 3], &mut |h| containers.get(h).cloned()).is_none());
+        }
     }
 
     #[test]
