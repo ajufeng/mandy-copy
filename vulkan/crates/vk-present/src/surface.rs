@@ -358,6 +358,7 @@ impl SurfaceHost for HeadlessSurfaceHost {
                 "headless present frame captured"
             );
         }
+        crate::frame_dump::maybe_dump_captured_frame(&frame);
         let mut hist = self.capture_history.lock();
         if hist.len() >= self.capture_history_limit {
             hist.remove(0);

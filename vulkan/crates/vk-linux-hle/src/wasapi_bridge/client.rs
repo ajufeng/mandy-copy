@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use vk_d3d12x::{
@@ -14,232 +15,71 @@ use vk_d3d12x::{
 use vk_os_pal::AudioSink;
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
+use crate::host_state::with_active_host;
 use crate::pipewire_audio::PipeWireAudioSink;
 use crate::xaudio2_abi::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WaveFormatEx, WaveFormatExtensible,
 };
+use super::props_pacer::PeriodicEventPacer;
+use super::render_client::spawn_render_client;
 use super::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_ALREADY_INITIALIZED, AUDCLNT_E_BUFFER_TOO_LARGE,
-    AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_OUT_OF_ORDER, AUDCLNT_E_UNSUPPORTED_FORMAT,
-    DEFAULT_BUFFER_FRAMES, DEFAULT_PERIOD_HNS, IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2,
-    IID_IAUDIO_CLIENT3, IID_IAUDIO_RENDER_CLIENT, IID_IUNKNOWN, MIN_PERIOD_HNS, RawStagingBuffer,
-    WasapiVtable, alloc_co_task_mem,
+    AUDCLNT_E_ALREADY_INITIALIZED, AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_UNSUPPORTED_FORMAT,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEFAULT_BUFFER_FRAMES, DEFAULT_PERIOD_HNS,
+    IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3, IID_IAUDIO_RENDER_CLIENT,
+    IID_IUNKNOWN, MIN_PERIOD_HNS, RawStagingBuffer, WasapiVtable, alloc_co_task_mem,
 };
 
 #[derive(Clone, Copy)]
-enum WasapiSampleFmt {
+pub(super) enum WasapiSampleFmt {
     PcmI16,
     PcmI32,
     FloatF32,
 }
 
-struct AudioClientState {
-    sink: Arc<Mutex<PipeWireAudioSink>>,
-    initialized: bool,
-    started: bool,
-    channels: u16,
-    sample_rate: u32,
-    sample_fmt: WasapiSampleFmt,
-    block_align: usize,
-    buffer_frames: u32,
-    staging: Option<RawStagingBuffer>,
-    locked_frames: Option<u32>,
-    event_handle: usize,
+pub(super) struct AudioClientState {
+    pub(super) sink: Arc<Mutex<PipeWireAudioSink>>,
+    pub(super) initialized: bool,
+    pub(super) started: bool,
+    pub(super) channels: u16,
+    pub(super) sample_rate: u32,
+    pub(super) sample_fmt: WasapiSampleFmt,
+    pub(super) block_align: usize,
+    pub(super) buffer_frames: u32,
+    pub(super) staging: Option<RawStagingBuffer>,
+    pub(super) locked_frames: Option<u32>,
+    pub(super) event_handle: usize,
+    pub(super) written_frames: u64,
+    pub(super) played_frames: u64,
+    pub(super) played_at_anchor: u64,
+    pub(super) anchor: Option<Instant>,
+    pub(super) pacer: Option<PeriodicEventPacer>,
 }
 
-// ============================================================================
-// IAudioRenderClient (5-slot vtable)
-// ============================================================================
-
-#[repr(C)]
-struct WasapiRenderClient {
-    vtable: *const *const (),
-    refs: AtomicU32,
-    client: Arc<Mutex<AudioClientState>>,
-}
-
-unsafe extern "win64" fn rc_qi(
-    this: *mut WasapiRenderClient,
-    iid: *const Guid,
-    out: *mut *mut c_void,
-) -> HResult {
-    hle_ffi_guard(E_NOINTERFACE, || {
-        if out.is_null() || !out.is_aligned() {
-            return E_POINTER;
+impl AudioClientState {
+    pub(super) fn advance_clock(&mut self) {
+        if !self.started {
+            return;
         }
-        // SAFETY: Validated non-null and aligned above.
-        unsafe { out.write(ptr::null_mut()) };
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let (Some(obj), Some(req)) = (unsafe { checked_ref(this) }, unsafe { checked_ref(iid) })
-        else {
-            return E_INVALIDARG;
-        };
-        if *req == IID_IUNKNOWN || *req == IID_IAUDIO_RENDER_CLIENT {
-            obj.refs.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: Validated non-null and aligned above.
-            unsafe { out.write(this.cast()) };
-            S_OK
+        let now = Instant::now();
+        let anchor = self.anchor.get_or_insert(now);
+        let elapsed_ns = now.saturating_duration_since(*anchor).as_nanos();
+        let frames = ((elapsed_ns * u128::from(self.sample_rate)) / 1_000_000_000) as u64;
+        let candidate = self.played_at_anchor.saturating_add(frames);
+        if candidate >= self.written_frames {
+            self.played_frames = self.written_frames;
+            self.played_at_anchor = self.written_frames;
+            self.anchor = Some(now);
         } else {
-            E_NOINTERFACE
+            self.played_frames = candidate;
         }
-    })
-}
+    }
 
-unsafe extern "win64" fn rc_add_ref(this: *mut WasapiRenderClient) -> u32 {
-    hle_ffi_guard(0, || {
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        unsafe { checked_ref(this) }.map_or(0, |o| o.refs.fetch_add(1, Ordering::Relaxed) + 1)
-    })
-}
-
-unsafe extern "win64" fn rc_release(this: *mut WasapiRenderClient) -> u32 {
-    hle_ffi_guard(0, || {
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let Some(obj) = (unsafe { checked_ref(this) }) else {
-            return 0;
-        };
-        let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            // SAFETY: Allocated via `Box::into_raw` in `ac_get_service`.
-            drop(unsafe { Box::from_raw(this) });
-            0
-        } else {
-            prev.saturating_sub(1)
-        }
-    })
-}
-
-unsafe extern "win64" fn rc_get_buffer(
-    this: *mut WasapiRenderClient,
-    num_frames_requested: u32,
-    pp_data: *mut *mut u8,
-) -> HResult {
-    hle_ffi_guard(E_FAIL, || {
-        if pp_data.is_null() || !pp_data.is_aligned() {
-            return E_POINTER;
-        }
-        // SAFETY: Validated non-null and aligned above.
-        unsafe { pp_data.write(ptr::null_mut()) };
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let Some(obj) = (unsafe { checked_ref(this) }) else {
-            return E_INVALIDARG;
-        };
-        let mut st = obj.client.lock();
-        if !st.initialized {
-            return AUDCLNT_E_NOT_INITIALIZED;
-        }
-        if st.locked_frames.is_some() {
-            return AUDCLNT_E_OUT_OF_ORDER;
-        }
-        if num_frames_requested > st.buffer_frames {
-            return AUDCLNT_E_BUFFER_TOO_LARGE;
-        }
-        let Some(ref buf) = st.staging else {
-            return E_FAIL;
-        };
-        let bytes = (num_frames_requested as usize).saturating_mul(st.block_align);
-        if bytes > buf.len {
-            return AUDCLNT_E_BUFFER_TOO_LARGE;
-        }
-        if bytes > 0 {
-            // SAFETY: `buf.ptr` owns `buf.len >= bytes` writable bytes and is not currently checked out.
-            unsafe { ptr::write_bytes(buf.ptr, 0, bytes) };
-        }
-        let out_ptr = buf.ptr;
-        st.locked_frames = Some(num_frames_requested);
-        // SAFETY: Validated non-null and aligned above.
-        unsafe { pp_data.write(out_ptr) };
-        S_OK
-    })
-}
-
-unsafe extern "win64" fn rc_release_buffer(
-    this: *mut WasapiRenderClient,
-    num_frames_written: u32,
-    dw_flags: u32,
-) -> HResult {
-    hle_ffi_guard(E_FAIL, || {
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let Some(obj) = (unsafe { checked_ref(this) }) else {
-            return E_INVALIDARG;
-        };
-        let (sink, stereo) = {
-            let mut st = obj.client.lock();
-            let Some(requested) = st.locked_frames else {
-                return AUDCLNT_E_OUT_OF_ORDER;
-            };
-            if num_frames_written > requested {
-                return E_INVALIDARG;
-            }
-            st.locked_frames = None;
-            let frames = num_frames_written as usize;
-            if frames == 0 {
-                return S_OK;
-            }
-            let mut interleaved = vec![0.0f32; frames * 2];
-            if (dw_flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0
-                && let Some(ref buf) = st.staging
-            {
-                let ch = usize::from(st.channels.max(1));
-                let bytes = frames.saturating_mul(st.block_align).min(buf.len);
-                // SAFETY: Guest finished writing `[0..bytes)` before calling `ReleaseBuffer`.
-                let raw = unsafe { std::slice::from_raw_parts(buf.ptr, bytes) };
-                decode_wasapi_to_stereo(raw, frames, ch, st.sample_fmt, &mut interleaved);
-            }
-            (Arc::clone(&st.sink), interleaved)
-        };
-        let _ = sink.lock().write_interleaved_f32(&stereo);
-        S_OK
-    })
-}
-
-fn decode_wasapi_to_stereo(
-    raw: &[u8],
-    frames: usize,
-    channels: usize,
-    fmt: WasapiSampleFmt,
-    out: &mut [f32],
-) {
-    let sample_bytes = match fmt {
-        WasapiSampleFmt::PcmI16 => 2,
-        WasapiSampleFmt::PcmI32 | WasapiSampleFmt::FloatF32 => 4,
-    };
-    let read_sample = |off: usize| -> f32 {
-        match fmt {
-            WasapiSampleFmt::PcmI16 => raw
-                .get(off..off + 2)
-                .map_or(0.0, |b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0),
-            WasapiSampleFmt::PcmI32 => raw.get(off..off + 4).map_or(0.0, |b| {
-                (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 / 2_147_483_648.0) as f32
-            }),
-            WasapiSampleFmt::FloatF32 => raw.get(off..off + 4).map_or(0.0, |b| {
-                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                if v.is_finite() { v } else { 0.0 }
-            }),
-        }
-    };
-    let stride = channels * sample_bytes;
-    for f in 0..frames {
-        let base = f * stride;
-        let l = read_sample(base);
-        let r = if channels >= 2 {
-            read_sample(base + sample_bytes)
-        } else {
-            l
-        };
-        out[f * 2] = l.clamp(-1.0, 1.0);
-        out[f * 2 + 1] = r.clamp(-1.0, 1.0);
+    pub(super) fn current_padding(&mut self) -> u32 {
+        self.advance_clock();
+        self.written_frames.saturating_sub(self.played_frames) as u32
     }
 }
-
-static RENDER_CLIENT_VTABLE: WasapiVtable<5> = WasapiVtable([
-    rc_qi as *const (),
-    rc_add_ref as *const (),
-    rc_release as *const (),
-    rc_get_buffer as *const (),     // 3: GetBuffer
-    rc_release_buffer as *const (), // 4: ReleaseBuffer
-]);
 
 // ============================================================================
 // IAudioClient / IAudioClient2 / IAudioClient3 (21-slot vtable)
@@ -298,6 +138,8 @@ unsafe extern "win64" fn ac_release(this: *mut WasapiAudioClient) -> u32 {
         };
         let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
+            let pacer = obj.state.lock().pacer.take();
+            drop(pacer);
             // SAFETY: Allocated via `Box::into_raw` in `dev_activate`.
             drop(unsafe { Box::from_raw(this) });
             0
@@ -350,9 +192,9 @@ fn parse_wasapi_format(p_fmt: *const WaveFormatEx) -> Option<(u16, u32, WasapiSa
 unsafe extern "win64" fn ac_initialize(
     this: *mut WasapiAudioClient,
     _share_mode: u32,
-    _stream_flags: u32,
+    stream_flags: u32,
     hns_buffer_duration: i64,
-    _hns_periodicity: i64,
+    hns_periodicity: i64,
     p_format: *const WaveFormatEx,
     _session_guid: *const Guid,
 ) -> HResult {
@@ -378,12 +220,30 @@ unsafe extern "win64" fn ac_initialize(
         let Some(buf) = RawStagingBuffer::new(bytes) else {
             return E_OUTOFMEMORY;
         };
+        let period_hns = if hns_periodicity > 0 { hns_periodicity } else { DEFAULT_PERIOD_HNS };
+        let event_mode = (stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0;
+        let pacer = if event_mode {
+            let period =
+                Duration::from_nanos((period_hns.clamp(10_000, 10_000_000) as u64).saturating_mul(100));
+            let ev = st.event_handle;
+            with_active_host(None, |host| {
+                Some(PeriodicEventPacer::start(
+                    Arc::downgrade(host),
+                    period,
+                    ev,
+                    "leonida-wasapi-audio",
+                ))
+            })
+        } else {
+            None
+        };
         st.channels = ch;
         st.sample_rate = rate;
         st.sample_fmt = sample_fmt;
         st.block_align = block_align;
         st.buffer_frames = frames;
         st.staging = Some(buf);
+        st.pacer = pacer;
         st.initialized = true;
         S_OK
     })
@@ -434,11 +294,13 @@ unsafe extern "win64" fn ac_get_current_padding(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        if !obj.state.lock().initialized {
+        let mut st = obj.state.lock();
+        if !st.initialized {
             return AUDCLNT_E_NOT_INITIALIZED;
         }
+        let padding = st.current_padding();
         // SAFETY: `checked_write` validates non-null and alignment.
-        if unsafe { checked_write(out_padding, 0u32) } {
+        if unsafe { checked_write(out_padding, padding) } {
             S_OK
         } else {
             E_POINTER
@@ -538,13 +400,16 @@ unsafe extern "win64" fn ac_start(this: *mut WasapiAudioClient) -> HResult {
             if !st.initialized {
                 return AUDCLNT_E_NOT_INITIALIZED;
             }
+            st.anchor = Some(Instant::now());
+            st.played_at_anchor = st.played_frames;
             st.started = true;
+            if let Some(ref pacer) = st.pacer {
+                pacer.set_running(true);
+            }
             (Arc::clone(&st.sink), st.event_handle)
         };
         let _ = sink.lock().start();
-        if ev != 0 {
-            let _ = crate::kernelbase::SetEvent(ev);
-        }
+        with_active_host((), |host| PeriodicEventPacer::signal_now(host, ev));
         S_OK
     })
 }
@@ -557,7 +422,11 @@ unsafe extern "win64" fn ac_stop(this: *mut WasapiAudioClient) -> HResult {
         };
         let sink = {
             let mut st = obj.state.lock();
+            st.advance_clock();
             st.started = false;
+            if let Some(ref pacer) = st.pacer {
+                pacer.set_running(false);
+            }
             Arc::clone(&st.sink)
         };
         let _ = sink.lock().stop();
@@ -571,7 +440,11 @@ unsafe extern "win64" fn ac_reset(this: *mut WasapiAudioClient) -> HResult {
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.state.lock().locked_frames = None;
+        let mut st = obj.state.lock();
+        st.locked_frames = None;
+        st.written_frames = 0;
+        st.played_frames = 0;
+        st.played_at_anchor = 0;
         S_OK
     })
 }
@@ -585,7 +458,11 @@ unsafe extern "win64" fn ac_set_event_handle(
         let Some(obj) = (unsafe { checked_ref(this) }) else {
             return E_INVALIDARG;
         };
-        obj.state.lock().event_handle = event_handle;
+        let mut st = obj.state.lock();
+        st.event_handle = event_handle;
+        if let Some(ref pacer) = st.pacer {
+            pacer.set_event_handle(event_handle);
+        }
         S_OK
     })
 }
@@ -610,13 +487,9 @@ unsafe extern "win64" fn ac_get_service(
             return AUDCLNT_E_NOT_INITIALIZED;
         }
         if *req == IID_IAUDIO_RENDER_CLIENT || *req == IID_IUNKNOWN {
-            let rc = Box::into_raw(Box::new(WasapiRenderClient {
-                vtable: RENDER_CLIENT_VTABLE.0.as_ptr(),
-                refs: AtomicU32::new(1),
-                client: Arc::clone(&obj.state),
-            }));
+            let rc = spawn_render_client(Arc::clone(&obj.state));
             // SAFETY: Validated non-null and aligned above.
-            unsafe { ppv.write(rc.cast()) };
+            unsafe { ppv.write(rc) };
             S_OK
         } else {
             E_NOINTERFACE
@@ -762,6 +635,11 @@ pub(super) fn spawn_audio_client(sink: Arc<Mutex<PipeWireAudioSink>>) -> *mut c_
             staging: None,
             locked_frames: None,
             event_handle: 0,
+            written_frames: 0,
+            played_frames: 0,
+            played_at_anchor: 0,
+            anchor: None,
+            pacer: None,
         })),
     }))
     .cast()

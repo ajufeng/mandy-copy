@@ -9,6 +9,7 @@
 pub mod compose_spv;
 pub mod composer;
 pub mod error;
+pub mod frame_dump;
 pub mod mailbox;
 pub mod pacer;
 pub mod surface;
@@ -24,6 +25,10 @@ pub use composer::{
     effective_output_transfer, is_srgb_format, nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
 };
 pub use error::PresentError;
+pub use frame_dump::{
+    ENV_DUMP_FRAMES_DIR, ENV_DUMP_FRAMES_MAX, ENV_DUMP_FRAMES_NONZERO, ENV_DUMP_FRAMES_STRIDE,
+    encode_rgba8_png, write_captured_frame_png,
+};
 pub use mailbox::{
     AcquireComposeOutcome, AcquiredComposeSlot, COMPOSE_SLOT_COUNT, COMPOSE_SLOT_FORMAT,
     ComposeRing, ComposeSlotImage, DrainRecoveryReason, MailboxStateMachine, MailboxStats,

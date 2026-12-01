@@ -23,6 +23,23 @@ use crate::pipewire_audio::PipeWireAudioSink;
 use crate::win32_com_misc::Win32Guid;
 use crate::win32_heap::{DEFAULT_PROCESS_HEAP_HANDLE, HeapAlloc};
 mod client;
+pub mod props_pacer;
+mod render_client;
+pub mod spatial;
+mod spatial_stream;
+
+pub use props_pacer::{
+    IID_IMM_ENDPOINT, IID_IPROPERTY_STORE, PKEY_AUDIO_ENDPOINT_FORM_FACTOR,
+    PKEY_AUDIO_ENDPOINT_GUID, PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS,
+    PKEY_AUDIO_ENGINE_DEVICE_FORMAT, PKEY_AUDIO_ENGINE_OEM_FORMAT, PKEY_DEVICE_DESC,
+    PKEY_DEVICE_FRIENDLY_NAME, PropVariant, PropertyKey,
+};
+pub use spatial::{
+    IID_IAUDIO_FORMAT_ENUMERATOR, IID_ISPATIAL_AUDIO_CLIENT, IID_ISPATIAL_AUDIO_CLIENT2,
+    IID_ISPATIAL_AUDIO_OBJECT, IID_ISPATIAL_AUDIO_OBJECT_BASE,
+    IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM, IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM_BASE,
+    SPATIAL_BED_MASK_7_1, SPATIAL_OBJECT_FRAMES, SpatialAudioActivationParams,
+};
 
 /// `CLSID_MMDeviceEnumerator` (`BCDE0395-E52F-467C-8E3D-C4579291692E`).
 pub const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid::new(
@@ -82,13 +99,14 @@ pub const IID_IAUDIO_RENDER_CLIENT: Guid = Guid::new(
 );
 
 pub(super) const IID_IUNKNOWN: Guid = Guid::new(0x0000_0000, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
-const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
+const E_ACCESSDENIED: HResult = 0x8007_0005u32 as i32;
 const HRESULT_ERROR_NOT_FOUND: HResult = 0x8007_0490u32 as i32;
 pub(super) const AUDCLNT_E_NOT_INITIALIZED: HResult = 0x8889_0001u32 as i32;
 pub(super) const AUDCLNT_E_ALREADY_INITIALIZED: HResult = 0x8889_0002u32 as i32;
 pub(super) const AUDCLNT_E_BUFFER_TOO_LARGE: HResult = 0x8889_0006u32 as i32;
 pub(super) const AUDCLNT_E_OUT_OF_ORDER: HResult = 0x8889_0007u32 as i32;
 pub(super) const AUDCLNT_E_UNSUPPORTED_FORMAT: HResult = 0x8889_0008u32 as i32;
+pub(super) const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
 pub(super) const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 const DEVICE_STATE_ACTIVE: u32 = 0x1;
 const E_CAPTURE: u32 = 1;
@@ -174,6 +192,11 @@ unsafe extern "win64" fn dev_qi(
             // SAFETY: Validated non-null and aligned above.
             unsafe { out.write(this.cast()) };
             S_OK
+        } else if *req == IID_IMM_ENDPOINT {
+            let ep = props_pacer::spawn_endpoint();
+            // SAFETY: Validated non-null and aligned above.
+            unsafe { out.write(ep) };
+            S_OK
         } else {
             E_NOINTERFACE
         }
@@ -222,7 +245,12 @@ unsafe extern "win64" fn dev_activate(
         else {
             return E_INVALIDARG;
         };
-        if *req == IID_IAUDIO_CLIENT
+        if *req == IID_ISPATIAL_AUDIO_CLIENT || *req == IID_ISPATIAL_AUDIO_CLIENT2 {
+            let spatial_client = spatial::spawn_spatial_client(Arc::clone(&obj.sink));
+            // SAFETY: Validated non-null and aligned above.
+            unsafe { pp_interface.write(spatial_client) };
+            S_OK
+        } else if *req == IID_IAUDIO_CLIENT
             || *req == IID_IAUDIO_CLIENT2
             || *req == IID_IAUDIO_CLIENT3
             || *req == IID_IUNKNOWN
@@ -238,13 +266,31 @@ unsafe extern "win64" fn dev_activate(
 }
 
 unsafe extern "win64" fn dev_open_props(
-    _this: *mut WasapiDevice,
-    _access: u32,
+    this: *mut WasapiDevice,
+    access: u32,
     pp_props: *mut *mut c_void,
 ) -> HResult {
-    // SAFETY: `checked_write` validates non-null and alignment.
-    unsafe { checked_write(pp_props, ptr::null_mut()) };
-    E_NOTIMPL
+    hle_ffi_guard(E_FAIL, || {
+        if pp_props.is_null() || !pp_props.is_aligned() {
+            return E_POINTER;
+        }
+        // SAFETY: Validated non-null and aligned above.
+        unsafe { pp_props.write(ptr::null_mut()) };
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        match access {
+            0 => {
+                let store = props_pacer::spawn_property_store(Arc::clone(&obj.sink));
+                // SAFETY: Validated non-null and aligned above.
+                unsafe { pp_props.write(store) };
+                S_OK
+            }
+            1 | 2 => E_ACCESSDENIED,
+            _ => E_INVALIDARG,
+        }
+    })
 }
 
 unsafe extern "win64" fn dev_get_id(_this: *mut WasapiDevice, ppstr_id: *mut *mut u16) -> HResult {
