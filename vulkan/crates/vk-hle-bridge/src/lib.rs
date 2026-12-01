@@ -25,6 +25,7 @@ mod pso_helpers;
 pub mod runtime_config;
 pub mod runtime_host;
 pub mod sparse_bridge;
+mod splash_bridge;
 pub mod submitter;
 mod submitter_helpers;
 mod submitter_hooks;

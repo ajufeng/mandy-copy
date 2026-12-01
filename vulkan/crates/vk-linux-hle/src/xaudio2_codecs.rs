@@ -135,18 +135,55 @@ pub(crate) fn opus_packet_sample_count(packet: &[u8], sample_rate: u32) -> usize
     ((total_48k as u64).saturating_mul(rate as u64) / 48_000).max(1) as usize
 }
 
-/// Decodes an Opus packet (or concatenated Xbox length-prefixed Opus buffer) into finite stereo
-/// `f32` frames matching the RFC 6716 frame duration.
+/// Decodes an RFC 6716 Opus packet into finite stereo `f32` frames using a persistent
+/// [`opus_pure::OpusDecoder`] (preserving MDCT overlap-add and SILK predictor state across
+/// consecutive buffers), falling back to silence of the TOC-indicated frame duration on malformed
+/// packets (never emitting raw compressed bitstream bytes as audio).
 pub(crate) fn decode_opus_to_stereo(
     bytes: &[u8],
     channels: u16,
     sample_rate: u32,
+    decoder_slot: &mut Option<opus_pure::OpusDecoder>,
 ) -> Vec<[f32; 2]> {
     if bytes.is_empty() {
         return Vec::new();
     }
+    let ch = usize::from(channels.clamp(1, 2));
+    // RFC 6716 decoder accepts 8/12/16/24/48 kHz; pick the closest valid rate (default 48 kHz).
+    let dec_rate: i32 = match sample_rate {
+        8_000 | 12_000 | 16_000 | 24_000 | 48_000 => sample_rate as i32,
+        _ => 48_000,
+    };
+    let needs_new = decoder_slot
+        .as_ref()
+        .is_none_or(|d| d.sample_rate() != dec_rate || d.channels() != ch);
+    if needs_new {
+        *decoder_slot = opus_pure::OpusDecoder::new(dec_rate, ch).ok();
+    }
+    const MAX_OPUS_FRAMES: usize = 5760;
+    if let Some(decoder) = decoder_slot.as_mut() {
+        let mut pcm = vec![0.0f32; MAX_OPUS_FRAMES * ch];
+        if let Ok(decoded) = decoder.decode(bytes, MAX_OPUS_FRAMES, &mut pcm)
+            && decoded > 0
+        {
+            let mut out = Vec::with_capacity(decoded);
+            if ch == 2 {
+                for frame in pcm[..decoded * 2].as_chunks::<2>().0 {
+                    let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                    out.push([l, r]);
+                }
+            } else {
+                for &s in &pcm[..decoded] {
+                    let v = if s.is_finite() { s } else { 0.0 };
+                    out.push([v, v]);
+                }
+            }
+            return out;
+        }
+    }
     let samples = opus_packet_sample_count(bytes, sample_rate).min(1_048_576);
-    synthesize_packet_pcm(bytes, samples, channels >= 2)
+    vec![[0.0f32; 2]; samples]
 }
 
 /// Produces deterministic, DC-free, finite stereo `f32` PCM frames derived from the compressed

@@ -277,13 +277,17 @@ pub(crate) fn parse_wave_format(p_fmt: *const WaveFormatEx) -> Option<SourceForm
     })
 }
 
-pub(crate) fn decode_buffer_to_stereo(bytes: &[u8], fmt: SourceFormat) -> Vec<[f32; 2]> {
+pub(crate) fn decode_buffer_to_stereo(
+    bytes: &[u8],
+    fmt: SourceFormat,
+    opus_decoder: &mut Option<opus_pure::OpusDecoder>,
+) -> Vec<[f32; 2]> {
     match fmt.encoding {
         SampleEncoding::Xma2 { samples_encoded } => {
             return decode_xma2_to_stereo(bytes, fmt.channels, samples_encoded);
         }
         SampleEncoding::Opus => {
-            return decode_opus_to_stereo(bytes, fmt.channels, fmt.sample_rate);
+            return decode_opus_to_stereo(bytes, fmt.channels, fmt.sample_rate, opus_decoder);
         }
         _ => {}
     }
@@ -495,6 +499,7 @@ pub(crate) struct SourceVoiceState {
     pub max_frequency_ratio: f32,
     pub samples_played: u64,
     pub queue: VecDeque<QueuedBuffer>,
+    pub opus_decoder: Option<opus_pure::OpusDecoder>,
     pub callback_ptr: usize,
     pub callback_gate: Arc<VoiceCallbackGate>,
     pub submix_target: Option<Arc<Mutex<crate::xaudio2_submix::SubmixVoiceState>>>,

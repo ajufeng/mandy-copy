@@ -199,7 +199,8 @@ unsafe extern "win64" fn sv_submit_source_buffer(
         }
         // SAFETY: Caller supplies `p_data` readable for `audio_bytes` bytes.
         let raw = unsafe { std::slice::from_raw_parts(p_data, audio_bytes as usize) };
-        let frames = decode_buffer_to_stereo(raw, st.fmt);
+        let fmt = st.fmt;
+        let frames = decode_buffer_to_stereo(raw, fmt, &mut st.opus_decoder);
         let total = frames.len();
         if total == 0 {
             return XAUDIO2_E_INVALID_CALL;
@@ -262,6 +263,9 @@ unsafe extern "win64" fn sv_flush_source_buffers(this: *mut SourceVoiceObject) -
         };
         let events: Vec<QueuedVoiceCallback> = {
             let mut st = obj.state.lock();
+            if let Some(ref mut dec) = st.opus_decoder {
+                let _ = dec.reset_state();
+            }
             let cb = st.callback_ptr;
             let gate = Arc::clone(&st.callback_gate);
             st.queue
@@ -275,6 +279,19 @@ unsafe extern "win64" fn sv_flush_source_buffers(this: *mut SourceVoiceObject) -
                 .collect()
         };
         dispatch_voice_callbacks(&events);
+        S_OK
+    })
+}
+
+unsafe extern "win64" fn sv_discontinuity(this: *mut SourceVoiceObject) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
+            return E_INVALIDARG;
+        };
+        if let Some(ref mut dec) = obj.state.lock().opus_decoder {
+            let _ = dec.reset_state();
+        }
         S_OK
     })
 }
@@ -357,7 +374,11 @@ unsafe extern "win64" fn sv_set_sample_rate(this: *mut SourceVoiceObject, new_ra
         if !(8_000..=384_000).contains(&new_rate) {
             return E_INVALIDARG;
         }
-        obj.state.lock().fmt.sample_rate = new_rate;
+        let mut st = obj.state.lock();
+        if st.fmt.sample_rate != new_rate {
+            st.fmt.sample_rate = new_rate;
+            st.opus_decoder = None;
+        }
         S_OK
     })
 }
@@ -402,7 +423,7 @@ pub static SOURCE_VOICE_VTABLE: SourceVoiceVtable = RawVtable([
     sv_stop as VtableSlot,                 // 20: Stop
     sv_submit_source_buffer as VtableSlot, // 21: SubmitSourceBuffer
     sv_flush_source_buffers as VtableSlot, // 22: FlushSourceBuffers
-    voice_ok as VtableSlot,                // 23: Discontinuity
+    sv_discontinuity as VtableSlot,        // 23: Discontinuity
     sv_exit_loop as VtableSlot,            // 24: ExitLoop
     sv_get_state as VtableSlot,            // 25: GetState
     sv_set_freq_ratio as VtableSlot,       // 26: SetFrequencyRatio
@@ -482,6 +503,7 @@ unsafe extern "win64" fn xa2_create_source_voice(
             max_frequency_ratio: max_ratio,
             samples_played: 0,
             queue: VecDeque::new(),
+            opus_decoder: None,
             callback_ptr: p_callback as usize,
             callback_gate: VoiceCallbackGate::new(),
             submix_target,

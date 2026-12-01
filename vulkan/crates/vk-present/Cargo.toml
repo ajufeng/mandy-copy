@@ -18,3 +18,4 @@ thiserror.workspace = true
 tracing.workspace = true
 vk-backend.workspace = true
 vk-scheduler.workspace = true
+zlib-rs.workspace = true

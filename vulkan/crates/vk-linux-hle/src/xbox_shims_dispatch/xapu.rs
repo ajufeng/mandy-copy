@@ -11,6 +11,7 @@ use std::mem::{offset_of, size_of};
 use std::ptr;
 use std::sync::{Arc, OnceLock, Weak};
 
+use opus_pure::OpusDecoder;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vk_d3d12x::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HResult, S_OK};
@@ -209,6 +210,7 @@ struct XApuStream {
     active: bool,
     channels: u32,
     pending: u32,
+    decoder: Option<OpusDecoder>,
 }
 
 struct XApuConnection {
@@ -218,6 +220,7 @@ struct XApuConnection {
     options: u32,
     commands_per_stream: u32,
     streams: Vec<XApuStream>,
+    pcm_scratch: Vec<f32>,
     results: VecDeque<XApuResult>,
     accepted: u32,
     dequeued: u32,
@@ -294,54 +297,16 @@ pub fn prune_dead_xapu_hosts() -> usize {
     xapu_registry().lock().prune()
 }
 
-/// Counts samples per channel at 48 kHz in an Opus packet from its TOC byte and frame-count code
-/// (RFC 6716 §3.1), returning `0` on invalid packets.
-///
-/// # Safety
-/// When `packet` is non-null and `bytes > 0`, `packet` must point to at least `bytes.min(2)`
-/// readable bytes.
-unsafe fn opus_packet_frames(packet: *const u8, bytes: u32) -> u32 {
-    if packet.is_null() || bytes == 0 {
-        return 0;
-    }
-    const SILK: [u32; 4] = [480, 960, 1920, 2880];
-    const HYBRID: [u32; 2] = [480, 960];
-    const CELT: [u32; 4] = [120, 240, 480, 960];
-    // SAFETY: `packet` non-null and `bytes >= 1`.
-    let toc = unsafe { *packet };
-    let config = usize::from(toc >> 3);
-    let per_frame = if config < 12 {
-        SILK[config & 3]
-    } else if config < 16 {
-        HYBRID[config & 1]
-    } else {
-        CELT[config & 3]
-    };
-    let count = match toc & 3 {
-        0 => 1u32,
-        1 | 2 => 2u32,
-        _ => {
-            if bytes < 2 {
-                return 0;
-            }
-            // SAFETY: `bytes >= 2`, so byte offset 1 is readable.
-            u32::from(unsafe { *packet.add(1) } & 0x3F)
-        }
-    };
-    if count == 0 || count.saturating_mul(per_frame) > XAPU_MAX_OPUS_FRAMES {
-        return 0;
-    }
-    count * per_frame
-}
-
-/// Populates a `PROCESS` command result by decoding Opus audio via `xaudio2_codecs` into 48 kHz
-/// `f32` PCM (honoring `first_frame`, `frame_count`, and `XAPU_OPT_DEINTERLEAVED_OUTPUT`).
+/// Populates a `PROCESS` command result by decoding one RFC 6716 Opus packet through the stream's
+/// persistent [`OpusDecoder`] into 48 kHz `f32` PCM (honoring `first_frame`, `frame_count`,
+/// `output_bytes`, and `XAPU_OPT_DEINTERLEAVED_OUTPUT`).
 ///
 /// # Safety
 /// `cmd.input` (when non-null) must point to `cmd.input_bytes` readable bytes, and `cmd.output`
 /// (when non-null) must point to `cmd.output_bytes` writable bytes.
 unsafe fn fill_process_result(
-    stream: &XApuStream,
+    stream: &mut XApuStream,
+    pcm_scratch: &mut Vec<f32>,
     conn_options: u32,
     cmd: &XApuProcessCommand,
     res: &mut XApuResult,
@@ -355,42 +320,53 @@ unsafe fn fill_process_result(
         res.error = E_INVALIDARG;
         return;
     }
-    // SAFETY: Caller supplies readable `input` of length `input_bytes`.
-    let decoded = unsafe { opus_packet_frames(input, input_bytes) };
-    if decoded == 0 {
-        res.error = XAPU_E_BAD_PACKET;
+    let Some(decoder) = stream.decoder.as_mut() else {
+        res.error = XAPU_E_INVALID_STREAM;
+        return;
+    };
+    let channels = decoder.channels();
+    if channels == 0 {
+        res.error = XAPU_E_INVALID_STREAM;
         return;
     }
-    let channels = stream.channels as usize;
-    let first = cmd.first_frame.min(decoded) as usize;
+    // SAFETY: Caller supplies readable `input` of length `input_bytes`.
+    let packet = unsafe { std::slice::from_raw_parts(input, input_bytes as usize) };
+    let max_frames = XAPU_MAX_OPUS_FRAMES as usize;
+    let needed = max_frames * channels;
+    if pcm_scratch.len() < needed {
+        pcm_scratch.resize(needed, 0.0);
+    }
+    let pcm = &mut pcm_scratch[..needed];
+    let decoded = match decoder.decode(packet, max_frames, pcm) {
+        Ok(n) if n > 0 => n,
+        _ => {
+            res.error = XAPU_E_BAD_PACKET;
+            return;
+        }
+    };
+    let first = (cmd.first_frame as usize).min(decoded);
     let frame_stride = 4usize.saturating_mul(channels);
-    let frames = ((decoded as usize) - first)
+    let frames = (decoded - first)
         .min(cmd.frame_count as usize)
         .min((output_bytes as usize) / frame_stride);
     let bytes = frames.saturating_mul(frame_stride);
     if bytes > 0 {
-        // SAFETY: Caller supplies readable `input` of length `input_bytes`.
-        let packet = unsafe { std::slice::from_raw_parts(input, input_bytes as usize) };
-        let pcm = crate::xaudio2_codecs::decode_opus_to_stereo(packet, channels as u16, 48_000);
+        let kept = &pcm[first * channels..(first + frames) * channels];
         // SAFETY: `bytes <= output_bytes` and caller supplies writable `output`.
         let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
-        let sample_at = |i: usize| pcm.get(first + i).copied().unwrap_or([0.0, 0.0]);
         if (conn_options & XAPU_OPT_DEINTERLEAVED_OUTPUT) != 0 && channels == 2 {
             let (left_b, right_b) = out.split_at_mut(frames * 4);
             let ((left, _), (right, _)) = (left_b.as_chunks_mut::<4>(), right_b.as_chunks_mut::<4>());
-            for i in 0..frames {
-                let s = sample_at(i);
-                (left[i], right[i]) = (s[0].to_le_bytes(), s[1].to_le_bytes());
+            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                (left[i], right[i]) = (l.to_le_bytes(), r.to_le_bytes());
             }
         } else {
             let (dst, _) = out.as_chunks_mut::<4>();
-            for i in 0..frames {
-                let s = sample_at(i);
-                if channels == 2 {
-                    (dst[i * 2], dst[i * 2 + 1]) = (s[0].to_le_bytes(), s[1].to_le_bytes());
-                } else {
-                    dst[i] = ((s[0] + s[1]) * 0.5).to_le_bytes();
-                }
+            for (d, &s) in dst.iter_mut().zip(kept) {
+                let v = if s.is_finite() { s } else { 0.0 };
+                *d = v.to_le_bytes();
             }
         }
     }
@@ -497,6 +473,7 @@ pub unsafe extern "win64" fn XApuConnect(
                     options,
                     commands_per_stream,
                     streams: stream_vec,
+                    pcm_scratch: Vec::with_capacity(XAPU_MAX_OPUS_FRAMES as usize * 2),
                     results: VecDeque::new(),
                     accepted: 0,
                     dequeued: 0,
@@ -606,6 +583,7 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
             };
             let conn_options = conn.options;
             let stream = &mut conn.streams[stream_idx];
+            let pcm_scratch = &mut conn.pcm_scratch;
             match kind {
                 XAPU_CMD_ACTIVATE => {
                     let mut act = XApuActivateCommand::default();
@@ -623,12 +601,22 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
                     } else if !(1..=2).contains(&channels) {
                         res.error = E_INVALIDARG;
                     } else {
-                        stream.active = true;
-                        stream.channels = channels;
+                        match OpusDecoder::new(48_000, channels as usize) {
+                            Ok(decoder) => {
+                                stream.active = true;
+                                stream.channels = channels;
+                                stream.decoder = Some(decoder);
+                            }
+                            Err(_) => {
+                                res.error = E_INVALIDARG;
+                            }
+                        }
                     }
                 }
                 XAPU_CMD_DEACTIVATE => {
                     stream.active = false;
+                    stream.channels = 0;
+                    stream.decoder = None;
                 }
                 XAPU_CMD_PROCESS => {
                     let mut proc_cmd = XApuProcessCommand::default();
@@ -644,10 +632,23 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
                         res.error = XAPU_E_INVALID_STREAM;
                     } else {
                         // SAFETY: Caller supplies valid input/output buffers inside `proc_cmd`.
-                        unsafe { fill_process_result(stream, conn_options, &proc_cmd, &mut res) };
+                        unsafe {
+                            fill_process_result(
+                                stream,
+                                pcm_scratch,
+                                conn_options,
+                                &proc_cmd,
+                                &mut res,
+                            );
+                        }
                     }
                 }
-                XAPU_CMD_NOTIFY | XAPU_CMD_RESET => {}
+                XAPU_CMD_NOTIFY => {}
+                XAPU_CMD_RESET => {
+                    if let Some(decoder) = stream.decoder.as_mut() {
+                        let _ = decoder.reset_state();
+                    }
+                }
                 _ => unreachable!("kind validated above"),
             }
             stream.pending = stream.pending.saturating_add(1);

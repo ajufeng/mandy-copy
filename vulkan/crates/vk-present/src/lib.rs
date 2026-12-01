@@ -13,6 +13,7 @@ pub mod fps;
 pub mod frame_dump;
 pub mod mailbox;
 pub mod pacer;
+pub mod package_splash;
 pub mod surface;
 pub mod swapchain;
 pub mod worker;
@@ -45,6 +46,11 @@ pub use pacer::{
     FrameStatistic, FrameTokenSource, FrameWaitFlags, FrameWaitOutcome, INFINITE_TIMEOUT_MS,
     ManualClock, NO_DEADLINE_US, PacerInner, PacerStatus, PresentSync, PresentTiming,
     PresentWaitStats, SteadyClock, TokenIssue, decide_present_sync, scan_percent,
+};
+pub use package_splash::{
+    ENV_PACKAGE_SPLASH, PackageSplashImage, decode_splash_image_bytes,
+    discover_package_splash_path, discover_package_splash_path_unchecked, load_package_splash,
+    package_splash_enabled,
 };
 #[cfg(target_os = "linux")]
 pub use surface::WaylandSurfaceHost;

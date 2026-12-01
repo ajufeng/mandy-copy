@@ -32,9 +32,9 @@ use vk_pipelines::{
     ShaderStageKind, ValidatedDigestTable, target_caps_from_device,
 };
 use vk_present::{
-    ComposeRing, FramePacer, HeadlessSurfaceHost, PresentComposer, PresentHandle, PresentWorker,
-    PresentWorkerConfig, PresentWorkerStats, SteadyClock, SurfaceExtent, SurfaceHost,
-    SwapchainConfig,
+    ComposeRing, FramePacer, HeadlessSurfaceHost, PackageSplashImage, PresentComposer,
+    PresentHandle, PresentWorker, PresentWorkerConfig, PresentWorkerStats, SteadyClock,
+    SurfaceExtent, SurfaceHost, SwapchainConfig,
 };
 use vk_replay::{ReplayBufferBinding, ReplayImageBinding};
 use vk_scheduler::{QueueScheduler, SchedulerConfig, SchedulerHandle, WaitSet};
@@ -339,6 +339,7 @@ impl VulkanRuntimeHost {
         let present_bridge = Arc::new(PresentBridge {
             device: Arc::clone(&device),
             surface_host: Arc::clone(&surface_host),
+            startup_splash: Mutex::new(None),
             compose_ring,
             composer,
             compose_pool: Mutex::new(compose_pool),
@@ -542,6 +543,24 @@ impl VulkanRuntimeHost {
         self.present_bridge
             .as_ref()
             .map_or(0, |b| b.composed_presents.load(Ordering::Relaxed))
+    }
+
+    /// Uploads an Xbox package splash image (`RGBA8`) and immediately presents an initial splash
+    /// frame while holding it across initial all-black title `PresentX` frames until the title
+    /// produces its first non-black composed frame.
+    pub fn install_package_splash(&self, image: &PackageSplashImage) -> Result<bool, BridgeError> {
+        self.present_bridge
+            .as_ref()
+            .expect("host live")
+            .install_package_splash(image)
+    }
+
+    /// Returns `true` while the startup package splash handoff is still active (awaiting the
+    /// title's first non-black composed frame).
+    pub fn is_package_splash_active(&self) -> bool {
+        self.present_bridge
+            .as_ref()
+            .is_some_and(|b| b.is_package_splash_active())
     }
 
     /// Returns a reference to the live `DeviceX` COM pointer (`ID3D12DeviceX`).

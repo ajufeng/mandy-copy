@@ -23,6 +23,7 @@ rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 zlib-rs = { workspace = true }
+opus-pure = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }

@@ -368,6 +368,20 @@ pub(crate) fn execute_native_pe(
     }
     .map_err(|e| format!("failed to boot VulkanRuntimeHost: {e}"))?;
 
+    // Display the package's declared startup splash screen (from `MicrosoftGame.Config` or
+    // `appxmanifest.xml`) immediately before guest code runs, holding it across initial all-black
+    // title `PresentX` frames until the title draws its first non-black frame.
+    if let Some(pkg_dir) = params.vfs_root.or_else(|| params.pe_path.parent())
+        && let Some(splash) = vk_present::load_package_splash(pkg_dir)
+        && let Err(err) = vk_host.install_package_splash(&splash)
+    {
+        tracing::warn!(
+            pkg_dir = %pkg_dir.display(),
+            error = %err,
+            "failed to upload/present startup package splash screen"
+        );
+    }
+
     // Unify `XMem` physical page tracking with `VulkanRuntimeHost`'s `AddressSpace`.
     // Arm up to 4,096 cold pages per submit so multi-GiB retail XMem heaps settle rapidly into
     // clean `< 25 us` submits instead of rescanning cold pages for thousands of submissions.
