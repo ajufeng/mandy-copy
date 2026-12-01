@@ -60,11 +60,14 @@ Discord: https://discord.gg/ETf4qj5acN · Telegram: https://t.me/mandyport
 | Settings | the defaults: Series X profile, 2560x1440 output, the game's own dynamic resolution (1080 to 1440 lines rendered) and its own upscaler |
 | Rendered frame rate | **16 to 18 frames a second** standing at the test save's spot on 2026-11-29 (median frame 57 to 60 ms in two series, about 10,500 draws a frame): the game's own dynamic resolution sits at its 1080-line floor there. Held at 1440 lines (`-Resolution 1440`) the same series took 66 to 68 ms (about 15 frames a second). The graphics card is busy about 92% of the frame, and the thread that hands the game's work to it about 56 ms: both have to fall for 30 |
 | With frame generation | on by default on RTX 40 and 50 cards: twice the frames are shown, held to 28 a second by NVIDIA Reflex and paced evenly. It looks smoother; the game still reacts at the rendered rate |
+| On AMD | Radeon RX 6800 (driver 32.0.21030.2001), 6 cores, 32 GB, the same Series X settings without frame generation, 2026-11-30: **14 to 16 frames a second walking downtown** (median frame 61 to 69 ms) and about 13 driving; the opening mission about 19. There the thread that hands the work to the card is the wall (about 50 ms of each frame) and the card waits on it about 20 to 30 ms a frame |
 | Goal | a steady 30 rendered frames a second at Series X settings. **Not reached yet**: the frame rate is what most of the work goes into |
-| What works | loading a save into the open world; walking, driving, the phone, the HUD, the map, the weapon wheel and the pause menu; sound; Xbox and PlayStation pads (with matching button prompts) and keyboard and mouse; saving |
+| What works | loading a save into the open world; walking, driving, the phone, the HUD, the map, the weapon wheel and the pause menu; sound; Xbox and PlayStation pads and keyboard and mouse, each with its own button prompts; saving |
 | Not measured | how far the story plays, and how long a session lasts |
 
-On 2026-11-27 the same spot measured 12 to 13 frames a second, and `main` of that morning about 10.
+On 2026-11-27 the same spot measured 12 to 13 frames a second, and `main` of that morning about 10. Since then the
+heap's buffer spans are kept indexed as slots change (`LEONIDA_INDEX_HEAP_SPANS`, on by default since 2026-11-30):
+1.6 ms off the frame's median on the RTX 4060 Ti standing, and about 5 ms walking on the RX 6800.
 
 ## Playing it
 
@@ -125,7 +128,11 @@ It has not been measured by the maintainer.
 
 ## Known problems
 
-- **The frame rate**: 12 to 14 rendered frames a second at the default settings on an RTX 4060 Ti (above).
+- **The frame rate**: 16 to 18 rendered frames a second at the default settings on an RTX 4060 Ti, 14 to 16 on a
+  Radeon RX 6800 (above).
+- **Button prompts do not switch while playing**: the game picks keyboard, PlayStation or Xbox prompts from what is
+  connected when it starts (a pad wins over the keyboard) and keeps them; `LEONIDA_PROMPTS=keyboard|playstation|xbox`
+  picks one ([docs/gameinput.md](docs/gameinput.md)). Switching them live is being worked on.
 - **The picture**, reported and being worked on: one-frame flashes, and plants that flicker in and out (since
   2026-11-28 the runtime follows the game's sample mask, with which it fades between an object's levels of detail;
   before, both levels drew every pixel over each other. Whether that was the flicker is not confirmed yet). Fixed on
@@ -141,8 +148,9 @@ It has not been measured by the maintainer.
 - **Water is darker** than on the console: the transmission-volumetrics programs are left out.
 - **Ray tracing and frame generation together do not work** (a white picture at about 0.1 frames a second); the
   launcher leaves frame generation off with ray tracing.
-- **A short stutter the first time a place is seen**, while its pipelines are made (the precompile at start makes
-  this rarer).
+- **A short stutter the first time a place is seen**, while its pipelines are made. The precompile at start makes
+  only the pipelines earlier sessions drew with, so a first session, and the first drive into a new part of the
+  map, stutter the most.
 - **NVIDIA Smooth Motion** (`-SmoothMotion`) is not the default: the one start made with it ended 2.4 s in.
 
 ## The rest of the repository

@@ -612,6 +612,9 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Leonida: a mesh pipeline made again with the amplification stage in front of its mesh stage,
+    /// and the root parameter of the record that stage reads (`crate::indirect::amplify`).
+    pub(crate) amplify: Option<(ID3D12PipelineState, u32)>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -801,6 +804,25 @@ impl HostPipeline {
         // places of its samplers, or not at all ([`super::places`]); asked
         // before the root signature gives a sampler new to this run a place.
         let library = super::places::library_use(host, &samplers);
+        // Leonida: the root view the amplification stage in front of a mesh pipeline reads its
+        // record through (`crate::indirect::amplify`), if the stage is made and there is room.
+        let amplify_root = (mesh.is_some()
+            && crate::indirect::amplify::dxil().is_some()
+            && root_dwords(&params) + 2 <= 64)
+            .then(|| {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 0,
+                            RegisterSpace: crate::indirect::amplify::SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_AMPLIFICATION,
+                });
+                params.len() as u32 - 1
+            });
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -857,6 +879,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                amplify: None,
             });
         }
         let Some(g) = g else {
@@ -890,7 +913,7 @@ impl HostPipeline {
                 &state,
             );
             let pso = match mesh_pipeline(
-                &host.device, &root, code(0), code(1), g, depth_bounds,
+                &host.device, &root, None, code(0), code(1), g, depth_bounds,
                 library.name(&name).as_deref(),
             ) {
                 Ok(pso) => pso,
@@ -902,6 +925,28 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // Leonida: the same with the amplification stage, for indirect executions of one
+            // record (`crate::indirect::amplify`).
+            let amplify = amplify_root.zip(crate::indirect::amplify::dxil()).and_then(|(at, stage)| {
+                let stage = D3D12_SHADER_BYTECODE { pShaderBytecode: stage.as_ptr().cast(), BytecodeLength: stage.len() };
+                let name = super::library::name(
+                    "mesh triangles amplified",
+                    &root_blob,
+                    &[&code_bytes(&stage), &code_bytes(&code(0)), &code_bytes(&code(1))],
+                    &state,
+                );
+                match mesh_pipeline(&host.device, &root, Some(stage), code(0), code(1), g, depth_bounds, library.name(&name).as_deref()) {
+                    Ok(amplified) => {
+                        crate::host::name(&amplified, || format!("{shaders:?} amplified"));
+                        Some((amplified, at))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host mesh pipeline with the amplification stage refused: its executions are clamped");
+                        host.log_messages();
+                        None
+                    }
+                }
+            });
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -913,6 +958,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                amplify,
             });
         }
 
@@ -1062,6 +1108,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            amplify: None,
         })
     }
 }
@@ -1167,6 +1214,7 @@ fn graphics_depth_bounds_pipeline(
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
+    amplify: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
@@ -1174,9 +1222,11 @@ fn mesh_pipeline(
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    /// `A`: the amplification stage's subobject, or nothing (`()`, no bytes in the stream).
     #[repr(C)]
-    struct Stream<D> {
+    struct Stream<A, D> {
         root: Sub<*mut std::ffi::c_void>,
+        amplify: A,
         ms: Sub<D3D12_SHADER_BYTECODE>,
         ps: Sub<D3D12_SHADER_BYTECODE>,
         blend: Sub<D3D12_BLEND_DESC>,
@@ -1188,9 +1238,20 @@ fn mesh_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
-    let build = |depth: Sub<_>| {
+    #[allow(clippy::too_many_arguments)]
+    fn build<A, D>(
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        amplify: A,
+        ms: D3D12_SHADER_BYTECODE,
+        ps: D3D12_SHADER_BYTECODE,
+        g: &GraphicsState,
+        depth: Sub<D>,
+        name: Option<&str>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            amplify,
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
@@ -1206,28 +1267,28 @@ fn mesh_pipeline(
             ),
         };
         stream_pipeline(device, &mut stream, name)
-    };
-    if depth_bounds {
-        let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
-            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
-            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
-            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
-            topology: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            ),
-        };
-        stream_pipeline(device, &mut stream, name)
-    } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+    let amplify = amplify.map(|code| Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, code));
+    match (amplify, depth_bounds) {
+        (Some(a), true) => build(device, root, a, ms, ps, g, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()), name),
+        (Some(a), false) => build(device, root, a, ms, ps, g, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth), name),
+        (None, true) => build(device, root, (), ms, ps, g, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()), name),
+        (None, false) => build(device, root, (), ms, ps, g, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth), name),
+    }
+}
+
+/// Leonida: the root parameters' dwords, of the 64 a root signature holds: a table one, a root
+/// view two, constants one each.
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            // SAFETY: the union member this type names.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum()
 }
 
 /// The bytes of shader code (none for an absent stage).
@@ -1472,9 +1533,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, Some(&name)).expect("made");
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, Some(&name)).expect("made again");
+        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

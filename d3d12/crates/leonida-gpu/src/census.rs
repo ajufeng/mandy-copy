@@ -341,7 +341,8 @@ pub(crate) fn log() {
     let [waiting, handed] = crate::host::waiting_to_go();
     tracing::info!(
         "memory, what waits to be let go: {waiting} objects let go that wait for the submissions that may use them (LEONIDA_BURY_LAG), \
-         {handed} handed to the thread that drops them and not dropped yet (LEONIDA_REAPER=0: dropped by the submitting thread)"
+         {handed} retired objects, landed host lists and lists' fronts handed to the thread that lets them go \
+         and not let go yet (LEONIDA_REAPER=0: let go by the submitting thread)"
     );
 }
 

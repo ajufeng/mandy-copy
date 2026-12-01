@@ -74,6 +74,19 @@ number and links nowhere now, including the two this page used to send you to: #
 - Run the translator tests with `python -I scripts/run_semantic_tests.py tests/semantic` (see `tests/semantic/README.md`). A new
   translator rule should come with a small hand-written `.asm` fixture and its expected output words.
 
+## AI-assisted contributions
+
+Read [AGENTS.md](AGENTS.md) before letting an agent edit the repository. When using AI models or coding agents here,
+match the model to the work and review its output independently:
+
+- **New code and reviews:** Claude Opus or Fable; GPT Sol or Astra; Gemini Neon or Carbon.
+- **Documentation and simple fixes:** at least Claude Sonnet or better, GPT Terra or better, Gemini Hydrogen or better,
+  Muse Wonder or better, DeepSeek v4.1 or better, Kimi K3.1 Pro or better, or Qwen 4 Max or better.
+- **Separate reviewer agent:** Run a separate reviewer agent (using one of the models listed for new code and reviews
+  above) to independently review AI-written changes before opening a pull request.
+- **Disclosure and verification:** Note in the pull request that the change was AI-assisted, and what specific models were used, along with what you tested
+  (and on which GPU and driver when GPU tests apply), as described in [AGENTS.md](AGENTS.md).
+
 ## Pull requests
 
 - One topic per pull request, based on current `main`. Follow-up work goes in a new pull request, not into an open

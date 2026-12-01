@@ -63,17 +63,24 @@ def barycentric_fallback_override():
     return None
 
 
-def barycentric_fallback():
-    override = barycentric_fallback_override()
-    if override is not None:
-        return override
+def probe_gpu():
+    """Run tools/vk_subgroup_info.py once and return its JSON capability dict (empty on failure)."""
     try:
         r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "vk_subgroup_info.py")],
                            capture_output=True, text=True, timeout=60)
         answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("barycentric_fallback") is True
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return False
+        return {}
+    return answer if isinstance(answer, dict) and "error" not in answer else {}
+
+
+def barycentric_fallback(answer=None):
+    override = barycentric_fallback_override()
+    if override is not None:
+        return override
+    if answer is None:
+        answer = probe_gpu()
+    return answer.get("barycentric_fallback") is True
 
 
 def f16_interp_fallback_override():
@@ -85,20 +92,29 @@ def f16_interp_fallback_override():
     return None
 
 
-def f16_interp_fallback():
+def f16_interp_fallback(answer=None):
     """LEONIDA_F16_INTERP_FALLBACK=1 (or 0). Unset, it is on where the device can't take PerVertexKHR inputs:
     tools/vk_subgroup_info.py reports per_vertex_inputs false (MoltenVK), the rule of scripts/run_gpu_tests.py.
     A device that gives no answer leaves it off."""
     override = f16_interp_fallback_override()
     if override is not None:
         return override
-    try:
-        r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "vk_subgroup_info.py")],
-                           capture_output=True, text=True, timeout=60)
-        answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("per_vertex_inputs") is False
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return False
+    if answer is None:
+        answer = probe_gpu()
+    return answer.get("per_vertex_inputs") is False
+
+
+def gpu_fallback_flags():
+    """Match the selected device's barycentric, f16-interpolation, and float32 flush-to-zero capabilities."""
+    answer = probe_gpu()
+    flags = []
+    if barycentric_fallback(answer):
+        flags.append("--bary-fallback")
+    if f16_interp_fallback(answer):
+        flags.append("--f16-interp-fallback")
+    if answer.get("denorm_flush_to_zero_f32") is False:
+        flags.append("--no-ftz32")
+    return flags
 
 
 def asm_mattr(path):
@@ -173,7 +189,9 @@ def gs_container():
             + b"ISG1" + chunk + b"OSG1" + chunk)
 
 
-def translate_tests(work, names):
+def translate_tests(work, names, gpu_flags=None):
+    if gpu_flags is None:
+        gpu_flags = gpu_fallback_flags()
     disasm, fssm, spirv = (work / d for d in ("disasm", "fssm", "spirv"))
     disasm.mkdir()
     fssm.mkdir()
@@ -212,15 +230,11 @@ def translate_tests(work, names):
             (work / (n + ".dxbc")).write_bytes(gs_container())
         else:
             (work / (n + ".dxbc")).write_bytes(bytes(32))  # chunk count 0
-    cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
+    cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv, *gpu_flags]
     if os.environ.get("LEONIDA_W64_EMULATE") == "1":   # wave64 on 32-wide subgroups (compute shaders only)
         cmd.append("--wave64-emulate")
-    if barycentric_fallback():   # raw barycentrics without VK_KHR_fragment_shader_barycentric
-        cmd.append("--bary-fallback")
     if os.environ.get("LEONIDA_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma (default), OpFmaKHR, or emulated
         cmd += ["--fma", os.environ["LEONIDA_FMA"]]
-    if f16_interp_fallback():   # f16 interpolation without PerVertexKHR (MoltenVK)
-        cmd.append("--f16-interp-fallback")
     if os.environ.get("LEONIDA_TEXOFF_FALLBACK") == "1":   # texel offsets without VK_KHR_maintenance8
         cmd.append("--texel-offset-fallback")
     # 128-byte push constants: the tail in a set-1 uniform block. The values the test programs accept (vk_pc_tail.h).
@@ -256,7 +270,8 @@ def main():
     # A computed I/J pair is refused under --bary-fallback (whereas --f16-interp-fallback lowers it via
     # DerivativeControl): check.py and run_gpu_tests.py report it as SKIP under --bary-fallback. Leave it out instead of
     # losing the whole batch.
-    if barycentric_fallback():
+    gpu_flags = gpu_fallback_flags()
+    if "--bary-fallback" in gpu_flags:
         per_vertex = [n for n in names if n in NEEDS_PER_VERTEX_INPUTS]
         if per_vertex:
             print("not built (computed I/J pairs need PerVertexKHR inputs, off under the fallback):",
@@ -267,7 +282,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="test-shaders-", dir=out) as tmp:
         work = Path(tmp)
-        status = translate_tests(work, names)
+        status = translate_tests(work, names, gpu_flags)
         if status:
             return status
         built = work / "spirv"
@@ -295,7 +310,7 @@ def main():
         sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "tools"))
         import spirv_stubs
         spirv_stubs.generate_for_index(str(spirv), combined)
-        if barycentric_fallback():
+        if "--bary-fallback" in gpu_flags:
             # The pass-through geometry shader each --bary-fallback PS is drawn with (<name>.bary_gs.spv).
             import bary_fallback_gs
             bary_fallback_gs.build_for_index(str(spirv))

@@ -287,7 +287,7 @@ def operands(ins):
             defs.append("vcc")
         else:
             dests, srcs = [a[0]], list(a[1:])
-    elif op.startswith("buffer_atomic") or op.startswith(("global_atomic", "flat_atomic")):
+    elif op.startswith("buffer_atomic") or op.startswith(("global_atomic", "flat_atomic", "image_atomic")):
         dests = [a[0]] if "glc" in mods and a else []
         srcs = list(a)
     elif op.startswith("ds_"):
@@ -359,7 +359,8 @@ class Analysis:
                         if x.get("k") == "vgpr":
                             movrel_min = x["r"] if movrel_min is None else min(movrel_min, x["r"])
                 if op == "v_writelane_b32" and len(a) == 3 and a[0].get("k") == "vgpr" and a[0].get("n", 1) == 1 \
-                        and a[2].get("k") == "imm" and a[1].get("k") != "vgpr":
+                        and a[2].get("k") == "imm" and not (a[2].get("neg") or a[2].get("abs")) \
+                        and a[1].get("k") != "vgpr":
                     vr = a[0]["r"]
                     slot = lane_masks.lane_slot(a[0], a[2])
                     if slot and (slot in self.masks.get(id(ins), {}) or self.is_mask(ins, a[1])):
@@ -367,14 +368,13 @@ class Analysis:
                     else:
                         candidates.add(vr)
                     continue
-                if op == "v_readlane_b32" and len(a) == 3 and a[1].get("k") == "vgpr" and a[1].get("n", 1) == 1 \
-                        and a[2].get("k") == "imm":
+                if op == "v_readlane_b32" and len(a) == 3 and a[0].get("k") != "vgpr" \
+                        and a[1].get("k") == "vgpr" and a[1].get("n", 1) == 1 \
+                        and a[2].get("k") == "imm" and not (a[2].get("neg") or a[2].get("abs")):
                     vr = a[1]["r"]
                     slot = lane_masks.lane_slot(a[1], a[2])
                     if slot and slot in self.masks.get(id(ins), {}):
                         disqualified.add(vr)
-                    else:
-                        candidates.add(vr)
                     continue
                 for x in a:
                     for r in _regs(x):
@@ -721,8 +721,9 @@ class Analysis:
             if op == "exp" and a and a[0].get("t", "").startswith(("pos", "param", "mrt", "z", "null")):
                 pass
             return
-        if op.startswith(("buffer_atomic", "global_atomic", "flat_atomic", "ds_add", "ds_sub", "ds_inc", "ds_dec",
-                          "ds_min", "ds_max", "ds_and", "ds_or", "ds_xor", "ds_cmpst", "ds_wrxchg", "ds_mskor")):
+        if op.startswith(("buffer_atomic", "global_atomic", "flat_atomic", "image_atomic", "ds_add", "ds_sub",
+                          "ds_inc", "ds_dec", "ds_min", "ds_max", "ds_and", "ds_or", "ds_xor", "ds_cmpst",
+                          "ds_wrxchg", "ds_mskor")):
             if op.startswith(("global_atomic", "flat_atomic")):
                 if "glc" in mods:
                     data_op = a[2] if len(a) > 2 else None
@@ -748,9 +749,9 @@ class Analysis:
                 addr_t |= self.add_tid_lane(n, i, a, mods)
             elected = bool(st["xg"] and st["xg"][0] == "elect")
             bits_violation(addr_t, ELECT if elected else 0)
-            if elected and any(x.get("k") == "vgpr" and not all(
-                    r in st["u"] or r in st["ua"] or self.scalar_def_since_exec(n, i, r)
-                    for r in range(x["r"], x["r"] + x.get("n", 1))) for x in addr_ops):
+            if elected and any(
+                    r[1] not in st["u"] and r[1] not in st["ua"] and not self.scalar_def_since_exec(n, i, r[1])
+                    for x in addr_ops for r in _regs(x) if isinstance(r, tuple) and r[0] == "v"):
                 # only the elected lane runs it, at its own address: each half elects another lane, so a per-lane
                 # address (an untainted pixel coordinate too) picks another word there and the counter splits
                 violation("elected-lane")
@@ -1812,7 +1813,7 @@ class Analysis:
             for i, ins in enumerate(self.blocks[b]):
                 dests, srcs, d2, uses = operands(ins)
                 read = {r for x in srcs for r in sregs(x)} | {r for r in uses if r != "exec"}
-                if base_op(ins["op"]).startswith(("buffer_atomic", "global_atomic")) or dests and False:
+                if base_op(ins["op"]).startswith(("buffer_atomic", "global_atomic", "flat_atomic", "image_atomic")):
                     read |= {r for x in ins["args"] for r in sregs(x)}
                 if base_op(ins["op"]) == "v_readlane_b32" and len(ins["args"]) == 3 \
                         and ins["args"][1].get("k") == "vgpr" and ins["args"][1]["r"] in self.pure_spill_vgprs \

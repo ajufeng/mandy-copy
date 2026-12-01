@@ -189,8 +189,7 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
-        (left, top): (u32, u32),
-        (width, height): (u32, u32),
+        ((left, top), (width, height)): ((u32, u32), (u32, u32)),
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -386,8 +385,7 @@ mod tests {
                     cmds,
                     [(&base, format), (&overlay, format)],
                     &output,
-                    (0, 0),
-                    (3, 1),
+                    ((0, 0), (3, 1)),
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(

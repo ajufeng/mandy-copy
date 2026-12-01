@@ -6,7 +6,7 @@
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 struct Asked {
@@ -62,9 +62,60 @@ struct Phase {
     /// and the submitting thread's worked microseconds then (`crate::host::worked`).
     idle_from: Option<u64>,
     worked_from: Option<u64>,
+    /// The frame lines' counters ([`snapshot`]) when the phase's frames began to count.
+    counters_from: Option<Vec<u64>>,
 }
 
 static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
+
+/// What of the running totals `total` came since the last take of `taken` (the frame lines'). The
+/// totals are never reset, so that a phase reads them too ([`snapshot`]); two takers at once never
+/// count the same amount twice.
+pub(crate) fn take<const N: usize>(total: &[AtomicU64; N], taken: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| {
+        let now = total[i].load(Relaxed);
+        now.saturating_sub(taken[i].fetch_max(now, Relaxed))
+    })
+}
+
+/// The running totals as they are now.
+pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| total[i].load(Relaxed))
+}
+
+/// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
+/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
+/// submitting thread's preparing (`crate::host::split_totals`).
+fn snapshot() -> Vec<u64> {
+    let mut all = Vec::new();
+    all.extend(crate::watch::ask_totals());
+    all.extend(crate::watch::fault_totals());
+    all.extend(crate::host::split_totals());
+    all
+}
+
+/// Their names: those ending in `_ns` are nanoseconds.
+fn names() -> Vec<&'static str> {
+    crate::watch::ASK_NAMES.iter().chain(&crate::watch::FAULT_NAMES).chain(&crate::host::SPLIT_NAMES).copied().collect()
+}
+
+/// A phase's counters line: each counter that moved between the snapshots `from` and `to`, per
+/// frame of `frames`, nanoseconds as ms.
+fn counters_line(names: &[&str], from: &[u64], to: &[u64], frames: usize) -> String {
+    let frames = frames.max(1) as f64;
+    let moved: Vec<String> = names
+        .iter()
+        .zip(from.iter().zip(to))
+        .filter_map(|(name, (a, b))| {
+            let n = b.saturating_sub(*a) as f64 / frames;
+            (n > 0.0).then(|| match name.strip_suffix("_ns") {
+                Some(stem) => format!("{stem}_ms={:.3}", n / 1e6),
+                None => format!("{name}={n:.2}"),
+            })
+        })
+        .collect();
+    if moved.is_empty() { "none moved".to_owned() } else { moved.join(" ") }
+}
 
 /// The frames' mean, median and nine tenths.
 fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
@@ -128,6 +179,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         shown: Vec::new(),
         idle_from: None,
         worked_from: None,
+        counters_from: None,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -135,6 +187,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         // (From the end of the frame before the first counted one: the counted frames' span.)
         p.idle_from.get_or_insert(crate::host::CARD_IDLE_TOTAL_US.load(Relaxed));
         p.worked_from.get_or_insert_with(crate::host::worked);
+        p.counters_from.get_or_insert_with(snapshot);
     }
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
@@ -166,6 +219,15 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.shown.len(),
         (mean - idle).max(0.0)
     );
+    // Leonida: the frame lines' counters per frame over the same frames, so that what a switch
+    // changes in them (protections changed, refreshes, waits) is told by arm.
+    if let Some(from) = p.counters_from.take() {
+        tracing::info!(
+            "A/B counters phase {} bits {was}: {}",
+            p.number,
+            counters_line(&names(), &from, &snapshot(), p.frames.len())
+        );
+    }
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
@@ -193,5 +255,48 @@ mod tests {
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
         assert_eq!(jitter(&[60.0, 80.0, 60.0, 80.0]), (20.0, 10.0));
         assert_eq!(pick("LEONIDA_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn a_take_counts_what_came_since_the_last_one_and_the_totals_stay() {
+        let total = [AtomicU64::new(0), AtomicU64::new(0)];
+        let taken = [AtomicU64::new(0), AtomicU64::new(0)];
+        total[0].fetch_add(5, Relaxed);
+        assert_eq!(take(&total, &taken), [5, 0]);
+        total[0].fetch_add(3, Relaxed);
+        total[1].fetch_add(7, Relaxed);
+        assert_eq!(take(&total, &taken), [3, 7]);
+        assert_eq!(take(&total, &taken), [0, 0]);
+        assert_eq!(load(&total), [8, 7]);
+    }
+
+    #[test]
+    fn takers_at_once_count_everything_once() {
+        static TOTAL: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+        static TAKEN: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+        let sum = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..10_000 {
+                        TOTAL[0].fetch_add(1, Relaxed);
+                        sum.fetch_add(take(&TOTAL, &TAKEN)[0], Relaxed);
+                    }
+                });
+            }
+        });
+        sum.fetch_add(take(&TOTAL, &TAKEN)[0], Relaxed);
+        assert_eq!(sum.load(Relaxed), 40_000);
+    }
+
+    #[test]
+    fn a_phase_tells_what_moved_per_frame() {
+        let listed = ["protect_ns", "blocks_read_only", "kernel_asks"];
+        assert_eq!(
+            counters_line(&listed, &[0, 10, 5], &[4_000_000, 30, 5], 4),
+            "protect_ms=1.000 blocks_read_only=5.00"
+        );
+        assert_eq!(counters_line(&listed, &[1, 1, 1], &[1, 1, 1], 4), "none moved");
+        assert_eq!(names().len(), snapshot().len(), "a name for each counter");
     }
 }

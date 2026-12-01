@@ -811,10 +811,12 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        let [(made, made_ms, made_most), (waits, waited_ms, waited_most)] = crate::pool::growth();
         tracing::info!(
             "memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
              small buffers (LEONIDA_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared \
-             buffers ({shared_held} MB held)"
+             buffers ({shared_held} MB held); since the start, {made} blocks made in {made_ms:.0} ms (longest {made_most:.1} ms), \
+             {waits} waits for their pools (LEONIDA_POOL_GROW_UNLOCKED) {waited_ms:.0} ms in all (longest {waited_most:.1} ms)"
         );
     }
     // Textures the card had no room for are asked for again instead of

@@ -13,6 +13,35 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The payload a translated mesh shader declares (and never reads) with `LEONIDA_MESH_AMPLIFY`
+/// ([`mesh_payload`]): what an amplification stage of the host's in front of it passes
+/// (`leonida-gpu` `indirect/amplify.rs`, which reads an indirect execution's record itself instead
+/// of a clamp pass ahead of it). D3D12 refuses an amplification stage in front of a mesh shader
+/// whose payload size differs from its own (E_INVALIDARG on an RTX 4060 Ti, driver 616.64), and
+/// takes a mesh shader that declares one without such a stage.
+pub const MESH_PAYLOAD_BYTES: u32 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`mesh_payload`].
+    pub(crate) static MESH_PAYLOAD_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The payload bytes translated mesh shaders declare: [`MESH_PAYLOAD_BYTES`] with
+/// `LEONIDA_MESH_AMPLIFY` set (to anything but `0`), else none, as before, so that with it off the
+/// translations and their pipelines stay what they were. Part of the translation: the shader cache
+/// keys on the switch like on every `LEONIDA_*` switch the translator reads.
+pub fn mesh_payload() -> u32 {
+    #[cfg(test)]
+    if let Some(on) = MESH_PAYLOAD_HERE.get() {
+        return if on { MESH_PAYLOAD_BYTES } else { 0 };
+    }
+    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if std::env::var_os("LEONIDA_MESH_AMPLIFY").is_some_and(|v| v != "0") { MESH_PAYLOAD_BYTES } else { 0 }
+    })
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -29,8 +58,21 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride. (24 bits: a
+/// console buffer's stride field has 14; bits 24..27 hold [`VIEW_BIAS_MASK`].)
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Where [`VIEW_BIAS_MASK`] begins in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// In a [`SLOT_STRIDES`] (and [`SLOT_TABLE_STRIDES`]) dword, bits 24..27: the
+/// bytes the slot's raw twin ([`raw_views`]) begins before the view (0..15, a
+/// multiple of 4). A raw view begins on 16 bytes; the twin of a view that does
+/// not is made from the multiple of 16 before it, and translated programs add
+/// this to every byte offset they read or write through a twin (`lower.rs`
+/// `twin_bias`). Measured on an RX 6800: the host's CPU descriptors hold no
+/// hardware descriptor there, so such a twin cannot be moved in place
+/// (`move_raw` in leonida-gpu), and without the bias it was left null. Only a
+/// buffer view's twin has one: a constant buffer's begins on 256 bytes.
+pub const VIEW_BIAS_MASK: u32 = 15 << VIEW_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After Leonida 4243a96a.)
@@ -49,7 +91,8 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// address (a page fault on AMD).
 /// `LEONIDA_CONSTANT_MARKS=1` turns it on. Off by default here (on in the
 /// PR): not yet run in the game on this tree, where a constant buffer slot
-/// whose mark is not written yet would read zeros.
+/// whose mark is not written yet would read zeros. (No bias bits: compared
+/// with the whole dword.)
 pub const SLOT_STRIDE_CONSTANT: u32 = VIEW_STRIDE_BITS;
 
 /// Whether [`SLOT_STRIDE_CONSTANT`] is in use: read once, by the host and
@@ -964,7 +1007,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];

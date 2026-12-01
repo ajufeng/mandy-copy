@@ -552,8 +552,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// has had a view heap yet, or nothing of it changed), or no host list.
 #[cfg(windows)]
 pub(crate) fn ahead_of_frame() -> Option<Detached> {
+    ahead_list(crate::draw::record_passes_ahead)
+}
+
+/// [`ahead_of_frame`] for one part of the passes (`crate::draw::ahead_split`).
+#[cfg(windows)]
+pub(crate) fn ahead_of_frame_part(part: crate::draw::AheadPart) -> Option<Detached> {
+    ahead_list(|host| crate::draw::record_passes_ahead_part(host, part))
+}
+
+#[cfg(windows)]
+fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Detached> {
     let host = fresh_list()?;
-    let recorded = crate::draw::record_passes_ahead(&host);
+    let recorded = record(&host);
     // (Nothing recorded: no step, no texture, nothing kept.)
     let empty = !recorded || host.untouched();
     host.close();
@@ -1090,6 +1101,36 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+        }
+        // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
+        // and every title texture placed in it, through which later passes may read what the upscale wrote.
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if done
+                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+                && let Some((at, desc)) = crate::resource::texture_memory(output)
+            {
+                // SAFETY: the description's 56 bytes in the layout of its words.
+                let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+                let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+                let sharing: Vec<String> = crate::resource::textures_overlapping(at as u64, bytes)
+                    .into_iter()
+                    .map(|(t, a, w, h, f, written)| {
+                        format!("{t:#x} at {a:#x} {w}x{h} f{f}{}", if written { " written" } else { " filled" })
+                    })
+                    .collect();
+                tracing::info!(
+                    output = format_args!("{:#x}", output as usize),
+                    at = format_args!("{:#x}", at as usize),
+                    bytes,
+                    width = words[4],
+                    height = words[6],
+                    format = words[8],
+                    ?sharing,
+                    "the upscale's output and the title textures in its memory"
+                );
+            }
         }
         state.replay(list);
     });

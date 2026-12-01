@@ -45,9 +45,9 @@ pub(crate) fn timeline_ready() {
     });
 }
 
-/// The place of the next submission's stamps, if the timeline records.
+/// The place of the next submission's stamps, if the timed timeline records.
 pub(super) fn take() -> Option<usize> {
-    if !crate::timeline::on() || STAMPS.get()?.is_none() {
+    if !crate::timeline::timed_on() || STAMPS.get()?.is_none() {
         return None;
     }
     let at = NEXT.fetch_add(1, Ordering::Relaxed);

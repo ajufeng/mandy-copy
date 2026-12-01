@@ -83,7 +83,7 @@ impl CopiedState {
     fn new(pages: usize) -> Self {
         let words = pages.div_ceil(64);
         let mut uncopied_bits = vec![u64::MAX; words];
-        if pages % 64 != 0 {
+        if !pages.is_multiple_of(64) {
             uncopied_bits[words - 1] = (1u64 << (pages % 64)) - 1;
         }
         Self { pages: vec![0; pages], uncopied_bits, uncopied: pages, ranged: Default::default() }
@@ -112,6 +112,7 @@ impl CopiedState {
     }
 
     /// How many pages were copied at least once.
+    #[cfg(any(test, feature = "diagnostics"))]
     fn copied_count(&self) -> usize {
         self.pages.len() - self.uncopied
     }
@@ -390,8 +391,9 @@ pub(crate) struct Shadow {
     elide: AtomicU8,
     /// What the watching has seen of uploads and fetches.
     elide_track: Mutex<elide::Tracker>,
-    /// Whether its title memory is write-combined ([`Shadow::write_combined`],
-    /// `LEONIDA_WC_NO_BACK`): 0 not known yet, 1 no, 2 yes.
+    /// Whether its title memory is write-combined ([`Shadow::wc_kind`],
+    /// `LEONIDA_WC_NO_BACK` / `LEONIDA_WC_SUBRANGE_NO_BACK`):
+    /// 0 not known yet, 1 none, 2 whole copy, 3 partial (mixed copy with qualifying sub-ranges).
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
@@ -1009,14 +1011,52 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// What [`window_mapped_for`] may do with a cap of `most` bytes; `supported`
+/// says whether the card has memory the CPU maps (GPU upload heaps: resizable
+/// BAR, and a Windows and driver that offer it), asked only for a cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappedWindows {
+    /// The cap is 0, the default: windows never go there.
+    Off,
+    /// A cap is set but the card has no such memory: it does nothing, which
+    /// the log says once, and no window asks the card's budget for it.
+    Unsupported,
+    /// A cap is set and the card has the memory: windows go there while it
+    /// has room.
+    Try,
+}
+
+fn mapped_windows(most: u64, supported: impl FnOnce() -> bool) -> MappedWindows {
+    if most == 0 {
+        MappedWindows::Off
+    } else if supported() {
+        MappedWindows::Try
+    } else {
+        MappedWindows::Unsupported
+    }
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
-    if most == 0 {
-        return None;
-    }
     let host = host()?;
+    match mapped_windows(most, || host.mapped_card_memory()) {
+        MappedWindows::Off => return None,
+        MappedWindows::Unsupported => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    mb = most >> 20,
+                    "LEONIDA_WINDOWS_BAR_MB is set, but the card has no GPU upload heap (it needs resizable BAR, and a \
+                     Windows and driver that offer it): title memory windows stay in the PC's memory and the setting \
+                     does nothing"
+                );
+            });
+            return None;
+        }
+        MappedWindows::Try => {}
+    }
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
@@ -1585,15 +1625,63 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    let mut differs = 0u8;
-    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
-        let wrote = if *n != *h { 0xffu8 } else { 0 };
-        let merged = (*t & !wrote) | (*n & wrote);
-        differs |= merged ^ *t;
-        *t = merged;
-        *h = (*h & !wrote) | (*n & wrote);
+    let n = now.len().min(held.len()).min(title.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and all three slices cover `n` bytes.
+        return unsafe { merge_piece_avx2(now, held, title, n) };
     }
-    differs != 0
+    merge_piece_scalar(&now[..n], &mut held[..n], &mut title[..n])
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    let mut differs = false;
+    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
+        if *n != *h {
+            *h = *n;
+            if *t != *n {
+                *t = *n;
+                differs = true;
+            }
+        }
+    }
+    differs
+}
+
+/// [`merge_piece`] with 32-byte AVX2 comparisons: skips 32-byte blocks where
+/// `now == held` without writing either `held` or `title`.
+///
+/// # Safety
+/// AVX2, and `now`, `held`, `title` each hold at least `len` non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8], len: usize) -> bool {
+    use std::arch::x86_64::*;
+    let mut differs = false;
+    let mut i = 0;
+    let np = now.as_ptr();
+    let hp = held.as_mut_ptr();
+    let tp = title.as_mut_ptr();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, all pointers valid for `len` bytes.
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i).cast());
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                _mm256_storeu_si256(hp.add(i).cast(), vn);
+                let vt = _mm256_loadu_si256(tp.add(i).cast());
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                let xor = _mm256_xor_si256(merged, vt);
+                if _mm256_testz_si256(xor, xor) == 0 {
+                    _mm256_storeu_si256(tp.add(i).cast(), merged);
+                    differs = true;
+                }
+            }
+        }
+        i += 32;
+    }
+    differs | merge_piece_scalar(&now[i..len], &mut held[i..len], &mut title[i..len])
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -2604,11 +2692,90 @@ mod wide_tests {
 /// those are to be written, so a title write that lands between the read
 /// and the write elsewhere in the stretch stays (upstream VIctory #2009).
 /// `mask` is scratch.
+/// Appends contiguous differing byte runs encoded by bitmask `diff` starting
+/// at `base`, coalescing with an immediately preceding run in `runs`.
+#[inline]
+fn push_diff_mask(runs: &mut Vec<(usize, usize)>, base: usize, mut diff: u64) {
+    while diff != 0 {
+        let first = diff.trailing_zeros() as usize;
+        let count = (diff >> first).trailing_ones() as usize;
+        let at = base + first;
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == at => *len += count,
+            _ => runs.push((at, count)),
+        }
+        if first + count >= 64 {
+            break;
+        }
+        diff &= u64::MAX << (first + count);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn back_piece_avx2(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    let n = title.len();
+    let hp = host.as_mut_ptr();
+    let op = old.as_ptr();
+    let tp = title.as_mut_ptr();
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, all three buffers cover `n` bytes.
+        unsafe {
+            let vh = _mm256_loadu_si256(hp.add(i).cast());
+            let vo = _mm256_loadu_si256(op.add(i).cast());
+            let vt = _mm256_loadu_si256(tp.add(i).cast());
+            let gpu = _mm256_andnot_si256(_mm256_cmpeq_epi8(vh, vo), _mm256_cmpeq_epi8(vt, vo));
+            let merged = _mm256_blendv_epi8(vt, vh, gpu);
+            let xor_h = _mm256_xor_si256(merged, vh);
+            if _mm256_testz_si256(xor_h, xor_h) == 0 {
+                _mm256_storeu_si256(hp.add(i).cast(), merged);
+            }
+            let diff_t = (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(merged, vt))) as u32;
+            if diff_t != 0 {
+                _mm256_storeu_si256(tp.add(i).cast(), merged);
+                push_diff_mask(runs, i, u64::from(diff_t));
+            }
+        }
+        i += 32;
+    }
+    if i < n {
+        back_piece_scalar(&mut host[i..n], &old[i..n], &mut title[i..n], runs, i);
+    }
+}
+
+fn back_piece_scalar(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut Vec<(usize, usize)>, base: usize) {
+    let mut push = |start: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == start => *n += len,
+        _ => runs.push((start, len)),
+    };
+    let mut run_start = None;
+    for (i, ((t, h), o)) in title.iter_mut().zip(host.iter_mut()).zip(old).enumerate() {
+        let gpu = (*h != *o) && (*t == *o);
+        let merged = if gpu { *h } else { *t };
+        let changed = merged != *t;
+        *t = merged;
+        *h = merged;
+        match (changed, run_start) {
+            (true, None) => run_start = Some(base + i),
+            (false, Some(start)) => {
+                push(start, base + i - start);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start {
+        push(start, base + title.len() - start);
+    }
+}
+
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    mask: &mut Vec<u8>,
+    _mask: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -2625,45 +2792,19 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
-    // Title memory with the GPU's bytes put in; the copy takes the title's
-    // bytes in turn.
-    // Without a branch, so the loop runs many bytes at a time: the GPU's
-    // byte where the copy's byte is not what it was before the submission
-    // and the title left its byte as it was, else the title's. (With the
-    // two searches above this was 44 ms a frame for 970 pieces.)
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
     // through 0xffffffff00000000; PalmVIDev e0b70476, Leonida f39c6c2).
-    mask.clear();
-    mask.resize(n, 0);
-    let mut differs = 0u8;
-    for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
-        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
-        let merged = (*t & !gpu) | (*h & gpu);
-        *m = merged ^ *t;
-        differs |= *m;
-        *t = merged;
-        *h = merged;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and slices are valid for `n` bytes.
+        unsafe { back_piece_avx2(host, old, title, runs) };
+        return (!runs.is_empty()).then_some((first, n));
     }
-    if differs == 0 {
-        return None;
-    }
-    let mut i = 0;
-    while i < n {
-        while i < n && mask[i] == 0 {
-            i += 1;
-        }
-        let start = i;
-        while i < n && mask[i] != 0 {
-            i += 1;
-        }
-        if i > start {
-            runs.push((start, i - start));
-        }
-    }
-    Some((first, n))
+    back_piece_scalar(host, old, title, runs, 0);
+    (!runs.is_empty()).then_some((first, n))
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -2680,13 +2821,14 @@ fn note_stale(why: usize) {
 /// [`STALE_WHY`] in words (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stale_why() -> &'static str {
-    const WHY: [&str; 4] = [
+    const WHY: [&str; 5] = [
         "the memory is not watched",
         "the journal does not say what was written",
         "more changed runs than a submission sends up",
         "no snapshot",
+        "this kind of copy is settled (LEONIDA_MERGE_CARD_COPIES / _PC_COPIES)",
     ];
-    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(4)]
 }
 
 /// [`MERGED`], taken.
@@ -2699,6 +2841,15 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2 and both slices cover `n` bytes.
+        return unsafe { changed_runs_avx2(now, was, n) };
+    }
+    changed_runs_scalar(now, was, n)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -2725,6 +2876,54 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// [`changed_runs`] using 64-byte AVX2 comparisons and bitmask run extraction.
+///
+/// # Safety
+/// AVX2, and `now` and `was` each cover at least `n` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8], n: usize) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let np = now.as_ptr();
+    let wp = was.as_ptr();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`.
+        let (eq0, eq1) = unsafe {
+            let a0 = _mm256_loadu_si256(np.add(i).cast());
+            let b0 = _mm256_loadu_si256(wp.add(i).cast());
+            let a1 = _mm256_loadu_si256(np.add(i + 32).cast());
+            let b1 = _mm256_loadu_si256(wp.add(i + 32).cast());
+            let c0 = _mm256_cmpeq_epi8(a0, b0);
+            let c1 = _mm256_cmpeq_epi8(a1, b1);
+            (_mm256_movemask_epi8(c0), _mm256_movemask_epi8(c1))
+        };
+        if (eq0 & eq1) != -1i32 {
+            let differ = u64::from((!eq0) as u32) | (u64::from((!eq1) as u32) << 32);
+            push_diff_mask(&mut runs, i, differ);
+        }
+        i += 64;
+    }
+    while i < n {
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == first => *len += i - first,
+            _ => runs.push((first, i - first)),
+        }
+    }
+    runs
+}
+
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
@@ -2744,6 +2943,26 @@ fn land_echo() -> bool {
     crate::toggled!("LEONIDA_LAND_ECHO")
 }
 
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up (on by
+/// default; `LEONIDA_TAKE_BLOCKS=0`: the page goes up whole; `LEONIDA_AB` can
+/// name it).
+///
+/// Why: standing, the pages of such copies that the title wrote were 26 MB
+/// a frame and the dwords it changed in them 3 MB (run d264); sent whole they
+/// were 27 MB a frame over the bus, 3.1 to 3.9 ms of the card with their hash
+/// passes (run d263). Sending only the dwords took the card's part to 1.2 to
+/// 1.7 ms but made 280,000 ranges a frame, which cost the submitting thread
+/// 5 ms (run d266). Blocks of 4 KiB are few ranges: 10 MB sent a frame, the
+/// sends 1.3 to 1.8 ms of the card, and by turns of 4 s standing (run d271,
+/// 106 phases) the frame's median -1.69 +-0.38 ms, means -1.87 +-0.39, p90
+/// -2.48 +-0.68, the card -1.84 +-0.32, the submitting thread -1.87 +-0.31
+/// (it writes the 4 KiB that changed, not the page).
+fn take_blocks() -> bool {
+    crate::toggled!("LEONIDA_TAKE_BLOCKS")
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2755,6 +2974,8 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Whether [`WRITE_COMBINED`] holds anything (looked at before its lock).
+static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
@@ -2764,21 +2985,30 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
         return;
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    all.push((at as u64, (at as u64).saturating_add(len as u64)));
+    all.sort_unstable();
+    all.dedup();
+    ANY_WRITE_COMBINED.store(true, Ordering::Relaxed);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
 /// write-combined and GPU read-only regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    for list in [&WRITE_COMBINED, &GPU_READ_ONLY] {
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    for (list, any) in [(&WRITE_COMBINED, &ANY_WRITE_COMBINED), (&GPU_READ_ONLY, &ANY_GPU_READ_ONLY)] {
         let mut all = list.write().unwrap_or_else(|e| e.into_inner());
         if all.is_empty() {
+            any.store(false, Ordering::Relaxed);
             continue;
         }
         all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+        any.store(!all.is_empty(), Ordering::Relaxed);
     }
-    ANY_GPU_READ_ONLY.store(!GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+}
+
+/// Whether any write-combined or GPU read-only regions are currently registered.
+pub(crate) fn has_memory_classes() -> bool {
+    ANY_WRITE_COMBINED.load(Ordering::Relaxed) || ANY_GPU_READ_ONLY.load(Ordering::Relaxed)
 }
 
 // Leonida: title memory the console has the GPU read only.
@@ -2798,18 +3028,109 @@ pub fn title_memory_gpu_read_only(at: usize, len: usize) {
         return;
     }
     let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    all.push((at as u64, (at as u64).saturating_add(len as u64)));
     all.sort_unstable();
+    all.dedup();
     ANY_GPU_READ_ONLY.store(true, Ordering::Relaxed);
 }
 
+/// Small inline interval list to avoid heap allocations on common `gpu_writes` splits (up to 4 intervals).
+enum SmallRanges {
+    Inline([(u64, u64); 4], usize),
+    Heap(Vec<(u64, u64)>),
+}
+
+impl SmallRanges {
+    fn new() -> Self {
+        Self::Inline([(0, 0); 4], 0)
+    }
+
+    fn as_slice(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn last_mut(&mut self) -> Option<&mut (u64, u64)> {
+        match self {
+            Self::Inline(buf, len) => buf[..*len].last_mut(),
+            Self::Heap(vec) => vec.last_mut(),
+        }
+    }
+
+    fn push(&mut self, range: (u64, u64)) {
+        match self {
+            Self::Inline(buf, len) if *len < buf.len() => {
+                buf[*len] = range;
+                *len += 1;
+            }
+            Self::Inline(buf, len) => {
+                let mut vec = Vec::with_capacity(8);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(range);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(range),
+        }
+    }
+}
+
+/// Clips regions in `all` (of at least `min_region_bytes`) to `[start, end)` and merges any
+/// overlapping or adjacent intervals so the result is sorted and disjoint.
+fn merge_clipped_parts(all: &[(u64, u64)], start: u64, end: u64, min_region_bytes: u64) -> SmallRanges {
+    let mut parts = SmallRanges::new();
+    if start >= end {
+        return parts;
+    }
+    for &(from, to) in all {
+        if from >= end {
+            break;
+        }
+        if to <= start || to.saturating_sub(from) < min_region_bytes {
+            continue;
+        }
+        let clipped = (from.max(start), to.min(end));
+        match parts.last_mut() {
+            Some(prev) if clipped.0 <= prev.1 => prev.1 = prev.1.max(clipped.1),
+            _ => parts.push(clipped),
+        }
+    }
+    parts
+}
+
 /// The parts of `[start, end)` that lie in GPU read-only title memory, in order and cut to it.
-fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
+fn gpu_read_only_parts(start: u64, end: u64) -> SmallRanges {
     if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) || start >= end {
-        return Vec::new();
+        return SmallRanges::new();
     }
     let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
-    all.iter().filter(|&&(from, to)| from < end && to > start).map(|&(from, to)| (from.max(start), to.min(end))).collect()
+    merge_clipped_parts(&all, start, end, 0)
+}
+
+/// The parts of `[start, end)` that lie in write-combined regions of at least `min_region_bytes`,
+/// in order and cut to it.
+#[cfg(test)]
+fn write_combined_parts(start: u64, end: u64, min_region_bytes: u64) -> SmallRanges {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || start >= end {
+        return SmallRanges::new();
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    merge_clipped_parts(&all, start, end, min_region_bytes)
+}
+
+/// Whether `[at, at + len)` is non-empty and covered by GPU read-only title memory.
+pub fn title_memory_is_gpu_read_only(at: usize, len: usize) -> bool {
+    if len == 0 || !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    start < end && gpu_read_only_parts(start, end).as_slice() == [(start, end)]
 }
 
 /// Whether shader writes declared over GPU read-only title memory are left out of the copy-back
@@ -2837,8 +3158,202 @@ pub(crate) static GPU_RO_DECLARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
 fn is_write_combined(start: u64, len: u64) -> bool {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter().any(|&(from, to)| from <= start && start + len <= to)
+    for &(from, to) in &*all {
+        if from > start {
+            break;
+        }
+        if end <= to {
+            return true;
+        }
+    }
+    false
+}
+
+/// Write-combined classification of a copy's span (`[start, start + len)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WcKind {
+    None,
+    Whole,
+    Partial,
+}
+
+/// Classifies `[start, start + len)` against [`WRITE_COMBINED`] in one sorted pass:
+/// `Whole` if one registered WC region covers the whole span, `Partial` if at least one
+/// qualifying WC region (`>= min_region_bytes`) overlaps part of it, otherwise `None`.
+fn classify_write_combined(start: u64, len: u64, min_region_bytes: u64) -> WcKind {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || len == 0 {
+        return WcKind::None;
+    }
+    let end = start.saturating_add(len);
+    if start >= end {
+        return WcKind::None;
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut partial = false;
+    for &(from, to) in &*all {
+        if from >= end {
+            break;
+        }
+        if from <= start && end <= to {
+            return WcKind::Whole;
+        }
+        if to > start && to.saturating_sub(from) >= min_region_bytes {
+            partial = true;
+        }
+    }
+    if partial { WcKind::Partial } else { WcKind::None }
+}
+
+/// Whether `[at, at + len)` is non-empty and lies inside a write-combined region.
+pub fn title_memory_is_write_combined(at: usize, len: usize) -> bool {
+    is_write_combined(at as u64, len as u64)
+}
+
+/// Pure policy for [`wc_subrange_no_back`]: `LEONIDA_AB` on `LEONIDA_WC_NO_BACK` overrides
+/// `LEONIDA_WC_NO_BACK=0`, and an explicit `LEONIDA_WC_NO_BACK=0` disables sub-range exclusion too.
+fn wc_subrange_enabled(wc_explicit_off: bool, wc_ab: Option<bool>, subrange_on: bool) -> bool {
+    if let Some(ab_on) = wc_ab {
+        return ab_on && subrange_on;
+    }
+    if wc_explicit_off {
+        return false;
+    }
+    subrange_on
+}
+
+/// Whether write-combined sub-ranges inside mixed card copies (such as the 47 MiB `0x2404` part of
+/// the 32-bit graphics heap) are subtracted from shader write-back (`LEONIDA_WC_SUBRANGE_NO_BACK`, off
+/// by default; `LEONIDA_AB`-switchable).
+fn wc_subrange_no_back() -> bool {
+    let subrange_on = crate::asked!("LEONIDA_WC_SUBRANGE_NO_BACK");
+    if !subrange_on {
+        return false;
+    }
+    static WC_EXPLICIT_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wc_explicit_off =
+        *WC_EXPLICIT_OFF.get_or_init(|| std::env::var_os("LEONIDA_WC_NO_BACK").is_some_and(|v| v == "0"));
+    #[cfg(feature = "diagnostics")]
+    let wc_ab = {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        (*BIT.get_or_init(|| crate::ab::bit("LEONIDA_WC_NO_BACK"))).map(crate::ab::on)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let wc_ab = None;
+    wc_subrange_enabled(wc_explicit_off, wc_ab, subrange_on)
+}
+
+#[derive(Clone, Copy)]
+struct GpuWritePolicy {
+    copy_len: u64,
+    has_card: bool,
+    ro_on: bool,
+    wc_subrange_on: bool,
+    wc_min: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GpuWriteStats {
+    ro_declared: u64,
+    ro_left: u64,
+    wc_left: u64,
+}
+
+fn subtract_sorted_parts_into(start: u64, end: u64, excluded: &[(u64, u64)], out: &mut SmallRanges) {
+    if start >= end {
+        return;
+    }
+    let mut at = start;
+    for &(from, to) in excluded {
+        if from > at {
+            out.push((at, from.min(end)));
+        }
+        at = at.max(to);
+        if at >= end {
+            break;
+        }
+    }
+    if at < end {
+        out.push((at, end));
+    }
+}
+
+/// Emits the kept sub-ranges and returns telemetry counts for a shader write declaration inside a copy.
+/// `GPU_READ_ONLY` runs first so read-only WC parts (`0x1404`/`0x8404`) stay accounted in
+/// `ro_declared`/`ro_left` without double-counting into `wc_left`.
+fn for_each_gpu_write_range(
+    address: u64,
+    len: u64,
+    policy: GpuWritePolicy,
+    mut emit: impl FnMut(u64, u64),
+) -> GpuWriteStats {
+    let mut stats = GpuWriteStats::default();
+    let end = address.saturating_add(len);
+    if address >= end {
+        return stats;
+    }
+    let read_only = gpu_read_only_parts(address, end);
+    let mut segments = SmallRanges::new();
+    if read_only.is_empty() {
+        segments.push((address, end));
+    } else {
+        stats.ro_declared = read_only.as_slice().iter().map(|&(from, to)| to - from).sum();
+        if policy.ro_on {
+            stats.ro_left = stats.ro_declared;
+            subtract_sorted_parts_into(address, end, read_only.as_slice(), &mut segments);
+        } else {
+            segments.push((address, end));
+        }
+    }
+    if policy.has_card
+        && policy.copy_len >= policy.wc_min
+        && policy.wc_subrange_on
+        && !segments.is_empty()
+        && ANY_WRITE_COMBINED.load(Ordering::Relaxed)
+    {
+        let mut after_wc = SmallRanges::new();
+        let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+        for &(seg_start, seg_end) in segments.as_slice() {
+            let wc = merge_clipped_parts(&all, seg_start, seg_end, policy.wc_min);
+            if wc.is_empty() {
+                after_wc.push((seg_start, seg_end));
+            } else {
+                stats.wc_left += wc.as_slice().iter().map(|&(from, to)| to - from).sum::<u64>();
+                subtract_sorted_parts_into(seg_start, seg_end, wc.as_slice(), &mut after_wc);
+            }
+        }
+        drop(all);
+        segments = after_wc;
+    }
+    for &(from, to) in segments.as_slice() {
+        emit(from, to);
+    }
+    stats
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GpuWritePlan {
+    keep: Vec<(u64, u64)>,
+    ro_declared: u64,
+    ro_left: u64,
+    wc_left: u64,
+}
+
+#[cfg(test)]
+fn plan_gpu_write_ranges(address: u64, len: u64, policy: GpuWritePolicy) -> GpuWritePlan {
+    let mut keep = Vec::new();
+    let stats = for_each_gpu_write_range(address, len, policy, |from, to| keep.push((from, to)));
+    GpuWritePlan {
+        keep,
+        ro_declared: stats.ro_declared,
+        ro_left: stats.ro_left,
+        wc_left: stats.wc_left,
+    }
 }
 
 /// Whether what shaders write into copies in the card's memory of
@@ -2929,6 +3444,13 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
 fn send_changed() -> bool {
+    // (By turns with `LEONIDA_AB=<s>,LEONIDA_SEND_CHANGED`: either way a refresh
+    // leaves the CPU's side as title memory, and the card's as what went up,
+    // so the way may change between submissions.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SEND_CHANGED") {
+        return on && crate::copystat::mode() == 0;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         #[cfg(feature = "diagnostics")]
@@ -3300,6 +3822,173 @@ mod merge_tests {
         assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
     }
 
+    #[test]
+    fn avx2_merge_back_and_runs_match_scalar_across_lengths_and_patterns() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for len in [0, 1, 7, 31, 32, 33, 63, 64, 65, 95, 128, 255, 513, 4097] {
+            let old: Vec<u8> = (0..len).map(|i| (i * 11 + 3) as u8).collect();
+            let mut now = old.clone();
+            let mut title0 = old.clone();
+            for _ in 0..(len / 6).max(1) {
+                if len == 0 {
+                    break;
+                }
+                let idx = next() as usize % len;
+                now[idx] ^= (next() & 0xff) as u8;
+                if next() & 3 == 0 {
+                    title0[idx] ^= 0x3c;
+                }
+            }
+            let (mut held_s, mut title_s) = (old.clone(), title0.clone());
+            let (mut held_v, mut title_v) = (old.clone(), title0.clone());
+            assert_eq!(
+                super::merge_piece_scalar(&now, &mut held_s, &mut title_s),
+                super::merge_piece(&now, &mut held_v, &mut title_v),
+                "merge bool mismatch at len={len}"
+            );
+            assert_eq!(held_s, held_v, "merge held mismatch at len={len}");
+            assert_eq!(title_s, title_v, "merge title mismatch at len={len}");
+            assert_eq!(
+                super::changed_runs_scalar(&now, &old, len),
+                changed_runs(&now, &old),
+                "changed_runs mismatch at len={len}"
+            );
+
+            // Also test back_piece across boundary-crossing contiguous & single-byte runs.
+            let (mut host_s, mut title_bs) = (now.clone(), title0.clone());
+            let mut runs_s = Vec::new();
+            super::back_piece_scalar(&mut host_s, &old, &mut title_bs, &mut runs_s, 0);
+
+            let (mut host_v, mut title_bv) = (now.clone(), title0.clone());
+            let (mut mask, mut runs_v) = (Vec::new(), Vec::new());
+            if let Some(first) = super::first_difference(&host_v, &old) {
+                let last = super::last_difference(&host_v, &old).unwrap_or(first);
+                let slice_n = last + 1 - first;
+                title_bv.truncate(first + slice_n);
+                let mut scratch = Vec::new();
+                let res = back_piece(&mut host_v, &old, &mut scratch, &mut mask, &mut runs_v, |off, into| {
+                    into.copy_from_slice(&title0[off..off + into.len()]);
+                    true
+                });
+                let expected_changed = !runs_s.is_empty();
+                assert_eq!(res.is_some(), expected_changed, "back_piece res mismatch len={len}");
+                if expected_changed {
+                    let abs_v: Vec<(usize, usize)> = runs_v.iter().map(|&(a, l)| (first + a, l)).collect();
+                    assert_eq!(abs_v, runs_s, "back_piece runs mismatch len={len}");
+                    assert_eq!(&scratch[..], &title_bs[first..=last], "back_piece scratch mismatch len={len}");
+                }
+            }
+        }
+    }
+
+    /// `--release` A/B benchmark for `merge_piece`, `changed_runs`, and `back_piece`
+    /// on 64 KiB pieces (sparse 10% scattered GPU writes + empty pieces).
+    #[test]
+    #[ignore]
+    fn shadow_avx2_bench() {
+        const N: usize = PIECE;
+        let old: Vec<u8> = (0..N).map(|i| (i * 7 + 13) as u8).collect();
+        let mut gpu = old.clone();
+        // ~240 sparse 4-byte writes across the 64 KiB stretch (like real shader outputs).
+        for off in (12..N - 8).step_by(272) {
+            gpu[off..off + 4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        }
+        let mut title0 = old.clone();
+        for off in (40..N - 8).step_by(512) {
+            title0[off] ^= 0x11;
+        }
+        fn bench(iters: usize, mut f: impl FnMut()) -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            best
+        }
+        let (mut held_s, mut title_s) = (old.clone(), title0.clone());
+        let (mut held_v, mut title_v) = (old.clone(), title0.clone());
+        let merge_s = bench(500, || {
+            held_s.copy_from_slice(&old);
+            title_s.copy_from_slice(&title0);
+            std::hint::black_box(super::merge_piece_scalar(std::hint::black_box(&gpu), &mut held_s, &mut title_s));
+        });
+        let merge_v = bench(500, || {
+            held_v.copy_from_slice(&old);
+            title_v.copy_from_slice(&title0);
+            std::hint::black_box(super::merge_piece(std::hint::black_box(&gpu), &mut held_v, &mut title_v));
+        });
+        let runs_s = bench(1000, || {
+            std::hint::black_box(super::changed_runs_scalar(std::hint::black_box(&gpu), std::hint::black_box(&old), N));
+        });
+        let runs_v = bench(1000, || {
+            std::hint::black_box(changed_runs(std::hint::black_box(&gpu), std::hint::black_box(&old)));
+        });
+        let (mut host_s, mut ts_vec, mut mask_s, mut r_s) = (gpu.clone(), Vec::new(), Vec::new(), Vec::new());
+        let back_s = bench(500, || {
+            host_s.copy_from_slice(&gpu);
+            r_s.clear();
+            if let Some(first) = super::first_difference(&host_s, &old) {
+                let last = super::last_difference(&host_s, &old).unwrap_or(first);
+                let len = last + 1 - first;
+                let (h_slice, o_slice) = (&mut host_s[first..=last], &old[first..=last]);
+                ts_vec.clear();
+                ts_vec.resize(len, 0);
+                ts_vec.copy_from_slice(&title0[first..first + len]);
+                mask_s.clear();
+                mask_s.resize(len, 0);
+                let mut differs = 0u8;
+                for (((t, h), o), m) in ts_vec.iter_mut().zip(h_slice.iter_mut()).zip(o_slice).zip(mask_s.iter_mut()) {
+                    let g = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
+                    let merged = (*t & !g) | (*h & g);
+                    *m = merged ^ *t;
+                    differs |= *m;
+                    *t = merged;
+                    *h = merged;
+                }
+                if differs != 0 {
+                    let mut i = 0;
+                    while i < len {
+                        while i < len && mask_s[i] == 0 {
+                            i += 1;
+                        }
+                        let start = i;
+                        while i < len && mask_s[i] != 0 {
+                            i += 1;
+                        }
+                        if i > start {
+                            r_s.push((start, i - start));
+                        }
+                    }
+                }
+            }
+            std::hint::black_box(&r_s);
+        });
+        let (mut host_v, mut tv_vec, mut mask_v, mut r_v) = (gpu.clone(), Vec::new(), Vec::new(), Vec::new());
+        let back_v = bench(500, || {
+            host_v.copy_from_slice(&gpu);
+            let _ = back_piece(&mut host_v, &old, &mut tv_vec, &mut mask_v, &mut r_v, |off, into| {
+                into.copy_from_slice(&title0[off..off + into.len()]);
+                true
+            });
+            std::hint::black_box(&r_v);
+        });
+        println!(
+            "64 KiB sparse: merge scalar={merge_s:.2}us vs avx2={merge_v:.2}us ({:.2}x); \
+             changed_runs scalar={runs_s:.2}us vs avx2={runs_v:.2}us ({:.2}x); \
+             back_piece scalar={back_s:.2}us vs avx2={back_v:.2}us ({:.2}x)",
+            merge_s / merge_v,
+            runs_s / runs_v,
+            back_s / back_v
+        );
+    }
+
 
     /// What shaders wrote reaches a page that is away only while the runtime
     /// changes a mapping; a page that stays away loses it, and nothing else.
@@ -3629,7 +4318,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3637,13 +4326,39 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -3651,7 +4366,19 @@ mod landing_tests {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{
+        GpuWritePlan, GpuWritePolicy, WcKind, classify_write_combined, gpu_read_only_parts, is_write_combined,
+        plan_gpu_write_ranges, title_memory_gpu_read_only, title_memory_is_gpu_read_only,
+        title_memory_is_write_combined, title_memory_write_combined, wc_subrange_enabled, write_combined_freed,
+        write_combined_parts,
+    };
+
+    struct Cleanup(u64, u64);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            write_combined_freed(self.0 as usize, self.1 as usize);
+        }
+    }
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).
@@ -3659,11 +4386,13 @@ mod write_combined_tests {
     fn write_combined_regions() {
         // Addresses of their own: other tests share the registry.
         let base = 0x7f00_0000_0000usize;
+        let _guard = Cleanup(base as u64, 0x2000_0000);
         title_memory_write_combined(base, 0x100_0000);
         assert!(is_write_combined(base as u64, 0x1000));
         assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
         assert!(!is_write_combined(base as u64 + 0xff_f000, 0x2000), "past its end");
         assert!(!is_write_combined(base as u64 - 0x1000, 0x2000), "before its start");
+        assert!(title_memory_is_write_combined(base, 0x1000));
         write_combined_freed(base + 0x10_0000, 0x1000);
         assert!(!is_write_combined(base as u64, 0x1000), "part of it decommitted");
         let other = base + 0x1000_0000;
@@ -3676,16 +4405,202 @@ mod write_combined_tests {
     /// clipped to the range; none outside them, none once let go.
     #[test]
     fn gpu_read_only_parts_of_a_range() {
-        use super::{gpu_read_only_parts, title_memory_gpu_read_only};
         let base = 0x7e00_0000_0000u64;
+        let _guard = Cleanup(base, 0x1_0000);
         title_memory_gpu_read_only(base as usize + 0x3000, 0x2000);
         title_memory_gpu_read_only(base as usize, 0x1000);
-        assert_eq!(gpu_read_only_parts(base + 0x800, base + 0x4000), [(base + 0x800, base + 0x1000), (base + 0x3000, base + 0x4000)]);
-        assert_eq!(gpu_read_only_parts(base + 0x1000, base + 0x3000), [], "between them");
-        assert_eq!(gpu_read_only_parts(base + 0x4000, base + 0x4000), [], "an empty range");
+        assert!(title_memory_is_gpu_read_only(base as usize, 0x1000));
+        assert!(!title_memory_is_gpu_read_only(base as usize, 0x2000));
+        assert_eq!(
+            gpu_read_only_parts(base + 0x800, base + 0x4000).as_slice(),
+            [(base + 0x800, base + 0x1000), (base + 0x3000, base + 0x4000)]
+        );
+        assert_eq!(gpu_read_only_parts(base + 0x1000, base + 0x3000).as_slice(), [], "between them");
+        assert_eq!(gpu_read_only_parts(base + 0x4000, base + 0x4000).as_slice(), [], "an empty range");
         write_combined_freed(base as usize + 0x3000, 0);
-        assert_eq!(gpu_read_only_parts(base, base + 0x8000), [(base, base + 0x1000)], "the second let go");
+        assert_eq!(gpu_read_only_parts(base, base + 0x8000).as_slice(), [(base, base + 0x1000)], "the second let go");
         write_combined_freed(base as usize, 0);
+    }
+
+    /// Write-combined sub-range lookup enforces the per-region minimum size and merges adjacent or
+    /// overlapping qualifying regions when clipped to a range.
+    #[test]
+    fn write_combined_parts_clips_merges_and_enforces_min_region() {
+        let base = 0x7d00_0000_0000u64;
+        let _guard = Cleanup(base, 0x100_0000);
+        let mib = 1024 * 1024;
+        let kib512 = 512 * 1024;
+        // Two adjacent 512 KiB regions must NOT satisfy a 1 MiB minimum-region floor.
+        title_memory_write_combined(base as usize, kib512 as usize);
+        title_memory_write_combined((base + kib512) as usize, kib512 as usize);
+        // Overlapping qualifying regions (>= 1 MiB each) merge cleanly when clipped.
+        title_memory_write_combined((base + 2 * mib) as usize, (2 * mib) as usize);
+        title_memory_write_combined((base + 3 * mib) as usize, (2 * mib) as usize);
+
+        assert_eq!(write_combined_parts(base, base + 6 * mib, mib).as_slice(), [(base + 2 * mib, base + 5 * mib)]);
+        assert_eq!(
+            write_combined_parts(base + mib / 2, base + 4 * mib + mib / 2, 0).as_slice(),
+            [(base + mib / 2, base + mib), (base + 2 * mib, base + 4 * mib + mib / 2)]
+        );
+    }
+
+    /// Mixed copies (such as the title's 5-part 185 MiB 32-bit graphics heap) subtract GPU read-only
+    /// parts first and then qualifying write-combined sub-ranges, without double-counting overlap or
+    /// skipping small copies / small WC regions.
+    #[test]
+    fn mixed_copy_subtracts_gpu_ro_then_wc_subranges() {
+        let base = 0x7c00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let min_1mib = mib;
+        let _guard = Cleanup(base, 200 * mib);
+
+        // Model the 5-part 185 MiB heap:
+        // [0..10M)   0x1004 CPU cached, GPU RO
+        // [10..11M)  0x1404 WC, GPU RO
+        // [11..38M)  0x8404 WC, GPU execute-read (RO)
+        // [38..85M)  0x2404 WC, GPU RW
+        // [85..185M) 0x2004 CPU cached, GPU RW
+        title_memory_gpu_read_only(base as usize, (10 * mib) as usize);
+        title_memory_write_combined((base + 10 * mib) as usize, mib as usize);
+        title_memory_gpu_read_only((base + 10 * mib) as usize, mib as usize);
+        title_memory_write_combined((base + 11 * mib) as usize, (27 * mib) as usize);
+        title_memory_gpu_read_only((base + 11 * mib) as usize, (27 * mib) as usize);
+        title_memory_write_combined((base + 38 * mib) as usize, (47 * mib) as usize);
+
+        // 174 MiB copy starting at +11 MiB (spans 27M 0x8404, 47M 0x2404, 100M 0x2004).
+        let copy_start = base + 11 * mib;
+        let copy_len = 174 * mib;
+        assert!(!is_write_combined(copy_start, copy_len), "mixed copy is not wholly WC");
+        let policy = |has_card, ro_on, wc_subrange_on, copy_len| GpuWritePolicy {
+            copy_len,
+            has_card,
+            ro_on,
+            wc_subrange_on,
+            wc_min: min_1mib,
+        };
+
+        // With both GPU_RO and WC_SUBRANGE enabled: 27 MiB counted as RO, 47 MiB as WC, 100 MiB kept.
+        assert_eq!(
+            plan_gpu_write_ranges(copy_start, copy_len, policy(true, true, true, copy_len)),
+            GpuWritePlan {
+                keep: vec![(base + 85 * mib, base + 185 * mib)],
+                ro_declared: 27 * mib,
+                ro_left: 27 * mib,
+                wc_left: 47 * mib,
+            }
+        );
+
+        // Targeted UAV write strictly inside the 47 MiB 0x2404 sub-range inside the 174 MiB copy.
+        assert_eq!(
+            plan_gpu_write_ranges(base + 40 * mib, 256 * 1024, policy(true, true, true, copy_len)),
+            GpuWritePlan { keep: vec![], ro_declared: 0, ro_left: 0, wc_left: 256 * 1024 }
+        );
+
+        // With GPU_RO off and WC_SUBRANGE on: 27 MiB 0x8404 is WC too so all 74 MiB WC is skipped.
+        assert_eq!(
+            plan_gpu_write_ranges(copy_start, copy_len, policy(true, false, true, copy_len)),
+            GpuWritePlan {
+                keep: vec![(base + 85 * mib, base + 185 * mib)],
+                ro_declared: 27 * mib,
+                ro_left: 0,
+                wc_left: 74 * mib,
+            }
+        );
+
+        // Small copy (4 KiB < 1 MiB) or host-only copy (has_card=false): WC is kept.
+        assert_eq!(
+            plan_gpu_write_ranges(base + 40 * mib, 4096, policy(true, true, true, 4096)),
+            GpuWritePlan { keep: vec![(base + 40 * mib, base + 40 * mib + 4096)], ro_declared: 0, ro_left: 0, wc_left: 0 }
+        );
+        assert_eq!(
+            plan_gpu_write_ranges(copy_start, copy_len, policy(false, true, true, copy_len)),
+            GpuWritePlan { keep: vec![(base + 38 * mib, base + 185 * mib)], ro_declared: 27 * mib, ro_left: 27 * mib, wc_left: 0 }
+        );
+
+        // A small 512 KiB WC sub-region inside a large mixed copy is NOT skipped when floor is 1 MiB.
+        let small_wc = base + 190 * mib;
+        title_memory_write_combined(small_wc as usize, (512 * 1024) as usize);
+        assert_eq!(
+            plan_gpu_write_ranges(base + 185 * mib, 10 * mib, policy(true, true, true, 10 * mib)),
+            GpuWritePlan {
+                keep: vec![(base + 185 * mib, base + 195 * mib)],
+                ro_declared: 0,
+                ro_left: 0,
+                wc_left: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn classify_write_combined_distinguishes_none_whole_and_partial() {
+        let base = 0x7b00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let _guard = Cleanup(base, 32 * mib);
+
+        // Small under-floor WC region + larger covering region.
+        title_memory_write_combined(base as usize, (512 * 1024) as usize);
+        title_memory_write_combined((base + 2 * mib) as usize, (2 * mib) as usize);
+        title_memory_write_combined((base + 2 * mib) as usize, (4 * mib) as usize);
+        // Standalone 2 MiB WC sub-range for mixed span test.
+        title_memory_write_combined((base + 10 * mib) as usize, (2 * mib) as usize);
+
+        assert_eq!(classify_write_combined(base + 20 * mib, 4 * mib, mib), WcKind::None, "outside WC");
+        assert_eq!(classify_write_combined(base, mib, mib), WcKind::None, "overlapping WC below floor");
+        assert_eq!(classify_write_combined(base, mib, 512 * 1024), WcKind::Partial, "meets smaller floor");
+        assert_eq!(
+            classify_write_combined(base + 2 * mib, 4 * mib, mib),
+            WcKind::Whole,
+            "(start, mid) plus covering (start, end) is still Whole"
+        );
+        assert_eq!(classify_write_combined(base + 9 * mib, 6 * mib, mib), WcKind::Partial, "mixed copy span");
+    }
+
+    #[test]
+    fn small_ranges_spills_past_four_intervals() {
+        let base = 0x7a00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let _guard = Cleanup(base, 32 * mib);
+
+        // 5 disjoint 1 MiB WC holes at +1, +3, +5, +7, +9 MiB inside a 12 MiB range -> 6 kept segments.
+        for hole in 0..5 {
+            title_memory_write_combined((base + (1 + 2 * hole) * mib) as usize, mib as usize);
+        }
+        assert_eq!(
+            plan_gpu_write_ranges(
+                base,
+                12 * mib,
+                GpuWritePolicy {
+                    copy_len: 12 * mib,
+                    has_card: true,
+                    ro_on: true,
+                    wc_subrange_on: true,
+                    wc_min: mib,
+                },
+            ),
+            GpuWritePlan {
+                keep: vec![
+                    (base, base + mib),
+                    (base + 2 * mib, base + 3 * mib),
+                    (base + 4 * mib, base + 5 * mib),
+                    (base + 6 * mib, base + 7 * mib),
+                    (base + 8 * mib, base + 9 * mib),
+                    (base + 10 * mib, base + 12 * mib),
+                ],
+                ro_declared: 0,
+                ro_left: 0,
+                wc_left: 5 * mib,
+            }
+        );
+    }
+
+    #[test]
+    fn wc_subrange_switch_policy_cases() {
+        assert!(!wc_subrange_enabled(false, None, false));
+        assert!(wc_subrange_enabled(false, None, true));
+        assert!(!wc_subrange_enabled(true, None, true), "LEONIDA_WC_NO_BACK=0 disables sub-range");
+        assert!(!wc_subrange_enabled(false, Some(false), true), "LEONIDA_AB WC=off overrides");
+        assert!(wc_subrange_enabled(true, Some(true), true), "LEONIDA_AB WC=on overrides explicit 0");
+        assert!(!wc_subrange_enabled(false, Some(true), false), "sub-range switch still required");
     }
 }
 
@@ -4062,10 +4977,22 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`LEONIDA_WC_NO_BACK`, trustno1-coder/VIctory-NVIDIA 50c15a1, GPL-3.0):
         // what shaders write in a big copy with a card side stays on the card.
-        if self.card.is_some() && self.len >= wc_no_back_min() && wc_no_back() && self.write_combined() {
+        let wc_min = wc_no_back_min();
+        let has_card = self.card.is_some();
+        let wc_whole_on = has_card && self.len >= wc_min && wc_no_back();
+        let wc_subrange_on = has_card && self.len >= wc_min && wc_subrange_no_back();
+        let wc_kind = if (wc_whole_on || wc_subrange_on) && ANY_WRITE_COMBINED.load(Ordering::Relaxed) {
+            self.wc_kind(wc_min, wc_whole_on)
+        } else {
+            WcKind::None
+        };
+        if wc_whole_on && wc_kind == WcKind::Whole {
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
             return;
         }
@@ -4075,47 +5002,61 @@ impl Shadow {
             self.elide_skipped(len);
             return;
         }
-        // Leonida: parts the console has the GPU read only cannot have been written there
-        // (`title_memory_gpu_read_only`, `LEONIDA_GPU_READ_ONLY_NO_BACK`): counted, and left out with the switch.
-        let read_only = gpu_read_only_parts(address, address + len);
-        if !read_only.is_empty() {
-            let bytes: u64 = read_only.iter().map(|&(from, to)| to - from).sum();
-            GPU_RO_DECLARED[0].fetch_add(bytes, Ordering::Relaxed);
-            if gpu_ro_no_back() {
-                GPU_RO_DECLARED[1].fetch_add(bytes, Ordering::Relaxed);
-                let mut at = address;
-                for (from, to) in read_only {
-                    if from > at {
-                        list.defer_gpu_write(self, at as usize, (from - at) as usize);
-                    }
-                    at = at.max(to);
-                }
-                if at < address + len {
-                    list.defer_gpu_write(self, at as usize, (address + len - at) as usize);
-                }
-                return;
-            }
+        // Fast zero-allocation path when neither GPU read-only nor write-combined sub-range
+        // filtering can apply to this copy.
+        let wc_subrange = wc_subrange_on && wc_kind == WcKind::Partial;
+        if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) && !wc_subrange {
+            list.defer_gpu_write(self, address as usize, len as usize);
+            return;
         }
-        list.defer_gpu_write(self, address as usize, len as usize);
+        // Leonida: subtract GPU read-only parts first, then qualifying write-combined sub-ranges
+        // inside mixed copies (`LEONIDA_WC_SUBRANGE_NO_BACK`).
+        let stats = for_each_gpu_write_range(
+            address,
+            len,
+            GpuWritePolicy {
+                copy_len: self.len,
+                has_card,
+                ro_on: gpu_ro_no_back(),
+                wc_subrange_on: wc_subrange,
+                wc_min,
+            },
+            |from, to| list.defer_gpu_write(self, from as usize, (to - from) as usize),
+        );
+        if stats.ro_declared != 0 {
+            GPU_RO_DECLARED[0].fetch_add(stats.ro_declared, Ordering::Relaxed);
+        }
+        if stats.ro_left != 0 {
+            GPU_RO_DECLARED[1].fetch_add(stats.ro_left, Ordering::Relaxed);
+        }
+        if stats.wc_left != 0 {
+            WC_LEFT.fetch_add(stats.wc_left, Ordering::Relaxed);
+        }
     }
 
-    /// Whether all of the copy's title memory was asked for write-combined
-    /// ([`title_memory_write_combined`]); found once (`LEONIDA_WC_NO_BACK`).
-    fn write_combined(&self) -> bool {
+    /// Write-combined classification of the copy's title memory
+    /// ([`title_memory_write_combined`]); found once (`LEONIDA_WC_NO_BACK` / `LEONIDA_WC_SUBRANGE_NO_BACK`).
+    fn wc_kind(&self, wc_min: u64, log_whole: bool) -> WcKind {
         match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
+            1 => WcKind::None,
+            2 => WcKind::Whole,
+            3 => WcKind::Partial,
             _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
+                let kind = classify_write_combined(self.start, self.len, wc_min);
+                let code = match kind {
+                    WcKind::None => 1,
+                    WcKind::Whole => 2,
+                    WcKind::Partial => 3,
+                };
+                let prev = self.wc.swap(code, Ordering::Relaxed);
+                if prev == 0 && kind == WcKind::Whole && log_whole {
                     tracing::info!(
                         start = format_args!("{:#x}", self.start),
                         len = format_args!("{:#x}", self.len),
                         "write-combined title memory: what shaders write in its copy is not copied back (LEONIDA_WC_NO_BACK)"
                     );
                 }
-                wc
+                kind
             }
         }
     }
@@ -4626,6 +5567,21 @@ impl Shadow {
             note_stale(0);
             return true;
         }
+        // `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of
+        // copy is settled instead of merged under the flights' writes. After voidopcode/vilocity ccb27fd (GPL-3.0):
+        // in its night walks with every frame looked at, the merge into copies in the card's memory was what tore
+        // moving cars, trailers and people into big flat triangles for single frames (3 of 1,322 frames merged, 0 of
+        // 1,032 settled; 0 of 2,331 in a longer walk), the same merge into copies in the PC's memory not; and it is
+        // what made a frame 16 ms shorter there (65 -> 49 ms), so it stays on by default.
+        let merge = if self.card.is_some() {
+            crate::toggled!("LEONIDA_MERGE_CARD_COPIES")
+        } else {
+            crate::toggled!("LEONIDA_MERGE_PC_COPIES")
+        };
+        if !merge {
+            note_stale(4);
+            return true;
+        }
         // The declared ranges overlap (views of the title's whole heap from
         // dozens of offsets): as one range each page is asked about and
         // compared once. Every byte of it is in a declared range, and of a
@@ -4777,7 +5733,7 @@ impl Shadow {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
                 }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    crate::host::upcheck::note_merged(self.id, at, &was, held);
                 }
                 return Ok(Some(runs));
             }
@@ -5088,8 +6044,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5103,11 +6060,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -5136,7 +6094,13 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        // (The up-copy check looks at what goes up here as at
+                        // any other refresh.)
+                        let was = crate::host::upcheck::on().then(|| held.to_vec());
                         held.copy_from_slice(title);
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
                     }
@@ -5155,8 +6119,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -5565,18 +6532,26 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
-        let was = title.clone();
-        let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+        thread_local! {
+            static MERGE_WAS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        if !mapped || !changed {
-            return 0;
-        }
-        put_changed(start + at, &was, title)
+        MERGE_WAS.with_borrow_mut(|was| {
+            if mapped {
+                was.clear();
+                was.extend_from_slice(title);
+            }
+            let mut changed = false;
+            for (a, b) in outside(at, at + n, skip) {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
+            if !mapped || !changed {
+                return 0;
+            }
+            put_changed(start + at, was, title)
+        })
     }
 }
 
@@ -5907,7 +6882,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }
@@ -7461,6 +8436,22 @@ mod refresh_dirty_tests {
             assert_eq!(&side_whole[from_off..to_off], &title_mem[from_off..to_off]);
             assert_eq!(joined(copy_whole.take_dirty()), [(from_off, to_off)]);
         }
+    }
+}
+
+#[cfg(test)]
+mod mapped_windows_tests {
+    use super::{MappedWindows, mapped_windows};
+
+    #[test]
+    fn a_cap_does_nothing_on_a_card_without_memory_the_cpu_maps() {
+        let cap = 3072 << 20;
+        // Without a cap the card is not even asked.
+        assert_eq!(mapped_windows(0, || unreachable!("asked without a cap")), MappedWindows::Off);
+        // Without GPU upload heaps the launcher's cap is skipped (and said
+        // once by the caller) before any window asks the card's budget.
+        assert_eq!(mapped_windows(cap, || false), MappedWindows::Unsupported);
+        assert_eq!(mapped_windows(cap, || true), MappedWindows::Try);
     }
 }
 

@@ -198,7 +198,7 @@ class MainWiringTest(unittest.TestCase):
     """main() parses the fallback flags and hands the same tuple to preflight() and shaders()."""
 
     def run_main(self, *extra_argv, per_vertex=None, barycentric_fallback=None, max_push_constants=None,
-                 mesh_crash=False):
+                 mesh_crash=False, integer_dot=True, denorm_ftz_f32=True):
         # An empty --out: main() reads the flags an existing translation was made with, and the default folder
         # is the user's own.
         out = tempfile.TemporaryDirectory()
@@ -213,6 +213,8 @@ class MainWiringTest(unittest.TestCase):
                 mock.patch("make_game.runtime_gpu_barycentric_fallback", return_value=barycentric_fallback), \
                 mock.patch("make_game.runtime_gpu_max_push_constants", return_value=max_push_constants), \
                 mock.patch("make_game.runtime_gpu_mesh_draws_crash", return_value=mesh_crash), \
+                mock.patch("make_game.runtime_gpu_integer_dot_product", return_value=integer_dot), \
+                mock.patch("make_game.runtime_gpu_denorm_ftz_f32", return_value=denorm_ftz_f32), \
                 mock.patch("make_game.preflight") as preflight, \
                 mock.patch("make_game.shaders") as shaders, \
                 mock.patch("make_game.log"):
@@ -283,6 +285,36 @@ class MainWiringTest(unittest.TestCase):
             with self.subTest(raw=raw), mock.patch("make_game.runtime_gpu_info", return_value=raw):
                 self.assertIs(make_game.runtime_gpu_barycentric_fallback(), want)
 
+    def test_integer_dot_fallback_follows_the_device(self):
+        """On by itself where the GPU has no shaderIntegerDotProduct (a Vulkan 1.2 device), not where it has it or
+        can't tell; asked for explicitly, it is on everywhere."""
+        self.assertEqual(self.run_main(integer_dot=False), (("--integer-dot-fallback",),) * 2)
+        self.assertEqual(self.run_main(integer_dot=True), ((), ()))
+        self.assertEqual(self.run_main(integer_dot=None), ((), ()))
+        self.assertEqual(self.run_main("--integer-dot-fallback", integer_dot=True),
+                         (("--integer-dot-fallback",),) * 2)
+
+    def test_runtime_gpu_integer_dot_product_requires_a_boolean_probe_result(self):
+        for raw, want in (({"integer_dot_product": True}, True), ({"integer_dot_product": False}, False),
+                          ({}, None), ({"integer_dot_product": 1}, None)):
+            with self.subTest(raw=raw), mock.patch("make_game.runtime_gpu_info", return_value=raw):
+                self.assertIs(make_game.runtime_gpu_integer_dot_product(), want)
+
+    def test_no_ftz32_follows_the_device(self):
+        """On by itself where the GPU reports shaderDenormFlushToZeroFloat32 == False (e.g. NVIDIA Vulkan), not where
+        it is True, unknown, or already suppressed by --no-float-controls."""
+        self.assertEqual(self.run_main(denorm_ftz_f32=False), (("--no-ftz32",),) * 2)
+        self.assertEqual(self.run_main(denorm_ftz_f32=True), ((), ()))
+        self.assertEqual(self.run_main(denorm_ftz_f32=None), ((), ()))
+        self.assertEqual(self.run_main("--no-ftz32", denorm_ftz_f32=True), (("--no-ftz32",),) * 2)
+        self.assertEqual(self.run_main("--no-float-controls", denorm_ftz_f32=False), (("--no-float-controls",),) * 2)
+
+    def test_runtime_gpu_denorm_ftz_f32_requires_a_boolean_probe_result(self):
+        for raw, want in (({"denorm_flush_to_zero_f32": True}, True), ({"denorm_flush_to_zero_f32": False}, False),
+                          ({}, None), ({"denorm_flush_to_zero_f32": 1}, None)):
+            with self.subTest(raw=raw), mock.patch("make_game.runtime_gpu_info", return_value=raw):
+                self.assertIs(make_game.runtime_gpu_denorm_ftz_f32(), want)
+
     def test_pc_tail_ubo_follows_the_device(self):
         """On by itself where maxPushConstantsSize is below what the shaders need (144, or 152 with
         --mesh-compute), not where it fits or can't be read; asked for explicitly, it is on everywhere."""
@@ -337,7 +369,7 @@ class ProbeFailureKeepsAutomaticFlagsTest(RecordedFlagsTest):
 
     AUTOMATIC = ("--f16-interp-fallback", "--pc-tail-ubo")
 
-    def build(self, *extra_argv, per_vertex, max_push_constants, mesh_crash=False):
+    def build(self, *extra_argv, per_vertex, max_push_constants, mesh_crash=False, denorm_ftz_f32=True):
         """One `make_game.py --stages shaders` run: (the fallbacks of each translation it started, its log)."""
         translations, lines = [], []
 
@@ -362,6 +394,8 @@ class ProbeFailureKeepsAutomaticFlagsTest(RecordedFlagsTest):
                 mock.patch("make_game.wave64_settings", return_value=(False, True)), \
                 mock.patch("make_game.runtime_gpu_per_vertex", return_value=per_vertex), \
                 mock.patch("make_game.runtime_gpu_barycentric_fallback", return_value=None), \
+                mock.patch("make_game.runtime_gpu_integer_dot_product", return_value=True), \
+                mock.patch("make_game.runtime_gpu_denorm_ftz_f32", return_value=denorm_ftz_f32), \
                 mock.patch("make_game.runtime_gpu_max_push_constants", return_value=max_push_constants), \
                 mock.patch("make_game.runtime_gpu_mesh_draws_crash", return_value=mesh_crash), \
                 mock.patch("make_game.preflight"), \
@@ -393,6 +427,12 @@ class ProbeFailureKeepsAutomaticFlagsTest(RecordedFlagsTest):
         self.assertEqual(self.build(per_vertex=None, max_push_constants=128)[0], [])
         self.assertEqual(self.build(per_vertex=False, max_push_constants=None)[0], [])
         self.assertEqual(self.recorded(), " ".join(self.AUTOMATIC))
+
+    def test_failed_ftz32_probe_keeps_the_recorded_choice(self):
+        self.assertEqual(self.build(per_vertex=True, max_push_constants=256, denorm_ftz_f32=False)[0],
+                         [("--no-ftz32",)])
+        self.assertEqual(self.build(per_vertex=True, max_push_constants=256, denorm_ftz_f32=None)[0], [])
+        self.assertEqual(self.recorded(), "--no-ftz32")
 
     def test_a_probe_that_answers_still_decides(self):
         # Another GPU, or a driver that now takes PerVertexKHR inputs and 144 bytes: translating again is right.

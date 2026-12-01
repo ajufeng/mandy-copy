@@ -28,6 +28,8 @@
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
 #                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
+# -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
+#                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -51,9 +53,11 @@
 #                  half drawn or stall while they are made.
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
-# -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
-#                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
+# -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
+#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
+# -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
+#                  instead of the built-in key caps
 # -DryRun          prints the settings this start would run with (after the F1 menu's saved ones) and stops: nothing
 #                  is built or started
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -72,6 +76,7 @@ param(
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
     [string]$FidelityFxDir,
+    [switch]$Fullscreen,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -82,6 +87,7 @@ param(
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
+    [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
     [switch]$DryRun
 )
@@ -214,7 +220,41 @@ $settings = @{
     # And two particle programs dropped in every run since the first (5e3dd99e0f067aee, 57f1b81de55c2842: one console
     # wave whose lane branches hold LDS reads and writes, which no other form takes): the paired form takes them since
     # it lowers ds_write2st64_b32 and the atomics with the old value back (60 and 71 branches taken wave-wide).
-    LEONIDA_PAIRED_FOR = '5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
+    # And the other three model emitters of the same kind (particles from a character's body; voidopcode/vilocity
+    # 324fe01 and 4244b51, issue 17, GPL-3.0): GpuParticleEmit CS_Emit_Dynamic_Model_Skinned ae0deeafe219c15c,
+    # _AttachMesh 407eca669212d400 and CS_Emit_Dynamic_Model 18d957e62926ed3e. Translated alone here (leonida
+    # translate --warm, a host of 32-lane waves) none of the three translates as it is (an LDS read and write in one
+    # lane-branch region of a 64-thread group) and all three do paired (41 and 69 branches taken wave-wide).
+    LEONIDA_PAIRED_FOR = 'ae0deeafe219c15c,407eca669212d400,18d957e62926ed3e,5e3dd99e0f067aee,57f1b81de55c2842,02384a60fda6f2d0,339d476c267c03c7,39998898c90889b2,c042a10ed3428758,c85cb6bc1cd8e2ad,c80d02ddc38ef279,be6ce5d849d51127,922e1d0ee1e19a85,1f1fbd86759b3da2,0ffd3b911e35e7d0,71883e40620a567a,3c9d23fa83d63d43,4031c6c05fa7ec48,bc76c37f9fa3672b,0a5ecfee6b79e13b,d3e5b737ea7cc150,55d2bce91ec9abcc,f8f712930c606707,40bc5fd052acfdf4,294e7cdd91ebd1f1,b7953a05b189dfc1,a53a7977fe762268,be14e72d86362031,0a5d4f9047b3dce4,8dd8d739047fe557,12b0005a30bc18a9,2620618869072a85,eb9a057a81d18c42,89ed0b981f99573c,b2711644ca5566cc,0903802745985664,ce2378e5e8711aad,136986812880cead,3c196d81eca7ff15,acf14a70f37fb012,f79824724d8e2daf,f0aa2b1e79275592,c4183d3cbee28e8e,2e92491c2ae5472b'
+    # Leonida: asks for memory outside buffers remembered per thread (shadow.rs quick_windows). Series X, RX 6800,
+    # two sessions played from a new game (2026-11-29, runs ab-02 and ab-03, LEONIDA_AB in turns of 4 s, 222 and 215
+    # world phases): the frame -2.4 ms (+-1.5) and -0.9 ms (+-1.0) median, -2.0 (+-1.7) and -2.5 (+-1.4) mean, of 61-68.
+    # (LEONIDA_AHEAD_SPLIT, the list ahead of each frame recorded by two threads, cut the submitting thread's wait for
+    # it 7.6 -> 4.7 ms but not the frame: -1.6 (+-1.3) and +0.8 (+-1.1) ms median in the same runs. Left off.)
+    LEONIDA_QUICK_FIND_WINDOWS = '1'
+    # Leonida: renderer port 2 (port_descriptors.rs): the title's descriptor stores tell which slots they wrote, in
+    # place of a look at every slot of every changed heap page. Series X, RX 6800, the boat mission from a new game
+    # (2026-11-29, run ab-04, LEONIDA_AB in turns of 4 s, 106 world phases): the frame -3.4 ms (+-1.4) median, -3.9
+    # (+-1.7) mean, -6.0 (+-3.3) p90, of 63-69. Its fallback made 7,528 view records no store told of (about one a
+    # frame; writers outside the title's image), the player saw no flicker and no black textures.
+    LEONIDA_PORT_DESCRIPTORS = '1'
+    # Leonida: a title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it
+    # touches (host.rs title_written_at), not all of them. Series X, RX 6800, from a new game (2026-11-29, run ab-06,
+    # LEONIDA_AB in turns of 4 s, 185 world phases): the frame -2.2 ms (+-1.0) median, -2.5 (+-1.2) mean, -3.4 (+-2.4)
+    # p90, of 59-62; about 13 scoped forgettings a frame kept ~1,600 copies, none fell back to forgetting all.
+    # (In the same run LEONIDA_REFRESH_NEXT, the next submission's front spans refreshed early by helpers, found
+    # ~24 spans and no bytes to copy and cost +1.2 ms (+-0.7); LEONIDA_WIDE_SPIN=30 -0.6 (+-1.8). Both left off.)
+    LEONIDA_COPY_SCOPED = '1'
+    # Keep the buffer range covered by each host copy up to date as its heap slots change.
+    # Series X, RX 6800 (2026-11-30): ab-22, 130 walking phases, 63 pairs, frame median -4.8 ms,
+    # mean -4.7, p90 -6.0. In ab-21, 49 moving road phases, 20 pairs, median -3.7, mean -4.2, p90 -6.6.
+    LEONIDA_INDEX_HEAP_SPANS = '1'
+    # Leonida: the list ahead of each frame recorded by two threads (above: left off on the RX 6800). Series X, RTX
+    # 4060 Ti, Ryzen 5 7600X, standing (2026-11-30, runs whab1 and whab2, LEONIDA_AB in turns of 4 s with three other
+    # helper switches, 77 world phases each): the frame -0.22 (+-0.29) and -0.73 (+-0.39) ms median, -0.65 (+-0.40) and
+    # -0.66 (+-0.46) mean. The wider views' and records' pools did nothing there, half the processors refreshing copies
+    # made the frame slower (+0.84 and +1.24 ms): left as they are.
+    LEONIDA_AHEAD_SPLIT = '1'
     # Leonida: the light stand-in stays on while the rays are off (below). Off, with every ray missing, shade went
     # black and the sky white (run n1, 453 frames); on, the same view is lit as on the console. What the title left
     # is kept up to 2 times the estimate (ambient.rs).
@@ -229,6 +269,11 @@ $settings = @{
     # Ryzen 5 7600X (2026-11-29), two runs: the frame's median -0.83 ms (+-0.16) and -0.94 (+-0.52), the submitting
     # thread -0.49 (+-0.12) and -0.74 (+-0.62). '8' in -More: eight, as before.
     LEONIDA_THIN_THREADS = '6'
+    # Leonida: a texture whose bytes hashed the same four turns running is hashed one turn in 16 (texture.rs). By
+    # turns of 4 s standing, same PC and save (2026-11-29, runs d118): the frame's median -1.67 (+-0.81) and -0.76
+    # (+-0.82) ms, the submitting thread -2.88 (+-0.50) and -2.62 (+-0.49); a tour with it on (d121) showed no texture
+    # late or wrong. '0' in -More: every texture hashed every turn, as before.
+    LEONIDA_TEXTURE_HASH_BACKOFF = '1'
     # Fog bounded by 1.5 times the light around; a NaN a shader writes is made 0 before blur and the upscaler spread it.
     LEONIDA_AMBIENT_AIR = '1.5'; LEONIDA_NAN_SCRUB = '1'
     # Leonida: reflections no brighter than half the room's light (ambient.rs, after CS_UpdateHistory). Without rays
@@ -372,6 +417,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         $settings.LEONIDA_FG_LIMIT_FPS = '28'
     }
 }
+if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
@@ -437,7 +483,7 @@ if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
-    # Without -WindowsBarMB, PCs with under 24 GB of RAM get 3072 (PR #6). Windows lets a card share at most half
+    # Without -WindowsBarMB, PCs with under 48 GB of RAM get 3072 (under 24 GB at first, PR #6). Windows lets a card share at most half
     # the RAM, and the windows filled that on a 16 GB PC (RTX 3060) about a minute into the world (0x8007000E, then
     # a driver fault). 32 GB and more never got there, so they keep the runtime default (0, off).
     # Under 48 GB since 2026-11-27: on a 32 GB PC the layer held 28 GB (19 of it in memory), the PC had 745 MB
@@ -446,7 +492,9 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
     if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
-        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB (-WindowsBarMB 0 turns this off)"
+        # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
+        # without them the runtime says so once and the cap does nothing.
+        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
     }
 }
 
@@ -534,7 +582,7 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
@@ -583,6 +631,30 @@ Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyC
 $paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+# Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
+# pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), or ps_live_prompt_glyphs.gfx
+# that follows a switch during play, and this builds them into
+# target\ from the built-in key caps (or -PcGlyphs) over the title's own glyph movie, read from the copy's
+# data.rpf. Seconds, and only when one is missing or its tool changed; a movie of yours (anywhere the layer looks,
+# or LEONIDA_PC_GLYPHS / LEONIDA_PS_GLYPHS in -More) is left alone. Needs Python; without it the Xbox glyphs stay.
+$glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
+# python before py, and two minutes at most: where py is the Python install manager's alias, its first run waits for
+# an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
+# time, 2026-11-30); python, the same manager's, ran the tool.
+$python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ((Test-Path $glyphTool) -and $python) {
+    $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
+    if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
+    if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
+    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    try {
+        $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
+        if (-not $glyphRun.WaitForExit(120000)) {
+            & taskkill.exe /T /F /PID $glyphRun.Id 2>&1 | Out-Null
+            Write-Host 'Button prompts: not built (the tool had not finished after two minutes); the title shows its Xbox glyphs.'
+        }
+    } catch { Write-Host "Button prompts: not built ($_); the title shows its Xbox glyphs." }
+}
 # The title's own graphics settings (storage\settings\settings.xml in the data folder). It writes the file with its
 # console defaults whenever it exits by itself: ray-traced dynamic shadows on, two samples of screen-space
 # occlusion, motion blur, full detail and grass distances. -More @{LEONIDA_TITLE_GRAPHICS='performance'} writes the
@@ -673,8 +745,48 @@ if (-not $NoPrecompile) {
         $dxCache = Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'
         $dxBefore = @{}
         Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | ForEach-Object { $dxBefore[$_.Name] = $_.LastWriteTimeUtc }
-        & $leonida warm --used | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        # Leonida: the pipelines made before are not made again (warm-done.txt), so a driver cache emptied since (by
+        # hand, or a full one moved aside) left them all to be compiled in the game: a tour at 8.6 frames a second
+        # against 11, up to 480 ms a frame waiting for pipelines (runs d76, d96, 2026-11-29). The files the last
+        # precompile wrote are noted with their sizes; if one of them is gone, or smaller than it was, every pipeline
+        # is made again. (Gone alone did not tell it: the driver makes a file of that name anew, small, before the
+        # precompile looks, and run d256 compiled in the game, frames of up to 5.9 s, 2026-11-30.)
+        # (The cache folder: the variable, else `cache_dir` of leonida.toml beside the layer, as the layer reads it.)
+        $cacheRoot = $env:LEONIDA_CACHE_DIR
+        if (-not $cacheRoot -and (Test-Path $toml) -and ((Get-Content $toml -Raw) -match "(?m)^\s*cache_dir\s*=\s*['""]([^'""]+)['""]")) {
+            $cacheRoot = $Matches[1] -replace '\\\\', '\'
+        }
+        $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
+        $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
+        $warmArgs = @('warm', '--used')
+        $gone = @()
+        if ($dxNoted -and (Test-Path $dxNoted)) {
+            # Lines are "<file>" (older launchers) or "<file> <bytes>".
+            $gone = @(Get-Content $dxNoted | Where-Object { $_ } | Where-Object {
+                    $name, $bytes = $_ -split ' ', 2
+                    $file = Get-Item -LiteralPath (Join-Path $dxCache $name) -ErrorAction SilentlyContinue
+                    -not $file -or ($bytes -and $file.Length -lt [int64]$bytes)
+                } | ForEach-Object { ($_ -split ' ', 2)[0] })
+            if ($gone.Count) {
+                Write-Host "  NVIDIA's shader cache for this game was emptied ($($gone -join ', ')): its pipelines are made again (minutes)."
+                $warmArgs += '--again'
+            }
+        }
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
             ForEach-Object { Write-Host "  $_" }
+        if ($dxNoted -and (Test-Path $pipelineDir)) {
+            # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
+            # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
+            # set of the cache's files moved aside since was no longer looked for, and the next start compiled
+            # every pipeline in the game (run d278, 2026-12-01). After pipelines made again, the old note goes.
+            $noted = [ordered]@{}
+            if (-not $gone.Count -and (Test-Path $dxNoted)) {
+                Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { $name, $bytes = $_ -split ' ', 2; $noted[$name] = $bytes }
+            }
+            Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } |
+                ForEach-Object { $noted[$_.Name] = $_.Length }
+            if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
+        }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
                 $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })
         if ($dxFull.Count) {

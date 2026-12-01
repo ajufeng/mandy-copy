@@ -26,6 +26,7 @@
 # -MotionBlur    the game's own motion blur (left out by default: at this frame rate it smears in blocks on turns)
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
+# -Fullscreen    the game's window borderless over its whole monitor (Alt+Enter switches while it runs)
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
@@ -38,6 +39,8 @@
 #                made before the title starts (minutes the first time, seconds after)
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
+# -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
+#                caps (docs/prompt_glyphs.md; both prompt movies are built before the start when missing)
 #
 # Builds d3d12/ when it is missing (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when NVIDIA's files
 # are there), keeps the caches and saves under -Data, and hands everything else to d3d12\scripts\play-nvidia.ps1:
@@ -55,6 +58,7 @@ param(
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
+    [switch]$Fullscreen,
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
@@ -67,7 +71,8 @@ param(
     [switch]$Capture,
     [switch]$NoPrecompile,
     [switch]$Log,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$PcGlyphs = ''
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,10 +105,11 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
+if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

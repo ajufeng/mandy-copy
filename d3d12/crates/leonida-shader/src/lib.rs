@@ -18,6 +18,8 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+#[cfg(test)]
+mod source_hash_tests;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

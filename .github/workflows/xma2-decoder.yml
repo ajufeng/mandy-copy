@@ -12,6 +12,7 @@ on:
       - "runtime/xma_decoder/**"
       - "third_party/xma/**"
       - ".github/workflows/xma2-decoder.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,6 +31,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Identify Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          rustc_hash=$(rustc -vV | tr -d '\r' | awk '/^commit-hash: /{print $2}')
+          test -n "$rustc_hash"
+          echo "rustc-hash=$rustc_hash" >> "$GITHUB_OUTPUT"
+          rustc --version
+      - name: Cache Cargo dependencies and build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/leonida-xma2-target
+          key: xma2-decoder-cargo-${{ runner.os }}-${{ steps.rust-toolchain.outputs.rustc-hash }}-${{ hashFiles('runtime/xma_decoder/Cargo.lock') }}
+          restore-keys: |
+            xma2-decoder-cargo-${{ runner.os }}-${{ steps.rust-toolchain.outputs.rustc-hash }}-
+            xma2-decoder-cargo-${{ runner.os }}-
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: Run synthetic Rust FFI tests
         shell: pwsh

@@ -47,6 +47,13 @@ It is also true for a Raphael iGPU (PCI 1002:164E, RDNA 2) under the same driver
 2.0.283 (31.0.22044.1, compiler 23.20.44): there ps_bary reads a wrong third BaryCoordKHR component (0.992 where
 0.0039 is expected). That bound is the one place the driver version matters; newer drivers keep native barycentrics.
 
+integer_dot_product is the Vulkan 1.3 feature shaderIntegerDotProduct (required by Vulkan 1.3, so false only on a
+Vulkan 1.2 device such as MoltenVK's): where it is false, the shaders are translated with --integer-dot-fallback.
+
+denorm_flush_to_zero_f32 is VkPhysicalDeviceFloatControlsProperties.shaderDenormFlushToZeroFloat32 (Vulkan 1.2 core):
+where it is false (e.g. NVIDIA Vulkan drivers, which report VK_FALSE), make_game.py translates with --no-ftz32 so
+translated SPIR-V does not declare DenormFlushToZero 32.
+
 max_push_constants_size is VkPhysicalDeviceProperties.limits.maxPushConstantsSize in bytes. The default shader
 contract uses 144 bytes (152 with --mesh-compute); where a device reports less (e.g. 128 on AMD's Windows driver for
 RDNA2 iGPUs and some Intel Arc drivers), make_game.py translates with --pc-tail-ubo.
@@ -70,6 +77,7 @@ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR = 1000314007
 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000
 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT = 1000225002
 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES = 1000196000
+VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES = 1000197000
 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR = 1000203000
 VK_DRIVER_ID_MOLTENVK = 14
 VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA = 6
@@ -94,6 +102,8 @@ GFX90C_DEVICE_IDS = (0x15E7, 0x1636, 0x1638, 0x164C)
 RAPHAEL_DEVICE_ID = 0x164E
 RAPHAEL_OLD_AMD_DRIVER_VERSION = (2 << 22) | (0 << 12) | 283   # VK_MAKE_VERSION(2, 0, 283)
 DRIVER_PROPS_SIZE = 536     # sizeof(VkPhysicalDeviceDriverProperties): 16 + driverID + 2 x char[256] + version, padded
+FLOAT_CONTROLS_PROPS_SIZE = 88  # sizeof(VkPhysicalDeviceFloatControlsProperties): 16 + 17 x uint32, padded to 8
+FLOAT_CONTROLS_DENORM_FTZ_F32 = 16 + 4 * 9  # offsetof(..., shaderDenormFlushToZeroFloat32)
 BARY_FEATURES_SIZE = 24     # sizeof(VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR): 16 + one VkBool32
 VK_SHADER_STAGE_COMPUTE_BIT = 0x20
 VK_SHADER_STAGE_MESH_BIT_EXT = 0x80
@@ -116,6 +126,7 @@ F12_BUFFER_DEVICE_ADDRESS = 16 + 4 * 38
 F13_SUBGROUP_SIZE_CONTROL = 16 + 4 * 7
 F13_SYNCHRONIZATION2 = 16 + 4 * 9
 F13_DYNAMIC_RENDERING = 16 + 4 * 12
+F13_SHADER_INTEGER_DOT_PRODUCT = 16 + 4 * 13
 PROPS_DEVICE_TYPE = 16      # offsets in VkPhysicalDeviceProperties
 PROPS_VENDOR_ID = 8
 PROPS_DEVICE_ID = 12
@@ -298,6 +309,8 @@ def query(*, stage_caps=False) -> dict:
             subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
             subgroup.pNext = ctypes.addressof(sg)
             drv = block(DRIVER_PROPS_SIZE, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES)
+            fc = block(FLOAT_CONTROLS_PROPS_SIZE, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES)
+            set_next(drv, fc)
             sg.pNext = ctypes.addressof(drv)
             props = block(16 + PROPS_SIZE, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2)
             set_next(props, subgroup)
@@ -364,7 +377,9 @@ def query(*, stage_caps=False) -> dict:
                           int.from_bytes(raw[PROPS_MAX_PUSH_CONSTANTS_SIZE:PROPS_MAX_PUSH_CONSTANTS_SIZE + 4], "little"),
                           int.from_bytes(raw[PROPS_VENDOR_ID:PROPS_VENDOR_ID + 4], "little"),
                           int.from_bytes(raw[PROPS_DEVICE_ID:PROPS_DEVICE_ID + 4], "little"), u32(drv, 16),
-                          driver_version)
+                          core13 and bool(u32(f13, F13_SHADER_INTEGER_DOT_PRODUCT)),
+                          driver_version,
+                          bool(u32(fc, FLOAT_CONTROLS_DENORM_FTZ_F32)))
         if chosen is None:
             if device_filter:
                 raise RuntimeError(
@@ -373,7 +388,8 @@ def query(*, stage_caps=False) -> dict:
                 )
             raise RuntimeError("no Vulkan 1.3 GPU with the features and graphics queue the runtime needs")
         (name, subgroup_size, supported_stages, lo, hi, required_stages, max_workgroup_subgroups,
-         sgc, per_vertex, max_push_constants_size, vendor, device, driver, chosen_driver_version) = chosen
+         sgc, per_vertex, max_push_constants_size, vendor, device, driver, integer_dot,
+         chosen_driver_version, denorm_ftz_f32) = chosen
         if per_vertex:
             # The feature counts only with its extension listed (RADV sets it on gfx90c without one).
             # Reuse the Vulkan 1.2 extension set already fetched above, and query Vulkan 1.3 devices only once chosen.
@@ -402,6 +418,8 @@ def query(*, stage_caps=False) -> dict:
             "per_vertex_inputs": per_vertex,
             "barycentric_fallback": barycentric_fallback(vendor, device, driver, chosen_driver_version),
             "max_push_constants_size": max_push_constants_size,
+            "integer_dot_product": integer_dot,
+            "denorm_flush_to_zero_f32": denorm_ftz_f32,
             "vendor_id": vendor,
             "device_id": device,
             "driver_id": driver,
