@@ -673,6 +673,7 @@ fn a_run() {
                                     root: root.clone(),
                                     pso,
                                     constants: [0; 4],
+                                    drawn: false,
                                 }],
                                 1,
                             )
@@ -1116,7 +1117,9 @@ fn pipelines_with_static_samplers_come_from_the_library() {
         );
     }
     // Loaded with no care for the places (`=1`) such a run reads wrong
-    // (the plain names are not in this library: stored now, loaded next).
+    // (the plain names are not in this library: stored now, loaded next):
+    // on 616.64 every pipeline, on 621.40 (RTX 5090) the graphics one in
+    // every run and the compute ones only at times.
     let plain = format!("host;{three};save");
     run(dir.path(), Some("1"), &plain).unwrap();
     let careless = run(dir.path(), Some("1"), &format!("make=50,51;{plain}")).unwrap();
@@ -1125,7 +1128,12 @@ fn pipelines_with_static_samplers_come_from_the_library() {
         careless
             .pipes
             .iter()
-            .all(|p| p.usage == "plain" && p.loaded && p.wrong > 0)
+            .all(|p| p.usage == "plain" && p.loaded),
+        "{careless:?}"
+    );
+    assert!(
+        careless.pipes.iter().any(|p| p.wrong > 0),
+        "with no care for the places a run read right: {careless:?}"
     );
     // And a run like the others afterwards is as it was: all loaded, right.
     let last = run(dir.path(), None, &all).unwrap();

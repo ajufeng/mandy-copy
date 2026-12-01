@@ -41,9 +41,12 @@
 //!    run: [`SPARE`]. Nothing rests on it.)
 //! 3. Before the first such pipeline is looked up, the places are checked
 //!    on the card ([`Places::check`]): for every listed sampler, and one of
-//!    ours made before and one made after them, a small pipeline kept in
-//!    the library by an earlier run is loaded and must sample exactly as
-//!    the same pipeline made now does. If one does not (something made
+//!    ours made before and one made after them, two small pipelines kept
+//!    in the library by an earlier run, a compute one and a drawn one, are
+//!    loaded and must sample exactly as the same pipelines made now do (on
+//!    an RTX 5090 with 621.40 a loaded compute pipeline mostly samples
+//!    through its own samplers wherever they now are, a drawn one never
+//!    does). If one does not (something made
 //!    static samplers on the device before us), pipelines with static
 //!    samplers are made by the driver for this run, as before.
 //!
@@ -57,7 +60,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -545,10 +549,19 @@ impl Places {
     /// made now (from code that differs by a number, so that it is not the
     /// loaded one again) writes. One that is not in the library yet is made
     /// and, if all the others agree, stored.
+    ///
+    /// Each place is looked at by a compute pipeline and by a drawn one
+    /// ([`Stage`]): a driver need not treat the two alike. On an RTX 5090
+    /// with 621.40 a loaded graphics pipeline sampled through whatever was
+    /// at its stored places in every run, and loaded compute pipelines
+    /// mostly through their own samplers wherever they now were, so a check
+    /// by compute pipelines alone held nothing against places that had
+    /// moved.
     fn check(&self, device: &ID3D12Device, library: &Library) -> windows::core::Result<Checked> {
         let probe = Probe::new(device)?;
-        // The code stored and the code made now, for each kind of sampler.
-        let mut codes: [Option<[Vec<u8>; 2]>; 2] = [None, None];
+        // The code stored and the code made now, for each kind of sampler
+        // and each stage.
+        let mut codes: [[Option<Stage>; 2]; 2] = Default::default();
         // What is looked at: the sampler, and what names its place.
         let last = self.list.samplers.len();
         let mut end = blake3::Hasher::new();
@@ -568,71 +581,67 @@ impl Places {
             (Vec::new(), Vec::new(), Vec::new(), Checked::default());
         for (n, (sampler, upto)) in places.enumerate() {
             let kind = usize::from(sampler.compares());
-            if codes[kind].is_none() {
-                let source = if kind == 0 { PLAIN } else { COMPARING };
-                let code = |number: u32| {
-                    crate::host::compile(
-                        &format!("#define NUMBER {number}.0\n{source}"),
-                        s!("main"),
-                        s!("cs_5_1"),
-                    )
-                };
-                codes[kind] = Some([code(0)?, code(1)?]);
-            }
-            let [stored, now] = codes[kind]
-                .as_ref()
-                .ok_or_else(windows::core::Error::empty)?;
             let root = root(device, &[sampler.desc()], false)?;
-            let desc = |code: &[u8]| D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: code.as_ptr().cast(),
-                    BytecodeLength: code.len(),
-                },
-                ..Default::default()
-            };
             // The pattern's samples at the levels they name, whatever the
             // sampler adds to a level.
             let constants = |slot: usize| [(slot * SLOT) as u32, (-sampler.bias()).to_bits(), 0, 0];
-            let name =
-                super::library::name("static sampler place", upto.as_bytes(), &[&stored[..]], "");
-            // SAFETY: the descriptions point at live data.
-            match library.load(&name, |library, name| unsafe {
-                library.LoadComputePipeline(name, &desc(stored))
-            }) {
-                Some(pso) => {
-                    // SAFETY: as above.
-                    let made: ID3D12PipelineState =
-                        unsafe { device.CreateComputePipelineState(&desc(now)) }?;
-                    runs.push(Run {
-                        root: root.clone(),
-                        pso: made,
-                        constants: constants(2 * n),
-                    });
-                    runs.push(Run {
-                        root,
-                        pso,
-                        constants: constants(2 * n + 1),
-                    });
-                    loaded.push(n);
+            for drawn in [false, true] {
+                let stage = &mut codes[kind][usize::from(drawn)];
+                if stage.is_none() {
+                    *stage = Some(Stage::new(kind == 1, drawn)?);
                 }
-                None => {
-                    // SAFETY: as above.
-                    let pso: ID3D12PipelineState =
-                        unsafe { device.CreateComputePipelineState(&desc(stored)) }?;
-                    new.push((name, pso));
+                let stage = stage.as_ref().ok_or_else(windows::core::Error::empty)?;
+                let name = super::library::name(
+                    if drawn {
+                        "static sampler place, drawn"
+                    } else {
+                        "static sampler place"
+                    },
+                    upto.as_bytes(),
+                    &[&stage.stored[..]],
+                    "",
+                );
+                // Slots: per place, the compute pair then the drawn one,
+                // each the pipeline made now then the loaded one.
+                let slot = 4 * n + 2 * usize::from(drawn);
+                match stage.load(library, &name, &root) {
+                    Some(pso) => {
+                        runs.push(Run {
+                            root: root.clone(),
+                            pso: stage.make(device, &root, &stage.now)?,
+                            constants: constants(slot),
+                            drawn,
+                        });
+                        runs.push(Run {
+                            root: root.clone(),
+                            pso,
+                            constants: constants(slot + 1),
+                            drawn,
+                        });
+                        loaded.push((n, slot));
+                    }
+                    None => new.push((name, stage.make(device, &root, &stage.stored)?)),
                 }
             }
         }
         let wrote = if runs.is_empty() {
             Vec::new()
         } else {
-            probe.run(&runs, 2 * (last + 2))?
+            probe.run(&runs, 4 * (last + 2))?
         };
-        for n in loaded {
+        // A place holds what it held when every one of its loaded pipelines
+        // writes what the same pipeline made now does.
+        let mut places: Vec<(usize, bool)> = Vec::new();
+        for (n, slot) in loaded {
             let at = |slot: usize| &wrote[slot * SLOT..slot * SLOT + COMPARED];
-            if at(2 * n) == at(2 * n + 1) {
+            let same = at(slot) == at(slot + 1);
+            match places.last_mut() {
+                Some((m, all)) if *m == n => *all &= same,
+                _ => places.push((n, same)),
+            }
+        }
+        for (n, same) in places {
+            if same {
                 checked.same += 1;
             } else {
                 checked.differ.push(n);
@@ -679,8 +688,7 @@ Texture2D<float> wide : register(t1);
 Texture3D<float4> pattern : register(t2);
 RWStructuredBuffer<float4> wrote : register(u0);
 SamplerState s : register(s0);
-[numthreads(1, 1, 1)]
-void main() {
+ENTRY {
     float2 m = float2(0.5, 0.5);
     wrote[base + 0] = float4(levels.SampleLevel(s, m, -20.0), levels.SampleLevel(s, m, -9.37),
         levels.SampleLevel(s, m, -3.61), levels.SampleLevel(s, m, 0.0));
@@ -710,8 +718,7 @@ cbuffer At : register(b0) { uint base; float lod; uint spare0; uint spare1; };
 Texture2D<float> flat : register(t3);
 RWStructuredBuffer<float4> wrote : register(u0);
 SamplerComparisonState s : register(s0);
-[numthreads(1, 1, 1)]
-void main() {
+ENTRY {
     float2 p = float2(0.45, 0.55);
     wrote[base + 0] = float4(flat.SampleCmpLevelZero(s, float2(0.375, 0.375), 0.5), flat.SampleCmpLevelZero(s, p, 0.2),
         flat.SampleCmpLevelZero(s, p, 0.5), flat.SampleCmpLevelZero(s, p, 0.8));
@@ -723,16 +730,147 @@ void main() {
 }
 "#;
 
+/// The entry of [`PLAIN`] and [`COMPARING`] as a compute program, and as a
+/// pixel program that [`Probe::run`] draws on one pixel (its helper lanes'
+/// writes are dropped, so it writes once, as the compute program does).
+const COMPUTE_ENTRY: &str = "[numthreads(1, 1, 1)] void main()";
+const PIXEL_ENTRY: &str = "void main(float4 at : SV_Position)";
+
+/// The vertex program of a drawn pipeline of the check: one triangle over
+/// the whole viewport.
+const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position {
+    float2 p = float2((n << 1) & 2, n & 2);
+    return float4(p * 2.0 - 1.0, 0.5, 1.0);
+}";
+
+/// The code of one kind of pipeline of [`Places::check`]: compute, or drawn
+/// (a graphics pipeline, whose static samplers a driver may place otherwise
+/// than a compute pipeline's); the code stored and the code made now.
+struct Stage {
+    drawn: bool,
+    vertex: Vec<u8>,
+    stored: Vec<u8>,
+    now: Vec<u8>,
+}
+
+impl Stage {
+    fn new(compares: bool, drawn: bool) -> windows::core::Result<Stage> {
+        let source = if compares { COMPARING } else { PLAIN };
+        let (entry, target) = if drawn {
+            (PIXEL_ENTRY, s!("ps_5_1"))
+        } else {
+            (COMPUTE_ENTRY, s!("cs_5_1"))
+        };
+        let code = |number: u32| {
+            crate::host::compile(
+                &format!("#define NUMBER {number}.0\n#define ENTRY {entry}\n{source}"),
+                s!("main"),
+                target,
+            )
+        };
+        Ok(Stage {
+            drawn,
+            vertex: if drawn {
+                crate::host::compile(VERTEX, s!("main"), s!("vs_5_1"))?
+            } else {
+                Vec::new()
+            },
+            stored: code(0)?,
+            now: code(1)?,
+        })
+    }
+
+    /// The pipeline of `code` (`stored` or `now`) and `root`, made by the
+    /// driver.
+    fn make(
+        &self,
+        device: &ID3D12Device,
+        root: &ID3D12RootSignature,
+        code: &[u8],
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        // SAFETY: the descriptions point at live data.
+        unsafe {
+            if self.drawn {
+                device.CreateGraphicsPipelineState(&self.graphics(root, code))
+            } else {
+                device.CreateComputePipelineState(&compute(root, code))
+            }
+        }
+    }
+
+    /// The stored code's pipeline from `library` under `name`, if it is there.
+    fn load(
+        &self,
+        library: &Library,
+        name: &str,
+        root: &ID3D12RootSignature,
+    ) -> Option<ID3D12PipelineState> {
+        // SAFETY: the descriptions point at live data.
+        library.load(name, |library, name| unsafe {
+            if self.drawn {
+                library.LoadGraphicsPipeline(name, &self.graphics(root, &self.stored))
+            } else {
+                library.LoadComputePipeline(name, &compute(root, &self.stored))
+            }
+        })
+    }
+
+    /// A drawn pipeline: no target, it only writes its buffer.
+    fn graphics(
+        &self,
+        root: &ID3D12RootSignature,
+        pixel: &[u8],
+    ) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed pointer the description never releases.
+            pRootSignature: unsafe { std::mem::transmute_copy(root) },
+            VS: bytecode(&self.vertex),
+            PS: bytecode(pixel),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn compute(root: &ID3D12RootSignature, code: &[u8]) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: bytecode(code),
+        ..Default::default()
+    }
+}
+
+fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: code.as_ptr().cast(),
+        BytecodeLength: code.len(),
+    }
+}
+
 /// A pipeline for [`Probe::run`], its root signature ([`root`]'s
-/// parameters) and its four constants (the first: where it writes).
+/// parameters), its four constants (the first: where it writes) and whether
+/// it is drawn (a graphics pipeline of [`Stage`]) or dispatched.
 pub(super) struct Run {
     pub(super) root: ID3D12RootSignature,
     pub(super) pso: ID3D12PipelineState,
     pub(super) constants: [u32; 4],
+    pub(super) drawn: bool,
 }
 
-/// Runs small compute pipelines over textures of known contents on a queue
-/// of its own, and reads back what they wrote.
+/// Runs small compute and drawn pipelines over textures of known contents
+/// on a queue of its own, and reads back what they wrote.
 pub(super) struct Probe {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -1048,16 +1186,36 @@ impl Probe {
         // run; the read-back buffer holds `bytes` bytes.
         unsafe {
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            let table = self.views.GetGPUDescriptorHandleForHeapStart();
             for run in runs {
-                list.SetComputeRootSignature(&run.root);
-                list.SetComputeRoot32BitConstants(0, 4, run.constants.as_ptr().cast(), 0);
-                list.SetComputeRootDescriptorTable(
-                    1,
-                    self.views.GetGPUDescriptorHandleForHeapStart(),
-                );
-                list.SetComputeRootUnorderedAccessView(2, wrote.GetGPUVirtualAddress());
                 list.SetPipelineState(&run.pso);
-                list.Dispatch(1, 1, 1);
+                if run.drawn {
+                    list.SetGraphicsRootSignature(&run.root);
+                    list.SetGraphicsRoot32BitConstants(0, 4, run.constants.as_ptr().cast(), 0);
+                    list.SetGraphicsRootDescriptorTable(1, table);
+                    list.SetGraphicsRootUnorderedAccessView(2, wrote.GetGPUVirtualAddress());
+                    // One pixel: the pixel program runs once.
+                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        Width: 1.0,
+                        Height: 1.0,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]);
+                    list.RSSetScissorRects(&[RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1,
+                        bottom: 1,
+                    }]);
+                    list.DrawInstanced(3, 1, 0, 0);
+                } else {
+                    list.SetComputeRootSignature(&run.root);
+                    list.SetComputeRoot32BitConstants(0, 4, run.constants.as_ptr().cast(), 0);
+                    list.SetComputeRootDescriptorTable(1, table);
+                    list.SetComputeRootUnorderedAccessView(2, wrote.GetGPUVirtualAddress());
+                    list.Dispatch(1, 1, 1);
+                }
             }
             list.ResourceBarrier(&[crate::host::transition(
                 &wrote,
