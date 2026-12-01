@@ -622,9 +622,11 @@ impl Composer {
         wide: bool,
     ) -> windows::core::Result<Self> {
         let source = if wide { SOURCE } else { STOCK_SOURCE };
+        // The bundled D3DCompiler rejects the wide pixel shader's ps_5_1 bytecode.
+        let pixel_target = if wide { s!("ps_5_0") } else { s!("ps_5_1") };
         let (vs, ps) = (
             compile(source, s!("vs"), s!("vs_5_1"))?,
-            compile(source, s!("ps"), s!("ps_5_1"))?,
+            compile(source, s!("ps"), pixel_target)?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
