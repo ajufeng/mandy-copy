@@ -4,8 +4,9 @@ The title draws its button prompts from one Scaleform movie, and it has only the
 PlayStation or keyboard glyphs. This note records the movie's format, which export is which button and who asks for
 them, measured on the user's own `data.rpf`. It holds no shapes. `tools/ps_prompt_glyphs.py` builds an original
 PlayStation set, `tools/pc_prompt_glyphs.py` a keyboard-and-mouse set from its own built-in key caps or from pictures
-the player supplies, `tools/prompt_glyph_movies.py` builds both where the runtime looks (from the D3D12 launcher and
-make_game.py's runtime stage), and the runtime serves the one for the device in use.
+the player supplies, `tools/live_prompt_glyphs.py` both in one movie that follows a device switch during play,
+`tools/prompt_glyph_movies.py` builds them where the runtime looks (from the D3D12 launcher and make_game.py's
+runtime stage), and the runtime serves the one for the device in use.
 
 ## The movie
 
@@ -227,9 +228,9 @@ contents is not touched or needed.
 - **When.** At the title's read, so the family at that moment decides: what is connected at start (a Sony pad counts as
   PlayStation, no pad at all as the keyboard and mouse, before any input), or `LEONIDA_PROMPTS`. The title reads the
   movie once, about 3 s after it starts: one `the title reads its glyph movie` line in the log of a 15 minute session
-  with the menus opened (2026-11-27). Picking up another device later does not show until the next start; see the
-  last section.
-- **Built for every player.** `tools/prompt_glyph_movies.py --game <package>` writes both movies into `d3d12/target`
+  with the menus opened (2026-11-27). With one family's movie, picking up another device later does not show until
+  the next start; the live movie of the last section follows it.
+- **Built for every player.** `tools/prompt_glyph_movies.py --game <package>` writes the movies into `d3d12/target`
   (above `target/diag` and `target/release`, so either build finds them; ignored by git): the keyboard one from the
   built-in set (or `--pc-glyphs <folder>`), the PlayStation one, each over the title's movie in `<package>/data.rpf`
   and, if that cannot be read, the standalone movie padded to 28,148 bytes. `d3d12\scripts\play-nvidia.ps1` (and so
@@ -265,28 +266,116 @@ contents is not touched or needed.
 
 ## Following a device switch during play
 
-Not possible by serving a movie, as far as the movies' bytes and one measurement say. What is certain, and what is a
-guess:
+`tools/live_prompt_glyphs.py` builds `ps_live_prompt_glyphs.gfx`: the PlayStation and the keyboard set in one movie,
+and ActionScript that shows the one the runtime asks for; `leonida-hle` (`modules/glyphs/live.rs`) serves it and
+tells it the family in use. `LEONIDA_PROMPTS_LIVE=0` turns it off (one family's movie, as before).
 
-- **Certain: a prompt takes its glyph when it is set up, from the movie loaded then.** `InputIconV2.init` makes a new
-  instance of the symbol class on every `initialize...` call, so prompts set up after a new movie were loaded would
-  show it; prompts already on screen keep their sprite.
-- **Certain: nothing loads the movie twice.** Each movie that carries the class loads `input_icons.gfx` once, guarded by
-  a static flag, and the runtime sees one read of it in a session. Guess: when another of the three movies is loaded
-  later, Scaleform hands its loader the definition it already holds, which is why no second read arrives; whether the
-  title ever drops all holders (a return to the start screen?) is not measured.
-- **Certain: one movie cannot carry the families.** The served movie is exactly 28,148 bytes, 12,922 of them tags that
-  must stay. The three sets' shapes and sprites are 15,226 (Xbox), 7,136 (PlayStation) and 7,067 (keyboard) bytes; the
-  Xbox set alone fills the room.
-- **Certain: the title's code has a way to pick a family per prompt, and nothing here reaches it.** The class name ends
-  in `DEVICE_PREFIXES[device]`: with the list set through `setAvailableDevices` and a device index per prompt, one
-  movie with suffixed export names serves several devices. On this build the list is one empty suffix, no
-  ActionScript changes it, and the movies' own callers pass device 0. Guess: the executable passes 0 too (its only
-  format string has no suffix, and the title is told every pad is an Xbox pad).
-- **Certain: sprites of several frames do not help.** The instances are `Sprite` subclasses made with `new`; nothing
-  calls `gotoAndStop` on them, and the glyph movie has no code that could.
-- **What would do it, none of it done:** ActionScript of our own in the served movie (it runs in the title's player:
-  it could find `InputIconV2` and change `DEVICE_PREFIXES`), which still has no way to learn the family in use, since
-  file reads are all the runtime answers for the player and this file is read once; making the title load the movie
-  again, which is a change inside the title; or replacing the glyphs where Scaleform draws them, in the D3D12 layer.
-  All three put code or assumptions into the title beyond answering one read, so `LEONIDA_PROMPTS_LIVE` does not exist.
+### What was measured first (2026-11-29, the user's `data.rpf`, names and sizes only)
+
+- **The movie carries its own ActionScript, and the symbol classes share one base.** `tools/abc_file.py` reads the
+  block (9,505 bytes of ABC) and writes it back byte for byte: 44 classes, 44 scripts, 151 methods (2,497 bytes of
+  code), one double in the constant pool. `Main` (`platform_xbsx.input_icons`, through `rockstar.core.Gfx`, a
+  `Sprite`) has 38 private class constants `Button_<N>`. `mx.core.SpriteAsset` (a `Sprite`) is the base of exactly the
+  38 `Main_Button_<N>` classes and of nothing else, and its constructor is the plain one (6 bytes: `getlocal0`,
+  `pushscope`, `getlocal0`, `constructsuper 0`, `returnvoid`); so are all 38 of theirs.
+- **Two families fit.** The keyboard set takes 7,456 bytes of shapes and sprites, the PlayStation set 7,136, the
+  room is 15,226. One sprite per N holding both (one bounds rectangle under both, one name) instead of two, and the
+  shapes of both in one table: the movie comes out at 28,148 bytes with the added ActionScript and 977 bytes of
+  padding to spare. The Xbox set alone fills the room, so an Xbox pad keeps the title's own movie.
+
+### The movie
+
+- Each `Main_Button_<N>` sprite places the bounds rectangle, the keyboard pieces, then the PlayStation pieces on
+  top, the first of them named `p`. Without the added code both are drawn and the PlayStation glyph covers the key
+  cap (on 30 glyphs all of it, or all but 2 % at most on 10, 11 and 34; 15-23 % of the cap's area shows around the
+  d-pad cross, 4-9, and the stick presses, 16 and 25), so a movie whose code does not run looks PlayStation
+  whatever the device.
+- To the title's block, on the player's PC (nothing of it is in the repository), the tool adds: five static
+  `Number` slots on `Main` in a row, `lnLo`, `lnFamily`, `lnHi`, `lnMade`, `lnShown` (slots 39-43); two for the
+  listener functions; four static methods, each one try block (an error drops out of the method, never into the
+  title): `lnShow(sprite)` shows the keyboard pieces (children 1 to before `p`) or the pad ones (`p` on) by
+  `visible`, the keyboard while `lnFamily == 2` (the runtime's `Family::KeyboardMouse`), does nothing when they
+  already are and counts a switch in `lnShown`; `lnInit` counts the prompt in `lnMade`, shows and adds an
+  `enterFrame` listener; `lnTick` shows on each frame while the sprite is on the stage,
+  and otherwise swaps its listener for an `addedToStage` one (`lnAdded`, which puts it back), so prompts taken off
+  the stage cost nothing and are not kept alive by a frame listener. The constructor of each `Main_Button_<N>`
+  calls `Main.lnInit(this)` after its own work, in a try block. (Hooking their shared base `mx.core.SpriteAsset`
+  once did not work: the three movies that load this one each define `mx.core.SpriteAsset` too, 45, 91 and 81
+  classes in all, and the second run's counters stayed at 0. Their document classes are
+  `platform_xbsx.generic_movie.Main`, `platform_xbsx.hud.Main` and `platform_xbsx.map_scripted_movie.Main`, so
+  `platform_xbsx.input_icons.Main`, whose initialiser makes the sentinels, is this movie's own.) A prompt on screen therefore follows a switch on the next
+  frame, not only the next prompt made.
+- `lnLo` and `lnHi` hold sentinels (the doubles whose bytes are `LEONIDA1`, `LEONIDA2`), which `Main`'s static
+  initialiser computes before its own code (half of each, from the pool, times 2): they are in no copy of the movie
+  and no slot default, only in the live class. `lnFamily`'s default is a third (`LEONIDAF`), which the runtime
+  replaces with the family in use when it serves the movie.
+- Checked without the game: `tests/test_live_prompt_glyphs.py` builds the same changes over a block made in the
+  title's layout, checks every path of the added code as the AVM2 verifier does (stack and scope depth, branch
+  targets, `label` on backward branches, locals, pool indices) and runs it in a small interpreter over fake display
+  objects: the family shown when made, the switch on the next frame, the listener trade off and on the stage, an
+  error inside caught.
+
+### The runtime
+
+- **What is served.** Unless `LEONIDA_PROMPTS` forces a family, a PlayStation pad or the keyboard and mouse at the
+  read gets the live movie (`ps_live_prompt_glyphs.gfx` where the runtime looks, or `LEONIDA_PS_LIVE_GLYPHS`); with
+  the keyboard, `LEONIDA_PROMPTS_PAD=xbox` keeps the keyboard movie. An Xbox pad keeps the title's movie. Without a
+  usable live movie, the family's own is served as before. The log line `the title reads its glyph movie` says
+  `glyphs="PlayStation and keyboard (live)"`.
+- **Finding the slots.** A thread (`leonida-prompts-live`, below normal priority) looks 2, 4, 7, 10, 15, 20, 30, 45, 60,
+  90, 120, 180, 300 and 600 s after the serve through the process's committed private and mapped pages that are plain
+  read-write (no guard, write-combined or uncached ones), with `ReadProcessMemory` (a page freed meanwhile fails the
+  read instead of faulting), for the low sentinel at an 8-aligned address with the high one 2 x 8, 16, 24 or 32 bytes
+  above and a family value between: a class's `Number` slots in a row, as doubles or as Scaleform's `Value`, whatever
+  its size. The buffer it reads into is left out. A find counts only when `lnMade` and `lnShown` after it hold whole
+  numbers and it does not lie inside a copy of the movie (a `GFX`/`FWS` header with the movie's length less than
+  that length before it); both rejects are counted in the log. Every copy found is kept.
+- **Writing.** On each change of `gameinput::active_family`, the family (0, 1 or 2 as a double; the low 32 bits are
+  zero, so a read while it is written sees the old value or the new) goes into every slot whose sentinels are still
+  there (read again just before, written with `WriteProcessMemory`); a slot whose sentinels are gone is dropped, and
+  with none left the looks start again. Unit-tested on a fake heap (`cargo test -p leonida-hle --lib glyphs`).
+- **Log lines.** `prompt glyphs: PlayStation and keyboard (live) movie loaded`; `prompt glyphs: the title reads its
+  glyph movie`; `prompt glyphs: live family slot found at 0x... after N s` (with the stride, the copies, the MiB
+  looked through and the time it took); `prompt glyphs: family written PlayStation -> keyboard and mouse`;
+  `prompt glyphs: live code counters (...): prompts made N, pictures switched M` when found, on each write and every
+  30 s, with the numbers of each copy. If the slot
+  is never found: `the live family slot was not found` after the last look, and `live family slot not found yet` at
+  debug level after each (with the count of low sentinels seen, which tells a layout this search does not expect from
+  slots that were never made).
+
+### The first run in the title (2026-11-29, keyboard at the read)
+
+The movie loaded and was read, and the search found `stride=8 copies=4` 9 s after the serve (one look of 6.8 s over
+14,770 MiB); six writes on six switches each reached four copies, and the prompts stayed keyboard. That version
+kept the sentinels as the slots' defaults, so what was found may have been a template of defaults rather than the
+live class, and its sprites put the keyboard over the PlayStation pieces, so code that never ran looked the same as
+writes that missed. Both are changed above. What the next run's log tells:
+
+- `found` with counters rising as prompts appear, and `switched` rising on switches: the code runs and the writes
+  land; prompts that still do not change mean the display does not follow `visible`;
+- `found` with `prompts made 0` while prompts are on screen, or no find at all with `low_hits=0`: the constructor
+  call does not run (or `Main`'s initialiser does not), and the prompts look PlayStation on every device;
+- `prompts made` rising but `switched` not rising on a switch: the writes miss the slots the code reads;
+- `in_movie` or `implausible` above 0: finds of another kind were seen and left out.
+
+The second run (2026-11-29, sentinels made at run time): found 7 s after the serve, `stride=8 copies=4`, no
+reject, so `Main`'s initialiser ran in four copies and its slots are raw doubles; every switch was written to all
+four, but `prompts made 0, pictures switched 0` for minutes with prompts on screen: the `SpriteAsset` hook never
+ran (above).
+
+### Device switches in the title (2026-11-30)
+
+The live movie started in the PlayStation family. At 10:06:42.427 UTC the runtime changed
+to keyboard and mouse, then to Xbox at 10:06:47.652. Each change wrote to four live family
+slots. Both reads and a follow-up at 10:06:53.870 counted five prompts made and zero pictures
+switched. The constructor hook ran and the runtime wrote the family values. The probe did
+not verify that a prompt stayed on screen across either change, so a visible switch still
+needs a test with a prompt on stage.
+
+### Not proven until it runs in the title
+
+Whether Scaleform runs the added code at all (its verifier), whether a symbol's frame children exist when
+its constructor runs (if not, `lnShow` finds no `p` and the first frame shows the PlayStation glyph until
+the first `enterFrame`), whether `enterFrame` reaches the icons, and how it stores a class's `Number` slots
+(raw doubles, or `Value`s of 16 or 24 bytes, are all searched; another layout logs `not found`). The memory search's
+time on the title's heap is not measured; the log line says it.
