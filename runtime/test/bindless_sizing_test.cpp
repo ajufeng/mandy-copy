@@ -83,6 +83,7 @@ bool storage_consistent(const BindlessFeatures& f) {
         if (bindless::r32ui_binding(dimension) != bindless::no_binding &&
             f.counts[bindless::r32ui_binding(dimension)] != held)
             return false;
+        if (dimension == ImageDimension::dim_2d && f.counts[bindless::r64ui_binding] != held) return false;
     }
     // 1D arrays have no sampled capacity, but all three storage classes are always present.
     const auto array = ImageDimension::dim_1d_array;
@@ -304,6 +305,31 @@ int main() {
 
     // The default features are today's counts, which the device-less users (vk_image_fuzz) still get.
     EXPECT(BindlessFeatures{}.counts == defaults);
+
+    // Binding 29 (2D r64ui storage images) is gated on shader_image_int64_atomics and tracks 2D storage capacity.
+    {
+        static_assert(bindless::binding_count == 30 && bindless::r64ui_binding == 29);
+        static_assert(defaults[bindless::r64ui_binding] == 1024);
+        BindlessFeatures f{};
+        f.update_after_bind = f.partially_bound = true;
+        f.shader_image_int64_atomics = true;
+        EXPECT(bindless::binding_enabled(bindless::r64ui_binding, f));
+        const bindless::SetLayout layout(f);
+        EXPECT(layout.info.bindingCount == 24 && layout.flags_info.bindingCount == 24);
+        const auto& last = layout.entries[layout.info.bindingCount - 1];
+        EXPECT(last.binding == bindless::r64ui_binding &&
+               last.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+               last.descriptorCount == 1024);
+
+        const Device d = uniform(1048576, 1048576);
+        BindlessFeatures sized = with_ms(true);
+        sized.shader_image_int64_atomics = true;
+        EXPECT(bindless::size_bindings(sized, d.limits, d.v11, d.v12));
+        EXPECT(sized.counts[bindless::r64ui_binding] == bindless::max_storage_indices);
+        EXPECT(totals(sized).all == 325729 + bindless::max_storage_indices);
+        EXPECT(storage_consistent(sized));
+    }
+
     std::printf("bindless sizing: synthetic limits gave the expected counts\n");
     return 0;
 }

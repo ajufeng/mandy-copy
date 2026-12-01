@@ -169,6 +169,21 @@ class WorkerParity(unittest.TestCase):
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn(b"no complete Windows compute gate", denied.stderr)
 
+    @unittest.skipUnless(os.name == "nt", "Windows venv launcher uses a second process inside the job")
+    def test_windows_venv_worker(self):
+        import venv
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_dir = Path(tmp).resolve() / "venv"
+            venv.create(venv_dir, with_pip=False)
+            venv_python = venv_dir / "Scripts" / "python.exe"
+            self.assertTrue(venv_python.is_file(), f"missing venv launcher: {venv_python}")
+            src, out = authored_pair(tmp)
+            cmd = [str(venv_python), "-I", "-B", str(ROOT / "scripts/translate_pipeline_compute.py"),
+                   str(src), "--out", str(out), "--jobs", "2"]
+            run = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,6 @@ The qemu tests skip cleanly when qemu-system-aarch64 is not installed.
     python -I tests/test_x64_recomp.py
 """
 import os
-import shutil
 import sys
 import unittest
 
@@ -27,12 +26,8 @@ if TOOLS_DIR not in sys.path:
 
 import x64_recomp as x  # noqa: E402
 
-QEMU = os.environ.get(
-    "QEMU_AARCH64",
-    "/home/nolan/.nix-profile/bin/qemu-system-aarch64"
-    if os.path.exists("/home/nolan/.nix-profile/bin/qemu-system-aarch64")
-    else shutil.which("qemu-system-aarch64") or "")
-HAS_QEMU = bool(QEMU) and os.path.exists(QEMU)
+# The binary x64_recomp.run_kernel will start: QEMU_AARCH64, else qemu-system-aarch64 on PATH.
+HAS_QEMU = os.path.isfile(x.QEMU_BIN)
 
 GUEST_VA = 0x46000000
 SCRATCH = 0x47100000  # inside the kernel image's RW RAM window, away from ctx/stack
@@ -87,7 +82,11 @@ class DecodeTests(unittest.TestCase):
 
         ins = self.one(asm("41 90"))
         self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
-                         ("xchg", (("r", 8, 8, False), ("r", 0, 8, False)), 2, False))
+                         ("xchg", (("r", 8, 4, False), ("r", 0, 4)), 2, False))
+
+        ins = self.one(asm("49 90"))
+        self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
+                         ("xchg", (("r", 8, 8, False), ("r", 0, 8)), 2, False))
 
     def test_modrm_mem(self):
         ins = self.one(asm("48 8b 44 24 08"))   # mov rax,[rsp+8]
@@ -169,6 +168,24 @@ class DecodeTests(unittest.TestCase):
         ins = self.one(asm("f3 0f 1e fa"))      # endbr64 (decoded, no crash)
         self.assertEqual(ins.size, 4)
 
+
+    def test_vzeroupper_and_vzeroall_have_no_modrm(self):
+        # VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no
+        # ModRM byte. Reading one behind the three-byte instruction swallowed the byte that
+        # followed it, so a function's decode fell out of step from its first vzeroupper on.
+        # tools/gdk_runtime_calls.py already makes this exception for the same opcode.
+        for code in (asm("c5 f8 77"), asm("c5 fc 77")):
+            ins = self.one(code)
+            self.assertEqual(ins.mnem, "v77", code.hex())
+            self.assertEqual(ins.size, 3, code.hex())
+            self.assertEqual(ins.ops, ())
+
+    def test_vzeroupper_does_not_swallow_the_next_instruction(self):
+        # vzeroupper; ret: with the extra ModRM byte the ret's 0xc3 was consumed as an
+        # operand and the walk then ran into the bytes after the function (rva 0xa4ab00).
+        insns = list(x.disasm(asm("c5 f8 77 c3"), 0x1000))
+        self.assertEqual([(i.mnem, i.size) for i in insns], [("v77", 3), ("ret", 1)])
+
     def test_group7_0f01_carries_modrm(self):
         # 0F 01 /r is the system-instruction group. Every form has a ModRM byte, so
         # reading only the two opcode bytes stops the walk one byte early.
@@ -229,7 +246,6 @@ class ShiftCarryAnalysisTests(unittest.TestCase):
         tr.translate()
         cmp_ins = next(i for i in insns if i.mnem == "cmp")
         self.assertIn(cmp_ins.addr, tr.mat)
-
 
 def run(code):
     return x.run_result(code, GUEST_VA)

@@ -9,6 +9,7 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 #[cfg(windows)]
 pub(crate) mod host;
@@ -650,13 +651,14 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
-    let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [twins, moved, lost, biased] = [0, 1, 2, 3].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
-            "raw twins of buffer views made per frame (LEONIDA_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null)",
+            "raw twins of buffer views made per frame (LEONIDA_RAW_VIEWS=0: none): {:.0}, of them {:.1} that do not begin on 16 bytes ({:.1} null, {:.1} kept from 16 bytes before with a bias; LEONIDA_TWIN_BIAS=0: null)",
             twins as f64 / frames,
             moved as f64 / frames,
-            lost as f64 / frames
+            lost as f64 / frames,
+            biased as f64 / frames
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
@@ -1031,6 +1033,8 @@ struct Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
+/// (With [`list_lock_fast`] those lookups read [`PUBLISHED`] and take no
+/// lock at all.)
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -1124,6 +1128,16 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// The view of placed memory with shape `shape` at `address`: what
+/// [`shape_of`] took apart.
+fn placed_whole(&(unordered, resource, rest): &Shape, address: u64) -> View {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1131,9 +1145,10 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
+    /// The number of `shape`, a new one if it is not there yet (`made` is
+    /// then told it); `None` when the shapes are full (the view is then a
+    /// table entry).
+    fn shape(&mut self, shape: Shape, made: impl FnOnce(u32, &Shape)) -> Option<u32> {
         if let Some(&at) = self.shape_index.get(&shape) {
             return Some(at);
         }
@@ -1143,6 +1158,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        made(at, &shape);
         Some(at)
     }
 
@@ -1150,12 +1166,8 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_whole(shape, address))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1165,8 +1177,9 @@ impl Views {
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
-    /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
+    /// freed one if the view is not there yet; `made` is then told the
+    /// entry, its generation and the view) and that entry's generation.
+    fn entry(&mut self, view: View, made: impl FnOnce(u32, u32, &View)) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1185,11 +1198,35 @@ impl Views {
                 }
                 self.index.insert(view, i);
                 // (A reused entry keeps the generation `forget` gave it.)
-                view_generation_set(i, self.list[i as usize].1);
+                let (view, generation) = &self.list[i as usize];
+                made(i, *generation, view);
                 i
             }
         };
         [i, self.list[i as usize].1]
+    }
+
+    /// `resource` was released: the entries naming it are free for reuse,
+    /// each under a new generation, which `freed` is told with the entry.
+    fn forget(&mut self, resource: usize, mut freed: impl FnMut(u32, u32)) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = self.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if self.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            self.index.remove(&view);
+            // (Below the bits that say a record is no table entry.)
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            freed(i, self.list[i as usize].1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            self.free.push(i);
+        }
     }
 }
 
@@ -1231,8 +1268,388 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+/// [`VIEWS`] held alone. What is made and freed through it is published as well ([`PUBLISHED`]), whatever
+/// [`list_lock_fast`] says at the time: a reader that takes no lock must find every shape and entry there is
+/// whenever it is switched on. (A table of a test's own is a plain [`Views`], and tells only whom its test names.)
+struct ViewsWrite(std::sync::RwLockWriteGuard<'static, Views>);
+
+fn views_write() -> ViewsWrite {
+    ViewsWrite(VIEWS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl ViewsWrite {
+    /// [`Views::shape`]; a new shape is published.
+    fn shape(&mut self, shape: Shape) -> Option<u32> {
+        self.0.shape(shape, |number, made| PUBLISHED.shape_made(number, made))
+    }
+
+    /// [`Views::entry`]; an entry made for the view is published.
+    fn entry(&mut self, view: View) -> [u32; 2] {
+        self.0.entry(view, |i, generation, made| {
+            view_generation_set(i, generation);
+            PUBLISHED.entry_made(i, generation, made);
+        })
+    }
+
+    /// [`Views::forget`]; every entry it frees is published as free.
+    fn forget(&mut self, resource: usize) {
+        self.0.forget(resource, |i, generation| {
+            view_generation_set(i, generation);
+            PUBLISHED.entry_freed(i, generation);
+        });
+    }
+}
+
+/// Whether the list threads read what a draw looks up most without the locks they took for it. Here that is a
+/// view by its record words ([`view_at`]) and the placed R9G9B9E5 views of a table ([`r9_view_at`]): both come
+/// from [`PUBLISHED`], which a reader only reads. Before, each took the [`VIEWS`] read lock, two changes of one
+/// count that every list thread changes, for every slot a draw reads through a table; [`view_cache`] spares a
+/// thread that only for the entries that share none of its 8,192 places with another. `resource.rs` asks the
+/// same for its own lookups. Of the list threads' samples `view_at` was 16.7 %, the lock's contended read 4.2 %
+/// and the scan of tables for R9G9B9E5 views 2.7 % (issue 2707's profile of a standing run, six list threads).
+/// On by default; `LEONIDA_LIST_LOCK_FAST=0` takes the locks as before; by turns under A/B (the table is
+/// published either way, so a reader finds all of it whenever this comes on).
+pub(crate) fn list_lock_fast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIST_LOCK_FAST_TEST.get() {
+        return on;
+    }
+    #[cfg(windows)]
+    {
+        crate::toggled!("LEONIDA_LIST_LOCK_FAST")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("LEONIDA_LIST_LOCK_FAST").is_none_or(|v| v != "0"));
+        *ON
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own setting of [`list_lock_fast`] on its thread.
+    pub(crate) static LIST_LOCK_FAST_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Slots in a page of [`Slots`].
+const SLOT_PAGE: usize = 1 << 10;
+
+/// The table entries [`PUBLISHED`] has slots for: the first so many of [`Views::list`]. An entry past them is
+/// read under the lock.
+const ENTRIES_PUBLISHED: usize = 1 << 20;
+
+/// A table entry or a shape as a reader that takes no lock reads it: sixteen words, each only ever read and
+/// written whole, so that a reader and a writer at once are no data race, and the first of them, the head, tells
+/// a reader whether the words it read were one view.
+///
+/// The head holds the entry's generation in its low half (a shape has none), then what the other words hold
+/// ([`Slot::HELD`]), [`Slot::MARKED`], [`Slot::R9`], and from [`Slot::TURN`] up a count of the views the slot was
+/// given. The other words are the view's own, two of them to each ([`Slot::hold`]).
+///
+/// The writers (one at a time: they hold the [`VIEWS`] write lock) change those words only between two heads: one
+/// that says the slot holds no view, then the one that names the new view, a turn on. A reader looks at the head,
+/// reads the words it names and looks at the head again ([`Slot::view`]). The same head both times says that no
+/// word changed between the looks: a word changes only after a head that holds nothing was stored, and no head
+/// that names a view comes twice (the generations go round in 2^30 - 1 steps and the turns in 2^27, so the same
+/// pair comes again after 2^27 * (2^30 - 1) views in the one slot, over 10^17). Every load is `Acquire` and every
+/// store `Release`, the words' too: a reader that read a word of a later view has thereby seen the head stored
+/// that emptied the slot for it, so its second look cannot find the old head (with `Relaxed` words the memory
+/// model would let it).
+///
+/// 128 bytes on a 64-byte boundary: the head and a view of a resource object are one cache line, and a writer at
+/// the next slot takes none of a reader's.
+#[repr(align(64))]
+struct Slot([AtomicU64; 16]);
+
+impl Slot {
+    /// Where the head says what the words hold: 0 nothing, else 1 to 6, the kinds of [`View`] in their order.
+    const HELD: u32 = 32;
+    /// In the head: the view has a description of its own (a view of a resource object), or is unordered access
+    /// (a view of placed memory).
+    const MARKED: u64 = 1 << 35;
+    /// In the head: a shader view of a placed R9G9B9E5 texture ([`View::r9_placed`]).
+    const R9: u64 = 1 << 36;
+    /// In the head, from this bit up: one more for every view the slot was given.
+    const TURN: u64 = 1 << 37;
+    /// The reads of a slot that a writer may overtake before the answer is left to the lock.
+    const READS: usize = 3;
+
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 16])
+    }
+
+    /// Stores `words` in the slot's words from `at` on, two to each.
+    fn put(&self, at: usize, words: &[u32]) {
+        debug_assert!(at >= 1 && at + words.len().div_ceil(2) <= self.0.len());
+        for (to, pair) in self.0[at..].iter().zip(words.chunks(2)) {
+            let high = pair.get(1).copied().map_or(0, u64::from);
+            to.store(u64::from(pair[0]) | high << 32, Release);
+        }
+    }
+
+    /// The `N` words [`Slot::put`] stored from `at` on.
+    fn get<const N: usize>(&self, at: usize) -> [u32; N] {
+        debug_assert!(at >= 1 && at + N.div_ceil(2) <= self.0.len());
+        let mut words = [0; N];
+        for (pair, from) in words.chunks_mut(2).zip(&self.0[at..]) {
+            let both = from.load(Acquire);
+            pair[0] = both as u32;
+            if let Some(high) = pair.get_mut(1) {
+                *high = (both >> 32) as u32;
+            }
+        }
+        words
+    }
+
+    /// The slot holds no view from now on, at `generation`. The turn its head is at.
+    fn clear(&self, generation: u32) -> u64 {
+        let turn = self.0[0].load(Acquire) & !(Self::TURN - 1);
+        self.0[0].store(turn | u64::from(generation), Release);
+        turn
+    }
+
+    /// Gives the slot `view` at `generation`: the view's words under a head that holds nothing (whatever the
+    /// slot held), then the head that names them.
+    fn hold(&self, generation: u32, view: &View) {
+        let turn = self.clear(generation);
+        let (kind, marked): (u64, bool) = match view {
+            View::Constant(address, size) => {
+                self.0[1].store(*address, Release);
+                self.0[2].store(u64::from(*size), Release);
+                (1, false)
+            }
+            View::Shader(resource, desc) => {
+                self.0[1].store(*resource as u64, Release);
+                if let Some(desc) = desc {
+                    self.put(2, desc);
+                }
+                (2, desc.is_some())
+            }
+            View::Unordered(resource, counter, desc) => {
+                self.0[1].store(*resource as u64, Release);
+                self.0[2].store(*counter as u64, Release);
+                if let Some(desc) = desc {
+                    self.put(3, desc);
+                }
+                (3, desc.is_some())
+            }
+            View::Sampler(desc) => {
+                self.put(1, desc);
+                (4, false)
+            }
+            View::ConsoleSampler(desc) => {
+                self.put(1, desc);
+                (5, false)
+            }
+            View::Placed(unordered, resource, desc) => {
+                self.put(1, resource);
+                self.put(8, desc);
+                (6, *unordered)
+            }
+        };
+        let mut head = turn.wrapping_add(Self::TURN) | kind << Self::HELD | u64::from(generation);
+        if marked {
+            head |= Self::MARKED;
+        }
+        if view.r9_placed() {
+            head |= Self::R9;
+        }
+        self.0[0].store(head, Release);
+    }
+
+    /// The view the slot's words hold, as the head `head` names it; `None` if that names none.
+    fn held(&self, head: u64) -> Option<View> {
+        let marked = head & Self::MARKED != 0;
+        Some(match head >> Self::HELD & 7 {
+            1 => View::Constant(self.0[1].load(Acquire), self.0[2].load(Acquire) as u32),
+            2 => View::Shader(self.0[1].load(Acquire) as usize, marked.then(|| self.get(2))),
+            3 => View::Unordered(
+                self.0[1].load(Acquire) as usize,
+                self.0[2].load(Acquire) as usize,
+                marked.then(|| self.get(3)),
+            ),
+            4 => View::Sampler(self.get(1)),
+            5 => View::ConsoleSampler(self.get(1)),
+            6 => View::Placed(marked, self.get(1), self.get(8)),
+            _ => return None,
+        })
+    }
+
+    /// The view the slot holds at `generation`; with `r9`, only a shader view of a placed R9G9B9E5 texture, which
+    /// the head says before a word is read. `Some(None)`: it holds no such view at that generation (another
+    /// generation's, or none: a freed entry names nothing until it is used again). `None`: the slot changed under
+    /// each of [`Slot::READS`] reads, and the caller asks under the lock. `between` is called between reading the
+    /// words and the second look at the head (for the tests: a writer there).
+    fn view(&self, generation: u32, r9: bool, mut between: impl FnMut()) -> Option<Option<View>> {
+        for _ in 0..Self::READS {
+            let head = self.0[0].load(Acquire);
+            if head as u32 != generation || (r9 && head & Self::R9 == 0) {
+                return Some(None);
+            }
+            let Some(view) = self.held(head) else {
+                return Some(None);
+            };
+            between();
+            if self.0[0].load(Acquire) == head {
+                return Some(Some(view));
+            }
+        }
+        None
+    }
+}
+
+/// [`Slot`]s by number, in pages of [`SLOT_PAGE`] that are made as their numbers come into use and kept for the
+/// run: a slot never moves and is never freed, so a reader keeps it without a lock.
+struct Slots<const PAGES: usize>([AtomicPtr<Slot>; PAGES]);
+
+impl<const PAGES: usize> Slots<PAGES> {
+    const fn new() -> Self {
+        Self([const { AtomicPtr::<Slot>::new(std::ptr::null_mut()) }; PAGES])
+    }
+
+    /// Slot `at`, if its page was made.
+    fn get(&self, at: usize) -> Option<&Slot> {
+        let page = self.0.get(at / SLOT_PAGE)?.load(Acquire);
+        if page.is_null() {
+            return None;
+        }
+        // SAFETY: a page that was stored is `SLOT_PAGE` slots, never freed or moved.
+        Some(unsafe { &*page.add(at % SLOT_PAGE) })
+    }
+
+    /// Slot `at`, its page made if it was not there; `None` past the last page.
+    fn make(&self, at: usize) -> Option<&Slot> {
+        let place = self.0.get(at / SLOT_PAGE)?;
+        let mut page = place.load(Acquire);
+        if page.is_null() {
+            let made = Box::into_raw((0..SLOT_PAGE).map(|_| Slot::new()).collect::<Box<[Slot]>>());
+            page = match place.compare_exchange(page, made.cast(), AcqRel, Acquire) {
+                Ok(_) => made.cast(),
+                // Another thread's page came first (not in the run: the writers hold a lock). That one it is.
+                Err(first) => {
+                    // SAFETY: from `Box::into_raw` just above, and stored nowhere.
+                    drop(unsafe { Box::from_raw(made) });
+                    first
+                }
+            };
+        }
+        // SAFETY: as in `get`.
+        Some(unsafe { &*page.add(at % SLOT_PAGE) })
+    }
+}
+
+/// What of a table of views a reader finds without its lock, kept by the table's writers: `S` pages of the shapes
+/// of placed views by their number, each as the view it gives at address 0 and written once; `E` pages of the
+/// table's entries by their index, each with its generation; and whether a shader view of a placed R9G9B9E5
+/// texture was ever among either. Whole cache lines of its own: what every lookup reads here (where the first
+/// pages are, that flag) is written a few times in a run, and shares no line with a neighbor written more often.
+#[repr(align(64))]
+struct Published<const S: usize, const E: usize> {
+    shapes: Slots<S>,
+    entries: Slots<E>,
+    r9: AtomicBool,
+}
+
+/// [`VIEWS`] as published ([`ViewsWrite`]): every shape it can number, and its first [`ENTRIES_PUBLISHED`] entries.
+static PUBLISHED: Published<{ SHAPES / SLOT_PAGE }, { ENTRIES_PUBLISHED / SLOT_PAGE }> = Published::new();
+
+impl<const S: usize, const E: usize> Published<S, E> {
+    const fn new() -> Self {
+        Self { shapes: Slots::new(), entries: Slots::new(), r9: AtomicBool::new(false) }
+    }
+
+    /// If `view` is a shader view of a placed R9G9B9E5 texture: there is one from now on. Said before the view
+    /// itself is published, so that whoever has its record words finds it said.
+    fn r9_made(&self, view: &View) {
+        if view.r9_placed() && !self.r9.load(Acquire) {
+            self.r9.store(true, Release);
+        }
+    }
+
+    /// Whether a shader view of a placed R9G9B9E5 texture was ever made.
+    #[cfg(any(windows, test))]
+    fn any_r9(&self) -> bool {
+        self.r9.load(Acquire)
+    }
+
+    /// Shape `number` is `shape`, for good.
+    fn shape_made(&self, number: u32, shape: &Shape) {
+        let view = placed_whole(shape, 0);
+        self.r9_made(&view);
+        // (Once: a shape never changes once it has a number.)
+        if let Some(slot) = self.shapes.make(number as usize)
+            && slot.0[0].load(Acquire) == 0
+        {
+            slot.hold(0, &view);
+        }
+    }
+
+    /// Entry `i` holds `view` at `generation` from now on.
+    fn entry_made(&self, i: u32, generation: u32, view: &View) {
+        self.r9_made(view);
+        if let Some(slot) = self.entries.make(i as usize) {
+            slot.hold(generation, view);
+        }
+    }
+
+    /// Entry `i` is free, at `generation`: the record words of the view it held name nothing from now on.
+    fn entry_freed(&self, i: u32, generation: u32) {
+        if let Some(slot) = self.entries.get(i as usize) {
+            slot.clear(generation);
+        }
+    }
+
+    /// The view of placed memory the record words name ([`placed_words`]), from its shape; with `r9`, only a
+    /// shader view of an R9G9B9E5 texture, which the head says before a word is read. (One look at the head: a
+    /// shape's slot does not change once written.)
+    fn placed(&self, i: u32, generation: u32, r9: bool) -> Option<View> {
+        let payload = payload(i, generation);
+        let slot = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let head = slot.0[0].load(Acquire);
+        if r9 && head & Slot::R9 == 0 {
+            return None;
+        }
+        let View::Placed(unordered, resource, mut desc) = slot.held(head)? else {
+            return None;
+        };
+        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        Some(View::Placed(unordered, resource, desc))
+    }
+
+    /// Entry `i`'s view if `generation` is still its own, as [`Slot::view`] answers; `None` also for an entry
+    /// past the published ones: the caller asks under the lock.
+    fn entry(&self, i: u32, generation: u32, r9: bool) -> Option<Option<View>> {
+        if i as usize >= E * SLOT_PAGE {
+            return None;
+        }
+        match self.entries.get(i as usize) {
+            Some(slot) => slot.view(generation, r9, || ()),
+            // No entry of that page was made yet.
+            None => Some(None),
+        }
+    }
+}
+
+/// Entry `i`'s view if `generation` is still its own, under the lock.
+fn entry_locked(i: u32, generation: u32) -> Option<View> {
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation).then(|| view.clone())
+}
+
+/// Entry `i`'s view if `generation` is still its own (with `r9`, only a shader view of a placed R9G9B9E5
+/// texture), from `published` ([`PUBLISHED`], or a test's smaller one), and under the lock where that leaves it.
+fn entry_at<const S: usize, const E: usize>(
+    published: &Published<S, E>,
+    i: u32,
+    generation: u32,
+    r9: bool,
+) -> Option<View> {
+    published
+        .entry(i, generation, r9)
+        .unwrap_or_else(|| entry_locked(i, generation).filter(|view| !r9 || view.r9_placed()))
 }
 
 /// Whether [`view_at`] answers from what this thread read before: table entries from [`VIEW_CACHED`] while their
@@ -1241,6 +1658,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// two changes of one count that all the list threads change, `view_at` 2.2 % of their samples on its own (profile
 /// `listdrs`, 2026-11-29). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later): the cache of table entries checked by
 /// generation and the shapes per thread (242d0c6). Off unless `LEONIDA_VIEW_CACHE=1`; by turns under A/B.
+/// (Asked only with [`list_lock_fast`] off: with it on, nothing here is read.)
 fn view_cache() -> bool {
     #[cfg(windows)]
     {
@@ -1258,8 +1676,8 @@ const VIEW_GENERATIONS_HELD: usize = 1 << 20;
 
 /// The generation of each of the first [`VIEW_GENERATIONS_HELD`] table entries ([`Views::list`]), read without the
 /// lock by [`view_cached`]. Fixed in size, so it never moves while read. Stored under the write lock wherever an
-/// entry's generation is set: [`Views::entry`] when it makes or reuses one, [`forget`] when it gives one a new
-/// generation. Kept whether the cache is on or not, so that [`view_cache`] can change by turns. 0: no entry.
+/// entry's generation is set ([`ViewsWrite`]): when an entry is made or reused, and when [`forget`] gives one a
+/// new generation. Kept whether the cache is on or not, so that [`view_cache`] can change by turns. 0: no entry.
 static VIEW_GENERATIONS: std::sync::LazyLock<Box<[std::sync::atomic::AtomicU32]>> =
     std::sync::LazyLock::new(|| (0..VIEW_GENERATIONS_HELD).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
 
@@ -1341,7 +1759,7 @@ fn placed_at(i: u32, generation: u32) -> Option<View> {
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let number = (payload >> PLACED_ADDRESS_BITS) as usize;
     let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
-    let (unordered, resource, rest) = match seen {
+    let shape = match seen {
         Some(shape) => shape,
         None => {
             let shape = *views_read().shapes.get(number)?;
@@ -1354,11 +1772,7 @@ fn placed_at(i: u32, generation: u32) -> Option<View> {
             shape
         }
     };
-    let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
-    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
-    Some(View::Placed(unordered, resource, desc))
+    Some(placed_whole(&shape, address))
 }
 
 /// Which of six kinds [`kept`] counts a view under: [`KIND_CONSTANT`],
@@ -1495,6 +1909,13 @@ impl View {
         }
     }
 
+    /// Whether this is a shader view of a placed R9G9B9E5 texture: of placed
+    /// memory that is no buffer (dimension 1), in format 67. A draw's table
+    /// is looked through for these (`host::table_r9g9b9e5_views`).
+    fn r9_placed(&self) -> bool {
+        matches!(self, View::Placed(false, resource, _) if resource[0] != 1 && resource[8] == 67)
+    }
+
     /// The texture object the view is of, if that texture has no host copy
     /// yet (`crate::resource::host_waits`): a slot written with such a
     /// view is left null until the texture is first used.
@@ -1617,30 +2038,23 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        view_generation_set(i, views.list[i as usize].1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+    views_write().forget(resource);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
-/// whole, or the view of entry `i` if `generation` is still its own.
+/// whole, or the view of entry `i` if `generation` is still its own. A table
+/// entry and the shape of a view of placed memory are read as published,
+/// without a lock ([`list_lock_fast`]; an entry [`PUBLISHED`] leaves to the
+/// lock, under it); with that off, under the lock or from this thread's
+/// cache as before ([`view_cache`]).
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    if list_lock_fast() {
+        match generation >> KIND_SHIFT {
+            0 => return entry_at(&PUBLISHED, i, generation, false),
+            PLACED => return PUBLISHED.placed(i, generation, false),
+            _ => {}
+        }
+    }
     let cache = view_cache();
     match generation >> KIND_SHIFT {
         0 => {
@@ -1664,6 +2078,26 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED if cache => placed_at(i, generation),
         PLACED => views_read().placed_of(i, generation),
+        _ => None,
+    }
+}
+
+/// Whether a shader view of a placed R9G9B9E5 texture was ever made, as a shape or as a table entry. While none
+/// was, no record names one, and a table need not be looked through for them (`host::table_r9g9b9e5_views`).
+/// Not taken back: a view of placed memory has nothing that releases it.
+#[cfg(windows)]
+fn any_r9_views() -> bool {
+    PUBLISHED.any_r9()
+}
+
+/// The view the record words `i` and `generation` name, if it is a shader view of a placed R9G9B9E5 texture
+/// ([`View::r9_placed`]). Read as [`view_at`] reads with [`list_lock_fast`] on, whatever the switch says (what it
+/// reads is published either way): the slot's head says whether the view is one before a word of it is read.
+#[cfg(windows)]
+fn r9_view_at(i: u32, generation: u32) -> Option<View> {
+    match generation >> KIND_SHIFT {
+        0 => entry_at(&PUBLISHED, i, generation, true),
+        PLACED => PUBLISHED.placed(i, generation, true),
         _ => None,
     }
 }
@@ -1698,11 +2132,18 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// Device method.
+///
+/// With no description it writes a null view (`Constant(0, 0)`, which a draw's table makes a
+/// null view), as D3D12's `CreateConstantBufferView` does; before, the slot was left as it was
+/// and a draw read stale constants through the view written there earlier. (makmatvey's fix,
+/// Marvisak/VIctory#2449, by way of trustno1-coder/VIctory-NVIDIA 8d2d77c4 and
+/// voidopcode/vilocity 12cf6fb; GPL-3.0.)
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let view = match words(desc) {
+        Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
+        None => View::Constant(0, 0),
+    };
+    record(handle, view);
 }
 
 /// Device method.
@@ -2256,6 +2697,19 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// A constant buffer view made with no description is a null view over the slot, as in
+    /// D3D12: the view there before is not read again (VIctory-NVIDIA 8d2d77c4).
+    #[test]
+    fn a_null_constant_view_replaces_the_view_there_before() {
+        let null = std::ptr::null();
+        let slots = [0u64; 2 * 4];
+        let at = slots.as_ptr() as u64;
+        create_cbv(null, &[0x1000, 1, 256, 0], at);
+        assert_eq!(view(at), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(null, std::ptr::null(), at);
+        assert_eq!(view(at), Some(View::Constant(0, 0)));
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
@@ -2516,6 +2970,649 @@ mod tests {
                 assert_eq!(placed_at(i, generation), locked, "from the shape this thread kept");
             }
         }
+    }
+
+    /// A table of a test's own, with nothing in it.
+    fn no_views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: Default::default(),
+        }
+    }
+
+    /// A shader view of a placed 2D texture in `format` (67: R9G9B9E5) at `address`.
+    fn placed_view(format: u32, address: u64) -> View {
+        let texture = [3, 0, 0, 0, 8, 0, 8, 0x1_0001, format, 1, 0, 0, 0, 0];
+        let desc = [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+        View::Placed(false, texture, desc)
+    }
+
+    /// The record words that name `view`, a view of placed memory, by its shape in the real table (whatever
+    /// `LEONIDA_VIEW_INLINE` says).
+    fn shape_words(view: &View) -> [u32; 2] {
+        let View::Placed(unordered, resource, desc) = view else { unreachable!() };
+        let (shape, address) = shape_of(*unordered, resource, desc);
+        placed_words(views_write().shape(shape).expect("room for a shape"), address)
+    }
+
+    /// A view with `n` in every word, of a kind that changes with every other `n`: words of two of them are the
+    /// view of no `n`.
+    fn patterned(n: u32) -> View {
+        fn words<const N: usize>(n: u32) -> [u32; N] {
+            std::array::from_fn(|k| n.wrapping_mul(0x9e37_79b9) ^ (k as u32) << 24)
+        }
+        let [a, b, c] = words(n);
+        let wide = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+        match n / 2 % 8 {
+            0 => View::Constant(wide(a, b), c),
+            1 => View::Shader(wide(a, b) as usize, None),
+            2 => View::Shader(wide(a, b) as usize, Some(words(n))),
+            3 => View::Unordered(wide(a, b) as usize, wide(b, c) as usize, None),
+            4 => View::Unordered(wide(a, b) as usize, wide(b, c) as usize, Some(words(n))),
+            5 => View::Sampler(words(n)),
+            6 => View::ConsoleSampler(words(n)),
+            _ => View::Placed(n.is_multiple_of(4), words(n), words(n)),
+        }
+    }
+
+    /// Says so when it goes, also when its thread panics: the threads that wait to be told then end, and the
+    /// test fails where a check failed instead of waiting for them.
+    struct Ended<'a>(&'a AtomicBool);
+
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Release);
+        }
+    }
+
+    /// A slot gives back each kind of view as it was given it, whatever it held before (a small view leaves the
+    /// words of a larger one behind it), and only at the generation it was given it for.
+    #[test]
+    fn a_slot_holds_every_kind_of_view_whole() {
+        let held = Slot::new();
+        assert_eq!(held.view(0, false, || ()), Some(None), "nothing yet");
+        let views = [
+            View::Placed(true, [u32::MAX; 14], [u32::MAX; 16]),
+            View::Constant(u64::MAX, u32::MAX),
+            View::Shader(usize::MAX, Some([u32::MAX; 10])),
+            View::Shader(1, None),
+            View::Unordered(usize::MAX, usize::MAX - 1, Some(std::array::from_fn(|k| k as u32))),
+            View::Unordered(2, 3, None),
+            View::ConsoleSampler(std::array::from_fn(|k| !(k as u32))),
+            View::Sampler(std::array::from_fn(|k| 0x8000_0000 | k as u32)),
+            View::Placed(false, std::array::from_fn(|k| k as u32), std::array::from_fn(|k| 100 + k as u32)),
+            View::Constant(0, 0),
+        ];
+        for (generation, view) in (1..).zip(views.into_iter().chain((0..64).map(patterned))) {
+            held.hold(generation, &view);
+            assert_eq!(held.view(generation, false, || ()), Some(Some(view)), "generation {generation}");
+            assert_eq!(held.view(generation - 1, false, || ()), Some(None), "the generation before");
+            assert_eq!(held.view(generation + 1, false, || ()), Some(None), "the generation after");
+        }
+    }
+
+    /// The record words of a freed entry name nothing: not at the generation it had, and not at its new one
+    /// until it is used again, whatever words lie in the slot meanwhile; then the new words name the new view,
+    /// and the old ones still nothing.
+    #[test]
+    fn a_freed_slot_names_nothing_until_it_is_used_again() {
+        let held = Slot::new();
+        let (old, new) = (View::Shader(0x7b30_0000, Some([7; 10])), View::Placed(false, [8; 14], [9; 16]));
+        held.hold(5, &old);
+        held.clear(6);
+        assert_eq!(held.view(5, false, || ()), Some(None), "stale once freed");
+        assert_eq!(held.view(6, false, || ()), Some(None), "free");
+        // As a writer leaves it between its two heads: words of the next view, under a head that holds nothing.
+        held.put(1, &[8; 14]);
+        assert_eq!(held.view(5, false, || ()), Some(None));
+        assert_eq!(held.view(6, false, || ()), Some(None), "words without their head");
+        held.hold(6, &new);
+        assert_eq!(held.view(5, false, || ()), Some(None), "the old words find nothing");
+        assert_eq!(held.view(6, false, || ()), Some(Some(new)));
+    }
+
+    /// A writer that frees an entry and uses it again between a reader's two looks at the head: what the reader
+    /// read is not its answer (its words could be of both views), and its second read ends at the head. The
+    /// same with the generation come round to what it was, as after 2^30 - 1 uses, and a view of the same kind:
+    /// only the turn tells the two heads apart, and the answer is the new view.
+    #[test]
+    fn a_read_that_a_reuse_overtakes_is_read_again() {
+        let held = Slot::new();
+        let (old, new) = (patterned(14), patterned(15));
+        held.hold(3, &old);
+        let mut looks = 0;
+        let found = held.view(3, false, || {
+            if looks == 0 {
+                held.clear(4);
+                held.hold(4, &new);
+            }
+            looks += 1;
+        });
+        assert_eq!((found, looks), (Some(None), 1), "freed: the second read ends at the head");
+        assert_eq!(held.view(4, false, || ()), Some(Some(new)));
+
+        let (old, new) = (patterned(30), patterned(31));
+        held.clear(9);
+        held.hold(9, &old);
+        let before = held.0[0].load(Acquire);
+        let mut looks = 0;
+        let found = held.view(9, false, || {
+            if looks == 0 {
+                held.clear(9);
+                held.hold(9, &new);
+            }
+            looks += 1;
+        });
+        assert_eq!(held.0[0].load(Acquire).wrapping_sub(before), Slot::TURN, "a turn on, and nothing else");
+        assert_eq!((found, looks), (Some(Some(new)), 2));
+    }
+
+    /// A slot that changes under every read is left to the lock after [`Slot::READS`] of them.
+    #[test]
+    fn a_slot_that_changes_under_every_read_is_left_to_the_lock() {
+        let held = Slot::new();
+        held.hold(9, &patterned(0));
+        let mut looks = 0;
+        let found = held.view(9, false, || {
+            looks += 1;
+            held.clear(9);
+            held.hold(9, &patterned(looks));
+        });
+        assert_eq!((found, looks as usize), (None, Slot::READS));
+        assert_eq!(held.view(9, false, || ()), Some(Some(patterned(looks))), "whole, once it is left alone");
+    }
+
+    /// Threads that ask for a slot of one page at once get the one page; past the last page there is no slot.
+    #[test]
+    fn a_page_of_slots_is_made_once() {
+        const AT: usize = SLOT_PAGE + 5;
+        let slots = Slots::<2>::new();
+        assert!(slots.get(AT).is_none(), "no page before a slot of it is asked for");
+        let made = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+        let gate = std::sync::Barrier::new(made.len());
+        std::thread::scope(|scope| {
+            let (slots, gate) = (&slots, &gate);
+            for made in &made {
+                scope.spawn(move || {
+                    gate.wait();
+                    made.store(std::ptr::from_ref(slots.make(AT).expect("in the second page")) as usize, Release);
+                });
+            }
+        });
+        let there = std::ptr::from_ref(slots.get(AT).expect("made")) as usize;
+        assert!(made.iter().all(|made| made.load(Acquire) == there), "more pages than one");
+        assert!(slots.get(5).is_none(), "the first page was not asked for");
+        assert!(slots.make(2 * SLOT_PAGE).is_none() && slots.get(2 * SLOT_PAGE).is_none(), "past the last page");
+    }
+
+    /// [`Published::any_r9`] says no until a shader view of a placed R9G9B9E5 texture is made, as a shape or as a
+    /// table entry (one past the published entries too: it has no slot, and is said all the same). Unordered
+    /// access to such a texture and a buffer in that format are none.
+    #[test]
+    fn a_placed_r9_view_is_said_from_the_first_one_on() {
+        let shape = |view: &View| {
+            let View::Placed(unordered, resource, desc) = view else { unreachable!() };
+            shape_of(*unordered, resource, desc).0
+        };
+        let r9 = placed_view(67, 0x2_0000);
+        let View::Placed(_, texture, desc) = r9.clone() else { unreachable!() };
+        let mut buffer = texture;
+        buffer[0] = 1;
+        let others = [placed_view(28, 0x2_0000), View::Placed(true, texture, desc), View::Placed(false, buffer, desc)];
+        let published = Published::<1, 1>::new();
+        assert!(!published.any_r9());
+        for (number, view) in (0..).zip(&others) {
+            published.shape_made(number, &shape(view));
+            published.entry_made(number, 1, view);
+        }
+        published.entry_made(3, 1, &View::Shader(0x7b40_0000, None));
+        assert!(!published.any_r9(), "none of these is one");
+        published.shape_made(3, &shape(&r9));
+        assert!(published.any_r9(), "a shape of one");
+
+        let published = Published::<1, 1>::new();
+        published.entry_made(3, 1, &r9);
+        assert!(published.any_r9(), "a table entry");
+
+        let published = Published::<1, 1>::new();
+        published.entry_made(SLOT_PAGE as u32, 1, &r9);
+        assert!(published.any_r9(), "an entry past the published ones");
+        assert_eq!(published.entry(SLOT_PAGE as u32, 1, true), None, "which the lock answers for");
+    }
+
+    /// The record words of a released resource's view stay stale when a view of placed memory, which nothing
+    /// releases, is the next in their entry; the reader of R9G9B9E5 views finds that view by its own words alone.
+    #[test]
+    fn old_words_stay_stale_when_a_placed_view_takes_their_entry() {
+        let published = Published::<1, 1>::new();
+        let owned = View::Shader(0x7b50_0000, Some([3; 10]));
+        let (r9, plain) = (placed_view(67, 0x3_0000), placed_view(28, 0x3_0000));
+        assert_eq!(published.entry(40, 1, false), Some(None), "no page yet");
+        published.entry_made(40, 1, &owned);
+        assert_eq!(published.entry(40, 1, false), Some(Some(owned)));
+        assert_eq!(published.entry(40, 1, true), Some(None), "no placed view");
+        assert_eq!(published.entry(41, 1, false), Some(None), "no entry there yet");
+        published.entry_freed(40, 2);
+        for only_r9 in [false, true] {
+            assert_eq!(published.entry(40, 1, only_r9), Some(None), "stale once freed");
+            assert_eq!(published.entry(40, 2, only_r9), Some(None), "free");
+        }
+        published.entry_made(40, 2, &r9);
+        published.entry_made(41, 1, &plain);
+        for only_r9 in [false, true] {
+            assert_eq!(published.entry(40, 1, only_r9), Some(None), "the old words");
+            assert_eq!(published.entry(40, 2, only_r9), Some(Some(r9.clone())));
+            assert_eq!(published.entry(40, 3, only_r9), Some(None), "a generation it never had");
+        }
+        assert_eq!(published.entry(41, 1, false), Some(Some(plain)));
+        assert_eq!(published.entry(41, 1, true), Some(None), "no R9G9B9E5 texture");
+    }
+
+    /// A published shape names the view the table names under its lock, at any address; the reader of R9G9B9E5
+    /// views only by the shape of one. A number no shape has names nothing.
+    #[test]
+    fn published_shapes_name_the_views_the_table_names() {
+        let mut views = no_views();
+        let published = Published::<1, 1>::new();
+        let View::Placed(_, texture, desc) = placed_view(67, 0) else { unreachable!() };
+        let cases = [
+            (placed_view(28, 0xd_4940_0000), false),
+            (placed_view(67, 0xff_ffff_ffff), true),
+            (placed_view(67, 0), true),
+            (View::Placed(true, texture, desc), false),
+        ];
+        for (view, is_r9) in &cases {
+            let View::Placed(unordered, resource, desc) = view else { unreachable!() };
+            let (shape, address) = shape_of(*unordered, resource, desc);
+            let number = views.shape(shape, |number, made| published.shape_made(number, made));
+            let [i, generation] = placed_words(number.expect("room for a shape"), address);
+            assert_eq!(views.placed_of(i, generation).as_ref(), Some(view), "the table's own answer");
+            assert_eq!(published.placed(i, generation, false).as_ref(), Some(view));
+            assert_eq!(published.placed(i, generation, true).as_ref(), is_r9.then_some(view));
+        }
+        assert_eq!(views.shapes.len(), 3, "one shape for the two addresses");
+        let [i, generation] = placed_words(3, 0x1000);
+        assert_eq!(views.placed_of(i, generation), None);
+        assert_eq!(published.placed(i, generation, false), None, "a shape not made yet");
+        let [i, generation] = placed_words(SLOT_PAGE as u32, 0x1000);
+        assert_eq!(published.placed(i, generation, false), None, "a page not made yet");
+    }
+
+    /// A table tells what it makes and frees, once each, with the generation its readers must ask at: an entry
+    /// freed through either resource of its view, and used again for a view of placed memory, which no resource
+    /// owns and no release frees. (A table of a test's own tells only whom the test names.)
+    #[test]
+    fn a_table_tells_what_it_makes_and_frees() {
+        let mut views = no_views();
+        let published = Published::<1, 1>::new();
+        let told = std::cell::Cell::new((0, 0));
+        let entry = |views: &mut Views, view: View| {
+            views.entry(view, |i, generation, made| {
+                told.set((told.get().0 + 1, told.get().1));
+                published.entry_made(i, generation, made);
+            })
+        };
+        let forget = |views: &mut Views, resource: usize| {
+            views.forget(resource, |i, generation| {
+                told.set((told.get().0, told.get().1 + 1));
+                published.entry_freed(i, generation);
+            });
+        };
+        let (resource, counter) = (0x7b60_0000, 0x7b60_0100);
+        let owned = View::Unordered(resource, counter, None);
+        assert_eq!(entry(&mut views, owned.clone()), [0, 1]);
+        assert_eq!(entry(&mut views, owned.clone()), [0, 1], "the same view again");
+        assert_eq!(told.get(), (1, 0), "made once");
+        assert_eq!(published.entry(0, 1, false), Some(Some(owned.clone())));
+        forget(&mut views, counter);
+        assert_eq!(told.get(), (1, 1));
+        assert_eq!(published.entry(0, 1, false), Some(None), "stale");
+        let placed = placed_view(67, 0x100_0000_0000);
+        assert_eq!(entry(&mut views, placed.clone()), [0, 2], "the freed entry, at the generation `forget` gave it");
+        // The first view's other resource still notes the entry, another view's by now.
+        forget(&mut views, resource);
+        assert_eq!(told.get(), (2, 1), "the placed view is not freed");
+        assert_eq!(published.entry(0, 1, true), Some(None), "the old words");
+        assert_eq!(published.entry(0, 2, true), Some(Some(placed)));
+        assert_eq!(entry(&mut views, owned), [1, 1], "a new entry");
+        assert_eq!(told.get(), (3, 1));
+    }
+
+    /// An entry past the published ones is read under the lock, by the reader of R9G9B9E5 views too. (Published
+    /// here with one page, in place of [`PUBLISHED`]'s 2^20 entries.)
+    #[test]
+    fn entries_past_the_published_ones_are_read_under_the_lock() {
+        // Resources no other test names.
+        const BASE: usize = 0x7b70_0000_0000;
+        let small = Published::<1, 1>::new();
+        // Views until one's entry is past the page (other tests free entries and use them meanwhile).
+        let mut made = 0;
+        let (i, generation, view) = loop {
+            assert!(made < 1 << 16, "no entry past the first page");
+            let view = View::Shader(BASE + made, None);
+            made += 1;
+            let [i, generation] = views_write().entry(view.clone());
+            if i as usize >= SLOT_PAGE {
+                break (i, generation, view);
+            }
+        };
+        assert_eq!(small.entry(i, generation, false), None, "not for it to say");
+        assert_eq!(entry_at(&small, i, generation, false), Some(view.clone()));
+        assert_eq!(entry_at(&small, i, generation, true), None, "no placed view");
+        assert_eq!(entry_at(&PUBLISHED, i, generation, false), Some(view));
+        // A placed R9G9B9E5 view in such an entry (nothing frees one: the first that comes past the page).
+        let (j, placed_generation, r9) = (0..64u64)
+            .find_map(|n| {
+                let r9 = placed_view(67, 0x7b71_0000 + n * 0x1_0000);
+                let [j, generation] = views_write().entry(r9.clone());
+                (j as usize >= SLOT_PAGE).then_some((j, generation, r9))
+            })
+            .expect("an entry past the first page");
+        assert_eq!(entry_at(&small, j, placed_generation, true), Some(r9));
+        assert_eq!(entry_at(&small, j, placed_generation ^ 1, true), None, "another generation");
+        for released in BASE..BASE + made {
+            forget(released);
+        }
+        assert_eq!(entry_at(&small, i, generation, false), None, "released");
+        assert_eq!(entry_at(&PUBLISHED, i, generation, false), None);
+    }
+
+    /// Either way the switch is, record words name the same view: of every kind as a table entry, a constant
+    /// buffer view and a view of placed memory held whole; and nothing once the view's resource is released.
+    #[test]
+    fn both_sides_of_the_switch_name_the_same_views() {
+        let resource = 0x7b20_0000_0000usize;
+        let views = [
+            View::Constant(0x1234_5678_9abc, 0x300),
+            View::Shader(resource, None),
+            View::Shader(resource, Some(std::array::from_fn(|k| 0x7b21_0000 + k as u32))),
+            View::Unordered(resource + 1, 0, None),
+            View::Unordered(resource + 2, resource + 3, Some([0x7b22_0000; 10])),
+            View::Sampler(std::array::from_fn(|k| 0x7b23_0000 + k as u32)),
+            View::ConsoleSampler(std::array::from_fn(|k| 0x7b24_0000 + k as u32)),
+            placed_view(28, 0x7b25_0000),
+            placed_view(67, 0x7b25_0000),
+        ];
+        let mut named: Vec<([u32; 2], View)> =
+            views.iter().map(|view| (views_write().entry(view.clone()), view.clone())).collect();
+        named.push((constant_words(0x1234_5678_9abc, 0x300).expect("fits"), views[0].clone()));
+        named.push((shape_words(&views[8]), views[8].clone()));
+        let both = |[i, generation]: [u32; 2]| {
+            let [fast, locked] = [true, false].map(|fast| {
+                LIST_LOCK_FAST_TEST.set(Some(fast));
+                view_at(i, generation)
+            });
+            LIST_LOCK_FAST_TEST.set(None);
+            assert_eq!(fast, locked, "{i} {generation:#x}");
+            fast
+        };
+        for (words, view) in &named {
+            assert_eq!(both(*words).as_ref(), Some(view));
+        }
+        for released in resource..resource + 4 {
+            forget(released);
+        }
+        for (words, view) in &named {
+            let kept = view.resources() == [0, 0];
+            assert_eq!(both(*words).as_ref(), kept.then_some(view), "{view:?}");
+        }
+    }
+
+    /// With the table held alone a reader still reads a table entry and a view of placed memory, from what is
+    /// published: it waits for no lock.
+    #[test]
+    fn views_are_read_while_the_table_is_held_alone() {
+        let resource = 0x7ba0_0000_0000usize;
+        let owned = View::Shader(resource, Some([0x7ba0; 10]));
+        let placed = placed_view(67, 0x7ba1_0000);
+        let [i, generation] = views_write().entry(owned.clone());
+        let [j, kind] = shape_words(&placed);
+        let (answer, answered) = std::sync::mpsc::channel();
+        let alone = views_write();
+        let found = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                LIST_LOCK_FAST_TEST.set(Some(true));
+                #[cfg(windows)]
+                let r9 = r9_view_at(j, kind);
+                #[cfg(not(windows))]
+                let r9 = view_at(j, kind);
+                let _ = answer.send([view_at(i, generation), view_at(j, kind), r9]);
+            });
+            let found = answered.recv_timeout(std::time::Duration::from_secs(20));
+            // (Let go before the scope ends: a reader that waits for the lock after all can then end, and the
+            // test fail below.)
+            drop(alone);
+            found
+        });
+        forget(resource);
+        let found = found.expect("the reader waited for the table's lock");
+        assert_eq!(found, [Some(owned), Some(placed.clone()), Some(placed)]);
+    }
+
+    /// Six readers of one entry that a writer frees and uses again without a pause, for a view of another kind
+    /// or another view of the same: at a generation's own words a reader finds that generation's view whole, or
+    /// nothing once the writer has begun to free it; at the words of the generation before, nothing.
+    #[test]
+    fn six_readers_of_an_entry_freed_and_reused_read_whole_views() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        const READERS: usize = 6;
+        const ROUNDS: u32 = 50_000;
+        const READS: u64 = 5_000;
+        const ENTRY: u32 = 77;
+        let published = Published::<1, 1>::new();
+        // The generation whose view the entry holds (`patterned` of it), and the last the writer began to free.
+        let (current, freeing) = (AtomicU32::new(1), AtomicU32::new(0));
+        let reads = [const { AtomicU64::new(0) }; READERS];
+        let done = AtomicBool::new(false);
+        published.entry_made(ENTRY, 1, &patterned(1));
+        std::thread::scope(|scope| {
+            let (published, current, freeing, done) = (&published, &current, &freeing, &done);
+            let _ended = Ended(done);
+            let readers: Vec<_> = reads
+                .iter()
+                .map(|reads| {
+                    scope.spawn(move || {
+                        while !done.load(Acquire) {
+                            let generation = current.load(Acquire);
+                            match published.entry(ENTRY, generation, false) {
+                                Some(Some(view)) => assert_eq!(view, patterned(generation), "generation {generation}"),
+                                // Freed meanwhile: then the writer had begun to.
+                                Some(None) => assert!(freeing.load(Acquire) >= generation, "{generation} not freed"),
+                                None => panic!("a generation is given once: no read is overtaken twice"),
+                            }
+                            assert_eq!(published.entry(ENTRY, generation - 1, false), Some(None), "freed before");
+                            reads.fetch_add(1, Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            let mut generation = 1;
+            while readers.iter().all(|reader| !reader.is_finished())
+                && (generation < ROUNDS || reads.iter().any(|r| r.load(Relaxed) < READS))
+            {
+                assert!(generation < GENERATIONS - 1, "the readers did not run");
+                freeing.store(generation, Release);
+                generation += 1;
+                published.entry_freed(ENTRY, generation);
+                published.entry_made(ENTRY, generation, &patterned(generation));
+                // (As long as a read takes, so that a reader finds the view there as often as freed.)
+                assert_eq!(published.entry(ENTRY, generation, false), Some(Some(patterned(generation))));
+                current.store(generation, Release);
+            }
+        });
+    }
+
+    /// The same with the entry at one generation throughout, as when the generations have gone round: only the
+    /// turn in the head tells a view from the next. A reader finds nothing (between the writer's two heads), or
+    /// a whole view that is no older than the last it read, or leaves it to the lock.
+    #[test]
+    fn six_readers_of_an_entry_rewritten_at_one_generation_read_whole_views() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const READERS: usize = 6;
+        const ROUNDS: u32 = 50_000;
+        const READS: u64 = 2_000;
+        const ENTRY: u32 = 78;
+        // Round `n`'s view: `n` in every word.
+        let view_of = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let published = Published::<1, 1>::new();
+        let whole = [const { AtomicU64::new(0) }; READERS];
+        let done = AtomicBool::new(false);
+        published.entry_made(ENTRY, 1, &view_of(0));
+        std::thread::scope(|scope| {
+            let (published, done) = (&published, &done);
+            let _ended = Ended(done);
+            let readers: Vec<_> = whole
+                .iter()
+                .map(|whole| {
+                    scope.spawn(move || {
+                        let mut last = 0;
+                        while !done.load(Acquire) {
+                            match published.entry(ENTRY, 1, false) {
+                                Some(Some(View::Placed(false, resource, desc))) => {
+                                    let n = resource[0];
+                                    let one = resource.iter().chain(&desc).all(|&word| word == n);
+                                    assert!(one, "words of two views: {resource:x?} {desc:x?}");
+                                    assert!(n >= last, "round {n} after round {last}");
+                                    last = n;
+                                    whole.fetch_add(1, Relaxed);
+                                }
+                                Some(Some(view)) => panic!("no view the writer gave: {view:?}"),
+                                // Between the writer's two heads, or overtaken at every read.
+                                Some(None) | None => {}
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut n = 0;
+            while readers.iter().all(|reader| !reader.is_finished())
+                && (n < ROUNDS || whole.iter().any(|w| w.load(Relaxed) < READS))
+            {
+                assert!(n < u32::MAX, "the readers did not run");
+                n += 1;
+                published.entry_freed(ENTRY, 1);
+                published.entry_made(ENTRY, 1, &view_of(n));
+                // (As long as two reads take, so that a reader finds the view whole as often as not.)
+                for _ in 0..2 {
+                    assert_eq!(published.entry(ENTRY, 1, false), Some(Some(view_of(n))));
+                }
+            }
+        });
+    }
+
+    /// Six readers of the views of resources that a writer makes and releases one after another, mostly in the
+    /// one entry, each reader with the switch by turns: a view's record words name that view, or nothing once
+    /// its release has begun, and never the view made in its entry after it; the words of the view before name
+    /// nothing. The same of what is published, read directly.
+    #[test]
+    fn six_readers_of_views_released_under_them_never_read_another_view() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const READERS: usize = 6;
+        const ROUNDS: u64 = 3_000;
+        const READS: u64 = 1_000;
+        // Resources no other test names: round `n`'s, and after it the counter of its view.
+        const BASE: usize = 0x7b90_0000_0000;
+        let view_of = |n: u64| {
+            let resource = BASE + 2 * n as usize;
+            let desc = Some(std::array::from_fn(|k| (n as u32).wrapping_mul(0x9e37_79b9) ^ k as u32));
+            if n.is_multiple_of(3) {
+                View::Unordered(resource, resource + 1, desc)
+            } else {
+                View::Shader(resource, desc)
+            }
+        };
+        // The round under way, the record words of its view and those of the round before's: read and written
+        // whole (under this lock of the test's own; the table's is not held across a lookup).
+        let mut words = words_for(view_of(0));
+        let shared = std::sync::Mutex::new((0u64, words, [0u32; 2]));
+        // The rounds below this were released, or are being.
+        let released = AtomicU64::new(0);
+        let reads = [const { AtomicU64::new(0) }; READERS];
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (shared, released, done) = (&shared, &released, &done);
+            let _ended = Ended(done);
+            let readers: Vec<_> = reads
+                .iter()
+                .map(|reads| {
+                    scope.spawn(move || {
+                        let mut fast = false;
+                        while !done.load(Acquire) {
+                            let (n, [i, generation], before) = *shared.lock().unwrap();
+                            // By turns, as under A/B.
+                            fast = !fast;
+                            LIST_LOCK_FAST_TEST.set(Some(fast));
+                            match view_at(i, generation) {
+                                Some(view) => assert_eq!(view, view_of(n), "round {n}"),
+                                None => assert!(released.load(Acquire) > n, "round {n} was not released"),
+                            }
+                            match PUBLISHED.entry(i, generation, false).expect("freed once: overtaken once at most") {
+                                Some(view) => assert_eq!(view, view_of(n), "round {n}, as published"),
+                                None => assert!(released.load(Acquire) > n, "round {n} was not released"),
+                            }
+                            if n > 0 {
+                                assert_eq!(view_at(before[0], before[1]), None, "round {} was released", n - 1);
+                                assert_eq!(PUBLISHED.entry(before[0], before[1], false), Some(None));
+                            }
+                            reads.fetch_add(1, Relaxed);
+                        }
+                    })
+                })
+                .collect();
+            let mut n = 0;
+            loop {
+                // (As long as some reads take, so that a reader finds the view there as often as released.)
+                for _ in 0..4 {
+                    assert_eq!(view_at(words[0], words[1]), Some(view_of(n)));
+                }
+                released.store(n + 1, Release);
+                forget(BASE + 2 * n as usize);
+                forget(BASE + 2 * n as usize + 1);
+                assert_eq!(view_at(words[0], words[1]), None, "stale at once");
+                let enough = n + 1 >= ROUNDS && reads.iter().all(|r| r.load(Relaxed) >= READS);
+                if enough || readers.iter().any(|reader| reader.is_finished()) {
+                    break;
+                }
+                assert!(n < 1 << 28, "the readers did not run");
+                n += 1;
+                let before = words;
+                words = words_for(view_of(n));
+                *shared.lock().unwrap() = (n, words, before);
+            }
+        });
+    }
+
+    /// [`r9_view_at`] finds a shader view of a placed R9G9B9E5 texture by either kind of record words, and no
+    /// other view; not by the words of a released resource's view either, whose entry such a view has taken.
+    /// With one made, [`any_r9_views`] says so.
+    #[cfg(windows)]
+    #[test]
+    fn placed_r9_views_are_found_by_their_record_words() {
+        let (r9, plain) = (placed_view(67, 0x7b80_0000), placed_view(28, 0x7b80_0000));
+        let owner = 0x7b81_0000_0000usize;
+        let owned = words_for(View::Shader(owner, None));
+        forget(owner);
+        // (With the table to itself, the entry made next is the one just freed.)
+        let entry = views_write().entry(r9.clone());
+        // (Each on its own: the table is held alone until the statement that took it ends.)
+        let plain_entry = views_write().entry(plain.clone());
+        let cases = [
+            (entry, Some(&r9)),
+            (shape_words(&r9), Some(&r9)),
+            (plain_entry, None),
+            (shape_words(&plain), None),
+            (owned, None),
+            (constant_words(0x7b82_0000, 256).expect("fits"), None),
+        ];
+        assert!(any_r9_views());
+        for ([i, generation], view) in cases {
+            assert_eq!(r9_view_at(i, generation).as_ref(), view, "{i} {generation:#x}");
+        }
+        assert_eq!(r9_view_at(entry[0], entry[1] ^ 1), None, "another generation of its entry");
     }
 
     /// The title places its shader-visible heap in its own memory

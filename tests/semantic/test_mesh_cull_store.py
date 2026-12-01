@@ -73,7 +73,8 @@ class MeshCullStoreTests(unittest.TestCase):
                 spv, got_flow = _translate_ms_tri(emulate)
                 self.assertEqual(got_flow, flow)
                 self.assertIn("OpMemberDecorate %ms_cull_blk 0 BuiltIn CullPrimitiveEXT", spv)
-                self.assertEqual(sorted(_cull_stores(spv)), ["%false", "%true"])
+                # %ms_cull1 (%true), %ms_cull0 (%false), and defensive %ms_pnull (%true) all store constants.
+                self.assertEqual(sorted(_cull_stores(spv)), ["%false", "%true", "%true"])
                 self.assertIn("OpBranchConditional %mnull %ms_cull1 %ms_cull0", spv)
 
     @unittest.skipUnless(shutil.which("spirv-as") and shutil.which("spirv-val"), "needs spirv-as and spirv-val")

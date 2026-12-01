@@ -21,7 +21,7 @@ ROW = re.compile(r"^\s*\{(\d+), VK_FORMAT_(\w+), channels_(\w+)\},\s*// GFX10_FO
 ANY_ROW = re.compile(r"^\s*\{\d+, VK_FORMAT_")
 
 # Depth-stencil formats, which Mesa's table maps by hand (src/amd/common/gfx10_format_table.py, HARDCODED).
-BY_HAND = {"D24_UNORM_S8_UINT": "8_24_UNORM", "D32_SFLOAT_S8_UINT": "X24_8_32_FLOAT"}
+BY_HAND = {"D16_UNORM_S8_UINT": "16_UNORM", "D24_UNORM_S8_UINT": "8_24_UNORM", "D32_SFLOAT_S8_UINT": "X24_8_32_FLOAT"}
 
 
 def table():

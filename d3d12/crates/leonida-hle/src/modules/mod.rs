@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bink;
 // Leonida: the title's clock at the trainer menu's rate.
 #[cfg(windows)]
 pub mod clock;

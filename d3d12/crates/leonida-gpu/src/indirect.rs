@@ -40,6 +40,7 @@ use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
+pub(crate) mod amplify;
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
@@ -142,19 +143,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        // Mesh dispatches: the console reads X alone and runs Y and Z as 1,
+        // whatever the record holds there. The terrain's tessellation writes
+        // (X, 0, 0), and D3D12 drops a dispatch with a 0 in it: the near
+        // ground was missing from the G-buffer, black with white specks
+        // (VIctory-NVIDIA 216bca9, invismann, through vilocity 41bccf0;
+        // GPL-3.0-or-later). A record over the most a dispatch runs is a
+        // slot the title has not filled (the title leaves all ones there):
+        // empty, and not counted below either. (65,535 groups of meshlets
+        // read through the garbage beside it read past every buffer.)
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            groups = uint3(x, 1u, 1u);
+            cost = x * 128u;
         }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -614,6 +617,7 @@ fn validate_layout(
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
 /// available.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -707,6 +711,7 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
@@ -916,6 +921,12 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// A wait for every earlier shader write (a UAV barrier on no resource): what a clamp pass begins
+/// with, recorded alone ahead of an execution the amplification stage launches ([`amplify`]).
+pub(crate) fn full_wait() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier()
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -2604,10 +2615,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// preserving `StartIndexLocation`, `BaseVertexLocation`,
     /// `StartInstanceLocation`, and custom stride padding, and leaving
     /// `src_args` untouched.
-    /// A window of mesh records clamped ahead: the filled ones come out as
-    /// they are and are charged, the slots of all ones come out empty and
-    /// charge nothing; clamped as single records the same slots are clamped
-    /// to the most and spend the budget.
+    /// A window of mesh records clamped ahead: the filled ones come out with
+    /// their X and Y, Z of 1 (the console reads X alone: the terrain's
+    /// records are (X, 0, 0), which D3D12 would drop) and are charged, the
+    /// slots of all ones come out empty and charge nothing; clamped as single
+    /// records the same slots are clamped to the most and spend the budget.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -2616,11 +2628,13 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [5u32, 0, 519];
+        // (X, Y, Z) as the title writes them.
+        let written = [[5u32, 1, 1], [0, 1, 1], [519, 0, 0]];
+        let filled = written.map(|[x, ..]| x);
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
-        for (i, groups) in filled.into_iter().enumerate() {
-            let words = [groups, 1, 1, 0xAB00 + i as u32];
+        for (i, [x, y, z]) in written.into_iter().enumerate() {
+            let words = [x, y, z, 0xAB00 + i as u32];
             for (w, word) in words.into_iter().enumerate() {
                 let at = i * STRIDE as usize + w * 4;
                 src[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -2668,7 +2682,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
@@ -3612,7 +3626,7 @@ void main(uint3 g : SV_GroupID) {
             }
         }
         // a program that is not packed gets the record as it was
-        let (_src, src_ptr, src_gpu) = warp.shared_buffer(256);
+        let (_src, src_ptr, _src_gpu) = warp.shared_buffer(256);
         let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
         let dst = warp.default_uav(64 << 10);
         let (back, back_ptr, _) = warp.shared_buffer(256);
@@ -3735,6 +3749,12 @@ void main(uint3 g : SV_GroupID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            // A mesh record runs its X with Y and Z of 1, whatever it holds there: the console reads X
+            // alone, and the terrain's records are (X, 0, 0), which D3D12 would drop.
+            let x = records[i].1[0];
+            if *kind == 10 && x <= 65_535 {
+                assert_eq!(seen[1].0[..3], [x, 1, 1], "mesh record {i}: {:?}", records[i].1);
+            }
         }
     }
 
@@ -4119,7 +4139,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -4427,7 +4446,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

@@ -42,6 +42,10 @@ struct PresentPlanes;
 namespace leonida::label { struct Write; }
 namespace rt::d3d12 {
 bool record_gpu_label(ID3D12GraphicsCommandList* list, const leonida::label::Write& write);
+bool record_copy_memory(ID3D12GraphicsCommandList* list, std::uint64_t dst, std::uint64_t src, std::uint64_t size);
+bool record_sample_mask(ID3D12GraphicsCommandList* list, std::uint64_t mask);
+bool record_pipeline_sync(ID3D12GraphicsCommandList* list);
+std::uint8_t current_sample_mask(ID3D12GraphicsCommandList* list);
 
 // How a queue answers GetClockCalibration. With `calibrated` (vkGetCalibratedTimestampsKHR or its EXT alias, on a
 // device whose time domains include DEVICE and QUERY_PERFORMANCE_COUNTER) both clocks are read in one call. Without
@@ -103,6 +107,13 @@ struct VulkanDeviceInfo {
     std::uint32_t copy_family = UINT32_MAX;
     std::vector<VkQueue> compute_queues;
     std::vector<VkQueue> copy_queues;
+    // A queue of its own on which the GPU address arena binds and unbinds its memory blocks (src/arena_backing.h),
+    // so a bind never waits behind the title's work. Null: the arena is one allocation, as without sparse binding.
+    VkQueue arena_bind_queue = VK_NULL_HANDLE;
+    // VkPhysicalDeviceLimits::sparseAddressSpaceSize and VkPhysicalDeviceSparseProperties::residencyNonResidentStrict:
+    // a sparse arena must fit the first, and needs the second (an unbound block reads as zero).
+    VkDeviceSize sparse_address_space = 0;
+    bool residency_non_resident_strict = false;
     bool pipeline_creation_feedback = false;
     // Vulkan 1.3 pipelineCreationCacheControl, enabled: FAIL_ON_PIPELINE_COMPILE_REQUIRED asks a cache without a compile.
     // Implies core VkPipelineCreationFeedback, which then needs no extension.
@@ -114,6 +125,7 @@ struct VulkanDeviceInfo {
     bool device_markers = false;  // VK_AMD_buffer_marker enabled for LEONIDA_DEVICE_MARKERS=1
     bool separate_depth_stencil_layouts = true;
     bool depth_range_unrestricted = false;  // VK_EXT_depth_range_unrestricted enabled on this device.
+    bool store_op_none = true;              // VK_ATTACHMENT_STORE_OP_NONE supported (1.3 core or load_store_op_none).
     std::uint32_t max_push_constants_size = 0;
     bool push_constants_need_fallback = false;
     // Top location for relocated f16 halves (0: read from device limits; non-zero: override for testing low-limit devices).
@@ -136,6 +148,10 @@ struct VulkanDeviceInfo {
     bool sampler_anisotropy = false;
     bool sampler_mirror_clamp_to_edge = false;
     bool sampler_filter_minmax = false;
+    // VkPhysicalDeviceSamplerFilterMinmaxProperties::filterMinmaxImageComponentMapping. Without it a minimum/maximum
+    // reduction defines only the R component of a sample, and only through an identity-swizzled view (Vulkan
+    // specification, Texel Filtering); G, B and A are undefined (D3D-994: Polaris on the AMD Windows driver).
+    bool sampler_filter_minmax_component_mapping = false;
     // VK_KHR_calibrated_timestamps or VK_EXT_calibrated_timestamps is enabled on `device` (QueueClock).
     bool calibrated_timestamps = false;
     // VK_EXT_conditional_rendering (with its conditionalRendering feature) is enabled: SetPredication works, and
@@ -189,6 +205,10 @@ struct VulkanDeviceInfo {
     // descriptors, so stores and atomics through a null UAV are dropped (src/vulkan_bindless.h). Without it they are
     // 1x1 images of their own, apart from the sampled fallbacks the null SRVs read.
     bool null_descriptor = false;
+    // VK_EXT_shader_image_atomic_int64 with shaderImageInt64Atomics is enabled on `device`, and VK_FORMAT_R64_UINT
+    // supports optimal-tiling STORAGE_IMAGE_BIT | STORAGE_IMAGE_ATOMIC_BIT: set 0 includes binding 29 (2D r64ui
+    // storage images) and 2D R32G32_* UAVs receive an R64_UINT storage view for 64-bit image atomics.
+    bool shader_image_int64_atomics = false;
     // VK_KHR_vertex_attribute_divisor or VK_EXT_vertex_attribute_divisor with vertexAttributeInstanceRateDivisor.
     bool vertex_attribute_divisor = false;
     // Pixel-shader extensions translated shaders can declare, each enabled with its feature where the GPU has it:
@@ -209,6 +229,9 @@ struct VulkanDeviceInfo {
     // arena and have console VAs (docs section 3.3), and GetGPUVirtualAddress returns those addresses; ray tracing
     // needs it too. Without it, GetGPUVirtualAddress returns 0 and pipelines cannot be created.
     bool buffer_device_address = false;
+    // bufferDeviceAddressCaptureReplay is enabled: a buffer can be made at a device address of the runtime's choosing
+    // (the page mirror's chunks at heap_base + a title address, src/title_mirror.h).
+    bool buffer_device_address_capture_replay = false;
     // Optional VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations + VK_KHR_ray_query are enabled:
     // GetRaytracingAccelerationStructurePrebuildInfo and BuildRaytracingAccelerationStructure (BLAS + TLAS) work.
     bool ray_tracing = false;
@@ -249,6 +272,10 @@ struct VulkanDeviceInfo {
     // writes the layer or viewport declares ShaderLayer / ShaderViewportIndex (the index's `features`).
     bool shader_output_layer = false;
     bool shader_output_viewport_index = false;
+    // Vulkan 1.2 vulkanMemoryModel / vulkanMemoryModelDeviceScope enabled on `device`: coherent (glc/dlc) translated
+    // shaders declare OpCapability VulkanMemoryModel and VulkanMemoryModelDeviceScope.
+    bool vulkan_memory_model = false;
+    bool vulkan_memory_model_device_scope = false;
     // The translator's output folder for pipeline creation. An empty value uses LEONIDA_SHADERS or the packaged path.
     std::string shader_dir;
     // VK_EXT_custom_border_color (with customBorderColors and customBorderColorWithoutFormat) is enabled on
@@ -310,6 +337,31 @@ HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIP
 // thread if it has). Released or device lost, `fn` still runs once: it must not use the fence then. False for a fence
 // of another kind. For the console fence's slot-12 mirror (d3d12_xs_device.cpp).
 bool fence_callback_at(ID3D12Fence* fence, std::uint64_t value, std::function<void()> fn);
+
+// Whether a Signal of at least `value` has reached the GPU for `fence` (or the CPU set it): false while the layer
+// holds that Signal behind a wait it has not seen satisfied (src/queue_holds.h). True for a fence of another kind. For
+// the console list values' pump (d3d12_xs_list_values.h): work held that way is not running.
+bool fence_signal_submitted(ID3D12Fence* fence, std::uint64_t value);
+
+// Whether `queue` is genuinely blocked behind an unsatisfied fence wait in the layer (as opposed to merely having
+// unsubmitted work queued in its async worker inbox). False for a queue of another kind.
+bool queue_is_held(ID3D12CommandQueue* queue);
+
+// Signals `fence` to `value` from the CPU without bumping the device visibility epoch (vis_seq = 0): for GPU-to-GPU
+// relays (e.g. list_values::Pump gates met strictly by GPU writes landed via Pump::land()). Falls back to
+// fence->Signal(value) for fences of another kind.
+HRESULT fence_signal_gpu_relay(ID3D12Fence* fence, std::uint64_t value);
+
+// Retroactively redirects any queued, pending, or held wait on `(gate_fence, gate_value)` to GPU waits on
+// `replacements` in QueueHolds (never GPU-signaling `gate_fence`), releasing newly-unblocked held operations
+// immediately. False when `gate_fence` or any replacement is not a Vulkan fence on the same context, or when
+// `gate_fence` has already been signaled to at least `gate_value`.
+struct FenceRelayTarget {
+    ID3D12Fence* fence = nullptr;
+    std::uint64_t value = 0;
+};
+bool fence_relay_wait(ID3D12Fence* gate_fence, std::uint64_t gate_value,
+                      std::span<const FenceRelayTarget> replacements);
 
 // The VkImage behind a texture created by such a device, or VK_NULL_HANDLE. For tests and the swapchain.
 VkImage vulkan_image(ID3D12Resource* resource);
@@ -394,9 +446,46 @@ bool device_sparse_buffer_tiles(ID3D12Device* device);
 
 // The size in bytes of the device's GPU address arena, or 0 without one. For tests.
 std::uint64_t device_arena_size(ID3D12Device* device);
+// The GPU address arena's memory: its size (address range), device address (heap_base), the bytes of memory bound
+// behind it now (all of it for one allocation), whether it binds memory as allocations need it (sparse), whether the
+// device could (sparse_capable), and whether V# bases are read as signed offsets (a buffer below heap_base is
+// reachable). All zero without an arena. For tests.
+struct ArenaMemoryState {
+    std::uint64_t size = 0, address = 0, bound = 0;
+    bool sparse = false, sparse_capable = false, signed_offsets = false;
+};
+ArenaMemoryState device_arena_memory(ID3D12Device* device);
 // Copies `bytes` of the device's GPU address arena at console VA `va` (what shaders read there: a heap's GPU copy,
 // the null slots after it) into `out`. False without an arena or when the range is not inside it. For tests.
 bool read_arena(ID3D12Device* device, std::uint64_t va, void* out, std::size_t bytes);
+
+// The page mirror (src/title_mirror.h): whether the device made it (and why not), and what it holds. For tests.
+struct PageMirrorState {
+    bool on = false;
+    std::uint64_t heap_base = 0, pages = 0, homes = 0, chunks = 0, uploads = 0, binds = 0;
+};
+PageMirrorState page_mirror_state(ID3D12Device* device);
+// Brings the page mirror up to date as a submission does, then copies `bytes` at heap_base + `title_va` (what a shader
+// reads at a title-written address there) into `out` with the GPU, after the mirror's last bind. False when the mirror is
+// off or the address is not in one of its chunks. For tests.
+bool page_mirror_gpu_read(ID3D12Device* device, std::uint64_t title_va, void* out, std::size_t bytes);
+// The same at arena VA `va` (heap_base + va): what a shader reads there, a console heap read in place among it. False
+// when the mirror is off. For tests.
+bool arena_gpu_read(ID3D12Device* device, std::uint64_t va, void* out, std::size_t bytes);
+// Whether the layer writes the T# index word (gfx10_descriptors.h, tsharp_index_word) into the heaps shaders read, as a
+// loaded library of modules that read it turns on. Returns what it was. For tests, which load no library.
+bool set_tsharp_index_words_for_test(ID3D12Device* device, bool on);
+// Whether a draw's or copy's binding of title memory [va, va + size) would be served by the page mirror (VulkanContext's
+// mirror lookup): it must have been named before. `size` comes back cut at the chunk's end. For tests.
+bool page_mirror_buffer_at(ID3D12Device* device, std::uint64_t va, std::uint64_t& size);
+// Names [va, va + bytes) to the page mirror as a reader would (page_mirror_resolve). For tests.
+bool page_mirror_name(ID3D12Device* device, std::uint64_t va, std::uint64_t bytes);
+// Writes `bytes` (at most 64 KiB) at heap_base + `title_va` with the GPU, as a shader's store into the mirror would,
+// and waits for it. For tests.
+bool page_mirror_gpu_write(ID3D12Device* device, std::uint64_t title_va, const void* data, std::size_t bytes);
+// The copy back of what the GPU wrote into the mirror's homes over [va, va + bytes) to the title's pages, as
+// write_back_titles makes it once a submission has retired. Returns the bytes written. For tests.
+std::uint64_t page_mirror_write_back(ID3D12Device* device, std::uint64_t va, std::uint64_t bytes);
 
 // The blocks of device memory that textures share (src/image_memory.h): how many, their bytes, and the textures in
 // them. For tests.
@@ -422,7 +511,8 @@ struct BindlessStats {
 BindlessStats bindless_stats(ID3D12Device* device);
 VkDescriptorSetLayout bindless_set_layout(ID3D12Device* device);
 // The bindless index the descriptor hash table holds for the 8 key dwords of a T# (or the 4 of an S# followed by
-// 0xFFFFFFFF x4), 0 (the fallback) when it has none or `device` has no such set. For tests.
+// 0xFFFFFFFF x4), 0 (the fallback) when it has none or `device` has no such set. A T# read from one of the layer's
+// heaps is looked up without its index word (dword 6), and gives 0 unless that word names the same index. For tests.
 std::uint32_t bindless_hash_lookup(ID3D12Device* device, const std::uint32_t (&key)[8]);
 // The free indices of that set's 2D image and sampler arrays: how many more distinct 2D T#s and S#s
 // CreateShaderResourceView and CreateSampler can register before they log that the array is full. Zeros when
@@ -599,7 +689,8 @@ std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline);
 // submitted, without waiting (PipelineState::queue_build). `id` is what compute_pipeline_id or graphics_pipeline_id gave (0:
 // nothing). Compute: at SetPipelineState; graphics: at each draw, with the render-target slots it binds (bit per slot)
 // and whether it binds a depth buffer.
-void request_pipeline_build(std::uintptr_t id, std::uint32_t bound_targets, bool depth_bound);
+void request_pipeline_build(std::uintptr_t id, std::uint32_t bound_targets, bool depth_bound,
+                            bool sample_masked = false);
 // A LEONIDA_STUB_PIPELINES compute or mesh stub that `device` (a command list's attached device; null: any) created,
 // without a pipeline and so without an id above: its dispatches or mesh draws record nothing. none for every other
 // PSO, including a stub of another device and a PSO of another implementation, whose draws stay recording errors.
@@ -632,6 +723,13 @@ bool write_placed_texture_view(ID3D12Device* device, bool unordered, const std::
                                const std::uint32_t* view_words, std::uint64_t address,
                                D3D12_CPU_DESCRIPTOR_HANDLE destination);
 
+// Promotes a title-placed texture (Xbox device slot 133) written by CopyTextureRegion, CopyResource, or
+// ResolveSubresource[Region] to GPU-written so subsequent slot-70 views and refresh_title_textures() do not
+// overwrite its GPU-written pixels from CPU pages. When `partial` is true and the texture is already eligible
+// for CPU fills, pending CPU bytes are synced once before promotion so unmodified mips/texels stay intact.
+void mark_title_texture_gpu_written(IUnknown* device, leonida::ResourceId resource, std::uint64_t address,
+                                    bool partial);
+
 // The VA shaders read a descriptor table at: for one inside a console descriptor heap (Xbox slot 14) whose arena copy
 // lies elsewhere, the matching VA in that copy; any other VA unchanged.
 D3D12_GPU_VIRTUAL_ADDRESS console_descriptor_table_va(D3D12_GPU_VIRTUAL_ADDRESS va);
@@ -653,8 +751,15 @@ bool resolve_acceleration_structure_postbuild(IUnknown* device, leonida::Acceler
 bool bound_descriptor_heap_bases(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS& cbv_srv_uav,
                                  D3D12_GPU_VIRTUAL_ADDRESS& sampler);
 
-// The size of every descriptor slot (GetDescriptorHandleIncrementSize), for handle ranges.
+// Descriptor slot sizes (GetDescriptorHandleIncrementSize), for handle ranges.
+// CBV/SRV/UAV, RTV and DSV use 32-byte slots; SAMPLER uses 16-byte hardware S# slots (4 dwords), matching Xbox
+// Series shaders that index directly-indexed sampler heaps at 16-byte stride.
 inline constexpr UINT descriptor_size = 32;
+inline constexpr UINT sampler_descriptor_size = 16;
+
+inline constexpr UINT descriptor_increment(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    return type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_descriptor_size : descriptor_size;
+}
 
 // ExecuteCommandLists returns void; this is what the last call on the queue did.
 leonida::ReplayResult last_execute_result(ID3D12CommandQueue* queue);

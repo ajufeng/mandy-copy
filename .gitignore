@@ -24,6 +24,7 @@ RpfPreview/
 *.glb
 *.ogg
 *.wav
+*.navmesh-decode.json
 
 # ---- build output and caches ----
 /ucode.elf

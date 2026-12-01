@@ -203,6 +203,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn with_test_list(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: Default::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -552,8 +557,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// has had a view heap yet, or nothing of it changed), or no host list.
 #[cfg(windows)]
 pub(crate) fn ahead_of_frame() -> Option<Detached> {
+    ahead_list(crate::draw::record_passes_ahead)
+}
+
+/// [`ahead_of_frame`] for one part of the passes (`crate::draw::ahead_split`).
+#[cfg(windows)]
+pub(crate) fn ahead_of_frame_part(part: crate::draw::AheadPart) -> Option<Detached> {
+    ahead_list(|host| crate::draw::record_passes_ahead_part(host, part))
+}
+
+#[cfg(windows)]
+fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Detached> {
     let host = fresh_list()?;
-    let recorded = crate::draw::record_passes_ahead(&host);
+    let recorded = record(&host);
     // (Nothing recorded: no step, no texture, nothing kept.)
     let empty = !recorded || host.untouched();
     host.close();
@@ -868,6 +884,25 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
+/// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
+/// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
+///
+/// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
+/// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
+/// tiles with the wrong class: a dark patch with blocky edges on a wall. After KyleS98/VIctory-Neo d533ce6, taken
+/// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
+/// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
 /// Whether a wait for every earlier shader write that the title asks for is
 /// recorded into its host list (`crate::draw::State::wait_for_writes`; always,
 /// unless `LEONIDA_BARRIER_MERGE=1`).
@@ -901,7 +936,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless
@@ -1090,6 +1125,36 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+        }
+        // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
+        // and every title texture placed in it, through which later passes may read what the upscale wrote.
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if done
+                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+                && let Some((at, desc)) = crate::resource::texture_memory(output)
+            {
+                // SAFETY: the description's 56 bytes in the layout of its words.
+                let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+                let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+                let sharing: Vec<String> = crate::resource::textures_overlapping(at as u64, bytes)
+                    .into_iter()
+                    .map(|(t, a, w, h, f, written)| {
+                        format!("{t:#x} at {a:#x} {w}x{h} f{f}{}", if written { " written" } else { " filled" })
+                    })
+                    .collect();
+                tracing::info!(
+                    output = format_args!("{:#x}", output as usize),
+                    at = format_args!("{:#x}", at as usize),
+                    bytes,
+                    width = words[4],
+                    height = words[6],
+                    format = words[8],
+                    ?sharing,
+                    "the upscale's output and the title textures in its memory"
+                );
+            }
         }
         state.replay(list);
     });
@@ -2142,7 +2207,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// same for every pixel, so a draw under a mask that leaves pixels out takes its pipeline's
 /// masked twin, whose pixel shader discards them by a dword of its root constants
 /// (`leonida_shader::emit::USER_PIXEL_MASK`, `State::graphics_pipeline`); the twin is made on the
-/// first such draw, and the title's pipeline draws every pixel until it is there. Draws without a
+/// first such draw, before the draw is recorded. Draws without a
 /// pixel shader (depth only) are not masked. The first mask that leaves samples out is logged.
 ///
 /// `LEONIDA_SAMPLE_MASK=0`: ignored, as before.

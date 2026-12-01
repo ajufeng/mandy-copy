@@ -69,6 +69,19 @@ better fault diagnostics on current `main`:
 | `LEONIDA_DEVICE_FAULT=1`, `LEONIDA_DEVICE_MARKERS=1` | unset | Enables device-loss/stall reports and (on AMD / `VK_AMD_buffer_marker`) per-draw/dispatch GPU markers to pinpoint hangs. |
 | `LEONIDA_TITLE_HUD=1` or `LEONIDA_DEV_OVERLAY=1` | unset | Live frame rate, frame time, submission phases, pipeline-compile counts and VRAM/RAM usage on screen. |
 | `LEONIDA_GPU_LATENCY=1`, `LEONIDA_MEM_PROBE=30` | unset | Periodic per-queue GPU latency (every 10 s) and VRAM breakdown by consumer (every 30 s) in the runtime log. |
+| `LEONIDA_TIMELINE=<path.json>`, `LEONIDA_TIMELINE_STALL_MS=<ms>`, `LEONIDA_TIMELINE_AT=<s>` | unset / unset / `60` | Native Rust D3D12 (`d3d12/`, diagnostics build): arms on the first title present after `LEONIDA_TIMELINE_AT` seconds (`0` for immediate arming), keeps a bounded 65,536-event rolling history, and on the first consecutive title-present interval `>= LEONIDA_TIMELINE_STALL_MS` writes one fresh local Chrome trace `.json` and sibling `.txt` summary off the present path without overwriting existing files (requires a `.json` extension; omits GPU execution timestamps, stack sampling and thread-cycle snapshots; leave `LEONIDA_TIMELINE_STALL_MS` unset for timed mode). |
+
+Example for capturing a recovering hitch in the Windows D3D12 diagnostics build (keep output files local, outside the repository):
+
+```powershell
+$traceDir = Join-Path $env:LOCALAPPDATA 'Leonida\traces'
+New-Item -ItemType Directory -Force -Path $traceDir | Out-Null
+.\scripts\play-d3d12.ps1 -Game '<package>' -Log -More @{
+    LEONIDA_TIMELINE          = Join-Path $traceDir 'stall-01.json'
+    LEONIDA_TIMELINE_STALL_MS = '250'
+    LEONIDA_TIMELINE_AT       = '90'
+}
+```
 
 ## Linux, Wine, AMD RX 7900 XTX (RADV)
 
@@ -102,7 +115,7 @@ reasons behind each step: [linux_proton.md](linux_proton.md#amd-on-linux-what-go
   | `LEONIDA_RT_AS=off`, `LEONIDA_SKIP_COMPUTE=<list>` | the large ray-tracing programs, left out at play as in our longest runs ([above](#settings-every-platform-needs)) |
   | `LEONIDA_TITLE_WATCHDOG=0`, `LEONIDA_TITLE_WATCHDOG_KICK=<trap RVA>,<kick RVA>` | the title's hang watchdog ([above](#settings-every-platform-needs)) |
   | `LEONIDA_DEVICE_TYPE=6`, `LEONIDA_MAP_READBACK=1`, `LEONIDA_FRAME_PACING=1`, `LEONIDA_PRESENT_NO_TEAR=1` | taken over from the NVIDIA report below; their effect on AMD was not measured one by one |
-  | `LEONIDA_ARENA_MB=4095`, `LEONIDA_TITLE_WINDOWS_MB=4096`, `LEONIDA_GEOMETRY_MB=6144` | room for the title's buffers in the world |
+  | `LEONIDA_ARENA_MB=4095`, `LEONIDA_TITLE_WINDOWS_MB=4096`, `LEONIDA_GEOMETRY_MB=6144` | room for the title's buffers in the world (with sparse binding the arena's size is address range; memory is bound as it is used) |
   | `LEONIDA_SHADOW_ALIAS_MS=5000`, `LEONIDA_CONSOLE_FIX_US=0` | carried from earlier boot runs; their effect here was not measured one by one |
   | `LEONIDA_DEVICE_FAULT=1`, `LEONIDA_DEVICE_MARKERS=1` | device-loss/stall report plus `VK_AMD_buffer_marker` draw/dispatch attribution if the GPU hangs |
   | `LEONIDA_GPU_LATENCY=1`, `LEONIDA_MEM_PROBE=30`, `LEONIDA_TITLE_HUD=1`, `LEONIDA_DEV_OVERLAY=1` | optional live telemetry and overlays |
@@ -158,6 +171,46 @@ Reported by others: [#1608, comment 7184700506](https://github.com/ubiquitariani
   The black stretch before it is graphics pipelines of 1-2.6 MB SPIR-V compiling one at a time, 5-10 s each.
 - **Known problems:** nothing ray-traced is in the picture.
 
+## Linux, Wine, NVIDIA (GeForce RTX 3060 12 GB)
+
+Reported by others: [#2464, comment 7299367912](https://github.com/ProjectLeonida/mandy/issues/2464#issuecomment-7299367912)
+and [comment 7300173397](https://github.com/ProjectLeonida/mandy/issues/2464#issuecomment-7300173397) (desktop, 31 GB
+of RAM, no swap, 12 threads; NVIDIA 620.70.10; Debian 13, kernel 6.12.118; Wine 11.22 staging). Not run by us.
+
+- **Build:** clang-cl + xwin cross-build of `main` `d8ca18240`, RelWithDebInfo.
+- **Shaders:** `make_game.py --stages check,shaders,runtime --wave64-emulate on`: 26,503 main, 2,684 library,
+  2,713 FSPX, 52 BVH and 12 executable sets, `spirv-val` clean.
+- **Pipeline pre-compile:** none. The runs reused a 1.7 GB journal that three earlier runs had filled; the opening
+  sequence's night scene alone built 763 graphics and 619 compute pipelines (2,296 modules, 732 MiB of SPIR-V,
+  45 minutes in `vkCreate*Pipeline` across the run), and the builds ended within two minutes of the last present.
+- **Driver and OS:** no GPU timeout change. The runs sat in a systemd cgroup with `MemoryMax=24G` and no swap. With
+  the defaults one run was killed at 22.3 GB, 21 minutes in, before a world frame; another had drawn the city night
+  street when it was killed at 22.2 GB. The 1024/2048 arenas hold the earlier world runs at 19-20 GB, but the later
+  shots still reached 23.6 GB.
+- **Environment:** `LEONIDA_DEVICE_TYPE=6`, `LEONIDA_MAP_READBACK=1`, `LEONIDA_COMPUTE_WARMUP=0`,
+  `LEONIDA_SERIAL_BIG_COMPILES=0`, `LEONIDA_FRAME_PACING=1`, `LEONIDA_PRESENT_NO_TEAR=1`, `LEONIDA_SUBMIT_ASYNC=4`,
+  `LEONIDA_KEYBOARD_PAD=always`, `LEONIDA_ARENA_MB=1024`, `LEONIDA_GEOMETRY_MB=2048`,
+  `LEONIDA_TITLE_WINDOWS_MB=4096`, `LEONIDA_SKIP_COMPUTE=<part of a name>,...` with the names of this pack's 723
+  library compute programs of 2 MiB or more (the page's 724 is the maintainers' count; 676 of theirs are
+  ray-tracing resolve), and the title's watchdog off with its KICK values set. `LEONIDA_STRAY_RO_HEAL=1` is needed
+  on this build and driver: without it a run ended at 47 s (exit 5) writing to a title page the runtime had marked
+  read-only. That last detail is from an earlier run on the same machine, not in the two linked comments.
+- **Command:** `scripts/run_game_wine.sh --build <build folder or checkout> --exe <game executable>
+  --game-dir <package folder> --shaders <translated library> --out <new run folder> --seconds 3600 --visible`, with
+  the arguments described in [linux_proton.md](linux_proton.md#running-the-game-under-wine-with-one-command). These
+  runs used a local change to the script: `LEONIDA_NO_TRACE_D3D12=1` makes it pass no `--trace-d3d12`, while `main`
+  always passes it; the trace costs a mutex, an fprintf and an fflush per D3D12 call, so a run with `main`'s script
+  writes it too.
+- **What to expect:** the first-run UI at 30 frames/s, the account picker, then the story load; with a warm journal
+  the first world frame is 20-34 minutes in. The opening sequence draws at 1-3 frames per 10-16 s, 0.06-0.30
+  frames/s, with cgroup memory at 19-20 GB and up to 23.6 GB later in the sequence. 12 GB of VRAM does not hold the
+  scene; the earlier runs spilled VRAM to host memory once the 12 GB card was full.
+- **Known problems:** the night scene ends a run in one of two ways. With the list values on, one console value
+  wait stayed unmet for 101 minutes with no presents and no queue calls, and no gate was released unmet, including
+  in the stalled case; with `LEONIDA_LIST_VALUES=0` the scene draws further and then the device is lost (five
+  compute queues in flight, and `VK_EXT_device_fault` gave no address on this driver). What the picture lacks there
+  is not measured.
+
 ## Windows, NVIDIA
 
 Reported by others: [#2019](https://github.com/ubiquitarianism/leonida/issues/2019) (RTX 5090 32 GB, driver 616.92,
@@ -197,3 +250,8 @@ with the fields of these sections: machine (OS, GPU, driver, RAM), the commit, h
 pre-compile, the OS and driver settings, every `LEONIDA_*` variable that differs from the defaults (never the
 watchdog's RVA values), and how far the run got with its frame rate. Keep logs, traces and screenshots on your machine
 ([linux_proton.md](linux_proton.md#reporting-a-result)).
+
+For a run of the D3D12 runtime (`d3d12/`), `python -I tools/d3d12_run_fps.py <log>` reads the frame lines of the
+launcher's log and gives the frame rate overall and by draws a frame. Two runs never show the same scenes for the same
+time, so their plain medians do not compare: `--compare <log B>` puts an A and a B side by side per bucket of draws.
+It prints numbers only, never a log line.

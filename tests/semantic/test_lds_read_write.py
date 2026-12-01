@@ -90,8 +90,9 @@ class TestDwordForms(unittest.TestCase):
         for i in range(32):
             self.assertEqual([L.out(mem, i, k) for k in range(4)], [0x11 + i, 0x22 + i, 0x11 + i, 0x33 + i], f"lane {i}")
 
-    def test_address_wraps_at_lds_size(self):
-        # LDS_SIZE is 4 KiB here (and no offset grows it): byte 4096 + 8 is byte 8, with the offset or without.
+    def test_address_past_lds_size_is_dropped_by_default_and_wraps_when_unbounded(self):
+        # LDS_SIZE is 4 KiB here: byte 4096 + 8 is out of bounds. With unconditional LDS_BOUNDS (default ON),
+        # RDNA2 drops the OOB write so byte 8 stays 0; with --no-lds-bounds (LDS_BOUNDS=False), it wraps to byte 8.
         body = ["v_mov_b32_e32 v1, 0x1008", "v_add_nc_u32_e32 v2, 0x7000, v0",
                 "v_lshlrev_b32_e32 v3, 6, v0",                 # lane i uses its own word: 64 i
                 "v_add_nc_u32_e32 v1, v1, v3",
@@ -100,7 +101,15 @@ class TestDwordForms(unittest.TestCase):
                 "s_waitcnt lgkmcnt(0)"] + L.store("v5", 0) + L.store("v6", 1)
         mem = L.run(body)
         for i in range(32):
-            self.assertEqual((L.out(mem, i, 0), L.out(mem, i, 1)), (0x7000 + i, 0x7000 + i), f"lane {i}")
+            self.assertEqual((L.out(mem, i, 0), L.out(mem, i, 1)), (0, 0), f"lane {i}")
+        prev = L.support.rdna2spirv.LDS_BOUNDS
+        L.support.rdna2spirv.LDS_BOUNDS = False
+        try:
+            mem_wrap = L.run(body)
+            for i in range(32):
+                self.assertEqual((L.out(mem_wrap, i, 0), L.out(mem_wrap, i, 1)), (0x7000 + i, 0x7000 + i), f"lane {i}")
+        finally:
+            L.support.rdna2spirv.LDS_BOUNDS = prev
 
 
 class TestSubDwordForms(unittest.TestCase):

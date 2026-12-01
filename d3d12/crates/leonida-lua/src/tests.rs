@@ -353,7 +353,7 @@ fn a_mod_that_fails_is_switched_off_and_the_others_go_on() {
     assert_eq!(status(&rt, "a_bad"), Status::Running);
     // Both loaded: two pages, both keys held.
     assert_eq!(fake.pages.borrow().last().unwrap().len(), 2);
-    assert_eq!(fake.injected.borrow().last().unwrap(), &[b'A', b'W']);
+    assert_eq!(fake.injected.borrow().last().unwrap(), b"AW");
     for frame in 1..=3 {
         pass(&mut rt, frame);
     }
@@ -367,7 +367,7 @@ fn a_mod_that_fails_is_switched_off_and_the_others_go_on() {
     let pages = fake.pages.borrow().last().unwrap().clone();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].title, "Good page");
-    assert_eq!(fake.injected.borrow().last().unwrap(), &[b'A']);
+    assert_eq!(fake.injected.borrow().last().unwrap(), b"A");
     assert!(
         fake.of("a_bad")
             .iter()
@@ -1029,4 +1029,208 @@ fn the_example_mod_ships_disabled_and_runs_when_enabled() {
     );
     assert!(log.iter().any(|l| l == "the F4 menu was opened"), "{log:?}");
     assert_eq!(status(&rt, "Example Lua mod"), Status::Running);
+}
+
+/// Runs `mods/gate_driver`'s logic (driver.lua) on a stub: a simulated clock of 0.1 s steps and 3 frames a
+/// step, a player whose position is known from `ready_at` and who walks only while W is held.
+const GATE_HARNESS: &str = r#"
+local driver = require("driver")
+function run(config, seconds, ready_at, moves, jump_until)
+  local t, f, held, pos = 0, 0, {}, { 0, 0, 0 }
+  local d = driver.new({
+    time = function() return t end,
+    frame = function() return f end,
+    position = function()
+      if t >= ready_at then return pos[1], pos[2], pos[3] end
+      return nil, "not yet"
+    end,
+    hold = function(list) held = {} for _, k in ipairs(list) do held[k] = true end end,
+    release = function() held = {} end,
+    shot = function() return "shot.png" end,
+    log = function(...) leonida.log(...) end,
+  }, config)
+  while t < seconds and d.state ~= "done" do
+    t = t + 0.1
+    f = f + 3
+    if moves and held.W and t >= ready_at then pos[1] = pos[1] + 0.5 end
+    -- Until then the title moves the player itself, far, as a load or a cutscene does.
+    if jump_until and t < jump_until and t >= ready_at then pos[2] = pos[2] + 100 end
+    d:step()
+  end
+  leonida.log("END", d.state)
+end
+"#;
+
+fn gate_driver_logs(scenario: &str) -> Vec<String> {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mods/gate_driver");
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("gate_test");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::copy(source.join("driver.lua"), at.join("driver.lua")).unwrap();
+    std::fs::write(
+        at.join("mod.json"),
+        r#"{"name": "Gate test", "script": "main.lua"}"#,
+    )
+    .unwrap();
+    std::fs::write(at.join("main.lua"), format!("{GATE_HARNESS}\n{scenario}\n")).unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let report = rt.load_dir(dir.path());
+    assert_eq!(
+        report,
+        [("Gate test".to_owned(), Status::Running)],
+        "{:?}",
+        fake.logs()
+    );
+    fake.of("Gate test")
+}
+
+fn seconds_of(line: &str) -> f64 {
+    line.split_whitespace()
+        .find_map(|w| w.strip_prefix("t="))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn the_gate_driver_presses_through_the_menus_then_stands_still() {
+    let log = gate_driver_logs(r#"run({ mode = "idle" }, 400, 120, true)"#);
+    let presses: Vec<&String> = log.iter().filter(|l| l.starts_with("GATE PRESS")).collect();
+    let control = log
+        .iter()
+        .position(|l| l.starts_with("GATE CONTROL"))
+        .expect("no control");
+    assert!((3..=6).contains(&presses.len()), "{log:?}");
+    // Not before frames come (600 frames and 20 s), then one every 25 s, none once in control.
+    assert!(seconds_of(presses[0]) >= 20.0, "{log:?}");
+    assert!(
+        log[control..].iter().all(|l| !l.starts_with("GATE PRESS")),
+        "{log:?}"
+    );
+    assert!(log[control].ends_with("mode=idle"), "{log:?}");
+    assert!(
+        log.iter().filter(|l| l.starts_with("GATE MARK")).count() >= 20,
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|l| l.starts_with("GATE SHOT")).count(),
+        2,
+        "{log:?}"
+    );
+    // Still: the marks stay at the place control was shown.
+    assert!(
+        log.iter()
+            .filter(|l| l.starts_with("GATE MARK"))
+            .all(|l| l.ends_with("from_control_m=0.0")),
+        "{log:?}"
+    );
+    assert_eq!(log.last().unwrap(), "END idle");
+}
+
+#[test]
+fn the_gate_driver_roams_once_in_control() {
+    let log = gate_driver_logs(r#"run({ mode = "roam" }, 200, 50, true)"#);
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("GATE CONTROL") && l.ends_with("mode=roam")),
+        "{log:?}"
+    );
+    let last_mark = log
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("GATE MARK"))
+        .unwrap();
+    let away: f64 = last_mark
+        .rsplit("from_control_m=")
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(away > 10.0, "{log:?}");
+}
+
+#[test]
+fn the_gate_driver_fails_without_a_position_or_without_control() {
+    let log = gate_driver_logs(r#"run({ give_up = 200 }, 400, 1e9, true)"#);
+    assert!(
+        log.iter().any(|l| l.starts_with("GATE FAIL no position")),
+        "{log:?}"
+    );
+    assert_eq!(log.last().unwrap(), "END done");
+    // The position comes but the player never moves: it keeps pressing, then gives up.
+    let log = gate_driver_logs(r#"run({ give_up = 200 }, 400, 50, false)"#);
+    assert!(
+        !log.iter().any(|l| l.starts_with("GATE CONTROL")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l.starts_with("GATE FAIL no control")),
+        "{log:?}"
+    );
+    // A probe that shows no move asks for a press at the menus' pace, not right away: one every 25 s.
+    let presses: Vec<f64> = log
+        .iter()
+        .filter(|l| l.starts_with("GATE PRESS"))
+        .map(|l| seconds_of(l))
+        .collect();
+    assert!(presses.len() <= 9, "{log:?}");
+    assert!(presses.windows(2).all(|w| w[1] - w[0] >= 24.9), "{log:?}");
+}
+
+#[test]
+fn a_jump_of_the_player_is_not_control() {
+    // The title moves the player 1,000 m a second until t = 150 (a cutscene): no control before it stops.
+    let log = gate_driver_logs(r#"run({ mode = "idle" }, 300, 60, true, 150)"#);
+    let control = log
+        .iter()
+        .find(|l| l.starts_with("GATE CONTROL"))
+        .expect("no control");
+    assert!(seconds_of(control) >= 150.0, "{log:?}");
+    assert!(
+        log.iter()
+            .any(|l| l.starts_with("GATE PROBE") && l.ends_with("placed")),
+        "{log:?}"
+    );
+    // A jump is no screen waiting for Enter: no press once the position is known.
+    assert!(
+        log.iter()
+            .filter(|l| l.starts_with("GATE PRESS"))
+            .all(|l| seconds_of(l) < 60.0),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn the_gate_driver_ships_disabled_and_loads_when_enabled() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mods/gate_driver");
+    let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
+    assert!(
+        !crate::manifest::parse("gate_driver", &manifest)
+            .unwrap()
+            .enabled
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("gate_driver");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("mod.json"), manifest.replace("false", "true")).unwrap();
+    for file in ["main.lua", "driver.lua"] {
+        std::fs::copy(source.join(file), at.join(file)).unwrap();
+    }
+    std::fs::write(
+        at.join("gate.txt"),
+        "mode = roam\ngive_up = 600\nnot_a_setting = 3\n",
+    )
+    .unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    assert_eq!(
+        rt.load_dir(dir.path()),
+        [("Gate driver".to_owned(), Status::Running)]
+    );
+    assert_eq!(fake.of("Gate driver"), ["GATE loaded mode=roam"]);
+    // Frames before any position: it waits, no failure.
+    pass(&mut rt, 1);
+    pass(&mut rt, 2);
+    assert_eq!(status(&rt, "Gate driver"), Status::Running);
 }

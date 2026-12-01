@@ -422,12 +422,17 @@ int part_c(vktest::Device& d) {
         const auto copy = [&](const CopyTexture& c) { return [&bad, c] { return bad.copy_texture(c); }; };
         const auto resolving = [&](const ResolveSubresource& c) { return [&bad, c] { return bad.resolve_subresource(c); }; };
         constexpr auto invalid = ReplayResult::invalid_copy;
-        if (!rejected(resolving({msaa_id, 0, resolved_id, 0}), invalid, vk) ||          // single-sampled source
+        // With LEONIDA_COPY_CLIP=0 (opt-out), slices 3 and 4 of a 4-slice volume are rejected as invalid_copy.
+        detail::copy_clip_override().store(0, std::memory_order_release);
+        const bool z_overflow_rejected_unclipped =
+            rejected(copy({sub(part_id), 0, 0, 3, sub(volume_id), true, {0, 0, 0, size, size, 2}}), invalid, vk);
+        detail::copy_clip_override().store(-1, std::memory_order_release);
+        if (!z_overflow_rejected_unclipped ||
+            !rejected(resolving({msaa_id, 0, resolved_id, 0}), invalid, vk) ||          // single-sampled source
             !rejected(resolving({volume_id, 0, msaa_id, 0}), invalid, vk) ||            // another size
             !rejected(resolving({resolved_id, 1, msaa_id, 0}), ReplayResult::invalid_subresource, vk) ||
             !rejected(resolving({resolved_id, 0, msaa_id, 0}), ReplayResult::unsupported, without_resolve) ||
-            // Slices 3 and 4 of 4; a box deeper than its footprint; a footprint past the end of the buffer.
-            !rejected(copy({sub(part_id), 0, 0, 3, sub(volume_id), true, {0, 0, 0, size, size, 2}}), invalid, vk) ||
+            // A box deeper than its footprint; a footprint past the end of the buffer.
             !rejected(copy({sub(volume_id), 0, 0, 0, slices(up_id, up_at, 2), true, {0, 0, 0, size, size, 3}}), invalid, vk) ||
             !rejected(copy({sub(volume_id), 0, 0, 0, slices(up_id, 13312, size), false, {}}), invalid, vk) ||
             // A multisampled texture has no footprint and copies only to its own sample count.

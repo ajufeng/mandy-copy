@@ -503,8 +503,10 @@ public:
     // Tests: called on the worker with each job's owner, once the job counts as running and before its work.
     void set_job_probe(std::function<void(const void* owner)> probe) {
         std::lock_guard lock(mutex_);
+        has_probe_.store(bool(probe), std::memory_order_release);
         probe_ = std::move(probe);
     }
+    bool has_job_probe() const noexcept { return has_probe_.load(std::memory_order_acquire); }
 
 private:
     struct Job {
@@ -666,5 +668,6 @@ private:
     std::atomic<bool> closed_flag_{false};  // closed_, for closed()
     Stats stats_;
     std::function<void(const void*)> probe_;
+    std::atomic<bool> has_probe_{false};
 };
 }  // namespace rt::d3d12

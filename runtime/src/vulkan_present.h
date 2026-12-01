@@ -388,25 +388,33 @@ public:
     // the wait), so the queue behind never-released work is bounded. A queued Present reports its tear as false
     // (last_present_tore()): the frame pacer's default sync.
     static constexpr std::size_t max_deferred_presents = 8;
+    static constexpr std::size_t frames_in_flight = 4;
 
     VkResult submit(const ResourceBinding* binding, ResourceId source, bool vsync, const PresentRect* source_rect,
                     bool srgb, bool tear = false, const PresentPlanes* planes = nullptr) {
+        const submit_phases::TitleCall call(submit_phases::part_present);  // the "submit frame" line
         wait_for_room();
-        std::lock_guard lock(present_mutex_);
-        // `binding` null and `planes` null: clear instead of blit; `planes`: compose them (`binding`, `source`,
-        // `source_rect` unused). Only a present that reads a texture waits for held work.
-        if (deferred_.empty() && !((binding || planes) && context_.holds().any_held()))
-            return submit_now(binding, source, vsync, source_rect, srgb, tear, planes);
-        PendingPresent pending{binding != nullptr, source, vsync, source_rect != nullptr, {}, srgb, tear,
-                               planes != nullptr, {}};
-        if (source_rect) pending.rect = *source_rect;
-        if (planes) pending.planes = *planes;
-        deferred_.push_back(pending);
-        if (const std::uint64_t n = ++probe_deferred_; local_diagnostics() && (n <= 8 || n % 600 == 0))
-            std::fprintf(stderr, "[rt] present-probe: present #%llu queued behind held work (%zu queued)\n",
-                         static_cast<unsigned long long>(n), deferred_.size());
-        last_tore_ = false;
-        context_.holds().after_held(this, [this] { run_deferred(); });
+        {
+            std::lock_guard lock(present_mutex_);
+            // `binding` null and `planes` null: clear instead of blit; `planes`: compose them (`binding`, `source`,
+            // `source_rect` unused). Only a present that reads a texture waits for held work.
+            if (deferred_.empty() && !((binding || planes) && context_.holds().any_held()))
+                return submit_now(binding, source, vsync, source_rect, srgb, tear, planes);
+            PendingPresent pending{binding != nullptr, source, vsync, source_rect != nullptr, {}, srgb, tear,
+                                   planes != nullptr, {}};
+            if (source_rect) pending.rect = *source_rect;
+            if (planes) pending.planes = *planes;
+            deferred_.push_back(pending);
+            if (const std::uint64_t n = ++probe_deferred_; local_diagnostics() && (n <= 8 || n % 600 == 0))
+                std::fprintf(stderr, "[rt] present-probe: present #%llu queued behind held work (%zu queued)\n",
+                             static_cast<unsigned long long>(n), deferred_.size());
+            last_tore_ = false;
+            // Register under present_mutex_ to preserve strict FIFO pairing with deferred_, then release
+            // present_mutex_ before pump_ready() so wait_barriers_drained() inside pump_ready() cannot AB-BA
+            // deadlock against barrier_worker calling run_deferred() -> lock(present_mutex_).
+            context_.holds().register_after_held(this, [this] { run_deferred(); });
+        }
+        context_.holds().pump_ready();
         return VK_SUCCESS;
     }
 
@@ -516,11 +524,29 @@ private:
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (planes && !prepare_compose()) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         const VkDevice device = context_.device();
-        Frame& frame = frames_[frame_index_ % frames_.size()];
+        const std::size_t slot_idx = frame_index_ % frames_.size();
+        Frame& frame = frames_[slot_idx];
         if (const VkResult waited = context_.observe_result(
                 vkWaitForFences_(device, 1, &frame.done, VK_TRUE, UINT64_MAX), "vkWaitForFences (present)");
             waited != VK_SUCCESS)
             return stop(waited);
+        // PresentComposer owns PresentComposer::frame_slots (2) descriptor sets indexed by slot % frame_slots.
+        // When frames_ is deeper than frame_slots and this present uses the composer, also wait for any peer slot
+        // sharing the same composer descriptor set before vkUpdateDescriptorSets rewrites it.
+        if (planes && frames_.size() > PresentComposer::frame_slots) {
+            const std::size_t comp_slot = slot_idx % PresentComposer::frame_slots;
+            for (std::size_t i = 0; i < frames_.size(); ++i) {
+                if (i == slot_idx || (i % PresentComposer::frame_slots) != comp_slot || !frames_[i].used_composer)
+                    continue;
+                if (const VkResult waited = context_.observe_result(
+                        vkWaitForFences_(device, 1, &frames_[i].done, VK_TRUE, UINT64_MAX),
+                        "vkWaitForFences (present compose slot)");
+                    waited != VK_SUCCESS)
+                    return stop(waited);
+                frames_[i].used_composer = false;
+            }
+        }
+        frame.used_composer = false;
         // Drain the preceding disk sample before reusing its fence or advancing its metadata.
         if (const VkResult r = finish_pending_capture(); r != VK_SUCCESS) return stop(r);
 
@@ -655,7 +681,6 @@ private:
             const SubmitMutex::SubmitTurn turn(context_.submit_mutex(), false);  // a queue operation: the compile gate
             submitted = context_.observe_result(context_.queue_submit(queue_, 1, &submit_info, frame.done),
                                                 "vkQueueSubmit (present)");
-            if (submitted == VK_SUCCESS) context_.note_image_work_locked();
             if (submitted != VK_SUCCESS) rollback();
             if (submitted == VK_SUCCESS && inspect) {
                 result = finish_startup_frame(frame, image, show_title);
@@ -670,10 +695,11 @@ private:
             if (splash_capture_only_) {
                 splash_capture_only_ = false;
                 capture_ = false;
-                release_capture();
+                if (!dump_.enabled()) release_capture();
             }
         }
         if (submitted != VK_SUCCESS) return give_back(frame, submitted);
+        frame.used_composer = (planes != nullptr);
         ++frame_index_;
         // Only a present the engine took counts (SUBOPTIMAL is shown too). OUT_OF_DATE was not shown: the swapchain
         // is recreated next time, and the caller sees VK_SUCCESS, since its work was submitted.
@@ -681,10 +707,13 @@ private:
             const auto shown = ++presented_;
             submit_phases::totals().presents.fetch_add(1, std::memory_order_relaxed);  // frames a second, phase line
             submit_phases::totals().present_serial.fetch_add(1, std::memory_order_relaxed);
+            submit_phases::frame_presented();  // a frame of the "submit frame" line ends
             if (dump_.due(shown - 1)) {
                 // Presentation is already queued and the queue/tracker locks are released. A sampled frame
                 // may stall here for its transfer fence and a private CPU copy. PNG and disk I/O run on a worker.
-                if (vkWaitForFences_(device, 1, &frame.done, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+                if (!capture_ptr_)
+                    dump_.disable("present dump capture buffer unavailable");
+                else if (vkWaitForFences_(device, 1, &frame.done, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
                     dump_.save(shown, extent_, format_, dump_pq_, capture_ptr_, size_t(capture_size_));
                 else
                     dump_.disable("present dump fence wait failed");
@@ -933,7 +962,6 @@ private:
             std::lock_guard lock(context_.submit_mutex());
             submitted = context_.observe_result(context_.queue_submit(queue_, 1, &submit_info, probe_fence_),
                                                 "vkQueueSubmit (present probe)");
-            if (submitted == VK_SUCCESS) context_.note_image_work_locked();
         }
         if (submitted != VK_SUCCESS ||
             context_.observe_result(vkWaitForFences_(device, 1, &probe_fence_, VK_TRUE, 5'000'000'000ull),
@@ -1025,6 +1053,7 @@ private:
         VkFence done = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
         std::array<VkImageView, 2> views{};  // the plane views of the last composed present, until the frame is reused
+        bool used_composer = false;          // true when this slot's in-flight submission used PresentComposer
     };
 
     bool recreate_for_present(bool vsync, bool srgb, bool hdr);
@@ -1417,6 +1446,7 @@ private:
         if (capture_buffer_) vk.vkDestroyBuffer(device, capture_buffer_, nullptr);
         capture_memory_ = VK_NULL_HANDLE;
         capture_buffer_ = VK_NULL_HANDLE;
+        capture_size_ = 0;
         capture_ptr_ = nullptr;
         captured_ = false;
     }
@@ -1813,7 +1843,7 @@ private:
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
     std::vector<VkSemaphore> ready_;  // per swapchain image: blit done, present may start
-    std::array<Frame, 2> frames_{};
+    std::array<Frame, frames_in_flight> frames_{};
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::uint64_t frame_index_ = 0;
     std::atomic<std::uint64_t> presented_{0};

@@ -128,7 +128,10 @@ pub extern "system" fn XMemVirtualAlloc(
             // the part is said all the same: the five parts of its 32-bit graphics heap,
             // which carry most of the bytes sent up and fetched a frame, come this way.)
             note_protection(asked, kind, flags, base as usize, size);
-            if gpu_read_only(asked) {
+            if !base.is_null() && asked & 0x400 != 0 {
+                leonida_gpu::title_memory_write_combined(base as usize, size);
+            }
+            if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
             }
             return base;
@@ -393,6 +396,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // A whole reservation: what the GPU side noted of it (guards, clean and absent
+            // blocks, views) goes first, as for the title's own `VirtualFree`, or it would be
+            // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
+            // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
+            leonida_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1279,6 +1287,9 @@ fn arrange(base: usize, pages: &[usize]) {
         {
             slice.index = have;
             owner.insert(have, other);
+        } else {
+            // No page had `want`: none has `have` once this one leaves it.
+            owner.remove(&have);
         }
         if let Some(slice) = table.pages.get_mut(number) {
             slice.index = want;
@@ -1539,7 +1550,10 @@ fn alias_chunk() -> usize {
 /// are to show are looked up now, while their sources show them (the title maps other pages into
 /// its pool next); what comes back maps them, once, on whichever thread calls it.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
-    if ranges.iter().any(|&(to, from, _)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0)) {
+    if ranges
+        .iter()
+        .any(|&(to, from, _)| !(to as usize).is_multiple_of(PAGE) || (from != 0 && !(from as usize).is_multiple_of(PAGE)))
+    {
         // Not on pages: as before, in the call.
         let done = map_aliases(ranges);
         return Box::new(move || done);
@@ -2550,6 +2564,26 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
+    #[test]
+    fn arrange_forgets_the_slice_a_page_left_for_an_unowned_one() {
+        // A page that moves to a slice no page has leaves its own slice
+        // with no page either: a later page moved there in the same call
+        // must not move the first one back.
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        let pages = allocate(4);
+        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // Slice 1 has no page any more.
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        // pages[2] goes from slice 2 to the free slice 1, then pages[3]
+        // from slice 3 to slice 2, which pages[2] just left.
+        arrange(at(1) as usize, &pages[2..]);
+        assert_eq!([index(pages[2]), index(pages[3])], [Some(1), Some(2)]);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
+        assert_eq!(XMemFreePhysicalPages(2, pages[2..].as_ptr()), 1);
+    }
+
     /// The two steps of a page-mapping copy: what the ranges are to show is looked up at the
     /// call; the pool mapped to other pages before the mapping is done changes nothing of it. A
     /// page that shows the same page already stays mapped, and a source of 0 unmaps.
@@ -3212,5 +3246,55 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn placeholder_replace_registers_write_combined_and_gpu_read_only() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+
+        // 0: CPU RW + GPU RO (0x1004)
+        // 1: WC + GPU execute-read / RO (0x8404)
+        // 2: WC + GPU RW (0x2404)
+        // 3: CPU cached + GPU RW (0x2004)
+        let protects = [0x1004u32, 0x8404, 0x2404, 0x2004];
+        for (page, protect) in protects.iter().enumerate() {
+            let p = XMemVirtualAlloc(
+                at(page),
+                PAGE,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K,
+                GRAPHICS | ADDRESS_32BIT,
+                *protect,
+            );
+            assert_eq!(p, at(page));
+        }
+
+        let wc: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE))
+            .collect();
+        let ro: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE))
+            .collect();
+        assert_eq!(wc, vec![false, true, true, false]);
+        assert_eq!(ro, vec![true, true, false, false]);
+
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        for page in 0..4 {
+            assert!(
+                !leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE),
+                "WC cleared on page {page}"
+            );
+            assert!(
+                !leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE),
+                "GPU RO cleared on page {page}"
+            );
+        }
     }
 }

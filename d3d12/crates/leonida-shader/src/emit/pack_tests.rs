@@ -570,3 +570,63 @@ fn the_shader_cache_key_holds_the_switch() {
             .any(|n| n == "LEONIDA_GROUP_PACK")
     );
 }
+
+/// What packing buys on the host GPU: one dispatch of many console groups of 32 threads, unpacked
+/// and packed 2, 4 and 8, timed between GPU timestamps (the title's `ffdb43445541c981` runs 57,600
+/// such groups, its arithmetic about 0.08 ms of the 2.9 it takes: `findings.md`, "Group
+/// packing"). Every run's stores are checked against the console's. A timing, so not run by
+/// default: `cargo test -p leonida-shader --features host -- --ignored --nocapture packing_times`.
+#[test]
+#[ignore = "a timing run on the hardware device"]
+fn packing_times() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no hardware device: nothing timed");
+        return;
+    };
+    // SAFETY: DXGI calls with valid out values.
+    let card = unsafe {
+        use windows::Win32::Graphics::Dxgi::*;
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .map(|d| {
+                String::from_utf16_lossy(&d.Description)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+            .unwrap_or_default()
+    };
+    eprintln!("timed on {card}");
+    const REPEATS: u32 = 200;
+    for shape in [[32, 1, 1], [8, 4, 1]] {
+        let native = program(shape, 0, &[]);
+        let shaders: Vec<_> = [0, 2, 4, 8]
+            .map(|k| (k, translate(&native, k).expect("translated")))
+            .into();
+        for groups in [1_024u32, 8_192, 57_600] {
+            let grid = [groups, 1, 1];
+            let want = expected(shape, grid, 0, false);
+            let mut line = format!("{shape:?} x {groups:>6} groups, us a dispatch:");
+            let mut unpacked = 0.0;
+            for (k, shader) in &shaders {
+                // the least of three: the first ones also wake the card's clocks
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    super::host::TIME_REPEATS.set(Some((REPEATS, 0.0)));
+                    let got = run(&host, shader, grid, 0);
+                    let (_, us) = super::host::TIME_REPEATS.take().expect("timed");
+                    assert!(got == want, "packed {k}, shape {shape:?}, grid {grid:?}");
+                    best = best.min(us);
+                }
+                if *k == 0 {
+                    unpacked = best;
+                }
+                line += &format!("  k{k} {best:7.1} ({:.2}x)", unpacked / best);
+            }
+            eprintln!("{line}");
+        }
+    }
+}

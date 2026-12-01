@@ -182,7 +182,7 @@ pub(super) use imp::{Sony, View};
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -215,6 +215,9 @@ mod imp {
     struct Shared {
         latest: Mutex<Latest>,
         alive: AtomicBool,
+        /// Readings that differed from the one before: the poll reads the pads at once when it moves
+        /// ([`Sony::changes`]).
+        changes: AtomicU64,
     }
 
     /// An open Sony pad. The handles are plain numbers so the pad can cross threads.
@@ -281,6 +284,12 @@ mod imp {
                 }
             }
             view
+        }
+
+        /// How many readings of the open pads differed from the one before, all together: a number that moves
+        /// when a pad's input changes (and when a pad goes), cheap to look at between polls.
+        pub(in crate::modules::gameinput) fn changes(&self) -> u64 {
+            self.pads.iter().map(|p| p.shared.changes.load(Ordering::Acquire)).fold(0, u64::wrapping_add)
         }
 
         /// Both motors, as XInput speeds. Only what changed is sent.
@@ -441,7 +450,8 @@ mod imp {
                 // SAFETY: a 41-byte buffer, as the report is.
                 unsafe { HidD_GetFeature(write, feature.as_mut_ptr().cast(), feature.len() as u32) };
             }
-            let shared = Arc::new(Shared { latest: Mutex::default(), alive: AtomicBool::new(true) });
+            let shared =
+                Arc::new(Shared { latest: Mutex::default(), alive: AtomicBool::new(true), changes: AtomicU64::new(0) });
             let size = usize::from(caps.InputReportByteLength);
             let reader = Arc::clone(&shared);
             let read = read as usize;
@@ -449,6 +459,7 @@ mod imp {
                 .name("sony-pad".into())
                 .spawn(move || {
                     let mut buffer = vec![0u8; size.max(78)];
+                    let mut last: Option<PadState> = None;
                     loop {
                         let mut got = 0;
                         // SAFETY: a buffer of `size` bytes and a handle this thread owns.
@@ -458,6 +469,12 @@ mod imp {
                         }
                         if let Some(pad) = parse(model, &buffer[..got as usize]) {
                             reader.latest.lock().unwrap_or_else(|e| e.into_inner()).pad = Some(pad);
+                            // (Pads send reports hundreds of times a second whether or not anything moved:
+                            // only a reading unlike the last is counted.)
+                            if last != Some(pad) {
+                                last = Some(pad);
+                                reader.changes.fetch_add(1, Ordering::Release);
+                            }
                         }
                     }
                     reader.alive.store(false, Ordering::Release);

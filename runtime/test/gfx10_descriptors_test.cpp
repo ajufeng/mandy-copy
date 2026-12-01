@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <set>
 
@@ -27,6 +28,26 @@ int main() {
     // and TYPE (SQ_RSRC_IMG_2D = 9 at bits 31:28).
     const ImageWords plain = encode(Image{});
     CHECK((plain == ImageWords{0, 0, 0, 0x90000FAC, 0, 0, 0, 0}));
+
+    // The bindless index in dword 6 (tsharp_index_word): TAG 0xA [31:28], the storage kind bits 8..12 at [27:23], the
+    // sampled kind bits 0..6 at [22:16], the index at [15:0]; decoded back as the translator does, and stripped from the
+    // key. Index 0 and an index past 16 bits get no word, which every shader reads as the fallback.
+    {
+        const std::uint32_t kind = 0x1Fu << 8 | 0x7Fu;  // every array
+        CHECK(tsharp_index_word(0x1234, kind) == 0xAFFF1234u);
+        CHECK(tsharp_index_word(7, 1u | 1u << 8) == 0xA0810007u);
+        CHECK(tsharp_index_word(0, kind) == 0 && tsharp_index_word(0x10000, kind) == 0);
+        ImageWords words = plain;
+        words[kTsharpIndexDword] = tsharp_index_word(9, 1u << 2 | 1u << 10);
+        CHECK(has_tsharp_index(words) && tsharp_index_of(words) == 9 && tsharp_kind_of(words) == (1u << 2 | 1u << 10));
+        CHECK(tsharp_key(words) == plain);
+        ImageWords no_image = words;
+        no_image[3] = 0x30000FAC;  // TYPE 3: not an image, whatever dword 6 holds
+        CHECK(tsharp_index_of(no_image) == 0 && tsharp_kind_of(no_image) == 0);
+        ImageWords title = plain;
+        title[kTsharpIndexDword] = 0x1234;  // a title's own dword 6 (no tag) stays in its key
+        CHECK(!has_tsharp_index(title) && tsharp_key(title) == title && tsharp_index_of(title) == 0);
+    }
     // One field at a time: the bits that change, word by word.
     const auto changed = [&](const Image& image) {
         ImageWords words = encode(image);
@@ -135,6 +156,51 @@ int main() {
     const auto array_range = vulkan_subresource_range(images[2], VK_IMAGE_ASPECT_COLOR_BIT);
     CHECK(array_range.baseArrayLayer == 3 && array_range.layerCount == 7);
 
+    // Non-array 1D/2D/2D_MSAA T#s carry linear PITCH-1 (SW_MODE==0) or ignored depth in WORD4[12:0] and can carry
+    // non-layer metadata/garbage in WORD4[28:16] (BASE_ARRAY); both first_layer=0 and layer_count=1 are forced.
+    {
+        // (a) Linear SW_MODE=0 image_2d with WORD4=511 (pitch 512) -> first_layer == 0, layer_count == 1.
+        ImageWords linear2d = encode(Image{.format = 56, .type = ImageType::image_2d, .width = 512, .height = 64});
+        linear2d[3] &= ~(0x1Fu << 20);  // SW_MODE = 0 (linear)
+        linear2d[4] = 511u;             // PITCH - 1 = 511
+        Image out{};
+        CHECK(decode(linear2d, out) && out.type == ImageType::image_2d && out.first_layer == 0 && out.layer_count == 1);
+
+        // (b) Tiled image_2d with non-zero BASE_ARRAY=0x701 (1793, live capture on 640x360 R32_UINT) -> first_layer == 0, layer_count == 1.
+        ImageWords slice2d = encode(Image{.format = 20, .type = ImageType::image_2d, .width = 640, .height = 360});
+        slice2d[3] |= 9u << 20;      // tiled SW_MODE
+        slice2d[4] = 0x701u << 16;   // BASE_ARRAY = 0x701, DEPTH = 0
+        out = {};
+        CHECK(decode(slice2d, out) && out.type == ImageType::image_2d && out.first_layer == 0 && out.layer_count == 1);
+        const auto range2d = vulkan_subresource_range(out, VK_IMAGE_ASPECT_COLOR_BIT);
+        CHECK(range2d.baseArrayLayer == 0 && range2d.layerCount == 1);
+
+        // Same for non-array image_1d and image_2d_msaa.
+        ImageWords non_arr_1d = encode(Image{.format = 13, .type = ImageType::image_1d, .width = 256});
+        non_arr_1d[4] = (2u << 16) | 255u;
+        out = {};
+        CHECK(decode(non_arr_1d, out) && out.first_layer == 0 && out.layer_count == 1);
+
+        ImageWords non_arr_ms = encode(Image{.format = 56, .type = ImageType::image_2d_msaa, .width = 64, .height = 64, .samples = 4});
+        non_arr_ms[4] = (4u << 16) | 0u;
+        out = {};
+        CHECK(decode(non_arr_ms, out) && out.first_layer == 0 && out.layer_count == 1);
+
+        // Array, cube, and 3D types keep BASE_ARRAY / first_layer decoding intact.
+        ImageWords arr1d = encode(Image{.format = 13, .type = ImageType::image_1d_array, .width = 32, .first_layer = 2, .layer_count = 3});
+        out = {};
+        CHECK(decode(arr1d, out) && out.first_layer == 2 && out.layer_count == 3);
+        ImageWords arr2d = encode(Image{.format = 56, .type = ImageType::image_2d_array, .width = 32, .height = 32, .first_layer = 5, .layer_count = 4});
+        out = {};
+        CHECK(decode(arr2d, out) && out.first_layer == 5 && out.layer_count == 4);
+        ImageWords arr_ms = encode(Image{.format = 56, .type = ImageType::image_2d_msaa_array, .width = 32, .height = 32, .first_layer = 3, .layer_count = 2, .samples = 4});
+        out = {};
+        CHECK(decode(arr_ms, out) && out.first_layer == 3 && out.layer_count == 2);
+        ImageWords cube_w = encode(Image{.format = 56, .type = ImageType::cube, .width = 32, .height = 32, .first_layer = 6, .layer_count = 6});
+        out = {};
+        CHECK(decode(cube_w, out) && out.first_layer == 6 && out.layer_count == 6);
+    }
+
     // Bits this header does not encode are ignored: SW_MODE and BC_SWIZZLE (word 3), PITCH_MSB (word 4), PERF_MOD
     // and the rest of word 5, the compression and metadata fields of words 6 and 7, RESOURCE_LEVEL (word 2 bit 31).
     ImageWords busy = encode(images[3]);
@@ -219,10 +285,13 @@ int main() {
     CHECK(vulkan_format(56) == VK_FORMAT_R8G8B8A8_UNORM && vulkan_format(130) == VK_FORMAT_R8G8B8A8_SRGB);
     CHECK(vulkan_format(22) == VK_FORMAT_R32_SFLOAT && format_from_vulkan(VK_FORMAT_D32_SFLOAT) == 22);
     CHECK(vulkan_format(7) == VK_FORMAT_R16_UNORM && format_from_vulkan(VK_FORMAT_D16_UNORM) == 7);
+    CHECK(format_from_vulkan(VK_FORMAT_D16_UNORM_S8_UINT) == 7);
+    CHECK(format_swizzle(VK_FORMAT_D16_UNORM_S8_UINT) == channels_r);
     CHECK(vulkan_format(141) == VK_FORMAT_D24_UNORM_S8_UINT && vulkan_format(146) == VK_FORMAT_D32_SFLOAT_S8_UINT);
     CHECK(vulkan_format(169) == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && vulkan_format(182) == VK_FORMAT_BC7_SRGB_BLOCK);
     CHECK(vulkan_format(0) == VK_FORMAT_UNDEFINED && vulkan_format(511) == VK_FORMAT_UNDEFINED);
     CHECK(vulkan_format(30) == VK_FORMAT_UNDEFINED);  // 10_11_11_UNORM: no Vulkan format
+    CHECK(vulkan_format(44) == VK_FORMAT_UNDEFINED);  // 10_10_10_2_UNORM (2-bit X in [1:0]): no Vulkan format
     CHECK(format_from_vulkan(VK_FORMAT_UNDEFINED) == 0 && format_from_vulkan(VK_FORMAT_R64_SFLOAT) == 0);
     // Channel order is DST_SEL's, not the format's: BGRA8 is 8_8_8_8 read as Z, Y, X, W.
     CHECK(format_from_vulkan(VK_FORMAT_B8G8R8A8_UNORM) == 56 && format_from_vulkan(VK_FORMAT_B8G8R8A8_SRGB) == 130);
@@ -260,8 +329,11 @@ int main() {
         CHECK(!is_depth_stencil_format(colour));
     for (const bool cast : {false, true}) {
         CHECK(vulkan_view_format(VK_FORMAT_D16_UNORM, 7, cast) == VK_FORMAT_D16_UNORM);
-        for (const std::uint32_t bad_d16 : {8u, 11u, 12u, 13u, 1u, 20u, 22u, 56u, 141u, 146u})
+        CHECK(vulkan_view_format(VK_FORMAT_D16_UNORM_S8_UINT, 7, cast) == VK_FORMAT_D16_UNORM_S8_UINT);
+        for (const std::uint32_t bad_d16 : {8u, 11u, 12u, 13u, 1u, 5u, 20u, 22u, 56u, 141u, 146u}) {
             CHECK(vulkan_view_format(VK_FORMAT_D16_UNORM, bad_d16, cast) == VK_FORMAT_UNDEFINED);
+            CHECK(vulkan_view_format(VK_FORMAT_D16_UNORM_S8_UINT, bad_d16, cast) == VK_FORMAT_UNDEFINED);
+        }
         CHECK(vulkan_view_format(VK_FORMAT_D32_SFLOAT, 22, cast) == VK_FORMAT_D32_SFLOAT);
         for (const std::uint32_t bad_d32 : {20u, 21u, 7u, 13u, 56u, 141u, 146u})
             CHECK(vulkan_view_format(VK_FORMAT_D32_SFLOAT, bad_d32, cast) == VK_FORMAT_UNDEFINED);
@@ -506,6 +578,41 @@ int main() {
     CHECK(!decode(wrong, read) && read == kept);
     // And a V# in a 32-byte heap slot is not taken for an image.
     CHECK(!is_image(ImageWords{v[0], v[1], v[2], v[3], 0, 0, 0, 0}));
+
+    // Hardware S# descriptors are 16 bytes (4 dwords), matching Xbox Series directly-indexed sampler heap stride
+    // (even/odd 16-byte slots such as 0x420/0x430 and 0x4a0/0x4b0 must pack without overlap).
+    static_assert(sizeof(SamplerWords) == 16);
+    {
+        constexpr std::size_t kSlots = 80;
+        std::array<std::uint8_t, kSlots * 16> heap{};
+        Sampler wrap_linear{};
+        wrap_linear.address_u = AddressMode::wrap;
+        wrap_linear.address_v = wrap_linear.address_w = AddressMode::clamp_last_texel;
+        wrap_linear.mag_filter = wrap_linear.min_filter = Filter::bilinear;
+        wrap_linear.mip_filter = MipFilter::linear;
+        Sampler clamp_point{};
+        clamp_point.address_u = clamp_point.address_v = clamp_point.address_w = AddressMode::clamp_last_texel;
+        clamp_point.mag_filter = clamp_point.min_filter = Filter::point;
+        clamp_point.mip_filter = MipFilter::point;
+
+        const SamplerWords w_even = encode(wrap_linear);
+        const SamplerWords w_odd = encode(clamp_point);
+        CHECK(w_even != w_odd);
+        for (const std::size_t idx : {std::size_t{0}, std::size_t{66}, std::size_t{74}})
+            std::memcpy(heap.data() + idx * 16, w_even.data(), 16);
+        for (const std::size_t idx : {std::size_t{1}, std::size_t{3}, std::size_t{67}, std::size_t{75}})
+            std::memcpy(heap.data() + idx * 16, w_odd.data(), 16);
+        for (const std::size_t idx : {std::size_t{0}, std::size_t{66}, std::size_t{74}}) {
+            SamplerWords got{};
+            std::memcpy(got.data(), heap.data() + idx * 16, 16);
+            CHECK(got == w_even && decode(got).address_u == AddressMode::wrap);
+        }
+        for (const std::size_t idx : {std::size_t{1}, std::size_t{3}, std::size_t{67}, std::size_t{75}}) {
+            SamplerWords got{};
+            std::memcpy(got.data(), heap.data() + idx * 16, 16);
+            CHECK(got == w_odd && decode(got).address_u == AddressMode::clamp_last_texel);
+        }
+    }
 
     std::printf("GFX10 descriptors: T#, S# and V# fields, round trips, %zu format rows and the Vulkan mappings OK\n",
                 std::size(format_table));
