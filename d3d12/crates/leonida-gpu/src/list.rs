@@ -480,7 +480,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
@@ -587,8 +587,8 @@ fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Det
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<(This, Detached)> = Vec::new();
-    let mut order = Vec::new();
+    let mut taken: Vec<(This, Detached)> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
