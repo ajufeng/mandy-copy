@@ -17,7 +17,7 @@ use vk_os_pal::AudioSink;
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::host_state::HleHostState;
-use crate::pipewire_audio::PipeWireAudioSink;
+use crate::pipewire_audio::{AudioRingBuffer, PipeWireAudioSink, PipeWireSinkMode};
 use crate::xaudio2_abi::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_EXTENSIBLE, WaveFormatEx, WaveFormatExtensible,
 };
@@ -207,6 +207,40 @@ struct PacerControl {
     event_handle: AtomicUsize,
 }
 
+/// Target live PipeWire SPSC ring cushion (45 ms ≈ 2160 frames @ 48 kHz, >2 full 1024-frame
+/// PipeWire quanta) so PipeWire RT pulls never underrun at startup or across transient jitter.
+pub(super) const LIVE_AUDIO_TARGET_CUSHION_MS: u32 = 45;
+/// Upper backpressure watermark (110 ms ≈ 5280 frames @ 48 kHz, well below 8192-frame ring cap)
+/// preventing ring overflow and sample drops when host wall-clock drifts ahead of PipeWire.
+pub(super) const LIVE_AUDIO_MAX_CUSHION_MS: u32 = 110;
+
+/// Optional live PipeWire ring watermarks used by [`PeriodicEventPacer`] to lock producer wakeup
+/// cadence to the actual hardware drain rate.
+pub(super) struct LiveRingPacerTarget {
+    ring: Arc<AudioRingBuffer>,
+    channels: u16,
+    min_cushion_frames: u32,
+    max_cushion_frames: u32,
+}
+
+/// Builds a [`LiveRingPacerTarget`] when `sink` is actively connected to PipeWire; returns `None`
+/// in [`PipeWireSinkMode::SilentRingFallback`] so deterministic headless tests keep exact period.
+pub(super) fn live_ring_target(sink: &PipeWireAudioSink) -> Option<LiveRingPacerTarget> {
+    if sink.mode() != PipeWireSinkMode::LivePipeWire {
+        return None;
+    }
+    let fmt = sink.format();
+    let rate = u64::from(fmt.sample_rate_hz.max(8_000));
+    let min_cushion_frames = ((rate * u64::from(LIVE_AUDIO_TARGET_CUSHION_MS)) / 1_000) as u32;
+    let max_cushion_frames = ((rate * u64::from(LIVE_AUDIO_MAX_CUSHION_MS)) / 1_000) as u32;
+    Some(LiveRingPacerTarget {
+        ring: Arc::clone(sink.ring()),
+        channels: fmt.channels.max(1),
+        min_cushion_frames,
+        max_cushion_frames,
+    })
+}
+
 /// RAII background audio-period pacer signaling a guest Win32 event handle every `period`
 /// while started. Holds only `Weak<HleHostState>` so it never prevents host teardown.
 pub(super) struct PeriodicEventPacer {
@@ -215,11 +249,12 @@ pub(super) struct PeriodicEventPacer {
 }
 
 impl PeriodicEventPacer {
-    pub(super) fn start(
+    pub(super) fn start_with_ring(
         host_weak: Weak<HleHostState>,
         period: Duration,
         initial_event: usize,
         thread_name: &str,
+        ring_target: Option<LiveRingPacerTarget>,
     ) -> Self {
         let control = Arc::new(PacerControl {
             stop_lock: Mutex::new(false),
@@ -231,7 +266,7 @@ impl PeriodicEventPacer {
         let period = period.max(Duration::from_millis(1));
         let worker = thread::Builder::new()
             .name(thread_name.to_owned())
-            .spawn(move || run_pacer_loop(host_weak, ctrl, period))
+            .spawn(move || run_pacer_loop(host_weak, ctrl, period, ring_target))
             .ok();
         Self { control, worker }
     }
@@ -278,7 +313,13 @@ impl Drop for PeriodicEventPacer {
     }
 }
 
-fn run_pacer_loop(host_weak: Weak<HleHostState>, control: Arc<PacerControl>, period: Duration) {
+fn run_pacer_loop(
+    host_weak: Weak<HleHostState>,
+    control: Arc<PacerControl>,
+    period: Duration,
+    ring_target: Option<LiveRingPacerTarget>,
+) {
+    let fast_period = (period / 2).max(Duration::from_millis(2));
     let mut next_tick = Instant::now() + period;
     loop {
         let mut stopped = control.stop_lock.lock();
@@ -293,18 +334,32 @@ fn run_pacer_loop(host_weak: Weak<HleHostState>, control: Arc<PacerControl>, per
         }
         drop(stopped);
 
-        // Advance deadline cleanly without burst catch-up after long pauses.
-        let now = Instant::now();
-        next_tick = if next_tick + period < now {
-            now + period
-        } else {
-            next_tick + period
-        };
-
         let Some(host) = host_weak.upgrade() else {
             break;
         };
-        if control.running.load(Ordering::Acquire) {
+        let running = control.running.load(Ordering::Acquire);
+        let (should_signal, step) = if running && let Some(ref rt) = ring_target {
+            let avail = rt.ring.available_frames(rt.channels);
+            if avail < rt.min_cushion_frames {
+                (true, fast_period)
+            } else if avail >= rt.max_cushion_frames {
+                (false, period)
+            } else {
+                (true, period)
+            }
+        } else {
+            (running, period)
+        };
+
+        // Advance deadline cleanly without burst catch-up after long pauses.
+        let now = Instant::now();
+        next_tick = if next_tick + step < now {
+            now + step
+        } else {
+            next_tick + step
+        };
+
+        if should_signal {
             let handle = control.event_handle.load(Ordering::Acquire);
             if handle != 0 {
                 let ev = host.handles.lock().get_event(handle);

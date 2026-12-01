@@ -9,12 +9,9 @@ use std::time::Instant;
 
 use vk_os_pal::{GamepadButtons, GamepadState, InputSource, MouseState, PalError, WindowEvent};
 
-use crate::abi::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, checked_ref, checked_write, hle_ffi_guard};
 use crate::gameinput_abi::{
-    ERROR_DEVICE_NOT_CONNECTED, GameInputKeyState, GameInputMouseState, XINPUT_DEVTYPE_GAMEPAD,
-    XINPUT_DEVSUBTYPE_GAMEPAD, XINPUT_FLAG_GAMEPAD, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
+    GameInputKeyState, GameInputMouseState, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE,
     XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XUSER_MAX_COUNT,
-    XInputCapabilities, XInputGamepad, XInputState, XInputVibration, gamepad_state_to_xinput,
     normalize_stick_axis, normalize_trigger_axis,
 };
 pub use crate::gameinput_com::{
@@ -23,7 +20,8 @@ pub use crate::gameinput_com::{
     GameInputObject, GameInputReadingInner, GameInputReadingObject, GameInputReadingVtable,
     GameInputVtable,
 };
-use crate::host_state::with_active_host;
+pub use crate::gameinput_script::{XInputGetCapabilities, XInputGetState, XInputSetState};
+use crate::gameinput_script::{InputScriptState, evdev_keycode_to_win32_vk};
 
 // Linux `evdev` event types and key/axis codes (standard kernel input ABI).
 pub const EV_SYN: u16 = 0;
@@ -237,6 +235,8 @@ pub struct EvdevGamepadManager {
     mouse: MouseState,
     epoch: Instant,
     sequence_number: u64,
+    script: Option<InputScriptState>,
+    last_script_sample: (u32, i8),
 }
 
 impl Default for EvdevGamepadManager {
@@ -246,7 +246,7 @@ impl Default for EvdevGamepadManager {
 }
 
 impl EvdevGamepadManager {
-    /// Creates a new manager with zero attached controllers.
+    /// Creates a new manager with zero attached controllers and opt-in `LEONIDA_INPUT_SCRIPT`.
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| GamepadSlot::default()),
@@ -255,7 +255,30 @@ impl EvdevGamepadManager {
             mouse: MouseState::default(),
             epoch: Instant::now(),
             sequence_number: 1,
+            script: InputScriptState::from_env(),
+            last_script_sample: (0, 0),
         }
+    }
+
+    /// Replaces the active scripted input timeline (primarily for deterministic testing).
+    pub fn set_input_script(&mut self, script: Option<InputScriptState>) {
+        self.script = script;
+        self.last_script_sample = (0, 0);
+    }
+
+    /// Samples any active `LEONIDA_INPUT_SCRIPT` overlay `(buttons, right_stick_y)` and bumps
+    /// `sequence_number` on state transitions. Zero-cost when no script is configured.
+    pub(crate) fn sample_script_overlay(&mut self, observe_read: bool) -> (u32, f32) {
+        let Some(ref mut script) = self.script else {
+            return (0, 0.0);
+        };
+        let (btns, ry) = script.sample_now(observe_read);
+        let ry_i8 = if ry > 0.5 { 1 } else if ry < -0.5 { -1 } else { 0 };
+        if (btns, ry_i8) != self.last_script_sample {
+            self.last_script_sample = (btns, ry_i8);
+            self.sequence_number = self.sequence_number.saturating_add(1);
+        }
+        (btns, ry)
     }
 
     /// Returns monotonic elapsed microseconds since manager creation.
@@ -343,7 +366,8 @@ impl EvdevGamepadManager {
     pub fn apply_window_event(&mut self, event: &WindowEvent) {
         match *event {
             WindowEvent::Key { scancode, pressed } => {
-                self.set_key_state(scancode, (scancode & 0xFF) as u8, 0, pressed);
+                let (vk, cp) = evdev_keycode_to_win32_vk(scancode);
+                self.set_key_state(scancode, vk, cp, pressed);
             }
             WindowEvent::PointerMotion { dx, dy } => {
                 self.mouse.delta_x += dx;
@@ -398,8 +422,12 @@ impl EvdevGamepadManager {
         self.slots.iter().position(|s| s.connected)
     }
 
-    fn slot_packet_and_state(&self, slot: usize) -> Option<(u32, GamepadState)> {
+    pub(crate) fn slot_packet_and_state(&self, slot: usize) -> Option<(u32, GamepadState)> {
         self.slots.get(slot).filter(|s| s.connected).map(|s| (s.packet_number, s.state))
+    }
+
+    pub(crate) const fn has_script(&self) -> bool {
+        self.script.is_some()
     }
 }
 
@@ -433,6 +461,7 @@ impl InputSource for EvdevGamepadManager {
         if any_event {
             self.sequence_number = self.sequence_number.saturating_add(1);
         }
+        let _ = self.sample_script_overlay(false);
     }
 
     fn gamepad_count(&self) -> usize {
@@ -694,106 +723,4 @@ mod linux_evdev {
         // SAFETY: Writing `struct input_event` of type `EV_FF` starts/stops the uploaded effect.
         unsafe { let _ = libc::write(fd, (&raw const play).cast(), size_of::<LinuxInputEvent>()); }
     }
-}
-
-// ============================================================================
-// 100% `extern "win64"` XInput Exports (`xinput1_4.dll`, `xinput9_1_0.dll`)
-// ============================================================================
-
-/// `xinput1_4!XInputGetState` (`extern "win64"`).
-///
-/// # Safety
-/// `p_state` must be null or a valid, writable, properly aligned [`XInputState`] pointer.
-pub unsafe extern "win64" fn XInputGetState(dw_user_index: u32, p_state: *mut XInputState) -> u32 {
-    hle_ffi_guard(ERROR_DEVICE_NOT_CONNECTED, || {
-        if dw_user_index >= XUSER_MAX_COUNT || p_state.is_null() {
-            return ERROR_INVALID_PARAMETER;
-        }
-        with_active_host(ERROR_DEVICE_NOT_CONNECTED, |host| {
-            let mut mgr = host.input.lock();
-            mgr.poll();
-            let Some((pkt, gs)) = mgr.slot_packet_and_state(dw_user_index as usize) else {
-                return ERROR_DEVICE_NOT_CONNECTED;
-            };
-            let out = XInputState {
-                dw_packet_number: pkt,
-                gamepad: gamepad_state_to_xinput(&gs),
-            };
-            // SAFETY: Validated non-null and aligned by `checked_write`.
-            if unsafe { checked_write(p_state, out) } { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
-        })
-    })
-}
-
-/// `xinput1_4!XInputSetState` (`extern "win64"`).
-///
-/// # Safety
-/// `p_vibration` must be null or a valid, readable, properly aligned [`XInputVibration`] pointer.
-pub unsafe extern "win64" fn XInputSetState(
-    dw_user_index: u32,
-    p_vibration: *const XInputVibration,
-) -> u32 {
-    hle_ffi_guard(ERROR_DEVICE_NOT_CONNECTED, || {
-        if dw_user_index >= XUSER_MAX_COUNT {
-            return ERROR_INVALID_PARAMETER;
-        }
-        // SAFETY: Validated non-null and aligned by `checked_ref`.
-        let Some(vib) = (unsafe { checked_ref(p_vibration) }) else {
-            return ERROR_INVALID_PARAMETER;
-        };
-        let low = f32::from(vib.w_left_motor_speed) / 65535.0;
-        let high = f32::from(vib.w_right_motor_speed) / 65535.0;
-        with_active_host(ERROR_DEVICE_NOT_CONNECTED, |host| {
-            let mut mgr = host.input.lock();
-            match mgr.set_gamepad_rumble(dw_user_index as usize, low, high, 0.0, 0.0) {
-                Ok(()) => ERROR_SUCCESS,
-                Err(_) => ERROR_DEVICE_NOT_CONNECTED,
-            }
-        })
-    })
-}
-
-/// `xinput1_4!XInputGetCapabilities` (`extern "win64"`).
-///
-/// # Safety
-/// `p_capabilities` must be null or a valid, writable, aligned [`XInputCapabilities`] pointer.
-pub unsafe extern "win64" fn XInputGetCapabilities(
-    dw_user_index: u32,
-    dw_flags: u32,
-    p_capabilities: *mut XInputCapabilities,
-) -> u32 {
-    hle_ffi_guard(ERROR_DEVICE_NOT_CONNECTED, || {
-        if dw_user_index >= XUSER_MAX_COUNT
-            || (dw_flags != 0 && dw_flags != XINPUT_FLAG_GAMEPAD)
-            || p_capabilities.is_null()
-        {
-            return ERROR_INVALID_PARAMETER;
-        }
-        with_active_host(ERROR_DEVICE_NOT_CONNECTED, |host| {
-            let mgr = host.input.lock();
-            if mgr.gamepad_state(dw_user_index as usize).is_none() {
-                return ERROR_DEVICE_NOT_CONNECTED;
-            }
-            let caps = XInputCapabilities {
-                dev_type: XINPUT_DEVTYPE_GAMEPAD,
-                sub_type: XINPUT_DEVSUBTYPE_GAMEPAD,
-                flags: 0,
-                gamepad: XInputGamepad {
-                    w_buttons: 0xF3FF,
-                    b_left_trigger: 0xFF,
-                    b_right_trigger: 0xFF,
-                    s_thumb_lx: i16::MAX,
-                    s_thumb_ly: i16::MAX,
-                    s_thumb_rx: i16::MAX,
-                    s_thumb_ry: i16::MAX,
-                },
-                vibration: XInputVibration {
-                    w_left_motor_speed: 0xFF,
-                    w_right_motor_speed: 0xFF,
-                },
-            };
-            // SAFETY: Validated non-null and aligned by `checked_write`.
-            if unsafe { checked_write(p_capabilities, caps) } { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
-        })
-    })
 }

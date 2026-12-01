@@ -162,13 +162,14 @@ unsafe extern "win64" fn rc_release_buffer(
     })
 }
 
-fn decode_wasapi_to_stereo(
+pub(crate) fn decode_wasapi_to_stereo(
     raw: &[u8],
     frames: usize,
     channels: usize,
     fmt: WasapiSampleFmt,
     out: &mut [f32],
 ) {
+    const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let sample_bytes = match fmt {
         WasapiSampleFmt::PcmI16 => 2,
         WasapiSampleFmt::PcmI32 | WasapiSampleFmt::FloatF32 => 4,
@@ -190,12 +191,36 @@ fn decode_wasapi_to_stereo(
     let stride = channels * sample_bytes;
     for f in 0..frames {
         let base = f * stride;
-        let l = read_sample(base);
-        let r = if channels >= 2 {
-            read_sample(base + sample_bytes)
+        let (mut l, mut r) = if channels == 1 {
+            let m = read_sample(base);
+            (m, m)
         } else {
-            l
+            (read_sample(base), read_sample(base + sample_bytes))
         };
+        // Standard ITU-R BS.775 stereo fold-down for 3..=8 channel WAVEFORMATEXTENSIBLE
+        // speaker orders (FL, FR, FC, LFE, BL/SL, BR/SR, [SL, SR]).
+        if channels >= 3 {
+            let center = read_sample(base + 2 * sample_bytes);
+            l += center * SQRT_HALF;
+            r += center * SQRT_HALF;
+        }
+        if channels >= 4 {
+            let lfe = read_sample(base + 3 * sample_bytes);
+            l += lfe * 0.5;
+            r += lfe * 0.5;
+        }
+        if channels >= 5 {
+            l += read_sample(base + 4 * sample_bytes) * SQRT_HALF;
+        }
+        if channels >= 6 {
+            r += read_sample(base + 5 * sample_bytes) * SQRT_HALF;
+        }
+        if channels >= 7 {
+            l += read_sample(base + 6 * sample_bytes) * SQRT_HALF;
+        }
+        if channels >= 8 {
+            r += read_sample(base + 7 * sample_bytes) * SQRT_HALF;
+        }
         out[f * 2] = l.clamp(-1.0, 1.0);
         out[f * 2 + 1] = r.clamp(-1.0, 1.0);
     }

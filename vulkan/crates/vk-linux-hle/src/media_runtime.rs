@@ -10,13 +10,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use vk_linux_loader::GuestThreadContext;
-use vk_os_pal::{InputSource, WindowHost};
+use vk_os_pal::{AudioSink, InputSource, WindowHost};
 
 use crate::host_state::{HleHostState, current_tid_u32};
+use crate::pipewire_audio::PipeWireSinkMode;
 use crate::wayland_window::WaylandWindow;
 
 /// Configuration for [`HostMediaRuntime`] background threads.
@@ -74,6 +75,17 @@ impl MediaShared {
             input_ticks: AtomicU64::new(0),
             window_events_pumped: AtomicU64::new(0),
         })
+    }
+
+    fn wait_until_or_stop(&self, deadline: Instant) -> bool {
+        let mut stopped = self.stop_lock.lock();
+        while !*stopped {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let _ = self.stop_cv.wait_until(&mut stopped, deadline);
+        }
+        true
     }
 
     fn wait_interval_or_stop(&self, interval: Duration) -> bool {
@@ -202,11 +214,26 @@ fn run_audio_mixer_loop(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _gs_guard = vk_os_pal::ScopedGuestGs::enter(guest_ctx.teb_mut()).ok();
 
+    let mut next_tick = Instant::now() + interval;
     loop {
         let Some(host) = host_weak.upgrade() else {
             break;
         };
-        let mixed = host.mix_xaudio2_frames(quantum_frames);
+        let backpressure = {
+            let sink = host.audio_sink().lock();
+            if sink.mode() == PipeWireSinkMode::LivePipeWire {
+                let cap_frames =
+                    ((u64::from(sink.format().sample_rate_hz.max(8_000)) * 110) / 1_000) as u32;
+                sink.buffered_frames() >= cap_frames
+            } else {
+                false
+            }
+        };
+        let mixed = if backpressure {
+            0
+        } else {
+            host.mix_xaudio2_frames(quantum_frames)
+        };
         shared.audio_ticks.fetch_add(1, Ordering::Release);
         if mixed > 0 {
             shared
@@ -214,9 +241,15 @@ fn run_audio_mixer_loop(
                 .fetch_add(mixed as u64, Ordering::Release);
         }
         drop(host);
-        if shared.wait_interval_or_stop(interval) {
+        if shared.wait_until_or_stop(next_tick) {
             break;
         }
+        let now = Instant::now();
+        next_tick = if next_tick + interval < now {
+            now + interval
+        } else {
+            next_tick + interval
+        };
     }
 }
 

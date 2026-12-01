@@ -15,6 +15,7 @@ pub mod bindless_descriptors;
 mod bindless_fallbacks;
 mod bindless_views;
 pub mod compile_gate_adapter;
+mod cpu_tex_sync;
 pub mod detile_bridge;
 pub mod error;
 mod present_bridge;

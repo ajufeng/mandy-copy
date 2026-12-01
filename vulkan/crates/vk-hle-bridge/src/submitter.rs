@@ -53,6 +53,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) owned_textures: Arc<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
     pub(crate) owned_pipelines: RwLock<FxHashMap<PipelineId, Arc<CompiledPipeline>>>,
     pub(crate) texture_va_to_id: RwLock<FxHashMap<u64, ResourceId>>,
+    pub(crate) cpu_tex_sync: crate::cpu_tex_sync::CpuTextureSyncManager,
     pub(crate) sparse_bridge: RwLock<Option<Arc<LiveSparseBridge>>>,
     pub(crate) address_space: RwLock<Option<Arc<AddressSpace>>>,
     pub(crate) descriptor_mgr: RwLock<Option<Weak<BridgeDescriptorManager>>>,
@@ -135,6 +136,7 @@ impl LiveVulkanSubmitter {
             owned_textures,
             owned_pipelines: RwLock::new(FxHashMap::default()),
             texture_va_to_id: RwLock::new(FxHashMap::default()),
+            cpu_tex_sync: crate::cpu_tex_sync::CpuTextureSyncManager::new(),
             sparse_bridge: RwLock::new(None),
             address_space: RwLock::new(None),
             descriptor_mgr: RwLock::new(None),
@@ -519,10 +521,9 @@ impl LiveVulkanSubmitter {
         let sparse_sync = self.prepare_sparse_sync(snapshot)?;
         let bridge_timeline = sparse_sync.as_ref().map_or(0, |s| s.bridge_timeline);
         let abort_guard = crate::submitter_sparse::SparseAbortGuard::arm(self, bridge_timeline);
-
-        // 1.6 Plan post-segment GPU-to-CPU `ReadbackRing` copies strictly OUTSIDE `qpool` so
-        //     recording inside `qpool` never locks `bridge.inner` or `AddressSpace` (eliminates
-        //     `bridge.inner <-> qpool` AB-BA deadlock).
+        let cpu_tex_uploads =
+            self.prepare_cpu_texture_uploads(role, &list, seg, sparse_sync.as_ref());
+        // 1.6 Plan post-segment GPU-to-CPU `ReadbackRing` copies strictly OUTSIDE `qpool`.
         let dispatched_ticket = Arc::new(AtomicU64::new(0));
         let planned_readbacks = self.plan_sparse_post_readbacks(
             role,
@@ -531,19 +532,10 @@ impl LiveVulkanSubmitter {
             bridge_timeline,
         )?;
 
-        // 2. Record under per-queue `pool_slot` using shared immutable `Arc<ReplayPipelines>`
-        //    and shared `self.resources.read()` (so Direct, AsyncCompute, and AsyncCopy record
-        //    concurrently without serializing on each other!). Reserve `submit_seq` while still
-        //    holding `self.resources.read()` so concurrent `on_destroy_resource(id)` (which takes
-        //    `self.resources.write()` before snapshotting `global_submit_seq`) always sees
-        //    `retire_seq >= submit_seq`, merge any per-queue image-layout overlay cleanly, push
-        //    `InFlightBatch` BEFORE releasing `qpool`, and DROP `qpool` strictly BEFORE calling
-        //    blocking `self.scheduler.submit()`!
-        let pipelines = self
-            .replay_pipelines
-            .read()
-            .as_ref()
-            .cloned()
+        // 2. Record under per-queue `pool_slot` with shared `ReplayPipelines` and `resources.read()`.
+        //    Reserve `submit_seq` under `resources.read()`, merge layout overlay, push `InFlightBatch`,
+        //    and drop `qpool` strictly BEFORE blocking `scheduler.submit()`.
+        let pipelines = self.replay_pipelines.read().as_ref().cloned()
             .ok_or_else(|| BridgeError::DeviceLost("ReplayPipelines already torn down".into()))?;
         let role_idx = queue_role_index(role);
         let pool_slot = &self.queue_pools[role_idx];
@@ -572,16 +564,23 @@ impl LiveVulkanSubmitter {
                 // SAFETY: `cmd` is recording on the graphics-capable `Direct` queue family.
                 unsafe { emit_initial_dynamic_state_defaults(&self.device, cmd) };
             }
-            // SAFETY: `cmd` is recording on `role`'s family outside any render pass.
-            unsafe { self.record_sparse_pre_uploads(cmd, role, sparse_sync.as_ref()) };
-
             qpool.layout_overlay.clear();
             let qpool_ref = &mut *qpool;
-            // Hold shared `self.resources.read()` across BOTH concurrent replay AND
-            // `global_submit_seq` bump so `on_destroy_resource(id)` (`resources.write()`)
-            // cannot observe a stale `seq < submit_seq`.
+            // Hold shared `self.resources.read()` across sparse/texture pre-uploads, replay, AND
+            // `global_submit_seq` bump so `on_destroy_resource(id)` never races a recording batch.
             let (replay_res, submit_seq) = {
                 let resources = self.resources.read();
+                // SAFETY: `cmd` is recording on `role`'s queue family outside any render pass.
+                unsafe {
+                    self.record_sparse_and_texture_pre_uploads(
+                        cmd,
+                        role,
+                        sparse_sync.as_ref(),
+                        &resources,
+                        &mut qpool_ref.layout_overlay,
+                        &cpu_tex_uploads,
+                    );
+                }
                 // SAFETY: `cmd` is recording on `role`'s queue family outside any render pass.
                 let res = unsafe {
                     qpool_ref.recorder.replay_segment_shared(
@@ -620,6 +619,7 @@ impl LiveVulkanSubmitter {
             }
 
             let replay_stats = replayed.stats;
+            self.retire_cpu_texture_staging(submit_seq, cpu_tex_uploads);
             qpool.in_flight.push_back(InFlightBatch {
                 cmd,
                 submit_seq,
@@ -772,6 +772,7 @@ impl LiveVulkanSubmitter {
         self.owned_buffers.write().clear();
         self.owned_pipelines.write().clear();
         self.texture_va_to_id.write().clear();
+        self.cpu_tex_sync.clear();
         self.sparse_bridge.write().take();
         self.address_space.write().take();
         self.descriptor_mgr.write().take();

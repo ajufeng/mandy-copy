@@ -21,6 +21,7 @@ pub mod gameinput_abi;
 mod gameinput_com;
 pub mod gameinput_evdev;
 mod gameinput_history;
+pub mod gameinput_script;
 pub mod host_state;
 mod host_tables;
 pub mod kernelbase;

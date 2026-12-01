@@ -14,14 +14,16 @@ use vk_d3d12x::{ComObject, E_FAIL, E_INVALIDARG, E_POINTER, HResult, S_OK, com_r
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::gameinput_abi::{
-    GAME_INPUT_DEVICE_CONNECTED, GAME_INPUT_DEVICE_INPUT_ENABLED, GAME_INPUT_DEVICE_OUTPUT_ENABLED,
-    GAME_INPUT_KIND_GAMEPAD, GAMEINPUT_E_READING_NOT_FOUND, GameInputGamepadState,
-    GameInputKeyState, GameInputMouseState,
+    AppLocalDeviceId, GAME_INPUT_DEVICE_CONNECTED, GAME_INPUT_DEVICE_INPUT_ENABLED,
+    GAME_INPUT_DEVICE_OUTPUT_ENABLED, GAME_INPUT_KIND_CONTROLLER, GAME_INPUT_KIND_GAMEPAD,
+    GAME_INPUT_KIND_UI_NAVIGATION, GAMEINPUT_E_DEVICE_NOT_FOUND, GAMEINPUT_E_READING_NOT_FOUND,
+    GameInputGamepadState, GameInputKeyState, GameInputMouseState,
 };
 use crate::gameinput_com::{
-    FALLBACK_VIRTUAL_GAMEPAD_SLOT, GAME_INPUT_DEVICE_VTABLE, GAME_INPUT_READING_VTABLE,
-    GameInputDeviceInner, GameInputDeviceObject, GameInputDeviceVtable, GameInputObject,
-    GameInputReadingInner, GameInputReadingObject, GameInputReadingVtable, OwnedDeviceInfo,
+    DeviceCache, FALLBACK_VIRTUAL_GAMEPAD_SLOT, GAME_INPUT_DEVICE_VTABLE,
+    GAME_INPUT_READING_VTABLE, GAME_INPUT_SUPPORTED_GAMEPAD_KINDS, GameInputDeviceObject,
+    GameInputDeviceVtable, GameInputObject, GameInputReadingInner, GameInputReadingObject,
+    GameInputReadingVtable, sample_and_record_snapshot,
 };
 use crate::gameinput_evdev::EvdevGamepadManager;
 
@@ -79,6 +81,7 @@ pub(crate) fn validate_device_slot(
 
 fn spawn_reading_from_snapshot(
     input: &Arc<Mutex<EvdevGamepadManager>>,
+    devices: &Arc<Mutex<DeviceCache>>,
     snap: &ReadingSnapshot,
     out_reading: *mut *mut c_void,
 ) -> HResult {
@@ -86,6 +89,7 @@ fn spawn_reading_from_snapshot(
         &GAME_INPUT_READING_VTABLE,
         GameInputReadingInner {
             input: Arc::clone(input),
+            devices: Arc::clone(devices),
             slot: snap.slot,
             input_kind: snap.input_kind,
             sequence_number: snap.sequence_number,
@@ -144,6 +148,11 @@ fn gi_relative_reading(
     };
     let filter_slot = dev_slot;
     let ref_seq = ref_obj.inner.sequence_number;
+    if forward {
+        // Poll live hardware/Wayland/scripted input so `GetNextReading` loops observe new events
+        // even when the caller does not re-issue `GetCurrentReading`.
+        let _ = sample_and_record_snapshot(obj, input_kind, filter_slot, true);
+    }
     let hist = obj.inner.history.lock();
     let matches = |snap: &&ReadingSnapshot| {
         (input_kind == 0 || (snap.input_kind & input_kind) != 0)
@@ -158,7 +167,7 @@ fn gi_relative_reading(
         return GAMEINPUT_E_READING_NOT_FOUND;
     };
     drop(hist);
-    spawn_reading_from_snapshot(&obj.inner.input, &snap, out_reading)
+    spawn_reading_from_snapshot(&obj.inner.input, &obj.inner.devices, &snap, out_reading)
 }
 
 pub(crate) unsafe extern "win64" fn gi_get_next_reading(
@@ -207,6 +216,7 @@ pub(crate) unsafe extern "win64" fn gi_get_temporal_reading(
             Ok(s) => s,
             Err(hr) => return hr,
         };
+        let _ = sample_and_record_snapshot(obj, GAME_INPUT_SUPPORTED_GAMEPAD_KINDS, dev_slot, false);
         let hist = obj.inner.history.lock();
         let found = hist
             .iter()
@@ -217,7 +227,7 @@ pub(crate) unsafe extern "win64" fn gi_get_temporal_reading(
         let Some(snap) = found else {
             return GAMEINPUT_E_READING_NOT_FOUND;
         };
-        spawn_reading_from_snapshot(&obj.inner.input, &snap, out_reading)
+        spawn_reading_from_snapshot(&obj.inner.input, &obj.inner.devices, &snap, out_reading)
     })
 }
 
@@ -252,7 +262,11 @@ pub(crate) unsafe extern "win64" fn gi_register_device_callback(
         }
         let want_connected =
             enumeration_kind != 0 && (status_filter & GAME_INPUT_DEVICE_CONNECTED) != 0;
-        let want_gamepad = input_kind == 0 || (input_kind & GAME_INPUT_KIND_GAMEPAD) != 0;
+        let gamepad_mask = GAME_INPUT_KIND_GAMEPAD
+            | GAME_INPUT_KIND_UI_NAVIGATION
+            | GAME_INPUT_KIND_CONTROLLER
+            | GAME_INPUT_SUPPORTED_GAMEPAD_KINDS;
+        let want_gamepad = input_kind == 0 || (input_kind & gamepad_mask) != 0;
         if want_connected && want_gamepad {
             let (ts, connected): (u64, Vec<(usize, String, bool)>) = {
                 let mgr = obj.inner.input.lock();
@@ -282,24 +296,72 @@ pub(crate) unsafe extern "win64" fn gi_register_device_callback(
                 | GAME_INPUT_DEVICE_INPUT_ENABLED
                 | GAME_INPUT_DEVICE_OUTPUT_ENABLED;
             for (slot, name, is_hw) in connected {
-                let info_slot = if slot == FALLBACK_VIRTUAL_GAMEPAD_SLOT {
-                    0
-                } else {
-                    slot
-                };
-                let dev = Box::into_raw(ComObject::new_boxed(
-                    &GAME_INPUT_DEVICE_VTABLE,
-                    GameInputDeviceInner {
-                        input: Arc::clone(&obj.inner.input),
-                        slot,
-                        owned_info: OwnedDeviceInfo::new(info_slot, &name, is_hw),
-                    },
-                ));
+                let dev = obj
+                    .inner
+                    .devices
+                    .lock()
+                    .get_or_create_addref(&obj.inner.input, slot, &name, is_hw);
                 // SAFETY: Guest registered a valid `extern "win64"` device callback + context.
                 unsafe { cb(token, context, dev.cast(), ts, connected_status, 0) };
                 // SAFETY: Release temporary reference owned by enumeration dispatch.
                 unsafe { com_release(dev) };
             }
+        }
+        S_OK
+    })
+}
+
+pub(crate) unsafe extern "win64" fn gi_find_device_from_id(
+    this: *mut GameInputObject,
+    value: *const AppLocalDeviceId,
+    out_device: *mut *mut c_void,
+) -> HResult {
+    hle_ffi_guard(E_FAIL, || {
+        if out_device.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: Validated non-null above.
+        if !unsafe { checked_write(out_device, ptr::null_mut()) } {
+            return E_POINTER;
+        }
+        // SAFETY: Validated non-null and aligned by `checked_ref`.
+        let (Some(obj), Some(target_id)) = (unsafe { checked_ref(this) }, unsafe { checked_ref(value) })
+        else {
+            return E_INVALIDARG;
+        };
+        // Ensure at least currently connected / fallback devices exist in cache before lookup.
+        let active_devices: Vec<(usize, String, bool)> = {
+            let mgr = obj.inner.input.lock();
+            let mut list = Vec::new();
+            for s in 0..4usize {
+                if let Some((name, is_hw)) = mgr.slot_metadata(s) {
+                    list.push((s, name, is_hw));
+                }
+            }
+            if list.is_empty() {
+                list.push((
+                    FALLBACK_VIRTUAL_GAMEPAD_SLOT,
+                    "Virtual Keyboard/Mouse Gamepad".to_string(),
+                    false,
+                ));
+            }
+            list
+        };
+        let mut cache = obj.inner.devices.lock();
+        for (slot, name, is_hw) in active_devices {
+            let dev = cache.get_or_create_addref(&obj.inner.input, slot, &name, is_hw);
+            // SAFETY: Release temporary reference; cache retains its persistent reference.
+            unsafe { com_release(dev); }
+        }
+        let Some(found) = cache.find_by_id_addref(target_id) else {
+            return GAMEINPUT_E_DEVICE_NOT_FOUND;
+        };
+        drop(cache);
+        // SAFETY: `out_device` validated non-null and aligned above.
+        if !unsafe { checked_write(out_device, found.cast()) } {
+            // SAFETY: Roll back caller ref on write failure.
+            unsafe { com_release(found); }
+            return E_POINTER;
         }
         S_OK
     })

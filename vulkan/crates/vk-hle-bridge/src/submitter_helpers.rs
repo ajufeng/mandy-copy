@@ -64,6 +64,7 @@ pub struct OwnedGpuImage {
     supports_sampled: bool,
     supports_storage: bool,
     supports_attachment: bool,
+    supports_transfer_dst: bool,
 }
 
 impl OwnedGpuImage {
@@ -466,7 +467,13 @@ impl OwnedGpuImage {
             supports_sampled: usage.contains(vk::ImageUsageFlags::SAMPLED),
             supports_storage: usage.contains(vk::ImageUsageFlags::STORAGE),
             supports_attachment,
+            supports_transfer_dst: usage.contains(vk::ImageUsageFlags::TRANSFER_DST),
         })
+    }
+
+    #[inline]
+    pub(crate) const fn supports_transfer_dst(&self) -> bool {
+        self.supports_transfer_dst
     }
 
     #[inline]

@@ -14,7 +14,8 @@ use ash::vk;
 use rustc_hash::FxHashSet;
 use vk_backend::{DescriptorFilterEngine, QueueRole, VulkanDevice};
 use vk_memory::{
-    DescriptorPatchPlan, FrameHandle, PAGE_SIZE, PhysFrameId, SnapshotDelta, UploadPlan,
+    AddressSpace, DescriptorPatchPlan, FrameHandle, PAGE_SIZE, PhysFrameId, SnapshotDelta,
+    UploadPlan,
 };
 
 use crate::error::BridgeError;
@@ -67,6 +68,79 @@ pub struct PreparedUploadBatch {
     pub direct_bytes: u64,
     pub staged_bytes: u64,
     pub descriptor_patches: u64,
+}
+
+impl PreparedUploadBatch {
+    /// Returns `true` if this batch records any GPU buffer write (`vkCmdCopyBuffer` / `vkCmdFillBuffer` / `vkCmdUpdateBuffer`).
+    #[inline]
+    pub fn has_gpu_writes(&self) -> bool {
+        !self.zero_fills.is_empty()
+            || !self.staged_copies.is_empty()
+            || !self.inline_patches.is_empty()
+    }
+}
+
+/// Resolves every mapped guest 64 KiB page VA for dirty frames in `delta` directly from
+/// `address_space` (strictly OUTSIDE `bridge.inner` lock) so `TitleCpu` textures placed outside
+/// the Vulkan sparse arena aperture still observe live CPU edits.
+pub(crate) fn collect_address_space_dirty_vas(
+    address_space: &AddressSpace,
+    delta: Option<&SnapshotDelta>,
+) -> Vec<u64> {
+    let Some(d) = delta else {
+        return Vec::new();
+    };
+    let mut seen_frames: FxHashSet<FrameHandle> = FxHashSet::default();
+    let mut seen_vas: FxHashSet<u64> = FxHashSet::default();
+    let mut out = Vec::new();
+    for span in &d.spans {
+        if span.len == 0 || !seen_frames.insert(span.frame) {
+            continue;
+        }
+        for va in address_space.mapped_vas_for_frame(span.frame) {
+            if seen_vas.insert(va) {
+                out.push(va);
+            }
+        }
+    }
+    out
+}
+
+/// Collects deduplicated 64 KiB page-aligned guest VAs touched by `page_updates`, `aspace_vas`,
+/// or `delta`.
+pub(crate) fn collect_dirty_page_vas(
+    pool: &LiveBackingPool,
+    page_updates: &[(u64, bool)],
+    aspace_vas: &[u64],
+    delta: Option<&SnapshotDelta>,
+) -> Vec<u64> {
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    let mut out = Vec::new();
+    for &(va, bound) in page_updates {
+        if bound && seen.insert(va) {
+            out.push(va);
+        }
+    }
+    for &va in aspace_vas {
+        if seen.insert(va) {
+            out.push(va);
+        }
+    }
+    if let Some(d) = delta {
+        for span in &d.spans {
+            if span.len == 0 {
+                continue;
+            }
+            if let Some(vas) = pool.frame_to_vas.get(&span.frame) {
+                for &va in vas {
+                    if seen.insert(va) {
+                        out.push(va);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Writes `slice` into either the persistent `StagingRing` (only when neither this chunk wrapped

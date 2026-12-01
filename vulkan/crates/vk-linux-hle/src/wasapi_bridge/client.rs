@@ -16,12 +16,12 @@ use vk_os_pal::AudioSink;
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::host_state::with_active_host;
-use crate::pipewire_audio::PipeWireAudioSink;
+use crate::pipewire_audio::{PipeWireAudioSink, PipeWireSinkMode};
 use crate::xaudio2_abi::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WaveFormatEx, WaveFormatExtensible,
 };
-use super::props_pacer::PeriodicEventPacer;
+use super::props_pacer::{LIVE_AUDIO_TARGET_CUSHION_MS, PeriodicEventPacer, live_ring_target};
 use super::render_client::spawn_render_client;
 use super::{
     AUDCLNT_E_ALREADY_INITIALIZED, AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_UNSUPPORTED_FORMAT,
@@ -76,6 +76,23 @@ impl AudioClientState {
     }
 
     pub(super) fn current_padding(&mut self) -> u32 {
+        let live_padding = {
+            let sink = self.sink.lock();
+            if sink.mode() == PipeWireSinkMode::LivePipeWire {
+                let fmt = sink.format();
+                let buffered = sink.buffered_frames();
+                let target_cushion =
+                    ((u64::from(fmt.sample_rate_hz.max(8_000)) * u64::from(LIVE_AUDIO_TARGET_CUSHION_MS))
+                        / 1_000) as u32;
+                let base = target_cushion.saturating_sub(self.buffer_frames / 2);
+                Some(buffered.saturating_sub(base).min(self.buffer_frames))
+            } else {
+                None
+            }
+        };
+        if let Some(pad) = live_padding {
+            return pad;
+        }
         self.advance_clock();
         self.written_frames.saturating_sub(self.played_frames) as u32
     }
@@ -226,12 +243,14 @@ unsafe extern "win64" fn ac_initialize(
             let period =
                 Duration::from_nanos((period_hns.clamp(10_000, 10_000_000) as u64).saturating_mul(100));
             let ev = st.event_handle;
+            let ring_target = live_ring_target(&st.sink.lock());
             with_active_host(None, |host| {
-                Some(PeriodicEventPacer::start(
+                Some(PeriodicEventPacer::start_with_ring(
                     Arc::downgrade(host),
                     period,
                     ev,
                     "leonida-wasapi-audio",
+                    ring_target,
                 ))
             })
         } else {

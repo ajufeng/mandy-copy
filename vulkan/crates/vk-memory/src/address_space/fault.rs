@@ -7,7 +7,10 @@ use smallvec::SmallVec;
 
 use crate::error::MemoryError;
 use crate::radix::{FrameState, MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC};
-use crate::va_map::{MAX_GUEST_VA, MappingLease, PAGE_SIZE, PhysFrameId, align_down_page, va_stripe_index};
+use crate::va_map::{
+    FrameHandle, MAX_GUEST_VA, MappingLease, PAGE_SIZE, PhysFrameId, align_down_page,
+    va_stripe_index,
+};
 
 use super::{AddressSpace, MappingDelta, VehAction};
 
@@ -39,6 +42,21 @@ impl AddressSpace {
         Some((PhysFrameId(leaf.frame_id), (va & (PAGE_SIZE - 1)) as u32))
     }
 
+    /// Returns all currently mapped guest 64 KiB page VAs aliased to `handle`, or empty if the
+    /// frame was freed/recycled or has no active virtual aliases.
+    pub fn mapped_vas_for_frame(&self, handle: FrameHandle) -> SmallVec<[u64; 2]> {
+        let meta = self.meta.read();
+        let Some(frame) = meta
+            .frames
+            .get(handle.id.index())
+            .and_then(|f| f.as_ref())
+            .filter(|f| f.frame_gen == handle.frame_gen)
+        else {
+            return SmallVec::new();
+        };
+        frame.aliased_vas.iter().map(|&(va, _)| va).collect()
+    }
+
     /// Enables or disables mapping brand-new all-zero `XMem` pages as read-only guarded so
     /// untouched pages skip initial dirty scanning and trigger VEH only on actual CPU writes.
     #[inline]
@@ -50,6 +68,36 @@ impl AddressSpace {
     #[inline]
     pub fn initial_guard_enabled(&self) -> bool {
         self.initial_guard_enabled.load(Ordering::Acquire)
+    }
+
+    /// Reads `dst.len()` bytes starting at mapped guest `va` (within a single 64 KiB page) via
+    /// its internal always-readable `SectionView`, returning `true` if the page is mapped and read.
+    pub fn read_mapped_page_slice(&self, va: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        let page_off = (va & (PAGE_SIZE - 1)) as usize;
+        if page_off.checked_add(dst.len()).is_none_or(|end| end > PAGE_SIZE as usize) {
+            return false;
+        }
+        let sec = {
+            let page_va = align_down_page(va);
+            let Some(leaf) = self.radix.load(page_va) else {
+                return false;
+            };
+            if !leaf.is_mapped() {
+                return false;
+            }
+            let meta = self.meta.read();
+            let Some(frame) = meta.frames.get(leaf.frame_id as usize).and_then(|f| f.as_ref()) else {
+                return false;
+            };
+            let Some(sec) = frame.host_section.clone() else {
+                return false;
+            };
+            sec
+        };
+        sec.read_bytes(page_off, dst).is_ok()
     }
 
     /// Reads a 4-byte or 8-byte little-endian word from a mapped guest `va` via its internal
@@ -384,6 +432,43 @@ impl<'a> KernelWritePin<'a> {
 impl Drop for KernelWritePin<'_> {
     fn drop(&mut self) {
         self.finish_internal(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address_space::{AddressSpaceConfig, WritePolicy};
+    use crate::protect::VirtualPageProtectOps;
+    use crate::section::SectionView;
+    use std::sync::Arc;
+
+    #[test]
+    fn read_mapped_page_slice_reads_resident_bytes_and_rejects_unmapped_or_cross_page() {
+        let space = AddressSpace::try_new(
+            AddressSpaceConfig::default(),
+            Arc::new(VirtualPageProtectOps::new()),
+        )
+        .expect("address space");
+        let sec = SectionView::try_new_zeroed().expect("section view");
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        sec.write_bytes(128, &payload).expect("write payload");
+        let frame = space
+            .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+            .expect("frame");
+        let base_va = 0x0000_000E_0010_0000u64;
+        space.map_va(base_va, frame, 1, 0).expect("map page");
+
+        let mut dst = [0u8; 8];
+        assert!(space.read_mapped_page_slice(base_va + 128, &mut dst));
+        assert_eq!(dst, payload);
+
+        // Empty slice on mapped page succeeds trivially.
+        assert!(space.read_mapped_page_slice(base_va, &mut []));
+        // Cross-page slice is rejected safely.
+        assert!(!space.read_mapped_page_slice(base_va + PAGE_SIZE - 4, &mut dst));
+        // Unmapped VA returns false.
+        assert!(!space.read_mapped_page_slice(base_va + PAGE_SIZE, &mut dst));
     }
 }
 

@@ -6,13 +6,18 @@ use std::sync::{Arc, Weak};
 
 use ash::vk;
 use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
 use vk_backend::QueueRole;
-use vk_cmd_ir::{PipelineId, RecordedCommandList, ResourceId, Segment};
+use vk_cmd_ir::{
+    Command, PipelineId, RecordedCommandList, ResourceBarrier, ResourceId, Segment,
+    TextureCopyLocation,
+};
 use vk_memory::{AddressSpace, PhysFrameId, SubmissionSnapshot};
 use vk_scheduler::{DispatchOutcome, FenceId, WaitSet};
 use vk_textures::TextureRegistry;
 
 use crate::bindless_descriptors::BridgeDescriptorManager;
+use crate::cpu_tex_sync::{PreparedCpuTextureBatch, record_cpu_texture_uploads};
 use crate::error::BridgeError;
 use crate::sparse_bridge::readback::WriteBackRange;
 use crate::sparse_bridge::{LiveSparseBridge, PreparedReadbackBatch, PreparedSubmissionSync};
@@ -167,23 +172,81 @@ impl LiveVulkanSubmitter {
         Ok(Some(sync))
     }
 
-    /// Records staged sparse uploads / inline descriptor patches at the start of `cmd`.
+    /// Prepares dirty `TitleCpu` texture uploads strictly OUTSIDE `qpool`.
+    ///
+    /// On [`QueueRole::AsyncCopy`], only textures referenced by `(list, seg)` are drained so
+    /// unrelated sampled textures remain pending for `Direct` / `AsyncCompute` to transition
+    /// directly into `SHADER_READ_ONLY_OPTIMAL`.
+    pub(crate) fn prepare_cpu_texture_uploads(
+        &self,
+        role: QueueRole,
+        list: &RecordedCommandList,
+        seg: &Segment,
+        sync: Option<&PreparedSubmissionSync>,
+    ) -> PreparedCpuTextureBatch {
+        let dirty_pages = sync.map_or(&[][..], |s| &s.dirty_page_vas);
+        let aspace = self.address_space.read().as_ref().cloned();
+        let resources = self.resources.read();
+        let copy_filter = (role == QueueRole::AsyncCopy)
+            .then(|| collect_segment_referenced_resources(list, seg));
+        self.cpu_tex_sync.prepare_uploads(
+            &self.device,
+            &self.suballoc,
+            &resources,
+            aspace.as_ref(),
+            dirty_pages,
+            copy_filter.as_ref(),
+        )
+    }
+
+    /// Records staged sparse uploads, inline descriptor patches, and dirty `TitleCpu` texture
+    /// uploads at the start of `cmd`.
     ///
     /// # Safety
     /// `cmd` must be recording on `role`'s family outside any render pass instance.
-    pub(crate) unsafe fn record_sparse_pre_uploads(
+    pub(crate) unsafe fn record_sparse_and_texture_pre_uploads(
         &self,
         cmd: vk::CommandBuffer,
         role: QueueRole,
         sync: Option<&PreparedSubmissionSync>,
+        resources: &vk_replay::ReplayResourceTable,
+        layout_overlay: &mut vk_replay::ImageLayoutOverlay,
+        tex_batch: &PreparedCpuTextureBatch,
     ) {
-        let Some(sync) = sync else {
-            return;
-        };
-        if let Some(bridge) = self.sparse_bridge.read().as_ref().cloned() {
+        let mut has_sparse_gpu_writes = false;
+        if let Some(sync) = sync
+            && let Some(bridge) = self.sparse_bridge.read().as_ref().cloned()
+        {
+            has_sparse_gpu_writes = sync.upload_batch.has_gpu_writes();
             // SAFETY: Caller upholds recording state outside dynamic rendering.
             unsafe {
                 bridge.record_pre_segment_uploads(cmd, role, sync);
+            }
+        }
+        // SAFETY: Caller upholds recording state outside dynamic rendering.
+        unsafe {
+            record_cpu_texture_uploads(
+                &self.device,
+                cmd,
+                role,
+                resources,
+                layout_overlay,
+                tex_batch,
+                has_sparse_gpu_writes,
+            );
+        }
+    }
+
+    /// Retires staging buffers created for `PreparedCpuTextureBatch` at `submit_seq`.
+    pub(crate) fn retire_cpu_texture_staging(
+        &self,
+        submit_seq: u64,
+        mut batch: PreparedCpuTextureBatch,
+    ) {
+        if !batch.staging_buffers.is_empty() {
+            let mut retired = self.retired_buffers.lock();
+            for buf in batch.staging_buffers.drain(..) {
+                retired.push_back((submit_seq, buf));
             }
         }
     }
@@ -324,4 +387,52 @@ impl LiveVulkanSubmitter {
         let receipt = self.scheduler.enqueue_fence_signal(role, fence_id, value)?;
         Ok(receipt.wait()?)
     }
+}
+
+/// Collects all [`ResourceId`]s explicitly referenced by copy/barrier commands in `(list, seg)`.
+fn collect_segment_referenced_resources(
+    list: &RecordedCommandList,
+    seg: &Segment,
+) -> FxHashSet<ResourceId> {
+    let mut ids = FxHashSet::default();
+    let arena = list.arena();
+    for cmd in list.segment_commands(seg) {
+        match *cmd {
+            Command::CopyTextureRegion(desc_ref) => {
+                let d = arena.get_one(desc_ref);
+                let (
+                    TextureCopyLocation::Subresource { resource: dst, .. }
+                    | TextureCopyLocation::PlacedFootprint { resource: dst, .. }
+                ) = d.dst;
+                let (
+                    TextureCopyLocation::Subresource { resource: src, .. }
+                    | TextureCopyLocation::PlacedFootprint { resource: src, .. }
+                ) = d.src;
+                ids.insert(dst);
+                ids.insert(src);
+            }
+            Command::CopyResource { dst, src } => {
+                ids.insert(dst);
+                ids.insert(src);
+            }
+            Command::ResolveSubresource(desc_ref) => {
+                let d = arena.get_one(desc_ref);
+                ids.insert(d.dst);
+                ids.insert(d.src);
+            }
+            Command::ResourceBarrier { barriers } => {
+                for b in arena.get(barriers) {
+                    match *b {
+                        ResourceBarrier::Transition { resource, .. }
+                        | ResourceBarrier::EnhancedTexture { resource, .. } => {
+                            ids.insert(resource);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
 }

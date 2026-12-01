@@ -344,3 +344,36 @@ use crate::radix::{MAP_FLAG_IS_MEM_MAPPED, MAP_FLAG_ORIG_EXEC};
             VehAction::ContinueSearch
         );
     }
+
+    #[test]
+    fn mapped_vas_for_frame_tracks_aliases_and_rejects_stale_gen() {
+        let os = Arc::new(VirtualPageProtectOps::new());
+        let space = AddressSpace::try_new(
+            AddressSpaceConfig {
+                max_frames: 64,
+                piece_hash_lru_cap_bytes: 1024 * 1024,
+                snapshot_ring_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+            os,
+        )
+        .unwrap();
+        let sec = SectionView::try_new_zeroed().unwrap();
+        let h = space
+            .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+            .unwrap();
+        assert!(space.mapped_vas_for_frame(h).is_empty());
+
+        let va1 = 0x2_0010_0000u64;
+        let va2 = 0x2_0020_0000u64;
+        space.map_va(va1, h, 1, MAP_FLAG_IS_MEM_MAPPED).unwrap();
+        space.map_va(va2, h, 2, MAP_FLAG_IS_MEM_MAPPED).unwrap();
+        let vas = space.mapped_vas_for_frame(h);
+        assert_eq!(vas.as_slice(), &[va1, va2]);
+
+        let stale = crate::va_map::FrameHandle::new(h.id, h.frame_gen.wrapping_add(1));
+        assert!(space.mapped_vas_for_frame(stale).is_empty());
+
+        space.unmap_va(va1).unwrap();
+        assert_eq!(space.mapped_vas_for_frame(h).as_slice(), &[va2]);
+    }

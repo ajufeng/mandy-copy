@@ -1333,7 +1333,7 @@ fn hle13_gameinput_fallback_gamepad_and_mouse_state() {
         let d_rel: unsafe extern "win64" fn(*mut c_void) -> u32 = vtable_slot(dev, 2);
         assert_eq!((*d_info(dev)).device_family, GAME_INPUT_FAMILY_VIRTUAL);
         assert_ne!(d_status(dev) & GAME_INPUT_DEVICE_CONNECTED, 0);
-        assert_eq!(d_rel(dev), 0);
+        assert!(d_rel(dev) >= 1, "singleton IGameInputDevice retains cache ref until IGameInput drops");
         assert_eq!(r_rel(gp_r), 0);
 
         // GetMouseState (slot 16) returns live pointer position, button bitmask, and wheel delta.

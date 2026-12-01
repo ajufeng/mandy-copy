@@ -31,7 +31,8 @@ use crate::sparse_bridge::readback::{
     record_readback_copies,
 };
 use crate::sparse_bridge::uploads::{
-    PreparedUploadBatch, plan_delta_uploads, plan_filtered_descriptor_patch, record_upload_batch,
+    PreparedUploadBatch, collect_address_space_dirty_vas, collect_dirty_page_vas,
+    plan_delta_uploads, plan_filtered_descriptor_patch, record_upload_batch,
     resolve_pending_slot_zeros,
 };
 
@@ -58,6 +59,7 @@ pub struct SparseBridgeStats {
 pub struct PreparedSubmissionSync {
     pub upload_batch: PreparedUploadBatch,
     pub touched_frames: Vec<PhysFrameId>,
+    pub dirty_page_vas: Vec<u64>,
     pub bridge_timeline: u64,
 }
 
@@ -414,7 +416,7 @@ impl LiveSparseBridge {
 
         // Step A+B: Serialized outer `sparse_bind_lock` preserves strict `drain -> bind -> bound_pages` order.
         let t_bind = std::time::Instant::now();
-        let mut touched_frames = {
+        let (mut touched_frames, bound_page_updates) = {
             let _bind_guard = self.sparse_bind_lock.lock();
             let deltas = self.address_space.drain_mapping_deltas_up_to(target_seq);
             let prepared = {
@@ -424,9 +426,7 @@ impl LiveSparseBridge {
                     PreparedSparseBindBatch::default()
                 } else {
                     let g_ref = &mut *g;
-                    g_ref
-                        .pool
-                        .build_sparse_batch_for_deltas(&g_ref.arena, &deltas)?
+                    g_ref.pool.build_sparse_batch_for_deltas(&g_ref.arena, &deltas)?
                 }
             };
             let build_ms = t_bind.elapsed().as_millis();
@@ -445,7 +445,7 @@ impl LiveSparseBridge {
                 let _ = receipt.wait()?;
                 self.apply_bound_page_updates(&prepared.page_updates);
             }
-            prepared.touched_frames
+            (prepared.touched_frames, prepared.page_updates)
         };
 
         // Step C.1: Collect candidate `T#` slots under `bridge.inner`, then resolve OUTSIDE `bridge.inner`.
@@ -484,16 +484,17 @@ impl LiveSparseBridge {
             }
         }
 
-        // Step C.2: Plan all `SnapshotDelta` uploads & filtered descriptor patches with zero external locks.
-        let (upload_batch, bridge_timeline) = {
+        // Step C.2: Resolve AddressSpace VAs outside `bridge.inner`, then plan uploads/patches.
+        let aspace_dirty = collect_address_space_dirty_vas(&self.address_space, owned_snap.as_ref().map(|s| &s.delta));
+        let (upload_batch, dirty_page_vas, bridge_timeline) = {
             let mut g = self.inner.lock();
             self.reclaim_completed_locked(&mut g);
+            let dirty_page_vas = collect_dirty_page_vas(&g.pool, &bound_page_updates, &aspace_dirty, owned_snap.as_ref().map(|s| &s.delta));
             let any_gpu_in_flight =
                 !g.in_flight_timelines.is_empty() || !g.preparing_timelines.is_empty();
             let timeline = g.next_bridge_timeline;
             g.next_bridge_timeline += 1;
             g.preparing_timelines.insert(timeline);
-
             let mut upload_batch = PreparedUploadBatch::default();
             let g_ref = &mut *g;
             if let Err(err) = resolve_pending_slot_zeros(
@@ -534,7 +535,6 @@ impl LiveSparseBridge {
                     }
                 }
             }
-
             if !upload_batch.gpu_zeroed_frames.is_empty()
                 || !upload_batch.gpu_zeroed_filtered_vas.is_empty()
             {
@@ -552,9 +552,8 @@ impl LiveSparseBridge {
             for overflow in upload_batch.overflow_buffers.drain(..) {
                 g.overflow_staging.push_back((timeline, overflow));
             }
-            (upload_batch, timeline)
+            (upload_batch, dirty_page_vas, timeline)
         };
-
         if !upload_batch.touched_frames.is_empty() {
             let mut seen: FxHashSet<PhysFrameId> = touched_frames.iter().copied().collect();
             for &fid in &upload_batch.touched_frames {
@@ -564,10 +563,10 @@ impl LiveSparseBridge {
             }
         }
         drop(owned_snap);
-
         Ok(PreparedSubmissionSync {
             upload_batch,
             touched_frames,
+            dirty_page_vas,
             bridge_timeline,
         })
     }

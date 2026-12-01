@@ -648,6 +648,8 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         };
         let binding = tex.replay_binding();
         let view = tex.replay_view(id);
+        let supports_transfer_dst = tex.supports_transfer_dst();
+        let supports_sampled = tex.supports_sampled();
         let prev = {
             let mut owned = self.owned_textures.write();
             if self.destroyed.load(Ordering::Acquire) {
@@ -666,6 +668,17 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         };
         if !gpu_va.is_null() {
             self.texture_va_to_id.write().insert(gpu_va.0, id);
+            self.cpu_tex_sync.register_texture(
+                id,
+                desc,
+                gpu_va,
+                binding.image,
+                binding.aspects,
+                binding.mip_levels,
+                binding.array_layers,
+                supports_transfer_dst,
+                supports_sampled,
+            );
         }
         if let Some(prev) = prev {
             self.retired_textures.lock().push_back((seq, pe, prev));
@@ -678,6 +691,7 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
             return;
         }
         self.texture_va_to_id.write().retain(|_, v| *v != id);
+        self.cpu_tex_sync.unregister_texture(id);
         // Remove from `owned_*` BEFORE capturing `pe`, and purge from `ReplayResourceTable`
         // + snapshot `global_submit_seq` under the SAME `resources.write()` lock that
         // `enqueue_recorded_segment` holds across replay+bump so neither `PresentBridge` nor

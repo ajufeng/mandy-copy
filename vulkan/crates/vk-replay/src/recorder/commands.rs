@@ -552,6 +552,7 @@ impl ReplayRecorder {
                     emit_resource_barriers(
                         &ctx.device,
                         cmd,
+                        queue_role,
                         resources,
                         layouts,
                         &mut self.scratch,
@@ -583,7 +584,7 @@ impl ReplayRecorder {
                 // SAFETY: Outside dynamic rendering.
                 let (rec, clobbered_cmp) = unsafe {
                     ctx.write_value
-                        .record_write_value(cmd, resources, va, value, size, flags)?
+                        .record_write_value(cmd, queue_role, resources, va, value, size, flags)?
                 };
                 if clobbered_cmp {
                     self.state.invalidate_compute_emitted();

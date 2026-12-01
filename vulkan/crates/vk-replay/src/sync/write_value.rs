@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
-use vk_backend::VulkanDevice;
+use vk_backend::{QueueRole, VulkanDevice};
 use vk_cmd_ir::{GpuVa, ValueSize, WriteValueFlags};
 
 use crate::error::{ReplayError, VkResultCtx};
@@ -108,6 +108,7 @@ impl WriteValueEngine {
     pub unsafe fn record_write_value(
         &self,
         cmd: vk::CommandBuffer,
+        queue_role: QueueRole,
         resources: &ReplayResourceTable,
         va: GpuVa,
         value: u64,
@@ -128,16 +129,23 @@ impl WriteValueEngine {
                     )));
                 }
                 // Pre-write barrier: ensure earlier work targeting `va` completes before write.
-                // Note: `vkCmdUpdateBuffer` executes in `VK_PIPELINE_STAGE_2_CLEAR_BIT` under sync2.
+                // Note: `vkCmdUpdateBuffer` executes in `VK_PIPELINE_STAGE_2_CLEAR_BIT` under sync2;
+                // omit `COMPUTE_SHADER` on transfer-only queues (`VUID-09674`).
+                let (pre_dst_stage, pre_dst_access) = match queue_role {
+                    QueueRole::AsyncCopy | QueueRole::SparseBind => (
+                        vk::PipelineStageFlags2::CLEAR,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                    QueueRole::Direct | QueueRole::Present | QueueRole::AsyncCompute => (
+                        vk::PipelineStageFlags2::CLEAR | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE,
+                    ),
+                };
                 let pre = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags2::CLEAR | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE,
-                    )];
+                    .dst_stage_mask(pre_dst_stage)
+                    .dst_access_mask(pre_dst_access)];
                 let pre_dep = vk::DependencyInfo::default().memory_barriers(&pre);
                 // SAFETY: `cmd` is recording outside dynamic rendering.
                 unsafe { raw.cmd_pipeline_barrier2(cmd, &pre_dep) };
@@ -168,6 +176,11 @@ impl WriteValueEngine {
                         false,
                     ));
                 } else {
+                    if matches!(queue_role, QueueRole::AsyncCopy | QueueRole::SparseBind) {
+                        return Err(ReplayError::InvalidArgument(format!(
+                            "WriteValue Immediate BDA compute fallback at {va:?} is unsupported on transfer-only queue {queue_role:?}"
+                        )));
+                    }
                     let bda = resources
                         .resolve_bda(va)
                         .ok_or(ReplayError::UnresolvableVa(va))?;

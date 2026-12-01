@@ -18,7 +18,7 @@ use crate::xaudio2_abi::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_IEEE_FLOAT, WaveFormatEx,
     WaveFormatExtensible,
 };
-use super::props_pacer::{PeriodicEventPacer, PropVariant};
+use super::props_pacer::{PeriodicEventPacer, PropVariant, live_ring_target};
 use super::spatial_stream::spawn_spatial_render_stream;
 use super::{AUDCLNT_E_UNSUPPORTED_FORMAT, DEFAULT_PERIOD_HNS, IID_IUNKNOWN, WasapiVtable};
 
@@ -516,12 +516,14 @@ unsafe extern "win64" fn sac_activate_stream(
             return E_INVALIDARG;
         }
         let period = Duration::from_nanos((DEFAULT_PERIOD_HNS.max(10_000) as u64) * 100);
+        let ring_target = live_ring_target(&obj.sink.lock());
         let pacer = with_active_host(None, |host| {
-            Some(PeriodicEventPacer::start(
+            Some(PeriodicEventPacer::start_with_ring(
                 Arc::downgrade(host),
                 period,
                 params.event_handle,
                 "leonida-spatial-audio",
+                ring_target,
             ))
         });
         let stream = spawn_spatial_render_stream(

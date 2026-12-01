@@ -1,18 +1,21 @@
 //! Synchronization barriers (`vkCmdPipelineBarrier2`), Round 9 Console `GlobalPipelineSync`
 //! (slots `131`/`132`), and in-stream Xbox `WriteValue32/64`.
 
+mod mapping;
 mod write_value;
 
 pub use write_value::{RecordedWriteValue, WriteValueEngine};
 
 use ash::vk;
-use vk_backend::VulkanDevice;
-use vk_cmd_ir::{
-    BarrierAccess, BarrierLayout, BarrierSync, PipelineSyncFlags, ResourceBarrier, ResourceStates,
-};
+use vk_backend::{QueueRole, VulkanDevice};
+use vk_cmd_ir::{BarrierLayout, PipelineSyncFlags, ResourceBarrier};
 
 use crate::resources::{LayoutAccess, ReplayImageBinding, ReplayResourceTable};
 use crate::scratch::EmitScratch;
+use mapping::{
+    SyncStageFeatures, legacy_buffer_state_to_sync2, legacy_state_to_sync2, map_barrier_access,
+    map_barrier_layout, map_barrier_sync, sanitize_stage_and_access_for_queue,
+};
 
 const D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = u32::MAX;
 
@@ -42,11 +45,18 @@ pub unsafe fn emit_global_pipeline_sync(
 /// Lowers legacy D3D12 and Enhanced barriers to `vkCmdPipelineBarrier2` using 0-alloc
 /// [`EmitScratch`] and updates [`ReplayResourceTable::layouts`].
 ///
+/// Sanitizes all stage/access masks to the queue family capabilities of `queue_role`
+/// (`VUID-vkCmdPipelineBarrier2-{src,dst}StageMask-09673/09674`) and translates D3D12
+/// Enhanced discard barriers (`layout_after == BarrierLayout::Undefined`) without emitting
+/// illegal `VK_IMAGE_LAYOUT_UNDEFINED` `newLayout` transitions (`VUID-01198`).
+///
 /// # Safety
-/// `cmd` must be recording **outside** any dynamic rendering instance.
+/// `cmd` must be recording **outside** any dynamic rendering instance on `queue_role`'s family.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn emit_resource_barriers(
     device: &VulkanDevice,
     cmd: vk::CommandBuffer,
+    queue_role: QueueRole,
     resources: &ReplayResourceTable,
     layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
@@ -74,10 +84,13 @@ pub unsafe fn emit_resource_barriers(
                 after,
             } => {
                 if let Some(img) = resources.image(resource) {
-                    let (src_stage, src_access, _) =
-                        legacy_state_to_sync2(before, img, cond);
-                    let (dst_stage, dst_access, new_layout) =
+                    let (raw_src_st, raw_src_ac, _) = legacy_state_to_sync2(before, img, cond);
+                    let (raw_dst_st, raw_dst_ac, new_layout) =
                         legacy_state_to_sync2(after, img, cond);
+                    let (src_stage, src_access) =
+                        sanitize_stage_and_access_for_queue(raw_src_st, raw_src_ac, queue_role);
+                    let (dst_stage, dst_access) =
+                        sanitize_stage_and_access_for_queue(raw_dst_st, raw_dst_ac, queue_role);
 
                     if subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
                         let mips = img.mip_levels.max(1);
@@ -85,6 +98,7 @@ pub unsafe fn emit_resource_barriers(
                         push_image_range_barriers(
                             layouts,
                             scratch,
+                            queue_role,
                             resource,
                             img,
                             0,
@@ -104,6 +118,7 @@ pub unsafe fn emit_resource_barriers(
                             push_image_range_barriers(
                                 layouts,
                                 scratch,
+                                queue_role,
                                 resource,
                                 img,
                                 mip,
@@ -121,8 +136,12 @@ pub unsafe fn emit_resource_barriers(
                     }
                 } else {
                     // Buffer or sparse BDA transition -> global `sync2` memory barrier.
-                    let (src_stage, src_access) = legacy_buffer_state_to_sync2(before, cond);
-                    let (dst_stage, dst_access) = legacy_buffer_state_to_sync2(after, cond);
+                    let (raw_src_st, raw_src_ac) = legacy_buffer_state_to_sync2(before, cond);
+                    let (raw_dst_st, raw_dst_ac) = legacy_buffer_state_to_sync2(after, cond);
+                    let (src_stage, src_access) =
+                        sanitize_stage_and_access_for_queue(raw_src_st, raw_src_ac, queue_role);
+                    let (dst_stage, dst_access) =
+                        sanitize_stage_and_access_for_queue(raw_dst_st, raw_dst_ac, queue_role);
                     scratch.memory_barriers.push(
                         vk::MemoryBarrier2::default()
                             .src_stage_mask(src_stage)
@@ -144,20 +163,24 @@ pub unsafe fn emit_resource_barriers(
                 );
             }
             ResourceBarrier::Uav { .. } => {
+                let (src_stage, src_access) = sanitize_stage_and_access_for_queue(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    queue_role,
+                );
+                let (dst_stage, dst_access) = sanitize_stage_and_access_for_queue(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                    queue_role,
+                );
                 scratch.memory_barriers.push(
                     vk::MemoryBarrier2::default()
-                        .src_stage_mask(
-                            vk::PipelineStageFlags2::ALL_GRAPHICS
-                                | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        )
-                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                        .dst_stage_mask(
-                            vk::PipelineStageFlags2::ALL_GRAPHICS
-                                | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        )
-                        .dst_access_mask(
-                            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-                        ),
+                        .src_stage_mask(src_stage)
+                        .src_access_mask(src_access)
+                        .dst_stage_mask(dst_stage)
+                        .dst_access_mask(dst_access),
                 );
             }
             ResourceBarrier::EnhancedGlobal {
@@ -166,14 +189,24 @@ pub unsafe fn emit_resource_barriers(
                 access_before,
                 access_after,
             } => {
-                let src_stage = map_barrier_sync(sync_before, stage_feats);
-                let dst_stage = map_barrier_sync(sync_after, stage_feats);
+                let raw_src_st = map_barrier_sync(sync_before, stage_feats);
+                let raw_dst_st = map_barrier_sync(sync_after, stage_feats);
+                let (src_stage, src_access) = sanitize_stage_and_access_for_queue(
+                    raw_src_st,
+                    map_barrier_access(access_before, raw_src_st),
+                    queue_role,
+                );
+                let (dst_stage, dst_access) = sanitize_stage_and_access_for_queue(
+                    raw_dst_st,
+                    map_barrier_access(access_after, raw_dst_st),
+                    queue_role,
+                );
                 scratch.memory_barriers.push(
                     vk::MemoryBarrier2::default()
                         .src_stage_mask(src_stage)
-                        .src_access_mask(map_barrier_access(access_before, src_stage))
+                        .src_access_mask(src_access)
                         .dst_stage_mask(dst_stage)
-                        .dst_access_mask(map_barrier_access(access_after, dst_stage)),
+                        .dst_access_mask(dst_access),
                 );
             }
             ResourceBarrier::EnhancedBuffer {
@@ -185,10 +218,18 @@ pub unsafe fn emit_resource_barriers(
                 access_before,
                 access_after,
             } => {
-                let src_stage = map_barrier_sync(sync_before, stage_feats);
-                let dst_stage = map_barrier_sync(sync_after, stage_feats);
-                let src_access = map_barrier_access(access_before, src_stage);
-                let dst_access = map_barrier_access(access_after, dst_stage);
+                let raw_src_st = map_barrier_sync(sync_before, stage_feats);
+                let raw_dst_st = map_barrier_sync(sync_after, stage_feats);
+                let (src_stage, src_access) = sanitize_stage_and_access_for_queue(
+                    raw_src_st,
+                    map_barrier_access(access_before, raw_src_st),
+                    queue_role,
+                );
+                let (dst_stage, dst_access) = sanitize_stage_and_access_for_queue(
+                    raw_dst_st,
+                    map_barrier_access(access_after, raw_dst_st),
+                    queue_role,
+                );
                 if let Some(buf) = resources.buffer(resource) {
                     let eff_size = if size == u64::MAX {
                         vk::WHOLE_SIZE
@@ -236,15 +277,53 @@ pub unsafe fn emit_resource_barriers(
                     }
                     let mips = mip_count.max(1).min(max_mips - first_mip);
                     let layers = array_size.max(1).min(max_layers - first_array_slice);
-                    let src_stage = map_barrier_sync(sync_before, stage_feats);
-                    let dst_stage = map_barrier_sync(sync_after, stage_feats);
-                    let src_access = map_barrier_access(access_before, src_stage);
-                    let dst_access = map_barrier_access(access_after, dst_stage);
+                    let raw_src_st = map_barrier_sync(sync_before, stage_feats);
+                    let raw_dst_st = map_barrier_sync(sync_after, stage_feats);
+                    let (src_stage, src_access) = sanitize_stage_and_access_for_queue(
+                        raw_src_st,
+                        map_barrier_access(access_before, raw_src_st),
+                        queue_role,
+                    );
+                    let (dst_stage, dst_access) = sanitize_stage_and_access_for_queue(
+                        raw_dst_st,
+                        map_barrier_access(access_after, raw_dst_st),
+                        queue_role,
+                    );
                     let new_layout = map_barrier_layout(layout_after, img);
+                    // D3D12 Enhanced Barriers permit `layout_after == UNDEFINED` (discard), whereas
+                    // Vulkan forbids `newLayout == VK_IMAGE_LAYOUT_UNDEFINED` (`VUID-01198`).
+                    // Record any execution/memory dependency as a `MemoryBarrier2` and reset the
+                    // tracked subresource layout to `UNDEFINED` so the next use discards cleanly.
+                    if layout_after == BarrierLayout::Undefined
+                        || new_layout == vk::ImageLayout::UNDEFINED
+                    {
+                        if src_stage != vk::PipelineStageFlags2::NONE
+                            || dst_stage != vk::PipelineStageFlags2::NONE
+                        {
+                            scratch.memory_barriers.push(
+                                vk::MemoryBarrier2::default()
+                                    .src_stage_mask(src_stage)
+                                    .src_access_mask(src_access)
+                                    .dst_stage_mask(dst_stage)
+                                    .dst_access_mask(dst_access),
+                            );
+                        }
+                        layouts.set_range(
+                            resource,
+                            first_mip,
+                            mips,
+                            first_array_slice,
+                            layers,
+                            img.aspects,
+                            vk::ImageLayout::UNDEFINED,
+                        );
+                        continue;
+                    }
                     let force_undefined = layout_before == BarrierLayout::Undefined;
                     push_image_range_barriers(
                         layouts,
                         scratch,
+                        queue_role,
                         resource,
                         img,
                         first_mip,
@@ -276,156 +355,6 @@ pub unsafe fn emit_resource_barriers(
     }
 }
 
-fn legacy_buffer_state_to_sync2(
-    state: ResourceStates,
-    cond_rendering: bool,
-) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
-    let s = state.0;
-    if s == 0 {
-        return (
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-        );
-    }
-    let mut stages = vk::PipelineStageFlags2::empty();
-    let mut access = vk::AccessFlags2::empty();
-    if (s & ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0) != 0 {
-        stages |= vk::PipelineStageFlags2::VERTEX_INPUT
-            | vk::PipelineStageFlags2::ALL_GRAPHICS
-            | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        access |= vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::UNIFORM_READ;
-    }
-    if (s & ResourceStates::INDEX_BUFFER.0) != 0 {
-        stages |= vk::PipelineStageFlags2::INDEX_INPUT;
-        access |= vk::AccessFlags2::INDEX_READ;
-    }
-    if (s & ResourceStates::UNORDERED_ACCESS.0) != 0 {
-        stages |= vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        access |= vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE;
-    }
-    if (s & ResourceStates::NON_PIXEL_SHADER_RESOURCE.0) != 0 {
-        stages |= vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        access |= vk::AccessFlags2::SHADER_READ;
-    }
-    if (s & ResourceStates::PIXEL_SHADER_RESOURCE.0) != 0 {
-        stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-        access |= vk::AccessFlags2::SHADER_READ;
-    }
-    if (s & ResourceStates::INDIRECT_ARGUMENT.0) != 0 {
-        stages |= vk::PipelineStageFlags2::DRAW_INDIRECT;
-        access |= vk::AccessFlags2::INDIRECT_COMMAND_READ;
-        if cond_rendering {
-            stages |= vk::PipelineStageFlags2::CONDITIONAL_RENDERING_EXT;
-            access |= vk::AccessFlags2::CONDITIONAL_RENDERING_READ_EXT;
-        }
-    }
-    if (s & ResourceStates::COPY_DEST.0) != 0 {
-        stages |= vk::PipelineStageFlags2::ALL_TRANSFER;
-        access |= vk::AccessFlags2::TRANSFER_WRITE;
-    }
-    if (s & ResourceStates::COPY_SOURCE.0) != 0 {
-        stages |= vk::PipelineStageFlags2::ALL_TRANSFER;
-        access |= vk::AccessFlags2::TRANSFER_READ;
-    }
-    if stages.is_empty() {
-        stages = vk::PipelineStageFlags2::ALL_COMMANDS;
-        access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
-    }
-    (stages, access)
-}
-
-fn legacy_state_to_sync2(
-    state: ResourceStates,
-    img: ReplayImageBinding,
-    cond_rendering: bool,
-) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
-    let s = state.0;
-    if img.simultaneous_access {
-        let (st, ac) = legacy_buffer_state_to_sync2(state, cond_rendering);
-        return (st, ac, vk::ImageLayout::GENERAL);
-    }
-    if s == ResourceStates::COMMON.0 {
-        let layout = if img.presentable {
-            vk::ImageLayout::PRESENT_SRC_KHR
-        } else {
-            vk::ImageLayout::GENERAL
-        };
-        return (
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-            layout,
-        );
-    }
-    if s == ResourceStates::RENDER_TARGET.0 {
-        return (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::CLEAR,
-            vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_WRITE,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        );
-    }
-    if s == ResourceStates::DEPTH_WRITE.0 {
-        return (
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::CLEAR,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_WRITE,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        );
-    }
-    if s == ResourceStates::DEPTH_READ.0 {
-        return (
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        );
-    }
-    if s == ResourceStates::COPY_DEST.0 {
-        return (
-            vk::PipelineStageFlags2::ALL_TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
-    }
-    if s == ResourceStates::COPY_SOURCE.0 {
-        return (
-            vk::PipelineStageFlags2::ALL_TRANSFER,
-            vk::AccessFlags2::TRANSFER_READ,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        );
-    }
-    if s == ResourceStates::UNORDERED_ACCESS.0 {
-        return (
-            vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            vk::ImageLayout::GENERAL,
-        );
-    }
-    let srv_bits = ResourceStates::PIXEL_SHADER_RESOURCE.0 | ResourceStates::NON_PIXEL_SHADER_RESOURCE.0;
-    if (s & !srv_bits) == 0 {
-        let mut stages = vk::PipelineStageFlags2::empty();
-        if (s & ResourceStates::PIXEL_SHADER_RESOURCE.0) != 0 {
-            stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-        }
-        if (s & ResourceStates::NON_PIXEL_SHADER_RESOURCE.0) != 0 {
-            stages |=
-                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        }
-        let layout = if img.sampled_in_general {
-            vk::ImageLayout::GENERAL
-        } else {
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        };
-        return (stages, vk::AccessFlags2::SHADER_READ, layout);
-    }
-    let (st, ac) = legacy_buffer_state_to_sync2(state, cond_rendering);
-    (st, ac, vk::ImageLayout::GENERAL)
-}
-
 /// Pushes `vk::ImageMemoryBarrier2` entries for `[first_mip..first_mip+mips]` x
 /// `[first_layer..first_layer+layers]`, handling non-uniform subresource layouts and separate
 /// depth/stencil plane layouts (`VK_KHR_separate_depth_stencil_layouts`) cleanly.
@@ -433,6 +362,7 @@ fn legacy_state_to_sync2(
 fn push_image_range_barriers(
     layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
+    queue_role: QueueRole,
     resource: vk_cmd_ir::ResourceId,
     img: ReplayImageBinding,
     first_mip: u32,
@@ -470,7 +400,15 @@ fn push_image_range_barriers(
                         .layer_count(layers),
                 ),
         );
-        layouts.set_range(resource, first_mip, mips, first_layer, layers, img.aspects, new_layout);
+        layouts.set_range(
+            resource,
+            first_mip,
+            mips,
+            first_layer,
+            layers,
+            img.aspects,
+            new_layout,
+        );
         return;
     }
 
@@ -531,17 +469,15 @@ fn push_image_range_barriers(
             if separate_ds && !layouts.depth_stencil_planes_match(resource, m, l) {
                 for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
                     let old = layouts.get(resource, m, l, aspect);
-                    // A plane whose tracked layout was a writable attachment (e.g. stencil plane
-                    // in `STENCIL_ATTACHMENT_OPTIMAL` while depth was read-only) may have pending
-                    // `storeOp = STORE` writes; include `LATE_FRAGMENT_TESTS` +
-                    // `DEPTH_STENCIL_ATTACHMENT_WRITE` so the layout transition has zero WAW hazard.
                     let (mut p_src_stage, mut p_src_access) = (src_stage, src_access);
-                    if matches!(
-                        old,
-                        vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
-                            | vk::ImageLayout::STENCIL_ATTACHMENT_OPTIMAL
-                            | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    ) {
+                    if queue_role == QueueRole::Direct
+                        && matches!(
+                            old,
+                            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+                                | vk::ImageLayout::STENCIL_ATTACHMENT_OPTIMAL
+                                | vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        )
+                    {
                         p_src_stage |= vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
                         p_src_access |= vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
                     }
@@ -587,205 +523,6 @@ fn push_image_range_barriers(
                 );
                 layouts.set(resource, m, l, img.aspects, new_layout);
             }
-        }
-    }
-}
-
-/// D3D12 `D3D12_BARRIER_ACCESS_NO_ACCESS` (`0x8000_0000`).
-const D3D12_BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
-
-/// Enabled device stage features gating optional Vulkan pipeline stage bits (`VUID-03929/03930`).
-#[derive(Clone, Copy, Debug)]
-struct SyncStageFeatures {
-    cond_rendering: bool,
-    geometry_shader: bool,
-    tessellation_shader: bool,
-}
-
-fn map_barrier_sync(sync: BarrierSync, feats: SyncStageFeatures) -> vk::PipelineStageFlags2 {
-    let bits = sync.0;
-    if bits == 0 {
-        return vk::PipelineStageFlags2::NONE;
-    }
-    // `D3D12_BARRIER_SYNC_ALL` (bit 0) subsumes every other sync bit.
-    if (bits & 1) != 0 {
-        return vk::PipelineStageFlags2::ALL_COMMANDS;
-    }
-    let mut out = vk::PipelineStageFlags2::empty();
-    let mut handled = 0u32;
-    if (bits & (1 << 1)) != 0 {
-        // DRAW
-        out |= vk::PipelineStageFlags2::ALL_GRAPHICS;
-        handled |= 1 << 1;
-    }
-    if (bits & (1 << 2)) != 0 {
-        // INDEX_INPUT
-        out |= vk::PipelineStageFlags2::INDEX_INPUT;
-        handled |= 1 << 2;
-    }
-    if (bits & (1 << 3)) != 0 {
-        // VERTEX_SHADING
-        out |= vk::PipelineStageFlags2::VERTEX_INPUT | vk::PipelineStageFlags2::VERTEX_SHADER;
-        if feats.tessellation_shader {
-            out |= vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
-                | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
-        }
-        if feats.geometry_shader {
-            out |= vk::PipelineStageFlags2::GEOMETRY_SHADER;
-        }
-        handled |= 1 << 3;
-    }
-    if (bits & (1 << 4)) != 0 {
-        // PIXEL_SHADING
-        out |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-        handled |= 1 << 4;
-    }
-    if (bits & (1 << 5)) != 0 {
-        // DEPTH_STENCIL
-        out |= vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
-        handled |= 1 << 5;
-    }
-    if (bits & (1 << 6)) != 0 {
-        // RENDER_TARGET
-        out |= vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
-        handled |= 1 << 6;
-    }
-    if (bits & (1 << 7)) != 0 {
-        // COMPUTE_SHADING
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-        handled |= 1 << 7;
-    }
-    if (bits & (1 << 8)) != 0 {
-        // RAYTRACING (XDXR runs on compute)
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-        handled |= 1 << 8;
-    }
-    if (bits & (1 << 9)) != 0 {
-        // COPY (include CLEAR because vkCmdUpdateBuffer / vkCmdFillBuffer execute in CLEAR under sync2)
-        out |= vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::CLEAR;
-        handled |= 1 << 9;
-    }
-    if (bits & (1 << 10)) != 0 {
-        // RESOLVE
-        out |= vk::PipelineStageFlags2::RESOLVE;
-        handled |= 1 << 10;
-    }
-    if (bits & (1 << 11)) != 0 {
-        // EXECUTE_INDIRECT (also covers predication on D3D12)
-        out |= vk::PipelineStageFlags2::DRAW_INDIRECT;
-        if feats.cond_rendering {
-            out |= vk::PipelineStageFlags2::CONDITIONAL_RENDERING_EXT;
-        }
-        handled |= 1 << 11;
-    }
-    if (bits & (1 << 12)) != 0 {
-        // ALL_SHADING
-        out |= vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        handled |= 1 << 12;
-    }
-    if (bits & (1 << 13)) != 0 {
-        // NON_PIXEL_SHADING
-        out |= vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER;
-        if feats.tessellation_shader {
-            out |= vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
-                | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
-        }
-        if feats.geometry_shader {
-            out |= vk::PipelineStageFlags2::GEOMETRY_SHADER;
-        }
-        handled |= 1 << 13;
-    }
-    if (bits & (1 << 14)) != 0 {
-        // EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-        handled |= 1 << 14;
-    }
-    if (bits & (1 << 15)) != 0 {
-        // CLEAR_UNORDERED_ACCESS_VIEW (0x8000 = 1 << 15)
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::CLEAR;
-        handled |= 1 << 15;
-    }
-    if (bits & (1 << 23)) != 0 {
-        // BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-        handled |= 1 << 23;
-    }
-    if (bits & (1 << 24)) != 0 {
-        // COPY_RAYTRACING_ACCELERATION_STRUCTURE
-        out |= vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY;
-        handled |= 1 << 24;
-    }
-    // Conservatively promote any unmapped non-zero bits (e.g. video/split/vendor bits).
-    if (bits & !handled) != 0 || out.is_empty() {
-        out |= vk::PipelineStageFlags2::ALL_COMMANDS;
-    }
-    out
-}
-
-fn map_barrier_access(access: BarrierAccess, stage: vk::PipelineStageFlags2) -> vk::AccessFlags2 {
-    // Note: `access.0 == 0` is `D3D12_BARRIER_ACCESS_COMMON` (all accesses valid for the layout),
-    // NOT `NO_ACCESS` (`0x8000_0000`). Only return `NONE` when `stage == NONE` or `NO_ACCESS` is set.
-    if stage == vk::PipelineStageFlags2::NONE
-        || (access.0 & D3D12_BARRIER_ACCESS_NO_ACCESS) != 0
-    {
-        return vk::AccessFlags2::NONE;
-    }
-    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
-}
-
-fn map_barrier_layout(layout: BarrierLayout, img: ReplayImageBinding) -> vk::ImageLayout {
-    if img.simultaneous_access {
-        return vk::ImageLayout::GENERAL;
-    }
-    match layout {
-        BarrierLayout::Undefined => vk::ImageLayout::UNDEFINED,
-        BarrierLayout::Common | BarrierLayout::GenericRead | BarrierLayout::UnorderedAccess => {
-            vk::ImageLayout::GENERAL
-        }
-        BarrierLayout::RenderTarget => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        BarrierLayout::DepthStencilWrite => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        BarrierLayout::DepthStencilRead => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-        BarrierLayout::ShaderResource => {
-            if img.sampled_in_general {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            }
-        }
-        BarrierLayout::CopySource => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        BarrierLayout::CopyDest => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        BarrierLayout::Present => vk::ImageLayout::PRESENT_SRC_KHR,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn map_barrier_sync_gates_tessellation_and_geometry_stages() {
-        let tess = vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER
-            | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER;
-        let off = SyncStageFeatures {
-            cond_rendering: false,
-            geometry_shader: false,
-            tessellation_shader: false,
-        };
-        let on = SyncStageFeatures {
-            cond_rendering: false,
-            geometry_shader: true,
-            tessellation_shader: true,
-        };
-        for sync in [BarrierSync(1 << 3), BarrierSync(1 << 13)] {
-            let s_off = map_barrier_sync(sync, off);
-            assert!(!s_off.intersects(tess), "VUID-03930: tessellation must be excluded when off");
-            assert!(!s_off.contains(vk::PipelineStageFlags2::GEOMETRY_SHADER));
-            assert!(s_off.contains(vk::PipelineStageFlags2::VERTEX_SHADER));
-
-            let s_on = map_barrier_sync(sync, on);
-            assert!(s_on.contains(tess), "tessellation stages must be included when enabled");
-            assert!(s_on.contains(vk::PipelineStageFlags2::GEOMETRY_SHADER));
         }
     }
 }
