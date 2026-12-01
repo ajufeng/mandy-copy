@@ -431,7 +431,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
 if ($AspectRatio) { $settings.LEONIDA_ASPECT_RATIO = $AspectRatio }
 if ($Ultrawide) { $settings.LEONIDA_NATIVE_ULTRAWIDE = $Ultrawide }
-if ($HudPosition) { $settings.LEONIDA_HUD_POSITION = $HudPosition }
+if ($HudPosition) { $settings.LEONIDA_HUD_POSITION = $HudPosition.ToLowerInvariant() }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
@@ -640,6 +640,7 @@ if ($console -ne 'series-x') {
     $nativeAspect = ''
     $nativeOutput = ''
 } elseif (($nativeAspect -and -not $More.ContainsKey('LEONIDA_NATIVE_ULTRAWIDE')) -or -not $nativeOutput) {
+    $explicitNativeAspect = [bool]$nativeAspect
     if (-not $nativeAspect) { $nativeAspect = 'auto' }
     $settings.LEONIDA_ASPECT_RATIO = $nativeAspect
     $settings.Remove('LEONIDA_NATIVE_ULTRAWIDE')
@@ -647,8 +648,13 @@ if ($console -ne 'series-x') {
     if ($nativeAspect -eq '16:9' -or ($nativeAspect -eq 'auto' -and ($Resolution -eq '2160' -or $More.ContainsKey('LEONIDA_OUTPUT')))) {
         $settings.LEONIDA_NATIVE_ULTRAWIDE = 'off'
     } elseif (Test-Path $leonida) {
-        $nativeOutput = "$(& $leonida aspect-output $nativeAspect)"
-        if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the aspect ratio. Rebuild leonida.exe and try again.' }
+        $nativeOutput = "$(& $leonida aspect-output $nativeAspect 2>$null)".Trim()
+        if ($LASTEXITCODE -ne 0) {
+            if ($explicitNativeAspect) { throw 'Could not resolve the aspect ratio. Rebuild leonida.exe and try again.' }
+            $settings.Remove('LEONIDA_ASPECT_RATIO')
+            $nativeOutput = ''
+            Write-Host 'Using the default output. Rebuild leonida.exe to enable automatic aspect ratio selection.'
+        }
         if (-not $nativeOutput) { $settings.LEONIDA_NATIVE_ULTRAWIDE = 'off' }
     } elseif ($nativeAspect -eq '21:9') {
         $nativeOutput = '3440x1440'

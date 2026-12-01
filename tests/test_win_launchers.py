@@ -115,7 +115,7 @@ $options = @{
     SeriesX = $true
     Resolution = '1080'
     AspectRatio = '21:9'
-    HudPosition = 'off'
+    HudPosition = 'OFF'
 }
 & $env:TEST_NVIDIA_LAUNCHER @options
 & $env:TEST_NVIDIA_LAUNCHER @options -MenuRestart
@@ -135,6 +135,36 @@ $options = @{
             }.items():
                 self.assertEqual([line.split("=", 1)[1] for line in lines if line.startswith(key + "=")], values)
             self.assertFalse(any(line.startswith("LEONIDA_OUTPUT=") for line in lines))
+
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "requires Windows and PowerShell")
+    def test_existing_runtime_without_aspect_command_can_launch_at_default_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            runtime = root / "target" / "diag" / "leonida.exe"
+            runtime.parent.mkdir(parents=True)
+            shutil.copyfile(Path(os.environ["SystemRoot"], "System32", "where.exe"), runtime)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -SeriesX -DryRun -NoDlss -NoFrameGen -NoPrecompile -WindowsBarMB 0
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertIn("LEONIDA_NATIVE_ULTRAWIDE=off", lines)
+            self.assertFalse(any(line.startswith("LEONIDA_ASPECT_RATIO=") for line in lines))
 
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
