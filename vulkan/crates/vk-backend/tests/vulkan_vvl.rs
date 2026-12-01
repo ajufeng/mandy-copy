@@ -687,3 +687,109 @@ fn vvl_negative_syncval_canary_catches_waw_buffer_hazard() {
         "expected SyncVal WAW hazard diagnostic in captured errors, got: {errors:?}"
     );
 }
+
+#[test]
+fn vvl_headless_and_swapchain_devices_share_cache_identity_hash() {
+    let headless_inst = match VulkanInstance::new(&InstanceConfig {
+        app_name: "vk-backend-shared-cache-headless".to_owned(),
+        api_version: vk::make_api_version(0, 1, 4, 0),
+        surface_mode: SurfaceMode::Headless,
+        validation: ValidationMode::Enabled,
+        synchronization_validation: true,
+        request_swapchain_colorspace: false,
+    }) {
+        Ok(i) => Arc::new(i),
+        Err(err) => {
+            eprintln!("SKIP: headless VulkanInstance unavailable: {err}");
+            return;
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let windowed_surface = SurfaceMode::Wayland;
+    #[cfg(target_os = "windows")]
+    let windowed_surface = SurfaceMode::Win32;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let windowed_surface = SurfaceMode::Headless;
+
+    let windowed_inst = match VulkanInstance::new(&InstanceConfig {
+        app_name: "vk-backend-shared-cache-windowed".to_owned(),
+        api_version: vk::make_api_version(0, 1, 4, 0),
+        surface_mode: windowed_surface,
+        validation: ValidationMode::Enabled,
+        synchronization_validation: true,
+        request_swapchain_colorspace: false,
+    }) {
+        Ok(i) => Arc::new(i),
+        Err(err) => {
+            eprintln!("SKIP: windowed VulkanInstance unavailable: {err}");
+            return;
+        }
+    };
+
+    let headless_dev = match VulkanDevice::new(
+        Arc::clone(&headless_inst),
+        &DeviceConfig {
+            allow_bring_up_tier: true,
+            enable_swapchain: false,
+            ..DeviceConfig::default()
+        },
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("SKIP: headless VulkanDevice unavailable: {err}");
+            return;
+        }
+    };
+
+    let swapchain_dev = match VulkanDevice::new(
+        Arc::clone(&windowed_inst),
+        &DeviceConfig {
+            allow_bring_up_tier: true,
+            enable_swapchain: windowed_surface != SurfaceMode::Headless,
+            ..DeviceConfig::default()
+        },
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("SKIP: windowed VulkanDevice unavailable: {err}");
+            drop(headless_dev);
+            return;
+        }
+    };
+
+    assert!(
+        !headless_dev
+            .enabled_extensions()
+            .iter()
+            .any(|e| e == "VK_KHR_swapchain")
+    );
+    if windowed_surface != SurfaceMode::Headless {
+        assert!(
+            swapchain_dev
+                .enabled_extensions()
+                .iter()
+                .any(|e| e == "VK_KHR_swapchain")
+        );
+    }
+    assert_eq!(
+        headless_dev.cache_identity_hash(),
+        swapchain_dev.cache_identity_hash(),
+        "headless and windowed devices on the same adapter MUST share one `.vkcache` namespace"
+    );
+
+    drop(swapchain_dev);
+    drop(headless_dev);
+    assert_eq!(
+        headless_inst.validation_error_count(),
+        0,
+        "expected 0 headless VVL errors, got: {:?}",
+        headless_inst.validation_errors()
+    );
+    assert_eq!(
+        windowed_inst.validation_error_count(),
+        0,
+        "expected 0 windowed VVL errors, got: {:?}",
+        windowed_inst.validation_errors()
+    );
+}

@@ -307,7 +307,7 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
     let base_mask = base.feature_extension_mask();
     let base_hash = compute_cache_identity_hash(&base, DriverQuirks::default(), &[]);
     type CapToggle = (&'static str, fn(&mut DeviceCapabilities));
-    let toggles: [CapToggle; 39] = [
+    let toggles: [CapToggle; 38] = [
         ("texture_compression_bc", |c| c.texture_compression_bc = true),
         ("shader_sampled_image_array_dynamic_indexing", |c| {
             c.shader_sampled_image_array_dynamic_indexing = true
@@ -362,7 +362,6 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         }),
         ("mesh_shader_queries", |c| c.mesh_shader_queries = true),
         ("robust_buffer_access2", |c| c.robust_buffer_access2 = true),
-        ("swapchain_maintenance1", |c| c.swapchain_maintenance1 = true),
         ("calibrated_timestamps", |c| c.calibrated_timestamps = true),
         ("transform_feedback", |c| c.transform_feedback = true),
         ("geometry_streams", |c| c.geometry_streams = true),
@@ -384,6 +383,55 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
             compute_cache_identity_hash(&c, DriverQuirks::default(), &[]),
             base_hash,
             "{name} must affect compute_cache_identity_hash"
+        );
+    }
+
+    // Presentation/swapchain-only capability toggles and WSI extensions MUST NOT split the
+    // `.vkcache` identity hash between headless and windowed runs.
+    let mut windowed = base.clone();
+    windowed.swapchain = true;
+    windowed.swapchain_maintenance1 = true;
+    windowed.swapchain_maintenance1_khr = true;
+    assert_eq!(windowed.feature_extension_mask(), base_mask);
+    let wsi_exts: Vec<String> = [
+        "VK_KHR_swapchain",
+        "VK_KHR_swapchain_maintenance1",
+        "VK_EXT_swapchain_maintenance1",
+        "VK_KHR_present_id",
+        "VK_KHR_present_wait",
+        "VK_KHR_incremental_present",
+        "VK_KHR_surface",
+        "VK_KHR_wayland_surface",
+        "VK_KHR_win32_surface",
+        "VK_KHR_xlib_surface",
+        "VK_KHR_xcb_surface",
+        "VK_EXT_swapchain_colorspace",
+        "VK_KHR_get_surface_capabilities2",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        compute_cache_identity_hash(&windowed, DriverQuirks::default(), &wsi_exts),
+        base_hash,
+        "headless vs windowed presentation extensions must share one cache identity hash"
+    );
+
+    // Every non-presentation graphics/compute/driver extension MUST remain sensitive.
+    for ext in [
+        "VK_EXT_mesh_shader",
+        "VK_KHR_pipeline_library",
+        "VK_EXT_graphics_pipeline_library",
+        "VK_EXT_robustness2",
+        "VK_KHR_maintenance5",
+        "VK_KHR_shader_fma",
+        "VK_EXT_device_fault",
+    ] {
+        let with_ext = vec![ext.to_owned()];
+        assert_ne!(
+            compute_cache_identity_hash(&base, DriverQuirks::default(), &with_ext),
+            base_hash,
+            "graphics/compute extension {ext} must affect compute_cache_identity_hash"
         );
     }
 }

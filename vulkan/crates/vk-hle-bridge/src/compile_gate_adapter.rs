@@ -19,7 +19,8 @@ use vk_backend::UnifiedPipelineLayout;
 use vk_cmd_ir::{Command, PipelineId, RecordedCommandList, RestoreOp, Segment};
 use vk_pipelines::{
     AdaptiveCompileGate, CompilePriority, CompileTicket, CompiledPipeline, ComputePsoDesc,
-    GraphicsPsoDesc, LookupResult, MonotonicClock, PipelineKind, PipelineLibrary,
+    GraphicsPsoDesc, LargeModuleDemandGuard, LookupResult, MonotonicClock, PipelineCacheKey,
+    PipelineKind, PipelineLibrary,
 };
 use vk_replay::{ReplayPipelineEntry, ReplayResourceTable};
 use vk_scheduler::{SubmitGate, SubmitGateGuard};
@@ -92,6 +93,31 @@ pub struct PipelineSubmitGate {
     submit_wait_total_ms: AtomicU64,
     foreground_promotions: AtomicU64,
     pso_waits: AtomicU64,
+}
+
+/// RAII guard holding a [`LargeModuleDemandGuard`] for active foreground segment PSO waits and
+/// immediately waking background prewarm compiler workers when the wait completes (or errors).
+struct SubmitDemandGuard<'a> {
+    large_guard: Option<LargeModuleDemandGuard<'a>>,
+    library: &'a PipelineLibrary,
+}
+
+impl<'a> SubmitDemandGuard<'a> {
+    fn enter(library: &'a PipelineLibrary) -> Self {
+        Self {
+            large_guard: Some(library.large_module_gate().enter_demand_scope()),
+            library,
+        }
+    }
+}
+
+impl Drop for SubmitDemandGuard<'_> {
+    fn drop(&mut self) {
+        // Drop `LargeModuleDemandGuard` BEFORE waking pool workers so `has_foreground_demand()`
+        // already observes `demanded_scopes == 0` when woken workers re-poll.
+        drop(self.large_guard.take());
+        self.library.notify_prewarm_workers();
+    }
 }
 
 impl PipelineSubmitGate {
@@ -288,12 +314,13 @@ impl PipelineSubmitGate {
     }
 
     /// Promotes a pending PSO onto [`CompilePriority::Foreground`] if it has not already been
-    /// prioritized and a promotion recipe is available. Returns `true` if a foreground promotion
-    /// was actually issued.
+    /// prioritized. Works both via explicit promotion recipes and directly by ticket key
+    /// inside [`PipelineLibrary`] (including aliased pending PSOs, with zero retained SPIR-V).
+    /// Returns `true` if a foreground promotion was actually issued.
     pub fn prioritize_foreground(&self, id: PipelineId) -> bool {
         // Extract any executable promotion work while holding the write lock briefly, then run it
         // outside the lock so no lock is held across `PipelineLibrary` calls.
-        let action = {
+        let (ticket_key, action) = {
             let mut map = self.pending_psos.write();
             let Some(entry) = map.get_mut(&id) else {
                 return false;
@@ -302,15 +329,16 @@ impl PipelineSubmitGate {
                 return false;
             }
             let can_promote = match entry.promote_spec {
-                Some(PromoteSpec::Compute(_) | PromoteSpec::Graphics(_)) => self.library.is_some(),
+                Some(PromoteSpec::Compute(_) | PromoteSpec::Graphics(_)) | None => {
+                    self.library.is_some()
+                }
                 Some(PromoteSpec::Custom(_)) => true,
-                None => false,
             };
             if !can_promote {
                 return false;
             }
             entry.promoted = true;
-            entry.promote_spec.take()
+            (entry.ticket.key(), entry.promote_spec.take())
         };
 
         let mut promoted_ticket: Option<CompileTicket<Arc<CompiledPipeline>>> = None;
@@ -343,7 +371,10 @@ impl PipelineSubmitGate {
                 promoted_ticket = f();
                 true
             }
-            None => false,
+            None => self
+                .library
+                .as_ref()
+                .is_some_and(|lib| lib.promote_to_foreground(PipelineCacheKey(ticket_key))),
         };
 
         if !issued {
@@ -439,6 +470,10 @@ impl PipelineSubmitGate {
             return Ok(Vec::new());
         }
 
+        // Hold a foreground demand scope while a live GPU queue is waiting for PSOs so
+        // speculative background `Prewarm` compilations yield CPU/RAM slots immediately.
+        let _demand_guard = self.library.as_deref().map(SubmitDemandGuard::enter);
+
         let mut resolved = Vec::with_capacity(to_wait.len());
         for PendingWait {
             id,
@@ -454,6 +489,7 @@ impl PipelineSubmitGate {
             // Wait strictly WITHOUT holding `self.pending_psos` or any other lock so
             // independent queues (e.g. Queue B) proceed completely unblocked.
             let wait_start = std::time::Instant::now();
+            let mut last_warn_at: Option<std::time::Instant> = None;
             let compiled = loop {
                 if let Some(res) = ticket.wait_timeout(std::time::Duration::from_secs(3)) {
                     match res {
@@ -468,13 +504,28 @@ impl PipelineSubmitGate {
                         }
                     }
                 }
-                tracing::debug!(
-                    pso_id = id.0,
-                    ?kind,
-                    waited_ms = wait_start.elapsed().as_millis(),
-                    stats = ?self.library.as_ref().map(|l| l.stats()),
-                    "PipelineSubmitGate: still waiting on pending PSO compilation"
-                );
+                let waited_ms = wait_start.elapsed().as_millis();
+                let should_warn = waited_ms >= 6_000
+                    && last_warn_at
+                        .is_none_or(|prev| prev.elapsed() >= std::time::Duration::from_secs(6));
+                if should_warn {
+                    last_warn_at = Some(std::time::Instant::now());
+                    tracing::warn!(
+                        pso_id = id.0,
+                        ?kind,
+                        waited_ms,
+                        stats = ?self.library.as_ref().map(|l| l.stats()),
+                        "PipelineSubmitGate: still waiting on pending PSO compilation"
+                    );
+                } else {
+                    tracing::debug!(
+                        pso_id = id.0,
+                        ?kind,
+                        waited_ms,
+                        stats = ?self.library.as_ref().map(|l| l.stats()),
+                        "PipelineSubmitGate: still waiting on pending PSO compilation"
+                    );
+                }
             };
             resolved.push(ResolvedPipeline {
                 id,

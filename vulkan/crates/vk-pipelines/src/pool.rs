@@ -3,15 +3,15 @@
 //!
 //! Re-exports [`LargeModuleGate`] from [`crate::large_gate`].
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Select, Sender, unbounded};
 use parking_lot::{Condvar, Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::compile_gate::{
     AdaptiveCompileGate, Clock, CompileCreateInfo, MonotonicClock, PipelineKind,
@@ -21,8 +21,8 @@ use crate::error::PipelineError;
 pub use crate::large_gate::{
     BYTES_PER_SPIRV_BYTE, DEFAULT_FALLBACK_RAM_BUDGET_BYTES,
     DEFAULT_LARGE_MODULE_THRESHOLD_BYTES, LargeModuleDemandGuard, LargeModuleGate,
-    LargeModuleGateConfig, LargeModuleStats, LargeModuleTicket, estimate_compile_ram_bytes,
-    query_available_host_memory_bytes,
+    LargeModuleGateConfig, LargeModuleStats, LargeModuleTicket, MAX_LARGE_MODULE_INFLIGHT_CAP,
+    estimate_compile_ram_bytes, query_available_host_memory_bytes,
 };
 
 /// Explicit 8 MiB worker thread stack size preventing driver shader-compiler stack overflow.
@@ -176,8 +176,26 @@ struct CompileJob<T> {
     build_fn: Box<dyn FnOnce() -> Result<T, PipelineError> + Send + 'static>,
 }
 
+struct PoolQueueState<T> {
+    fg_queue: VecDeque<CompileJob<T>>,
+    prewarm_queue: VecDeque<CompileJob<T>>,
+    active_prewarm: usize,
+    /// Non-upgrade prewarm keys transiently between `prewarm_queue.pop_front()` and
+    /// `large_gate.try_enter_prewarm()`, closing the micro-window for `promote_to_foreground`.
+    trying_prewarm: FxHashSet<PipelineKey>,
+    /// Keys promoted to `Foreground` while in `trying_prewarm`.
+    pending_promotions: FxHashSet<PipelineKey>,
+}
+
 struct PoolShared<T, C: Clock> {
+    /// Strict acyclic lock order: `table` -> `queue` -> `large_gate.state` (non-blocking queries
+    /// only, e.g. `has_foreground_demand` / `prewarm_large_slot_available`). Neither `table` nor
+    /// `queue` is ever held across blocking `large_gate.enter()`, `compile_gate`, `build_fn`,
+    /// `ticket.complete`, or worker thread `join()`.
     table: RwLock<FxHashMap<PipelineKey, CacheSlot<T>>>,
+    queue: Mutex<PoolQueueState<T>>,
+    queue_cv: Condvar,
+    max_prewarm_workers: usize,
     compile_gate: Arc<AdaptiveCompileGate<C>>,
     large_gate: Arc<LargeModuleGate>,
     shutting_down: AtomicBool,
@@ -187,6 +205,7 @@ struct PoolShared<T, C: Clock> {
 }
 
 /// Off-scheduler worker pool compiling Vulkan pipelines asynchronously with priority lanes,
+/// in-place `Prewarm` -> `Foreground` promotion, reserved foreground worker capacity,
 /// 8 MiB worker stacks, panic-unwind guards, [`LargeModuleGate`], and [`AdaptiveCompileGate`].
 pub struct PipelineCompilerPool<
     T: Clone + Send + Sync + 'static,
@@ -194,9 +213,6 @@ pub struct PipelineCompilerPool<
 > {
     config: CompilerPoolConfig,
     shared: Arc<PoolShared<T, C>>,
-    fg_tx: Sender<CompileJob<T>>,
-    prewarm_tx: Sender<CompileJob<T>>,
-    shutdown_tx: Sender<()>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -210,12 +226,28 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         config.worker_count = config.worker_count.max(1);
         config.stack_size_bytes = config.stack_size_bytes.max(WORKER_STACK_SIZE_BYTES);
 
-        let (fg_tx, fg_rx) = unbounded::<CompileJob<T>>();
-        let (prewarm_tx, prewarm_rx) = unbounded::<CompileJob<T>>();
-        let (shutdown_tx, shutdown_rx) = unbounded::<()>();
+        // When >= 2 workers exist, reserve at least half the pool (minimum 1 worker) for instant
+        // `Foreground` preemption so queued or active `Prewarm` work never causes head-of-line
+        // blocking of live draws/dispatches.
+        let max_prewarm_workers = if config.worker_count >= 2 {
+            (config.worker_count / 2)
+                .max(1)
+                .min(config.worker_count - 1)
+        } else {
+            1
+        };
 
         let shared = Arc::new(PoolShared {
             table: RwLock::new(FxHashMap::default()),
+            queue: Mutex::new(PoolQueueState {
+                fg_queue: VecDeque::new(),
+                prewarm_queue: VecDeque::new(),
+                active_prewarm: 0,
+                trying_prewarm: FxHashSet::default(),
+                pending_promotions: FxHashSet::default(),
+            }),
+            queue_cv: Condvar::new(),
+            max_prewarm_workers,
             compile_gate,
             large_gate,
             shutting_down: AtomicBool::new(false),
@@ -227,14 +259,13 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         let mut handles = Vec::with_capacity(config.worker_count);
         for idx in 0..config.worker_count {
             let shared_w = Arc::clone(&shared);
-            let fg_rx_w = fg_rx.clone();
-            let pre_rx_w = prewarm_rx.clone();
-            let shut_rx_w = shutdown_rx.clone();
             let handle = thread::Builder::new()
                 .name(format!("vk-pso-worker-{idx}"))
                 .stack_size(config.stack_size_bytes)
-                .spawn(move || worker_loop(shared_w, fg_rx_w, pre_rx_w, shut_rx_w))
+                .spawn(move || worker_loop(shared_w))
                 .map_err(|err| {
+                    shared.shutting_down.store(true, Ordering::Release);
+                    shared.queue_cv.notify_all();
                     PipelineError::InvalidDescriptor(format!(
                         "failed to spawn pipeline compiler worker {idx}: {err}"
                     ))
@@ -245,9 +276,6 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         Ok(Self {
             config,
             shared,
-            fg_tx,
-            prewarm_tx,
-            shutdown_tx,
             workers: Mutex::new(handles),
         })
     }
@@ -262,6 +290,52 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         self.config.stack_size_bytes
     }
 
+    /// Returns `true` once [`Self::shutdown`] has begun.
+    #[inline]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shared.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of queued + actively executing `Prewarm` jobs (for backpressure).
+    pub fn prewarm_backlog(&self) -> usize {
+        let q = self.shared.queue.lock();
+        q.prewarm_queue.len().saturating_add(q.active_prewarm)
+    }
+
+    /// Wakes worker threads immediately (e.g. after a foreground `LargeModuleDemandGuard` drops).
+    pub fn notify_workers(&self) {
+        let _q = self.shared.queue.lock();
+        self.shared.queue_cv.notify_all();
+    }
+
+    /// Promotes a queued `Prewarm` job matching `key` directly onto the `Foreground` lane.
+    ///
+    /// Returns `true` if a queued (non-upgrade) `Prewarm` job was promoted, or `false` if `key`
+    /// is already on the `Foreground` lane, already executing `build_fn`, or already completed.
+    pub fn promote_to_foreground(&self, key: &PipelineKey) -> bool {
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut q = self.shared.queue.lock();
+        if let Some(pos) = q
+            .prewarm_queue
+            .iter()
+            .position(|j| !j.is_upgrade && j.key == *key)
+        {
+            let mut job = q.prewarm_queue.remove(pos).expect("position in bounds");
+            job.priority = CompilePriority::Foreground;
+            q.fg_queue.push_back(job);
+            self.shared.queue_cv.notify_all();
+            return true;
+        }
+        if q.trying_prewarm.contains(key) {
+            q.pending_promotions.insert(*key);
+            self.shared.queue_cv.notify_all();
+            return true;
+        }
+        false
+    }
+
     /// Performs a strictly O(1) non-blocking lookup without enqueuing work.
     pub fn lookup(&self, key: &PipelineKey) -> Option<LookupResult<T>> {
         let table = self.shared.table.read();
@@ -273,6 +347,9 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
     }
 
     /// Performs an O(1) lookup, enqueuing `build_fn` onto the requested priority lane on a miss.
+    ///
+    /// If `priority == CompilePriority::Foreground` and `key` is already `Pending` on the
+    /// `Prewarm` lane, automatically promotes it to `Foreground` in place.
     ///
     /// **Never** invokes `build_fn` or any Vulkan pipeline creation call on the calling thread.
     pub fn lookup_or_enqueue<F>(
@@ -306,6 +383,9 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         F: FnOnce() -> Result<T, PipelineError> + Send + 'static,
     {
         if let Some(hit) = self.lookup(&key) {
+            if priority == CompilePriority::Foreground && matches!(hit, LookupResult::Pending(_)) {
+                let _ = self.promote_to_foreground(&key);
+            }
             return (hit, false);
         }
         if self.shared.shutting_down.load(Ordering::Acquire) {
@@ -322,13 +402,14 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
                 CacheSlot::Pending(t) => LookupResult::Pending(t.clone()),
                 CacheSlot::Failed(e) => LookupResult::Failed(e.clone()),
             };
+            drop(table);
+            if priority == CompilePriority::Foreground && matches!(res, LookupResult::Pending(_)) {
+                let _ = self.promote_to_foreground(&key);
+            }
             return (res, false);
         }
 
         let ticket = CompileTicket::new(key);
-        table.insert(key, CacheSlot::Pending(ticket.clone()));
-        drop(table);
-
         let job = CompileJob {
             key,
             kind,
@@ -339,27 +420,43 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             ticket: ticket.clone(),
             build_fn: Box::new(build_fn),
         };
-        let send_res = match priority {
-            CompilePriority::Foreground => self.fg_tx.send(job),
-            CompilePriority::Prewarm => self.prewarm_tx.send(job),
-        };
-        if let Err(err) = send_res {
-            let job = err.into_inner();
-            job.ticket.complete(Err(PipelineError::PoolShutdown));
-            self.shared
-                .table
-                .write()
-                .insert(key, CacheSlot::Failed(PipelineError::PoolShutdown));
+        table.insert(key, CacheSlot::Pending(ticket.clone()));
+
+        // Acquire `queue` while holding `table` (strict `table -> queue` order) so no concurrent
+        // caller can observe `Pending(ticket)` before `job` is present in the lane queue.
+        let mut q = self.shared.queue.lock();
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            drop(q);
+            table.insert(key, CacheSlot::Failed(PipelineError::PoolShutdown));
+            drop(table);
+            ticket.complete(Err(PipelineError::PoolShutdown));
             return (LookupResult::Failed(PipelineError::PoolShutdown), false);
         }
+        match priority {
+            CompilePriority::Foreground => {
+                q.fg_queue.push_back(job);
+                self.shared.queue_cv.notify_all();
+            }
+            CompilePriority::Prewarm => {
+                q.prewarm_queue.push_back(job);
+                self.shared.queue_cv.notify_one();
+            }
+        }
+        drop(q);
+        drop(table);
         (LookupResult::Pending(ticket), true)
     }
 
     /// Inserts or atomically replaces a ready pipeline entry.
     pub fn upsert_ready(&self, key: PipelineKey, value: T) {
-        let mut table = self.shared.table.write();
-        if let Some(CacheSlot::Pending(ticket)) = table.insert(key, CacheSlot::Ready(value.clone()))
-        {
+        let pending = {
+            let mut table = self.shared.table.write();
+            match table.insert(key, CacheSlot::Ready(value.clone())) {
+                Some(CacheSlot::Pending(ticket)) => Some(ticket),
+                _ => None,
+            }
+        };
+        if let Some(ticket) = pending {
             ticket.complete(Ok(value));
         }
     }
@@ -391,7 +488,12 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             ticket: ticket.clone(),
             build_fn: Box::new(build_fn),
         };
-        self.prewarm_tx.send(job).ok()?;
+        let mut q = self.shared.queue.lock();
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        q.prewarm_queue.push_back(job);
+        self.shared.queue_cv.notify_one();
         Some(ticket)
     }
 
@@ -423,19 +525,35 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         if self.shared.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
-        for _ in 0..self.config.worker_count {
-            let _ = self.shutdown_tx.send(());
+        let drained = {
+            let mut q = self.shared.queue.lock();
+            let mut out = Vec::with_capacity(q.fg_queue.len() + q.prewarm_queue.len());
+            out.extend(q.fg_queue.drain(..));
+            out.extend(q.prewarm_queue.drain(..));
+            q.pending_promotions.clear();
+            self.shared.queue_cv.notify_all();
+            out
+        };
+        for job in drained {
+            job.ticket.complete(Err(PipelineError::PoolShutdown));
         }
         let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock());
         for h in handles {
             let _ = h.join();
         }
-        let mut table = self.shared.table.write();
-        for slot in table.values_mut() {
-            if let CacheSlot::Pending(ticket) = slot {
-                ticket.complete(Err(PipelineError::PoolShutdown));
-                *slot = CacheSlot::Failed(PipelineError::PoolShutdown);
+        let pending_tickets = {
+            let mut table = self.shared.table.write();
+            let mut out = Vec::new();
+            for slot in table.values_mut() {
+                if let CacheSlot::Pending(ticket) = slot {
+                    out.push(ticket.clone());
+                    *slot = CacheSlot::Failed(PipelineError::PoolShutdown);
+                }
             }
+            out
+        };
+        for ticket in pending_tickets {
+            ticket.complete(Err(PipelineError::PoolShutdown));
         }
     }
 }
@@ -446,54 +564,144 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> Drop for PipelineComp
     }
 }
 
-fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(
-    shared: Arc<PoolShared<T, C>>,
-    fg_rx: Receiver<CompileJob<T>>,
-    prewarm_rx: Receiver<CompileJob<T>>,
-    shutdown_rx: Receiver<()>,
-) {
-    loop {
-        if shared.shutting_down.load(Ordering::Acquire)
-            || !matches!(
-                shutdown_rx.try_recv(),
-                Err(crossbeam_channel::TryRecvError::Empty)
-            )
-        {
-            drain_on_shutdown(&fg_rx, &prewarm_rx);
-            return;
-        }
-        // Strict priority ordering: Shutdown -> Foreground -> Prewarm.
-        if let Ok(job) = fg_rx.try_recv() {
-            execute_job(&shared, job);
-            continue;
-        }
-        if let Ok(job) = prewarm_rx.try_recv() {
-            execute_job(&shared, job);
-            continue;
-        }
+/// RAII guard decrementing `active_prewarm` and waking pool workers whenever a `Prewarm` job
+/// finishes (or unwinds).
+struct ActivePrewarmGuard<'a, T, C: Clock> {
+    shared: &'a PoolShared<T, C>,
+}
 
-        // Wait until ANY channel is ready, then re-poll in strict priority order on the next turn
-        // (avoids `Select::select()`'s random fairness picking Prewarm over a ready Foreground).
-        let mut sel = Select::new();
-        sel.recv(&shutdown_rx);
-        sel.recv(&fg_rx);
-        sel.recv(&prewarm_rx);
-        let _ = sel.ready();
+impl<T, C: Clock> Drop for ActivePrewarmGuard<'_, T, C> {
+    fn drop(&mut self) {
+        let mut q = self.shared.queue.lock();
+        q.active_prewarm = q.active_prewarm.saturating_sub(1);
+        self.shared.queue_cv.notify_all();
     }
 }
 
-fn drain_on_shutdown<T: Clone>(fg_rx: &Receiver<CompileJob<T>>, pre_rx: &Receiver<CompileJob<T>>) {
-    while let Ok(job) = fg_rx.try_recv() {
-        job.ticket.complete(Err(PipelineError::PoolShutdown));
-    }
-    while let Ok(job) = pre_rx.try_recv() {
-        job.ticket.complete(Err(PipelineError::PoolShutdown));
+fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(shared: Arc<PoolShared<T, C>>) {
+    loop {
+        let job = {
+            let mut q = shared.queue.lock();
+            loop {
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                // Strict priority ordering: Shutdown -> Foreground -> Prewarm.
+                if let Some(job) = q.fg_queue.pop_front() {
+                    break job;
+                }
+                if !q.prewarm_queue.is_empty() {
+                    if q.active_prewarm < shared.max_prewarm_workers
+                        && !shared.large_gate.has_foreground_demand()
+                    {
+                        // Avoid head-of-line blocking small prewarm shaders behind queued large
+                        // prewarm shaders when `LargeModuleGate` prewarm slots are already full.
+                        let next_idx = if shared.large_gate.prewarm_large_slot_available() {
+                            Some(0)
+                        } else {
+                            let threshold = shared.large_gate.threshold_bytes();
+                            q.prewarm_queue
+                                .iter()
+                                .position(|j| j.spirv_bytes < threshold)
+                        };
+                        if let Some(idx) = next_idx {
+                            let job = q.prewarm_queue.remove(idx).expect("index in bounds");
+                            q.active_prewarm += 1;
+                            if !job.is_upgrade {
+                                q.trying_prewarm.insert(job.key);
+                            }
+                            break job;
+                        }
+                    }
+                    // Prewarm work exists, but foreground demand, prewarm worker cap, or large
+                    // prewarm slot saturation currently holds it back. Sleep boundedly so clearing
+                    // `LargeModuleDemandGuard` always resumes prewarm while waking immediately on
+                    // Foreground, job completion, or shutdown.
+                    let _ = shared.queue_cv.wait_for(&mut q, Duration::from_millis(10));
+                    continue;
+                }
+                // Both queues empty: park with zero CPU cost until work or shutdown arrives.
+                shared.queue_cv.wait(&mut q);
+            }
+        };
+
+        if job.priority == CompilePriority::Prewarm {
+            // Keep `job.key` in `trying_prewarm` ONLY across `try_enter_prewarm`: once admitted,
+            // clear `trying_prewarm`/`pending_promotions` immediately before `execute_job` so
+            // `promote_to_foreground(&key)` accurately returns `false` while `build_fn` is running.
+            let large_ticket_opt = {
+                struct TryingPrewarmGuard<'a, T, C: Clock> {
+                    shared: &'a PoolShared<T, C>,
+                    key: PipelineKey,
+                    armed: bool,
+                }
+                impl<T, C: Clock> Drop for TryingPrewarmGuard<'_, T, C> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            let mut q = self.shared.queue.lock();
+                            q.trying_prewarm.remove(&self.key);
+                            q.pending_promotions.remove(&self.key);
+                        }
+                    }
+                }
+                let mut trying_guard = TryingPrewarmGuard {
+                    shared: &shared,
+                    key: job.key,
+                    armed: !job.is_upgrade,
+                };
+                let admitted = shared.large_gate.try_enter_prewarm(job.spirv_bytes);
+                if admitted.is_none() {
+                    // Hand cleanup to the `None` branch so it consumes `pending_promotions`
+                    // atomically under the same `queue` lock acquisition.
+                    trying_guard.armed = false;
+                }
+                admitted
+            };
+
+            let Some(large_ticket) = large_ticket_opt else {
+                // Foreground demand or prewarm RAM/concurrency cap currently blocks this job.
+                // Return it to the back of `prewarm_queue` (avoiding head-of-line starvation),
+                // honoring any concurrent promotion to `Foreground`, and NEVER sleep if
+                // `fg_queue` already has waiting `Foreground` work!
+                let mut q = shared.queue.lock();
+                q.active_prewarm = q.active_prewarm.saturating_sub(1);
+                let promoted = if !job.is_upgrade {
+                    q.trying_prewarm.remove(&job.key);
+                    q.pending_promotions.remove(&job.key)
+                } else {
+                    false
+                };
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    drop(q);
+                    job.ticket.complete(Err(PipelineError::PoolShutdown));
+                    return;
+                }
+                if promoted {
+                    let mut fg_job = job;
+                    fg_job.priority = CompilePriority::Foreground;
+                    q.fg_queue.push_front(fg_job);
+                    shared.queue_cv.notify_all();
+                } else {
+                    q.prewarm_queue.push_back(job);
+                    if q.fg_queue.is_empty() {
+                        let _ = shared.queue_cv.wait_for(&mut q, Duration::from_millis(10));
+                    }
+                }
+                continue;
+            };
+
+            let _prewarm_guard = ActivePrewarmGuard { shared: &shared };
+            execute_job(&shared, job, Some(large_ticket));
+        } else {
+            execute_job(&shared, job, None);
+        }
     }
 }
 
 fn execute_job<T: Clone + Send + Sync + 'static, C: Clock>(
     shared: &PoolShared<T, C>,
     job: CompileJob<T>,
+    prewarm_large_ticket: Option<LargeModuleTicket<'_>>,
 ) {
     let CompileJob {
         key,
@@ -507,7 +715,10 @@ fn execute_job<T: Clone + Send + Sync + 'static, C: Clock>(
     } = job;
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _large_ticket = shared.large_gate.enter(spirv_bytes, priority);
+        let _large_ticket = match prewarm_large_ticket {
+            Some(t) => t,
+            None => shared.large_gate.enter(spirv_bytes, priority),
+        };
         let _compile_guard = shared
             .compile_gate
             .enter_compile(CompileCreateInfo::new(kind, label, spirv_bytes));
@@ -539,7 +750,7 @@ fn execute_job<T: Clone + Send + Sync + 'static, C: Clock>(
         }
     }
 
-    let final_result = {
+    let (final_result, pending_ticket_to_notify) = {
         let mut table = shared.table.write();
         match &result {
             Ok(val) => {
@@ -548,23 +759,25 @@ fn execute_job<T: Clone + Send + Sync + 'static, C: Clock>(
                 if !is_upgrade
                     && let Some(CacheSlot::Ready(existing)) = table.get(&key)
                 {
-                    Ok(existing.clone())
+                    (Ok(existing.clone()), None)
                 } else {
-                    if let Some(CacheSlot::Pending(pending_ticket)) =
-                        table.insert(key, CacheSlot::Ready(val.clone()))
-                    {
-                        pending_ticket.complete(Ok(val.clone()));
-                    }
-                    Ok(val.clone())
+                    let prev_pending = match table.insert(key, CacheSlot::Ready(val.clone())) {
+                        Some(CacheSlot::Pending(t)) => Some(t),
+                        _ => None,
+                    };
+                    (Ok(val.clone()), prev_pending)
                 }
             }
             Err(err) => {
                 if !matches!(table.get(&key), Some(CacheSlot::Ready(_))) {
                     table.insert(key, CacheSlot::Failed(err.clone()));
                 }
-                Err(err.clone())
+                (Err(err.clone()), None)
             }
         }
     };
+    if let Some(pending_ticket) = pending_ticket_to_notify {
+        pending_ticket.complete(final_result.clone());
+    }
     ticket.complete(final_result);
 }

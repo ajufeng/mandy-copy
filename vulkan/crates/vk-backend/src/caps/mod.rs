@@ -624,7 +624,8 @@ impl DeviceCapabilities {
             self.depth_range_unrestricted,
             self.mesh_shader_queries,
             self.robust_buffer_access2,
-            self.swapchain_maintenance1,
+            // Presentation-only WSI flags (`swapchain`, `swapchain_maintenance1`) are
+            // intentionally omitted so headless and windowed runs share one `.vkcache` namespace.
             self.calibrated_timestamps,
             self.transform_feedback,
             self.geometry_streams,

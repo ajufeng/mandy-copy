@@ -549,7 +549,6 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
- "crossbeam-channel",
  "parking_lot",
  "rustc-hash",
  "serde",

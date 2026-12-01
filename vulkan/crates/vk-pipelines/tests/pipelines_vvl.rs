@@ -485,3 +485,150 @@ fn vvl_async_pool_and_sample_mask_masked_twin_both_layout_tiers() {
     drop(device);
     assert_zero_vvl_errors(&instance, "async pool + OMSetSampleMaskX masked twins");
 }
+
+#[test]
+fn vvl_warm_cache_hit_skips_redundant_disk_rewrite_and_journal_duplication() {
+    let Some((instance, device)) = try_create_headless_device() else {
+        return;
+    };
+    let cache_dir = unique_temp_dir("cache_hit_skip");
+    let bindless = BindlessConfig::from_capabilities(device.caps());
+    let layout = Arc::new(
+        UnifiedPipelineLayout::new(Arc::clone(&device), bindless, PipelineLayoutMode::Auto)
+            .expect("create UnifiedPipelineLayout"),
+    );
+
+    let cs_stage = compile_rdna2_compute_for_device(&device);
+    let cs_desc = ComputePsoDesc {
+        shader: cs_stage,
+        spec_params: None,
+        side_effects: PsoSideEffects::default(),
+    };
+    let gfx_desc = make_graphics_desc(make_vertex_spv(), make_fragment_spv(true, None), 0x0F);
+
+    let (cs_key, journal_len_after_cold);
+    // 1. Cold run via async pool (exercises both `.vkcache` persistence and journal append).
+    {
+        let lib = PipelineLibrary::new(
+            Arc::clone(&device),
+            Arc::clone(&layout),
+            PipelineLibraryConfig {
+                cache_root_dir: Some(cache_dir.clone()),
+                enable_gpl_fast_link: false,
+                ..PipelineLibraryConfig::default()
+            },
+        )
+        .expect("cold PipelineLibrary");
+
+        let cs_pso = match lib.get_or_enqueue_compute(cs_desc.clone(), CompilePriority::Foreground)
+        {
+            LookupResult::Pending(t) => t.wait().expect("cold compute"),
+            LookupResult::Ready(p) => p,
+            LookupResult::Failed(e) => panic!("cold compute failed: {e}"),
+        };
+        let gfx_pso =
+            match lib.get_or_enqueue_graphics(gfx_desc.clone(), CompilePriority::Foreground) {
+                LookupResult::Pending(t) => t.wait().expect("cold graphics"),
+                LookupResult::Ready(p) => p,
+                LookupResult::Failed(e) => panic!("cold graphics failed: {e}"),
+            };
+        cs_key = cs_pso.cache_key();
+
+        let store = lib.cache_store().expect("cache store");
+        let entries = store.load_journal().expect("cold journal");
+        assert_eq!(entries.len(), 2, "cold run must record exactly 2 journal entries");
+        journal_len_after_cold = fs::metadata(store.journal_path()).expect("journal meta").len();
+        assert!(store.pipeline_cache_path(cs_key).is_file());
+        assert!(store.pipeline_cache_path(gfx_pso.cache_key()).is_file());
+        drop(cs_pso);
+        drop(gfx_pso);
+    }
+
+    // 2. Warm run: journal MUST NOT receive duplicate lines; on drivers reporting cache hits,
+    //    `disk_bytes_written` MUST remain 0 (zero redundant `.vkcache` `fsync` rewrites!).
+    let cs_cache_path;
+    {
+        let lib2 = PipelineLibrary::new(
+            Arc::clone(&device),
+            Arc::clone(&layout),
+            PipelineLibraryConfig {
+                cache_root_dir: Some(cache_dir.clone()),
+                enable_gpl_fast_link: false,
+                ..PipelineLibraryConfig::default()
+            },
+        )
+        .expect("warm PipelineLibrary");
+
+        let cs_pso2 =
+            match lib2.get_or_enqueue_compute(cs_desc.clone(), CompilePriority::Foreground) {
+                LookupResult::Pending(t) => t.wait().expect("warm compute"),
+                LookupResult::Ready(p) => p,
+                LookupResult::Failed(e) => panic!("warm compute failed: {e}"),
+            };
+        let gfx_pso2 =
+            match lib2.get_or_enqueue_graphics(gfx_desc.clone(), CompilePriority::Foreground) {
+                LookupResult::Pending(t) => t.wait().expect("warm graphics"),
+                LookupResult::Ready(p) => p,
+                LookupResult::Failed(e) => panic!("warm graphics failed: {e}"),
+            };
+        let store2 = lib2.cache_store().expect("cache store2");
+        cs_cache_path = store2.pipeline_cache_path(cs_key);
+        let entries2 = store2.load_journal().expect("warm journal");
+        assert_eq!(entries2.len(), 2, "warm run must NOT duplicate journal entries");
+        assert_eq!(
+            fs::metadata(store2.journal_path()).expect("journal meta").len(),
+            journal_len_after_cold,
+            "warm run must NOT append bytes to known_pipelines.journal"
+        );
+        if cs_pso2.feedback().cache_hit && gfx_pso2.feedback().cache_hit {
+            assert_eq!(
+                lib2.telemetry().snapshot().disk_bytes_written,
+                0,
+                "genuine cache hits must skip redundant `.vkcache` rewrites"
+            );
+        }
+        drop(cs_pso2);
+        drop(gfx_pso2);
+    }
+
+    // 3. Corrupt `.vkcache` recovery: overwrite compute `.vkcache` with garbage bytes and verify
+    //    a subsequent compile reports a miss and atomically repairs the `.vkcache` on disk!
+    const CORRUPT_SENTINEL: &[u8] = b"CORRUPT_VKCACHE_PAYLOAD_FOR_TEST";
+    fs::write(&cs_cache_path, CORRUPT_SENTINEL).expect("corrupt vkcache");
+    {
+        let lib3 = PipelineLibrary::new(
+            Arc::clone(&device),
+            Arc::clone(&layout),
+            PipelineLibraryConfig {
+                cache_root_dir: Some(cache_dir.clone()),
+                enable_gpl_fast_link: false,
+                ..PipelineLibraryConfig::default()
+            },
+        )
+        .expect("recovery PipelineLibrary");
+
+        let cs_pso3 =
+            match lib3.get_or_enqueue_compute(cs_desc, CompilePriority::Foreground) {
+                LookupResult::Pending(t) => t.wait().expect("recovery compute"),
+                LookupResult::Ready(p) => p,
+                LookupResult::Failed(e) => panic!("recovery compute failed: {e}"),
+            };
+        assert!(
+            !cs_pso3.feedback().cache_hit,
+            "corrupt `.vkcache` must miss driver cache and trigger atomic repair"
+        );
+        let repaired = fs::read(&cs_cache_path).expect("read repaired vkcache");
+        assert_ne!(
+            repaired.as_slice(),
+            CORRUPT_SENTINEL,
+            "corrupt `.vkcache` must be atomically overwritten after cache miss"
+        );
+        drop(cs_pso3);
+    }
+
+    drop(layout);
+    device.wait_idle().expect("wait_idle");
+    drop(device);
+    assert_zero_vvl_errors(&instance, "warm cache-hit skip + corrupt recovery");
+    let _ = fs::remove_dir_all(&cache_dir);
+}

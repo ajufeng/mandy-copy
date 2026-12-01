@@ -122,6 +122,10 @@ fn query_linux_cgroup_room() -> Option<u64> {
     (room != u64::MAX).then_some(room)
 }
 
+/// Hard upper bound on concurrent large-SPIR-V-module compiles to avoid L3-cache and memory-bandwidth
+/// thrashing when many mega-compute shaders compile simultaneously on high-core-count CPUs.
+pub const MAX_LARGE_MODULE_INFLIGHT_CAP: usize = 4;
+
 /// Configuration for [`LargeModuleGate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LargeModuleGateConfig {
@@ -129,7 +133,7 @@ pub struct LargeModuleGateConfig {
     pub threshold_bytes: usize,
     /// Fixed host-RAM budget in bytes; `None` computes 75% of queried available RAM (or fallback).
     pub ram_budget_bytes: Option<u64>,
-    /// Hard upper bound on concurrent large-module compiles (`>= 1`).
+    /// Hard upper bound on concurrent large-module compiles (`clamp(1, MAX_LARGE_MODULE_INFLIGHT_CAP)`).
     pub max_inflight: usize,
 }
 
@@ -182,7 +186,7 @@ pub struct LargeModuleGate {
 impl LargeModuleGate {
     /// Creates a new [`LargeModuleGate`].
     pub fn new(mut config: LargeModuleGateConfig) -> Self {
-        config.max_inflight = config.max_inflight.max(1);
+        config.max_inflight = config.max_inflight.clamp(1, MAX_LARGE_MODULE_INFLIGHT_CAP);
         Self {
             config,
             state: Mutex::new(LargeGateState {
@@ -204,6 +208,101 @@ impl LargeModuleGate {
     #[inline]
     pub const fn threshold_bytes(&self) -> usize {
         self.config.threshold_bytes
+    }
+
+    /// Returns the effective hard cap on concurrent large-module compiles.
+    #[inline]
+    pub const fn max_inflight(&self) -> usize {
+        self.config.max_inflight
+    }
+
+    /// Returns `true` while any foreground demand scope or queued foreground large compile is active.
+    pub fn has_foreground_demand(&self) -> bool {
+        let st = self.state.lock();
+        st.demanded_scopes > 0 || !st.fg_queue.is_empty()
+    }
+
+    /// Returns `true` when a large `CompilePriority::Prewarm` module has an open concurrency slot
+    /// (zero `/proc` or OS memory I/O), allowing [`crate::pool::PipelineCompilerPool`] to schedule
+    /// small prewarm modules without head-of-line blocking behind a large prewarm module.
+    pub fn prewarm_large_slot_available(&self) -> bool {
+        let st = self.state.lock();
+        if st.demanded_scopes > 0 || !st.fg_queue.is_empty() {
+            return false;
+        }
+        let prewarm_max_inflight = (self.config.max_inflight / 2).max(1);
+        st.inflight < prewarm_max_inflight
+    }
+
+    /// Non-blocking admission check for [`CompilePriority::Prewarm`] compiles.
+    ///
+    /// Immediately returns `None` when foreground demand is active or when the prewarm
+    /// concurrency/RAM headroom is currently occupied, so compiler pool workers can return
+    /// speculative prewarm jobs to the queue and service `Foreground` work (or shutdown) without
+    /// ever blocking a pool thread inside [`LargeModuleGate`].
+    ///
+    /// Fast-paths all demand, idle (`inflight == 0`), and concurrency-cap checks under lock
+    /// before querying OS available memory, avoiding redundant `/proc` I/O when slots are full.
+    pub fn try_enter_prewarm(&self, spirv_bytes: usize) -> Option<LargeModuleTicket<'_>> {
+        if spirv_bytes < self.config.threshold_bytes {
+            let st = self.state.lock();
+            if st.demanded_scopes > 0 || !st.fg_queue.is_empty() {
+                return None;
+            }
+            return Some(LargeModuleTicket {
+                gate: self,
+                estimate: 0,
+                active: false,
+            });
+        }
+        let estimate = estimate_compile_ram_bytes(spirv_bytes);
+        let prewarm_max_inflight = (self.config.max_inflight / 2).max(1);
+
+        // Fast path under lock (zero OS memory I/O): reject immediately on foreground demand or
+        // saturated prewarm concurrency, and admit immediately when idle (`inflight == 0`).
+        {
+            let mut st = self.state.lock();
+            if st.demanded_scopes > 0 || !st.fg_queue.is_empty() {
+                return None;
+            }
+            if st.inflight == 0 {
+                st.used_estimate = st.used_estimate.saturating_add(estimate);
+                st.inflight = 1;
+                st.max_observed_inflight = st.max_observed_inflight.max(1);
+                st.total_admitted = st.total_admitted.saturating_add(1);
+                return Some(LargeModuleTicket {
+                    gate: self,
+                    estimate,
+                    active: true,
+                });
+            }
+            if st.inflight >= prewarm_max_inflight {
+                return None;
+            }
+        }
+
+        // Only query OS available memory outside the mutex when `0 < inflight < prewarm_max_inflight`.
+        let budget = self.effective_budget_bytes();
+        let mut st = self.state.lock();
+        if st.demanded_scopes > 0 || !st.fg_queue.is_empty() {
+            return None;
+        }
+        let prewarm_limit = budget / 4;
+        let fits = st.inflight == 0
+            || (st.inflight < prewarm_max_inflight
+                && st.used_estimate.saturating_add(estimate) <= prewarm_limit);
+        if !fits {
+            return None;
+        }
+        st.used_estimate = st.used_estimate.saturating_add(estimate);
+        st.inflight = st.inflight.saturating_add(1);
+        st.max_observed_inflight = st.max_observed_inflight.max(st.inflight);
+        st.total_admitted = st.total_admitted.saturating_add(1);
+        Some(LargeModuleTicket {
+            gate: self,
+            estimate,
+            active: true,
+        })
     }
 
     /// Returns the effective host-RAM budget in bytes.
@@ -333,6 +432,10 @@ impl LargeModuleGate {
         let Some(first) = queue.front() else {
             return false;
         };
+        let max_allowed = match priority {
+            CompilePriority::Foreground => self.config.max_inflight,
+            CompilePriority::Prewarm => (self.config.max_inflight / 2).max(1),
+        };
         for w in queue {
             if w.id != first.id
                 && first
@@ -344,7 +447,7 @@ impl LargeModuleGate {
                 continue;
             }
             let fits = st.inflight == 0
-                || (st.inflight < self.config.max_inflight
+                || (st.inflight < max_allowed
                     && st.used_estimate.saturating_add(w.estimate) <= limit);
             if fits {
                 return w.id == id;

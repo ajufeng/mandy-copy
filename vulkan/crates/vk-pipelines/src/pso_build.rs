@@ -233,6 +233,43 @@ pub(crate) fn destroy_partial_pipelines(device: &VulkanDevice, partial: &[vk::Pi
     }
 }
 
+/// Opens a per-pipeline [`OwnedPipelineCache`] seeded from `cache_store` (if configured),
+/// returning `(cache, loaded_non_empty_from_disk)`.
+pub(crate) fn open_vk_cache_with_presence(
+    device: Arc<VulkanDevice>,
+    key: PipelineCacheKey,
+    cache_store: Option<&PipelineCacheStore>,
+) -> Result<(OwnedPipelineCache, bool), PipelineError> {
+    match cache_store {
+        Some(store) => {
+            let bytes = store.load_pipeline_bytes(key)?;
+            let loaded_from_disk = bytes.as_ref().is_some_and(|b| !b.is_empty());
+            let cache = OwnedPipelineCache::new(device, bytes.as_deref())?;
+            Ok((cache, loaded_from_disk))
+        }
+        None => Ok((OwnedPipelineCache::new(device, None)?, false)),
+    }
+}
+
+/// Returns `true` when the per-pipeline `.vkcache` file must be persisted atomically after
+/// pipeline creation.
+///
+/// Genuine cache hits (`fb_info.cache_hit == true`) backed by an existing non-empty `.vkcache`
+/// file skip `vkGetPipelineCacheData` and redundant atomic temp-write + `fsync` rewrites.
+/// Cache misses, corrupt/empty on-disk files (which report `cache_hit == false`), or missing
+/// files always persist atomically.
+pub(crate) fn should_persist_vk_cache(
+    store: &PipelineCacheStore,
+    key: PipelineCacheKey,
+    loaded_from_disk: bool,
+    fb_info: PipelineCreationFeedbackInfo,
+) -> bool {
+    if !fb_info.valid || !fb_info.cache_hit || !loaded_from_disk {
+        return true;
+    }
+    !std::fs::metadata(store.pipeline_cache_path(key)).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 /// Compiles a compute `VkPipeline` using `UnifiedPipelineLayout`, per-pipeline disk cache
 /// (if provided), and `VkPipelineCreationFeedbackCreateInfo`.
 pub fn build_compute_pipeline(
@@ -249,10 +286,8 @@ pub fn build_compute_pipeline(
         &[desc.shader.spec_digest],
         desc.state_digest(),
     );
-    let owned_cache = match cache_store {
-        Some(store) => store.open_vk_cache(Arc::clone(&device), key)?,
-        None => OwnedPipelineCache::new(Arc::clone(&device), None)?,
-    };
+    let (owned_cache, loaded_from_disk) =
+        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
 
     let module = OwnedShaderModule::new(Arc::clone(&device), &desc.shader.spirv)?;
     let entry_c = CString::new(desc.shader.entry_point.as_str()).map_err(|_| {
@@ -306,7 +341,9 @@ pub fn build_compute_pipeline(
     let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
     telemetry.record_feedback(fb_info);
 
-    if let Some(store) = cache_store {
+    if let Some(store) = cache_store
+        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+    {
         let _ = store.persist_vk_cache(key, &owned_cache);
     }
 
@@ -347,10 +384,8 @@ pub fn build_monolithic_graphics_pipeline(
         &spec_digests,
         desc.state_digest(),
     );
-    let owned_cache = match cache_store {
-        Some(store) => store.open_vk_cache(Arc::clone(&device), key)?,
-        None => OwnedPipelineCache::new(Arc::clone(&device), None)?,
-    };
+    let (owned_cache, loaded_from_disk) =
+        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
 
     let stage_specs: SmallVec<[(vk::ShaderStageFlags, &ShaderStageInput); 5]> = [
         (vk::ShaderStageFlags::VERTEX, &desc.vertex_shader),
@@ -506,7 +541,9 @@ pub fn build_monolithic_graphics_pipeline(
     let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
     telemetry.record_feedback(fb_info);
 
-    if let Some(store) = cache_store {
+    if let Some(store) = cache_store
+        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+    {
         let _ = store.persist_vk_cache(key, &owned_cache);
     }
 
@@ -534,4 +571,77 @@ pub fn build_monolithic_graphics_pipeline(
     }
     .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable)
     .with_vertex_binding_mask(vertex_binding_mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use vk_spv_ir::SpecKeyDigest;
+
+    #[test]
+    fn should_persist_vk_cache_skips_hit_with_valid_file_and_persists_miss_or_missing() {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "vk_pipelines_persist_skip_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let telemetry = Arc::new(PipelineCacheTelemetry::new());
+        let store = PipelineCacheStore::open(&root, [0x42; 32], telemetry).expect("open store");
+        let key = PipelineCacheKey::compute(
+            [0x42; 32],
+            PipelineKind::Compute,
+            &[SpecKeyDigest::from_bytes([0x11; 32])],
+            [0x22; 32],
+        );
+
+        let fb_miss = PipelineCreationFeedbackInfo {
+            valid: true,
+            cache_hit: false,
+            base_pipeline_acceleration: false,
+            duration_ns: 1_000,
+        };
+        let fb_hit = PipelineCreationFeedbackInfo {
+            valid: true,
+            cache_hit: true,
+            base_pipeline_acceleration: false,
+            duration_ns: 50,
+        };
+
+        // 1. Cold miss (no file) -> MUST persist.
+        assert!(should_persist_vk_cache(&store, key, false, fb_miss));
+        // 2. Spurious driver hit when file was never loaded -> MUST persist.
+        assert!(should_persist_vk_cache(&store, key, false, fb_hit));
+
+        // 3. Valid on-disk `.vkcache` + genuine hit -> MUST skip rewrite/fsync.
+        store
+            .save_pipeline_bytes(key, b"VALID_DRIVER_CACHE_BYTES")
+            .expect("save cache");
+        assert!(!should_persist_vk_cache(&store, key, true, fb_hit));
+
+        // 3b. Invalid feedback (`valid: false`) must NEVER skip persistence even if `cache_hit` is set.
+        let fb_invalid = PipelineCreationFeedbackInfo {
+            valid: false,
+            cache_hit: true,
+            base_pipeline_acceleration: false,
+            duration_ns: 0,
+        };
+        assert!(should_persist_vk_cache(&store, key, true, fb_invalid));
+
+        // 4. Corrupt file rejected by driver (`cache_hit == false`) -> MUST overwrite atomically.
+        assert!(should_persist_vk_cache(&store, key, true, fb_miss));
+
+        // 5. File truncated or removed after load -> MUST re-persist even on hit.
+        let path = store.pipeline_cache_path(key);
+        fs::write(&path, b"").expect("truncate");
+        assert!(should_persist_vk_cache(&store, key, true, fb_hit));
+        fs::remove_file(&path).expect("remove");
+        assert!(should_persist_vk_cache(&store, key, true, fb_hit));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

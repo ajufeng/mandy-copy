@@ -1556,3 +1556,337 @@ fn round2_regression_path_traversal_digests_phi_hoist_journal_vuid_priority_lto(
     let _ = fs::remove_dir_all(&outside);
     let _ = fs::remove_dir_all(&jdir);
 }
+
+#[test]
+fn large_module_gate_clamps_max_inflight_and_nonblocking_prewarm_yields_to_demand() {
+    use vk_pipelines::large_gate::MAX_LARGE_MODULE_INFLIGHT_CAP;
+
+    // Excessive caller override (e.g. 16 threads) MUST clamp to MAX_LARGE_MODULE_INFLIGHT_CAP
+    // so mega-compute compiles never thrash CPU/L3 across 16 simultaneous threads.
+    let gate = Arc::new(LargeModuleGate::new(LargeModuleGateConfig {
+        threshold_bytes: 256 * 1024,
+        ram_budget_bytes: Some(16 * 1024 * 1024 * 1024),
+        max_inflight: 16,
+    }));
+    assert_eq!(gate.max_inflight(), MAX_LARGE_MODULE_INFLIGHT_CAP);
+
+    // Non-blocking prewarm admission caps concurrent large prewarm compiles at max_inflight / 2,
+    // leaving foreground slots immediately open.
+    let pre1 = gate
+        .try_enter_prewarm(512 * 1024)
+        .expect("first large prewarm admitted");
+    let pre2 = gate
+        .try_enter_prewarm(512 * 1024)
+        .expect("second large prewarm admitted");
+    assert!(
+        gate.try_enter_prewarm(512 * 1024).is_none(),
+        "third concurrent large prewarm must yield to preserve foreground headroom"
+    );
+    // Foreground compile still enters immediately alongside the 2 active prewarm compiles!
+    let fg1 = gate.enter(512 * 1024, CompilePriority::Foreground);
+    assert_eq!(gate.stats().inflight, 3);
+    drop(fg1);
+    drop(pre2);
+    drop(pre1);
+
+    // Active foreground demand scope blocks BOTH large and small non-blocking prewarm admissions
+    // and resumes immediately on drop.
+    {
+        let _demand = gate.enter_demand_scope();
+        assert!(gate.has_foreground_demand());
+        assert!(gate.try_enter_prewarm(512 * 1024).is_none());
+        assert!(gate.try_enter_prewarm(4 * 1024).is_none());
+    }
+    assert!(!gate.has_foreground_demand());
+    assert!(gate.try_enter_prewarm(512 * 1024).is_some());
+    assert!(gate.try_enter_prewarm(4 * 1024).is_some());
+    assert_eq!(gate.stats().inflight, 0);
+}
+
+#[test]
+fn compiler_pool_promotes_queued_prewarm_reserves_foreground_worker_and_yields_on_demand() {
+    let gate = Arc::new(AdaptiveCompileGate::new(CompileGateConfig {
+        mode: CompileGateMode::Off,
+        ..CompileGateConfig::default()
+    }));
+    let large = Arc::new(LargeModuleGate::new(LargeModuleGateConfig {
+        threshold_bytes: 256 * 1024,
+        ram_budget_bytes: Some(8 * 1024 * 1024 * 1024),
+        max_inflight: 4,
+    }));
+
+    // 1. In-place Foreground promotion jumps a queued Prewarm job ahead of earlier Prewarm backlog
+    //    (zero FIFO head-of-line blocking!).
+    let pool1: PipelineCompilerPool<u32> = PipelineCompilerPool::new(
+        CompilerPoolConfig {
+            worker_count: 1,
+            stack_size_bytes: WORKER_STACK_SIZE_BYTES,
+        },
+        Arc::clone(&gate),
+        Arc::clone(&large),
+    )
+    .expect("1-worker pool");
+
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<u32>::new()));
+    let hold_start = Arc::new(Barrier::new(2));
+    let hold_release = Arc::new(Barrier::new(2));
+    {
+        let hs = Arc::clone(&hold_start);
+        let hr = Arc::clone(&hold_release);
+        let ord = Arc::clone(&order);
+        let _ = pool1.lookup_or_enqueue(
+            [1u8; 32],
+            PipelineKind::Compute,
+            "blocker",
+            1024,
+            CompilePriority::Foreground,
+            move || {
+                hs.wait();
+                hr.wait();
+                ord.lock().push(0);
+                Ok(0)
+            },
+        );
+    }
+    hold_start.wait();
+
+    let mut pre_tickets = Vec::new();
+    for idx in 1u32..=5 {
+        let mut key = [0u8; 32];
+        key[0] = 50 + idx as u8;
+        let ord = Arc::clone(&order);
+        let res = pool1.lookup_or_enqueue(
+            key,
+            PipelineKind::Compute,
+            format!("prewarm-{idx}"),
+            1024,
+            CompilePriority::Prewarm,
+            move || {
+                ord.lock().push(idx);
+                Ok(idx)
+            },
+        );
+        if let LookupResult::Pending(t) = res {
+            pre_tickets.push((key, t));
+        }
+    }
+
+    // Promote the LAST prewarm job (#5) via Foreground lookup_or_enqueue!
+    let promoted_key = pre_tickets[4].0;
+    let promoted_res = pool1.lookup_or_enqueue(
+        promoted_key,
+        PipelineKind::Compute,
+        "promoted-5",
+        1024,
+        CompilePriority::Foreground,
+        || unreachable!("promoted lookup must reuse existing queued job"),
+    );
+    assert!(matches!(promoted_res, LookupResult::Pending(_)));
+    hold_release.wait();
+    for (_, t) in pre_tickets {
+        let _ = t.wait().expect("prewarm job completed");
+    }
+    let executed = order.lock().clone();
+    assert_eq!(executed[0], 0, "blocker finishes first");
+    assert_eq!(
+        executed[1], 5,
+        "promoted Prewarm job #5 MUST jump ahead of queued Prewarm jobs #1..#4 (got {executed:?})"
+    );
+    pool1.shutdown();
+
+    // 2. Multi-worker pool reserves worker capacity for Foreground while Prewarm is busy.
+    let pool2: PipelineCompilerPool<u32> = PipelineCompilerPool::new(
+        CompilerPoolConfig {
+            worker_count: 2,
+            stack_size_bytes: WORKER_STACK_SIZE_BYTES,
+        },
+        Arc::clone(&gate),
+        Arc::clone(&large),
+    )
+    .expect("2-worker pool");
+
+    let pre_started = Arc::new(Barrier::new(2));
+    let pre_release = Arc::new(Barrier::new(2));
+    let ps_c = Arc::clone(&pre_started);
+    let pr_c = Arc::clone(&pre_release);
+    let pre_a = pool2.lookup_or_enqueue(
+        [80u8; 32],
+        PipelineKind::Compute,
+        "pre-a",
+        1024,
+        CompilePriority::Prewarm,
+        move || {
+            ps_c.wait();
+            pr_c.wait();
+            Ok(80)
+        },
+    );
+    let pre_b = pool2.lookup_or_enqueue(
+        [81u8; 32],
+        PipelineKind::Compute,
+        "pre-b",
+        1024,
+        CompilePriority::Prewarm,
+        || Ok(81),
+    );
+    pre_started.wait();
+
+    // Finding #4: `promote_to_foreground` MUST return `false` for a `Prewarm` job whose `build_fn`
+    // is already actively running (never over-counting promotions or misreporting `trying_prewarm`).
+    assert!(
+        !pool2.promote_to_foreground(&[80u8; 32]),
+        "promote_to_foreground must return false while Prewarm build_fn is already executing"
+    );
+
+    // Even with 2 Prewarm jobs submitted (1 active, 1 queued), Worker 1 is reserved for Foreground!
+    let fg_res = pool2.lookup_or_enqueue(
+        [82u8; 32],
+        PipelineKind::Compute,
+        "fg-preempt",
+        1024,
+        CompilePriority::Foreground,
+        || Ok(82),
+    );
+    let fg_val = match fg_res {
+        LookupResult::Pending(t) => t
+            .wait_timeout(Duration::from_secs(2))
+            .expect("Foreground MUST complete immediately on reserved worker while Prewarm is blocked")
+            .expect("fg ok"),
+        LookupResult::Ready(v) => v,
+        LookupResult::Failed(e) => panic!("fg failed: {e}"),
+    };
+    assert_eq!(fg_val, 82);
+    pre_release.wait();
+    for res in [pre_a, pre_b] {
+        if let LookupResult::Pending(t) = res {
+            let _ = t.wait().expect("prewarm finished");
+        }
+    }
+    pool2.shutdown();
+
+    // 3. Zero deadlock on 1-worker pool when LargeModuleDemandGuard is active + large Prewarm queued.
+    let pool3: PipelineCompilerPool<u32> = PipelineCompilerPool::new(
+        CompilerPoolConfig {
+            worker_count: 1,
+            stack_size_bytes: WORKER_STACK_SIZE_BYTES,
+        },
+        gate,
+        Arc::clone(&large),
+    )
+    .expect("demand-yield 1-worker pool");
+    let demand = large.enter_demand_scope();
+    let pre_big = pool3.lookup_or_enqueue(
+        [90u8; 32],
+        PipelineKind::Compute,
+        "pre-big",
+        512 * 1024,
+        CompilePriority::Prewarm,
+        || Ok(90),
+    );
+    let fg_big = pool3.lookup_or_enqueue(
+        [91u8; 32],
+        PipelineKind::Compute,
+        "fg-big",
+        512 * 1024,
+        CompilePriority::Foreground,
+        || Ok(91),
+    );
+    let fg_big_val = match fg_big {
+        LookupResult::Pending(t) => t
+            .wait_timeout(Duration::from_secs(2))
+            .expect("Foreground large compile must not deadlock against queued large Prewarm under demand")
+            .expect("fg_big ok"),
+        LookupResult::Ready(v) => v,
+        LookupResult::Failed(e) => panic!("fg_big failed: {e}"),
+    };
+    assert_eq!(fg_big_val, 91);
+    if let LookupResult::Pending(ref t) = pre_big {
+        assert!(
+            t.poll().is_none(),
+            "Prewarm job must yield while LargeModuleDemandGuard is held"
+        );
+    }
+    drop(demand);
+    pool3.notify_workers();
+    if let LookupResult::Pending(t) = pre_big {
+        assert_eq!(
+            t.wait_timeout(Duration::from_secs(2))
+                .expect("Prewarm must resume after demand guard drops")
+                .expect("pre_big ok"),
+            90
+        );
+    }
+    pool3.shutdown();
+
+    // 4. Small prewarm shaders queued behind an unadmitted large prewarm shader MUST NOT be
+    //    head-of-line starved when `LargeModuleGate` prewarm slots are full!
+    let pool4: PipelineCompilerPool<u32> = PipelineCompilerPool::new(
+        CompilerPoolConfig {
+            worker_count: 6, // max_prewarm_workers = 3 > prewarm_max_inflight = 2
+            stack_size_bytes: WORKER_STACK_SIZE_BYTES,
+        },
+        Arc::new(AdaptiveCompileGate::new(CompileGateConfig {
+            mode: CompileGateMode::Off,
+            ..CompileGateConfig::default()
+        })),
+        Arc::clone(&large),
+    )
+    .expect("6-worker pool");
+    let big_started = Arc::new(Barrier::new(3)); // 2 active large prewarm workers + test thread
+    let big_release = Arc::new(Barrier::new(3));
+    let mut big_res = Vec::new();
+    for idx in 0..2u8 {
+        let bs = Arc::clone(&big_started);
+        let br = Arc::clone(&big_release);
+        big_res.push(pool4.lookup_or_enqueue(
+            [110 + idx; 32],
+            PipelineKind::Compute,
+            format!("big-pre-{idx}"),
+            512 * 1024,
+            CompilePriority::Prewarm,
+            move || {
+                bs.wait();
+                br.wait();
+                Ok(u32::from(idx))
+            },
+        ));
+    }
+    big_started.wait();
+
+    // Queue a 3rd large prewarm job (head of prewarm_queue, blocked by prewarm_max_inflight == 2),
+    // followed by a small prewarm job (`< threshold_bytes`). The 3rd prewarm worker must run the
+    // small prewarm job immediately without starving behind the 3rd large prewarm job!
+    let big_third = pool4.lookup_or_enqueue(
+        [112u8; 32],
+        PipelineKind::Compute,
+        "big-pre-2",
+        512 * 1024,
+        CompilePriority::Prewarm,
+        || Ok(2),
+    );
+    let small_behind_big = pool4.lookup_or_enqueue(
+        [113u8; 32],
+        PipelineKind::Compute,
+        "small-pre-behind-big",
+        4 * 1024,
+        CompilePriority::Prewarm,
+        || Ok(113),
+    );
+    let small_val = match small_behind_big {
+        LookupResult::Pending(t) => t
+            .wait_timeout(Duration::from_secs(2))
+            .expect("small Prewarm behind blocked large Prewarm must NOT be head-of-line starved")
+            .expect("small ok"),
+        LookupResult::Ready(v) => v,
+        LookupResult::Failed(e) => panic!("small failed: {e}"),
+    };
+    assert_eq!(small_val, 113);
+
+    big_release.wait();
+    for res in big_res.into_iter().chain(std::iter::once(big_third)) {
+        if let LookupResult::Pending(t) = res {
+            let _ = t.wait().expect("big prewarm finished");
+        }
+    }
+    pool4.shutdown();
+}

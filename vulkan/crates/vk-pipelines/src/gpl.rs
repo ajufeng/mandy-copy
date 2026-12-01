@@ -14,8 +14,7 @@ use smallvec::SmallVec;
 use vk_backend::{UnifiedPipelineLayout, VulkanDevice};
 
 use crate::cache::{
-    OwnedPipelineCache, PipelineCacheKey, PipelineCacheStore, PipelineCacheTelemetry,
-    PipelineCreationFeedbackInfo,
+    PipelineCacheKey, PipelineCacheStore, PipelineCacheTelemetry, PipelineCreationFeedbackInfo,
 };
 use crate::compile_gate::PipelineKind;
 use crate::error::PipelineError;
@@ -30,7 +29,8 @@ use crate::pso::{
 };
 use crate::pso_build::{
     build_rasterization_ci, conservative_raster_ci, destroy_partial_pipelines,
-    validate_graphics_pso_desc, validated_binding_divisors,
+    open_vk_cache_with_presence, should_persist_vk_cache, validate_graphics_pso_desc,
+    validated_binding_divisors,
 };
 
 /// One of the four `VK_EXT_graphics_pipeline_library` interface subsets.
@@ -709,10 +709,8 @@ pub fn link_gpl_libraries(
         &spec_digests,
         desc.state_digest(),
     );
-    let owned_cache = match cache_store {
-        Some(store) => store.open_vk_cache(Arc::clone(&device), key)?,
-        None => OwnedPipelineCache::new(Arc::clone(&device), None)?,
-    };
+    let (owned_cache, loaded_from_disk) =
+        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
 
     let mut lib_ci = vk::PipelineLibraryCreateInfoKHR::default().libraries(&handles);
     let mut pipeline_fb = vk::PipelineCreationFeedback::default();
@@ -746,7 +744,9 @@ pub fn link_gpl_libraries(
     let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
     telemetry.record_feedback(fb_info);
 
-    if let Some(store) = cache_store {
+    if let Some(store) = cache_store
+        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+    {
         let _ = store.persist_vk_cache(key, &owned_cache);
     }
 

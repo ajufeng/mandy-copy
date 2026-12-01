@@ -181,8 +181,56 @@ pub(crate) fn collect_device_extensions(
     (ptrs, names)
 }
 
+/// Returns `true` for pure presentation / WSI / surface / swapchain extensions that have no
+/// effect on shader compilation or compiled `VkPipeline` binary compatibility, so headless and
+/// windowed runs on the same GPU and driver safely share one `.vkcache` namespace.
+#[inline]
+pub(crate) fn is_presentation_only_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "VK_KHR_swapchain"
+            | "VK_KHR_swapchain_mutable_format"
+            | "VK_KHR_swapchain_maintenance1"
+            | "VK_EXT_swapchain_maintenance1"
+            | "VK_EXT_swapchain_colorspace"
+            | "VK_KHR_incremental_present"
+            | "VK_KHR_shared_presentable_image"
+            | "VK_KHR_present_id"
+            | "VK_KHR_present_id2"
+            | "VK_KHR_present_wait"
+            | "VK_KHR_present_wait2"
+            | "VK_KHR_present_mode_fifo_latest_ready"
+            | "VK_EXT_present_mode_fifo_latest_ready"
+            | "VK_KHR_surface"
+            | "VK_KHR_surface_maintenance1"
+            | "VK_EXT_surface_maintenance1"
+            | "VK_KHR_surface_protected_capabilities"
+            | "VK_KHR_get_surface_capabilities2"
+            | "VK_KHR_wayland_surface"
+            | "VK_KHR_win32_surface"
+            | "VK_KHR_xlib_surface"
+            | "VK_KHR_xcb_surface"
+            | "VK_KHR_android_surface"
+            | "VK_EXT_metal_surface"
+            | "VK_EXT_headless_surface"
+            | "VK_KHR_display"
+            | "VK_KHR_display_swapchain"
+            | "VK_EXT_display_surface_counter"
+            | "VK_EXT_display_control"
+            | "VK_EXT_full_screen_exclusive"
+            | "VK_EXT_hdr_metadata"
+            | "VK_GOOGLE_display_timing"
+    ) || ext.starts_with("VK_KHR_present_")
+        || ext.starts_with("VK_EXT_present_")
+        || ext.ends_with("_surface")
+}
+
 /// Pure BLAKE3-256 pipeline/shader cache identity digest helper used by
 /// [`crate::device::VulkanDevice::cache_identity_hash`].
+///
+/// Pure presentation/surface/swapchain extensions are excluded so headless and windowed sessions
+/// on the same GPU/driver safely share a single `.vkcache` namespace, while every graphics,
+/// compute, shader, memory, and driver-feature extension remains hashed.
 pub fn compute_cache_identity_hash(
     caps: &DeviceCapabilities,
     quirks: DriverQuirks,
@@ -206,8 +254,13 @@ pub fn compute_cache_identity_hash(
     h.update(&caps.feature_extension_mask().to_le_bytes());
     h.update(&quirks.to_bitmask().to_le_bytes());
 
-    let mut sorted_exts: Vec<&str> = enabled_extensions.iter().map(String::as_str).collect();
+    let mut sorted_exts: Vec<&str> = enabled_extensions
+        .iter()
+        .map(String::as_str)
+        .filter(|ext| !is_presentation_only_extension(ext))
+        .collect();
     sorted_exts.sort_unstable();
+    sorted_exts.dedup();
     h.update(&(sorted_exts.len() as u32).to_le_bytes());
     for ext in sorted_exts {
         h.update(&(ext.len() as u32).to_le_bytes());
@@ -313,6 +366,60 @@ mod tests {
     fn device_config_default_disables_device_fault_when_env_unset() {
         if std::env::var_os(ENV_DEVICE_FAULT).is_none() {
             assert!(!DeviceConfig::default().enable_device_fault);
+        }
+    }
+
+    #[test]
+    fn presentation_extension_filter_excludes_only_wsi_extensions() {
+        for wsi in [
+            "VK_KHR_swapchain",
+            "VK_KHR_swapchain_mutable_format",
+            "VK_KHR_swapchain_maintenance1",
+            "VK_EXT_swapchain_maintenance1",
+            "VK_EXT_swapchain_colorspace",
+            "VK_KHR_incremental_present",
+            "VK_KHR_present_id",
+            "VK_KHR_present_wait",
+            "VK_KHR_present_mode_fifo_latest_ready",
+            "VK_KHR_surface",
+            "VK_KHR_surface_maintenance1",
+            "VK_EXT_surface_maintenance1",
+            "VK_KHR_get_surface_capabilities2",
+            "VK_KHR_wayland_surface",
+            "VK_KHR_win32_surface",
+            "VK_KHR_xlib_surface",
+            "VK_KHR_xcb_surface",
+            "VK_EXT_headless_surface",
+        ] {
+            assert!(
+                is_presentation_only_extension(wsi),
+                "{wsi} must be classified as presentation-only"
+            );
+        }
+
+        for core_or_gfx in [
+            "VK_EXT_mesh_shader",
+            "VK_KHR_pipeline_library",
+            "VK_EXT_graphics_pipeline_library",
+            "VK_KHR_fragment_shader_barycentric",
+            "VK_EXT_robustness2",
+            "VK_EXT_extended_dynamic_state3",
+            "VK_KHR_maintenance5",
+            "VK_KHR_maintenance7",
+            "VK_KHR_maintenance8",
+            "VK_KHR_maintenance10",
+            "VK_KHR_shader_fma",
+            "VK_KHR_shader_clock",
+            "VK_EXT_device_fault",
+            "VK_EXT_custom_border_color",
+            "VK_EXT_conservative_rasterization",
+            "VK_EXT_fragment_shader_interlock",
+            "VK_EXT_transform_feedback",
+        ] {
+            assert!(
+                !is_presentation_only_extension(core_or_gfx),
+                "{core_or_gfx} must remain part of the pipeline cache identity hash"
+            );
         }
     }
 }

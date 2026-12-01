@@ -86,6 +86,9 @@ pub struct PipelineLibrary {
     gpl_cache: Arc<GplLibraryCache>,
     sample_mask_cache: Arc<SampleMaskTwinCache>,
     cache_store: Option<Arc<PipelineCacheStore>>,
+    /// In-memory set of `key_hex` entries already persisted in `known_pipelines.journal` so
+    /// cache hits and repeated builds skip redundant journal appends + `fsync`s.
+    journaled_keys: Arc<Mutex<FxHashSet<String>>>,
     telemetry: Arc<PipelineCacheTelemetry>,
     compile_gate: Arc<AdaptiveCompileGate<MonotonicClock>>,
     large_gate: Arc<LargeModuleGate>,
@@ -111,6 +114,24 @@ impl PipelineLibrary {
             )?)),
             None => None,
         };
+        let mut initial_journal_keys = FxHashSet::default();
+        if let Some(ref store) = cache_store {
+            match store.load_journal() {
+                Ok(entries) => {
+                    initial_journal_keys.reserve(entries.len());
+                    for entry in entries {
+                        initial_journal_keys.insert(entry.key_hex);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed loading existing pipeline journal; starting with empty dedup set"
+                    );
+                }
+            }
+        }
+        let journaled_keys = Arc::new(Mutex::new(initial_journal_keys));
         let compile_gate = Arc::new(AdaptiveCompileGate::new(config.compile_gate));
         let large_gate = Arc::new(LargeModuleGate::new(config.large_module_gate));
         let pool = PipelineCompilerPool::new(
@@ -130,6 +151,7 @@ impl PipelineLibrary {
             gpl_cache: Arc::new(GplLibraryCache::new()),
             sample_mask_cache: Arc::new(SampleMaskTwinCache::new()),
             cache_store,
+            journaled_keys,
             telemetry,
             compile_gate,
             large_gate,
@@ -204,6 +226,27 @@ impl PipelineLibrary {
         self.pool.lookup(&key.0)
     }
 
+    /// Promotes a queued `Prewarm` compilation matching `key` directly onto the `Foreground` lane.
+    pub fn promote_to_foreground(&self, key: PipelineCacheKey) -> bool {
+        self.pool.promote_to_foreground(&key.0)
+    }
+
+    /// Returns the number of queued + active `Prewarm` compilations in the worker pool.
+    pub fn prewarm_backlog(&self) -> usize {
+        self.pool.prewarm_backlog()
+    }
+
+    /// Wakes compiler pool workers immediately after a foreground demand scope finishes.
+    pub fn notify_prewarm_workers(&self) {
+        self.pool.notify_workers();
+    }
+
+    /// Returns `true` once [`Self::shutdown`] has begun.
+    #[inline]
+    pub fn is_shutting_down(&self) -> bool {
+        self.pool.is_shutting_down()
+    }
+
     /// O(1) lookup or asynchronous off-scheduler enqueue for a compute PSO.
     ///
     /// **Never** invokes `vkCreateComputePipelines` on the calling thread.
@@ -217,6 +260,7 @@ impl PipelineLibrary {
         let device = Arc::clone(&self.device);
         let layout = Arc::clone(&self.layout);
         let cache_store = self.cache_store.clone();
+        let journaled_keys = Arc::clone(&self.journaled_keys);
         let telemetry = Arc::clone(&self.telemetry);
 
         self.pool.lookup_or_enqueue(
@@ -242,7 +286,7 @@ impl PipelineLibrary {
                         false,
                         false,
                     );
-                    let _ = store.append_journal_entry(&entry);
+                    append_journal_if_missing(store, &journaled_keys, &entry);
                 }
                 Ok(Arc::new(pso))
             },
@@ -264,6 +308,7 @@ impl PipelineLibrary {
         let layout = Arc::clone(&self.layout);
         let gpl_cache = Arc::clone(&self.gpl_cache);
         let cache_store = self.cache_store.clone();
+        let journaled_keys = Arc::clone(&self.journaled_keys);
         let telemetry = Arc::clone(&self.telemetry);
         let use_gpl = self.use_gpl_fast_link;
         let retain_lto = self.enable_background_lto_upgrade;
@@ -305,7 +350,7 @@ impl PipelineLibrary {
                             use_gpl,
                             desc_build.sample_mask_twin,
                         );
-                        let _ = store.append_journal_entry(&entry);
+                        append_journal_if_missing(store, &journaled_keys, &entry);
                     }
                     Ok(Arc::new(pso))
                 }
@@ -476,5 +521,107 @@ impl PipelineLibrary {
 impl Drop for PipelineLibrary {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Appends `entry` to `known_pipelines.journal` strictly when `entry.key_hex` has not yet been
+/// persisted, eliminating redundant duplicate journal lines and `fsync` calls on warm cache hits
+/// while preserving crash-safe durability for cold compiles or truncated/missing journal files.
+fn append_journal_if_missing(
+    store: &PipelineCacheStore,
+    journaled_keys: &Mutex<FxHashSet<String>>,
+    entry: &JournalEntry,
+) {
+    {
+        let mut seen = journaled_keys.lock();
+        if !seen.insert(entry.key_hex.clone()) {
+            return;
+        }
+    }
+    if store.append_journal_entry(entry).is_err() {
+        journaled_keys.lock().remove(&entry.key_hex);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use vk_spv_ir::SpecKeyDigest;
+
+    #[test]
+    fn append_journal_if_missing_deduplicates_across_restarts_and_recovers_truncated_tail() {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "vk_pipelines_journal_dedup_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let telemetry = Arc::new(PipelineCacheTelemetry::new());
+        let store = PipelineCacheStore::open(&root, [0x77; 32], telemetry).expect("open store");
+
+        let k1 = PipelineCacheKey::compute(
+            [0x77; 32],
+            PipelineKind::Compute,
+            &[SpecKeyDigest::from_bytes([0x01; 32])],
+            [0x10; 32],
+        );
+        let k2 = PipelineCacheKey::compute(
+            [0x77; 32],
+            PipelineKind::GraphicsOrMesh,
+            &[SpecKeyDigest::from_bytes([0x02; 32])],
+            [0x20; 32],
+        );
+        let e1 = JournalEntry::new(k1, PipelineKind::Compute, vec!["cs1".into()], [0x10; 32], false, false);
+        let e2 = JournalEntry::new(k2, PipelineKind::GraphicsOrMesh, Vec::new(), [0x20; 32], false, false);
+
+        // Cold run: first append writes 1 line; repeated append is a no-op.
+        let seen = Mutex::new(FxHashSet::default());
+        append_journal_if_missing(&store, &seen, &e1);
+        let len_after_first = fs::metadata(store.journal_path()).expect("meta").len();
+        append_journal_if_missing(&store, &seen, &e1);
+        assert_eq!(
+            fs::metadata(store.journal_path()).expect("meta").len(),
+            len_after_first,
+            "duplicate in-session journal append must be skipped"
+        );
+        assert_eq!(store.load_journal().expect("load").len(), 1);
+
+        // Simulated restart with a crash-truncated trailing line: `k1` is seeded as already
+        // present (skipped), while `k2` is absent and gets durably appended on a fresh line.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.journal_path())
+                .expect("open journal");
+            f.write_all(b"{\"schema_version\":1,\"key_hex\":\"truncated")
+                .expect("write torn tail");
+        }
+        let reloaded_seen: Mutex<FxHashSet<String>> = Mutex::new(
+            store
+                .load_journal()
+                .expect("reload journal")
+                .into_iter()
+                .map(|e| e.key_hex)
+                .collect(),
+        );
+        let len_before_warm = fs::metadata(store.journal_path()).expect("meta").len();
+        append_journal_if_missing(&store, &reloaded_seen, &e1);
+        assert_eq!(
+            fs::metadata(store.journal_path()).expect("meta").len(),
+            len_before_warm,
+            "warm restart must skip re-appending already-journaled key"
+        );
+        append_journal_if_missing(&store, &reloaded_seen, &e2);
+        let entries = store.load_journal().expect("load after k2");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key_hex, e1.key_hex);
+        assert_eq!(entries[1].key_hex, e2.key_hex);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
