@@ -123,6 +123,47 @@ struct Adopted {
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
 
+/// The largest map ever published to `MARKS`. A store that loaded an older
+/// `MARKS.len` may write through an older pointer after a heap went and a
+/// smaller one was adopted, so the maps are never shrunk: every length a
+/// reader can have seen stays inside the maps it can be holding.
+static MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn map_count(count: usize, high: usize) -> usize {
+    count.max(high)
+}
+
+/// The index of the writer of `handle`'s 64 KiB block, if `handle` is in this
+/// heap. Checked: `handle` comes from a record the fallback found, not from a
+/// path that promised it was in the adopted heap.
+fn writer_index(a: &Adopted, handle: u64) -> Option<usize> {
+    let off = handle.checked_sub(a.start)?;
+    if off >= (a.count as u64) * 32 {
+        return None;
+    }
+    let index = usize::try_from(off >> 16).ok()?;
+    a.writers.get(index).map(|_| index)
+}
+
+/// Where a title copy's bytes meet the marked heap, or `None` if the copy's
+/// end wraps or the two do not overlap. The slot scan uses this as its bound.
+fn copy_span(to: u64, n: u64, start: u64, len: u64) -> Option<(u64, u64)> {
+    let end = to.checked_add(n)?;
+    let heap_end = start.checked_add(len)?;
+    let (lo, hi) = (to.max(start), end.min(heap_end));
+    (lo < hi).then_some((lo, hi))
+}
+
+/// The start of slot `slot` and its first word, if both fit before `hi`.
+fn slot_word(slot: u64, start: u64, hi: u64) -> Option<u64> {
+    let at = start.checked_add(slot.checked_mul(32)?)?;
+    (at + 4 <= hi).then_some(at)
+}
+
+fn next_page(page: usize) -> Option<usize> {
+    page.checked_add(crate::watch::PAGE)
+}
+
 /// A placed shader-visible view heap of `count` records at `start`: the
 /// first such is the one whose slots are marked. Whether it is. (Adopted
 /// whenever the stores are patched, so that a switch changed live finds the
@@ -132,23 +173,31 @@ pub(crate) fn adopt(start: u64, count: u32) -> bool {
 }
 
 fn adopt_now(start: u64, count: u32) -> bool {
+    // An empty heap has no records to mark. Publishing it would set the
+    // length to zero and keep a later, real heap from being adopted at all.
+    if count == 0 {
+        return false;
+    }
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.is_some() {
         tracing::info!(start = format_args!("{start:#x}"), count, "renderer port 2: another placed view heap, looked at by its pages as before");
         return false;
     }
     let count = count as usize;
+    let maps = map_count(count, MAP_COUNT.load(Relaxed));
     let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
     // (Never freed: a store of the title's may be marking while the heap
     // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
-    let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
+    let slots = leak(maps);
+    let chunks = leak(maps.div_ceil(CHUNK));
+    let writers: &'static [AtomicUsize] = Box::leak((0..(maps * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
-    // Last: a store that sees a length sees the rest.
-    MARKS.len.store(count as u64 * 32, Release);
+    MAP_COUNT.store(maps, Release);
+    // Last: a store that sees a length sees the rest. The maps stay at least
+    // this big for the rest of the run, so an older length is still in bounds.
+    MARKS.len.store(maps as u64 * 32, Release);
     *adopted = Some(Adopted { start, count, slots, chunks, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
@@ -356,7 +405,8 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
         let mut page = from & !(crate::watch::PAGE - 1);
         while page < to {
             f.pages.insert(page);
-            page += crate::watch::PAGE;
+            let Some(after) = next_page(page) else { break };
+            page = after;
         }
     }
 }
@@ -402,9 +452,10 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
     let n = CHECKED[1].fetch_add(1, Relaxed);
     MISSED_ALL.fetch_add(1, Relaxed);
-    let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
+    let rip = writer_index(a, handle).map_or(0, |i| a.writers[i].load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
+    let in_title = base.checked_add(size).is_some_and(|end| rip >= base && rip < end);
+    let writer = if in_title { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
@@ -465,14 +516,12 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
+        if let Some((lo, hi)) = copy_span(to as u64, n as u64, start, len) {
             COPIES[0].fetch_add(1, Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
             let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
+            while let Some(at) = slot_word(slot, start, hi) {
                 // SAFETY: just written by the copy, inside the heap.
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
                     mark_slot(slot as usize);
@@ -553,6 +602,44 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_heap_is_never_adopted() {
+        // On main this published MARKS.len = 0 and then refused every later
+        // heap, because ADOPTED was already Some.
+        assert!(!adopt_now(0x1234_0000, 0));
+    }
+
+    #[test]
+    fn the_maps_never_shrink_below_a_length_a_store_may_have_seen() {
+        assert_eq!(map_count(10, 100), 100);
+        assert_eq!(map_count(200, 100), 200);
+    }
+
+    #[test]
+    fn a_writer_outside_the_heap_is_not_indexed() {
+        let writers: &'static [AtomicUsize] = Box::leak(vec![AtomicUsize::new(0)].into_boxed_slice());
+        let a = Adopted { start: 0x1_0000, count: 1, slots: &[], chunks: &[], writers };
+        assert_eq!(writer_index(&a, 0x0_ffff), None);
+        assert_eq!(writer_index(&a, u64::MAX), None);
+        assert_eq!(writer_index(&a, 0x1_0000), Some(0));
+    }
+
+    #[test]
+    fn a_copy_that_wraps_does_not_get_scanned() {
+        assert_eq!(copy_span(u64::MAX - 2, 8, 0x1000, 0x100), None);
+        assert_eq!(copy_span(0x1000, 8, u64::MAX - 4, 16), None);
+        assert_eq!(copy_span(0x2000, 8, 0x1000, 0x100), None);
+        assert_eq!(copy_span(0x1000, 8, 0x1000, 0x100), Some((0x1000, 0x1008)));
+    }
+
+    #[test]
+    fn a_slot_past_the_copy_or_past_u64_is_not_read() {
+        assert_eq!(slot_word(0, 0x1000, 0x1004), Some(0x1000));
+        assert_eq!(slot_word(0, 0x1000, 0x1003), None);
+        assert_eq!(slot_word(u64::MAX / 32 + 1, 0x1000, u64::MAX), None);
+        assert_eq!(next_page(usize::MAX), None);
+    }
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {
