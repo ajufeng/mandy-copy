@@ -187,13 +187,21 @@ fn mesh(device: &ID3D12Device, blend: D3D12_BLEND_DESC) -> Option<(Made, ID3D12C
             SizeInBytes: size_of::<Stream>(),
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
-        let library: ID3D12PipelineLibrary1 = device
-            .cast::<ID3D12Device1>()
-            .unwrap()
-            .CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])
-            .unwrap()
-            .cast()
-            .unwrap();
+        // An empty library as a null blob of length 0: the windows crate
+        // would pass an empty slice's dangling pointer, which VKD3D-Proton
+        // refuses with E_INVALIDARG (as `pipeline::library` does it).
+        let device1 = device.cast::<ID3D12Device1>().unwrap();
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(&device1).CreatePipelineLibrary)(
+            device1.as_raw(),
+            std::ptr::null(),
+            0,
+            &ID3D12PipelineLibrary::IID,
+            &mut raw,
+        )
+        .ok()
+        .unwrap();
+        let library: ID3D12PipelineLibrary1 = ID3D12PipelineLibrary::from_raw(raw).cast().unwrap();
         {
             let made: ID3D12PipelineState = device
                 .cast::<ID3D12Device2>()
