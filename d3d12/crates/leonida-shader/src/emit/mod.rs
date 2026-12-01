@@ -365,6 +365,37 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// The lanes the translator takes a host whose widest wave is `lanes` to have: 32 where they
+/// are more, on an AMD card with waves of 32 to 64 (`rdna`: [`set_host_rdna`]) that is `asked`
+/// for it with `LEONIDA_HOST_WAVE32=1` (off by default). That translates for such a card as for
+/// a card with waves of 32, to tell the two sets of forms apart on it: those for 32 lanes are
+/// what every NVIDIA card runs (a program then declares `WaveSize(32)`, which such a card takes;
+/// one whose narrowest wave is wider would not, so it is left alone), those for 64 lanes run
+/// only on a card that has such waves. A program the forms for 32 lanes cannot take is refused,
+/// as on a card of 32 lanes ("no wave32 lowering for this wave64 program"; monte-alt/vesper
+/// 7b7e556, GPL-3.0 as this, takes the forms for 32 by default on such a card for the programs
+/// they fit and leaves the others at 64: its `VESPER_RDNA_WAVE32`, which the reports name among
+/// what was not told apart). For #2770 and #2771 (black patches of ground on an RX 9070 XT and
+/// an RX 7800 XT); not run on such a card here.
+///
+/// Part of the translation: the shader cache keys on the lanes taken ([`host_settings`]).
+fn told_lanes(lanes: u32, rdna: bool, asked: bool) -> u32 {
+    if rdna && asked && lanes > 32 { 32 } else { lanes }
+}
+
+/// Whether `LEONIDA_HOST_WAVE32=1` asks for [`told_lanes`]' 32.
+fn wave32_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("LEONIDA_HOST_WAVE32").is_some_and(|v| v == "1"))
+}
+
+/// With `LEONIDA_HOST_WAVE32=1`: the lanes of the host's widest wave, and those the translator
+/// takes it to have ([`told_lanes`]; the same where the host is not such a card), for the log.
+/// `None` without it.
+pub fn host_wave32() -> Option<[u32; 2]> {
+    wave32_asked().then(lower::host_lanes)
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -1754,6 +1785,17 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// `LEONIDA_HOST_WAVE32=1` has the translator take an AMD card with waves of 32 to 64 for
+    /// one of 32, and changes nothing without it or on another card.
+    #[test]
+    fn a_card_with_waves_of_32_to_64_is_taken_for_one_of_32_only_when_asked() {
+        use super::told_lanes;
+        assert_eq!([told_lanes(64, true, true), told_lanes(32, true, true), told_lanes(0, true, true)], [32, 32, 0]);
+        assert_eq!([told_lanes(64, true, false), told_lanes(32, true, false)], [64, 32], "not asked");
+        assert_eq!([told_lanes(64, false, true), told_lanes(128, false, true)], [64, 128], "not such a card");
+        assert_eq!(told_lanes(64, false, false), 64);
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

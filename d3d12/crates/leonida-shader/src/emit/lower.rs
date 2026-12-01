@@ -2140,7 +2140,15 @@ pub(super) fn host_max_wave() -> u32 {
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+    host_lanes()[1]
+}
+
+/// The lanes of the host's widest wave ([`set_host_max_wave`]), and those the translator takes
+/// it to have (`super::told_lanes`: `LEONIDA_HOST_WAVE32`).
+pub(super) fn host_lanes() -> [u32; 2] {
+    let lanes = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+    let rdna = HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed);
+    [lanes, super::told_lanes(lanes, rdna, super::wave32_asked())]
 }
 
 #[cfg(test)]
