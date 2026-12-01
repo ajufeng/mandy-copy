@@ -372,9 +372,14 @@ class ScanTest(unittest.TestCase):
             chmod_calls.append((p, mode))
             real_chmod(p, mode)
 
-        with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+        with mock.patch("os.name", "nt"), \
+             mock.patch.object(bvh_groups, "published_mode", return_value=0o640), \
+             mock.patch("os.chmod", side_effect=track_chmod):
             bvh_groups.write_json_report(path, {"source": "x", "summary": {}, "rows": []})
-        self.assertTrue(len(chmod_calls) > 0)
+        self.assertTrue(
+            any(mode == 0o640 for _, mode in chmod_calls),
+            f"expected published_mode 0o640 to be applied, got {chmod_calls!r}",
+        )
 
 
 if __name__ == "__main__":
