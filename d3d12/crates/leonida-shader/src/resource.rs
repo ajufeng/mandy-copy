@@ -109,6 +109,21 @@ impl Source {
             s => vec![s],
         }
     }
+
+    /// [`Self::leaves`], one at a time and in the same order, without building
+    /// the vector (a caller that visits the leaves of every descriptor of a
+    /// program allocated one per descriptor).
+    pub fn for_each_leaf<'a>(&'a self, f: &mut impl FnMut(&'a Source)) {
+        match self {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                args.iter().for_each(|a| a.for_each_leaf(f))
+            }
+            Source::LanePhi { args, .. } => {
+                args.iter().flatten().for_each(|a| a.for_each_leaf(f))
+            }
+            s => f(s),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2485,6 +2500,52 @@ pub(crate) mod tests {
     use crate::native::RootType::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// [`Source::for_each_leaf`] visits the leaves [`Source::leaves`] lists, in its order, of
+    /// every kind of source: those that pick among no others are the leaves, and the kinds
+    /// that do pick (phi, select, lanes, lane phi) nest, a lane phi's edge no lane takes has
+    /// none, and a join of no edges has none.
+    #[test]
+    fn each_leaf_of_a_source_is_those_leaves_lists_in_order() {
+        let v = Value(0);
+        let load = |n: usize| Source::Loaded { load: (0, n), first: 0 };
+        let nested = Source::Phi {
+            block: 0,
+            args: vec![
+                load(1),
+                Source::Select {
+                    scc: v,
+                    args: vec![
+                        load(2),
+                        Source::Lanes {
+                            mask: v,
+                            args: vec![
+                                Source::LanePhi {
+                                    block: 0,
+                                    args: vec![None, Some(load(3)), None, Some(load(4))],
+                                },
+                                Source::Constant(vec![5]),
+                            ],
+                        },
+                    ],
+                },
+                Source::Fetched { load: (0, 6), first: 1 },
+                Source::Phi { block: 1, args: vec![] },
+                load(1),
+            ],
+        };
+        let mut seen = Vec::new();
+        nested.for_each_leaf(&mut |leaf| seen.push(leaf));
+        let listed = nested.leaves();
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        assert_eq!(seen.len(), listed.len());
+        assert!(seen.iter().zip(&listed).all(|(a, b)| std::ptr::eq(*a, *b)));
+        for plain in [load(1), Source::Constant(vec![])] {
+            let mut seen = Vec::new();
+            plain.for_each_leaf(&mut |leaf| seen.push(leaf));
+            assert_eq!(seen, [&plain]);
+        }
+    }
 
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

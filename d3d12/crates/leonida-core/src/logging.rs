@@ -17,12 +17,20 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
+fn resolve_filter(default_level: &str, env: impl Fn(&str) -> Option<String>) -> EnvFilter {
+    let parse = |key: &str| {
+        env(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .and_then(|v| EnvFilter::try_new(v).ok())
+    };
+    parse("LEONIDA_LOG")
+        .or_else(|| parse("RUST_LOG"))
+        .unwrap_or_else(|| EnvFilter::new(default_level))
+}
+
 pub fn init(default_level: &str) {
-    let filter = std::env::var("LEONIDA_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(default_level));
+    let filter = resolve_filter(default_level, |k| std::env::var(k).ok());
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -32,4 +40,33 @@ pub fn init(default_level: &str) {
                 .with_writer(std::io::stderr),
         )
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_invalid_leonida_log_falls_back_to_rust_log_or_default() {
+        let filter = resolve_filter("info", |k| match k {
+            "LEONIDA_LOG" => Some(String::new()),
+            "RUST_LOG" => Some("warn".into()),
+            _ => None,
+        });
+        assert_eq!(filter.to_string(), "warn");
+
+        let filter = resolve_filter("info", |k| match k {
+            "LEONIDA_LOG" => Some("   ".into()),
+            "RUST_LOG" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(filter.to_string(), "info");
+
+        let filter = resolve_filter("info", |k| match k {
+            "LEONIDA_LOG" => Some("invalid[filter".into()),
+            "RUST_LOG" => Some("debug".into()),
+            _ => None,
+        });
+        assert_eq!(filter.to_string(), "debug");
+    }
 }

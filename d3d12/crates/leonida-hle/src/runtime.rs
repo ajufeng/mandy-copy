@@ -68,6 +68,12 @@ pub fn title_args() -> &'static [String] {
     TITLE_ARGS.get().map_or(&[], Vec::as_slice)
 }
 
+/// Logs the settings a run starts with (`line`), at info under the `settings` target, which a
+/// filter can keep on its own (`LEONIDA_LOG=warn,settings=info`).
+pub fn log_settings(line: &str) {
+    tracing::info!(target: "settings", "{line}");
+}
+
 /// Maps a title DLL the title loads itself (`LoadLibrary`) and returns its
 /// base; `Ok(None)` if `file` is not one of the title's DLLs.
 pub type TitleDllLoader = Box<dyn Fn(&str) -> Result<Option<usize>, String> + Send + Sync>;

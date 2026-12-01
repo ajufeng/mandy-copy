@@ -1908,9 +1908,27 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
     `GPU address arena: 4080 MiB of the 4095 MiB asked for, capped by the device's Resizable BAR memory types`.
     Without Resizable BAR nothing changes.
 - M4+: allocate the arena `DEVICE_LOCAL` and stage CPU writes (descriptor heaps, shader blobs, buffer uploads)
-  through a host-visible staging buffer, copied before the commands that use them. The hash table is not in the
-  arena either: it is a normal storage buffer in `DEVICE_LOCAL` memory, uploaded from a mapped staging copy before
-  the commands that read it (D3D-76).
+  through a host-visible staging buffer, copied before the commands that use them (`runtime/src/arena_staging.h`,
+  `LEONIDA_DEVICE_LOCAL_ARENA=auto|1|0`).
+  - In `auto` mode (the default), when the arena does not fit in `DEVICE_LOCAL | HOST_VISIBLE` memory (e.g. discrete
+    GPUs without Resizable BAR where BAR1 is 256 MiB or less) and both a pure `DEVICE_LOCAL` VRAM type and a
+    `HOST_VISIBLE | HOST_COHERENT` system-RAM staging type fit, `arena.buffer` is allocated in pure `DEVICE_LOCAL`
+    VRAM and `arena.mapped` points at the `HOST_VISIBLE | HOST_COHERENT` staging mirror (`arena.staging_buffer`). On
+    GPUs with Resizable BAR or unified memory, `auto` keeps the zero-copy single buffer; `LEONIDA_DEVICE_LOCAL_ARENA=1`
+    forces the staged path for testing, and `LEONIDA_DEVICE_LOCAL_ARENA=0` keeps the single host-visible arena.
+  - Overflow `TitleBufferWindows` slabs outside the main arena are budgeted by `LEONIDA_EXTERNAL_WINDOWS_MB` (default
+    4096 MiB total when staged — counting both VRAM and host staging mirror — or 2048 MiB when unstaged). Empty slabs
+    beyond one spare are reclaimed.
+  - CPU writes into `arena.mapped` (`ShadowPages`, console and standard shader-visible descriptor heaps, shader blobs,
+    `write_arena_value`, geometry leases, placed/committed buffer init and `Map`/`Unmap`) are tracked at exact byte
+    granularity (never rounded up to 4 KiB pages, so flushing a 256-byte shadow piece or 32-byte descriptor never
+    overwrites neighboring GPU writes on the same page), coalesced, and uploaded with batched `vkCmdCopyBuffer` plus
+    cross-queue timeline synchronization before each submission. GPU-to-CPU readbacks (`write_back_titles`, retired
+    shadow write-back, readable placed-buffer `Map()`, `read_arena`) subtract any unflushed dirty spans before copying
+    back via `VulkanContext::copy_buffer_sync()`. `arena_staging_test` (CPU) covers the policy and dirty tracker.
+  - The hash table is not in the
+    arena either: it is a normal storage buffer in `DEVICE_LOCAL` memory, uploaded from a mapped staging copy before
+    the commands that read it (D3D-76).
 - Upload-heap buffers prefer `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory when the GPU has Resizable BAR
   (D3D-96): the CPU writes them through the BAR and the GPU reads them from VRAM. `leonida::resizable_bar`
   (`runtime/src/vulkan_memory.h`) calls it Resizable BAR when such a type sits in a device-local heap larger than
@@ -2918,6 +2936,16 @@ Pipeline creation:
   so they no longer reach `pipeline_cache.session.bin`. `LEONIDA_HEAVY_PIPELINE_CACHE_MS=0` turns the heavy cache off, and with it the
   `pipelineCreationCacheControl` feature unless `LEONIDA_PIPELINE_COMPILE=cache-only` asks for it. A cache-only create
   (`cache-only`) is left as it is.
+  A driver can stop keeping new pipelines once its cache is large, with no error. On NVIDIA 610.88 (RTX 5060 Ti),
+  a 1.23 GB or 1.35 GB cache came back from `vkGetPipelineCacheData` the same size to the byte after a 2 s compile
+  (with the 1.35 GB one the next process compiled the pipeline again; a hit then comes only from the driver's own
+  disk cache), where an empty cache grew ~210 KiB and served the next process in 0.01 s. In the game, seeded with
+  the 1.23 GB file, 68 of ~110 builds over 200 ms were slow again in the next run; started with no seed, 5 of 164
+  were. An older cache of other pipelines stopped growing at 4.9 GB, so the point is not a fixed size. The runtime
+  takes the cache's size when it creates it and at each session save, counts the title's builds that took at least
+  200 ms (a hit takes a few milliseconds), and says once when 16 or more of them compiled while the cache grew by
+  less than 64 KiB. The remedy is a smaller seed: without `pipeline_cache.bin`, the session file holds only what the
+  title builds.
   `LEONIDA_SKIP_COMPUTE=<part of a name>[,<part>...]` (`all`: every compute program) never builds the matching
   compute programs at play and drops their dispatches, direct and indirect; the first dropped dispatch of each is
   logged. It is a way past a program that hangs the GPU while the program or its input is fixed, not a fix.
@@ -5263,7 +5291,7 @@ store, load, mesh, geometry and BVH tests; this layer is the other half.
 | Vertex fetch | PSO input layout + ISG1 signature; location = D3D input register; format from `DXGI_FORMAT`; instance step rate from the layout. The fetch subroutine is already replaced by Vulkan inputs. |
 | PS system inputs | `FragCoord` (xy/z/w), `FrontFacing`, barycentrics; enable `fragmentShaderBarycentric` and `fragmentShaderPixelInterlock` when the index entry asks. |
 | Mesh/geometry stages | `VK_EXT_mesh_shader`; the index's max vertices/primitives size the SPIR-V output arrays and are checked against the device's mesh properties; geometry stage for the 195 voxelize shaders; `DispatchMesh` → `vkCmdDrawMeshTasksEXT`. |
-| POPS collision | The runtime puts 0 (no collision, bit 31 clear) in the POPS collision SGPR; the translator uses fragment-shader interlock for ordering. **Open:** the exact SGPR location is a translator/driver detail not named in the current contract. |
+| POPS collision | The translator seeds the POPS collision SGPR itself at entry (`0x00010000`: no overlap, wave id 1, collision id 0; `docs/design.md`, "POPS"), so whatever the push constants hold at that SGPR's dword does not matter; ordering comes from fragment-shader interlock. The SGPR is the one the program's wave id extract reads (after the user SGPRs and the primitive mask). |
 | Wave size | The PSO asks for the size the shader was translated for (`requiredSubgroupSize` 64 or 32, section 3.2 "Subgroup size") where the stage is in `requiredSubgroupSizeStages`; a shader translated with `--wave64-emulate` asks for nothing. A size the device cannot give is named in the log. |
 | Code-embedded data | The whole FSSM blob is in the arena; `s_getpc_b64` becomes `code_base + next-instruction offset`. |
 

@@ -20,6 +20,11 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether `p` is a test module, which the fingerprint leaves out.
+fn is_tests(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n.to_string_lossy().ends_with("_tests.rs"))
+}
+
 /// FNV-1a, 64 bits, two lanes with different offsets: a mismatch only costs
 /// a cache miss, so this need not be cryptographic.
 fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
@@ -37,6 +42,11 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();
     files(&src, &mut list);
+    // Not the test modules (`*_tests.rs`, each declared under `#[cfg(test)]`): they never change what the
+    // translator emits, and a new test changed the key, so every shader was translated again at the next start
+    // and its pipelines made again (as `leonida-gpu`'s build script already says for its own fingerprint). The
+    // switches only they read (`LEONIDA_PROBE`, ...) are no part of the key either.
+    list.retain(|p| !is_tests(p));
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();

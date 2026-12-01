@@ -150,7 +150,7 @@ _SCALAR_NO_SCC_PREFIXES = (
     "s_mov", "s_cselect", "s_load", "s_buffer_load", "s_getpc",
     "s_nop", "s_waitcnt", "s_clause", "s_inst_prefetch", "s_pack",
     "s_mul_i32", "s_mul_hi", "s_mulk", "s_ff", "s_flbit", "s_bfm",
-    "s_get_waveid",
+    "s_bitset", "s_get_waveid",
 )
 
 # Bounded caches for opcode normalization and static per-opcode classification.
@@ -249,7 +249,8 @@ def _get_op_meta(raw_op):
         returns = (op.startswith(("ds_read", "ds_bpermute", "ds_permute", "ds_swizzle", "ds_consume", "ds_append"))
                    or "_rtn" in op)
         rw_mode = _RW_DS_RET if returns else _RW_DS_NORET
-    elif op in ("s_addk_i32", "s_mulk_i32", "s_cmovk_i32"):
+    elif op in ("s_addk_i32", "s_mulk_i32", "s_cmovk_i32",
+                "s_bitset0_b32", "s_bitset1_b32", "s_bitset0_b64", "s_bitset1_b64"):
         rw_mode = _RW_SOPK_RW
     elif op == "s_movk_i32":
         rw_mode = _RW_DEFAULT
@@ -850,7 +851,7 @@ def _x_memory_order_access(op):
     if op.startswith("ds_"):
         kind = "lds"
     elif op.startswith(("buffer_", "tbuffer_", "global_", "flat_", "image_load", "image_store", "image_atomic",
-                        "s_load_", "s_buffer_load_")):
+                        "image_sample", "image_gather4", "image_bvh", "s_load_", "s_buffer_load_")):
         kind = "mem"
     else:
         return None
@@ -922,6 +923,9 @@ def _classify_block_body(insns, lane_masks, scc_live, mask_writes):
                     mem_r = True
                 if sacc[1]:
                     mem_w = True
+
+        if ins.get("mask_words"):       # a lane mask read as a number (rdna2spirv._mask_data_operand)
+            return False, _EMPTY_MEM_STATS, 0, (), ()
 
         # 2. Cross-lane mask readers (`wave_mask`, `wave_equal`, live-SCC `scc_from_mask`).
         a = ins["args"]
@@ -1329,6 +1333,9 @@ def find_local_exec_folds(blocks, raw_edges, succ, lane_masks, scc_live, mask_wr
                     if sacc[1]:
                         mem_w = True
 
+            if ins.get("mask_words"):
+                clean = False
+                continue
             a = ins["args"]
             mask_chk = m[11]
             if mask_chk:
@@ -1580,7 +1587,7 @@ def _insn_may_barrier_with_meta(ins, meta, lane_masks, scc_live):
     if meta[1]:
         return False
     flags = meta[8]
-    if flags & _FLAG_ALWAYS_BARRIER or _vcc_pair_collects_mask(ins, lane_masks):
+    if flags & _FLAG_ALWAYS_BARRIER or ins.get("mask_words") or _vcc_pair_collects_mask(ins, lane_masks):
         return True
     mask_chk = meta[11]
     if not mask_chk:

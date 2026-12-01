@@ -129,6 +129,11 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Of `ResetNs`: what the lists held let go (their steps, states and
+    /// scratch), and their allocators and lists reset
+    /// (`crate::host::HostList::reset`).
+    ResetLetGoNs,
+    ResetCommandsNs,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -811,10 +816,12 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        let [(made, made_ms, made_most), (waits, waited_ms, waited_most)] = crate::pool::growth();
         tracing::info!(
             "memory in blocks (LEONIDA_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
              small buffers (LEONIDA_SMALL_BUFFER_POOL): {uploads} MB of upload buffers ({uploads_held} MB held), {shared} MB of shared \
-             buffers ({shared_held} MB held)"
+             buffers ({shared_held} MB held); since the start, {made} blocks made in {made_ms:.0} ms (longest {made_most:.1} ms), \
+             {waits} waits for their pools (LEONIDA_POOL_GROW_UNLOCKED) {waited_ms:.0} ms in all (longest {waited_most:.1} ms)"
         );
     }
     // Textures the card had no room for are asked for again instead of
@@ -1317,7 +1324,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
          until the first submission; {:.1} ms from the last submission to the present call; \
-         lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
+         lists reset in {:.1} ms (what they held let go {:.1}, allocators and lists reset {:.1}); the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
          all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
@@ -1327,6 +1334,8 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
         c[C::ResetNs as usize] / 1e6,
+        c[C::ResetLetGoNs as usize] / 1e6,
+        c[C::ResetCommandsNs as usize] / 1e6,
         ms(c[C::BackScanUs as usize]),
         c[C::BackDiffer as usize],
         ms(c[C::BackSyncUs as usize]),

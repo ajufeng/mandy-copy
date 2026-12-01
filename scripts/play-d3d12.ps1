@@ -26,6 +26,7 @@
 # -MotionBlur    the game's own motion blur (left out by default: at this frame rate it smears in blocks on turns)
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
+# -Fullscreen    the game's window borderless over its whole monitor (Alt+Enter switches while it runs)
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9, shown
 #                centred with black bars (-PresentScale fit, the default with -Aspect) or stretched (stretch).
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
@@ -57,6 +58,7 @@ param(
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
+    [switch]$Fullscreen,
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
@@ -103,11 +105,16 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
 if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
+# The switches typed here, by play-nvidia.ps1's names: those win over the F1 menu's saved values, while the Series X
+# default and its -Lowest 1080 above, which nobody typed, leave the menu's choice standing.
+$launch.Typed = @($PSBoundParameters.Keys | ForEach-Object {
+    switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
+})
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

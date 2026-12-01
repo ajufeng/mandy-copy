@@ -273,6 +273,11 @@ pub(super) struct Places {
     /// Whether the places are those the library's pipelines were made with
     /// ([`Places::check`]), once looked at.
     same: OnceLock<bool>,
+    /// Whether this process keeps the pipeline library: only then are
+    /// samplers first seen here written to the list and pipelines with
+    /// static samplers looked up in the library, not in a process that only
+    /// reads the list ([`use_list`]).
+    writes: bool,
 }
 
 /// What a run met that the list did not have at its start.
@@ -377,8 +382,10 @@ impl Places {
     /// The list kept in `dir`, each of its samplers made on `device` in the
     /// list's order. Called when the device is made, before anything else
     /// makes a static sampler on it. `None`: no list can be kept there, or
-    /// the device refuses a sampler of ours; nothing is held then.
-    pub(super) fn start(device: &ID3D12Device, dir: &Path) -> Option<Places> {
+    /// the device refuses a sampler of ours; nothing is held then. With
+    /// `writes` false the list is only read: none is begun where there is
+    /// none, and nothing is added to it.
+    pub(super) fn start(device: &ID3D12Device, dir: &Path, writes: bool) -> Option<Places> {
         let file = dir.join(FILE);
         let list = match std::fs::read_to_string(&file)
             .ok()
@@ -386,6 +393,7 @@ impl Places {
             .and_then(List::parse)
         {
             Some(list) => list,
+            None if !writes => return None,
             None => {
                 // Begun anew, under a name no list had: the time and the
                 // process.
@@ -444,6 +452,7 @@ impl Places {
                 roots: Vec::new(),
             }),
             same: OnceLock::new(),
+            writes,
         })
     }
 
@@ -479,7 +488,8 @@ impl Places {
                 }
             }
         }
-        if lines.is_empty() {
+        // (A process that only reads the list gives them their places all the same.)
+        if lines.is_empty() || !self.writes {
             return;
         }
         // Whole lines in one write, at the file's end whoever else writes.
@@ -1075,7 +1085,7 @@ fn off() -> bool {
 }
 
 /// Whether `device` is an NVIDIA card's.
-fn nvidia(device: &ID3D12Device) -> bool {
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
     };
@@ -1091,6 +1101,22 @@ fn nvidia(device: &ID3D12Device) -> bool {
 /// The host device's places, if it has them.
 static PLACES: OnceLock<Option<Places>> = OnceLock::new();
 
+/// Leonida: the folder of the list for a process that keeps no pipeline library ([`use_list`]).
+static LIST_ONLY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Leonida: in a process that makes pipelines without the library (`leonida warm`'s), the listed
+/// static samplers are made at device creation from the list in `dir` as the game makes them, and
+/// the list is only read.
+///
+/// The precompile's processes had no places: a static sampler took the place its first pipeline
+/// there gave it, so what they compiled was kept in the driver's cache under other places than the
+/// game's pipelines have, and the game compiled those pipelines again in the world (1,100 to 2,300
+/// "being made" in the first world frames after a precompile that had just made them: runs d257,
+/// d285, d286; frames of 4 to 10 s in the last two, 2026-12-01).
+pub(crate) fn use_list(dir: PathBuf) {
+    let _ = LIST_ONLY.set(dir);
+}
+
 /// The host device was made: its listed static samplers are made now,
 /// before anything else is made with it ([`Places::start`]). Nothing on
 /// another vendor's card, without a cache folder, or with
@@ -1103,7 +1129,10 @@ pub(crate) fn start(device: &ID3D12Device) {
         {
             return None;
         }
-        Places::start(device, &super::library::folder()?)
+        match super::library::folder() {
+            Some(dir) => Places::start(device, &dir, true),
+            None => Places::start(device, LIST_ONLY.get()?, false),
+        }
     });
 }
 
@@ -1147,6 +1176,11 @@ pub(super) fn library_use(host: &crate::host::Host, samplers: &[D3D12_STATIC_SAM
     let Some(key) = places.key(samplers) else {
         return Use::Skip;
     };
+    // Leonida: a process that only reads the list keeps no library: the driver makes the pipeline,
+    // and its own cache keeps it for the game ([`use_list`]).
+    if !places.writes {
+        return Use::Skip;
+    }
     match super::library::host_library() {
         Some(library) if places.same(&host.device, library) => Use::Placed(key),
         _ => Use::Skip,

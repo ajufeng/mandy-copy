@@ -238,9 +238,39 @@ pub(crate) fn note_present(n: u64) {
     }
 }
 
+/// Leonida: with `LEONIDA_FRAME_TIMES=<file>`, every present's number and time (microseconds since 1970) as a line
+/// `<frame> <us>`, written a second's worth at a time: the frame-rate line gives averages over five seconds, and
+/// what a player feels as a stutter is single long frames, which only these show. Nothing is recorded.
+pub(crate) fn note_frame_time(n: u64) {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = FILE.get_or_init(|| std::env::var_os("LEONIDA_FRAME_TIMES").map(std::path::PathBuf::from)) else {
+        return;
+    };
+    static PENDING: std::sync::Mutex<(Vec<(u64, u128)>, Option<std::time::Instant>)> = std::sync::Mutex::new((Vec::new(), None));
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.0.push((n, us));
+    let due = pending.1.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+    if !due {
+        return;
+    }
+    pending.1 = Some(std::time::Instant::now());
+    let lines: String = pending.0.drain(..).map(|(f, t)| format!("{f} {t}\n")).collect();
+    drop(pending);
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = file.write_all(lines.as_bytes());
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png` in the capture folder, at half size (`crate::shown`).
+pub(crate) fn save_named(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    save_as(name, width, height, pitch, bgra, rows);
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
@@ -582,6 +612,27 @@ fn dump_one(
                 d.Width, d.Height, d.Format.0
             );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            // Leonida: two-channel half floats (the G-buffer's motion vectors, format 34) also as they are,
+            // `<name>.bin`: width and height as two little-endian u32, then each texel's two f32, row by row.
+            // The picture scales by the largest value and drops the sign, which says nothing of their units.
+            if matches!(f.Format.0, 33 | 34)
+                && let Some(folder) = folder()
+            {
+                let (w, h) = (f.Width as usize, f.Height as usize);
+                let mut raw = Vec::with_capacity(8 + w * h * 8);
+                raw.extend((w as u32).to_le_bytes());
+                raw.extend((h as u32).to_le_bytes());
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = y * pitch + x * 4;
+                        for c in 0..2 {
+                            let v = half(u16::from_le_bytes([rows[at + 2 * c], rows[at + 2 * c + 1]]));
+                            raw.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+                let _ = std::fs::write(folder.join(format!("{name}.bin")), raw);
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

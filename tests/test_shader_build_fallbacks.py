@@ -162,7 +162,7 @@ class BuildUnderFallbackTest(unittest.TestCase):
                 assembled = SimpleNamespace(stdout="\ts_endpgm\n", stderr="", returncode=0)
                 probe = SimpleNamespace(stdout=json.dumps(report), returncode=0)
                 translator = SimpleNamespace(returncode=23)  # stop after recording the translator command
-                with mock.patch.dict(os.environ, {"LEONIDA_BARY_FALLBACK": "0"}), \
+                with mock.patch.dict(os.environ, {"LEONIDA_BARY_FALLBACK": "0", "LEONIDA_EXPLICIT_LOD_BIAS": "0"}), \
                         mock.patch.object(sys, "argv", ["build.py", tmp, "cs_store"]), \
                         mock.patch.object(self.build.mc_command, "run", return_value=assembled), \
                         mock.patch.object(self.build.subprocess, "run", side_effect=[probe, translator]) as calls:

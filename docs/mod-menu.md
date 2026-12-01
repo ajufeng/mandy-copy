@@ -119,7 +119,10 @@ The cap, the sharpness, the panel and the recorder are the renderer's own settin
 (`knobs::Owned`). The first three are in the F1 menu too: the two menus change the same thing, and each shows what
 the other set (the F1 menu reads its live settings again when it opens; the trainer looks twice a second while
 open). The F1 menu saves to `leonida-settings.txt`; what the trainer changes lasts for the run unless the F1 menu
-is opened afterwards and saves it.
+is opened afterwards and saves it. At the next start the launcher applies the saved settings, except those a switch
+typed for that start sets (`-Resolution`, `-SeriesS` ...): those take the command line's value and leave the menu
+file, so the last choice wins either way. The menu's SAVE AND RESTART passes `-MenuRestart` with the switches it
+replays, and there the menu's values win.
 
 Game speed is experimental and not verified in game: the runtime serves the title's `QueryPerformanceCounter`
 import (from `api-ms-win-core-profile-l1-1-0.dll`) and scales it continuously, so the title's time never jumps.
