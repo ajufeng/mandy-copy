@@ -3547,4 +3547,51 @@ mod tests {
             );
         }
     }
+
+    /// The shape of the answer is itself the contract: one entry per page
+    /// asked, in the order asked, never deduped or joined on the way out —
+    /// a page inside a view names the whole view, an unmapped page names
+    /// just itself. What a consumer wants joined, it joins itself
+    /// (`watch::declare` → `joined`); this function must not decide for it.
+    ///
+    /// This pin exists because 12-01 a "walk the views once, joining
+    /// touching spans as they go" rewrite of [`views_of`] passed its own
+    /// joined-equivalence test, was gate-green, and still corrupted roads
+    /// and traffic in the FIRST play window that carried it (operator
+    /// bisect, note 0016). Joined-equivalence was the wrong assertion; the
+    /// cheap assertion this one is catches the rewrite cold, on order,
+    /// dedup and join at once.
+    #[test]
+    fn views_of_answers_one_entry_per_page_in_the_order_asked() {
+        let page = |k| k * PAGE;
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            pages: 1,
+            window: std::sync::OnceLock::new(),
+            committed: Box::new([std::sync::atomic::AtomicU64::new(0)]),
+        });
+        let shows = || Slice { section: section.clone(), index: 0 };
+        let mut physical = Physical::default();
+        // A view of three pages, a gap, then TWO touching views of two pages
+        // each — a joined answer would merge what touches.
+        physical.views.insert(page(0), (3 * PAGE, shows()));
+        physical.views.insert(page(5), (2 * PAGE, shows()));
+        physical.views.insert(page(7), (2 * PAGE, shows()));
+        // Unsorted, with a repeat, in the middle of a view, on its last page,
+        // and in the gap.
+        let asked = [page(6), page(2), page(4), page(6), page(8)];
+        assert_eq!(
+            views_of(&physical, asked.iter().copied()),
+            vec![
+                (page(5), page(7)), // inside the first of the touching pair, NOT merged with it
+                (0, page(3)),       // the whole view the page lies in
+                (page(4), page(5)), // no view: just the page
+                (page(5), page(7)), // the repeat answered again, not deduped
+                (page(7), page(9)), // inside the second view
+            ],
+            "one entry per page asked, in the order asked"
+        );
+        // And no pages asked is no entries out, whatever views exist.
+        assert!(views_of(&physical, std::iter::empty()).is_empty());
+    }
 }
