@@ -7625,7 +7625,11 @@ impl Host {
         }
     }
 
-    fn send_published(&self, mut h: Handoff) {
+    fn send_published(&self, h: Handoff) {
+        // The lists and the stamp are added to `h` only with `diagnostics`; without it
+        // nothing here writes it, and `mut` on the parameter is a warning.
+        #[cfg(feature = "diagnostics")]
+        let mut h = h;
         let started = std::time::Instant::now();
         let waited = std::time::Instant::now();
         drop(h.heaps);
@@ -15900,4 +15904,3 @@ mod gate_tests {
         }
     }
 }
-

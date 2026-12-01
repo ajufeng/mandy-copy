@@ -1028,6 +1028,10 @@ fn v_cmp_lg_is_false_for_nan() {
 /// fast math cannot fold its NaN case away: ordered compares are false with a NaN, unordered ones
 /// true, `o` and `u` say whether there is one (RDNA2 ISA). After voidopcode/vilocity 598050b
 /// (INFIERNOXIII, GPL-3.0-or-later), its `float_compares_with_nan_on_the_device`.
+/// The negations and the `a < b || a > b` in it are the instruction's own semantics, which is why
+/// clippy's suggestions would change what this asserts: `!(a >= b)` is true when either operand is
+/// NaN and `a != b` is not, and `!(a < b || a > b)` is true for a NaN pair where `a == b` is false.
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::double_comparisons)]
 #[test]
 fn float_compares_with_nan_on_the_device() {
     super::lower::TEST_NAN_EXACT.set(Some(true));
