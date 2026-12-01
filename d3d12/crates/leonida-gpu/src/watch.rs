@@ -5367,6 +5367,24 @@ mod tests {
         // The two-shape range: the SAME gap cut in two, each block its own
         // placeholder region, no `MEM_COALESCE_PLACEHOLDERS` anywhere.
         let two = shaped(&[(1, 1), (2, 1)], 2);
+        // Where Windows DOES name the placeholders (never today's Wine), the
+        // walker owns the notice and the refresh stops asking about them;
+        // probe it and converge to that state first so the numbers below are
+        // true wherever this test runs, not false-failing on a contributor's
+        // Windows box.
+        let named = u64::from(
+            super::placeholder(two / BLOCK + 1) && super::placeholder(two / BLOCK + 2),
+        );
+        for _ in 0..10 {
+            if named == 0
+                || (guards().held.range(one / BLOCK + 1..one / BLOCK + 3).count() == 0
+                    && guards().held.range(two / BLOCK + 1..two / BLOCK + 3).count() == 0)
+            {
+                break;
+            }
+            look_at_holes();
+        }
+        let expect = |regions: u64| (0, regions * (1 - named), regions * (1 - named));
         let refresh = |p: usize, pass: &str| (
             {
                 let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
@@ -5375,16 +5393,18 @@ mod tests {
             }
         );
         let (a1, a2) = (refresh(one, "one run pass 1"), refresh(one, "one run pass 2"));
-        assert_eq!(a1, (0, 1, 1), "the pinned run of two is not asked about once");
-        assert_eq!(a2, (0, 1, 1), "the pinned run of two is not asked about again");
+        assert_eq!(a1, expect(1), "the pinned run of two is not asked about once");
+        assert_eq!(a2, expect(1), "the pinned run of two is not asked about again");
         let (b1, b2) = (refresh(two, "two placeholders pass 1"), refresh(two, "two placeholders pass 2"));
-        assert_eq!(b1, (0, 2, 2), "the split of one gap into two regions is not asked about twice");
-        assert_eq!(b2, (0, 2, 2), "the split stops being asked about twice");
+        assert_eq!(b1, expect(2), "the split of one gap into two regions is not asked about twice");
+        assert_eq!(b2, expect(2), "the split stops being asked about twice");
         println!(
-            "hole shapes: one run of two asks {} a refresh; two placeholders of one ask {} a refresh ({})",
+            "hole shapes: one run of two asks {} a refresh; two placeholders of one ask {} a refresh ({}{}; the leg measured here: Wine answers no placeholder, named={})",
             a1.1,
             b2.1,
-            if b2.1 == a1.1 { "coalesced" } else { "separate" }
+            if b2.1 == a1.1 { "coalesced" } else { "separate" },
+            if named == 1 { ", named holes are the walker's" } else { "" },
+            named,
         );
         // The mappings and reservations stay: this process is leaving anyway,
         // as in the other two children, and the count was the point.
