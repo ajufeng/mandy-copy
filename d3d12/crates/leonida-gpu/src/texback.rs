@@ -68,7 +68,8 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// target laid out linearly ([`targets_back`]).
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    (!kinds.is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)))
+    (!kinds.is_empty()
+        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)))
         || (targets_back() && crate::resource::linear_target(resource))
 }
 

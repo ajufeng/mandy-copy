@@ -1880,8 +1880,12 @@ extern "system" fn resolve(
                 );
             }
         }
-        // Into title memory too, as the console's resolve (`crate::texback`).
-        if crate::texture::title_written(to) {
+        // Into title memory too, as the console's resolve (`crate::texback`);
+        // also a render target laid out linearly, which the title's CPU reads
+        // (`crate::texback::targets_back`): a photo resolved into one.
+        if crate::texture::title_written(to)
+            || (crate::texback::targets_back() && crate::resource::linear_target(dst))
+        {
             list.texture_copied(dst, Some(dst_sub));
         }
     }
