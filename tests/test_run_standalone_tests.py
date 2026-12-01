@@ -15,6 +15,22 @@ sys.path.insert(0, str(RUNNER.parent))
 import run_standalone_tests as runner  # noqa: E402
 
 
+class ShardTest(unittest.TestCase):
+    def test_the_parts_cover_every_path_once(self):
+        paths = [f"test_{i}.py" for i in range(10)]
+        got = []
+        for part in range(1, 5):
+            with mock.patch.object(runner, "run_tests", side_effect=lambda p, jobs: got.extend(p) or 0), \
+                    mock.patch.object(sys, "stdin", io.StringIO("\n".join(paths))):
+                self.assertEqual(runner.main(["--shard", f"{part}/4"]), 0)
+        self.assertEqual(sorted(got), sorted(paths))
+
+    def test_bad_shards(self):
+        for text in ("0/4", "5/4", "1", "1/0", "a/b", "1/4/2"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                runner.main(["--shard", text])
+
+
 class StandaloneRunnerTest(unittest.TestCase):
     def run_cli(self, cwd, paths, jobs):
         return subprocess.run([sys.executable, "-I", str(RUNNER), "-j", str(jobs)],
