@@ -1,0 +1,60 @@
+GPU:        NVIDIA GeForce RTX 5050 (Blackwell, 8151 MiB VRAM), subgroup 32..32
+Driver:     NVIDIA 617.42 (Windows 32.0.16.1742), Vulkan 1.4.351 (loader 1.4.341)
+Subgroup:   32..32 (minSubgroupSize 32, maxSubgroupSize 32, denorm_flush_to_zero_f32: false)
+OS:         Windows 11, 10.0.26300.9711
+CPU:        AMD Ryzen 5 3600X 6-Core Processor (6 cores, 12 logical)
+RAM:        15.93 GiB reported
+Claim:      https://github.com/ProjectLeonida/mandy/issues/2570#issuecomment-7327540613 (GPU-RTX5050-WIN11)
+Commit:     9f0d351cc8874c12e5aab7399cd1c0b4de80750c (runtime-windows CI artifact 15521844071, run 46705543929)
+Tools:      Prebuilt CI runtime-windows artifact (no local MSVC/CMake), Python 3.12.10,
+            --assembler python (automatic --no-validate in rdna2spirv.py since spirv-val absent on PATH),
+            --disasm-dir tests/semantic/fixtures/disasm (pre-disassembled subset, no llvm-mc)
+run_gpu_tests.py (pre-disassembled subset):
+            107 shaders: 106 translated, 106 assembled (spirv-val skipped; 1 branch without encoding;
+            3 of 107 fixtures have no run_gpu_tests.py execution handler: cs_address_guard,
+            cs_w32_ds_append, cs_w64_ds_append, leaving 104 judged cases)
+            wave64 VS/PS/GS on 32-wide subgroups: tier C: 1
+            native:                 86/104 passed, 17 skipped, 1 failed (exit 1)
+            LEONIDA_W64_EMULATE=1:  103/104 passed, 0 skipped, 1 failed (exit 1)
+            Arithmetic: native 86 + 17 + 1 = 104; emulated 103 + 0 + 1 = 104.
+Failed:     cs_w64x_partial_swizzle (both modes): "missing .spv (translation failed)"
+            from "1 branch without encoding" during translation of the pre-disassembled
+            tests/semantic/fixtures/disasm/cs_w64x_partial_swizzle.s listing without llvm-mc
+            (issue #2977).
+Skipped:    native: 17 skips "SKIP (no 64-wide compute subgroup on this device)":
+            cs_w64_exec_computed, cs_w64_mask_imm, cs_w64x_andn2_exec, cs_w64x_ballot,
+            cs_w64x_bpermute, cs_w64x_cmp_sdst, cs_w64x_load_ballot_load, cs_w64x_partial,
+            cs_w64x_permute, cs_w64x_readfirstlane, cs_w64x_readlane, cs_w64x_saveexec_b64,
+            cs_w64x_writelane, cs_wave64_ballot, cs_wavemask, cs_wm_bfm64, cs_wm_half_cmp.
+            LEONIDA_W64_EMULATE=1: 0 skips (all 17 wave64 compute fixtures ran and passed).
+Standalone CI executables (from runtime-windows artifact 15521844071, run directly):
+            xmem_test.exe: xmem_test: OK (538 checks), exit 0
+            subgroup_size_test.exe: subgroup size decision: AMD-like, NVIDIA-like, old RADV, limits, create-info chain and query OK, exit 0
+            vulkan13_features_test.exe: vulkan13_features: all checks passed, exit 0
+            vulkan_mesh_limits_test.exe: exit 0
+            vk_command_replay_test.exe: cases A..L passed, exit 0
+            vk_buffer_registration_oom_test.exe: vk_buffer_registration_oom_test: ok, exit 0
+            vk_presenter_sync_test.exe: vk_presenter_sync_test: ok, exit 0
+            vk_descriptor_bench.exe: exit 0
+            vk_heap_alias_test.exe: SKIP (sparse buffers have no host-visible coherent memory type on this device), exit 77
+            d3d12_depth_resolve_test.exe: FAIL, exit -1073740791 (0xC0000409) - aborts at
+              runtime/test/d3d12_depth_resolve_test.cpp:394 because LEONIDA_DEPTH_EDGE_VS_SPV
+              is compiled to the CI build path D:/a/mandy/mandy/runtime/build/generated/depth_edge_vs.spv
+              which is absent locally (issue #2978).
+            vk_texture_test.exe (parameterized shader-harness exe invoked by run_gpu_tests.py):
+              exit 1 when run directly without CLI args ("failed to read shader module:
+              runtime/build/shaders/spirv/vs_ids.spv").
+Notes:
+- This is a pre-disassembled subset run (`--disasm-dir tests/semantic/fixtures/disasm --assembler python`),
+  not the full 270+ llvm-mc fixture suite.
+- All 49 pixel shader fixtures in the subset (ps_*) passed 4096/4096 exact/match in both modes.
+- Resizable BAR is disabled/capped on this machine (HOST_VISIBLE|DEVICE_LOCAL BAR heap is 214.00 MiB;
+  device_local heap is 7.73 GiB; PCIe Gen3 x8).
+- No game files were used or present.
+- AI-assisted (Gemini 4 Hydrogen for this documentation/results record and running tests;
+  independent read-only audits performed by research subagents on Gemini 4 Hydrogen and pro-tier;
+  explicit Neon/Carbon/Opus/Sol reviewer model labels were not exposed in this environment):
+  checked out commit 9f0d351cc8874c12e5aab7399cd1c0b4de80750c matching runtime-windows artifact
+  15521844071, ran run_gpu_tests.py (native and LEONIDA_W64_EMULATE=1) and standalone CI
+  executables above on the owner's NVIDIA GeForce RTX 5050 (driver 617.42), and transcribed
+  unmodified runner counts.
