@@ -103,7 +103,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("ray activation shader without BVH, left out");
     }
     if skip_rt_shadow() && RT_SHADOW_NAMES.iter().any(|name| named(shaders, name)) {
-        return Some("traces shadows without BVH, left out (LEONIDA_SKIP_RT_SHADOW=1)");
+        return Some("traces shadows without BVH, left out");
     }
     None
 }
@@ -113,23 +113,27 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// hair): the sun's and the local lights'.
 const RT_SHADOW_NAMES: [&[u8]; 3] = [b"CS_GenerateShadowMasks_Raytraced", b"CS_RTShadowTrace", b"CS_RaytraceShadows"];
 
-/// Whether the traced shadow passes ([`RT_SHADOW_NAMES`]) are left out
-/// (`LEONIDA_SKIP_RT_SHADOW=1`; off by default: they run, as before). Never
-/// with the builder (`LEONIDA_BVH_BUILDER=1`), whose rays have something to
-/// hit.
+/// Whether the traced shadow passes ([`RT_SHADOW_NAMES`]) are left out: by
+/// default whenever the structure builder is off (`LEONIDA_BVH_BUILDER` not
+/// `1`, the default), never by default with it. `LEONIDA_SKIP_RT_SHADOW`
+/// decides either way when set: `1` leaves them out even with the builder,
+/// `0` (or any other value) runs them even without it.
 ///
-/// With every ray a miss (`LEONIDA_BVH_MISS=1`) the tiles they trace come out
-/// lit: in the fork, stair-stepped sun patches on walls and clothes and hair
-/// glowing in the sun. Left out, those tiles keep what their targets held.
-/// The fork measured no frame rate from it (prison walk, RTX 4060 Ti, Series
-/// S: 21.9 fps against 22.6) and keeps it opt-in, so it is opt-in here: a
-/// switch for telling these passes' part in a picture fault from that of the
-/// 1,000 `CS_RaytracingResolve` programs, which `scripts/rt_off_hashes.txt`
-/// only leaves out together with them.
+/// Without the builder no acceleration structure is ever built, so these
+/// rays have nothing to hit: what they trace is whatever the structure's
+/// memory holds, and the tiles the title marks for rays (the edges of the
+/// cascades' shadows, hair) come out speckled with shadow at random, which is
+/// the mottled hair and arms seen in the world. Left out, those tiles keep
+/// what the shadow maps already put in their targets, as the 1,000
+/// `CS_RaytracingResolve` programs are left out without the builder. With
+/// every ray a miss instead (`LEONIDA_BVH_MISS=1`) the tiles come out lit:
+/// in the fork, stair-stepped sun patches on walls and clothes and hair
+/// glowing in the sun. The fork measured no frame rate from leaving them out
+/// (prison walk, RTX 4060 Ti, Series S: 21.9 fps against 22.6).
 ///
 /// The names are 24 of the compute programs one run had made (its
-/// `known-shaders.bin`, 2026-11-27). That list holds 21 of them and 13 these
-/// names do not (the twelve `CS_RTDistantShadow*` and
+/// `known-shaders.bin`, 2026-11-27). `scripts/rt_off_hashes.txt` holds 21 of
+/// them and 13 these names do not (the twelve `CS_RTDistantShadow*` and
 /// `CS_SetRTShadowsIndirectArgs`), and lacks `CS_GenerateShadowMasks_Raytraced`
 /// and the two `CS_RaytraceShadows_*`.
 ///
@@ -137,10 +141,20 @@ const RT_SHADOW_NAMES: [&[u8]; 3] = [b"CS_GenerateShadowMasks_Raytraced", b"CS_R
 fn skip_rt_shadow() -> bool {
     static SKIP: OnceLock<bool> = OnceLock::new();
     *SKIP.get_or_init(|| {
-        std::env::var_os("LEONIDA_SKIP_RT_SHADOW").is_some_and(|v| v == "1")
-            && std::env::var_os("LEONIDA_BVH_BUILDER").is_none_or(|v| v != "1")
-            && !crate::hwrt::active()
+        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+        let switch = std::env::var_os("LEONIDA_SKIP_RT_SHADOW");
+        // Either builder makes an acceleration structure the rays can hit.
+        skip_rt_shadow_for(builder || crate::hwrt::active(), switch.as_deref())
     })
+}
+
+/// [`skip_rt_shadow`] for the builder on or off and `LEONIDA_SKIP_RT_SHADOW`
+/// set to `switch` (`None`: unset).
+fn skip_rt_shadow_for(builder: bool, switch: Option<&std::ffi::OsStr>) -> bool {
+    match switch {
+        Some(v) => v == "1",
+        None => !builder,
+    }
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -1443,6 +1457,21 @@ mod tests {
     /// open that frame's budget again (pull request 2601), and joins the
     /// newer frame's waits instead of not waiting at all: it waits now, in
     /// the newer frame's time.
+    #[test]
+    fn traced_shadows_are_left_out_without_the_builder_unless_asked_for() {
+        use std::ffi::OsStr;
+        let on = Some(OsStr::new("1"));
+        let off = Some(OsStr::new("0"));
+        // Builder off (the default): nothing to trace, left out unless the switch says 0.
+        assert!(skip_rt_shadow_for(false, None));
+        assert!(skip_rt_shadow_for(false, on));
+        assert!(!skip_rt_shadow_for(false, off));
+        // Builder on: they run unless the switch says 1.
+        assert!(!skip_rt_shadow_for(true, None));
+        assert!(skip_rt_shadow_for(true, on));
+        assert!(!skip_rt_shadow_for(true, off));
+    }
+
     #[test]
     fn older_frames_cannot_reopen_a_pipeline_wait_budget() {
         let (budget, t0) = (ms(500), Instant::now());

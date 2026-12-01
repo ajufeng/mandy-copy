@@ -1,4 +1,4 @@
-# The D3D12 runtime's `LEONIDA_*` variables
+﻿# The D3D12 runtime's `LEONIDA_*` variables
 
 Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not
 edit it by hand. CI fails when it is stale (`tests/test_d3d12_switches.py` runs `--check`): run the command again after adding or removing a switch.
@@ -509,7 +509,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SHOW_NEW_LATER` | see the code | yes |  |  | `leonida-gpu/descriptor/host.rs` | ...e it may still run shows it only once those have finished (`LEONIDA_SHOW_NEW_LATER`, on; 0: at once, as before; A/B-able). [`show_after`] left out slots made "at once" from a draw's table, the texture pass's paths that a... |
 | `LEONIDA_SKIP_KEPT` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_SKIP_KEPT=0`: looked up each time, as before. |
 | `LEONIDA_SKIP_PIPELINES` | see the code |  | yes |  | `leonida-gpu/drops.rs` +3 | Timing experiment: the pipelines with a shader that `LEONIDA_SKIP_TRY_A`, `_B` or `_C` names (hashes, as for `LEONIDA_SKIP_PIPELINES`) are left out while that switch is on. |
-| `LEONIDA_SKIP_RT_SHADOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Whether the traced shadow passes ([`RT_SHADOW_NAMES`]) are left out (`LEONIDA_SKIP_RT_SHADOW=1`; off by default: they run, as before). |
+| `LEONIDA_SKIP_RT_SHADOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_SKIP_RT_SHADOW` decides either way when set: `1` leaves them out even with the builder, `0` (or any other value) runs them even without it. |
 | `LEONIDA_SKIP_TRY_A` | see the code | yes |  | yes | `leonida-gpu/pipeline.rs` | Timing experiment: the pipelines with a shader that `LEONIDA_SKIP_TRY_A`, `_B` or `_C` names (hashes, as for `LEONIDA_SKIP_PIPELINES`) are left out while that switch is on. |
 | `LEONIDA_SKIP_TRY_B` | see the code | yes |  |  | `leonida-gpu/pipeline.rs` | Each is a switch of `LEONIDA_AB` (`LEONIDA_AB=15,LEONIDA_SKIP_TRY_A,LEONIDA_SKIP_TRY_B`) and does nothing when it is not named there: a phase's frame time against the next one's says what those programs cost the card in... |
 | `LEONIDA_SKIP_TRY_C` | see the code | yes |  |  | `leonida-gpu/pipeline.rs` |  |
