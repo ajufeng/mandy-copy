@@ -8,8 +8,17 @@
 # NVAPI entry points are the documented ones of nvapi64.dll's query interface.
 param(
     [ValidateSet('query', 'on', 'off')][string]$State = 'query',
-    [string]$Exe = 'leonida_sm.exe'
+    [string]$Exe = 'leonida_sm.exe',
+    [Alias('?')][switch]$Help
 )
+if ($Help) {
+    @'
+Usage: smooth-motion.ps1 [-State query|on|off] [-Exe application.exe]
+With no arguments, show the Smooth Motion setting for leonida_sm.exe.
+Use -State on or -State off to change it for the application's next start.
+'@
+    return
+}
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
