@@ -861,14 +861,39 @@ fn batch_stale(mode: u8, wrote: bool, in_list: impl FnOnce() -> bool, since: imp
 /// an offset the program computes or past the first of a range; no until a thread of its own
 /// has looked). `builder`: it is the structure builder's, whose stores are not declared while it
 /// is quarantined.
+///
+/// With [`heap_reads_declared`] a stage that picks views from the heap is asked like any other:
+/// `stores_bound` already says no of every store through a view it did not find at a fixed place
+/// of a table or around a root view, a view picked from the heap among them, so what is left out
+/// of the rule is only a program that reads through such views (the 1,004 `CS_RaytracingResolve`
+/// hit programs, whose material data is bindless).
 fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    let heap_reads = heap_reads_declared();
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
             !t.stores
-                || (!(t.stores_past_views || t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES))
+                || (!(t.stores_past_views
+                    || (!heap_reads && t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES)))
                     && crate::pipeline::stores_bound(&stage.shader, t))
         })
+}
+
+/// Whether a program that picks buffer views from the heap by an index it computes keeps a batch of
+/// indirect records open past it when every store it makes goes through views its bind declares
+/// ([`stores_declared`], `LEONIDA_INDIRECT_BATCH=4`): on unless `LEONIDA_BATCH_HEAP_READS=0`
+/// (nameable in `LEONIDA_AB`). Off, any such program ends the batch, as it did before.
+///
+/// Standing at the waterside save, Series X, 1,080 to 1,440 lines, no generated frames, RTX 4060 Ti
+/// 16 GB (2026-12-01): 175 to 186 batch passes a frame with it against 928 without (run d311
+/// against d275, `LEONIDA_BATCH_WHY`): what ended them, 793 a frame "views picked from the heap"
+/// (the meshlet culling passes and the 934 `CS_RaytracingResolve` dispatches a frame), is 8; the
+/// culling passes, which store through views their binds declare, end a batch for the records
+/// they wrote (44 to 47 a frame, 27 before). By turns of 4 s (run d310, 53 phases): the frame's
+/// median -2.11 +-0.69 ms, means -1.86 +-0.86, the card busy -3.67 +-0.43, the submitting thread
+/// +0.48 +-0.73.
+fn heap_reads_declared() -> bool {
+    crate::toggled!("LEONIDA_BATCH_HEAP_READS")
 }
 
 /// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores.
@@ -888,11 +913,16 @@ fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
         if t.stores_past_views {
             return "scalar stores or code not known";
         }
-        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
+        let picks = t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES);
+        if picks && !heap_reads_declared() {
             return "views picked from the heap";
         }
         if !crate::pipeline::stores_bound(&stage.shader, t) {
-            return "a view not declared at its bind, or not looked at yet";
+            return if picks {
+                "views picked from the heap, stores not all through declared views or not looked at yet"
+            } else {
+                "a view not declared at its bind, or not looked at yet"
+            };
         }
     }
     "?"
@@ -948,7 +978,7 @@ pub(crate) fn batch_why_line(frames: f64) {
         "  shaders looked at since: {} store through bound views alone, {} not; ended for undeclared stores: {}",
         said[0],
         said[1],
-        undeclared.iter().take(8).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
+        undeclared.iter().take(16).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
     );
     let pairs = BATCH_PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut pairs: Vec<_> = pairs.into_iter().collect();
@@ -1144,7 +1174,7 @@ pub(crate) struct State {
     /// The root arguments and the vertex and index buffers the host list
     /// has, so that equal ones are not recorded again (`crate::rootcache`).
     cache: crate::rootcache::Cache,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
@@ -1156,7 +1186,7 @@ pub(crate) struct State {
     /// first, count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none) → dynamic slot, and the host copy the slot
+    /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -2286,7 +2316,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         kept.ranges.change_backend(indexed_sweep_allowed(indexed, sweep_spans_in_ab, sweep_spans));
     }
     let changed = host.buffer_changes();
-    let all = kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread());
+    let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
     let slots = if all {
         kept.ranges.clear();
         host.buffer_slots()
@@ -2490,7 +2520,7 @@ impl State {
 
     /// The host pipeline for a graphics draw: the one for the bound formats
     /// (`crate::pipeline::host_pipeline_for`), or under a sample mask that leaves pixels out its
-    /// masked twin once that is made (the title's pipeline draws every pixel meanwhile).
+    /// masked twin, including on the first draw that needs it.
     fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
         let p = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)?;
         if self.pixel_mask.is_none() {
@@ -3202,7 +3232,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -5344,7 +5374,7 @@ impl State {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
                 let mut rects: Vec<([i32; 4], u32)> = census.1.iter().map(|(r, n)| (*r, *n)).collect();
-                rects.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                rects.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
                 let scissors: Vec<String> = rects
                     .iter()
                     .take(5)
@@ -5911,12 +5941,12 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let src = address as *const u8;
+                        let Some((buffer, gpu)) = list.constants(src, size as usize, slot) else {
                             host.make_null(index);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -6262,12 +6292,11 @@ impl State {
     /// `LEONIDA_BATCH_TEXTURE_DISPATCHES=0`: every dispatch ends the batch, as
     /// before (an A/B switch, `LEONIDA_AB`).
     fn dispatched(&mut self, p: &HostPipeline) {
-        if !crate::toggled!("LEONIDA_BATCH_TEXTURE_DISPATCHES")
-            || p.stages.iter().any(|stage| stage.translated().stores)
+        if (!crate::toggled!("LEONIDA_BATCH_TEXTURE_DISPATCHES")
+            || p.stages.iter().any(|stage| stage.translated().stores))
+            && !self.stores_told(p)
         {
-            if !self.stores_told(p) {
-                self.buffers_written();
-            }
+            self.buffers_written();
         }
     }
 

@@ -41,7 +41,7 @@ game's shaders itself: you need neither the large shader and asset build nor the
 > from your game and stays on your PC. Never share those files.
 
 > [!NOTE]
-> **This is a continuation of [NotRexed's Leonida project](https://github.com/ProjectLeonida/Leonida).** The original
+> **This is a continuation of NotRexed's Leonida project (`ItsNotRexed/Leonida`, now private).** The original
 > author has left the project, and development continues here with its full commit history. Credit for the work up to
 > that point belongs to NotRexed and the contributors listed in the history.
 
@@ -217,7 +217,7 @@ files, extracted assets, generated shaders or logs that quote them to issues or 
 
 ## Credits
 
-- [Leonida](https://github.com/ItsNotRexed/Leonida) by NotRexed and contributors: the original project, which this
+- Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
   repository continues.
 - The Direct3D 12 runtime is a tree of other people's work: [VIctory](https://github.com/Marvisak/VIctory) by
   Marvisak and its contributors (the loader, the runtime services, the Direct3D 12 back end and the shader
