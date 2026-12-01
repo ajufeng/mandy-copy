@@ -21,7 +21,7 @@
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
-  <a href="https://discord.gg/ETf4qj5acN">Discord</a> |
+  <a href="https://discord.gg/GrandTheftPC">Discord</a> |
   <a href="https://t.me/mandyport">Telegram</a>
 </p>
 
@@ -40,12 +40,7 @@ game's shaders itself: you need neither the large shader and asset build nor the
 > and nothing goes online. Everything it creates (translated shaders, caches, extracted assets and your saves) comes
 > from your game and stays on your PC. Never share those files.
 
-> [!NOTE]
-> **This is a continuation of NotRexed's Leonida project (`ItsNotRexed/Leonida`, now private).** The original
-> author has left the project, and development continues here with its full commit history. Credit for the work up to
-> that point belongs to NotRexed and the contributors listed in the history.
-
-Discord: https://discord.gg/ETf4qj5acN · Telegram: https://t.me/mandyport
+Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
 
 <a id="project-status"></a>
 
