@@ -420,7 +420,7 @@ for (const img of document.querySelectorAll("img[data-logo]")) {
 // The keys are those of the launcher's settings file (tools/leonida_launcher.py). Two controls stand for two keys
 // each: `console` (series_s, series_x) and `upscale` (dlss, off = -NoDlss, and dlss_mode, -Dlss <mode>).
 const DEFAULTS = { game_dir: "", data_dir: "", mods_dir: "", background: "", series_s: false, series_x: false, dlss: true, dlss_mode: "", resolution: "",
-  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ultrawide: "", hud_position: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
+  frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", aspect_ratio: "", hud_position: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
   capture: false, log: false };
 const GROUPS = [
   { title: "Folders", fields: [
@@ -432,10 +432,10 @@ const GROUPS = [
   { title: "Picture", fields: [
     { key: "console", kind: "seg", label: "Console profile", options: [["x", "Series X"], ["s", "Series S"]],
       help: "Series X renders 2560x1440 for a 3840x2160 output. Series S is lighter: the game's own 720p picture, taken to 1080p." },
-    { key: "ultrawide", kind: "seg", label: "Native ultrawide output", when: s => consoleOf(s) === "x",
-      options: [["", "Default"], ["off", "Off"], ["3440x1440", "3440×1440"], ["3840x1080", "3840×1080"], ["5120x1440", "5120×1440"]] },
-    { key: "hud_position", kind: "seg", label: "Ultrawide HUD", when: s => consoleOf(s) === "x" && s.ultrawide !== "off",
-      options: [["", "Default"], ["center", "Center"], ["edges", "Screen edges"]] },
+    { key: "aspect_ratio", kind: "seg", label: "Aspect ratio", when: s => consoleOf(s) === "x",
+      options: [["", "Default"], ["auto", "Match monitor"], ["16:9", "16:9"], ["21:9", "21:9"], ["32:9", "32:9"]] },
+    { key: "hud_position", kind: "seg", label: "Ultrawide HUD correction", when: ultrawideSelected,
+      options: [["", "Default (edges)"], ["edges", "Screen edges"], ["center", "Centered"], ["off", "Off"]] },
     { key: "upscale", kind: "seg", label: "Upscaling", windows: true,
       options: [["default", "Default"], ["quality", "DLSS Quality"], ["balanced", "Balanced"], ["performance", "Performance"], ["ultra", "Ultra"], ["off", "Off"]],
       help: "Default is the game's own upscaler on Series X. A DLSS mode renders at 1440, 1296, 1080 or 720 lines of the 2160. Off stretches the picture." },
@@ -471,7 +471,23 @@ const PRESETS = [
   { name: "Lighter", text: "Series S: the game's 720p, taken to 1080p", console: "s", set: { dlss: true, dlss_mode: "", frame_gen: 0, resolution: "" } },
 ];
 const MODE_NAMES = { quality: "Quality", balanced: "Balanced", performance: "Performance", ultra: "Ultra" };
-function consoleOf(s) { return s.series_s ? "s" : s.series_x ? "x" : (S && S.platform !== "windows" ? "s" : "x"); }   // each start script's own default
+function wideRatio(aspect) { return aspect === "21:9" || aspect === "32:9"; }
+function consoleOf(s) {
+  const defaultX = S?.picture?.default_series_x ?? (S?.platform === "windows");
+  return s.series_s ? "s" : s.series_x || wideRatio(s.aspect_ratio) || defaultX ? "x" : "s";
+}
+function ultrawideSelected(s) {
+  if (consoleOf(s) !== "x") return false;
+  const aspect = s.aspect_ratio || S?.picture?.saved_aspect_ratio || "auto";
+  if (aspect !== "auto") return wideRatio(aspect);
+  if (S?.platform === "windows" && s.resolution === "2160" && !(s.dlss && s.dlss_mode)) return false;
+  const monitor = S?.picture?.monitor_ultrawide;
+  if (monitor != null) return monitor;
+  const scale = window.devicePixelRatio || 1;
+  const w = Math.round(window.screen.width * scale), h = Math.round(window.screen.height * scale);
+  return (h >= 1080 && w * 9 === h * 32)
+    || (w >= 3440 && h >= 1440 && Math.abs(w * 27 - h * 64) * 100 <= h * 64);
+}
 function consolePatch(v) { return v === "s" ? { series_s: true, series_x: false } : { series_s: false, series_x: true }; }
 function presetOn(p, s) { return consoleOf(s) === p.console && Object.entries(p.set).every(([k, v]) => s[k] === v); }
 
@@ -488,8 +504,8 @@ function switchArgs(s) {
   if (s.series_x && !s.series_s) a.push("-SeriesX");
   if (s.quality) a.push("-Quality");
   if (s.resolution && !(s.dlss && s.dlss_mode)) a.push("-Resolution", s.resolution);
-  if (!s.series_s && s.ultrawide) a.push("-Ultrawide", s.ultrawide);
-  if (!s.series_s && s.hud_position) a.push("-HudPosition", s.hud_position);
+  if (!s.series_s && s.aspect_ratio) a.push("-AspectRatio", s.aspect_ratio);
+  if (ultrawideSelected(s) && s.hud_position) a.push("-HudPosition", s.hud_position);
   if (s.aspect) { a.push("-Aspect", s.aspect); if (s.present_scale) a.push("-PresentScale", s.present_scale); }
   if (s.adapter.trim()) a.push("-Adapter", s.adapter.trim());
   if (s.capture) a.push("-Capture");
@@ -510,8 +526,8 @@ function facts(s) {
     : s.resolution ? s.resolution + " lines, game's upscaler"
     : lighter ? "720p to 1080p" : "1440 lines, game's upscaler";
   const frames = (s.frame_gen ? "Frame generation " + s.frame_gen + "x" : "No generated frames") + (s.smooth_motion ? ", Smooth Motion" : "");
-  const nativeOutput = !lighter && s.ultrawide && s.ultrawide !== "off" ? s.ultrawide : "";
-  const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", fitted") : nativeOutput || "Game output";
+  const nativeAspect = !lighter && s.aspect_ratio ? (s.aspect_ratio === "auto" ? "Match monitor" : s.aspect_ratio) : "Game output";
+  const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", fitted") : nativeAspect;
   const start = s.precompile ? "Shaders prepared first" : "Starts at once";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
           ["Window", shape], ["Start", start + (s.capture ? ", F9 captures" : "") + (s.log ? ", log file" : "")]];
@@ -700,7 +716,7 @@ function renderVerdicts() {
 function renderSettings() {
   const s = S.settings, linux = S.platform !== "windows";
   $("settings-where").textContent = linux
-    ? "On Linux the start script takes the game folder and the console profile; the other options are switches of the Windows script and are greyed here."
+    ? "On Linux the start script takes the game folder, console profile, aspect ratio and ultrawide HUD correction."
     : "Each option is a switch of scripts\\play-d3d12.ps1. Changes are saved as you make them.";
   fill($("groups"), GROUPS.map(g => h("section", null, h("h2", { class: "label" }, g.title),
     g.fields.filter(f => !f.when || f.when(s)).map(f => {

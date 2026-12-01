@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::aspect::{HUD_POSITION_ENV, NATIVE_ASPECT_ENV, NativeAspect};
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -69,8 +71,8 @@ const ITEMS: &[Item] = &[
     // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
     Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR 3 FRAME GEN 2X (RTX 20/30)", values: UNSET_ON, live: false },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
-    Item { var: "LEONIDA_NATIVE_ULTRAWIDE", label: "SERIES X ULTRAWIDE", values: &[("", "OFF"), ("3440x1440", "3440x1440"), ("3840x1080", "3840x1080"), ("5120x1440", "5120x1440")], live: false },
-    Item { var: "LEONIDA_HUD_POSITION", label: "ULTRAWIDE HUD", values: &[("", "CENTER"), ("edges", "SCREEN EDGES")], live: true },
+    Item { var: NATIVE_ASPECT_ENV, label: "ASPECT RATIO", values: &[("auto", "MATCH MONITOR"), ("16:9", "16:9"), ("21:9", "21:9"), ("32:9", "32:9")], live: false },
+    Item { var: HUD_POSITION_ENV, label: "ULTRAWIDE HUD", values: &[("edges", "SCREEN EDGES"), ("center", "CENTERED"), ("off", "OFF")], live: true },
     Item { var: "LEONIDA_ASPECT", label: "WINDOW SHAPE", values: &[("", "GAME OUTPUT"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "AS THE SCREEN")], live: false },
     Item { var: "LEONIDA_PRESENT_SCALE", label: "PICTURE IN ANOTHER SHAPE", values: &[("", "BY WINDOW SHAPE"), ("fit", "BARS"), ("stretch", "STRETCH")], live: true },
     // Leonida: the title's window borderless over its monitor from the start (leonida-hle's lifecycle.rs); Alt+Enter
@@ -121,9 +123,20 @@ const ITEMS: &[Item] = &[
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
 fn get(var: &str) -> String {
+    if var == HUD_POSITION_ENV {
+        return crate::aspect::hud_position().to_owned();
+    }
     let value = std::env::var(var).unwrap_or_default();
     match (var, value.as_str()) {
-        ("LEONIDA_NATIVE_ULTRAWIDE", "off" | "0") | ("LEONIDA_HUD_POSITION", "center") => String::new(),
+        ("LEONIDA_MENU_CONSOLE", "") => match crate::console::current() {
+            crate::console::Console::SeriesS => "series-s",
+            crate::console::Console::SeriesX => "series-x",
+        }.to_owned(),
+        (NATIVE_ASPECT_ENV, "") => match std::env::var("LEONIDA_NATIVE_ULTRAWIDE").as_deref() {
+            Ok("3440x1440") => "21:9",
+            Ok("3840x1080" | "5120x1440") => "32:9",
+            _ => "16:9",
+        }.to_owned(),
         _ => value,
     }
 }
@@ -324,20 +337,55 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
+    fn value(&self, var: &str) -> &str {
+        ITEMS.iter().position(|item| item.var == var).map_or("", |row| &self.values[row])
+    }
+
+    fn visible_rows(&self) -> Vec<usize> {
+        let series_x = self.value("LEONIDA_MENU_CONSOLE") != "series-s";
+        let wide = series_x && match NativeAspect::parse(self.value(NATIVE_ASPECT_ENV)) {
+            Some(NativeAspect::Wide | NativeAspect::Superwide) => true,
+            Some(NativeAspect::Auto) => {
+                static AUTO_WIDE: OnceLock<bool> = OnceLock::new();
+                *AUTO_WIDE.get_or_init(|| NativeAspect::Auto.output().is_some())
+            }
+            _ => false,
+        };
+        (0..ITEMS.len() + ACTIONS.len()).filter(|&row| match ITEMS.get(row).map(|item| item.var) {
+            Some(NATIVE_ASPECT_ENV) => series_x,
+            Some(HUD_POSITION_ENV) => wide,
+            _ => true,
+        }).collect()
+    }
+
+    fn move_selection(&mut self, step: isize) {
+        let rows = self.visible_rows();
+        let position = rows.iter().position(|&row| row == self.at).unwrap_or(0);
+        self.at = rows[(position as isize + step).rem_euclid(rows.len() as isize) as usize];
+    }
+
+    fn is_live(&self, row: usize) -> bool {
+        if ITEMS[row].var == HUD_POSITION_ENV {
+            return self.values[row] != "off" && crate::world_marker::enabled();
+        }
+        live(&ITEMS[row])
+    }
+
     fn lines(&self) -> Vec<String> {
-        let total = ITEMS.len() + ACTIONS.len();
-        let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let rows = self.visible_rows();
+        let position = rows.iter().position(|&row| row == self.at).unwrap_or(0);
+        let first = position.saturating_sub(ROWS / 2).min(rows.len().saturating_sub(ROWS));
         let mut out = vec![
             "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
-        for row in first..(first + ROWS).min(total) {
+        for &row in rows.iter().skip(first).take(ROWS) {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let mark = if *value != self.started[row] { if self.is_live(row) { " *LIVE" } else { " *" } } else if self.is_live(row) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
@@ -359,7 +407,7 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
-        if live(item) {
+        if self.is_live(i) {
             self.apply_live(i);
         }
         self.note.clear();
@@ -399,7 +447,7 @@ impl Menu {
     /// change the panel, the frame-rate cap and DLSS's sharpness too.
     fn refresh_live(&mut self) {
         for (i, item) in ITEMS.iter().enumerate() {
-            if !item.live {
+            if !item.live || (item.var == HUD_POSITION_ENV && !self.is_live(i)) {
                 continue;
             }
             self.values[i] = match item.var {
@@ -427,7 +475,9 @@ impl Menu {
             if self.values[i] == self.started[i] {
                 continue;
             }
-            kept.retain(|(k, _)| k != item.var);
+            kept.retain(|(k, _)| k != item.var
+                && !(item.var == NATIVE_ASPECT_ENV && k == "LEONIDA_NATIVE_ULTRAWIDE")
+                && !(item.var == HUD_POSITION_ENV && k == "LEONIDA_ULTRAWIDE_HUD"));
             kept.push((item.var.to_owned(), self.values[i].clone()));
         }
         let mut text = String::from("# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).\r\n");
@@ -498,7 +548,6 @@ impl Menu {
         if pressed.is_empty() {
             return;
         }
-        let total = ITEMS.len() + ACTIONS.len();
         for vk in pressed {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
@@ -514,8 +563,8 @@ impl Menu {
                 continue;
             }
             match vk {
-                VK_UP => self.at = (self.at + total - 1) % total,
-                VK_DOWN => self.at = (self.at + 1) % total,
+                VK_UP => self.move_selection(-1),
+                VK_DOWN => self.move_selection(1),
                 VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
@@ -636,5 +685,29 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn selecting_ultrawide_reveals_hud_and_standard_skips_it() {
+        let values = ITEMS.iter().map(|item| item.values[0].0.to_owned()).collect::<Vec<_>>();
+        let row = |var| ITEMS.iter().position(|item| item.var == var).unwrap();
+        let (aspect, hud, console) = (row(NATIVE_ASPECT_ENV), row(HUD_POSITION_ENV), row("LEONIDA_MENU_CONSOLE"));
+        let mut menu = Menu { started: values.clone(), values, at: aspect, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        menu.values[console] = "series-x".to_owned();
+        menu.values[aspect] = "16:9".to_owned();
+        assert!(!menu.visible_rows().contains(&hud));
+        menu.move_selection(1);
+        assert_eq!(menu.at, hud + 1);
+        menu.move_selection(-1);
+        menu.change(aspect, 1);
+        assert_eq!(menu.value(NATIVE_ASPECT_ENV), "21:9");
+        menu.move_selection(1);
+        assert_eq!(menu.at, hud);
+        assert_eq!(menu.value(HUD_POSITION_ENV), "edges");
+        menu.change(hud, -1);
+        assert_eq!(menu.value(HUD_POSITION_ENV), "off");
+        assert!(!menu.is_live(hud));
+        menu.values[console] = "series-s".to_owned();
+        assert!(!menu.visible_rows().contains(&hud));
     }
 }

@@ -31,8 +31,8 @@
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 # -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
 #                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
-# -Ultrawide       native Series X output: off, 3440x1440, 3840x1080, or 5120x1440.
-# -HudPosition     center or edges for the native ultrawide HUD.
+# -AspectRatio     native Series X output: auto, 16:9, 21:9, or 32:9.
+# -HudPosition     edges (default), center, or off for ultrawide HUD correction.
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's).
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -80,8 +80,9 @@ param(
     [switch]$FsrFrameGen,
     [string]$FidelityFxDir,
     [switch]$Fullscreen,
-    [ValidateSet('off', '3440x1440', '3840x1080', '5120x1440')][string]$Ultrawide,
-    [ValidateSet('center', 'edges')][string]$HudPosition,
+    [ValidateSet('auto', '16:9', '21:9', '32:9')][string]$AspectRatio,
+    [Parameter(DontShow)][ValidateSet('off', '3440x1440', '3840x1080', '5120x1440')][string]$Ultrawide,
+    [ValidateSet('off', 'center', 'edges')][string]$HudPosition,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -428,6 +429,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
+if ($AspectRatio) { $settings.LEONIDA_ASPECT_RATIO = $AspectRatio }
 if ($Ultrawide) { $settings.LEONIDA_NATIVE_ULTRAWIDE = $Ultrawide }
 if ($HudPosition) { $settings.LEONIDA_HUD_POSITION = $HudPosition }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
@@ -548,8 +550,9 @@ $switchSettings = @{
     NoFrameGen = 'LEONIDA_FRAME_GEN'
     FsrFrameGen = 'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FRAME_GEN'
     Fullscreen = 'LEONIDA_FULLSCREEN'
-    Ultrawide = 'LEONIDA_NATIVE_ULTRAWIDE'
-    HudPosition = 'LEONIDA_HUD_POSITION'
+    AspectRatio = 'LEONIDA_ASPECT_RATIO', 'LEONIDA_NATIVE_ULTRAWIDE'
+    Ultrawide = 'LEONIDA_ASPECT_RATIO', 'LEONIDA_NATIVE_ULTRAWIDE'
+    HudPosition = 'LEONIDA_HUD_POSITION', 'LEONIDA_ULTRAWIDE_HUD'
     Aspect = 'LEONIDA_ASPECT'
     PresentScale = 'LEONIDA_PRESENT_SCALE'
     Adapter = 'LEONIDA_ADAPTER'
@@ -593,7 +596,13 @@ foreach ($k in @($menu.Keys)) {
     $fromMenu += "$k=$(if ($v) { $v } else { '(unset)' })"
     if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
     if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
-    if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
+    if ($k -eq 'LEONIDA_NATIVE_ULTRAWIDE' -and -not $menu.Contains('LEONIDA_ASPECT_RATIO')) {
+        $settings.Remove('LEONIDA_ASPECT_RATIO')
+    }
+    if ($v) { $settings[$k] = $v }
+    elseif ($k -eq 'LEONIDA_HUD_POSITION') { $settings[$k] = 'center' }
+    elseif ($k -eq 'LEONIDA_NATIVE_ULTRAWIDE') { $settings[$k] = 'off' }
+    else { $settings.Remove($k) }
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
@@ -619,16 +628,37 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $nativeOutput = "$($settings.LEONIDA_NATIVE_ULTRAWIDE)".Trim().ToLowerInvariant()
-if ($nativeOutput -in '', 'off', '0') {
-    $nativeOutput = ''
-} elseif ($nativeOutput -notin '3440x1440', '3840x1080', '5120x1440') {
-    throw 'Ultrawide must be off, 3440x1440, 3840x1080, or 5120x1440.'
-} elseif ($console -ne 'series-x') {
-    if ($chosenNow.ContainsKey('LEONIDA_NATIVE_ULTRAWIDE')) { throw 'Native ultrawide requires Series X.' }
+$nativeAspect = "$($settings.LEONIDA_ASPECT_RATIO)".Trim().ToLowerInvariant()
+if ($nativeAspect -and $nativeAspect -notin 'auto', '16:9', '21:9', '32:9') {
+    throw 'AspectRatio must be auto, 16:9, 21:9, or 32:9.'
+}
+if ($console -ne 'series-x') {
+    if (($nativeAspect -in '21:9', '32:9' -or $nativeOutput -in '3440x1440', '3840x1080', '5120x1440') -and
+        $chosenNow.ContainsKey('LEONIDA_NATIVE_ULTRAWIDE')) { throw 'Native ultrawide requires Series X.' }
+    $settings.Remove('LEONIDA_ASPECT_RATIO')
     $settings.Remove('LEONIDA_NATIVE_ULTRAWIDE')
+    $nativeAspect = ''
+    $nativeOutput = ''
+} elseif (($nativeAspect -and -not $More.ContainsKey('LEONIDA_NATIVE_ULTRAWIDE')) -or -not $nativeOutput) {
+    if (-not $nativeAspect) { $nativeAspect = 'auto' }
+    $settings.LEONIDA_ASPECT_RATIO = $nativeAspect
+    $settings.Remove('LEONIDA_NATIVE_ULTRAWIDE')
+    $nativeOutput = ''
+    if ($nativeAspect -eq '16:9' -or ($nativeAspect -eq 'auto' -and ($Resolution -eq '2160' -or $More.ContainsKey('LEONIDA_OUTPUT')))) {
+        $settings.LEONIDA_NATIVE_ULTRAWIDE = 'off'
+    } elseif (Test-Path $leonida) {
+        $nativeOutput = "$(& $leonida aspect-output $nativeAspect)"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the aspect ratio. Rebuild leonida.exe and try again.' }
+        if (-not $nativeOutput) { $settings.LEONIDA_NATIVE_ULTRAWIDE = 'off' }
+    } elseif ($nativeAspect -eq '21:9') {
+        $nativeOutput = '3440x1440'
+    }
+    if ($nativeOutput) { $settings.LEONIDA_NATIVE_ULTRAWIDE = $nativeOutput }
+} elseif ($nativeOutput -in 'off', '0') {
     $nativeOutput = ''
 }
 if ($nativeOutput) {
+    if ($nativeOutput -notin '3440x1440', '3840x1080', '5120x1440') { throw "Unsupported native output: $nativeOutput." }
     $settings.Remove('LEONIDA_OUTPUT')
     if ($Resolution -or $Lowest) {
         $scaleKey = if ($Resolution) { 'LEONIDA_RENDER_SCALE' } else { 'LEONIDA_RENDER_SCALE_MIN' }
@@ -724,7 +754,7 @@ $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
 foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Ultrawide', 'HudPosition', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'AspectRatio', 'Ultrawide', 'HudPosition', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -744,7 +774,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
     elseif ($settings.LEONIDA_UPSCALE -eq 'stretch') { "stretched$scaled (no DLSS)" }
     elseif ($settings.LEONIDA_RENDER_SCALE) { "render scale $($settings.LEONIDA_RENDER_SCALE), the title's upscaler" }
     else { "the title's upscaler" }
-$extras = if ($nativeOutput) { ", native output $nativeOutput" } else { '' }
+$extras = if ($nativeOutput) { ", native output $nativeOutput" } elseif ($nativeAspect) { ", aspect $nativeAspect" } else { '' }
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }

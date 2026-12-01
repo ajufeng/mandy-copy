@@ -36,8 +36,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
 FRAME_GEN = (0, 2, 3, 4, 5, 6)
-ULTRAWIDE_OUTPUTS = ("", "off", "3440x1440", "3840x1080", "5120x1440")
-HUD_POSITIONS = ("", "center", "edges")
+ASPECT_RATIOS = {"": "default", "auto": "Match monitor", "16:9": "16:9", "21:9": "21:9", "32:9": "32:9"}
+LEGACY_ASPECT_RATIOS = {"off": "16:9", "0": "16:9", "3440x1440": "21:9", "3840x1080": "32:9", "5120x1440": "32:9"}
+WIDE_ASPECTS = ("21:9", "32:9")
+HUD_POSITIONS = {"": "default", "edges": "Screen edges", "center": "Centered", "off": "Off"}
 PRESENT_SCALES = ("", "fit", "stretch")
 ASPECT = re.compile(r"^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$")   # the script's own pattern for -Aspect
 ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a card's name, or #<index>
@@ -57,7 +59,7 @@ DEFAULTS: dict = {
     "series_s": False,       # -SeriesS (the script's default is Series X)
     "dlss_mode": "",         # -Dlss <mode>, empty = the profile's own path
     "frame_gen": 0,          # -FrameGen <n>, 0 = off
-    "ultrawide": "",         # -Ultrawide <output>, empty = follow the F1 settings
+    "aspect_ratio": "",      # -AspectRatio <ratio>, empty = follow the F1 settings
     "hud_position": "",      # -HudPosition <position>, empty = follow the F1 settings
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
@@ -66,7 +68,7 @@ DEFAULTS: dict = {
 }
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES, "ultrawide": ULTRAWIDE_OUTPUTS, "hud_position": HUD_POSITIONS}
+                 "present_scale": PRESENT_SCALES, "aspect_ratio": ASPECT_RATIOS, "hud_position": HUD_POSITIONS}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 
 
@@ -99,6 +101,9 @@ def normalise(data: object) -> dict:
             settings[key] = value.strip() if isinstance(value, str) and PATTERNS[key].match(value.strip()) else default
         else:
             settings[key] = value if isinstance(value, str) else default
+    legacy = data.get("ultrawide")
+    if "aspect_ratio" not in data and isinstance(legacy, str):
+        settings["aspect_ratio"] = LEGACY_ASPECT_RATIOS.get(legacy, "")
     if settings["series_s"]:
         settings["series_x"] = False
     return settings
@@ -130,7 +135,87 @@ def mods_dir_of(settings: dict) -> str:
 
 # ---------------------------------------------------------------- the command line
 
-def switch_args(settings: dict) -> list[str]:
+def primary_display_size() -> tuple[int, int] | None:
+    """Read the current primary display mode in physical pixels on Windows."""
+    if not WINDOWS:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class DevMode(ctypes.Structure):
+        # DEVMODEW, with the unused union members represented by their display fields.
+        _fields_ = [
+            ("device_name", wintypes.WCHAR * 32),
+            ("spec_version", wintypes.WORD), ("driver_version", wintypes.WORD),
+            ("size", wintypes.WORD), ("driver_extra", wintypes.WORD), ("fields", wintypes.DWORD),
+            ("display", wintypes.DWORD * 4),
+            ("print_fields", ctypes.c_short * 5), ("form_name", wintypes.WCHAR * 32),
+            ("log_pixels", wintypes.WORD), ("bits_per_pixel", wintypes.DWORD),
+            ("width", wintypes.DWORD), ("height", wintypes.DWORD), ("remaining", wintypes.DWORD * 10),
+        ]
+
+    mode = DevMode()
+    mode.size = ctypes.sizeof(mode)
+    current_display_settings = 0xFFFFFFFF
+    read_mode = ctypes.windll.user32.EnumDisplaySettingsW
+    read_mode.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID)
+    read_mode.restype = wintypes.BOOL
+    if read_mode(None, current_display_settings, ctypes.byref(mode)):
+        return mode.width, mode.height
+    width = ctypes.windll.user32.GetSystemMetrics(0)
+    height = ctypes.windll.user32.GetSystemMetrics(1)
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def monitor_is_ultrawide(size: tuple[int, int]) -> bool:
+    """Match the native aspect classifier in leonida-gpu/src/aspect.rs."""
+    width, height = size
+    return ((height >= 1080 and width * 9 == height * 32)
+            or (width >= 3440 and height >= 1440 and abs(width * 27 - height * 64) * 100 <= height * 64))
+
+
+def picture_context(repo: str = REPO, windows: bool = WINDOWS,
+                    screen: tuple[int, int] | None = None) -> dict:
+    saved = {}
+    if windows:
+        keys = {"LEONIDA_MENU_CONSOLE", "LEONIDA_ASPECT_RATIO", "LEONIDA_NATIVE_ULTRAWIDE"}
+        try:
+            with open(os.path.join(repo, "d3d12", "leonida-settings.txt"), encoding="utf-8-sig") as file:
+                for line in file:
+                    key, _, value = line.partition("=")
+                    key = key.strip().upper()
+                    if key in keys:
+                        saved[key] = value.strip().lower()
+        except (OSError, UnicodeError):
+            pass
+        screen = primary_display_size() or screen
+    aspect = saved.get("LEONIDA_ASPECT_RATIO")
+    if aspect not in ASPECT_RATIOS or not aspect:
+        legacy = saved.get("LEONIDA_NATIVE_ULTRAWIDE")
+        aspect = "16:9" if legacy == "" else LEGACY_ASPECT_RATIOS.get(legacy, "auto")
+    return {"monitor_ultrawide": None if screen is None else monitor_is_ultrawide(screen),
+            "saved_aspect_ratio": aspect,
+            "default_series_x": windows and saved.get("LEONIDA_MENU_CONSOLE") != "series-s"}
+
+
+def ultrawide_selected(settings: dict, picture: dict, windows: bool = WINDOWS) -> bool | None:
+    """None means the automatic selection depends on a display we could not query."""
+    aspect = settings["aspect_ratio"]
+    if settings["series_s"]:
+        return False
+    if aspect in WIDE_ASPECTS:
+        return True
+    if not (settings["series_x"] or picture["default_series_x"]):
+        return False
+    aspect = aspect or picture["saved_aspect_ratio"]
+    if aspect != "auto":
+        return aspect in WIDE_ASPECTS
+    if windows and settings["resolution"] == "2160" and not (settings["dlss"] and settings["dlss_mode"]):
+        return False
+    return picture["monitor_ultrawide"]
+
+
+def switch_args(settings: dict, picture: dict | None = None) -> list[str]:
     """The PowerShell switches the options stand for (scripts/play-d3d12.ps1)."""
     args: list[str] = []
     if settings["series_s"]:
@@ -154,9 +239,9 @@ def switch_args(settings: dict) -> list[str]:
     if settings["resolution"] and not (settings["dlss"] and settings["dlss_mode"]):
         args += ["-Resolution", settings["resolution"]]   # the script wants it left out with a DLSS mode
     if not settings["series_s"]:
-        if settings["ultrawide"]:
-            args += ["-Ultrawide", settings["ultrawide"]]
-        if settings["hud_position"]:
+        if settings["aspect_ratio"]:
+            args += ["-AspectRatio", settings["aspect_ratio"]]
+        if settings["hud_position"] and ultrawide_selected(settings, picture or picture_context(windows=True), True) is not False:
             args += ["-HudPosition", settings["hud_position"]]
     if settings["aspect"]:
         args += ["-Aspect", settings["aspect"]]
@@ -171,7 +256,8 @@ def switch_args(settings: dict) -> list[str]:
     return args
 
 
-def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
+def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS,
+                 picture: dict | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set."""
     game = settings["game_dir"].strip()
     if not game:
@@ -181,14 +267,16 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
                    os.path.join(repo, "scripts", "play-d3d12.ps1"), "-Game", game]
         if settings["data_dir"].strip():
             command += ["-Data", settings["data_dir"].strip()]
-        return command + switch_args(settings)
+        if picture is None and settings["hud_position"]:
+            picture = picture_context(repo, windows)
+        return command + switch_args(settings, picture)
     command = ["sh", os.path.join(repo, "scripts", "play-linux.sh"), os.path.join(game, EXPECTED_EXE)]
-    if settings["series_x"] or (not settings["series_s"] and settings["ultrawide"] not in ("", "off")):
+    if not settings["series_s"] and (settings["series_x"] or settings["aspect_ratio"] in WIDE_ASPECTS):
         command.append("--series-x")
     if not settings["series_s"]:
-        if settings["ultrawide"]:
-            command += ["--ultrawide", settings["ultrawide"]]
-        if settings["hud_position"]:
+        if settings["aspect_ratio"]:
+            command += ["--aspect-ratio", settings["aspect_ratio"]]
+        if settings["hud_position"] and ultrawide_selected(settings, picture or picture_context(repo, windows), False) is not False:
             command += ["--hud-position", settings["hud_position"]]
     return command
 
@@ -391,6 +479,11 @@ def run_gui() -> int:
 
     class Launcher:
         PAGES = ("Play", "Settings", "Mods", "Saves", "Tools", "About")
+        PICTURE_CHOICES = {
+            "resolution": {value: value or "default" for value in RESOLUTIONS},
+            "aspect_ratio": ASPECT_RATIOS,
+            "hud_position": HUD_POSITIONS,
+        }
 
         def __init__(self, root):
             self.root = root
@@ -493,6 +586,8 @@ def run_gui() -> int:
                 self.refresh_saves()
             if name == "Play":
                 self.refresh_hero()
+            if name == "Settings":
+                self.update_picture_choices()
 
         # ---- Play
         def build_play(self):
@@ -585,8 +680,11 @@ def run_gui() -> int:
                                        "Choose the folder of your own copy in Settings.")
                 self.show("Settings")
                 return
+            settings = self.settings
+            if not settings["series_x"]:
+                settings = dict(settings, aspect_ratio="", hud_position="")
             try:
-                command = play_command(self.settings)
+                command = play_command(settings)
             except ValueError as exc:
                 messagebox.showwarning("Play", str(exc))
                 return
@@ -702,21 +800,24 @@ def run_gui() -> int:
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
-            ttk.Label(options, text="Resolution (-Resolution)").grid(row=4, column=0, sticky="w", pady=(10, 0))
-            res = tk.StringVar(value=self.settings["resolution"] or "default")
-            self.vars["resolution"] = res
-            ttk.Combobox(options, textvariable=res, state="readonly", width=12,
-                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=4, column=1, sticky="w",
-                                                                                  pady=(10, 0))
-            for row, key, label, values in (
-                (5, "ultrawide", "Series X ultrawide output", ULTRAWIDE_OUTPUTS),
-                (6, "hud_position", "Ultrawide HUD position", HUD_POSITIONS),
-            ):
-                ttk.Label(options, text=label).grid(row=row, column=0, sticky="w", pady=(6, 0))
-                var = tk.StringVar(value=self.settings[key] or "default")
+
+            def picture_choice(row, key, label):
+                values = self.PICTURE_CHOICES[key]
+                name = ttk.Label(options, text=label)
+                name.grid(row=row, column=0, sticky="w", pady=(8, 0))
+                var = tk.StringVar(value=values[self.settings[key]])
                 self.vars[key] = var
-                ttk.Combobox(options, textvariable=var, state="readonly", width=12,
-                             values=["default", *values[1:]]).grid(row=row, column=1, sticky="w", pady=(6, 0))
+                box = ttk.Combobox(options, textvariable=var, state="readonly", width=16,
+                                   values=list(values.values()))
+                box.grid(row=row, column=1, sticky="w", pady=(8, 0))
+                return name, box
+
+            picture_choice(4, "resolution", "Resolution (-Resolution)")
+            self.aspect_controls = picture_choice(5, "aspect_ratio", "Aspect ratio (-AspectRatio)")
+            self.hud_controls = picture_choice(6, "hud_position", "Ultrawide HUD correction (-HudPosition)")
+            for key in ("aspect_ratio", "resolution", "series_x", "dlss"):
+                self.vars[key].trace_add("write", self.update_picture_choices)
+            self.update_picture_choices()
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder, Series X profile and ultrawide settings.",
@@ -743,12 +844,32 @@ def run_gui() -> int:
             else:
                 self.game_check.set(f"{EXPECTED_EXE} is not in this folder.")
 
+        def update_picture_choices(self, *_):
+            series_x = self.vars["series_x"].get()
+            wide = False
+            if series_x:
+                settings = dict(self.settings, series_x=True, series_s=False,
+                                aspect_ratio=self.setting_value("aspect_ratio"),
+                                resolution=self.setting_value("resolution"), dlss=self.vars["dlss"].get())
+                screen = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+                wide = ultrawide_selected(settings, picture_context(screen=screen))
+            for controls, visible in ((self.aspect_controls, series_x), (self.hud_controls, wide)):
+                for control in controls:
+                    if visible:
+                        control.grid()
+                    else:
+                        control.grid_remove()
+
+        def setting_value(self, key):
+            value = self.vars[key].get()
+            if key in self.PICTURE_CHOICES:
+                return next((option for option, label in self.PICTURE_CHOICES[key].items() if label == value), "")
+            return value.strip() if isinstance(value, str) else value
+
         def collect_settings(self):
-            for key, var in self.vars.items():
-                value = var.get()
-                if key in ("resolution", "ultrawide", "hud_position"):
-                    value = "" if value == "default" else value
-                self.settings[key] = value.strip() if isinstance(value, str) else value
+            self.settings.update({key: self.setting_value(key) for key in self.vars})
+            if self.settings["series_x"]:
+                self.settings["series_s"] = False
             self.settings = normalise(self.settings)
 
         def save(self):

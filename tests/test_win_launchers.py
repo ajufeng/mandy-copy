@@ -86,7 +86,7 @@ $options = @{
                 self.assertNotRegex(args, r"(?:^| )-MotionBlur(?: |$)")
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
-    def test_native_ultrawide_preserves_render_height_and_f1_restart_choices(self) -> None:
+    def test_aspect_ratio_infers_output_and_preserves_render_height_and_f1_choices(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             scripts = root / "scripts"
@@ -96,7 +96,7 @@ $options = @{
             executable = root / "synthetic title.exe"
             executable.touch()
             (root / "leonida-settings.txt").write_text(
-                "LEONIDA_NATIVE_ULTRAWIDE=5120x1440\nLEONIDA_HUD_POSITION=center\n", encoding="utf-8", newline="\n"
+                "LEONIDA_NATIVE_ULTRAWIDE=3840x1080\nLEONIDA_HUD_POSITION=center\n", encoding="utf-8", newline="\n"
             )
             command = r"""
 $ErrorActionPreference = 'Stop'
@@ -114,8 +114,8 @@ $options = @{
     WindowsBarMB = 0
     SeriesX = $true
     Resolution = '1080'
-    Ultrawide = '3840x1080'
-    HudPosition = 'edges'
+    AspectRatio = '21:9'
+    HudPosition = 'off'
 }
 & $env:TEST_NVIDIA_LAUNCHER @options
 & $env:TEST_NVIDIA_LAUNCHER @options -MenuRestart
@@ -128,9 +128,10 @@ $options = @{
             )
             lines = result.stdout.splitlines()
             for key, values in {
-                "LEONIDA_NATIVE_ULTRAWIDE": ["3840x1080", "5120x1440"],
-                "LEONIDA_HUD_POSITION": ["edges", "center"],
-                "LEONIDA_RENDER_SCALE": ["1", "0.75"],
+                "LEONIDA_ASPECT_RATIO": ["21:9"],
+                "LEONIDA_NATIVE_ULTRAWIDE": ["3440x1440", "3840x1080"],
+                "LEONIDA_HUD_POSITION": ["off", "center"],
+                "LEONIDA_RENDER_SCALE": ["0.75", "1"],
             }.items():
                 self.assertEqual([line.split("=", 1)[1] for line in lines if line.startswith(key + "=")], values)
             self.assertFalse(any(line.startswith("LEONIDA_OUTPUT=") for line in lines))

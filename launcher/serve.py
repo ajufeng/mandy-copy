@@ -267,8 +267,9 @@ class Launcher:
 
     def state(self, with_log: bool = True) -> dict:
         settings = self.settings()
+        picture = core.picture_context(self.repo)
         try:
-            command = core.play_command(settings, repo=self.repo)
+            command = core.play_command(settings, repo=self.repo, picture=picture)
         except ValueError:
             command = None
         mods_dir = self.mods_dir(settings)
@@ -283,7 +284,7 @@ class Launcher:
         return {
             "sample": False, "can_run": self.can_run, "platform": "windows" if core.WINDOWS else "linux",
             "version": self.version, "package": self.package, "settings": settings, "checks": self.checks(settings),
-            "command": command,
+            "command": command, "picture": picture,
             "mods": [{"folder": m["folder"], "name": m["name"], "enabled": m["enabled"], "swaps": m["swaps"]}
                      for m in mods],
             "mod_errors": errors, "mods_dir": mods_dir, "saves": self.saves(settings), "captures": captures,

@@ -2,22 +2,28 @@
 
 ## Native Series X output in the Direct3D 12 runtime
 
-Select **Series X ultrawide output** in the launcher or **Series X Ultrawide** in F1, then start or restart the game.
-The presets are 3440×1440 (21:9), 3840×1080 (32:9), and 5120×1440 (32:9). They use the retail 1.0.2.1 executable
-from your local package. The **Ultrawide HUD** setting places the gameplay HUD in the center or at the edges.
-The pause map uses the wider canvas and startup and loading artwork stays centered.
+In the desktop launcher, check **Series X profile** to show **Aspect ratio (-AspectRatio)**. Choose
+**Match monitor**, **16:9**, **21:9**, or **32:9**, then start or restart the game.
+Match monitor is the Series X default. 21:9 uses 3440×1440. 32:9 uses 5120×1440, or 3840×1080 when the primary
+display reports 32:9 modes only up to 1080p. These modes use the retail 1.0.2.1 executable.
+
+The launchers and F1 show **Ultrawide HUD correction** when **21:9** or **32:9** is selected or detected by
+Match monitor. The default follows the saved F1 aspect choice and otherwise matches the monitor.
+Correction defaults to **Screen edges**. **Centered** moves the gameplay HUD
+inward, and **Off** restores the title's stock UI while retaining native ultrawide output. Switching correction
+on or off takes a restart. With correction enabled, the pause map uses the wider canvas and loading artwork stays
+centered.
 
 ```powershell
-scripts\play-d3d12.ps1 -Game "E:\path\to\package" -Ultrawide 5120x1440 -HudPosition edges
+scripts\play-d3d12.ps1 -Game "E:\path\to\package" -AspectRatio 32:9 -HudPosition off
 ```
 
 ```sh
-scripts/play-linux.sh /path/to/game_scarlett_master.exe --series-x --ultrawide 3440x1440 --hud-position center
+scripts/play-linux.sh /path/to/game_scarlett_master.exe --series-x --aspect-ratio 21:9 --hud-position center
 ```
 
-For manual starts, set `LEONIDA_NATIVE_ULTRAWIDE` to a preset and use Series X. `LEONIDA_HUD_POSITION=edges`
-selects the edge HUD, and `LEONIDA_ULTRAWIDE_HUD=0` keeps the stock HUD layout. The window follows the output's
-aspect by default and the existing window shape and fit settings can still override it.
+For manual starts, set `LEONIDA_ASPECT_RATIO` and use Series X. `LEONIDA_HUD_POSITION` accepts `edges`, `center`,
+or `off`. The window follows the output's aspect by default. The window shape and fit settings can override it.
 
 The preset sizes the Xbox display surfaces independently of the scene render scale. The runtime increases the
 render-target and scene-pool budgets when the scene can exceed the stock 2560×1440 pixel count. For scenes wider than

@@ -47,6 +47,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Resolve a Series X aspect ratio to the native ultrawide output size.
+    #[cfg(windows)]
+    AspectOutput { aspect: String },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -207,6 +210,13 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
+        #[cfg(windows)]
+        Command::AspectOutput { aspect } => {
+            if let Some((width, height)) = ultrawide::output_for(&aspect)? {
+                println!("{width}x{height}");
+            }
+            Ok(())
+        }
         Command::Inspect {
             file,
             imports,

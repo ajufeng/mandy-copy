@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use leonida_gpu::aspect::{self, NATIVE_ASPECT_ENV, NativeAspect};
 use leonida_loader::PreparedImage;
 
 use crate::heap_budget;
@@ -11,19 +12,23 @@ pub(super) struct Profile {
 
 impl Profile {
     pub(super) fn requested() -> Result<Option<Self>> {
-        let Some(value) = std::env::var_os("LEONIDA_NATIVE_ULTRAWIDE") else {
-            return Ok(None);
+        let output = if let Some(value) = std::env::var_os("LEONIDA_NATIVE_ULTRAWIDE") {
+            let value = value
+                .to_str()
+                .context("LEONIDA_NATIVE_ULTRAWIDE must name an output preset")?;
+            parse_output(value)?
+        } else if let Some(value) = std::env::var_os(NATIVE_ASPECT_ENV) {
+            output_for(value.to_str().context("invalid Series X aspect ratio")?)?
+        } else {
+            None
         };
-        let value = value
-            .to_str()
-            .context("LEONIDA_NATIVE_ULTRAWIDE must name an output preset")?;
-        let Some(output) = parse_output(value)? else {
+        let Some(output) = output else {
             return Ok(None);
         };
         Ok(Some(Self {
             output,
             scene: maximum_scene(output, leonida_loader::render_scale_cap()),
-            wide_hud: std::env::var_os("LEONIDA_ULTRAWIDE_HUD").is_none_or(|value| value != "0"),
+            wide_hud: aspect::hud_position() != "off",
         }))
     }
 
@@ -58,6 +63,12 @@ impl Profile {
     pub(super) fn output(&self) -> (u32, u32) {
         self.output
     }
+}
+
+pub(super) fn output_for(value: &str) -> Result<Option<(u32, u32)>> {
+    let aspect = NativeAspect::parse(value)
+        .with_context(|| format!("{NATIVE_ASPECT_ENV} wants auto, 16:9, 21:9, or 32:9"))?;
+    Ok(aspect.output())
 }
 
 fn parse_output(value: &str) -> Result<Option<(u32, u32)>> {

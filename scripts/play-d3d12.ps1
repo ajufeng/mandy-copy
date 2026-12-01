@@ -27,8 +27,8 @@
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
 # -Fullscreen    the game's window borderless over its whole monitor (Alt+Enter switches while it runs)
-# -Ultrawide     native Series X output: 3440x1440, 3840x1080, 5120x1440, or off.
-# -HudPosition   center (default) or edges for the ultrawide gameplay HUD.
+# -AspectRatio   native Series X output: auto, 16:9, 21:9, or 32:9.
+# -HudPosition   edges (default), center, or off for ultrawide HUD correction.
 # -Aspect        the window's shape: 21:9, 32:9, 16:9, W:H or auto. -PresentScale fits or stretches the picture.
 # -Resolution    the older path: the game renders at this height and the title's own upscaler does the rest
 # -Lowest        the lowest height of the title's own dynamic resolution (1080 by default on Series X): it renders
@@ -60,8 +60,9 @@ param(
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
     [switch]$Fullscreen,
-    [ValidateSet('', 'off', '3440x1440', '3840x1080', '5120x1440')][string]$Ultrawide = '',
-    [ValidateSet('', 'center', 'edges')][string]$HudPosition = '',
+    [ValidateSet('', 'auto', '16:9', '21:9', '32:9')][string]$AspectRatio = '',
+    [Parameter(DontShow)][ValidateSet('', 'off', '3440x1440', '3840x1080', '5120x1440')][string]$Ultrawide = '',
+    [ValidateSet('', 'off', 'center', 'edges')][string]$HudPosition = '',
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
@@ -79,7 +80,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$nativeOutputAsked = $Ultrawide -and $Ultrawide -ne 'off'
+$nativeOutputAsked = $AspectRatio -in '21:9', '32:9' -or ($Ultrawide -and $Ultrawide -ne 'off')
 if ($SeriesS -and $nativeOutputAsked) { throw 'Native ultrawide requires Series X.' }
 $repo = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $repo "d3d12"
@@ -108,6 +109,7 @@ if (-not $SeriesS) {
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
+if ($AspectRatio) { $launch.AspectRatio = $AspectRatio }
 if ($Ultrawide) { $launch.Ultrawide = $Ultrawide }
 if ($HudPosition) { $launch.HudPosition = $HudPosition }
 if ($Aspect) { $launch.Aspect = $Aspect }

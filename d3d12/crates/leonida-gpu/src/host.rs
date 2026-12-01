@@ -13847,7 +13847,7 @@ impl Host {
         } else {
             None
         };
-        let edges = wide_overlay && std::env::var_os("LEONIDA_HUD_POSITION").is_some_and(|v| v == "edges");
+        let edges = wide_overlay && crate::aspect::hud_at_edges();
         let hud_layout = crate::compose::HudLayout::for_present(
             overlay_centered,
             wide_overlay,

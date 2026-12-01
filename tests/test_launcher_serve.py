@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("leonida_launcher_serve", ROOT / "launcher" / "serve.py")
@@ -141,6 +142,13 @@ class ServerTests(unittest.TestCase):
         token = {"X-Leonida-Token": self.token}
         self.assertEqual(self.ask("GET", "/api/state", dict(token, Host="example.com"))[0], 403)
         self.assertEqual(self.ask("POST", "/api/play", dict(token, Origin="http://example.com"), b"{}")[0], 403)
+
+    def test_state_exposes_the_display_used_by_match_monitor(self):
+        context = {"monitor_ultrawide": True, "saved_aspect_ratio": "auto", "default_series_x": True}
+        with mock.patch.object(serve.core, "picture_context", return_value=context):
+            status, data = self.ask("GET", "/api/state", {"X-Leonida-Token": self.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["picture"], context)
 
     def test_pictures_need_the_cookie(self):
         self.assertEqual(self.ask("GET", "/media/background")[0], 403)

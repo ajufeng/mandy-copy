@@ -1,18 +1,6 @@
-//! Leonida: a window of another shape than the title's picture (ultrawide monitors).
-//!
-//! The title outputs 16:9 (3840x2160 on Series X) whatever its window is, and the swap chain was stretched over
-//! the window. Two settings, the ones `docs/ultrawide.md` gives the Vulkan runtime:
-//!
-//! - `LEONIDA_ASPECT=21:9|32:9|16:9|W:H|<decimal>|auto`: the shape the title's window is made in (`auto`: the
-//!   primary monitor's). Read by leonida-hle's `lifecycle.rs`, which widens the window the title asks for.
-//! - `LEONIDA_PRESENT_SCALE=fit|stretch`: `fit` keeps the picture's shape in a window of another one, centred,
-//!   with black bars beside it (or above and below); `stretch` fills the window as before. Unset: `fit` with
-//!   `LEONIDA_ASPECT`, else `stretch`. The F1 menu changes it while running.
-//!
-//! With `fit` the swap chain takes the window's shape at the picture's height (or width), the picture is copied
-//! into its middle unscaled and the rest is cleared ([`frame`], used by the presenter in `host.rs`); the window
-//! then scales it evenly. Neither makes the title draw a wider view: that is the title's output size
-//! (`LEONIDA_OUTPUT`, leonida-loader's `hooks.rs`, and `docs/ultrawide.md` for what is known of it).
+//! Native Series X aspect selection and window fitting.
+//! `LEONIDA_ASPECT_RATIO` selects native output. `LEONIDA_ASPECT` and
+//! `LEONIDA_PRESENT_SCALE` control window shape and fitting.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -22,6 +10,108 @@ static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new
 /// Keeps the top-level window in the native output's shape by default.
 pub fn set_native_output(output: (u32, u32)) {
     let _ = NATIVE_OUTPUT.set(output);
+}
+
+pub const NATIVE_ASPECT_ENV: &str = "LEONIDA_ASPECT_RATIO";
+pub const HUD_POSITION_ENV: &str = "LEONIDA_HUD_POSITION";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NativeAspect {
+    Auto,
+    Standard,
+    Wide,
+    Superwide,
+}
+
+impl NativeAspect {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "auto" => Some(Self::Auto),
+            "16:9" => Some(Self::Standard),
+            "21:9" => Some(Self::Wide),
+            "32:9" => Some(Self::Superwide),
+            _ => None,
+        }
+    }
+
+    pub fn output(self) -> Option<(u32, u32)> {
+        #[cfg(windows)]
+        {
+            let current = display_mode(u32::MAX).or_else(screen);
+            self.output_for(current, (0..).map_while(display_mode))
+        }
+        #[cfg(not(windows))]
+        self.output_for(None, [])
+    }
+
+    fn output_for(
+        self,
+        current: Option<(u32, u32)>,
+        modes: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        match if self == Self::Auto {
+            current.and_then(Self::classify)?
+        } else {
+            self
+        } {
+            Self::Wide => Some((3440, 1440)),
+            Self::Superwide => {
+                let height = current.into_iter().chain(modes)
+                    .filter(|&size| Self::classify(size) == Some(Self::Superwide))
+                    .map(|(_, height)| height)
+                    .max();
+                Some(if height.is_some_and(|height| height < 1440) {
+                    (3840, 1080)
+                } else {
+                    (5120, 1440)
+                })
+            }
+            Self::Auto | Self::Standard => None,
+        }
+    }
+
+    fn classify((width, height): (u32, u32)) -> Option<Self> {
+        let (w, h) = (u64::from(width), u64::from(height));
+        if height >= 1080 && w * 9 == h * 32 {
+            Some(Self::Superwide)
+        } else if width >= 3440 && height >= 1440 && (w * 27).abs_diff(h * 64) * 100 <= h * 64 {
+            Some(Self::Wide)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn display_mode(index: u32) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: a null name selects the desktop display, and mode is initialized.
+    let found = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_DISPLAY_SETTINGS_MODE(index), &mut mode) }.as_bool();
+    found.then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+pub fn hud_position() -> &'static str {
+    let value = std::env::var(HUD_POSITION_ENV).ok();
+    let legacy_off = std::env::var_os("LEONIDA_ULTRAWIDE_HUD").is_some_and(|v| v == "0");
+    hud_position_for(value.as_deref(), legacy_off)
+}
+
+pub(crate) fn hud_at_edges() -> bool {
+    let value = std::env::var(HUD_POSITION_ENV).ok();
+    hud_position_for(value.as_deref(), false) == "edges"
+}
+
+fn hud_position_for(value: Option<&str>, legacy_off: bool) -> &'static str {
+    if legacy_off || value == Some("off") {
+        "off"
+    } else if matches!(value, Some("center" | "centered")) {
+        "center"
+    } else {
+        "edges"
+    }
 }
 
 /// What `LEONIDA_ASPECT` can say.
@@ -188,6 +278,26 @@ pub fn frame(picture: (u32, u32), window: (u32, u32)) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_aspect_uses_the_desktop_and_reported_modes() {
+        let standard = Some((2560, 1440));
+        let low_wide = Some((3840, 1080));
+        assert_eq!(NativeAspect::Auto.output_for(standard, [(5120, 1440)]), None);
+        assert_eq!(NativeAspect::Auto.output_for(Some((5120, 2160)), []), Some((3440, 1440)));
+        assert_eq!(NativeAspect::Auto.output_for(low_wide, []), Some((3840, 1080)));
+        assert_eq!(NativeAspect::Superwide.output_for(low_wide, [(5120, 1440)]), Some((5120, 1440)));
+        assert_eq!(NativeAspect::Superwide.output_for(standard, [(3840, 1080)]), Some((3840, 1080)));
+        assert_eq!(NativeAspect::Standard.output_for(low_wide, [(5120, 1440)]), None);
+    }
+
+    #[test]
+    fn ultrawide_hud_defaults_to_edges_and_can_disable_correction() {
+        assert_eq!(hud_position_for(None, false), "edges");
+        assert_eq!(hud_position_for(Some("center"), false), "center");
+        assert_eq!(hud_position_for(Some("off"), false), "off");
+        assert_eq!(hud_position_for(Some("edges"), true), "off");
+    }
 
     #[test]
     fn shapes_read_as_ratios_decimals_and_auto() {

@@ -3,7 +3,7 @@
 # the package (scripts/fetch_vkd3d_proton.py puts it in vkd3d-proton/ beside this script), so nothing else needs to be
 # downloaded for Direct3D 12. Wine itself and a Vulkan driver (Mesa or NVIDIA's) are the system's.
 #
-#   ./play-linux.sh /path/to/your/game_scarlett_master.exe [--series-x] [--ultrawide 3440x1440] [--hud-position edges]
+#   ./play-linux.sh /path/to/your/game_scarlett_master.exe [--series-x] [--aspect-ratio 21:9] [--hud-position edges]
 #
 # Leonida keeps its own Wine prefix (LEONIDA_WINEPREFIX, default ~/.local/share/leonida/prefix): the bundled
 # d3d12.dll and d3d12core.dll are installed there and preferred over Wine's (WINEDLLOVERRIDES), so no other prefix
@@ -11,7 +11,7 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-    echo "usage: $0 /path/to/game_scarlett_master.exe [--series-x] [--ultrawide WIDTHxHEIGHT|off] [--hud-position center|edges]" >&2
+    echo "usage: $0 /path/to/game_scarlett_master.exe [--series-x] [--aspect-ratio auto|16:9|21:9|32:9] [--hud-position off|center|edges]" >&2
     exit 2
 fi
 game_exe=$1
@@ -21,6 +21,12 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --series-x)
             console=series-x ;;
+        --aspect-ratio)
+            case "${2:-}" in
+                auto|16:9|21:9|32:9) export LEONIDA_ASPECT_RATIO="$2"; unset LEONIDA_NATIVE_ULTRAWIDE ;;
+                *) echo "--aspect-ratio wants auto, 16:9, 21:9, or 32:9" >&2; exit 2 ;;
+            esac
+            shift ;;
         --ultrawide)
             case "${2:-}" in
                 off|3440x1440|3840x1080|5120x1440) export LEONIDA_NATIVE_ULTRAWIDE="$2" ;;
@@ -29,18 +35,24 @@ while [ "$#" -gt 0 ]; do
             shift ;;
         --hud-position)
             case "${2:-}" in
-                center|edges) export LEONIDA_HUD_POSITION="$2" ;;
-                *) echo "--hud-position wants center or edges" >&2; exit 2 ;;
+                off|center|edges) export LEONIDA_HUD_POSITION="$2" ;;
+                *) echo "--hud-position wants off, center, or edges" >&2; exit 2 ;;
             esac
             shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
-case "${LEONIDA_NATIVE_ULTRAWIDE:-}" in
-    ''|off|0) ;;
-    *) [ "$console" = series-x ] || { echo "Native ultrawide requires --series-x" >&2; exit 2; } ;;
-esac
+if [ "$console" = series-x ]; then
+    if [ -z "${LEONIDA_NATIVE_ULTRAWIDE:-}${LEONIDA_ASPECT_RATIO:-}" ]; then
+        export LEONIDA_ASPECT_RATIO=auto
+    fi
+else
+    case "${LEONIDA_NATIVE_ULTRAWIDE:-${LEONIDA_ASPECT_RATIO:-}}" in
+        ''|off|0|auto|16:9) unset LEONIDA_ASPECT_RATIO ;;
+        *) echo "Native ultrawide requires --series-x" >&2; exit 2 ;;
+    esac
+fi
 [ -f "$game_exe" ] || { echo "No $game_exe" >&2; exit 1; }
 
 here=$(cd "$(dirname "$0")" && pwd)

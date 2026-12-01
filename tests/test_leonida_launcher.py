@@ -112,15 +112,56 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(command, ["sh", os.path.join("/r", "scripts", "play-linux.sh"),
                                    os.path.join("/g", launcher.EXPECTED_EXE), "--series-x"])
 
-    def test_ultrawide_is_forwarded_on_both_platforms_and_skipped_for_series_s(self):
-        selected = launcher.normalise(settings(ultrawide="5120x1440", hud_position="edges"))
+    def test_aspect_and_hud_are_forwarded_on_both_platforms(self):
+        selected = launcher.normalise(settings(aspect_ratio="32:9", hud_position="off"))
         windows = launcher.play_command(selected, windows=True)
         linux = launcher.play_command(selected, windows=False)
-        self.assertEqual(windows[-4:], ["-Ultrawide", "5120x1440", "-HudPosition", "edges"])
-        self.assertEqual(linux[-5:], ["--series-x", "--ultrawide", "5120x1440", "--hud-position", "edges"])
+        self.assertEqual(windows[-4:], ["-AspectRatio", "32:9", "-HudPosition", "off"])
+        self.assertEqual(linux[-5:], ["--series-x", "--aspect-ratio", "32:9", "--hud-position", "off"])
         selected["series_s"] = True
         self.assertEqual(launcher.switch_args(selected), ["-SeriesS"])
-        self.assertEqual(launcher.normalise(settings(ultrawide="8192x2048"))["ultrawide"], "")
+
+    def test_match_monitor_and_default_expose_and_forward_hud_on_ultrawide(self):
+        display = {"monitor_ultrawide": True, "saved_aspect_ratio": "auto", "default_series_x": True}
+        for aspect_ratio in ("", "auto"):
+            selected = settings(aspect_ratio=aspect_ratio, hud_position="off")
+            self.assertTrue(launcher.ultrawide_selected(selected, display, windows=True))
+            self.assertEqual(launcher.play_command(selected, windows=True, picture=display)[-2:],
+                             ["-HudPosition", "off"])
+            selected["series_x"] = True
+            linux_display = dict(display, default_series_x=False)
+            self.assertEqual(launcher.play_command(selected, windows=False, picture=linux_display)[-2:],
+                             ["--hud-position", "off"])
+        standard = dict(display, monitor_ultrawide=False)
+        self.assertNotIn("-HudPosition", launcher.play_command(selected, windows=True, picture=standard))
+        self.assertFalse(launcher.ultrawide_selected(settings(aspect_ratio="16:9"), display, windows=True))
+        self.assertFalse(launcher.ultrawide_selected(settings(resolution="2160"), display, windows=True))
+        saved_standard = dict(display, saved_aspect_ratio="16:9")
+        self.assertFalse(launcher.ultrawide_selected(settings(), saved_standard, windows=True))
+        self.assertTrue(launcher.ultrawide_selected(settings(aspect_ratio="auto"), saved_standard, windows=True))
+        self.assertFalse(launcher.ultrawide_selected(settings(), dict(display, default_series_x=False), windows=True))
+
+    def test_monitor_detection_matches_the_native_output_profiles(self):
+        for size in ((3440, 1440), (3840, 1080), (5120, 1440), (5120, 2160)):
+            self.assertTrue(launcher.monitor_is_ultrawide(size), size)
+        for size in ((1920, 1080), (2560, 1440), (3840, 2160)):
+            self.assertFalse(launcher.monitor_is_ultrawide(size), size)
+
+    def test_saved_menu_aspect_and_console_are_used_for_default(self):
+        with tempfile.TemporaryDirectory() as repo:
+            path = Path(repo, "d3d12", "leonida-settings.txt")
+            path.parent.mkdir()
+            path.write_text("LEONIDA_MENU_CONSOLE=series-s\nLEONIDA_NATIVE_ULTRAWIDE=3840x1080\n",
+                            encoding="utf-8", newline="\n")
+            display = launcher.picture_context(repo, windows=True)
+            self.assertEqual(display["saved_aspect_ratio"], "32:9")
+            self.assertFalse(display["default_series_x"])
+
+    def test_old_aspect_settings_migrate(self):
+        self.assertEqual(launcher.normalise({"ultrawide": "3440x1440"})["aspect_ratio"], "21:9")
+        self.assertEqual(launcher.normalise({"ultrawide": "3840x1080"})["aspect_ratio"], "32:9")
+        self.assertEqual(launcher.normalise({"ultrawide": "off"})["aspect_ratio"], "16:9")
+        self.assertEqual(launcher.normalise({"ultrawide": "5120x1440", "aspect_ratio": "16:9"})["aspect_ratio"], "16:9")
 
     def test_no_game_folder_is_refused(self):
         with self.assertRaises(ValueError):
