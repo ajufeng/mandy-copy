@@ -87,8 +87,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    // LOCAL (leonida-perf, via our wt5): opt-in title patches, each checked against the 1.0.2.1 hash and its bytes.
-    if std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
+    // LOCAL (leonida-perf, via our wt5): title patches, each checked against the 1.0.2.1 hash and its bytes. The
+    // watchdog's is on unless LEONIDA_NO_WATCHDOG=0 (see `hooks::watchdog_disarmed`).
+    if crate::hooks::watchdog_disarmed(std::env::var(crate::hooks::NO_WATCHDOG_ENV).ok().as_deref()) {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);

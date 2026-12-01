@@ -58,9 +58,15 @@ uint load(uint source, uint at) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    // Everything the pass reads before the records, read at once: the count, the experiments' bits,
+    // this thread's job (inside the table for every thread of the pass: it has JOBS threads) and
+    // the budget as the pass begins. The job waited for the count before, and the budget took a
+    // read of its own: each a trip to memory the pass stood behind, some 930 times a frame.
     uint count = jobs.Load(0);
+    uint empty = jobs.Load(4);
+    uint4 job = jobs.Load4(16 + id.x * 16);
+    uint seen = budget.Load(0);
     bool active = id.x < count;
-    uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -75,7 +81,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -116,7 +121,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             asked = record[0];
             cost = record[0] * 128u;
         }
-        uint empty = jobs.Load(4);
         if (((empty & 1u) != 0 && kind > 2) || ((empty & 2u) != 0 && kind <= 1) || ((empty & 4u) != 0 && kind == 2)) {
             record[0] = 0;
             record[1] = 0;
@@ -136,10 +140,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // With at most one group's jobs this group is the only one of the pass that charges the
+        // budget, and the pass begins after every earlier shader write (`Wait::All`, which runs
+        // record): what it read at its start is what is there. When every record fits in what
+        // is left, it adds them all and goes on without waiting for the answer; otherwise (and
+        // with more jobs, whose groups race) it charges as before, by compare and exchange.
+        bool charged = false;
+        if (count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
@@ -283,6 +316,7 @@ impl Table {
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
+    #[cfg(test)]
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         self.place_packed(id, offset, kind, 0)
     }

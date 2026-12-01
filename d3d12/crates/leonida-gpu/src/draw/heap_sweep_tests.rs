@@ -266,7 +266,7 @@ fn time_fixture(fixture: Fixture) {
             let owner = if i < fixture.copies {
                 i
             } else {
-                (i * 31337 ^ (i >> 4)) % fixture.copies
+                ((i * 31337) ^ (i >> 4)) % fixture.copies
             };
             let base = (owner as u64) << 20;
             let (low, high) = if i < fixture.copies {

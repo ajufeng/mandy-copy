@@ -106,7 +106,7 @@ fn accesses_through_twins_begin_where_the_view_does() {
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
     };
-    let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | i * 0x0101).collect();
+    let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | (i * 0x0101)).collect();
     let title: Vec<u32> = vec![0xdead_beef; 32];
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;

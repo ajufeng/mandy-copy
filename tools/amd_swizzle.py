@@ -16,7 +16,20 @@ import os
 import re
 import sys
 
-import numpy as np
+# numpy is imported late on purpose: argument and header validation must report their own errors on a machine where
+# numpy is missing or hidden, and only the computation needs it.
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    if exc.name != "numpy":
+        raise
+    np = None
+
+
+def _require_numpy():
+    """Exits with the actionable message when the computation needs numpy and it is not importable."""
+    if np is None:
+        raise SystemExit("ERROR: amd_swizzle.py needs numpy (python -m pip install numpy)")
 
 HEADER = os.environ.get("AMD_SWIZZLE_HEADER", r"<ref>\mesa-addrlib\gfx10SwizzlePattern.h")
 BPE_INDEX = {1: 0, 2: 1, 4: 2, 8: 3, 16: 4}
@@ -241,6 +254,7 @@ def main(argv=None):
     except (AttributeError, ValueError) as e:
         print(f"ERROR: {HEADER!r} does not look like addrlib's gfx10SwizzlePattern.h ({e})", file=sys.stderr)
         return 2
+    _require_numpy()  # every check above must report its own error without numpy
     # BC formats cover 4x4 pixels per element; uncompressed 1/2/4 bpe formats have one pixel per element.
     block = 4 if a.bpe in (8, 16) else 1
     wb = (a.width + block - 1) // block

@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # The in-game gate for the D3D12 runtime (leonida.exe): one run, measured the same way on every machine.
 #
 #   pwsh -NoProfile -File scripts\game-gate.ps1 run   -Game <dir> -Data <dir> -DataTemplate <dir> -Name <label> [options]
