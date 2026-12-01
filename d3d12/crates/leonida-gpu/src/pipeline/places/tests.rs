@@ -931,6 +931,53 @@ fn the_table_of_static_samplers() {
     assert_eq!(table("make=20,21;host").1, after(&[20, 21]));
 }
 
+/// Which places a driver gives a loaded pipeline's static samplers when three
+/// more are made before it is loaded: the model above says it gives them back -
+/// its root signature goes and the place with it, so the next samplers take the
+/// lowest free ones - and on an RTX 4090 with 621.24 they stay where they are.
+///
+/// It measures the driver, not the model: [`super::Places::check`] is what asks
+/// the driver at run time, and `LEONIDA_LIBRARY_STATIC_SAMPLERS=1` takes the
+/// plain path before [`super::Places`] is consulted, so this says nothing about
+/// either. Run it on a card with 616.64 and on one with a newer driver and it
+/// shows where the behaviour changed.
+#[test]
+#[ignore = "on the card, in processes of its own; see the module's notes"]
+fn a_loaded_pipeline_keeps_its_places_or_loses_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(stored) = run(dir.path(), Some("1"), "host;pipe=c:0-15;save") else {
+        return;
+    };
+    assert_eq!(stored.pipes[0].read, (0..16).collect::<Vec<_>>());
+    let ran = run(dir.path(), Some("1"), "host;make=22,20,21;pipe=c:0-15").expect("the card again");
+    if !ran.nvidia {
+        println!("not an NVIDIA card: it keeps no table of static samplers");
+        return;
+    }
+    let table = ran.pipes.last().unwrap();
+    assert!(table.loaded);
+    // The two answers a driver may give: the sixteen where the first run left
+    // them, or the three samplers made since in the lowest places with the
+    // sixteen pushed three on - the second is what `the_table_of_static_samplers`
+    // records for 616.64 at its own `host;make=22,20,21` step.
+    let kept: Vec<i32> = (0..16).collect();
+    let gave: Vec<i32> = [22, 20, 21].into_iter().chain(0..13).collect();
+    println!(
+        "a loaded pipeline {} its places: 0 to 15 hold {:?} after three samplers are made before it",
+        if table.read == kept {
+            "keeps"
+        } else {
+            "gives back"
+        },
+        table.read
+    );
+    assert!(
+        table.read == kept || table.read == gave,
+        "places 0 to 15 hold neither the samplers they held ({kept:?}) nor the 616.64 answer ({gave:?}): {:?}",
+        table.read
+    );
+}
+
 /// The driver's own cache on disk keeps a pipeline with the places of its
 /// static samplers: at other places it is compiled again. A measurement:
 /// the four times are printed.
