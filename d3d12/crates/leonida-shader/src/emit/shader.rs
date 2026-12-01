@@ -13,6 +13,35 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// The payload a translated mesh shader declares (and never reads) with `LEONIDA_MESH_AMPLIFY`
+/// ([`mesh_payload`]): what an amplification stage of the host's in front of it passes
+/// (`leonida-gpu` `indirect/amplify.rs`, which reads an indirect execution's record itself instead
+/// of a clamp pass ahead of it). D3D12 refuses an amplification stage in front of a mesh shader
+/// whose payload size differs from its own (E_INVALIDARG on an RTX 4060 Ti, driver 616.64), and
+/// takes a mesh shader that declares one without such a stage.
+pub const MESH_PAYLOAD_BYTES: u32 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`mesh_payload`].
+    pub(crate) static MESH_PAYLOAD_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The payload bytes translated mesh shaders declare: [`MESH_PAYLOAD_BYTES`] with
+/// `LEONIDA_MESH_AMPLIFY` set (to anything but `0`), else none, as before, so that with it off the
+/// translations and their pipelines stay what they were. Part of the translation: the shader cache
+/// keys on the switch like on every `LEONIDA_*` switch the translator reads.
+pub fn mesh_payload() -> u32 {
+    #[cfg(test)]
+    if let Some(on) = MESH_PAYLOAD_HERE.get() {
+        return if on { MESH_PAYLOAD_BYTES } else { 0 };
+    }
+    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if std::env::var_os("LEONIDA_MESH_AMPLIFY").is_some_and(|v| v != "0") { MESH_PAYLOAD_BYTES } else { 0 }
+    })
+}
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -978,7 +1007,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];

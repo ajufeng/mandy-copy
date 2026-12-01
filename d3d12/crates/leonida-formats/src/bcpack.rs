@@ -77,8 +77,36 @@ struct Bc7Ix {
     ix: [[i16; 16]; 2],
 }
 
+/// Per-model precomputed rANS decode parameters packed for cache locality and
+/// branchless bucket + symbol decoding (`b == 0` uses `adj_start[0] = 1`,
+/// `adj_freq[0] = freq[0] - 1`, `adj_recip[0] = 0`, `base_sym[0] = 0`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Model {
+    /// `start[1..9]` as signed 32-bit integers (`0..=65536`) for single-register
+    /// AVX2 `vpcmpgtd` bucket lookup.
+    start_1_8: [i32; 8],
+    adj_start: [u32; BUCKETS],
+    adj_freq: [u32; BUCKETS],
+    base_sym: [u32; BUCKETS],
+    adj_recip: [u64; BUCKETS],
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            start_1_8: [0; 8],
+            adj_start: [0; BUCKETS],
+            adj_freq: [0; BUCKETS],
+            base_sym: [0; BUCKETS],
+            adj_recip: [0; BUCKETS],
+        }
+    }
+}
+
 /// The format's constant tables.
 pub struct Tables {
+    #[cfg(test)]
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
@@ -86,8 +114,8 @@ pub struct Tables {
     /// Per model, the bucket of the first slot of each 256-slot window: the
     /// search for a slot's bucket starts there and seldom moves on.
     bucket: Box<[[u8; 256]; MODELS]>,
-    /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
-    recip: [[u64; BUCKETS]; MODELS],
+    /// Precomputed per-model decode tables for branchless lane decoding.
+    models: Box<[Model; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -141,7 +169,7 @@ impl Tables {
         let mut freq = [[0u32; BUCKETS]; MODELS];
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
-        let mut recip = [[0u64; BUCKETS]; MODELS];
+        let mut models = Box::new([Model::default(); MODELS]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -154,7 +182,6 @@ impl Tables {
                     return Err(Error("a model has an empty bucket"));
                 }
                 start[m][b] = at;
-                recip[m][b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
                 at += freq[m][b] << b.saturating_sub(1);
             }
             if at != 1 << 16 {
@@ -164,6 +191,20 @@ impl Tables {
             for (window, b) in bucket[m].iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            let md = &mut models[m];
+            for k in 0..8 {
+                md.start_1_8[k] = start[m][k + 1] as i32;
+            }
+            md.adj_start[0] = 1;
+            md.adj_freq[0] = freq[m][0] - 1;
+            md.base_sym[0] = 0;
+            md.adj_recip[0] = 0;
+            for b in 1..used {
+                md.adj_start[b] = start[m][b];
+                md.adj_freq[b] = freq[m][b];
+                md.base_sym[b] = 1u32 << (b - 1);
+                md.adj_recip[b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
             }
         }
         let rank1 = r.bytes();
@@ -240,10 +281,11 @@ impl Tables {
             })
             .collect();
         Ok(Tables {
+            #[cfg(test)]
             freq,
             start,
             bucket,
-            recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -320,10 +362,11 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    #[inline(always)]
+    fn step(&mut self, t: &Tables, bucket_fn: impl FnOnce(&Tables, u8, u32) -> usize) {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
-                return Ok(());
+                return;
             };
             self.need = true;
             match self.phase {
@@ -349,7 +392,7 @@ impl Lane {
                     self.phase = 3;
                 }
             }
-            return Ok(());
+            return;
         }
         let mut x = self.x;
         if x < LOW
@@ -360,22 +403,14 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
             let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
-            } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
+            let b = bucket_fn(t, self.model, slot);
+            let md = &t.models[usize::from(self.model)];
+            let offset = slot.wrapping_sub(md.adj_start[b]);
+            let q = ((u64::from(offset) * md.adj_recip[b]) >> 32) as u32;
+            let f = md.adj_freq[b];
+            let sym = md.base_sym[b] + q;
+            let rem = offset.wrapping_sub(q.wrapping_mul(f));
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
         } else if self.left != 0 {
@@ -390,14 +425,13 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
+#[inline(always)]
 fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     let start = &t.start[usize::from(model)];
     let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
@@ -407,20 +441,66 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
     b
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bucket_of_avx2(t: &Tables, model: u8, slot: u32) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_set1_epi32,
+    };
+    let ptr = t.models[usize::from(model)].start_1_8.as_ptr() as *const __m256i;
+    // SAFETY: `start_1_8` is `[i32; 8]` (32 bytes), and all entries are in `0..=65536`.
+    let starts = unsafe { _mm256_loadu_si256(ptr) };
+    let cmp = _mm256_cmpgt_epi32(_mm256_set1_epi32((slot + 1) as i32), starts);
+    (_mm256_movemask_ps(_mm256_castsi256_ps(cmp)) as u32).count_ones() as usize
+}
+
 /// Decodes `per` symbols per block on every lane into `records` (one record
 /// of `widths.len() * per` symbols per block), taking input from `fetch`
 /// (given the lane that takes the byte) in the order of the schedule: each
 /// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
 fn lanes(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { lanes_avx2(t, widths, per, blocks, fetch, records) };
+    }
+    lanes_impl(t, widths, per, blocks, fetch, records, bucket_of)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lanes_avx2(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    lanes_impl(t, widths, per, blocks, fetch, records, |t, m, s| {
+        // SAFETY: inside `target_feature(enable = "avx2")`.
+        unsafe { bucket_of_avx2(t, m, s) }
+    })
+}
+
+#[inline(always)]
+fn lanes_impl(
     t: &Tables,
     widths: &[u8],
     per: usize,
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
+    mut bucket_fn: impl FnMut(&Tables, u8, u32) -> usize,
 ) -> Result<(), Error> {
     let mut lanes = [Lane::default(); 16];
     let lanes = &mut lanes[..widths.len()];
@@ -433,13 +513,14 @@ fn lanes(
     let (mut pos, mut done, mut idle) = (0, 0u32, 0);
     // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
-    while pos < blocks * per {
+    let total = blocks * per;
+    while pos < total {
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t, &mut bucket_fn);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -1602,6 +1683,8 @@ mod tests {
                 narrow[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
         for t in [
             Tables::builtin().unwrap(),
             Tables::parse(&tables()).unwrap(),
@@ -1616,6 +1699,15 @@ mod tests {
                         scan,
                         "model {model} slot {slot}"
                     );
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2 {
+                        // SAFETY: AVX2 support verified above.
+                        assert_eq!(
+                            unsafe { bucket_of_avx2(&t, model, slot) },
+                            scan,
+                            "avx2 model {model} slot {slot}"
+                        );
+                    }
                 }
             }
         }
@@ -1670,7 +1762,7 @@ mod tests {
                             left: 1,
                             ..Default::default()
                         };
-                        lane.step(&t).unwrap();
+                        lane.step(&t, bucket_of);
                         let (sym, next) = reference_decode(&t, model, x);
                         assert_eq!(
                             (lane.out, lane.x),

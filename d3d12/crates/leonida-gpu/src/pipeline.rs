@@ -784,10 +784,9 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
 
 /// The host pipeline of a title pipeline for a draw under the console's sample mask into views
 /// of the formats `bound` (as [`host_pipeline_for`]): its pixel shader discards the pixels the
-/// mask leaves out (`leonida_shader::emit::with_pixel_mask`). `None` while it is being made (its
-/// first use starts that, and the draw does not wait), when the title's pipeline has no pixel
-/// shader, or when it cannot be made; the draw then takes the title's pipeline, which draws every
-/// pixel. Asked only once the title's pipeline is made: the masked pixel shader reads the
+/// mask leaves out (`leonida_shader::emit::with_pixel_mask`). Its first use completes the build.
+/// When there is no pixel shader or the twin cannot be made, the draw uses the title's pipeline.
+/// Asked only once the title's pipeline is made: the masked pixel shader reads the
 /// position where the vertex or mesh shader writes it, which that translation says.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {

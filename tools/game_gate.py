@@ -44,6 +44,11 @@ MADE = re.compile(r"^(\d+) made in (\d+) s .*ms each: median ([\d.]+)")
 PANIC = re.compile(r"(?:^thread '[^']*'(?: \(\d+\))? panicked at|^Leonida: panic on thread)")
 FAULT = re.compile(r"^Leonida: unhandled exception (0x[0-9a-fA-F]+) at (\S+)(.*)$")
 ACCESS = re.compile(r"\((read|write|execute)\w* (0x[0-9a-fA-F]+)")
+# The memory line and the video memory line (diagnostics builds, every 5 s with the frame line).
+MEMORY = re.compile(r"^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has (\d+) MB free and (\d+) MB "
+                    r"left to commit\)")
+VIDEO = re.compile(r"^video memory as the system counts it, [^:]*: the card's own: budget (\d+) MB, in use (\d+) MB, "
+                   r".*?; the PC's shared with the card: budget (\d+) MB, in use (\d+) MB")
 
 # The runtime's own words this parser reads, and where they are written: tests/test_game_gate.py checks that
 # each is still there, so a reworded line fails the test, not the next gate.
@@ -62,8 +67,15 @@ SOURCES = {
     "Leonida: {what} {:#010x} at {}{detail}": "d3d12/crates/leonida-loader/src/crash.rs",
     "unhandled exception": "d3d12/crates/leonida-loader/src/crash.rs",
     "shaders in the cache, {} do not translate, {:.0} s": "d3d12/apps/leonida/src/translate.rs",
-    "pipelines known, {} made before ({fingerprint}), {} bad; {} to make": "d3d12/apps/leonida/src/warm.rs",
+    "pipelines known, {} made before ({mark}), {} bad; {} to make": "d3d12/apps/leonida/src/warm.rs",
     "made in {:.0} s (": "d3d12/apps/leonida/src/warm.rs",
+    "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB":
+        "d3d12/crates/leonida-gpu/src/copystat.rs",
+    "left to commit); host copies": "d3d12/crates/leonida-gpu/src/copystat.rs",
+    "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB":
+        "d3d12/crates/leonida-gpu/src/host.rs",
+    "the PC's shared with the card: budget {} MB, in use {} MB": "d3d12/crates/leonida-gpu/src/host.rs",
+    'h.log_video_memory("with the memory line")': "d3d12/crates/leonida-gpu/src/copystat.rs",
 }
 
 
@@ -110,6 +122,8 @@ class Run:
         self.frames = []        # (t, fps, draws, dropped, making)
         self.presents = []      # t of each present (diagnostics builds, frame debug lines)
         self.missed = []        # t of each pipeline not made within its wait
+        self.memory = []        # (t, private MB, in memory MB, PC free MB, PC left to commit MB)
+        self.video = []         # (t, card budget MB, card in use MB, shared budget MB, shared in use MB)
         self.settings = None    # from the runtime's settings line
         self.suspend = None
         self.ended_at = None
@@ -137,6 +151,10 @@ class Run:
             f = FRAME.search(text)
             if f:
                 self.frames.append((t, float(f.group(1)), float(f.group(3)), float(f.group(4)), int(f.group(5))))
+            elif text.startswith("memory: ") and MEMORY.match(text):
+                self.memory.append((t,) + tuple(int(x) for x in MEMORY.match(text).groups()))
+            elif text.startswith("video memory as the system counts it") and VIDEO.match(text):
+                self.video.append((t,) + tuple(int(x) for x in VIDEO.match(text).groups()))
             elif text.startswith("a pipeline not made within its wait"):
                 self.missed.append(t)
             elif target == "settings":
@@ -316,6 +334,29 @@ def fps_block(run, world, end):
     return out
 
 
+def memory_block(run):
+    """Peaks of the runtime's memory lines over the whole run (none from a build without diagnostics)."""
+    out = {"source": None, "lines": 0, "private_max_mb": None, "private_max_at_s": None, "in_memory_max_mb": None,
+           "pc_commit_left_min_mb": None, "pc_commit_left_min_at_s": None, "vram_in_use_max_mb": None,
+           "vram_max_at_s": None, "vram_budget_at_max_mb": None, "vram_over_budget_s": None,
+           "shared_in_use_max_mb": None}
+    if run.memory:
+        out["source"], out["lines"] = "memory lines", len(run.memory)
+        t, private = max(((t, p) for t, p, *_ in run.memory), key=lambda x: x[1])
+        out["private_max_mb"], out["private_max_at_s"] = private, round(t, 3)
+        out["in_memory_max_mb"] = max(m[2] for m in run.memory)
+        t, left = min(((m[0], m[4]) for m in run.memory), key=lambda x: x[1])
+        out["pc_commit_left_min_mb"], out["pc_commit_left_min_at_s"] = left, round(t, 3)
+    if run.video:
+        t, budget, used = max(((v[0], v[1], v[2]) for v in run.video), key=lambda x: x[2])
+        out["vram_in_use_max_mb"], out["vram_max_at_s"], out["vram_budget_at_max_mb"] = used, round(t, 3), budget
+        # Time over the card's budget: each line counts until the next one.
+        over = sum(b[0] - a[0] for a, b in zip(run.video, run.video[1:]) if a[2] > a[1])
+        out["vram_over_budget_s"] = round(over, 1)
+        out["shared_in_use_max_mb"] = max(v[4] for v in run.video)
+    return out
+
+
 def summary(run):
     world = run.world_at()
     stop = run.stop_at()
@@ -395,6 +436,7 @@ def summary(run):
         },
         "fps": fps,
         "pipelines": {"missed_waits": len(run.missed), "making_max": max((m for *_, m in run.frames), default=0)},
+        "memory": memory_block(run),
         "crash": {
             "kind": crash_kind,
             "at_s": round(first["at_s"], 3) if first and first["at_s"] is not None else None,

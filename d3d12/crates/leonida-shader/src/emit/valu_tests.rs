@@ -2422,6 +2422,144 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// Leonida: whether this machine's hardware adapter is an NVIDIA card's, where the translator writes
+/// [`super::host_float`]'s forms.
+fn nvidia_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::*;
+    let Ok(host) = Host::new(false) else { return false };
+    // SAFETY: plain queries.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10DE)
+    }
+}
+
+/// Leonida: on an NVIDIA card each of [`super::host_float`]'s forms gives, to the bit, what the forms
+/// spelled out for every host give (any NaN for a NaN), for zeros of either sign, ones, tiny, huge and
+/// subnormal values, infinities and no number, among them products of numbers that are not 0 rounding to
+/// a zero of either sign. A form that does not is named with its bits. After KyleS98/VIctory-Neo e23accf
+/// (from readmet3xt-lab/foxhound 9b11fac5, GPL-3.0), whose test this is in Leonida's words; skipped on
+/// another vendor's card or a software adapter, where the host's FMax and FMin need not order the zeros
+/// as NVIDIA's do.
+#[test]
+fn host_forms_give_what_the_spelled_out_ones_give() {
+    if !nvidia_card() {
+        eprintln!("not an NVIDIA card; skipped");
+        return;
+    }
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const ZERO: u16 = 128;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let both = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let legacy = LEGACY | ZERO_SIGN;
+    let forms: [(&str, Vec<u32>, u32); 13] = [
+        ("v_max_f32", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("v_min_f32", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("v_max3_f32", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("v_min3_f32", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("v_med3_f32 of x, 0, 1", vop3(0x157, 0, a, ZERO, ONE).to_vec(), MED3),
+        ("v_med3_f32 of 1, x, 0", vop3(0x157, 0, ONE, a, ZERO).to_vec(), MED3),
+        ("v_med3_f32 of 1, -1, x", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("v_mul_legacy_f32", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
+        ("v_mul_legacy_f32 of a value by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
+        ("v_mul_legacy_f32 by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
+        ("v_mul_legacy_f32 of a saturated value", both(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
+        ("v_mad_legacy_f32", vop3(0x140, 0, a, b, c).to_vec(), legacy),
+        ("v_max_f32 of a v_mul_legacy_f32", both(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
+    ];
+    let values = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in values.iter().enumerate() {
+        for (j, y) in values.iter().enumerate() {
+            let z = values[(3 * i + j) % values.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut differ = Vec::new();
+    for (name, body, bits) in forms {
+        let mut results: Vec<Vec<u32>> = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            results.push(all);
+        }
+        if results[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        // (A form may be the spelled-out one, as a product by a constant is.)
+        for (case, (&was, &is)) in cases.iter().zip(results[0].iter().zip(&results[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            if !(was == is || x.is_nan() && y.is_nan()) {
+                differ.push(format!("{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits)));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{} cases differ:\n{}", differ.len(), differ.join("\n"));
+}
+
+/// Leonida: with `LEONIDA_LEGACY_PLAIN` a legacy multiply gives what the spelled-out form gives on
+/// this host and on WARP, for factors that are zeros of either sign, ones, tiny and huge values,
+/// infinities and no number, but for the sign of a zero (the plain product's, where the spelled-out
+/// form says +0): of a value with itself, by a constant, of a saturated value (one factor known
+/// finite), and of two unknown ones; and the forms that can be shorter are.
+#[test]
+fn legacy_plain_forms_give_what_the_spelled_out_one_gives() {
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let bodies: [(&str, Vec<u32>, bool); 4] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
+        // (Each source is its own read of the register, so `a == b` does not see one value.)
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), true),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), true),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    for (name, body, shorter) in bodies {
+        let mut got: Vec<Vec<(String, u32)>> = Vec::new();
+        let mut written = Vec::new();
+        for plain in [false, true] {
+            lower::TEST_LEGACY_PLAIN.set(Some(plain));
+            let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY_PLAIN.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], |device, _, _, r| {
+                all.push((device.to_owned(), r))
+            });
+            got.push(all);
+        }
+        if shorter {
+            assert!(written[1].len() < written[0].len(), "{name}: not shorter");
+        }
+        assert_eq!(got[0].len(), got[1].len(), "{name}: not run alike");
+        for ((device, was), (_, is)) in got[0].iter().zip(&got[1]) {
+            let (x, y) = (f32::from_bits(*was), f32::from_bits(*is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            assert!(same, "{name} on {device}: {x} ({was:#x}), now {y} ({is:#x})");
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

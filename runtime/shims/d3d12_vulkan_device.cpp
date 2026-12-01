@@ -31,6 +31,7 @@
 #include "d3d12_xs_native_pso.h"
 #include "dxgi_com.h"
 #include "../src/arena_size.h"
+#include "../src/arena_staging.h"
 #include "../src/command_list_epochs.h"
 #include "../src/value_write_sink.h"
 #include "../src/address_guard.h"
@@ -373,6 +374,42 @@ public:
     using GpuCopy = bool (*)(void* context, std::uint8_t* to, const std::uint8_t* from, std::size_t bytes);
     static inline GpuCopy gpu_copy = nullptr;
     static inline void* gpu_copy_context = nullptr;
+    // RT-ARENA-DEVICE-LOCAL-STAGED: notifies the device when the CPU writes into a target mapped in the staged arena.
+    // Must only be called when lock_ is NOT held (ArenaStaging::mark uses the process heap).
+    using DirtyFn = void (*)(void* context, const void* ptr, std::size_t bytes);
+    void set_dirty_hook(void* context, DirtyFn fn) {
+        dirty_context_ = context;
+        dirty_fn_ = fn;
+    }
+    // Collects the arena byte spans of every target overlapping `ranges` so a staged DEVICE_LOCAL arena can read
+    // GPU-written bytes back into the host staging buffer before write_back() inspects them. Runs under shadow_mutex.
+    template <class Fn>
+    void for_each_target_range(const std::pair<std::uintptr_t, std::uintptr_t>* ranges, std::size_t count,
+                               const std::uint8_t* only, Fn&& fn) const {
+        if (!count) return;
+        for (std::size_t r = 0; r < count; ++r) {
+            const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
+            if (from >= to) continue;
+            for_each_target(from, to, [&](const Target& t, std::uintptr_t a, std::uintptr_t b) {
+                if (!t.shadow || (only && t.retired && t.shadow != only)) return;
+                fn(t.shadow + (a - t.begin), b - a);
+            });
+        }
+    }
+    void collect_arena_ranges(const std::pair<std::uintptr_t, std::uintptr_t>* ranges, std::size_t count,
+                              const std::uint8_t* only, const std::uint8_t* arena_mapped, VkDeviceSize arena_size,
+                              std::vector<VkBufferCopy>& out) const {
+        if (!arena_mapped || !arena_size || !count) return;
+        const auto arena_lo = reinterpret_cast<std::uintptr_t>(arena_mapped);
+        const auto arena_hi = arena_lo + static_cast<std::uintptr_t>(arena_size);
+        for_each_target_range(ranges, count, only, [&](const std::uint8_t* ptr, std::size_t len) {
+            const auto dst = reinterpret_cast<std::uintptr_t>(ptr);
+            if (dst >= arena_lo && dst < arena_hi && len <= arena_hi - dst) {
+                const VkDeviceSize off = static_cast<VkDeviceSize>(dst - arena_lo);
+                out.push_back({off, off, static_cast<VkDeviceSize>(len)});
+            }
+        });
+    }
     // Bytes this tracker's refreshes handed to gpu_copy so far.
     std::uint64_t gpu_bytes() const { return gpu_bytes_; }
 
@@ -394,7 +431,7 @@ public:
     // Every page made read-only here is read-write again: the title's pages outlive the buffer.
     void reopen_all() {
         AcquireSRWLockExclusive(&lock_);
-        if (std::any_of(state_.begin(), state_.end(), [](std::uint8_t s) { return s & kProtected; }))
+        if (std::any_of(state_.begin(), state_.end(), [](std::uint16_t s) { return s & kProtected; }))
             reopen_locked(first_, last_);
         ReleaseSRWLockExclusive(&lock_);
         for (auto& [va, block] : aliased_blocks_) release_cells(va, block);
@@ -425,8 +462,35 @@ public:
     //
     // `only` (a retired window's copy, when it is freed): that copy alone goes back, where no live copy changed the
     // bytes; the live copies' own results wait for their submissions' batches.
+    struct ReadbackLookup {
+        struct Entry {
+            std::uintptr_t src_lo = 0;
+            std::uintptr_t src_hi = 0;
+            const std::uint8_t* cached = nullptr;
+        };
+        const Entry* entries = nullptr;
+        std::size_t count = 0;
+        const std::uint8_t* map(const std::uint8_t* ptr, std::size_t len) const {
+            if (!entries || !count || !ptr || !len) return ptr;
+            const auto p = reinterpret_cast<std::uintptr_t>(ptr);
+            std::size_t lo = 0, hi = count;
+            while (lo < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (entries[mid].src_lo <= p)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == 0) return ptr;
+            const Entry& e = entries[lo - 1];
+            if (p >= e.src_lo && p < e.src_hi && len <= e.src_hi - p) return e.cached + (p - e.src_lo);
+            return ptr;
+        }
+    };
+
     std::size_t write_back(const std::pair<std::uintptr_t, std::uintptr_t>* ranges, std::size_t count,
-                           std::size_t* reached = nullptr, const std::uint8_t* only = nullptr) {
+                           std::size_t* reached = nullptr, const std::uint8_t* only = nullptr,
+                           const ReadbackLookup* readback = nullptr) {
         if (reached) *reached = 0;
         std::uintptr_t lo = last_, hi = first_;  // the pages the ranges cover
         for (std::size_t r = 0; r < count; ++r) {
@@ -484,7 +548,7 @@ public:
             const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
             if (from >= to) continue;
             for (std::size_t i = (from - first_) / kPage, i1 = (to - first_ + kPage - 1) / kPage; i < i1; ++i) {
-                const std::uint8_t s = state_[i];
+                const std::uint16_t s = state_[i];
                 held_pages_[i - p0] =
                     (s & (kZero | kRequery | kPinned | kAliased)) || (!(s & kProtected) && !(s & kClean));
             }
@@ -492,6 +556,7 @@ public:
         const auto held = [&](std::size_t i) { return held_pages_[i - p0] != 0; };
         constexpr std::uintptr_t kPiece = 256;  // compared and copied in pieces this size
         std::size_t written = 0;
+        Vector<std::pair<const std::uint8_t*, std::size_t>> dirty_targets;
         for (std::size_t r = 0; r < count; ++r) {
             const std::uintptr_t from = std::max(ranges[r].first, first_), to = std::min(ranges[r].second, last_);
             if (from >= to) continue;
@@ -524,7 +589,8 @@ public:
                                 if (t->retired != (pass == 1) || (only && pass == 1 && t->shadow != only)) continue;
                                 const std::uintptr_t x = std::max(c, t->begin), y = std::min(e, t->end);
                                 if (x >= y) continue;
-                                const std::uint8_t* copy = t->shadow + (x - t->begin);
+                                const std::uint8_t* raw_copy = t->shadow + (x - t->begin);
+                                const std::uint8_t* copy = readback ? readback->map(raw_copy, y - x) : raw_copy;
                                 const void* now = saved ? static_cast<const void*>(before + (x - c))
                                                         : reinterpret_cast<const void*>(x);
                                 if (std::memcmp(now, copy, y - x) == 0) continue;
@@ -549,7 +615,7 @@ public:
                                             // An earlier range on these pages may have reopened them already.
                                             const std::size_t i0 = (at - first_) / kPage;
                                             if (std::any_of(state_.begin() + i0, state_.begin() + i0 + pages,
-                                                            [](std::uint8_t page) { return page & kProtected; }))
+                                                            [](std::uint16_t page) { return page & kProtected; }))
                                                 reopen_locked(at, at + pages * kPage);
                                             opened = true;
                                         }
@@ -563,9 +629,26 @@ public:
                                     if (pass == 1)
                                         for (const Target* o : over) {
                                             if (o == t) continue;
-                                            for (std::uintptr_t v = std::max(i, o->begin); v < std::min(j, o->end); ++v)
-                                                if (o->shadow[v - o->begin] == before[v - c])
+                                            const std::uintptr_t lo = std::max(i, o->begin);
+                                            const std::uintptr_t hi = std::min(j, o->end);
+                                            const std::uint8_t* o_read =
+                                                readback && lo < hi
+                                                    ? readback->map(o->shadow + (lo - o->begin), hi - lo)
+                                                    : (o->shadow + (lo - o->begin));
+                                            std::uintptr_t run_start = hi;
+                                            for (std::uintptr_t v = lo; v < hi; ++v) {
+                                                if (o_read[v - lo] == before[v - c]) {
                                                     o->shadow[v - o->begin] = copy[v - x];
+                                                    if (dirty_fn_ && run_start == hi) run_start = v;
+                                                } else if (dirty_fn_ && run_start < v) {
+                                                    dirty_targets.push_back(
+                                                        {o->shadow + (run_start - o->begin), v - run_start});
+                                                    run_start = hi;
+                                                }
+                                            }
+                                            if (dirty_fn_ && run_start < hi)
+                                                dirty_targets.push_back(
+                                                    {o->shadow + (run_start - o->begin), hi - run_start});
                                         }
                                     i = j;
                                 }
@@ -579,6 +662,7 @@ public:
         }
         writer_.store(0, std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&lock_);
+        for (const auto& [ptr, len] : dirty_targets) note_dirty(ptr, len);
         return written;
     }
 
@@ -649,7 +733,7 @@ public:
         refresh_walked_all_ = full_walk;
         refresh_protects_ = alias_arms_;
         if (pinned_) {
-            for (std::uint8_t& s : state_) s &= ~kPinned;
+            for (std::uint16_t& s : state_) s &= ~kPinned;
             pinned_ = false;
         }
         leonida::kernel_writes::for_each_pin(first_, last_, [&](std::uintptr_t from, std::uintptr_t to) {
@@ -676,9 +760,9 @@ public:
             // fifth of the submitting thread's time. So are aliased pages whose cells no write reached (aliased_clean):
             // a mapping, commitment or protection change over a cell moves its version too.
             const auto skip = [&](std::size_t i) {
-                const std::uint8_t s = state_[i];
+                const std::uint16_t s = state_[i];
                 return unchanged(s) || ((s & ~(kZero | kProtected)) == kAliased && aliased_clean(i)) ||
-                       (!copy_aliased_ && (s == kAliased || s == kZero || s == (kZero | kAliased)));
+                       (!copy_aliased_ && (s == kAliased || s == (kZero | kAliased)));
             };
             if (!full_walk && skip(i0)) {
                 std::size_t i = i0 + 1;
@@ -714,7 +798,7 @@ public:
                         zeroed_.back().bytes += bytes;
                     else
                         zeroed_.push_back({offset, bytes, false});
-                    state_[i] = std::uint8_t(kZero | (state_[i] & (kAliased | kPinned | kWatched)));
+                    state_[i] = std::uint16_t(kZero | (state_[i] & (kAliased | kPinned | kWatched)));
                 }
                 break;
             case Kind::writable:
@@ -730,19 +814,19 @@ public:
                         // read-only with no owner, so the next write could fault.
                         unguard_ours(i, j);
                         for (std::size_t k = i; k < j; ++k)
-                            state_[k] = std::uint8_t((state_[k] & ~(kZero | kProtected)) | kClean);
+                            state_[k] = std::uint16_t((state_[k] & ~(kZero | kProtected | kExternalRo)) | kClean);
                         add_job(i, j, streaming, Copy::write_watched);
                         break;
                     case Watch::open:  // write-watched, but pinned for a kernel write: copied until the pin ends
                         unguard_ours(i, j);
-                        for (std::size_t k = i; k < j; ++k) state_[k] &= ~(kZero | kProtected | kClean);
+                        for (std::size_t k = i; k < j; ++k) state_[k] &= ~(kZero | kProtected | kClean | kExternalRo);
                         add_job(i, j, streaming, Copy::write_watched);
                         break;
                     case Watch::guard:
                         if (kind == Kind::writable)
                             guard_writable(i, j, region.Protect, streaming);
                         else
-                            guard_read_only(i, j, streaming);
+                            guard_read_only(i, j, streaming, full_walk);
                         break;
                     }
                     i = j;
@@ -754,13 +838,20 @@ public:
                 add_job(i0, i1, streaming, Copy::copy_on_write);
                 break;
             }
-            for (std::size_t i = i0; i < i1; ++i) state_[i] &= std::uint8_t(~kRequery);  // queried now
+            for (std::size_t i = i0; i < i1; ++i) state_[i] &= std::uint16_t(~kRequery);  // queried now
             at = next;
         }
         // Remember the generation from before the walk, so a change during the walk triggers another one.
         map_generation_ = map_generation;
         const DWORD protect_error = std::exchange(protect_error_, 0);
         ReleaseSRWLockExclusive(&lock_);
+        if (dirty_fn_ && !zeroed_.empty()) {
+            for (const Job& z : zeroed_)
+                for_each_target(begin_ + z.offset, begin_ + z.offset + z.bytes,
+                                [&](const Target& t, std::uintptr_t a, std::uintptr_t b) {
+                                    note_dirty(t.shadow + (a - t.begin), b - a);
+                                });
+        }
         if (protect_error)
             log_once("slot-133 shadow: VirtualProtect refused to watch the title's pages for writes, so they are "
                      "copied at every submission; error",
@@ -790,8 +881,10 @@ public:
                 if (job.aliased && gpu_copy) ++pieces_.gpu_calls;
                 if (job.aliased && gpu_copy && gpu_copy(gpu_copy_context, run_dst, run_src, run_bytes))
                     gpu_bytes_ += run_bytes;
-                else
+                else {
                     copy_run(run_dst, run_src, run_bytes, job.streaming);
+                    note_dirty(run_dst, run_bytes);
+                }
                 run_bytes = 0;
             };
             for_each_target(begin_ + job.offset, begin_ + job.offset + job.bytes,
@@ -829,7 +922,7 @@ public:
         AcquireSRWLockExclusive(&lock_);
         if (first < first_) {
             const std::size_t n = (first_ - first) / kPage;
-            state_.insert(state_.begin(), n, std::uint8_t(0));
+            state_.insert(state_.begin(), n, std::uint16_t(0));
             idle_.insert(idle_.begin(), n, std::uint8_t(0));
             sums_.insert(sums_.begin(), n * kPieces, std::uint64_t(0));
             cover_.insert(cover_.begin(), n, 0u);
@@ -876,7 +969,7 @@ public:
         pinned_ |= other.pinned_;
         watch_ = watch_ && other.watch_;
         faults_.fetch_add(other.faults(), std::memory_order_relaxed);
-        std::fill(other.state_.begin(), other.state_.end(), std::uint8_t(0));
+        std::fill(other.state_.begin(), other.state_.end(), std::uint16_t(0));
         other.targets_.clear();
         ReleaseSRWLockExclusive(&other.lock_);
         index_targets();
@@ -912,9 +1005,11 @@ public:
             const std::uintptr_t from = std::max(at, begin), to = std::min(next, end);
             if (kind == Kind::zero) {
                 std::memset(shadow + (from - begin), 0, to - from);
+                note_dirty(shadow + (from - begin), to - from);
             } else {
                 const bool streaming = (region.Protect & PAGE_WRITECOMBINE) != 0;
                 copy_run(shadow + (from - begin), reinterpret_cast<const std::uint8_t*>(from), to - from, streaming);
+                note_dirty(shadow + (from - begin), to - from);
                 // The sums stand for what every target holds. The new target now holds the title's current bytes, so
                 // the pieces where those differ from the sums are brought to the other targets too, and the sums
                 // follow; otherwise a title that later writes the old bytes back would leave the new target behind.
@@ -940,6 +1035,7 @@ public:
                 page, va, n, sums_.data(), first_, [&](std::uintptr_t a, std::uintptr_t b, const std::uint8_t* source) {
                     for_each_target(a, b, [&](const Target& t, std::uintptr_t lo, std::uintptr_t hi) {
                         std::memcpy(t.shadow + (lo - t.begin), source + (lo - a), hi - lo);
+                        note_dirty(t.shadow + (lo - t.begin), hi - lo);
                     });
                 });
             va += n;
@@ -999,7 +1095,7 @@ public:
         if (!held) AcquireSRWLockExclusive(&lock_);
         bool guarded = false;
         for (std::size_t i = (from - first_) / kPage, i1 = (to - first_) / kPage; i < i1; ++i) {
-            state_[i] &= ~kClean;
+            state_[i] &= ~(kClean | kExternalRo);
             guarded |= (state_[i] & kProtected) != 0;
         }
         if (guarded) reopen_locked(from, to);
@@ -1013,7 +1109,7 @@ public:
     // lock, so by a later look the page can be read-only again (and this tracker's again), and the handler refused a
     // write it should have retried, which ended the process (seen natively on Windows 11: threads writing one page
     // across a submission).
-    bool reopen(std::uintptr_t address) {
+    bool reopen(std::uintptr_t address, bool* block_reopened = nullptr) {
         // On the thread whose write_back faulted, lock_ is held already (see write_back).
         const bool held = writer_.load(std::memory_order_relaxed) == GetCurrentThreadId();
         if (!held) AcquireSRWLockExclusive(&lock_);
@@ -1028,12 +1124,13 @@ public:
             const std::size_t i0 = (from - first_) / kPage, i1 = (to - first_) / kPage;
             for (std::size_t i = i0; i < i1; ++i)
                 watched[i - i0] = (state_[i] & (kWatched | kHot | kProtected)) == (kWatched | kProtected);
-            reopen_locked(from, to);
+            reopen_locked(from, to, /*notify_map=*/false);
             retry = !(state_[index] & kProtected);
+            if (retry && block_reopened) *block_reopened = true;
             faults_.fetch_add(1, std::memory_order_relaxed);
             for (std::size_t i = i0; i < i1; ++i) {
                 if (!watched[i - i0] || (state_[i] & kProtected)) continue;
-                state_[i] = std::uint8_t((state_[i] | kHot) & ~kClean);
+                state_[i] = std::uint16_t((state_[i] | kHot) & ~kClean);
                 idle_[i] = 0;
                 runs_stale_ = true;
             }
@@ -1041,21 +1138,23 @@ public:
             MEMORY_BASIC_INFORMATION region{};
             retry = VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) &&
                     classify(region) == Kind::writable;
+            if (retry) state_[index] &= ~kExternalRo;
         }
         if (!held) ReleaseSRWLockExclusive(&lock_);
         return retry;
     }
 
 private:
-    enum : std::uint8_t {
-        kProtected = 1,  // made read-only here: unchanged since it was copied
-        kZero = 2,       // zero in the copies (not committed when last looked at)
-        kAliased = 4,    // xmem maps its physical page at another address too
-        kPinned = 8,     // a kernel write into it may be in flight (leonida::kernel_writes)
-        kWatched = 16,   // in a write-watched reservation (leonida::title_write_watch)
-        kClean = 32,     // hot, and not written since it was copied after an asking
-        kHot = 64,       // write-watched and asked about at every refresh, never guarded
-        kRequery = 128,  // its mapping, commitment or protection changed (title_memory_map): queried at the next walk
+    enum : std::uint16_t {
+        kProtected = 1,     // made read-only here: unchanged since it was copied
+        kZero = 2,          // zero in the copies (not committed when last looked at)
+        kAliased = 4,       // xmem maps its physical page at another address too
+        kPinned = 8,        // a kernel write into it may be in flight (leonida::kernel_writes)
+        kWatched = 16,      // in a write-watched reservation (leonida::title_write_watch)
+        kClean = 32,        // hot, and not written since it was copied after an asking
+        kHot = 64,          // write-watched and asked about at every refresh, never guarded
+        kRequery = 128,     // its mapping, commitment or protection changed (title_memory_map): queried at the next walk
+        kExternalRo = 256,  // observed read-only (not ours) and copied once: unchanged until kRequery
     };
     // Refreshes a hot block may go without a write before it is guarded again.
     static constexpr std::uint8_t kCool = 64;
@@ -1083,14 +1182,17 @@ private:
     // How a committed, readable page is watched: by the kernel (clean, written or, pinned or aliased, open) or by
     // a guard.
     enum class Watch { clean, written, open, guard };
-    static Watch watch_of(std::uint8_t s) {
+    static Watch watch_of(std::uint16_t s) {
         if ((s & (kWatched | kHot)) != (kWatched | kHot)) return Watch::guard;
         if (s & (kAliased | kPinned)) return Watch::open;
         return s & kClean ? Watch::clean : Watch::written;
     }
     // A page known unchanged since the last refresh, which one that doesn't walk everything passes over.
-    static bool unchanged(std::uint8_t s) {
-        return s == kProtected || s == (kWatched | kProtected) || s == (kWatched | kHot | kClean);
+    // Uncommitted (kZero) and externally read-only (kExternalRo) pages cannot change without a mapping or protection
+    // change (which sets kRequery via title_memory_map::changed).
+    static bool unchanged(std::uint16_t s) {
+        const std::uint16_t base = s & ~kWatched;
+        return base == kProtected || base == kExternalRo || base == kZero || s == (kWatched | kHot | kClean);
     }
 
     // One asking of the write watch, under lock_: the hot pages written since the last asking lose kClean (counted in
@@ -1113,7 +1215,7 @@ private:
             reader_, watch_runs_,
             [&](std::uintptr_t from, std::uintptr_t to) {
                 for (std::uintptr_t p = from; p < to; p += kPage) {
-                    std::uint8_t& s = state_[(p - first_) / kPage];
+                    std::uint16_t& s = state_[(p - first_) / kPage];
                     if (!(s & kHot)) continue;  // asked over a gap between hot pages: guarded
                     refresh_written_ += (s & kClean) != 0;
                     s &= ~kClean;
@@ -1161,7 +1263,7 @@ private:
             std::size_t j = i + 1;
             while (j < i1 && bool(state_[j] & (kAliased | kPinned)) == unwatched) ++j;
             for (std::size_t k = i; k < j; ++k) {
-                state_[k] &= ~(kZero | kProtected);
+                state_[k] &= ~(kZero | kProtected | kExternalRo);
                 // Writable with no write seen: its cells must be armed again (update_aliased).
                 if (aliased_clean(k) && (rearm_.empty() || rearm_.back() != block_of(k))) rearm_.push_back(block_of(k));
             }
@@ -1178,16 +1280,17 @@ private:
         }
     }
 
-    // Guarded pages [i, j) of a read-only region: pages this tracker protected, and aliased pages whose cells no write
-    // reached, are as the last refresh left them; non-aliased pages already armed read-only by geometry_writes
-    // (TitleTextureCells / GeometryViews / TitleMirror) adopt kProtected after one copy so ShadowPages skips them on
-    // subsequent refreshes instead of recopying them forever as Copy::read_only (shadow_write_fault and
-    // open_shadow_pages reopen the whole 64 KiB tile via ShadowPages::reopen_range, and release()/set_hot() notify
-    // title_memory_map::changed()); any other read-only page is copied again.
-    void guard_read_only(std::size_t i0, std::size_t i1, bool streaming) {
+    // Guarded pages [i, j) of a read-only region: pages this tracker protected, externally read-only pages already
+    // copied with no intervening mapping/protection change, and aliased pages whose cells no write reached are as the
+    // last refresh left them; non-aliased pages already armed read-only by geometry_writes (TitleTextureCells /
+    // GeometryViews / TitleMirror) adopt kProtected after one copy so ShadowPages skips them on subsequent refreshes
+    // instead of recopying them forever as Copy::read_only; any other read-only page is copied once and marked
+    // kExternalRo until a mapping/protection change triggers kRequery.
+    void guard_read_only(std::size_t i0, std::size_t i1, bool streaming, bool full_walk) {
         const auto clean_at = [&](std::size_t k) {
-            const std::uint8_t s = state_[k];
+            const std::uint16_t s = state_[k];
             return (s & (kProtected | kAliased | kPinned)) == kProtected ||
+                   (!full_walk && (s & (kExternalRo | kRequery | kAliased | kPinned)) == kExternalRo) ||
                    ((s & (kAliased | kPinned)) == kAliased && aliased_clean(k));
         };
         for (std::size_t i = i0; i < i1;) {
@@ -1215,7 +1318,12 @@ private:
                                 while (o_end < n && (gw[o_end] != 0) == adopted) ++o_end;
                                 for (std::size_t k = chunk + o; k < chunk + o_end; ++k) {
                                     state_[k] &= ~kZero;
-                                    if (adopted) state_[k] |= kProtected;
+                                    if (adopted) {
+                                        state_[k] |= kProtected;
+                                        state_[k] &= ~kExternalRo;
+                                    } else {
+                                        state_[k] |= kExternalRo;
+                                    }
                                 }
                                 add_job(chunk + o, chunk + o_end, streaming,
                                         adopted ? Copy::guarded : Copy::read_only);
@@ -1224,7 +1332,13 @@ private:
                             chunk += n;
                         }
                     } else {
-                        for (std::size_t k = p; k < q; ++k) state_[k] &= ~kZero;
+                        for (std::size_t k = p; k < q; ++k) {
+                            state_[k] &= ~kZero;
+                            if (!(state_[k] & (kProtected | kAliased | kPinned)))
+                                state_[k] |= kExternalRo;
+                            else
+                                state_[k] &= ~kExternalRo;
+                        }
                         add_job(p, q, streaming,
                                 (flags & kAliased)  ? Copy::aliased
                                 : (flags & kPinned) ? Copy::pinned
@@ -1265,7 +1379,7 @@ private:
         if (generation != alias_generation_) {
             alias_generation_ = generation;
             aliased_list_.clear();
-            for (std::uint8_t& s : state_) s &= ~kAliased;
+            for (std::uint16_t& s : state_) s &= ~kAliased;
             leonida::title_page_aliases::for_each_in(first_, last_, [&](std::uintptr_t va) {
                 const std::uintptr_t from = std::max(va, first_), to = std::min(va + kBlock, last_);
                 bool read = false;
@@ -1337,7 +1451,7 @@ private:
     // asked and the walk has copied it. The runs may have closed (their reservation released) and come back over a
     // reservation made at the same address since, which a page's watched mark alone doesn't tell (re-review of #61).
     void forget_clean() {
-        for (std::uint8_t& page : state_) page &= std::uint8_t(~kClean);
+        for (std::uint16_t& page : state_) page &= std::uint16_t(~kClean);
     }
 
     // With the lock held, after the write-watched reservations changed: which pages are write-watched now. A page
@@ -1350,8 +1464,8 @@ private:
         const auto side = [&](std::size_t upto, bool watched) {
             for (; i < upto; ++i)
                 if (bool(state_[i] & kWatched) != watched)
-                    state_[i] =
-                        std::uint8_t((state_[i] & ~(kWatched | kClean | kHot | kZero)) | (watched ? kWatched : 0));
+                    state_[i] = std::uint16_t((state_[i] & ~(kWatched | kClean | kHot | kZero | kExternalRo)) |
+                                              (watched ? kWatched : 0));
         };
         leonida::title_write_watch::for_each_in(first_, last_, [&](std::uintptr_t from, std::uintptr_t to) {
             side((from - first_) / kPage, false);
@@ -1481,6 +1595,7 @@ private:
                 page, va, n, sums_.data(), first_, [&](std::uintptr_t a, std::uintptr_t b, const std::uint8_t* source) {
                     for_each_target(a, b, [&](const Target& t, std::uintptr_t from, std::uintptr_t to) {
                         std::memcpy(t.shadow + (from - t.begin), source + (from - a), to - from);
+                        note_dirty(t.shadow + (from - t.begin), to - from);
                         copied += to - from;
                     });
                 });
@@ -1570,7 +1685,7 @@ private:
     std::uint64_t unguarded_on_drop_ = 0;  // times unguard_ours found pages of ours to reopen (diagnostic)
 
     // With the lock held: the pages in [from, to) this tracker made read-only are read-write again.
-    void reopen_locked(std::uintptr_t from, std::uintptr_t to) {
+    void reopen_locked(std::uintptr_t from, std::uintptr_t to, bool notify_map = true) {
         for (std::uintptr_t at = from; at < to;) {
             MEMORY_BASIC_INFORMATION region{};
             std::uintptr_t next = at + kPage;
@@ -1595,7 +1710,9 @@ private:
                         VirtualProtect(reinterpret_cast<void*>(first_ + i * kPage), (j - i) * kPage, writable, &old))
                     {
                         for (std::size_t k = i; k < j; ++k) state_[k] &= ~kProtected;
-                        leonida::geometry_writes::note_external_reopen(first_ + i * kPage, first_ + j * kPage);
+                        const std::uintptr_t run_lo = first_ + i * kPage, run_hi = first_ + j * kPage;
+                        leonida::geometry_writes::note_external_reopen(run_lo, run_hi);
+                        if (notify_map) leonida::title_memory_map::changed(run_lo, run_hi);
                     }
                     i = j;
                 }
@@ -1604,13 +1721,19 @@ private:
         }
     }
 
+    void note_dirty(const void* ptr, std::size_t bytes) const {
+        if (dirty_fn_ && bytes) dirty_fn_(dirty_context_, ptr, bytes);
+    }
+
+    DirtyFn dirty_fn_ = nullptr;
+    void* dirty_context_ = nullptr;
     bool watch_;
     std::uintptr_t begin_ = 0, end_ = 0;   // the targets' bytes: the first start and the furthest end
     std::uintptr_t first_ = 0, last_ = 0;  // the pages covered
     SRWLOCK lock_ = SRWLOCK_INIT;          // state_, cover_, the targets, and the protection of the pages
     std::atomic<DWORD> writer_{0};         // the thread in write_back, which holds lock_ while it copies into the title
     Vector<std::uint8_t> held_pages_;      // write_back's per-page decision, taken before its copies
-    Vector<std::uint8_t> state_;           // per 4 KiB page
+    Vector<std::uint16_t> state_;          // per 4 KiB page
     Vector<std::uint32_t> cover_;          // per 4 KiB page: the targets that read it
     Vector<Target> targets_;               // by start
     Vector<std::uintptr_t> reach_;         // see index_targets
@@ -1683,7 +1806,10 @@ bool stray_read_only(EXCEPTION_POINTERS* info, std::uintptr_t address) {
     if (heal) {
         DWORD old = 0;
         ok = VirtualProtect(reinterpret_cast<void*>(page), 0x1000, (m.Protect & ~DWORD(0xff)) | PAGE_READWRITE, &old) != 0;
-        if (ok) healed.fetch_add(1, std::memory_order_relaxed);
+        if (ok) {
+            healed.fetch_add(1, std::memory_order_relaxed);
+            leonida::title_memory_map::changed(page, page + 0x1000);
+        }
     }
     if (told.fetch_add(1, std::memory_order_relaxed) < 32) {
         const auto rip = info && info->ContextRecord ? info->ContextRecord->Rip : 0;
@@ -1724,9 +1850,14 @@ LONG CALLBACK shadow_write_fault(EXCEPTION_POINTERS* info) {
     constexpr std::uintptr_t kTile = leonida::geometry_writes::tile_size;
     const std::uintptr_t tile = address & ~(kTile - 1);
     AcquireSRWLockShared(&g_shadow_pages_lock);
+    bool shadow_block_reopened = false;
     for (ShadowPages* pages : shadow_pages_list()) {
-        if (pages->contains(address)) retry |= pages->reopen(address);  // reopened, or another thread's fault did
+        if (pages->contains(address)) retry |= pages->reopen(address, &shadow_block_reopened);
         if (tile_reopened && pages->first() < tile + kTile && tile < pages->last()) pages->reopen_range(tile, tile + kTile);
+    }
+    if (shadow_block_reopened && !tile_reopened) {
+        for (ShadowPages* pages : shadow_pages_list())
+            if (pages->first() < tile + kTile && tile < pages->last()) pages->reopen_range(tile, tile + kTile);
     }
     ReleaseSRWLockShared(&g_shadow_pages_lock);
     if (!retry)
@@ -3986,8 +4117,44 @@ struct DeviceState {
 
     // Cached physical-device no-attachment sample counts for D3D12_OPTIONS19.
     UINT no_output_sample_counts = 0;
+    std::uint32_t max_compute_shared_memory_size = 0;
     std::uint32_t f16_half_top_location = 29;
     float max_sampler_lod_bias = 0;
+
+    // Shared VkPipelineLayout cache keyed by (push_stages, push_bytes, with_bindless).
+    // Avoids creating tens of thousands of identical layouts concurrently across slot 57/67 threads.
+    struct SharedLayoutKey {
+        VkShaderStageFlags push_stages = 0;
+        std::uint32_t push_bytes = 0;
+        bool with_bindless = false;
+        auto operator<=>(const SharedLayoutKey&) const = default;
+    };
+    std::mutex shared_layout_mutex;
+    std::map<SharedLayoutKey, VkPipelineLayout> shared_pipeline_layouts;
+    VkPipelineLayout shared_pipeline_layout(VkShaderStageFlags push_stages, std::uint32_t push_bytes,
+                                            bool with_bindless) {
+        std::lock_guard lock(shared_layout_mutex);
+        const SharedLayoutKey key{push_stages, push_bytes, with_bindless};
+        if (const auto it = shared_pipeline_layouts.find(key); it != shared_pipeline_layouts.end())
+            return it->second;
+        if (!context || !context->vk.vkCreatePipelineLayout) return VK_NULL_HANDLE;
+        const VkPushConstantRange push{push_stages, 0, push_bytes};
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push;
+        VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
+        if (with_bindless) {
+            if (!bindless) return VK_NULL_HANDLE;
+            set0_layout = bindless->layout();
+            layout_info.setLayoutCount = 1;
+            layout_info.pSetLayouts = &set0_layout;
+        }
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        if (context->vk.vkCreatePipelineLayout(info.device, &layout_info, nullptr, &layout) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        shared_pipeline_layouts.emplace(key, layout);
+        return layout;
+    }
     D3D12_CONSERVATIVE_RASTERIZATION_TIER conservative_raster_tier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
     VkSampleCountFlags sample_grid_1 = 0, sample_grid_4 = 0;
     D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER sample_positions_tier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
@@ -4029,6 +4196,93 @@ struct DeviceState {
     double heap_ms = 0;                 // spent in refresh_console_heaps since the last log line
     std::uint64_t shadow_faults = 0;    // the write faults counted at the last log line
 
+    // Persistent 3-worker pool (+ caller thread = 4 threads) to parallelize ShadowPages::refresh across independent
+    // trackers (shadow_keep hashing, memcpy, arena_mark_dirty_ptr). Declared after `shadows` so it joins first.
+    struct ShadowRefreshPool {
+        static constexpr std::size_t kHelpers = 3;
+        static constexpr std::size_t kChunk = 32;
+        std::mutex mu;
+        std::condition_variable cv_work, cv_done;
+        std::vector<std::thread> threads;
+        const std::vector<ShadowPagesPtr>* list = nullptr;
+        bool copy_aliased = true;
+        std::atomic<std::size_t> next{0};
+        std::atomic<std::uint64_t> copied{0};
+        std::size_t epoch = 0;
+        std::size_t active = 0;
+        bool stop = false;
+
+        ~ShadowRefreshPool() {
+            {
+                std::lock_guard lock(mu);
+                stop = true;
+                ++epoch;
+            }
+            cv_work.notify_all();
+            for (auto& t : threads)
+                if (t.joinable()) t.join();
+        }
+
+        void run_chunk(const std::vector<ShadowPagesPtr>& s_list, bool aliased) {
+            const std::size_t n = s_list.size();
+            std::uint64_t local_copied = 0;
+            for (;;) {
+                const std::size_t begin = next.fetch_add(kChunk, std::memory_order_relaxed);
+                if (begin >= n) break;
+                const std::size_t end = std::min(begin + kChunk, n);
+                for (std::size_t i = begin; i < end; ++i) local_copied += s_list[i]->refresh(aliased);
+            }
+            if (local_copied) copied.fetch_add(local_copied, std::memory_order_relaxed);
+        }
+
+        std::uint64_t run(const std::vector<ShadowPagesPtr>& s_list, bool aliased) {
+            if (s_list.size() < kChunk * 2) {
+                std::uint64_t total = 0;
+                for (const ShadowPagesPtr& s : s_list) total += s->refresh(aliased);
+                return total;
+            }
+            {
+                std::lock_guard lock(mu);
+                if (threads.empty()) {
+                    threads.reserve(kHelpers);
+                    for (std::size_t i = 0; i < kHelpers; ++i) {
+                        threads.emplace_back([this] {
+                            std::size_t seen = 0;
+                            for (;;) {
+                                const std::vector<ShadowPagesPtr>* cur = nullptr;
+                                bool ca = true;
+                                {
+                                    std::unique_lock lk(mu);
+                                    cv_work.wait(lk, [&] { return stop || epoch != seen; });
+                                    if (stop) return;
+                                    seen = epoch;
+                                    cur = list;
+                                    ca = copy_aliased;
+                                }
+                                run_chunk(*cur, ca);
+                                std::lock_guard lk(mu);
+                                if (--active == 0) cv_done.notify_one();
+                            }
+                        });
+                    }
+                }
+                list = &s_list;
+                copy_aliased = aliased;
+                next.store(0, std::memory_order_relaxed);
+                copied.store(0, std::memory_order_relaxed);
+                active = threads.size();
+                ++epoch;
+            }
+            cv_work.notify_all();
+            run_chunk(s_list, aliased);
+            {
+                std::unique_lock lk(mu);
+                cv_done.wait(lk, [&] { return active == 0; });
+            }
+            return copied.load(std::memory_order_relaxed);
+        }
+    } shadow_refresh_pool;
+
     // A copy of the title's bytes [pages, pages + size) at `shadow`: filled now, then brought up to date before every
     // submission. Copies whose pages overlap or touch share one tracker (ShadowPages: a page has one owner that may
     // watch it), so a copy that reaches one or more trackers joins them into one.
@@ -4047,6 +4301,7 @@ struct DeviceState {
             }
         if (hits.empty()) {
             ShadowPagesPtr tracker = make_shadow_pages(pages, shadow, size);
+            tracker->set_dirty_hook(this, &DeviceState::shadow_mark_dirty);
             tracker->refresh();
             shadows.push_back(std::move(tracker));
             return;
@@ -4081,7 +4336,18 @@ struct DeviceState {
             if (!s.has_target(mapped)) continue;
             const std::pair<std::uintptr_t, std::uintptr_t> range{static_cast<std::uintptr_t>(start),
                                                                   static_cast<std::uintptr_t>(start + size)};
-            title_write_back_total += s.write_back(&range, 1, nullptr, mapped);
+            ShadowPages::ReadbackLookup rebar_lookup{};
+            if (arena.staged) {
+                std::vector<VkBufferCopy> readbacks;
+                std::map<std::size_t, std::vector<VkBufferCopy>> ext_readbacks;
+                collect_staged_shadow_readbacks(s, &range, 1, mapped, readbacks, ext_readbacks);
+                sync_retired_readbacks_to_host(readbacks, ext_readbacks);
+            } else {
+                prepare_rebar_readbacks(
+                    [&](const auto& add) { s.for_each_target_range(&range, 1, mapped, add); }, rebar_lookup);
+            }
+            title_write_back_total +=
+                s.write_back(&range, 1, nullptr, mapped, rebar_lookup.count ? &rebar_lookup : nullptr);
             s.remove_target(mapped);
             if (!s.targets()) shadows.erase(it);
             return;
@@ -4124,11 +4390,9 @@ struct DeviceState {
         }());
         const bool copy_aliased = alias_period.count() == 0 || start - shadow_alias_time >= alias_period;
         if (copy_aliased) shadow_alias_time = start;
-        std::uint64_t copied = 0;
+        const std::uint64_t copied = shadow_refresh_pool.run(shadows, copy_aliased);
+        if (copied) leonida::submit_phases::note_change(leonida::submit_phases::change_pages);  // not a floor one
         for (const ShadowPagesPtr& s : shadows) {
-            const std::uint64_t pages = s->refresh(copy_aliased);
-            if (pages) leonida::submit_phases::note_change(leonida::submit_phases::change_pages);  // not a floor one
-            copied += pages;
             shadow_queries += s->refresh_queries();
             shadow_protects += s->refresh_protects();
             shadow_walks += s->refresh_walked_all();
@@ -4312,8 +4576,244 @@ struct DeviceState {
     // title remaps per request, so a whole-pool allocation is not possible.
     static constexpr std::uint64_t kPoolExtentMax = 1ull << 20;
     std::mutex title_window_mutex;  // taken before shadow_mutex, never under it
+    std::mutex external_windows_mutex;  // leaf lock around external_windows mutate/lookup (ordered after title_window_mutex)
     rt::d3d12::TitleBufferWindows external_windows;
+    struct DeferredExternalFree {
+        std::uint64_t ticket;
+        VkDeviceSize offset;
+        VkDeviceSize size;
+    };
+    std::deque<DeferredExternalFree> deferred_external_frees;
     std::atomic<bool> external_window_made{false};  // a window lies outside the arena: device_reachable looks there
+
+    void drain_deferred_external_frees_locked() {
+        if (deferred_external_frees.empty() || !context) return;
+        const std::uint64_t completed = context->completed_retire_ticket();
+        while (!deferred_external_frees.empty() && deferred_external_frees.front().ticket <= completed) {
+            const auto entry = deferred_external_frees.front();
+            deferred_external_frees.pop_front();
+            external_windows.free(*this, entry.offset, entry.size);
+        }
+    }
+
+    static VkDeviceSize external_window_cap(bool staged) {
+        static const VkDeviceSize env_cap = []() -> VkDeviceSize {
+            char text[32] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_EXTERNAL_WINDOWS_MB", text, sizeof(text));
+            if (n > 0 && n < sizeof(text)) {
+                const unsigned long long mb = std::strtoull(text, nullptr, 10);
+                if (mb > 0) return VkDeviceSize(mb) << 20;
+            }
+            return 0;
+        }();
+        if (env_cap) return env_cap;
+        // Staged mode counts both VRAM and host staging mirror in reserved_; 4 GiB total = up to 2 GiB VRAM + 2 GiB
+        // sysmem mirror. Unstaged mode caps at 2 GiB.
+        return staged ? (4096ull << 20) : (2048ull << 20);
+    }
+
+    bool external_windows_allocate(VkDeviceSize bytes, VkDeviceSize& offset, std::uint8_t*& mapped,
+                                   VkBuffer* out_buffer = nullptr, VkDeviceSize* out_buffer_offset = nullptr,
+                                   VkDeviceAddress* out_address = nullptr) {
+        std::lock_guard lock(external_windows_mutex);
+        drain_deferred_external_frees_locked();
+        if (!external_windows.allocate(*this, bytes, offset, mapped, false,
+                                       external_window_cap(external_windows.staged()), nullptr, out_buffer,
+                                       out_buffer_offset, out_address))
+            return false;
+        external_window_made.store(true, std::memory_order_release);
+        return true;
+    }
+
+    void external_windows_free(VkDeviceSize offset, VkDeviceSize bytes) {
+        std::lock_guard lock(external_windows_mutex);
+        drain_deferred_external_frees_locked();
+        external_windows.free(*this, offset, bytes);
+    }
+
+    void external_windows_release_deferred(VkDeviceSize offset, VkDeviceSize bytes) {
+        if (!bytes) return;
+        const std::uint64_t ticket = context ? context->submitted_retire_ticket() + 1 : 0;
+        std::lock_guard lock(external_windows_mutex);
+        drain_deferred_external_frees_locked();
+        deferred_external_frees.push_back({ticket, offset, bytes});
+    }
+
+    void collect_staged_shadow_readbacks(const ShadowPages& s,
+                                         const std::pair<std::uintptr_t, std::uintptr_t>* ranges, std::size_t count,
+                                         const std::uint8_t* only, std::vector<VkBufferCopy>& arena_out,
+                                         std::map<std::size_t, std::vector<VkBufferCopy>>& ext_out) const {
+        if (!arena.staged || !count) return;
+        const auto arena_lo = reinterpret_cast<std::uintptr_t>(arena.mapped);
+        const auto arena_hi = arena_lo + static_cast<std::uintptr_t>(arena.size);
+        const bool check_ext = external_windows.staged();
+        s.for_each_target_range(ranges, count, only, [&](const std::uint8_t* ptr, std::size_t len) {
+            const auto dst = reinterpret_cast<std::uintptr_t>(ptr);
+            if (arena.mapped && dst >= arena_lo && dst < arena_hi && len <= arena_hi - dst) {
+                const VkDeviceSize off = static_cast<VkDeviceSize>(dst - arena_lo);
+                arena_out.push_back({off, off, static_cast<VkDeviceSize>(len)});
+                return;
+            }
+            if (check_ext) {
+                std::size_t slot = 0;
+                VkBufferCopy region{};
+                if (external_windows.find_staged_range(ptr, len, slot, region)) ext_out[slot].push_back(region);
+            }
+        });
+    }
+
+    // Grow-only HOST_VISIBLE | HOST_CACHED scratch buffer for DMA readback from uncached ReBAR (WC BAR1) arena
+    // and external window buffers during ShadowPages::write_back. Guarded by shadow_mutex.
+    struct RebarReadbackScratch {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint8_t* mapped = nullptr;
+        VkDeviceSize capacity = 0;
+        bool coherent = true;
+        std::vector<ShadowPages::ReadbackLookup::Entry> entries;
+    } rebar_readback;
+
+    void destroy_rebar_readback() {
+        if (!context) return;
+        auto& vk = context->vk;
+        if (rebar_readback.mapped && rebar_readback.memory) {
+            vk.vkUnmapMemory(info.device, rebar_readback.memory);
+            rebar_readback.mapped = nullptr;
+        }
+        if (rebar_readback.buffer) {
+            vk.vkDestroyBuffer(info.device, rebar_readback.buffer, nullptr);
+            rebar_readback.buffer = VK_NULL_HANDLE;
+        }
+        if (rebar_readback.memory) {
+            vk.vkFreeMemory(info.device, rebar_readback.memory, nullptr);
+            rebar_readback.memory = VK_NULL_HANDLE;
+        }
+        rebar_readback.capacity = 0;
+        rebar_readback.entries.clear();
+    }
+
+    bool ensure_rebar_readback(VkDeviceSize need) {
+        if (need <= rebar_readback.capacity && rebar_readback.buffer && rebar_readback.mapped) return true;
+        if (!context) return false;
+        VkDeviceSize cap = std::max<VkDeviceSize>(rebar_readback.capacity ? rebar_readback.capacity * 2 : (16ull << 20),
+                                                  (need + 65535ull) & ~65535ull);
+        auto& vk = context->vk;
+        VkBufferCreateInfo binfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        binfo.size = cap;
+        binfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        share(binfo);
+        VkBuffer buf = VK_NULL_HANDLE;
+        if (vk.vkCreateBuffer(info.device, &binfo, nullptr, &buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(info.device, buf, &req);
+        VkMemoryPropertyFlags chosen = 0;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        {
+            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::staging);
+            mem = allocate(req,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                           0, &chosen, false);
+        }
+        void* ptr = nullptr;
+        if (!mem || vk.vkBindBufferMemory(info.device, buf, mem, 0) != VK_SUCCESS ||
+            vk.vkMapMemory(info.device, mem, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS) {
+            if (buf) vk.vkDestroyBuffer(info.device, buf, nullptr);
+            if (mem) vk.vkFreeMemory(info.device, mem, nullptr);
+            return false;
+        }
+        destroy_rebar_readback();
+        rebar_readback.buffer = buf;
+        rebar_readback.memory = mem;
+        rebar_readback.mapped = static_cast<std::uint8_t*>(ptr);
+        rebar_readback.capacity = cap;
+        rebar_readback.coherent = (chosen & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        return true;
+    }
+
+    bool arena_uncached_rebar() const {
+        if (arena.staged || !arena.buffer || !arena.mapped || !arena.size) return false;
+        if (arena.memory_type >= memory.memoryTypeCount) return false;
+        const VkMemoryPropertyFlags flags = memory.memoryTypes[arena.memory_type].propertyFlags;
+        return (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0;
+    }
+
+    template <class Emit>
+    bool prepare_rebar_readbacks(Emit&& emit, ShadowPages::ReadbackLookup& out) {
+        out = {};
+        if (arena.staged || !context) return false;
+        const bool arena_wc = arena_uncached_rebar();
+        const auto arena_lo = reinterpret_cast<std::uintptr_t>(arena.mapped);
+        const auto arena_hi = arena_lo + static_cast<std::uintptr_t>(arena.size);
+        struct Req {
+            VkBuffer buf;
+            VkDeviceSize src_off;
+            std::uintptr_t src_ptr;
+            VkDeviceSize len;
+        };
+        std::vector<Req> reqs;
+        emit([&](const std::uint8_t* ptr, std::size_t len) {
+            if (!ptr || !len) return;
+            const auto p = reinterpret_cast<std::uintptr_t>(ptr);
+            if (arena_wc && p >= arena_lo && p < arena_hi && len <= arena_hi - p) {
+                reqs.push_back({arena.buffer, static_cast<VkDeviceSize>(p - arena_lo), p, static_cast<VkDeviceSize>(len)});
+                return;
+            }
+            VkBuffer ext_buf = VK_NULL_HANDLE;
+            VkDeviceSize ext_off = 0;
+            if (external_windows.find_uncached_buffer(ptr, len, ext_buf, ext_off))
+                reqs.push_back({ext_buf, ext_off, p, static_cast<VkDeviceSize>(len)});
+        });
+        if (reqs.empty()) return false;
+        std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) {
+            if (a.buf != b.buf) return a.buf < b.buf;
+            if (a.src_off != b.src_off) return a.src_off < b.src_off;
+            return a.len > b.len;
+        });
+        // Merge overlapping/adjacent ranges per VkBuffer.
+        std::vector<Req> merged;
+        merged.reserve(reqs.size());
+        for (const Req& r : reqs) {
+            if (!merged.empty() && merged.back().buf == r.buf &&
+                r.src_off <= merged.back().src_off + merged.back().len) {
+                const VkDeviceSize end = std::max(merged.back().src_off + merged.back().len, r.src_off + r.len);
+                merged.back().len = end - merged.back().src_off;
+            } else {
+                merged.push_back(r);
+            }
+        }
+        VkDeviceSize total = 0;
+        for (const Req& r : merged) total = ((total + 63ull) & ~63ull) + r.len;
+        if (!ensure_rebar_readback(total)) return false;
+        std::vector<std::vector<VkBufferCopy>> per_buf_copies;
+        std::vector<VkBuffer> bufs;
+        rebar_readback.entries.clear();
+        rebar_readback.entries.reserve(merged.size());
+        VkDeviceSize dst_off = 0;
+        for (const Req& r : merged) {
+            dst_off = (dst_off + 63ull) & ~63ull;
+            if (bufs.empty() || bufs.back() != r.buf) {
+                bufs.push_back(r.buf);
+                per_buf_copies.emplace_back();
+            }
+            per_buf_copies.back().push_back({r.src_off, dst_off, r.len});
+            rebar_readback.entries.push_back(
+                {r.src_ptr, r.src_ptr + static_cast<std::uintptr_t>(r.len), rebar_readback.mapped + dst_off});
+            dst_off += r.len;
+        }
+        std::vector<leonida::VulkanContext::BufferCopyBatch> batches;
+        batches.reserve(bufs.size());
+        for (std::size_t i = 0; i < bufs.size(); ++i)
+            batches.push_back({bufs[i], rebar_readback.buffer, per_buf_copies[i]});
+        if (!context->copy_buffers_sync(batches, info.queue, info.queue_family)) {
+            rebar_readback.entries.clear();
+            return false;
+        }
+        std::sort(rebar_readback.entries.begin(), rebar_readback.entries.end(),
+                  [](const auto& a, const auto& b) { return a.src_lo < b.src_lo; });
+        out = {rebar_readback.entries.data(), rebar_readback.entries.size()};
+        return true;
+    }
     std::vector<TitleWindow> title_windows;
     std::atomic<std::size_t> title_window_count{0};  // title_windows.size(), read without the mutex
     std::uint64_t title_window_bytes = 0;
@@ -4535,7 +5035,7 @@ struct DeviceState {
                 arena_release(window.shader_va, window.size, arena_window);
             } else {
                 backing(arena.address + window.shader_va, window.size, window.start, false);
-                external_windows.free(*this, window.shader_va, window.size);
+                external_windows_free(window.shader_va, window.size);
             }
         }
     }
@@ -4687,8 +5187,7 @@ struct DeviceState {
         if (arena_allocate(size, kTitleWindowAlign, offset, arena_window)) {
             mapped = arena_host(offset, size);
         } else if (leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::windows);
-                   stream_windows() && external_windows.allocate(*this, size, offset, mapped)) {
-            external_window_made.store(true, std::memory_order_release);
+                   stream_windows() && external_windows_allocate(size, offset, mapped)) {
         } else {
             ++title_window_refusals;
             log_once("GPU address arena full (raise LEONIDA_ARENA_MB): title memory has no window; window KiB:",
@@ -4723,7 +5222,7 @@ struct DeviceState {
             arena_release(window.shader_va, window.size, arena_window);
         } else {
             backing(arena.address + window.shader_va, window.size, window.start, false);
-            external_windows.free(*this, window.shader_va, window.size);
+            external_windows_free(window.shader_va, window.size);
         }
     }
 
@@ -4961,6 +5460,34 @@ struct DeviceState {
                 // Each shadow takes all the ranges over it in one call, in address order (batches can overlap), and
                 // decides which of its pages are held once for all of them (ShadowPages::write_back).
                 std::vector<std::pair<std::uintptr_t, std::uintptr_t>> over;
+                ShadowPages::ReadbackLookup rebar_lookup{};
+                if (arena.staged) {
+                    std::vector<VkBufferCopy> readbacks;
+                    std::map<std::size_t, std::vector<VkBufferCopy>> ext_readbacks;
+                    for (const ShadowPagesPtr& s : shadows) {
+                        over.clear();
+                        for (const auto& [begin, end] : finished)
+                            if (end > s->first() && begin < s->last())
+                                over.push_back({static_cast<std::uintptr_t>(begin), static_cast<std::uintptr_t>(end)});
+                        if (!over.empty())
+                            collect_staged_shadow_readbacks(*s, over.data(), over.size(), nullptr, readbacks,
+                                                            ext_readbacks);
+                    }
+                    sync_retired_readbacks_to_host(readbacks, ext_readbacks);
+                } else {
+                    prepare_rebar_readbacks(
+                        [&](const auto& add) {
+                            for (const ShadowPagesPtr& s : shadows) {
+                                over.clear();
+                                for (const auto& [begin, end] : finished)
+                                    if (end > s->first() && begin < s->last())
+                                        over.push_back(
+                                            {static_cast<std::uintptr_t>(begin), static_cast<std::uintptr_t>(end)});
+                                if (!over.empty()) s->for_each_target_range(over.data(), over.size(), nullptr, add);
+                            }
+                        },
+                        rebar_lookup);
+                }
                 for (const ShadowPagesPtr& s : shadows) {
                     over.clear();
                     for (const auto& [begin, end] : finished)
@@ -4968,7 +5495,8 @@ struct DeviceState {
                             over.push_back({static_cast<std::uintptr_t>(begin), static_cast<std::uintptr_t>(end)});
                     if (over.empty()) continue;
                     std::size_t reached = 0;
-                    written += s->write_back(over.data(), over.size(), &reached);
+                    written += s->write_back(over.data(), over.size(), &reached, nullptr,
+                                             rebar_lookup.count ? &rebar_lookup : nullptr);
                     ranges += reached;
                 }
             }
@@ -4993,18 +5521,19 @@ struct DeviceState {
     // the same bytes instead of asking for a second mapping.
     // True when `va` is in a pool (out = its shader VA, or 0 when nothing could back the run). title_window_mutex
     // held.
-    bool resolve_pool_memory(std::uint64_t va, std::uint64_t bytes, std::uint64_t& out) {
+    bool resolve_pool_memory(std::uint64_t va, std::uint64_t bytes, std::uint64_t& out, bool has_mapping = false) {
         leonida::title_gpu_views::Range view{};
         if (!leonida::title_gpu_views::view_at(static_cast<std::uintptr_t>(va), 1, view)) return false;
         const auto want = std::max<std::uint64_t>(bytes, 1);
-        const auto unbacked = [&] {
+        const auto unbacked = [&](const char* reason) {
+            if (has_mapping) return false;  // fall back to existing shorter mapping (e.g. root-view 64 KiB probe)
             out = 0;
             ++unbacked_requests;
-            note_unbacked("stream pool", va, bytes);
+            note_unbacked(reason, va, bytes);
             return true;
         };
         const std::uint64_t offset = va >= view.gpu && va - view.gpu < view.size ? va - view.gpu : va - view.cpu;
-        if (want > view.size - offset) return unbacked();
+        if (want > view.size - offset) return unbacked("stream pool (bounds)");
         // Rule B: the CPU view where the host reads the frames, the GPU-only pages only when that view has none.
         const std::uint64_t source = leonida::title_gpu_views::to_host_view(static_cast<std::uintptr_t>(va), want);
         const std::uint64_t twin = leonida::title_gpu_views::other_view(static_cast<std::uintptr_t>(source));
@@ -5014,7 +5543,7 @@ struct DeviceState {
         const auto max_size = std::min<std::uint64_t>(view.size - offset, kPoolExtentMax);
         const auto reuse = [&] { return aliases.reuse_pool_mapping(va, other, want, max_size, out); };
         if (reuse()) return true;
-        if (!readable_page(source)) return unbacked();
+        if (!readable_page(source)) return unbacked("stream pool (unreadable)");
         const std::uint64_t pool_end = (source >= view.gpu && source - view.gpu < view.size ? view.gpu : view.cpu) +
                                        view.size;
         const std::uint64_t run_end =
@@ -5023,7 +5552,7 @@ struct DeviceState {
         leonida::TitleWindowRange extent{};
         if (!leonida::title_pool_extent(source - offset, pool_end, source, run_end, kTitleWindowAlign, kPoolExtentMax,
                                         extent))
-            return unbacked();
+            return unbacked("stream pool (no extent)");
         std::uint64_t source_lo, source_hi, twin_lo, twin_hi;
         aliases.gap(source, source_lo, source_hi);
         aliases.gap(twin_view, twin_lo, twin_hi);
@@ -5035,21 +5564,28 @@ struct DeviceState {
         if (!leonida::clip_title_pool_extent(extent, source, twin_view, source_lo, source_hi, twin_lo, twin_hi))
             return reuse() || cover_pool_request(source, twin_view, source, request_end, source - offset, pool_end,
                                                  out) ||
-                   unbacked();
-        if (want > std::min(extent.size - (source - extent.start), run_end - source))
-            return reuse() ||
-                   cover_pool_request(source, twin_view, extent.start, request_end, source - offset, pool_end, out) ||
-                   unbacked();
+                   unbacked("stream pool (clip)");
+        if (want > std::min(extent.size - (source - extent.start), run_end - source)) {
+            if (reuse() ||
+                cover_pool_request(source, twin_view, extent.start, request_end, source - offset, pool_end, out))
+                return true;
+            // The committed readable run at `source` is shorter than `want` (e.g., a root view probed with
+            // kRootViewBytes = 64 KiB near the end of a committed stream-pool block). Still map the valid committed
+            // extent so root views get a real GPU pointer instead of 0; V#s with a declared length > room still
+            // enforce `room < bytes` in vsharp_address().
+            if (extent.size == 0 || source < extent.start || source >= extent.start + extent.size)
+                return unbacked("stream pool (short)");
+        }
         const auto twin_start = twin_view - (source - extent.start);
         std::uint64_t shader = 0;
         if (geometry.cap() && watch_shadow_writes() && !context->knows_buffer_va(extent.start, extent.size))
             shader = geometry.resolve(*this, extent.start, extent.size, copy_geometry);
         const bool geometry_copy = shader != 0;
         if (!shader) shader = make_title_window(extent.start, extent.size);
-        if (!shader) return reuse() || unbacked();
+        if (!shader) return reuse() || unbacked("stream pool (no window)");
         if (!aliases.add_twin(extent.start, twin_start, extent.size, shader)) {
             if (!geometry_copy) drop_title_window(shader);
-            return reuse() || unbacked();
+            return reuse() || unbacked("stream pool (add_twin)");
         }
         pool_spans.push_back({extent.start, twin_start, shader, extent.size, geometry_copy});
         pool_span_count.store(pool_spans.size(), std::memory_order_relaxed);
@@ -5149,7 +5685,7 @@ struct DeviceState {
             std::uint64_t host = 0, room = 0;
             if (geometry.cap() && geometry.lookup(arena.address + at, host, room)) return true;
             if (external_window_made.load(std::memory_order_acquire)) {
-                std::lock_guard lock(title_window_mutex);
+                std::lock_guard lock(external_windows_mutex);
                 if (external_windows.lookup(arena.address + at, host, room)) return true;
             }
             if (context && !(i == 0 && buffers_checked) && context->knows_buffer_va(at)) return true;
@@ -5217,7 +5753,7 @@ struct DeviceState {
             return true;
         }
         // A stream pool's address: one mapping for its readable run, shared by both of its views.
-        if (resolve_pool_memory(va, bytes, out)) return true;
+        if (resolve_pool_memory(va, bytes, out, has_mapping)) return true;
         if (has_mapping) {
             out = made;
             return true;
@@ -5525,6 +6061,7 @@ struct DeviceState {
             note_unbacked_arena(va, size);
             return Landing::refused;
         }
+        arena_mark_dirty(va, size);
         return Landing::landed;
     }
 
@@ -5592,7 +6129,10 @@ struct DeviceState {
         if (!table) return;
         // Slots the title wrote in its own backing of this heap, if it gave the heap one.
         aliases.pull_descriptors(table, std::size_t(end - table_va));
-        if (sampler) return;  // S# words describe sampling state. They have no buffer address to translate.
+        if (sampler) {
+            arena_mark_dirty(table_va, end - table_va);
+            return;  // S# words describe sampling state. They have no buffer address to translate.
+        }
         if (tsharp_index_words) refresh_tsharp_index_words(table, end - table_va);
         for (VkDeviceSize at = table_va; at + 16 <= end; at += kDescriptorSize) {
             auto* words = reinterpret_cast<std::uint32_t*>(table + (at - table_va));
@@ -5615,6 +6155,7 @@ struct DeviceState {
             // retries it - a counter whose backing arrives later stays with no records until the title rewrites it.
             if (at + kDescriptorSize <= end) fix_vsharp(words + 4, VsharpPath::table);
         }
+        arena_mark_dirty(table_va, end - table_va);
     }
 
     // The table slots scan_title_table wrote null in place (the layer's heaps have no separate GPU copy), by arena
@@ -6067,6 +6608,13 @@ struct DeviceState {
         std::uint32_t sparse_memory_types = 0;      // arena.buffer memoryTypeBits when sparse
         leonida::ArenaBacking backing;
         bool memory_type_known = false;
+        VkBuffer staging_buffer = VK_NULL_HANDLE;
+        VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+        std::uint32_t staging_memory_type = 0;
+        bool staged = false;
+        leonida::ArenaStaging staging;
+        std::vector<VkBufferCopy> last_upload;  // guarded by VulkanContext::tracker_mutex_ during execute_now
+        std::uint8_t* mapped = nullptr;
         VkDeviceAddress address = 0;
         VkDeviceSize size = 0;
         VkDeviceSize first = 0;  // the first offset handed out: below it are the null region and kArenaReserved
@@ -6086,6 +6634,75 @@ struct DeviceState {
         VkDeviceSize use_in_use[5] = {}, use_peak[5] = {};
         std::uint64_t allocations = 0, failures = 0;
     } arena;
+
+    void arena_mark_dirty(VkDeviceSize offset, VkDeviceSize bytes) {
+        if (arena.staged && bytes) arena.staging.mark(offset, bytes);
+    }
+
+    void arena_mark_dirty_ptr(const void* ptr, std::size_t bytes) {
+        if (!arena.staged || !bytes || !ptr) return;
+        if (arena.mapped) {
+            const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+            const auto base = reinterpret_cast<std::uintptr_t>(arena.mapped);
+            if (addr >= base) {
+                const std::uintptr_t off = addr - base;
+                if (off < arena.size) {
+                    arena.staging.mark(static_cast<VkDeviceSize>(off),
+                                       static_cast<VkDeviceSize>(std::min<std::uintptr_t>(
+                                           bytes, static_cast<std::uintptr_t>(arena.size) - off)));
+                    return;
+                }
+            }
+        }
+        external_windows.mark_dirty_ptr(ptr, bytes);
+    }
+
+    static void shadow_mark_dirty(void* ctx, const void* ptr, std::size_t bytes) {
+        static_cast<DeviceState*>(ctx)->arena_mark_dirty_ptr(ptr, bytes);
+    }
+
+    bool sync_arena_to_host(std::vector<VkBufferCopy>& copies) {
+        if (!arena.staged || !context || copies.empty()) return true;
+        arena.staging.subtract_dirty(copies);
+        if (copies.empty()) return true;
+        if (!context->copy_buffer_sync(arena.buffer, arena.staging_buffer, copies, info.queue, info.queue_family))
+            return false;
+        arena.staging.note_readback(copies);
+        return true;
+    }
+
+    // Batches arena + external window readbacks for already-retired GPU submissions into ONE copy submission on the
+    // dedicated DMA copy queue (when available), avoiding stalls behind active graphics/compute work on info.queue.
+    bool sync_retired_readbacks_to_host(std::vector<VkBufferCopy>& arena_copies,
+                                        std::map<std::size_t, std::vector<VkBufferCopy>>& ext_readbacks) {
+        if (!arena.staged || !context) return true;
+        std::vector<leonida::VulkanContext::BufferCopyBatch> batches;
+        batches.reserve(1 + ext_readbacks.size());
+        bool has_arena = false;
+        if (!arena_copies.empty()) {
+            arena.staging.subtract_dirty(arena_copies);
+            if (!arena_copies.empty()) {
+                batches.push_back({arena.buffer, arena.staging_buffer, arena_copies});
+                has_arena = true;
+            }
+        }
+        std::vector<std::size_t> ext_slots;
+        if (!ext_readbacks.empty())
+            external_windows.collect_host_readbacks(ext_readbacks, batches, ext_slots);
+        if (batches.empty()) return true;
+        if (!context->copy_buffers_sync(batches, readback_queue_handle(), readback_queue_family()))
+            return false;
+        if (has_arena) arena.staging.note_readback(arena_copies);
+        if (!ext_slots.empty()) external_windows.note_host_readbacks(ext_slots, ext_readbacks);
+        return true;
+    }
+
+    bool sync_arena_to_host(VkDeviceSize offset, VkDeviceSize bytes) {
+        if (!arena.staged || !context || !bytes || offset >= arena.size) return true;
+        const VkDeviceSize clamped = std::min(bytes, arena.size - offset);
+        std::vector<VkBufferCopy> copies{{offset, offset, clamped}};
+        return sync_arena_to_host(copies);
+    }
 
     std::uint32_t sparse_buffer_memory_types = 0;
     bool sparse_image_tiles = false;
@@ -8066,6 +8683,27 @@ struct DeviceState {
                      arena.use_peak[arena_heap] * mib, arena.use_peak[arena_window] * mib,
                      (unsigned long long)arena.allocations, (unsigned long long)arena.failures, arena.blocks.count(),
                      arena.blocks.largest().size * mib, arena.blocks.free_bytes() * mib);
+        if (arena.staged) {
+            const auto st = arena.staging.stats();
+            std::fprintf(stderr,
+                         "[rt] d3d12: GPU address arena staging (DEVICE_LOCAL VRAM): %llu flushes (%llu regions, %.1f "
+                         "MiB uploaded), %llu readbacks (%llu regions, %.1f MiB read back)\n",
+                         static_cast<unsigned long long>(st.flushes), static_cast<unsigned long long>(st.regions),
+                         double(st.bytes) * mib, static_cast<unsigned long long>(st.readbacks),
+                         static_cast<unsigned long long>(st.readback_regions), double(st.readback_bytes) * mib);
+            if (external_windows.staged()) {
+                const auto est = external_windows.staging_stats();
+                if (est.flushes || est.readbacks)
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: overflow VRAM slabs staging: %llu flushes (%llu regions, %.1f MiB "
+                                 "uploaded), %llu readbacks (%llu regions, %.1f MiB read back)\n",
+                                 static_cast<unsigned long long>(est.flushes),
+                                 static_cast<unsigned long long>(est.regions), double(est.bytes) * mib,
+                                 static_cast<unsigned long long>(est.readbacks),
+                                 static_cast<unsigned long long>(est.readback_regions),
+                                 double(est.readback_bytes) * mib);
+            }
+        }
     }
     void report_title_memory() {
         {
@@ -8340,7 +8978,8 @@ struct DeviceState {
     // (fix_vsharp). A slot fixed again because a change touched it is always resolved anew.
     // `out`: where the fixed slot goes, the heap's copy by default; for a heap read in place, its page's home in the
     // page mirror (filter_heap_page, refilter_slot).
-    void fix_console_slot(ConsoleHeap& heap, std::size_t slot, bool answers = false, std::uint8_t* out = nullptr) {
+    void fix_console_slot(ConsoleHeap& heap, std::size_t slot, bool answers = false, std::uint8_t* out = nullptr,
+                          bool mark_dirty = true) {
         std::uint32_t w[kDescriptorSize / 4];
         std::memcpy(w, heap.previous + slot * kDescriptorSize, kDescriptorSize);
         bool vsharp = false;
@@ -8415,7 +9054,9 @@ struct DeviceState {
                 std::memset(w, 0, 16);
             }
         }
-        std::memcpy(out ? out : heap.copy + slot * kDescriptorSize, w, kDescriptorSize);
+        auto* const dst = out ? out : heap.copy + slot * kDescriptorSize;
+        std::memcpy(dst, w, kDescriptorSize);
+        if (mark_dirty) arena_mark_dirty_ptr(dst, kDescriptorSize);
         if (heap.resource_heap) {
             if (vsharp)
                 for (unsigned half = 0; half < 2; ++half)
@@ -8499,8 +9140,10 @@ struct DeviceState {
         const std::size_t end = std::min<std::size_t>(offset + bytes, std::size_t(heap.bytes));
         if (!heap.resource_heap) {
             std::memcpy(heap.copy + offset, heap.input + offset, end - offset);
+            arena_mark_dirty_ptr(heap.copy + offset, end - offset);
             return;
         }
+        std::size_t dirty_lo = end, dirty_hi = 0;
         for (std::size_t at = offset & ~std::size_t(kDescriptorSize - 1); at + kDescriptorSize <= end;
              at += kDescriptorSize) {
             const std::size_t slot = at / kDescriptorSize;
@@ -8516,6 +9159,8 @@ struct DeviceState {
             std::uint32_t w3 = 0;
             std::memcpy(&w3, heap.previous + at + 12, sizeof(w3));
             const bool is_buffer_vsharp = !(w3 >> 30);
+            if (at < dirty_lo) dirty_lo = at;
+            dirty_hi = at + kDescriptorSize;
             if (heap.fix_over && !is_buffer_vsharp) {
                 std::memset(heap.copy + at, 0, kDescriptorSize);
                 heap.records.clear(slot);
@@ -8527,8 +9172,9 @@ struct DeviceState {
                 continue;
             }
             heap.retry[slot] = 0;
-            fix_console_slot(heap, slot, true);
+            fix_console_slot(heap, slot, true, nullptr, /*mark_dirty=*/false);
         }
+        if (dirty_hi > dirty_lo) arena_mark_dirty_ptr(heap.copy + dirty_lo, dirty_hi - dirty_lo);
     }
 
     // The slots LEONIDA_CONSOLE_FIX_US deferred at an earlier submission (null in the copy meanwhile): fixed first,
@@ -9994,7 +10640,7 @@ struct DeviceState {
     // a heap's first refresh, which has no records yet.
     void refresh_console_heap(ConsoleHeap& heap, const std::vector<leonida::SlotChange>* changes) {  // console_heap_mutex held
         if (heap.imported) return;  // directly imported sampler heap
-        if (heap.gpu >= 0) return refresh_console_heap_gpu(heap);
+        if (heap.gpu >= 0) return refresh_console_heap_gpu(heap, changes);
         // Read in place: filtered as the page mirror fills its pages (refresh_page_mirror, before this); what the filter
         // left (V#s the mirror does not hold, T#s to bind) is finished here, outside the mirror's lock.
         if (heap.in_place) {
@@ -10011,6 +10657,7 @@ struct DeviceState {
         heap.copied += heap.pages->refresh();
         heap.pages->for_each_zeroed([&](std::size_t offset, std::size_t bytes) {
             std::memset(heap.copy + offset, 0, bytes);
+            arena_mark_dirty_ptr(heap.copy + offset, bytes);
             std::memset(heap.previous + offset, 0, bytes);
             if (heap.resource_heap) {
                 const auto first = std::uint32_t(offset / kDescriptorSize);
@@ -10462,7 +11109,7 @@ struct DeviceState {
         // fetch and the pass's writes stay on the card. The CPU never writes the copy then (the pass does); [input |
         // previous] stay in host memory. No room in the arena: the import, as without the switch.
         bool in_arena = false;
-        if (resource_heap && geometry.cap() && heap_gpu && console_heap_gpu_enabled() && console_heap_arena_enabled() &&
+        if (resource_heap && heap_gpu && console_heap_gpu_enabled() && console_heap_arena_enabled() &&
             bytes <= SIZE_MAX / 2) {
             VkDeviceSize offset = 0;
             const VkDeviceSize size = bytes + guard;
@@ -10537,6 +11184,7 @@ struct DeviceState {
                 if (!heap->copy) return false;
             }
             std::memset(heap->copy, 0, std::size_t(bytes + heap->guard));
+            arena_mark_dirty_ptr(heap->copy, std::size_t(bytes + heap->guard));
             if (!heap->input) {
                 heap->mirror.assign(std::size_t(bytes), 0);
                 heap->made.assign(std::size_t(bytes), 0);
@@ -10550,23 +11198,25 @@ struct DeviceState {
                 // Changes are kept from now on, before the first refresh writes a record.
                 slot_records_live.store(true, std::memory_order_release);
             }
-            heap->pages = make_shadow_pages(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(console_va)),
-                                            heap->input, std::size_t(bytes));
         }
         shader_va = heap->shader_va;
         if (shader_va != console_va) console_heap_ranges().add(console_va, bytes, shader_va);
         const bool imported = heap->imported;
         const VkDeviceSize guarded = heap->guard;
         arena_guard_bytes.fetch_add(guarded, std::memory_order_relaxed);
-        // The pass copies a T#'s words as the title wrote them; it does not write the index word the library's modules
-        // read (tsharp_index_words), so such a library's heaps are fixed on the CPU, which writes it.
         if (heap_gpu && console_heap_gpu_enabled() && heap->scratch && resource_heap && !imported) {
-            if (!tsharp_index_words)
-                attach_console_heap_gpu(*heap);
-            else
-                log_once("LEONIDA_CONSOLE_HEAP_GPU: the pass does not write the T# index word the shaders read; console "
-                         "descriptor heaps are fixed on the CPU; slots",
-                         int(std::min<VkDeviceSize>(bytes / kDescriptorSize, INT_MAX)));
+            attach_console_heap_gpu(*heap);
+        }
+        if (!imported) {
+            // With tsharp_index_words on the GPU pass, ShadowPages copies raw title bytes into heap->mirror so
+            // unchanged slots in heap->input (which holds patched T# index words) are never clobbered on page re-copy.
+            std::uint8_t* shadow_dst = heap->input;
+            if (heap->gpu >= 0 && tsharp_index_words) {
+                heap->mirror.assign(std::size_t(bytes), 0);
+                shadow_dst = heap->mirror.data();
+            }
+            heap->pages = make_shadow_pages(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(console_va)),
+                                            shadow_dst, std::size_t(bytes));
         }
         {
             std::lock_guard lock(console_heap_mutex);
@@ -11155,15 +11805,65 @@ struct DeviceState {
         }();
         return on;
     }
+    void fix_gpu_tsharp_slot(ConsoleHeap& heap, std::size_t slot, std::vector<std::uint32_t>& queued) {
+        using Records = leonida::ConsoleHeapSlotRecords;
+        leonida::gfx10::ImageWords words;
+        std::memcpy(words.data(), heap.previous + slot * kDescriptorSize, sizeof(words));
+        if (!(words[3] >> 30)) {
+            if (heap.records.state(slot, 0) != Records::none) heap.records.clear(slot);
+            return;
+        }
+        if (!leonida::gfx10::is_image(words)) {
+            ++heap.images[unsigned(TitleImage::not_tsharp)];
+            if (heap.records.state(slot, 0) != Records::none) heap.records.clear(slot);
+            std::memcpy(heap.input + slot * kDescriptorSize, words.data(), kDescriptorSize);
+            queued.push_back(std::uint32_t(slot) | leonida::ConsoleHeapGpu::kZeroFirst);
+            return;
+        }
+        const char* why = nullptr;
+        std::uint32_t index_word = 0;
+        std::uint64_t bound_address = 0;
+        const TitleImage result = bind_title_image(*this, words, &why, &index_word, &bound_address);
+        const bool unbound = result == TitleImage::unknown || result == TitleImage::refused;
+        const bool waiting_index = !unbound && result != TitleImage::not_tsharp && index_word == 0;
+        if (unbound) {
+            note_refused_tsharp(heap, slot * kDescriptorSize, words, why);
+            ++heap.refused_reasons[why ? why : "?"];
+        }
+        ++heap.images[unsigned(result)];
+        if (result == TitleImage::not_tsharp) {
+            if (heap.records.state(slot, 0) != Records::none) heap.records.clear(slot);
+            std::memcpy(heap.input + slot * kDescriptorSize, words.data(), kDescriptorSize);
+            queued.push_back(std::uint32_t(slot) | leonida::ConsoleHeapGpu::kZeroFirst);
+            return;
+        }
+        leonida::gfx10::Image image{};
+        leonida::gfx10::decode(words, image);
+        const std::uint64_t texture_address = bound_address ? bound_address : tsharp_texture_key(image.address);
+        const Records::State texture = (!unbound && !waiting_index) ? Records::texture_bound
+                                       : (unbound && (why == kTsharpArrayFull || why == kTsharpStorageFull))
+                                           ? Records::texture_waiting_room
+                                           : Records::texture_waiting;
+        if (unbound || waiting_index) ++heap.texture_waits;
+        else if (Records::is_waiting(heap.records.state(slot, 0)) && heap.records.base(slot, 0) == texture_address)
+            ++heap.texture_refills;
+        words[leonida::gfx10::kTsharpIndexDword] = (unbound || waiting_index) ? 0u : index_word;
+        std::memcpy(heap.input + slot * kDescriptorSize, words.data(), kDescriptorSize);
+        heap.records.set_texture(slot, texture, texture_address);
+        queued.push_back(std::uint32_t(slot));
+    }
+
     std::vector<leonida::gfx10::ImageWords> tsharp_jobs;  // console_heap_mutex
-    void refresh_console_heap_gpu(ConsoleHeap& heap) {  // console_heap_mutex held
-        const bool tsharps_off_thread = tsharps_off_thread_enabled() && gpu_resolver;
+    void refresh_console_heap_gpu(ConsoleHeap& heap,
+                                  const std::vector<leonida::SlotChange>* changes) {  // console_heap_mutex held
+        const bool tsharps_off_thread = !tsharp_index_words && tsharps_off_thread_enabled() && gpu_resolver;
         static const std::uint64_t budget_us = [] {
             char text[16] = {};
             const DWORD n = GetEnvironmentVariableA("LEONIDA_CONSOLE_FIX_US", text, sizeof(text));
             return n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 4000ull;
         }();
         using clock = std::chrono::steady_clock;
+        using Records = leonida::ConsoleHeapSlotRecords;
         const auto ms = [](clock::time_point a, clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
@@ -11171,13 +11871,17 @@ struct DeviceState {
         heap.copied += heap.pages->refresh();
         auto& queued = gpu_queue_scratch;
         queued.clear();
-        // The tracker zeroed these in `input` too: the pass copies the zeros.
+        const bool separate_mirror = !heap.mirror.empty();
+        const std::uint8_t* raw = separate_mirror ? heap.mirror.data() : heap.input;
+        // The tracker zeroed these in `raw` too: mirror into `input` when separate, then queue.
         heap.pages->for_each_zeroed([&](std::size_t offset, std::size_t bytes) {
             std::memset(heap.previous + offset, 0, bytes);
+            if (separate_mirror) std::memset(heap.input + offset, 0, bytes);
             for (std::size_t slot = offset / kDescriptorSize;
                  slot * kDescriptorSize < offset + bytes && slot < heap.retry.size(); ++slot) {
                 heap.retry[slot] = 0;
                 set_vsharp_bit(heap, slot, false);
+                if (tsharp_index_words && heap.records.state(slot, 0) != Records::none) heap.records.clear(slot);
                 queued.push_back(std::uint32_t(slot));
             }
         });
@@ -11188,19 +11892,26 @@ struct DeviceState {
             const std::size_t end = std::min<std::size_t>(offset + bytes, std::size_t(heap.bytes));
             for (std::size_t at = offset & ~std::size_t(kDescriptorSize - 1); at + kDescriptorSize <= end;
                  at += kDescriptorSize) {
-                if (!std::memcmp(heap.previous + at, heap.input + at, kDescriptorSize)) continue;
-                std::memcpy(heap.previous + at, heap.input + at, kDescriptorSize);
+                if (!std::memcmp(heap.previous + at, raw + at, kDescriptorSize)) continue;
+                std::memcpy(heap.previous + at, raw + at, kDescriptorSize);
                 note_changed_slot(heap, heap.previous + at);
                 const std::size_t slot = at / kDescriptorSize;
                 heap.gpu_high = std::max(heap.gpu_high, std::uint32_t(slot + 1));
                 const auto* w = reinterpret_cast<const std::uint32_t*>(heap.previous + at);
                 if (!(w[3] >> 30)) {
+                    if (separate_mirror) std::memcpy(heap.input + at, raw + at, kDescriptorSize);
                     queued.push_back(std::uint32_t(slot));
                     set_vsharp_bit(heap, slot, w[2] || w[6]);
                     heap.retry[slot] = 0;
+                    if (tsharp_index_words && heap.records.state(slot, 0) != Records::none) heap.records.clear(slot);
                     continue;
                 }
                 set_vsharp_bit(heap, slot, false);
+                if (tsharp_index_words) {
+                    heap.retry[slot] = 0;
+                    fix_gpu_tsharp_slot(heap, slot, queued);
+                    continue;
+                }
                 if (tsharps_off_thread) {
                     // Only decoded here: words that are no T# are zeroed by the pass; a T# goes to the resolver to
                     // be registered (shaders find it by its words; until then they get the fallback).
@@ -11232,6 +11943,17 @@ struct DeviceState {
                 }
             }
         });
+        if (tsharp_index_words && changes && !changes->empty()) {
+            std::vector<leonida::SlotChange> tex_changes;
+            for (const auto& c : *changes)
+                if (c.kind == leonida::SlotChange::texture_gone || c.kind == leonida::SlotChange::texture_added ||
+                    c.kind == leonida::SlotChange::texture_room)
+                    tex_changes.push_back(c);
+            if (!tex_changes.empty()) {
+                heap.records.touched(tex_changes.data(), tex_changes.size(), slot_change_scratch);
+                for (const std::uint32_t slot : slot_change_scratch) fix_gpu_tsharp_slot(heap, slot, queued);
+            }
+        }
         heap_gpu->queue(heap.gpu, queued.begin(), queued.end());
         heap.gpu_queued += queued.size();
         if (!tsharp_jobs.empty()) {
@@ -11291,7 +12013,7 @@ struct DeviceState {
         leonida::gfx10::Buffer desc{};
         const bool copy_geometry = leonida::gfx10::decode(words, desc) &&
                                    (span <= kTitleWindowMax || (desc.format && leonida::gfx10::encode(desc) == words));
-        return vsharp_address(base, span, leonida::TitleVaAliases::table_view, false, copy_geometry);
+        return vsharp_address(base, span, leonida::TitleVaAliases::table_view, !geometry.cap(), copy_geometry);
     }
 
     // vsharp_address's backed(): [offset, offset + bytes) of the shader VAs is a live allocation or geometry copy.
@@ -11475,6 +12197,7 @@ struct DeviceState {
         header->table = table - arena.address;
         std::atomic_thread_fence(std::memory_order_release);
         header->magic = ag::magic();  // last: a shader that sees it sees the rest
+        arena_mark_dirty(ag::kGuardHeader, ag::kGuardEnd - ag::kGuardHeader);
         std::fprintf(stderr, "[rt] d3d12: address guard on (LEONIDA_ADDRESS_GUARD): %llu KiB page table, header at "
                              "heap_base + 0x%llx; shaders translated with --address-guard read 0 from memory nothing "
                              "backs and drop their stores there\n",
@@ -11567,10 +12290,14 @@ struct DeviceState {
                              guard.overflow_logged, guard.table->blocks_used());
             }
         }
+        const auto now = std::chrono::steady_clock::now();
+        if (arena.staged) {
+            if (now - guard.logged < std::chrono::seconds(1)) return;
+            sync_arena_to_host(ag::kGuardHeader, sizeof(ag::AddressGuardHeader));
+        }
         auto* header = reinterpret_cast<ag::AddressGuardHeader*>(arena_host(ag::kGuardHeader, sizeof(ag::AddressGuardHeader)));
         if (!header) return;
         const std::uint32_t refused = std::atomic_ref(header->refused).load(std::memory_order_relaxed);
-        const auto now = std::chrono::steady_clock::now();
         if (refused != guard.refused_logged && now - guard.logged >= std::chrono::seconds(1)) {
             guard.logged = now;
             std::fprintf(stderr, "[rt] d3d12: address guard: %u access(es) refused so far (+%u), the last at heap "
@@ -11581,6 +12308,8 @@ struct DeviceState {
                          static_cast<unsigned long long>(guard.updates),
                          static_cast<unsigned long long>(guard.words_written));
             guard.refused_logged = refused;
+        } else if (arena.staged) {
+            guard.logged = now;
         }
     }
 
@@ -14283,8 +15012,18 @@ struct ProbeApiWrite {
     UINT count;
     const char* what;
     ~ProbeApiWrite() {
+        state.arena_mark_dirty_ptr(reinterpret_cast<const void*>(ptr), std::size_t(count) * kDescriptorSize);
         state.probe_api(ptr, count, what);
         state.probe_view(what, ptr, count);
+    }
+};
+
+struct ArenaDirtySlot {
+    DeviceState& state;
+    SIZE_T ptr;
+    UINT count = 1;
+    ~ArenaDirtySlot() {
+        state.arena_mark_dirty_ptr(reinterpret_cast<const void*>(ptr), std::size_t(count) * kDescriptorSize);
     }
 };
 
@@ -14348,6 +15087,7 @@ public:
             in_arena_ = true;
             cpu_ = device.arena_host(arena_offset_, bytes + guard_);
             std::memset(cpu_, 0, std::size_t(bytes + guard_));
+            device.arena_mark_dirty(arena_offset_, bytes + guard_);
             if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                 std::lock_guard lock(device.visible_heap_mutex);
                 device.visible_heaps[arena_offset_] = {arena_offset_ + bytes, desc.Type};
@@ -14510,7 +15250,7 @@ public:
         device_.context->remove_resource(id());
         // Before the memory goes to the deferred queue: no submission copies into it after this.
         if (shadow_) device_.remove_shadow(shadow_);
-        if (shadow_ && !in_arena_) device_.remove_copy_target(shadow_);
+        if (shadow_ && !in_arena_ && !in_external_window_) device_.remove_copy_target(shadow_);
         if (host_import_) {
             // VK_EXT_external_memory_host needs the caller's pages to stay valid for the imported memory's whole
             // lifetime, and a title may free them right after releasing the resource. So the memory is not left to
@@ -14530,6 +15270,11 @@ public:
         if (in_arena_)
             device_.arena_release(arena_offset_, desc_.Width,
                                   shadow_ ? DeviceState::arena_window : DeviceState::arena_buffer);
+        if (in_external_window_) device_.external_windows_release_deferred(arena_offset_, desc_.Width);
+        if (heap_range_ && device_.arena.staged) {
+            for (std::uint32_t refs = arena_map_refs_.exchange(0, std::memory_order_relaxed); refs > 0; --refs)
+                device_.arena.staging.untrack_mapped(va_, desc_.Width);
+        }
         if (pooled_image_)
             device_.context->defer_destroy(leonida::DeferredDeletionQueue::Kind::pooled_title_image, pooled_image_.release());
         else if (image_ && !sparse_image_)
@@ -14646,6 +15391,7 @@ public:
                                                 arena_offset_, DeviceState::arena_buffer)) {
             in_arena_ = true;
             std::memset(device_.arena_host(arena_offset_, desc_.Width), 0, std::size_t(desc_.Width));
+            device_.arena_mark_dirty(arena_offset_, desc_.Width);
             va_ = arena_offset_;
             binding.va = va_;
             binding.buffer = device_.arena.buffer;
@@ -15049,6 +15795,36 @@ public:
             alias_title_va(arena_offset_);
             return S_OK;
         }
+        if (device_.arena_ready() && device_.external_windows.staged()) {
+            VkDeviceSize ext_offset = 0;
+            std::uint8_t* ext_mapped = nullptr;
+            VkBuffer ext_buffer = VK_NULL_HANDLE;
+            VkDeviceSize ext_buf_offset = 0;
+            VkDeviceAddress ext_bda = 0;
+            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::windows);
+            if (device_.external_windows_allocate(desc_.Width, ext_offset, ext_mapped, &ext_buffer, &ext_buf_offset,
+                                                  &ext_bda)) {
+                in_external_window_ = true;
+                arena_offset_ = ext_offset;
+                shadow_ = ext_mapped;
+                device_.add_shadow(pages, shadow_, std::size_t(desc_.Width));
+                mapped_ = address;
+                va_ = reinterpret_cast<std::uintptr_t>(address);
+                buffer_va_ = gpu_va_ = ext_bda;
+                device_.log_va("title-placed buffer (VRAM slab shadow)", va_, desc_.Width);
+                leonida::ResourceBinding binding{};
+                binding.buffer = ext_buffer;
+                binding.indirect_arguments = true;
+                binding.buffer_offset = ext_buf_offset;
+                binding.size = desc_.Width;
+                binding.host = shadow_;
+                binding.va = va_;
+                index_shader_backing(buffer_va_);
+                device_.context->add_resource(id(), binding);
+                alias_title_va(ext_offset);
+                return S_OK;
+            }
+        }
         log_once("a title-placed shadow buffer does not fit the GPU address arena (raise LEONIDA_ARENA_MB), so it "
                  "has its own memory; size in KiB:",
                  int(desc_.Width / 1024));
@@ -15200,6 +15976,7 @@ public:
         heap_range_ = std::move(heap_range);
         if (cpu_visible()) mapped_ = host;
         std::memset(host, 0, std::size_t(desc_.Width));  // a fresh place reads as zeroed
+        device_.arena_mark_dirty(va_, desc_.Width);
         leonida::ResourceBinding binding{};
         binding.size = desc_.Width;
         binding.buffer = device_.arena.buffer;
@@ -16075,6 +16852,17 @@ public:
         }
         if (!mapped_ || subresource != 0) return E_INVALIDARG;
         if (read && read->Begin < read->End && read->End > desc_.Width) return E_INVALIDARG;
+        if (device_.arena.staged && !host_import_ && !shadow_ && heap_range_) {
+            if (heap_.Type != D3D12_HEAP_TYPE_UPLOAD && (!read || read->End > read->Begin)) {
+                const VkDeviceSize begin = read ? static_cast<VkDeviceSize>(read->Begin) : 0;
+                const VkDeviceSize end = read ? static_cast<VkDeviceSize>(read->End) : desc_.Width;
+                if (end > begin) device_.sync_arena_to_host(va_ + begin, end - begin);
+            }
+            if (cpu_writable()) {
+                device_.arena.staging.track_mapped(va_, desc_.Width);
+                arena_map_refs_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         if (data) *data = mapped_;
         return S_OK;
     }
@@ -16126,6 +16914,17 @@ public:
     // A texture the title placed: Unmap ends its CPU writes (the title's lock passes the range it wrote), so its
     // image is filled again before the next submission (TitleTexture).
     void STDMETHODCALLTYPE Unmap(UINT sub, const D3D12_RANGE* written) override {
+        if (device_.arena.staged && !image_ && !host_import_ && !shadow_ && heap_range_ && mapped_ && sub == 0 &&
+            cpu_writable()) {
+            if (!written || written->End > written->Begin) {
+                const VkDeviceSize begin = written ? std::min<VkDeviceSize>(written->Begin, desc_.Width) : 0;
+                const VkDeviceSize end = written ? std::min<VkDeviceSize>(written->End, desc_.Width) : desc_.Width;
+                if (end > begin) device_.arena_mark_dirty(va_ + begin, end - begin);
+            }
+            std::uint32_t refs = arena_map_refs_.load(std::memory_order_relaxed);
+            while (refs > 0 && !arena_map_refs_.compare_exchange_weak(refs, refs - 1, std::memory_order_relaxed)) {}
+            if (refs > 0) device_.arena.staging.untrack_mapped(va_, desc_.Width);
+        }
         if (image_ && title_address_ && title_texture_ && (!written || written->End > written->Begin))
             device_.title_texture_unmapped(this, reinterpret_cast<std::uint64_t>(title_address_));
         if (!title_linear_) return;
@@ -16537,9 +17336,11 @@ private:
     D3D12_GPU_VIRTUAL_ADDRESS va_ = 0;  // a buffer's console VA, or a slot-133 texture's title address
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
+    bool in_external_window_ = false;
     // A placed buffer's heap range, held as a D3D12 placed resource holds its heap: the app may release the heap
     // first, and the range must not go to another allocation while this buffer lives.
     std::shared_ptr<const leonida::TileHeapAllocation> heap_range_;
+    std::atomic<std::uint32_t> arena_map_refs_{0};
 };
 
 // One immutable, zeroed BC image per exact view shape (zeroed on the host, or by the first shader submission). It has
@@ -16795,8 +17596,10 @@ bool DeviceState::materialize_table(std::uint64_t address, std::uint32_t slots) 
     const auto refreshed = std::min<std::uint64_t>(end-address, std::uint64_t(kViewScanLimit)*kDescriptorSize);
     std::uint8_t* const table = arena_host(address, end-address);  // a live heap's table: one allocation
     if (!table) return false;
-    if (end-address>refreshed)
+    if (end-address>refreshed) {
         leonida::title_va_aliases().pull_descriptors(table+refreshed,std::size_t(end-address-refreshed));
+        arena_mark_dirty(address + refreshed, end - address - refreshed);
+    }
     for (auto at=address; at<end; at+=kDescriptorSize) {
         leonida::DescriptorKey key{};
         std::memcpy(key.data(),table+(at-address),sizeof(key));
@@ -16808,6 +17611,7 @@ bool DeviceState::materialize_table(std::uint64_t address, std::uint32_t slots) 
         if (tsharp_index_words) {
             const std::uint32_t word = tsharp_index_word(key);
             std::memcpy(table + (at - address) + 4 * leonida::gfx10::kTsharpIndexDword, &word, sizeof(word));
+            arena_mark_dirty(at + 4 * leonida::gfx10::kTsharpIndexDword, sizeof(word));
         }
     }
     return true;
@@ -16841,6 +17645,7 @@ void DeviceState::write_tsharp_index_words(const std::vector<leonida::Descriptor
             if (!wanted.count(key)) continue;
             const std::uint32_t word = tsharp_index_word_locked(key);
             std::memcpy(base + at + 4 * g::kTsharpIndexDword, &word, sizeof(word));
+            arena_mark_dirty_ptr(base + at + 4 * g::kTsharpIndexDword, sizeof(word));
         }
 }
 
@@ -17886,12 +18691,13 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
-        if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
+        if (pipeline_.layout && owns_compute_layout_) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
-        if (graphics_.masked_layout) vk.vkDestroyPipelineLayout(dev, graphics_.masked_layout, nullptr);
-        if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
+        if (graphics_.masked_layout && owns_graphics_layouts_)
+            vk.vkDestroyPipelineLayout(dev, graphics_.masked_layout, nullptr);
+        if (graphics_.layout && owns_graphics_layouts_) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
         modules_.clear();
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
         --live_pipeline_state_count;
@@ -18944,29 +19750,20 @@ public:
         for (const Stage& stage : stages)
             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
                 graphics_.push_stages |= stage.bit;
-        const VkPushConstantRange push{graphics_.push_stages, 0, sizeof(leonida::ShaderUserData)};
-        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        layout_info.pushConstantRangeCount = 1;
-        layout_info.pPushConstantRanges = &push;
-        VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
-        if (uses_bindless) {
-            set0_layout = device_.bindless->layout();
-            layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
-            graphics_.bindless_set = device_.bindless->set();
-        }
-        if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &graphics_.layout) != VK_SUCCESS) return E_FAIL;
+        if (uses_bindless) graphics_.bindless_set = device_.bindless->set();
+        graphics_.layout = device_.shared_pipeline_layout(graphics_.push_stages, sizeof(leonida::ShaderUserData),
+                                                          uses_bindless);
+        if (!graphics_.layout) return E_FAIL;
+        owns_graphics_layouts_ = false;
         // Separate 148-byte push-constant layout for on-demand OMSetSampleMaskX masked twin variants.
         // Depth-only PSOs (!has_fragment_), PostDepthCoverage shaders, and devices with maxPushConstantsSize < 148
         // keep masked_layout null.
         const std::uint32_t push_limit = device_.info.max_push_constants_size;
         if (has_fragment_ && !fragment_post_depth &&
             (push_limit == 0 || push_limit >= leonida::kPixelMaskPushBytes)) {
-            const VkPushConstantRange masked_push{graphics_.push_stages, 0, leonida::kPixelMaskPushBytes};
-            VkPipelineLayoutCreateInfo masked_layout_info = layout_info;
-            masked_layout_info.pPushConstantRanges = &masked_push;
-            if (vk.vkCreatePipelineLayout(dev, &masked_layout_info, nullptr, &graphics_.masked_layout) != VK_SUCCESS)
-                return E_FAIL;
+            graphics_.masked_layout =
+                device_.shared_pipeline_layout(graphics_.push_stages, leonida::kPixelMaskPushBytes, uses_bindless);
+            if (!graphics_.masked_layout) return E_FAIL;
         }
 
         // Kept for variants: a draw that leaves a slot unbound needs this pipeline with that format undefined.
@@ -19033,6 +19830,7 @@ public:
             if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
             std::memcpy(device_.arena_host(offset, code_stage->fssm.size()), code_stage->fssm.data(),
                         code_stage->fssm.size());
+            device_.arena_mark_dirty(offset, code_stage->fssm.size());
             code_bytes_ = code_stage->fssm.size();
             code_base_ = offset;
             graphics_.code_base = offset;
@@ -19135,20 +19933,23 @@ public:
         // SHADER-309: a module over the device's maxComputeSharedMemorySize is invalid usage that spirv-val accepts
         // and RADV dies on (#1721); some drivers report 32768. Refuse it here instead of creating the pipeline.
         if (entry->lds_bytes) {
-            const auto& dinfo = device_.info;
-            if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
-                    dinfo.get_instance_proc ? dinfo.get_instance_proc(dinfo.instance, "vkGetPhysicalDeviceProperties")
-                                            : nullptr)) {
-                VkPhysicalDeviceProperties props{};
-                get_props(dinfo.physical, &props);
-                if (entry->lds_bytes > props.limits.maxComputeSharedMemorySize) {
-                    std::fprintf(stderr,
-                                 "[rt] d3d12: %s declares %u bytes of workgroup memory, over the device's "
-                                 "maxComputeSharedMemorySize %u\n",
-                                 entry->name.c_str(), unsigned(entry->lds_bytes),
-                                 unsigned(props.limits.maxComputeSharedMemorySize));
-                    return stream_unsupported("compute shader exceeds shared memory limit");
+            std::uint32_t max_shared = device_.max_compute_shared_memory_size;
+            if (!max_shared) {
+                const auto& dinfo = device_.info;
+                if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                        dinfo.get_instance_proc ? dinfo.get_instance_proc(dinfo.instance, "vkGetPhysicalDeviceProperties")
+                                                : nullptr)) {
+                    VkPhysicalDeviceProperties props{};
+                    get_props(dinfo.physical, &props);
+                    max_shared = props.limits.maxComputeSharedMemorySize;
                 }
+            }
+            if (max_shared && entry->lds_bytes > max_shared) {
+                std::fprintf(stderr,
+                             "[rt] d3d12: %s declares %u bytes of workgroup memory, over the device's "
+                             "maxComputeSharedMemorySize %u\n",
+                             entry->name.c_str(), unsigned(entry->lds_bytes), unsigned(max_shared));
+                return stream_unsupported("compute shader exceeds shared memory limit");
             }
         }
         const std::size_t spirv_bytes = library->spirv_bytes(*entry);
@@ -19156,18 +19957,12 @@ public:
             std::fprintf(stderr, "[rt] d3d12: %s.spv is missing\n", entry->name.c_str());
             return E_FAIL;
         }
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
-        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        layout_info.pushConstantRangeCount = 1;
-        layout_info.pPushConstantRanges = &push;
-        VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
-        if (entry->binding_count) {
-            set0_layout = device_.bindless->layout();
-            layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
-            pipeline_.bindless_set = device_.bindless->set();
-        }
-        if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
+        const bool with_bindless = entry->binding_count != 0;
+        if (with_bindless) pipeline_.bindless_set = device_.bindless->set();
+        pipeline_.layout = device_.shared_pipeline_layout(VK_SHADER_STAGE_COMPUTE_BIT,
+                                                          sizeof(leonida::ShaderUserData), with_bindless);
+        if (!pipeline_.layout) return E_FAIL;
+        owns_compute_layout_ = false;
         compute_entry_ = entry;
         stage_bytes_ = spirv_bytes;
         pipeline_.estimate = leonida::large_module_estimate(spirv_bytes);
@@ -19219,6 +20014,7 @@ public:
             const auto& code = program.bytes;
             if (!device_.arena_allocate(code.size(), 256, code_base_, DeviceState::arena_shader)) return E_OUTOFMEMORY;
             std::memcpy(device_.arena_host(code_base_, code.size()), code.data(), code.size());
+            device_.arena_mark_dirty(code_base_, code.size());
             code_bytes_ = code.size();
             pipeline_.code_base = code_base_;
         }
@@ -19936,6 +20732,8 @@ private:
     DeviceState& device_;
     leonida::ComputePipeline pipeline_;
     leonida::GraphicsPipeline graphics_;
+    bool owns_compute_layout_ = true;
+    bool owns_graphics_layouts_ = true;
     Recipe recipe_;
     const leonida::ShaderEntry* compute_entry_ = nullptr;  // compute: the translated shader build_compute reads
     bool compute_failed_ = false;                          // compute: could not be built; not retried
@@ -21879,6 +22677,7 @@ public:
                     state_.info.max_push_constants_size = props.limits.maxPushConstantsSize;
                     state_.info.push_constants_need_fallback = (state_.info.max_push_constants_size < 144);
                 }
+                state_.max_compute_shared_memory_size = props.limits.maxComputeSharedMemorySize;
                 // The counts D3D12 offers with no outputs are the target-independent-rasterization ones: 1, 4, 8
                 // and 16 (ForcedSampleCount is 0, 1, 4, 8 or 16; DirectX-Specs VulkanOn12.md "Sample-frequency MSAA
                 // with no render targets bound": a driver reports at least 0b11101). 2x is not one of them, though
@@ -22658,6 +23457,10 @@ public:
             }
         }
         state_.create_page_mirror(sparse_aliasing && info.features.sparseResidencyBuffer);
+        // Eagerly seed the shared Vulkan pipeline cache while device setup is still single-threaded so the
+        // 800+ MiB vkCreatePipelineCache load never races with concurrent slot 57/67 pipeline creation under Wine.
+        if (state_.context && state_.context->loaded() && !compile_helper::build_host)
+            state_.pipeline_cache();
     }
 
     // Set 0 of every translated shader that declares bindings: images, samplers and the descriptor hash table
@@ -23060,10 +23863,15 @@ public:
                 return false;
             }
         }
+        // RT-ARENA-DEVICE-LOCAL-STAGED: LEONIDA_DEVICE_LOCAL_ARENA=auto|1|0.
+        char stage_env[16] = {};
+        const DWORD stage_env_len = GetEnvironmentVariableA("LEONIDA_DEVICE_LOCAL_ARENA", stage_env, sizeof(stage_env));
+        const char* stage_arg = (stage_env_len > 0 && stage_env_len < sizeof(stage_env)) ? stage_env : nullptr;
+        const leonida::ArenaStagingMode stage_mode = leonida::parse_arena_staging_mode(stage_arg);
         // With Resizable BAR, keep the arena where its buffer may still use DEVICE_LOCAL | HOST_VISIBLE memory
         // A large buffer can exclude that type, or require more bytes than its heap can hold. (A sparse arena's memory
-        // comes in blocks, which any heap holds.)
-        if (!sparse && leonida::resizable_bar(state_.memory)) {
+        // comes in blocks, which any heap holds.) Skip shrinking when LEONIDA_DEVICE_LOCAL_ARENA=1 forces staging.
+        if (!sparse && stage_mode != leonida::ArenaStagingMode::force && leonida::resizable_bar(state_.memory)) {
             const VkDeviceSize asked = info.size;
             const VkDeviceSize fitted = leonida::device_local_arena_bytes(asked, [&](VkDeviceSize bytes) {
                 if (bytes == asked) return leonida::device_local_arena_fits(state_.memory, requirements);
@@ -23182,30 +23990,98 @@ public:
                 return false;
             }
         } else {
-            {
-                leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::arena);
-                arena.memory = state_.allocate(requirements, leonida::kArenaRequiredMemory,
-                                               leonida::kArenaPreferredMemory, nullptr, true, &arena.memory_type);
-            }
             void* mapped = nullptr;
-            if (!arena.memory ||
-                vk.vkBindBufferMemory(state_.info.device, arena.buffer, arena.memory, 0) != VK_SUCCESS ||
-                vk.vkMapMemory(state_.info.device, arena.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
-                // Without an arena every buffer keeps its own memory; a leftover handle would make them addressable
-                // with heap base 0, so their VAs would be raw device addresses above 4 GiB.
-                vk.vkDestroyBuffer(state_.info.device, arena.buffer, nullptr);
-                if (arena.memory) vk.vkFreeMemory(state_.info.device, arena.memory, nullptr);
-                arena.buffer = VK_NULL_HANDLE;
-                arena.memory = VK_NULL_HANDLE;
-                return false;
+            if (stage_mode != leonida::ArenaStagingMode::off) {
+                VkBufferCreateInfo stage_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                stage_info.size = info.size;
+                stage_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                state_.share(stage_info);
+                VkBuffer candidate_staging = VK_NULL_HANDLE;
+                if (vk.vkCreateBuffer(state_.info.device, &stage_info, nullptr, &candidate_staging) == VK_SUCCESS) {
+                    VkMemoryRequirements stage_reqs{};
+                    vk.vkGetBufferMemoryRequirements(state_.info.device, candidate_staging, &stage_reqs);
+                    const leonida::ArenaStagingDecision decision =
+                        leonida::decide_arena_staging(stage_arg, state_.memory, requirements, stage_reqs);
+                    if (decision.use_staged) {
+                        VkMemoryRequirements dev_reqs = requirements;
+                        dev_reqs.memoryTypeBits = 1u << decision.device_memory_type;
+                        VkMemoryRequirements host_reqs = stage_reqs;
+                        host_reqs.memoryTypeBits = 1u << decision.host_memory_type;
+                        {
+                            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::arena);
+                            arena.memory = state_.allocate(dev_reqs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, nullptr,
+                                                           true, &arena.memory_type);
+                        }
+                        {
+                            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::upload);
+                            arena.staging_memory =
+                                arena.memory
+                                    ? state_.allocate(host_reqs, leonida::kArenaRequiredMemory, 0, nullptr, false,
+                                                      &arena.staging_memory_type)
+                                    : VK_NULL_HANDLE;
+                        }
+                        if (arena.memory && arena.staging_memory &&
+                            vk.vkBindBufferMemory(state_.info.device, candidate_staging, arena.staging_memory, 0) ==
+                                VK_SUCCESS &&
+                            vk.vkMapMemory(state_.info.device, arena.staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                                VK_SUCCESS &&
+                            vk.vkBindBufferMemory(state_.info.device, arena.buffer, arena.memory, 0) == VK_SUCCESS) {
+                            arena.staging_buffer = candidate_staging;
+                            candidate_staging = VK_NULL_HANDLE;
+                            arena.staged = true;
+                            arena.staging.init(info.size);
+                        } else {
+                            if (mapped && arena.staging_memory)
+                                vk.vkUnmapMemory(state_.info.device, arena.staging_memory);
+                            if (arena.staging_memory)
+                                vk.vkFreeMemory(state_.info.device, arena.staging_memory, nullptr);
+                            if (arena.memory) vk.vkFreeMemory(state_.info.device, arena.memory, nullptr);
+                            arena.staging_memory = VK_NULL_HANDLE;
+                            arena.memory = VK_NULL_HANDLE;
+                            mapped = nullptr;
+                        }
+                    }
+                    if (candidate_staging) vk.vkDestroyBuffer(state_.info.device, candidate_staging, nullptr);
+                }
+            }
+            if (!arena.staged) {
+                {
+                    leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::arena);
+                    arena.memory = state_.allocate(requirements, leonida::kArenaRequiredMemory,
+                                                   leonida::kArenaPreferredMemory, nullptr, true, &arena.memory_type);
+                }
+                if (!arena.memory ||
+                    vk.vkBindBufferMemory(state_.info.device, arena.buffer, arena.memory, 0) != VK_SUCCESS ||
+                    vk.vkMapMemory(state_.info.device, arena.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+                    // Without an arena every buffer keeps its own memory; a leftover handle would make them addressable
+                    // with heap base 0, so their VAs would be raw device addresses above 4 GiB.
+                    vk.vkDestroyBuffer(state_.info.device, arena.buffer, nullptr);
+                    if (arena.memory) vk.vkFreeMemory(state_.info.device, arena.memory, nullptr);
+                    arena.buffer = VK_NULL_HANDLE;
+                    arena.memory = VK_NULL_HANDLE;
+                    return false;
+                }
             }
             arena.memory_type_known = true;
-            arena.backing.init_fixed(info.size, arena.memory, static_cast<std::uint8_t*>(mapped));
+            arena.mapped = static_cast<std::uint8_t*>(mapped);
+            arena.backing.init_fixed(info.size, arena.staged ? arena.staging_memory : arena.memory, arena.mapped);
         }
-        std::fprintf(stderr, "[rt] d3d12: GPU address arena: %llu MiB of address range (LEONIDA_ARENA_MB %s), %s\n",
-                     static_cast<unsigned long long>(info.size >> 20), set ? text : "unset",
-                     sparse ? "sparse: memory bound in 2 MiB blocks as allocations need it"
-                            : "one allocation behind all of it");
+        if (arena.staged) {
+            std::fprintf(stderr,
+                         "[rt] d3d12: GPU address arena: %llu MiB in DEVICE_LOCAL VRAM (type %u, heap %u) with "
+                         "HOST_VISIBLE staging mirror (type %u, heap %u) (LEONIDA_ARENA_MB %s, "
+                         "LEONIDA_DEVICE_LOCAL_ARENA %s)\n",
+                         static_cast<unsigned long long>(info.size >> 20), unsigned(arena.memory_type),
+                         unsigned(state_.memory.memoryTypes[arena.memory_type].heapIndex),
+                         unsigned(arena.staging_memory_type),
+                         unsigned(state_.memory.memoryTypes[arena.staging_memory_type].heapIndex),
+                         set ? text : "unset", stage_arg ? stage_arg : "auto");
+        } else {
+            std::fprintf(stderr, "[rt] d3d12: GPU address arena: %llu MiB of address range (LEONIDA_ARENA_MB %s), %s\n",
+                         static_cast<unsigned long long>(info.size >> 20), set ? text : "unset",
+                         sparse ? "sparse: memory bound in 2 MiB blocks as allocations need it"
+                                : "one allocation behind all of it");
+        }
         // LEONIDA_ARENA_NULL_MB=<n> (for compute-on boots): the first n MiB of the arena, at heap_base + 0, are zeroed
         // and never handed out, and the zero page and the quad indices move above them. A translated shader whose
         // address arithmetic starts from a null base (a scalar or flat load the translator does not bounds-check)
@@ -23247,6 +24123,37 @@ public:
                 std::transform(leonida::quad_triangle_indices.begin(), leonida::quad_triangle_indices.end(), indices + i,
                                [base](std::uint32_t index) { return base + index; });
             }
+        }
+        state_.arena_mark_dirty(0, null_bytes + kArenaReserved);
+        if (arena.staged) {
+            state_.external_windows.set_staged(true);
+            state_.context->set_arena_upload(
+                [st = &state_](VkCommandBuffer cmd) -> bool {
+                    if (!st->arena.staged) return false;
+                    auto& vk = st->context->vk;
+                    bool any = false;
+                    if (st->arena.staging.drain(st->arena.last_upload)) {
+                        vk.vkCmdCopyBuffer(cmd, st->arena.staging_buffer, st->arena.buffer,
+                                           static_cast<std::uint32_t>(st->arena.last_upload.size()),
+                                           st->arena.last_upload.data());
+                        any = true;
+                    }
+                    if (st->external_windows.record_uploads(cmd, vk)) any = true;
+                    if (!any) return false;
+                    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                            1, &barrier, 0, nullptr, 0, nullptr);
+                    return true;
+                },
+                [st = &state_](bool submitted) {
+                    if (!st->arena.last_upload.empty()) {
+                        if (!submitted) st->arena.staging.requeue(st->arena.last_upload);
+                        st->arena.last_upload.clear();
+                    }
+                    st->external_windows.commit_uploads(submitted);
+                });
         }
         if (null_bytes)
             std::fprintf(stderr, "[rt] d3d12: arena null region: the first %llu MiB at heap_base are zeroed and never "
@@ -23329,6 +24236,7 @@ public:
                         return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at),
                                                  host + (at - va), SIZE_T(n), &copied) && copied == n;
                     })) return false;
+            st->arena_mark_dirty(lease->offset, bytes);
             result={va,bytes,st->arena.buffer,lease->offset,std::move(lease)};
             return true;
         });
@@ -23414,6 +24322,7 @@ public:
         }
         if (state_.context) {
             if (state_.gpu_resolver) state_.gpu_resolver->halt();  // it calls into the geometry copies
+            state_.context->set_arena_upload(nullptr, nullptr);
             ShadowPages::gpu_copy = nullptr;
             state_.geometry.release(state_);
             state_.external_windows.release(state_);
@@ -23422,6 +24331,13 @@ public:
         }
         state_.staging_queue.reset();  // they use the context
         state_.staging_copy_queue.reset();
+        if (state_.context) {
+            std::lock_guard lock(state_.shared_layout_mutex);
+            for (const auto& [key, layout] : state_.shared_pipeline_layouts)
+                if (layout && state_.context->vk.vkDestroyPipelineLayout)
+                    state_.context->vk.vkDestroyPipelineLayout(state_.info.device, layout, nullptr);
+            state_.shared_pipeline_layouts.clear();
+        }
         if (state_.context && state_.bindless) {
             // Every texture is gone by now (each held this device), and its views with it; samplers remain.
             std::lock_guard lock(state_.descriptor_mutex);
@@ -23433,9 +24349,13 @@ public:
         state_.report_arena();
         state_.destroy_address_guard();
         if (state_.context) state_.destroy_page_mirror();
+        state_.destroy_rebar_readback();
         if (state_.context && state_.arena.buffer) {
+            state_.context->set_arena_upload(nullptr, nullptr);
             leonida::fsdraw::forget_arena(&state_);
             auto& vk = state_.context->vk;
+            if (state_.arena.staging_buffer) vk.vkDestroyBuffer(state_.info.device, state_.arena.staging_buffer, nullptr);
+            if (state_.arena.staging_memory) vk.vkFreeMemory(state_.info.device, state_.arena.staging_memory, nullptr);
             vk.vkDestroyBuffer(state_.info.device, state_.arena.buffer, nullptr);
             {
                 std::lock_guard lock(state_.arena.mutex);
@@ -23605,6 +24525,7 @@ public:
             SIZE_T ptr;
             bool unordered;
             ~PlacedWrite() {
+                state.arena_mark_dirty_ptr(reinterpret_cast<const void*>(ptr), kDescriptorSize);
                 if (rt::compute_probe::enabled()) state.probe_api(ptr, 1, unordered ? "slot71" : "slot70");
             }
         } probe{state_, destination.ptr, unordered};
@@ -23625,6 +24546,7 @@ public:
     // slot a null view (zeros); every reason is counted and logged once per format and layout.
     bool write_placed_texture_view(const std::uint32_t* resource_words, const std::uint32_t* view_words,
                                    std::uint64_t address, D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+        ArenaDirtySlot dirty_slot{state_, destination.ptr};
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
         rt::xg_xs::ResourceDesc d{};
         std::memcpy(&d, resource_words, sizeof(d));
@@ -23659,6 +24581,7 @@ public:
     // Slot 71 names GPU-writable memory. Its contents belong to the existing image.
     bool write_placed_texture_uav(const std::uint32_t* words, const std::uint32_t* view, std::uint64_t address,
                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+        ArenaDirtySlot dirty_slot{state_, dest.ptr};
         static const bool enabled = [] {
             const char* v = std::getenv("LEONIDA_PLACED_TEXTURE_UAV");
             return !v || std::strcmp(v, "0");
@@ -27407,9 +28330,11 @@ public:
                 ++s;
                 s_at = 0;
             } else {
-                std::memmove(reinterpret_cast<std::uint8_t*>(destinations[d].ptr) + std::size_t(d_at) * step,
+                auto* dst = reinterpret_cast<std::uint8_t*>(destinations[d].ptr) + std::size_t(d_at) * step;
+                std::memmove(dst,
                              reinterpret_cast<const std::uint8_t*>(sources[s].ptr) + std::size_t(s_at++) * step,
                              step);
+                state_.arena_mark_dirty_ptr(dst, step);
                 state_.probe_api(destinations[d].ptr + SIZE_T(d_at++) * step, 1);  // LOCAL DIAGNOSTIC
             }
         }
@@ -27422,6 +28347,7 @@ public:
         const UINT step = descriptor_increment(type);
         std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr),
                      std::size_t(count) * step);
+        state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), std::size_t(count) * step);
         state_.probe_api(destination.ptr, count);  // LOCAL DIAGNOSTIC
         state_.probe_view("CopyDescriptorsSimple", destination.ptr, count);
     }
@@ -27931,9 +28857,13 @@ public:
         d3d12_trace::record("ID3D12Device::CreateSampler");
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kSamplerDescriptorSize);
-        if (!desc) return;
+        if (!desc) {
+            state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), kSamplerDescriptorSize);
+            return;
+        }
         const leonida::gfx10::SamplerWords words = leonida::gfx10::encode(sampler_descriptor(*desc, &state_));
         std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
+        state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), kSamplerDescriptorSize);
         state_.bind_sampler(words);
     }
 
@@ -27952,6 +28882,7 @@ public:
         const leonida::gfx10::SamplerWords words = sampler2_words(*desc);
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kSamplerDescriptorSize);
         std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
+        state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), kSamplerDescriptorSize);
         state_.bind_sampler(words);
     }
 
@@ -29960,6 +30891,7 @@ private:
                 !g::multisampled(image.type)) {
                 state_.remember_sample(words,{const_cast<Resource*>(&resource),image,view_format,channels_format});
                 std::memcpy(reinterpret_cast<void*>(destination.ptr),words.data(),sizeof(words));
+                state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), sizeof(words));
                 return;
             }
             const auto bound = const_cast<Resource&>(resource).bound_image();
@@ -29983,6 +30915,7 @@ private:
         }
         // The CPU UAV used by ClearUnorderedAccessView is independent of set 0.
         std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
+        state_.arena_mark_dirty_ptr(reinterpret_cast<const void*>(destination.ptr), sizeof(words));
         resource.note_shader_view(leonida::effective_min_mip(image.first_mip, g::image_min_lod(words)));
     }
 
@@ -31143,9 +32076,10 @@ bool read_arena(ID3D12Device* device, std::uint64_t va, void* out, std::size_t b
     if (!device || !out) return false;
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     if (!real) real = device;
-    const Device* d = Device::from<Device>(real);
+    Device* d = Device::from<Device>(real);
     // Any arena address (a diagnostic's): read under the backing's shared lock, refused where no memory is.
     if (!d || !d->state().arena_ready()) return false;
+    if (d->state().arena.staged && bytes) d->state().sync_arena_to_host(va, bytes);
     return d->state().arena.backing.with_host(va, bytes, [&](const std::uint8_t* host) { std::memcpy(out, host, bytes); });
 }
 

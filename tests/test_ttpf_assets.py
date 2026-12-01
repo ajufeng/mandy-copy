@@ -389,6 +389,43 @@ class PublishWriter(unittest.TestCase):
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.names(), ["manifest.json"])
 
+    def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        target = self.dir / "manifest.json"
+        target.write_bytes(b"previous")
+        os.chmod(target, 0o444)
+        self.addCleanup(lambda: os.chmod(target, 0o600) if target.exists() else None)
+
+        real_unlink = os.unlink
+
+        def windows_strict_unlink(p):
+            mode = os.stat(p).st_mode
+            if not (mode & 0o200):
+                raise PermissionError(13, f"Access is denied: {p}")
+            return real_unlink(p)
+
+        with mock.patch("os.replace", side_effect=OSError(13, "Permission denied")), \
+             mock.patch("os.unlink", side_effect=windows_strict_unlink):
+            with self.assertRaises(OSError):
+                ttpf_assets.publish(target, b"replacement")
+
+        self.assertEqual(self.names(), ["manifest.json"])
+
+    def test_publish_applies_published_mode_on_windows(self):
+        target = self.dir / "manifest_win.json"
+        chmod_calls = []
+        real_chmod = os.chmod
+
+        def track_chmod(p, mode, *args, **kwargs):
+            chmod_calls.append((str(p), mode))
+            real_chmod(p, mode, *args, **kwargs)
+
+        with mock.patch.object(ttpf_assets, "os", wraps=os) as mock_os, \
+             mock.patch.object(ttpf_assets, "published_mode", return_value=0o640), \
+             mock.patch("os.chmod", side_effect=track_chmod):
+            mock_os.name = "nt"
+            ttpf_assets.publish(target, b"data")
+        self.assertTrue(any(mode == 0o640 for _, mode in chmod_calls), chmod_calls)
+
 
 class CandidateRules(unittest.TestCase):
     def test_other_formats_are_never_candidates(self):

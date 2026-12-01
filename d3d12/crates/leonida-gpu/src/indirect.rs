@@ -40,6 +40,7 @@ use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
+pub(crate) mod amplify;
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
@@ -616,6 +617,7 @@ fn validate_layout(
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
 /// available.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -709,6 +711,7 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
@@ -918,6 +921,12 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// A wait for every earlier shader write (a UAV barrier on no resource): what a clamp pass begins
+/// with, recorded alone ahead of an execution the amplification stage launches ([`amplify`]).
+pub(crate) fn full_wait() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier()
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3617,7 +3626,7 @@ void main(uint3 g : SV_GroupID) {
             }
         }
         // a program that is not packed gets the record as it was
-        let (_src, src_ptr, src_gpu) = warp.shared_buffer(256);
+        let (_src, src_ptr, _src_gpu) = warp.shared_buffer(256);
         let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
         let dst = warp.default_uav(64 << 10);
         let (back, back_ptr, _) = warp.shared_buffer(256);
@@ -4130,7 +4139,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -4438,7 +4446,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

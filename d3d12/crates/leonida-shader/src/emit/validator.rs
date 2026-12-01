@@ -5,9 +5,10 @@
 //! The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's
 //! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
 
-use std::ffi::c_void;
-use std::path::PathBuf;
+use std::ffi::{OsString, c_void};
+use std::path::{Path, PathBuf};
 
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -116,21 +117,42 @@ pub struct Validator {
 // thread affinity); calls are serialised by `&mut self`.
 unsafe impl Send for Validator {}
 
+fn sdk_version_key(path: &Path) -> (u8, Vec<u64>) {
+    let parsed = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| {
+            name.to_str()?
+                .split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+        });
+    match parsed {
+        Some(parts) => (1, parts),
+        None => (0, Vec::new()),
+    }
+}
+
+fn default_path_from(env_override: Option<OsString>, kits: &Path) -> Option<PathBuf> {
+    if let Some(p) = env_override.filter(|v| !v.is_empty()) {
+        return Some(p.into());
+    }
+    std::fs::read_dir(kits)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(r"x64\dxil.dll"))
+        .filter(|p| p.exists())
+        .max_by(|a, b| sdk_version_key(a).cmp(&sdk_version_key(b)).then_with(|| a.cmp(b)))
+}
+
 impl Validator {
     /// Where `dxil.dll` is looked for.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("LEONIDA_DXIL") {
-            return Some(p.into());
-        }
-        let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|e| e.path().join(r"x64\dxil.dll"))
-            .filter(|p| p.exists())
-            .collect();
-        versions.sort();
-        versions.pop()
+        default_path_from(
+            std::env::var_os("LEONIDA_DXIL"),
+            Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin"),
+        )
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -145,14 +167,18 @@ impl Validator {
         unsafe {
             let module = LoadLibraryW(name.as_ptr());
             if module.is_null() {
-                return Err(format!("cannot load {}", String::from_utf16_lossy(&name)));
+                let display = String::from_utf16_lossy(&name[..name.len().saturating_sub(1)]);
+                return Err(format!("cannot load {display}"));
             }
-            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())
-                .ok_or("dxil.dll lacks DxcCreateInstance")?;
+            let Some(create) = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast()) else {
+                FreeLibrary(module);
+                return Err("dxil.dll lacks DxcCreateInstance".into());
+            };
             let create: CreateInstance = std::mem::transmute(create);
             let mut object = std::ptr::null_mut();
             let hr = create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object);
             if hr < 0 || object.is_null() {
+                FreeLibrary(module);
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
             Ok(Validator {
@@ -217,5 +243,76 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "leonida-validator-test-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn add_sdk(&self, version: &str) -> PathBuf {
+            let dll = self.0.join(version).join("x64").join("dxil.dll");
+            std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+            std::fs::write(&dll, []).unwrap();
+            dll
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sdk_version_sorting_prefers_numerically_newest() {
+        let kits = TempDir::new();
+        kits.add_sdk("10.0.9999.0");
+        kits.add_sdk("10.0.19041.0");
+        let newest = kits.add_sdk("10.0.26100.0");
+        assert_eq!(default_path_from(None, &kits.0), Some(newest));
+    }
+
+    #[test]
+    fn empty_leonida_dxil_falls_back_to_windows_kits() {
+        let kits = TempDir::new();
+        let newest = kits.add_sdk("10.0.26100.0");
+        assert_eq!(default_path_from(Some(OsString::new()), &kits.0), Some(newest));
+    }
+
+    #[test]
+    fn explicit_leonida_dxil_is_returned() {
+        let kits = TempDir::new();
+        kits.add_sdk("10.0.26100.0");
+        assert_eq!(
+            default_path_from(Some(OsString::from("custom/dxil.dll")), &kits.0),
+            Some(PathBuf::from("custom/dxil.dll"))
+        );
+    }
+
+    #[test]
+    fn load_missing_dll_error_has_no_trailing_nul() {
+        let err = match Validator::load(Some(Path::new("leonida_nonexistent_dxil_99999.dll"))) {
+            Ok(_) => panic!("expected missing DLL load to fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("leonida_nonexistent_dxil_99999.dll"), "{err:?}");
+        assert!(!err.contains('\0'), "unexpected trailing NUL in error: {err:?}");
     }
 }
