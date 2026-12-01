@@ -80,7 +80,7 @@
     Launch with the offline first-run UI profile instead of the generic runtime profile.
 
 .PARAMETER Python
-    Python 3.12+ used for tools/boot_trace.py. Default: python, else py -3.
+    Python 3.12+ used for tools/boot_trace.py. Default: python, else py -3, the first that starts and is 3.12+.
 
 .PARAMETER SummaryLines
     How many lines of the boot_trace.py report to print. Default 40; 0 prints none.
@@ -189,11 +189,30 @@ function Test-InsideFolder {
     return $p.StartsWith($f, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-Python {
+    # Get-Command also finds the Microsoft Store's python.exe alias in WindowsApps, which only says how to install
+    # Python and exits 9009, and the repository needs 3.12+ (README.md): take a candidate that starts and is 3.12+,
+    # within 15 s, so that one that hangs cannot hold the script after the game has stopped.
+    param([string[]]$Command)
+    $ErrorActionPreference = "Continue"
+    $exe = Get-Command $Command[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $exe) { return $false }
+    $arguments = @($Command | Select-Object -Skip 1) + @("-I", "-c", '"import sys; sys.exit(sys.version_info < (3, 12))"')
+    try { $p = Start-Process -FilePath $exe.Source -ArgumentList $arguments -WindowStyle Hidden -PassThru } catch { return $false }
+    $null = $p.Handle  # Windows PowerShell 5.1 reports no ExitCode unless the handle was opened while it ran
+    if (-not $p.WaitForExit(15000)) {
+        & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+        return $false
+    }
+    return ($p.ExitCode -eq 0)
+}
+
 function Resolve-Python {
     param([string]$Requested)
     if ($Requested) { return @($Requested) }
-    if (Get-Command python -ErrorAction SilentlyContinue) { return @("python") }
-    if (Get-Command py -ErrorAction SilentlyContinue) { return @("py", "-3") }
+    foreach ($candidate in @(@("python"), @("py", "-3"))) {
+        if (Test-Python $candidate) { return $candidate }
+    }
     return @()
 }
 
@@ -572,7 +591,7 @@ if ($py.Count) {
     & $py[0] @pyArgs 2>&1 | ForEach-Object { "$_" } | Out-File -FilePath $SummaryFile -Encoding utf8
     $ErrorActionPreference = "Stop"
 } else {
-    "no python found for tools/boot_trace.py" | Out-File -FilePath $SummaryFile -Encoding utf8
+    "no usable Python 3.12+ found for tools/boot_trace.py (checked 'python' and 'py -3'; specify -Python to use another interpreter)" | Out-File -FilePath $SummaryFile -Encoding utf8
 }
 
 $peekRx = [regex]'\[rt\] peek t=(\d+)s:(.*)$'
