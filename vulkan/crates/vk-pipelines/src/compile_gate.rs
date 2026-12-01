@@ -10,6 +10,7 @@
 //!   queue-owner threads (`enter_submit`).
 //! - **NEVER** acquired on the `QueueScheduler` actor thread.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,8 +25,8 @@ pub const PIPELINE_KIND_COUNT: usize = 2;
 pub const DEFAULT_MAX_CREATE_WAIT_MS: u64 = 15_000;
 /// Default rolling window for probe budget accounting (`10 s`).
 pub const DEFAULT_WINDOW_MS: u64 = 10_000;
-/// Default cumulative wait budget inside [`DEFAULT_WINDOW_MS`] before early probe (`2,500 ms`).
-pub const DEFAULT_WINDOW_BUDGET_MS: u64 = 2_500;
+/// Default cumulative wait budget inside [`DEFAULT_WINDOW_MS`] before early probe (`250 ms`).
+pub const DEFAULT_WINDOW_BUDGET_MS: u64 = 250;
 /// Default maximum wait behind creates of a kind confirmed to hold submissions (`60 s`).
 pub const DEFAULT_MAX_HOLDING_CREATE_MS: u64 = 60_000;
 /// Submission duration below which a concurrent probe counts as "quick" (`250 ms`).
@@ -39,7 +40,7 @@ pub const DEFAULT_PROBE_SPAN_MS: u64 = 1_000;
 /// Number of quick probes required across [`DEFAULT_PROBE_SPAN_MS`] to disarm a kind.
 pub const DEFAULT_QUICK_PROBES_REQUIRED: u32 = 2;
 
-const RECENT_WAITS_CAP: usize = 64;
+const RECENT_WAITS_MAX: usize = 4096;
 const RECENT_LEAVES_CAP: usize = 32;
 
 /// Pipeline class tracked independently by [`AdaptiveCompileGate`].
@@ -228,8 +229,7 @@ struct GateState {
     rearmed: [bool; PIPELINE_KIND_COUNT],
     quick_probes: [u32; PIPELINE_KIND_COUNT],
     first_quick_ms: [u64; PIPELINE_KIND_COUNT],
-    recent_waits: [WaitInterval; RECENT_WAITS_CAP],
-    recent_waits_count: usize,
+    recent_waits: VecDeque<WaitInterval>,
     recent_leaves: [RecentLeave; RECENT_LEAVES_CAP],
     recent_leaves_count: usize,
     stats: CompileGateStats,
@@ -248,8 +248,7 @@ impl GateState {
             rearmed: [false; PIPELINE_KIND_COUNT],
             quick_probes: [0; PIPELINE_KIND_COUNT],
             first_quick_ms: [0; PIPELINE_KIND_COUNT],
-            recent_waits: [WaitInterval::default(); RECENT_WAITS_CAP],
-            recent_waits_count: 0,
+            recent_waits: VecDeque::new(),
             recent_leaves: [RecentLeave::default(); RECENT_LEAVES_CAP],
             recent_leaves_count: 0,
             stats: CompileGateStats::default(),
@@ -323,16 +322,24 @@ impl GateState {
         if end_ms <= start_ms {
             return;
         }
-        let idx = self.recent_waits_count % RECENT_WAITS_CAP;
-        self.recent_waits[idx] = WaitInterval { start_ms, end_ms };
-        self.recent_waits_count = self.recent_waits_count.saturating_add(1);
+        let cutoff = end_ms.saturating_sub(self.config.window_ms);
+        while self
+            .recent_waits
+            .front()
+            .is_some_and(|w| w.end_ms <= cutoff)
+        {
+            self.recent_waits.pop_front();
+        }
+        if self.recent_waits.len() >= RECENT_WAITS_MAX {
+            self.recent_waits.pop_front();
+        }
+        self.recent_waits.push_back(WaitInterval { start_ms, end_ms });
     }
 
     fn recent_waits_ms(&self, now_ms: u64) -> u64 {
         let from = now_ms.saturating_sub(self.config.window_ms);
-        let count = self.recent_waits_count.min(RECENT_WAITS_CAP);
         let mut total = 0u64;
-        for w in &self.recent_waits[..count] {
+        for w in &self.recent_waits {
             let clamped_end = w.end_ms.min(now_ms);
             let clamped_start = w.start_ms.max(from);
             if clamped_end > clamped_start {

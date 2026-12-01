@@ -151,7 +151,7 @@ impl WriteValueEngine {
                 unsafe { raw.cmd_pipeline_barrier2(cmd, &pre_dep) };
 
                 let mut used_compute = false;
-                if let Some((buf, off, _bda, avail)) = resources.resolve_va(va)
+                if let Some((buf, off, _bda, avail)) = resources.resolve_va_bounded(va, byte_len)
                     && off.is_multiple_of(4)
                     && avail >= byte_len
                 {
@@ -282,7 +282,7 @@ impl WriteValueEngine {
                 }
                 // Deliver timestamp into the target VA buffer when requested (`!va.is_null()`).
                 if !va.is_null() {
-                    if let Some((buf, off, _, avail)) = resources.resolve_va(va)
+                    if let Some((buf, off, _, avail)) = resources.resolve_va_bounded(va, byte_len)
                         && avail >= byte_len
                     {
                         let (q_flags, stride, align) = match size {
@@ -346,7 +346,7 @@ impl WriteValueEngine {
                         && !resources.is_sparse_range_bound(va, byte_len)
                     {
                         // Unbound sparse page (or bound -> unbound page straddle): discard per §19.4.2.
-                    } else if let Some((_, _, _, avail)) = resources.resolve_va(va) {
+                    } else if let Some((_, _, _, avail)) = resources.resolve_va_bounded(va, byte_len) {
                         return Err(ReplayError::InvalidArgument(format!(
                             "WriteValue GpuTimestamp VA {va:?} has only {avail} bytes, need {byte_len}"
                         )));

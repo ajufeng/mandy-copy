@@ -29,7 +29,7 @@ use crate::pso::{
 };
 use crate::pso_build::{
     build_rasterization_ci, conservative_raster_ci, destroy_partial_pipelines,
-    open_vk_cache_with_presence, should_persist_vk_cache, validate_graphics_pso_desc,
+    open_vk_cache_with_bytes, should_persist_vk_cache, validate_graphics_pso_desc,
     validated_binding_divisors,
 };
 
@@ -709,8 +709,21 @@ pub fn link_gpl_libraries(
         &spec_digests,
         desc.state_digest(),
     );
-    let (owned_cache, loaded_from_disk) =
-        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
+    // GPL fast-link (`!link_time_optimization`) only links pre-compiled stage libraries without
+    // compiling shaders; skip per-PSO disk `.vkcache` load/save/fsync churn in that mode.
+    // GPL LTO (`link_time_optimization`) optimizes across stages and uses the per-PSO disk cache.
+    let lto_cache = if link_time_optimization {
+        Some(open_vk_cache_with_bytes(
+            Arc::clone(&device),
+            key,
+            cache_store,
+        )?)
+    } else {
+        None
+    };
+    let vk_cache_handle = lto_cache
+        .as_ref()
+        .map_or(vk::PipelineCache::null(), |(c, _)| c.raw());
 
     let mut lib_ci = vk::PipelineLibraryCreateInfoKHR::default().libraries(&handles);
     let mut pipeline_fb = vk::PipelineCreationFeedback::default();
@@ -729,12 +742,12 @@ pub fn link_gpl_libraries(
         .push_next(&mut lib_ci)
         .push_next(&mut fb_ci);
 
-    // SAFETY: Every library in `handles` is a valid GPL library on `device`, and `owned_cache`
-    // and `layout` remain alive for the duration of `create_graphics_pipelines`.
+    // SAFETY: Every library in `handles` is a valid GPL library on `device`, and `lto_cache`
+    // (when present) and `layout` remain alive for the duration of `create_graphics_pipelines`.
     let pipelines = unsafe {
         device
             .raw()
-            .create_graphics_pipelines(owned_cache.raw(), &[gp_ci], None)
+            .create_graphics_pipelines(vk_cache_handle, &[gp_ci], None)
             .map_err(|(partial, res)| {
                 destroy_partial_pipelines(&device, &partial);
                 PipelineError::vk("vkCreateGraphicsPipelines(GPL:Link)", res)
@@ -744,10 +757,10 @@ pub fn link_gpl_libraries(
     let fb_info = PipelineCreationFeedbackInfo::from_vk(pipeline_fb);
     telemetry.record_feedback(fb_info);
 
-    if let Some(store) = cache_store
-        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+    if let (Some(store), Some((owned_cache, loaded_bytes))) = (cache_store, lto_cache.as_ref())
+        && should_persist_vk_cache(store, key, loaded_bytes.is_some(), fb_info)
     {
-        let _ = store.persist_vk_cache(key, &owned_cache);
+        let _ = store.persist_vk_cache_if_changed(key, owned_cache, loaded_bytes.as_deref());
     }
 
     let mode = if link_time_optimization {

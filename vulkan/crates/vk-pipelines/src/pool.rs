@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -27,6 +27,60 @@ pub use crate::large_gate::{
 
 /// Explicit 8 MiB worker thread stack size preventing driver shader-compiler stack overflow.
 pub const WORKER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Active-presentation window (`500 ms`) following [`PipelineCompilerPool::note_frame_presented`]
+/// during which background [`CompilePriority::Prewarm`] concurrency is throttled to a single
+/// low-priority worker so UI/gameplay frame pacing stays smooth even on a cold cache.
+pub const ACTIVE_PRESENT_WINDOW_MS: u64 = 500;
+
+/// Best-effort OS thread priority demotion for background `Prewarm` workers so heavy shader
+/// translation and driver compilation never starve guest UI/gameplay/present threads.
+///
+/// - On Linux: switches the calling thread to `SCHED_BATCH` and `nice +10` (`PRIO_PROCESS = 0`).
+/// - On Windows: sets the calling thread to `THREAD_PRIORITY_BELOW_NORMAL` (`-1`).
+/// - Errors (e.g., restricted container/sandbox policies) are ignored safely.
+pub fn lower_current_thread_priority_for_prewarm() {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct SchedParam {
+            sched_priority: i32,
+        }
+        const SCHED_BATCH: i32 = 3;
+        const PRIO_PROCESS: i32 = 0;
+        const PREWARM_NICE: i32 = 10;
+
+        unsafe extern "C" {
+            fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+
+        let param = SchedParam { sched_priority: 0 };
+        // SAFETY: `pid == 0` targets the calling Linux thread; `param` is a valid `SchedParam`
+        // with `sched_priority == 0` as required by `SCHED_BATCH`. Failure is non-fatal.
+        unsafe {
+            let _ = sched_setscheduler(0, SCHED_BATCH, &raw const param);
+            let _ = setpriority(PRIO_PROCESS, 0, PREWARM_NICE);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+        }
+
+        // SAFETY: `GetCurrentThread` returns the standard pseudo-handle for the calling Win32
+        // thread, which is always valid to pass to `SetThreadPriority`. Failure is non-fatal.
+        unsafe {
+            let handle = GetCurrentThread();
+            let _ = SetThreadPriority(handle, THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
 
 /// Computes the default compiler worker count `clamp(cores / 2, 2, 8)`.
 pub fn default_worker_count() -> usize {
@@ -194,14 +248,46 @@ struct PoolShared<T, C: Clock> {
     /// `ticket.complete`, or worker thread `join()`.
     table: RwLock<FxHashMap<PipelineKey, CacheSlot<T>>>,
     queue: Mutex<PoolQueueState<T>>,
-    queue_cv: Condvar,
+    /// Condvar parked on by foreground-only normal-priority workers.
+    fg_cv: Condvar,
+    /// Condvar parked on by background-eligible (prewarm + foreground) workers.
+    bg_cv: Condvar,
     max_prewarm_workers: usize,
+    created_at: Instant,
+    /// `0` = no frame presented yet; otherwise `elapsed_ms_since_created_at + 1`.
+    last_present_ms: AtomicU64,
     compile_gate: Arc<AdaptiveCompileGate<C>>,
     large_gate: Arc<LargeModuleGate>,
     shutting_down: AtomicBool,
     completed_fg: AtomicU64,
     completed_prewarm: AtomicU64,
     panics_caught: AtomicU64,
+}
+
+impl<T, C: Clock> PoolShared<T, C> {
+    #[inline]
+    fn elapsed_stamp_ms(&self) -> u64 {
+        let elapsed = self.created_at.elapsed().as_millis();
+        u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1)
+    }
+
+    #[inline]
+    fn is_actively_presenting(&self) -> bool {
+        let last = self.last_present_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        self.elapsed_stamp_ms().saturating_sub(last) <= ACTIVE_PRESENT_WINDOW_MS
+    }
+
+    #[inline]
+    fn effective_max_prewarm_workers(&self) -> usize {
+        if self.is_actively_presenting() {
+            1
+        } else {
+            self.max_prewarm_workers
+        }
+    }
 }
 
 /// Off-scheduler worker pool compiling Vulkan pipelines asynchronously with priority lanes,
@@ -246,8 +332,11 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
                 trying_prewarm: FxHashSet::default(),
                 pending_promotions: FxHashSet::default(),
             }),
-            queue_cv: Condvar::new(),
+            fg_cv: Condvar::new(),
+            bg_cv: Condvar::new(),
             max_prewarm_workers,
+            created_at: Instant::now(),
+            last_present_ms: AtomicU64::new(0),
             compile_gate,
             large_gate,
             shutting_down: AtomicBool::new(false),
@@ -256,16 +345,28 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             panics_caught: AtomicU64::new(0),
         });
 
+        // Reserve `0..fg_only_workers` strictly for normal-priority `Foreground` compiles so
+        // unprivileged one-way OS `nice`/priority demotion on background-eligible workers never
+        // degrades foreground latency.
+        let fg_only_workers = if config.worker_count >= 2 {
+            config.worker_count.saturating_sub(max_prewarm_workers)
+        } else {
+            0
+        };
+
         let mut handles = Vec::with_capacity(config.worker_count);
         for idx in 0..config.worker_count {
             let shared_w = Arc::clone(&shared);
+            let allow_prewarm = idx >= fg_only_workers;
+            let lower_priority = config.worker_count >= 2 && allow_prewarm;
             let handle = thread::Builder::new()
                 .name(format!("vk-pso-worker-{idx}"))
                 .stack_size(config.stack_size_bytes)
-                .spawn(move || worker_loop(shared_w))
+                .spawn(move || worker_loop(shared_w, allow_prewarm, lower_priority))
                 .map_err(|err| {
                     shared.shutting_down.store(true, Ordering::Release);
-                    shared.queue_cv.notify_all();
+                    shared.fg_cv.notify_all();
+                    shared.bg_cv.notify_all();
                     PipelineError::InvalidDescriptor(format!(
                         "failed to spawn pipeline compiler worker {idx}: {err}"
                     ))
@@ -302,10 +403,35 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         q.prewarm_queue.len().saturating_add(q.active_prewarm)
     }
 
+    /// Records that a live frame was just presented, temporarily throttling background
+    /// [`CompilePriority::Prewarm`] concurrency to a single low-priority worker for
+    /// [`ACTIVE_PRESENT_WINDOW_MS`] so active UI/gameplay frame pacing stays smooth.
+    #[inline]
+    pub fn note_frame_presented(&self) {
+        self.shared
+            .last_present_ms
+            .store(self.shared.elapsed_stamp_ms(), Ordering::Release);
+    }
+
+    /// Returns `true` when [`Self::note_frame_presented`] was called within the last
+    /// [`ACTIVE_PRESENT_WINDOW_MS`].
+    #[inline]
+    pub fn is_actively_presenting(&self) -> bool {
+        self.shared.is_actively_presenting()
+    }
+
+    /// Returns the current concurrent `Prewarm` worker cap (`1` while actively presenting,
+    /// otherwise the pool's configured background prewarm lane width).
+    #[inline]
+    pub fn effective_max_prewarm_workers(&self) -> usize {
+        self.shared.effective_max_prewarm_workers()
+    }
+
     /// Wakes worker threads immediately (e.g. after a foreground `LargeModuleDemandGuard` drops).
     pub fn notify_workers(&self) {
         let _q = self.shared.queue.lock();
-        self.shared.queue_cv.notify_all();
+        self.shared.fg_cv.notify_all();
+        self.shared.bg_cv.notify_all();
     }
 
     /// Promotes a queued `Prewarm` job matching `key` directly onto the `Foreground` lane.
@@ -325,12 +451,14 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             let mut job = q.prewarm_queue.remove(pos).expect("position in bounds");
             job.priority = CompilePriority::Foreground;
             q.fg_queue.push_back(job);
-            self.shared.queue_cv.notify_all();
+            self.shared.fg_cv.notify_all();
+            self.shared.bg_cv.notify_all();
             return true;
         }
         if q.trying_prewarm.contains(key) {
             q.pending_promotions.insert(*key);
-            self.shared.queue_cv.notify_all();
+            self.shared.fg_cv.notify_all();
+            self.shared.bg_cv.notify_all();
             return true;
         }
         false
@@ -435,11 +563,12 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
         match priority {
             CompilePriority::Foreground => {
                 q.fg_queue.push_back(job);
-                self.shared.queue_cv.notify_all();
+                self.shared.fg_cv.notify_all();
+                self.shared.bg_cv.notify_all();
             }
             CompilePriority::Prewarm => {
                 q.prewarm_queue.push_back(job);
-                self.shared.queue_cv.notify_one();
+                self.shared.bg_cv.notify_one();
             }
         }
         drop(q);
@@ -493,7 +622,7 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             return None;
         }
         q.prewarm_queue.push_back(job);
-        self.shared.queue_cv.notify_one();
+        self.shared.bg_cv.notify_one();
         Some(ticket)
     }
 
@@ -531,7 +660,8 @@ impl<T: Clone + Send + Sync + 'static, C: Clock + 'static> PipelineCompilerPool<
             out.extend(q.fg_queue.drain(..));
             out.extend(q.prewarm_queue.drain(..));
             q.pending_promotions.clear();
-            self.shared.queue_cv.notify_all();
+            self.shared.fg_cv.notify_all();
+            self.shared.bg_cv.notify_all();
             out
         };
         for job in drained {
@@ -574,11 +704,18 @@ impl<T, C: Clock> Drop for ActivePrewarmGuard<'_, T, C> {
     fn drop(&mut self) {
         let mut q = self.shared.queue.lock();
         q.active_prewarm = q.active_prewarm.saturating_sub(1);
-        self.shared.queue_cv.notify_all();
+        self.shared.bg_cv.notify_all();
     }
 }
 
-fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(shared: Arc<PoolShared<T, C>>) {
+fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(
+    shared: Arc<PoolShared<T, C>>,
+    allow_prewarm: bool,
+    lower_priority: bool,
+) {
+    if lower_priority {
+        lower_current_thread_priority_for_prewarm();
+    }
     loop {
         let job = {
             let mut q = shared.queue.lock();
@@ -590,8 +727,9 @@ fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(shared: Arc<PoolShare
                 if let Some(job) = q.fg_queue.pop_front() {
                     break job;
                 }
-                if !q.prewarm_queue.is_empty() {
-                    if q.active_prewarm < shared.max_prewarm_workers
+                if allow_prewarm && !q.prewarm_queue.is_empty() {
+                    let prewarm_cap = shared.effective_max_prewarm_workers();
+                    if q.active_prewarm < prewarm_cap
                         && !shared.large_gate.has_foreground_demand()
                     {
                         // Avoid head-of-line blocking small prewarm shaders behind queued large
@@ -617,11 +755,15 @@ fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(shared: Arc<PoolShare
                     // prewarm slot saturation currently holds it back. Sleep boundedly so clearing
                     // `LargeModuleDemandGuard` always resumes prewarm while waking immediately on
                     // Foreground, job completion, or shutdown.
-                    let _ = shared.queue_cv.wait_for(&mut q, Duration::from_millis(10));
+                    let _ = shared.bg_cv.wait_for(&mut q, Duration::from_millis(10));
                     continue;
                 }
-                // Both queues empty: park with zero CPU cost until work or shutdown arrives.
-                shared.queue_cv.wait(&mut q);
+                // No runnable work for this worker class: park with zero CPU cost until signaled.
+                if allow_prewarm {
+                    shared.bg_cv.wait(&mut q);
+                } else {
+                    shared.fg_cv.wait(&mut q);
+                }
             }
         };
 
@@ -680,11 +822,12 @@ fn worker_loop<T: Clone + Send + Sync + 'static, C: Clock>(shared: Arc<PoolShare
                     let mut fg_job = job;
                     fg_job.priority = CompilePriority::Foreground;
                     q.fg_queue.push_front(fg_job);
-                    shared.queue_cv.notify_all();
+                    shared.fg_cv.notify_all();
+                    shared.bg_cv.notify_all();
                 } else {
                     q.prewarm_queue.push_back(job);
                     if q.fg_queue.is_empty() {
-                        let _ = shared.queue_cv.wait_for(&mut q, Duration::from_millis(10));
+                        let _ = shared.bg_cv.wait_for(&mut q, Duration::from_millis(10));
                     }
                 }
                 continue;

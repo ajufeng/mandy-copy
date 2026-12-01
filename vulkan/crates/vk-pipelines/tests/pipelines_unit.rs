@@ -2328,3 +2328,221 @@ fn offline_spirv_provider_enforces_stage_link_hash_on_memory_disk_and_fallback()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adaptive_compile_gate_short_waits_accumulate_and_disarm_within_default_budget() {
+    let clock = Arc::new(FakeClock::new(10_000));
+    let gate = Arc::new(AdaptiveCompileGate::with_clock(
+        CompileGateConfig::default(),
+        Arc::clone(&clock),
+    ));
+
+    // 1. Accumulate 62 short 4 ms prewarm waits (248 ms < 250 ms default budget, and strictly
+    //    deterministic: each create finishes before the budget trips). Then add one more 4 ms
+    //    wait that crosses the 250 ms budget while the compile is STILL active in driver,
+    //    proving >64-entry rolling window accounting works without dropping short waits.
+    for i in 0..62u32 {
+        let cg = gate.enter_compile(CompileCreateInfo::new(
+            PipelineKind::GraphicsOrMesh,
+            format!("short-prewarm-{i}"),
+            2048,
+        ));
+        let g_s = Arc::clone(&gate);
+        let t_sub = thread::spawn(move || {
+            let sg = g_s.enter_submit(true);
+            assert!(!sg.went_ahead(), "wait {i} must complete before 250 ms budget");
+            drop(sg);
+        });
+        while gate.waiting_submits() == 0 {
+            thread::yield_now();
+        }
+        clock.advance_ms(4);
+        drop(cg);
+        t_sub.join().expect("short submit join");
+        clock.advance_ms(20);
+    }
+
+    // 2. Wait #63 + #64 push total >64 entries and cross the 250 ms default probe budget while
+    //    `cg_probe1` remains in driver, recording Quick Probe #1 deterministically.
+    let cg_probe1 = gate.enter_compile(CompileCreateInfo::new(
+        PipelineKind::GraphicsOrMesh,
+        "probe-1",
+        2048,
+    ));
+    let g_p1 = Arc::clone(&gate);
+    let t_p1 = thread::spawn(move || {
+        let sg = g_p1.enter_submit(true);
+        assert!(sg.went_ahead(), "submit crossing 250 ms budget must probe");
+        g_p1.clock().advance_ms(2);
+        drop(sg);
+    });
+    while gate.waiting_submits() == 0 {
+        thread::yield_now();
+    }
+    clock.advance_ms(4);
+    gate.notify_clock_advanced();
+    t_p1.join().expect("probe 1 join");
+    drop(cg_probe1);
+
+    // 3. Advance past `probe_span_ms` (1,000 ms) while still inside the 10 s window so the second
+    //    quick concurrent probe disarms `GraphicsOrMesh` to `DriverDoesNotHold`.
+    clock.advance_ms(1_100);
+    let cg_final = gate.enter_compile(CompileCreateInfo::new(
+        PipelineKind::GraphicsOrMesh,
+        "probe-disarm",
+        2048,
+    ));
+    let sg_final = gate.enter_submit(true);
+    assert!(
+        sg_final.went_ahead(),
+        "second probe inside rolling window should go ahead immediately"
+    );
+    clock.advance_ms(2);
+    drop(sg_final);
+    drop(cg_final);
+
+    assert_eq!(
+        gate.verdict(PipelineKind::GraphicsOrMesh),
+        GateVerdict::DriverDoesNotHold,
+        "GraphicsOrMesh must disarm after two quick probes across probe_span_ms"
+    );
+}
+
+#[test]
+fn compiler_pool_active_presentation_throttles_prewarm_to_one_while_preserving_foreground() {
+    let gate = Arc::new(AdaptiveCompileGate::new(CompileGateConfig {
+        mode: CompileGateMode::Off,
+        ..CompileGateConfig::default()
+    }));
+    let large_gate = Arc::new(LargeModuleGate::new(LargeModuleGateConfig::default()));
+    let pool: PipelineCompilerPool<u32> = PipelineCompilerPool::new(
+        CompilerPoolConfig {
+            worker_count: 4,
+            ..CompilerPoolConfig::default()
+        },
+        gate,
+        large_gate,
+    )
+    .expect("create 4-worker pool");
+
+    // Idle (before any frame is presented): full background prewarm concurrency (`4 / 2 = 2`).
+    assert!(!pool.is_actively_presenting());
+    assert_eq!(pool.effective_max_prewarm_workers(), 2);
+
+    // Prove 2 prewarm jobs run concurrently when idle.
+    let idle_barrier = Arc::new(Barrier::new(2));
+    let mut idle_tickets = Vec::new();
+    for i in 0..2u8 {
+        let b = Arc::clone(&idle_barrier);
+        let key = [0xA0 + i; 32];
+        match pool.lookup_or_enqueue(
+            key,
+            PipelineKind::GraphicsOrMesh,
+            "idle-prewarm",
+            1024,
+            CompilePriority::Prewarm,
+            move || {
+                b.wait();
+                Ok(u32::from(i))
+            },
+        ) {
+            LookupResult::Pending(t) => idle_tickets.push(t),
+            other => panic!("expected Pending, got {other:?}"),
+        }
+    }
+    for t in idle_tickets {
+        t.wait().expect("idle prewarm must complete concurrently");
+    }
+
+    // Active presentation: `note_frame_presented()` caps concurrent `Prewarm` workers to 1,
+    // while reserved normal-priority `Foreground` workers remain immediately available.
+    pool.note_frame_presented();
+    assert!(pool.is_actively_presenting());
+    assert_eq!(pool.effective_max_prewarm_workers(), 1);
+
+    let active_prewarm = Arc::new(AtomicUsize::new(0));
+    let max_active_prewarm = Arc::new(AtomicUsize::new(0));
+    let fg_started = Arc::new(Barrier::new(2));
+    let release_prewarm = Arc::new(Barrier::new(2));
+
+    let ap1 = Arc::clone(&active_prewarm);
+    let mp1 = Arc::clone(&max_active_prewarm);
+    let rel1 = Arc::clone(&release_prewarm);
+    let p1 = match pool.lookup_or_enqueue(
+        [0xB1; 32],
+        PipelineKind::GraphicsOrMesh,
+        "active-prewarm-1",
+        1024,
+        CompilePriority::Prewarm,
+        move || {
+            let cur = ap1.fetch_add(1, Ordering::SeqCst) + 1;
+            mp1.fetch_max(cur, Ordering::SeqCst);
+            rel1.wait();
+            ap1.fetch_sub(1, Ordering::SeqCst);
+            Ok(1)
+        },
+    ) {
+        LookupResult::Pending(t) => t,
+        other => panic!("expected Pending p1, got {other:?}"),
+    };
+
+    let ap2 = Arc::clone(&active_prewarm);
+    let mp2 = Arc::clone(&max_active_prewarm);
+    let p2 = match pool.lookup_or_enqueue(
+        [0xB2; 32],
+        PipelineKind::GraphicsOrMesh,
+        "active-prewarm-2",
+        1024,
+        CompilePriority::Prewarm,
+        move || {
+            let cur = ap2.fetch_add(1, Ordering::SeqCst) + 1;
+            mp2.fetch_max(cur, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(10));
+            ap2.fetch_sub(1, Ordering::SeqCst);
+            Ok(2)
+        },
+    ) {
+        LookupResult::Pending(t) => t,
+        other => panic!("expected Pending p2, got {other:?}"),
+    };
+
+    // Wait until prewarm #1 is running, then confirm prewarm #2 is held back while a Foreground
+    // compile runs immediately on a reserved normal-priority foreground worker!
+    while active_prewarm.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    thread::sleep(Duration::from_millis(25));
+    assert_eq!(
+        max_active_prewarm.load(Ordering::SeqCst),
+        1,
+        "active presentation must cap concurrent Prewarm workers to 1"
+    );
+
+    let fgs = Arc::clone(&fg_started);
+    let fg_ticket = match pool.lookup_or_enqueue(
+        [0xC1; 32],
+        PipelineKind::GraphicsOrMesh,
+        "urgent-fg",
+        1024,
+        CompilePriority::Foreground,
+        move || {
+            fgs.wait();
+            Ok(99)
+        },
+    ) {
+        LookupResult::Pending(t) => t,
+        other => panic!("expected Pending fg, got {other:?}"),
+    };
+    fg_started.wait();
+    assert_eq!(fg_ticket.wait().expect("fg ticket"), 99);
+
+    release_prewarm.wait();
+    assert_eq!(p1.wait().expect("p1"), 1);
+    assert_eq!(p2.wait().expect("p2"), 2);
+    assert_eq!(
+        max_active_prewarm.load(Ordering::SeqCst),
+        1,
+        "concurrent Prewarm count must never exceed 1 during active presentation"
+    );
+    pool.shutdown();
+}

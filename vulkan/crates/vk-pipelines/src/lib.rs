@@ -58,12 +58,12 @@ pub use gpl::{
 };
 pub use library::{PipelineLibrary, PipelineLibraryConfig, PipelineLibraryStats};
 pub use pool::{
-    BYTES_PER_SPIRV_BYTE, CompilePriority, CompileTicket, CompilerPoolConfig,
-    DEFAULT_FALLBACK_RAM_BUDGET_BYTES, DEFAULT_LARGE_MODULE_THRESHOLD_BYTES,
+    ACTIVE_PRESENT_WINDOW_MS, BYTES_PER_SPIRV_BYTE, CompilePriority, CompileTicket,
+    CompilerPoolConfig, DEFAULT_FALLBACK_RAM_BUDGET_BYTES, DEFAULT_LARGE_MODULE_THRESHOLD_BYTES,
     LargeModuleDemandGuard, LargeModuleGate, LargeModuleGateConfig, LargeModuleStats,
     LargeModuleTicket, LookupResult, PipelineCompilerPool, PipelineKey, PoolStats,
     WORKER_STACK_SIZE_BYTES, default_worker_count, estimate_compile_ram_bytes,
-    query_available_host_memory_bytes,
+    lower_current_thread_priority_for_prewarm, query_available_host_memory_bytes,
 };
 pub use provider::{
     CURRENT_MANIFEST_VERSION, DigestGatePolicy, ManifestCompatibility, OfflineShaderIndex,

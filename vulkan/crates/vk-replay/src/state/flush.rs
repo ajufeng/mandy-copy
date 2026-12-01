@@ -289,8 +289,13 @@ impl ReplayStateCache {
             && let Some(ib) = self.index_buffer
             && !ib.va.is_null()
         {
+            let max_ib_bytes = if ib.size_bytes > 0 {
+                u64::from(ib.size_bytes)
+            } else {
+                u64::MAX
+            };
             let (buf, offset, _, avail) = resources
-                .resolve_va(ib.va)
+                .resolve_va_bounded(ib.va, max_ib_bytes)
                 .ok_or(ReplayError::UnresolvableVa(ib.va))?;
             let (idx_ty, elem_size) = match ib.format {
                 IndexFormat::U16 => (vk::IndexType::UINT16, 2u64),
@@ -333,8 +338,13 @@ impl ReplayStateCache {
                         || self.emitted_vb_dynamic_stride[slot]
                             != Some(entry.dynamic_vertex_stride);
                     if needs_bind {
+                        let max_vb_bytes = if vb.size_bytes > 0 {
+                            u64::from(vb.size_bytes)
+                        } else {
+                            u64::MAX
+                        };
                         let (buf, offset, _, avail) = resources
-                            .resolve_va(vb.va)
+                            .resolve_va_bounded(vb.va, max_vb_bytes)
                             .ok_or(ReplayError::UnresolvableVa(vb.va))?;
                         let stride = u64::from(vb.stride_bytes);
                         let size = u64::from(vb.size_bytes).min(avail);

@@ -225,7 +225,7 @@ pub unsafe fn record_copy_texture_region(
                 .image(dst_id)
                 .ok_or(ReplayError::MissingResource(dst_id))?;
             let (src_buf, src_off, _, _) = resources
-                .resolve_va(footprint.buffer_va)
+                .resolve_va_bounded(footprint.buffer_va, 1)
                 .ok_or(ReplayError::UnresolvableVa(footprint.buffer_va))?;
             let (dst_mip, dst_layer) = dst_img.decompose_subresource(dst_sub);
             let dst_level = dst_shape.level_extents(dst_sub);
@@ -316,7 +316,7 @@ pub unsafe fn record_copy_texture_region(
                 .image(src_id)
                 .ok_or(ReplayError::MissingResource(src_id))?;
             let (dst_buf, dst_off, _, _) = resources
-                .resolve_va(footprint.buffer_va)
+                .resolve_va_bounded(footprint.buffer_va, 1)
                 .ok_or(ReplayError::UnresolvableVa(footprint.buffer_va))?;
             let (src_mip, src_layer) = src_img.decompose_subresource(src_sub);
             let src_level = src_shape.level_extents(src_sub);

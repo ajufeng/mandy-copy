@@ -234,20 +234,21 @@ pub(crate) fn destroy_partial_pipelines(device: &VulkanDevice, partial: &[vk::Pi
 }
 
 /// Opens a per-pipeline [`OwnedPipelineCache`] seeded from `cache_store` (if configured),
-/// returning `(cache, loaded_non_empty_from_disk)`.
-pub(crate) fn open_vk_cache_with_presence(
+/// returning `(cache, loaded_bytes)` where `loaded_bytes` is `Some(non_empty_bytes)` when
+/// seeded from disk.
+pub(crate) fn open_vk_cache_with_bytes(
     device: Arc<VulkanDevice>,
     key: PipelineCacheKey,
     cache_store: Option<&PipelineCacheStore>,
-) -> Result<(OwnedPipelineCache, bool), PipelineError> {
+) -> Result<(OwnedPipelineCache, Option<Vec<u8>>), PipelineError> {
     match cache_store {
         Some(store) => {
             let bytes = store.load_pipeline_bytes(key)?;
-            let loaded_from_disk = bytes.as_ref().is_some_and(|b| !b.is_empty());
             let cache = OwnedPipelineCache::new(device, bytes.as_deref())?;
-            Ok((cache, loaded_from_disk))
+            let loaded = bytes.filter(|b| !b.is_empty());
+            Ok((cache, loaded))
         }
-        None => Ok((OwnedPipelineCache::new(device, None)?, false)),
+        None => Ok((OwnedPipelineCache::new(device, None)?, None)),
     }
 }
 
@@ -286,8 +287,8 @@ pub fn build_compute_pipeline(
         &[desc.shader.spec_digest],
         desc.state_digest(),
     );
-    let (owned_cache, loaded_from_disk) =
-        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
+    let (owned_cache, loaded_bytes) =
+        open_vk_cache_with_bytes(Arc::clone(&device), key, cache_store)?;
 
     let module = OwnedShaderModule::new(Arc::clone(&device), &desc.shader.spirv)?;
     let entry_c = CString::new(desc.shader.entry_point.as_str()).map_err(|_| {
@@ -342,9 +343,9 @@ pub fn build_compute_pipeline(
     telemetry.record_feedback(fb_info);
 
     if let Some(store) = cache_store
-        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+        && should_persist_vk_cache(store, key, loaded_bytes.is_some(), fb_info)
     {
-        let _ = store.persist_vk_cache(key, &owned_cache);
+        let _ = store.persist_vk_cache_if_changed(key, &owned_cache, loaded_bytes.as_deref());
     }
 
     // SAFETY: `pipelines[0]` was just created from `device` and ownership transfers to `CompiledPipeline`.
@@ -384,8 +385,8 @@ pub fn build_monolithic_graphics_pipeline(
         &spec_digests,
         desc.state_digest(),
     );
-    let (owned_cache, loaded_from_disk) =
-        open_vk_cache_with_presence(Arc::clone(&device), key, cache_store)?;
+    let (owned_cache, loaded_bytes) =
+        open_vk_cache_with_bytes(Arc::clone(&device), key, cache_store)?;
 
     let stage_specs: SmallVec<[(vk::ShaderStageFlags, &ShaderStageInput); 5]> = [
         (vk::ShaderStageFlags::VERTEX, &desc.vertex_shader),
@@ -542,9 +543,9 @@ pub fn build_monolithic_graphics_pipeline(
     telemetry.record_feedback(fb_info);
 
     if let Some(store) = cache_store
-        && should_persist_vk_cache(store, key, loaded_from_disk, fb_info)
+        && should_persist_vk_cache(store, key, loaded_bytes.is_some(), fb_info)
     {
-        let _ = store.persist_vk_cache(key, &owned_cache);
+        let _ = store.persist_vk_cache_if_changed(key, &owned_cache, loaded_bytes.as_deref());
     }
 
     let vertex_binding_mask = if is_mesh {

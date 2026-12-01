@@ -40,10 +40,10 @@ pub unsafe fn record_copy_buffer(
         return Ok(());
     }
     let (src_buf, src_off, _, src_avail) = resources
-        .resolve_va(src_va)
+        .resolve_va_bounded(src_va, size_bytes)
         .ok_or(ReplayError::UnresolvableVa(src_va))?;
     let (dst_buf, dst_off, _, dst_avail) = resources
-        .resolve_va(dst_va)
+        .resolve_va_bounded(dst_va, size_bytes)
         .ok_or(ReplayError::UnresolvableVa(dst_va))?;
     let copy_len = size_bytes.min(src_avail).min(dst_avail);
     if copy_len == 0 {

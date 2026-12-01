@@ -632,3 +632,101 @@ fn vvl_warm_cache_hit_skips_redundant_disk_rewrite_and_journal_duplication() {
     assert_zero_vvl_errors(&instance, "warm cache-hit skip + corrupt recovery");
     let _ = fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn vvl_persist_vk_cache_if_changed_skips_identical_bytes_and_gpl_fast_link_avoids_disk_churn() {
+    let Some((instance, device)) = try_create_headless_device() else {
+        return;
+    };
+    let cache_dir = unique_temp_dir("vvl_unchanged_and_gpl_fastlink");
+    let bindless = BindlessConfig::from_capabilities(device.caps());
+    let layout = Arc::new(
+        UnifiedPipelineLayout::new(Arc::clone(&device), bindless, PipelineLayoutMode::Auto)
+            .expect("create layout"),
+    );
+
+    // 1. `persist_vk_cache_if_changed` skips writing when cache bytes equal `loaded_bytes`.
+    let telemetry = Arc::new(vk_pipelines::PipelineCacheTelemetry::new());
+    let store = vk_pipelines::PipelineCacheStore::open(
+        &cache_dir,
+        device.cache_identity_hash(),
+        Arc::clone(&telemetry),
+    )
+    .expect("open cache store");
+    let key = vk_pipelines::PipelineCacheKey::compute(
+        device.cache_identity_hash(),
+        vk_pipelines::PipelineKind::Compute,
+        &[vk_spv_ir::SpecKeyDigest::from_bytes([0x5A; 32])],
+        [0xA5; 32],
+    );
+    let owned_cache = vk_pipelines::OwnedPipelineCache::new(Arc::clone(&device), None)
+        .expect("create OwnedPipelineCache");
+    let initial_bytes = owned_cache.get_data().expect("get initial cache bytes");
+    if !initial_bytes.is_empty() {
+        assert!(
+            store
+                .persist_vk_cache_if_changed(key, &owned_cache, None)
+                .expect("first persist"),
+            "missing file must persist"
+        );
+        let written_after_first = telemetry.snapshot().disk_bytes_written;
+        assert!(written_after_first > 0);
+
+        assert!(
+            !store
+                .persist_vk_cache_if_changed(key, &owned_cache, Some(initial_bytes.as_slice()))
+                .expect("identical persist"),
+            "identical cache bytes must skip redundant temp-write + fsync"
+        );
+        assert_eq!(
+            telemetry.snapshot().disk_bytes_written,
+            written_after_first,
+            "identical cache bytes must write 0 additional bytes"
+        );
+
+        // Removing the file must trigger persistence even when `loaded_bytes` matches.
+        fs::remove_file(store.pipeline_cache_path(key)).expect("remove file");
+        assert!(
+            store
+                .persist_vk_cache_if_changed(key, &owned_cache, Some(initial_bytes.as_slice()))
+                .expect("recreate missing file"),
+            "deleted file must be re-persisted"
+        );
+    }
+    drop(owned_cache);
+
+    // 2. When GPL fast-linking is active, fast-link graphics PSOs must not emit per-PSO `.vkcache`
+    //    writes (eliminating thousands of empty-header `.vkcache` fsyncs on drivers like RADV).
+    let gpl_cache_dir = unique_temp_dir("vvl_gpl_fastlink_no_vkcache");
+    let lib = PipelineLibrary::new(
+        Arc::clone(&device),
+        Arc::clone(&layout),
+        PipelineLibraryConfig {
+            cache_root_dir: Some(gpl_cache_dir.clone()),
+            enable_gpl_fast_link: true,
+            enable_background_lto_upgrade: false,
+            ..PipelineLibraryConfig::default()
+        },
+    )
+    .expect("create GPL PipelineLibrary");
+    let gfx_desc = make_graphics_desc(make_vertex_spv(), make_fragment_spv(false, None), 0x0F);
+    let pso = lib
+        .compile_graphics_sync(&gfx_desc)
+        .expect("compile graphics");
+    if lib.is_gpl_fast_link_active() {
+        assert_eq!(pso.build_mode(), PipelineBuildMode::GplFastLink);
+        assert_eq!(
+            lib.telemetry().snapshot().disk_bytes_written,
+            0,
+            "GPL fast-link must not write per-PSO .vkcache files"
+        );
+    }
+    drop(pso);
+    drop(lib);
+    drop(layout);
+    device.wait_idle().expect("wait_idle");
+    drop(device);
+    assert_zero_vvl_errors(&instance, "persist_vk_cache_if_changed + GPL fast-link");
+    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = fs::remove_dir_all(&gpl_cache_dir);
+}

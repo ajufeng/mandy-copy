@@ -791,3 +791,74 @@ fn interp_packed_dot4_i8_and_u8_clamp_and_opsel_match_gfx1036() {
         assert!(matches!(err, CompileError::UnsupportedOpcode { .. }), "{bad_name}: {err:?}");
     }
 }
+
+/// 11. `v_log_f32` IEEE/RDNA2 special values (`+0.0 -> -inf`, `-0.0 -> -inf`, `x < 0 -> qNaN`,
+///     `x > 0 -> log2(x)`) without invoking SPIR-V `GLSL.std.450 Log2(x <= 0)` UB, plus the
+///     gamma/power chain `exp2(mul_legacy(log2(0.0), 1.5)) == 0.0`.
+#[test]
+fn interp_vlog_f32_non_positive_special_values_and_zero_power_chain() {
+    let asm = r#"
+        v_cmp_eq_u32 vcc_lo, v0, 0
+        s_and_saveexec_b32 s4, vcc_lo
+        v_mov_b32 v9, 0
+
+        // 0: v_log_f32(+0.0) == -inf (0xFF80_0000)
+        v_log_f32 v1, 0.0
+        global_store_dword v9, v1, s[0:1] offset:0
+
+        // 1: v_log_f32(-0.0) == -inf (0xFF80_0000)
+        v_mov_b32 v2, 0x80000000
+        v_log_f32 v2, v2
+        global_store_dword v9, v2, s[0:1] offset:4
+
+        // 2: v_log_f32(-2.0) == qNaN
+        v_mov_b32 v3, 0xC0000000
+        v_log_f32 v3, v3
+        global_store_dword v9, v3, s[0:1] offset:8
+
+        // 3: v_log_f32(8.0) == 3.0 (0x4040_0000)
+        v_mov_b32 v4, 0x41000000
+        v_log_f32 v4, v4
+        global_store_dword v9, v4, s[0:1] offset:12
+
+        // 4: v_log_f32(0.25) == -2.0 (0xC000_0000)
+        v_mov_b32 v5, 0x3E800000
+        v_log_f32 v5, v5
+        global_store_dword v9, v5, s[0:1] offset:16
+
+        // 5: exp2(mul_legacy(log2(0.0), 1.5)) == 0.0 (exact black without NaN)
+        v_mov_b32 v6, 0x3FC00000
+        v_mul_legacy_f32 v7, v1, v6
+        v_exp_f32 v7, v7
+        global_store_dword v9, v7, s[0:1] offset:20
+
+        s_endpgm
+    "#;
+    let (_, dec) = decode_asm(asm, DecodeWave::Wave32);
+    let key = caps_cs(32).default_specialization_key(ShaderStage::Compute, WaveSize::Wave32);
+    let compiled = compile_program(&dec, &key).expect("v_log_f32 compile failed");
+    validate_spirv(&compiled.spirv, "interp_vlog_f32_special_values");
+
+    let out_addr: u64 = 0x9_0000_0000;
+    let mut pc = vec![0u8; 160];
+    put_u64(&mut pc, 0, out_addr);
+    let env = DispatchEnv::new()
+        .with_push_constants(pc)
+        .with_psb(out_addr, vec![0u8; 32]);
+    let res = run_compute(&compiled.spirv, &strict_cfg(32), &env).expect("v_log_f32 interp");
+    let mem = &res.memory.psb_buffers[0];
+
+    let r_pos_zero = f32::from_bits(mem.read_u32(0).unwrap());
+    let r_neg_zero = f32::from_bits(mem.read_u32(4).unwrap());
+    let r_neg_two = f32::from_bits(mem.read_u32(8).unwrap());
+    let r_eight = f32::from_bits(mem.read_u32(12).unwrap());
+    let r_quarter = f32::from_bits(mem.read_u32(16).unwrap());
+    let r_pow_zero = f32::from_bits(mem.read_u32(20).unwrap());
+
+    assert_eq!(r_pos_zero.to_bits(), f32::NEG_INFINITY.to_bits(), "+0.0 -> -inf");
+    assert_eq!(r_neg_zero.to_bits(), f32::NEG_INFINITY.to_bits(), "-0.0 -> -inf");
+    assert!(r_neg_two.is_nan(), "-2.0 -> NaN, got {r_neg_two}");
+    assert!((r_eight - 3.0).abs() < 1e-5, "log2(8.0) == 3.0, got {r_eight}");
+    assert!((r_quarter - (-2.0)).abs() < 1e-5, "log2(0.25) == -2.0, got {r_quarter}");
+    assert_eq!(r_pow_zero, 0.0, "0.0^1.5 must be exact 0.0, got {r_pow_zero}");
+}

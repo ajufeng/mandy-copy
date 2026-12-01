@@ -236,6 +236,20 @@ impl PipelineLibrary {
         self.pool.prewarm_backlog()
     }
 
+    /// Records that a live frame was just presented, throttling background `Prewarm` concurrency
+    /// while active rendering is underway.
+    #[inline]
+    pub fn note_frame_presented(&self) {
+        self.pool.note_frame_presented();
+    }
+
+    /// Returns `true` while live frames are actively presenting within
+    /// [`crate::ACTIVE_PRESENT_WINDOW_MS`].
+    #[inline]
+    pub fn is_actively_presenting(&self) -> bool {
+        self.pool.is_actively_presenting()
+    }
+
     /// Wakes compiler pool workers immediately after a foreground demand scope finishes.
     pub fn notify_prewarm_workers(&self) {
         self.pool.notify_workers();

@@ -470,6 +470,33 @@ impl PipelineCacheStore {
         Ok(len)
     }
 
+    /// Extracts bytes from `cache` and persists them atomically only when they differ from
+    /// `loaded_bytes` (or when the on-disk file is missing/size-mismatched).
+    ///
+    /// Eliminates redundant temp-write + `sync_all` + rename disk storms when a driver reports
+    /// `cache_hit == false` while returning identical pipeline-cache bytes (e.g. header-only or
+    /// unchanged blobs). Returns `Ok(true)` if bytes were written to disk.
+    pub fn persist_vk_cache_if_changed(
+        &self,
+        key: PipelineCacheKey,
+        cache: &OwnedPipelineCache,
+        loaded_bytes: Option<&[u8]>,
+    ) -> Result<bool, PipelineError> {
+        let data = cache.get_data()?;
+        if data.is_empty() {
+            return Ok(false);
+        }
+        if let Some(prev) = loaded_bytes
+            && prev == data.as_slice()
+            && std::fs::metadata(self.pipeline_cache_path(key))
+                .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        {
+            return Ok(false);
+        }
+        self.save_pipeline_bytes(key, &data)?;
+        Ok(true)
+    }
+
     /// Durably appends a single [`JournalEntry`] to `known_pipelines.journal` (`write` + `sync_all`).
     ///
     /// If a prior mid-write crash left an unterminated trailing line without `\n`, inserts a

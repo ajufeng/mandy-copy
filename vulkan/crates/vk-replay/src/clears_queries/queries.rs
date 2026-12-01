@@ -291,8 +291,9 @@ impl ClearQueryEngine {
         let qp = resources
             .query_pool(desc.heap)
             .ok_or(ReplayError::MissingQueryHeap(desc.heap))?;
+        let max_dst_bytes = u64::from(desc.count).saturating_mul(8).max(1);
         let (dst_buf, dst_off, dst_bda, _) = resources
-            .resolve_va(desc.dst_va)
+            .resolve_va_bounded(desc.dst_va, max_dst_bytes)
             .ok_or(ReplayError::UnresolvableVa(desc.dst_va))?;
         let raw = self.device.raw();
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;

@@ -201,14 +201,16 @@ impl IndirectClampEngine {
                 .0
                 .saturating_add(u64::from(desc.draw_arg_offset_bytes)),
         );
+        let max_arg_bytes = u64::from(eff_stride)
+            .saturating_mul(u64::from(desc.max_command_count.max(1)));
         let (raw_buf, raw_off, raw_bda, _) = resources
-            .resolve_va(arg_va)
+            .resolve_va_bounded(arg_va, max_arg_bytes)
             .ok_or(ReplayError::UnresolvableVa(arg_va))?;
 
         let raw_count = match desc.count_buffer_va {
             Some(cva) if !cva.is_null() => {
                 let (cb, co, cbda, _) = resources
-                    .resolve_va(cva)
+                    .resolve_va_bounded(cva, 4)
                     .ok_or(ReplayError::UnresolvableVa(cva))?;
                 Some((cb, co, cbda))
             }

@@ -325,7 +325,12 @@ impl Drop for BridgePipelineHook {
     }
 }
 
+/// Maximum queued+active `Prewarm` jobs allowed while live frames are actively presenting
+/// (keeps CPU-heavy shader translation paced to the single low-priority prewarm compiler worker).
+const PREWARM_ACTIVE_PRESENT_MAX_BACKLOG: usize = 2;
+
 fn prewarm_worker_loop(inner: Arc<BridgePipelineInner>) {
+    vk_pipelines::lower_current_thread_priority_for_prewarm();
     loop {
         let claim = {
             let mut st = inner.deferred_state.lock();
@@ -340,9 +345,14 @@ fn prewarm_worker_loop(inner: Arc<BridgePipelineInner>) {
                     inner.prewarm_wake.wait(&mut st);
                     continue;
                 }
+                let backlog_cap = if inner.pipeline_library.is_actively_presenting() {
+                    PREWARM_ACTIVE_PRESENT_MAX_BACKLOG
+                } else {
+                    PREWARM_MAX_BACKLOG
+                };
                 if inner.foreground_active.load(Ordering::Acquire) > 0
                     || inner.pipeline_library.large_module_gate().has_foreground_demand()
-                    || inner.pipeline_library.prewarm_backlog() >= PREWARM_MAX_BACKLOG
+                    || inner.pipeline_library.prewarm_backlog() >= backlog_cap
                 {
                     let _ = inner
                         .prewarm_wake

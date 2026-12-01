@@ -278,10 +278,35 @@ fn lower_valu_inner(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Co
             Ok(())
         }
         Opcode::VLogF32 => {
+            // RDNA2 `v_log_f32`: `log2(±0.0) = -inf`, `log2(x < 0.0) = qNaN`, `log2(x > 0.0) = log2(x)`.
+            // GLSL.std.450 `Log2(x)` is undefined for `x <= 0.0`, so clamp non-positive/NaN inputs
+            // to `1.0` before calling `Log2` and select the exact IEEE/RDNA2 results afterward.
             let a = read_s0_f32(ctx);
-            let r = ctx
+            let bool_ty = ctx.b.ty_bool();
+            let f0 = ctx.b.const_f32(0.0);
+            let f1 = ctx.b.const_f32(1.0);
+            let neg_inf = ctx.b.const_f32(f32::NEG_INFINITY);
+            let qnan = ctx.b.const_f32(f32::from_bits(0x7FC0_0000));
+            let is_zero = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::FOrdEqual(a, f0));
+            let is_neg = ctx
                 .b
-                .glsl(f32_ty, GlslOp::Log2, &[a], InstFlags::NO_CONTRACTION);
+                .emit_val(bool_ty, InstFlags::NONE, Op::FOrdLessThan(a, f0));
+            let is_nan = ctx.b.emit_val(bool_ty, InstFlags::NONE, Op::IsNan(a));
+            let non_pos = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(is_zero, is_neg));
+            let invalid = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(non_pos, is_nan));
+            let safe_a = ctx.b.select(invalid, f1, a);
+            let log_val = ctx
+                .b
+                .glsl(f32_ty, GlslOp::Log2, &[safe_a], InstFlags::NO_CONTRACTION);
+            let r0 = ctx.b.select(is_zero, neg_inf, log_val);
+            let is_neg_or_nan = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalOr(is_neg, is_nan));
+            let r = ctx.b.select(is_neg_or_nan, qnan, r0);
             write_valu_dst_f32(ctx, inst, r, mods);
             Ok(())
         }

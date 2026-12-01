@@ -9,6 +9,7 @@ use ash::vk;
 use parking_lot::Mutex;
 use vk_backend::VulkanDevice;
 use vk_d3d12x::{PresentEvent, PresentPlaneInfo};
+use vk_pipelines::PipelineLibrary;
 use vk_present::{
     COMPOSE_SLOT_COUNT, ComposeParams, ComposeRing, PackageSplashImage, PlaneDesc,
     PresentComposer, PresentHandle, PresentSync, ScalingMode, SurfaceHost, TexelRect,
@@ -181,6 +182,7 @@ pub(crate) struct PresentBridge {
     pub(crate) compose_pool: Mutex<ComposeCommandPool>,
     pub(crate) present_handle: PresentHandle,
     pub(crate) submit_gate: Arc<PipelineSubmitGate>,
+    pub(crate) pipeline_library: Arc<PipelineLibrary>,
     pub(crate) submitter: Weak<LiveVulkanSubmitter>,
     pub(crate) composed_presents: AtomicU64,
 }
@@ -721,6 +723,7 @@ impl PresentBridge {
             return Err(BridgeError::Present(err));
         }
         self.present_handle.notify_frame_ready()?;
+        self.pipeline_library.note_frame_presented();
         self.composed_presents.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }

@@ -345,6 +345,7 @@ impl VulkanRuntimeHost {
             compose_pool: Mutex::new(compose_pool),
             present_handle,
             submit_gate: Arc::clone(&submit_gate),
+            pipeline_library: Arc::clone(&pipeline_library),
             submitter: Arc::downgrade(&submitter),
             composed_presents: AtomicU64::new(0),
         });
