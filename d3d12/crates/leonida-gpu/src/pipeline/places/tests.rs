@@ -255,18 +255,6 @@ fn source(samplers: usize, number: u32, pixel: bool) -> String {
     text
 }
 
-const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position {
-    float2 p = float2((n << 1) & 2, n & 2);
-    return float4(p * 2.0 - 1.0, 0.5, 1.0);
-}";
-
-fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
-    D3D12_SHADER_BYTECODE {
-        pShaderBytecode: bytes.as_ptr().cast(),
-        BytecodeLength: bytes.len(),
-    }
-}
-
 /// A test pipeline: `kind` is `c` (compute, by its description), `s`
 /// (compute, by a stream) or `g` (graphics); `name` its library name, or
 /// none to have the driver make it. With the milliseconds the library or
@@ -301,8 +289,8 @@ fn pipeline(
             "g" => {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(root),
-                    VS: code(&vs),
-                    PS: code(&ps),
+                    VS: bytecode(&vs),
+                    PS: bytecode(&ps),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC {
                         FillMode: D3D12_FILL_MODE_SOLID,
@@ -337,14 +325,14 @@ fn pipeline(
                         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                         root.as_raw(),
                     ),
-                    cs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, code(&cs)),
+                    cs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, bytecode(&cs)),
                 };
                 stream_pipeline(device, &mut stream, name)
             }
             _ => {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(root),
-                    CS: code(&cs),
+                    CS: bytecode(&cs),
                     ..Default::default()
                 };
                 library::pipeline(
@@ -1132,8 +1120,12 @@ fn pipelines_with_static_samplers_come_from_the_library() {
         "{careless:?}"
     );
     assert!(
-        careless.pipes.iter().any(|p| p.wrong > 0),
-        "with no care for the places a run read right: {careless:?}"
+        careless
+            .pipes
+            .iter()
+            .filter(|p| p.kind == "g")
+            .all(|p| p.wrong > 0),
+        "with no care for the places a graphics pipeline read right: {careless:?}"
     );
     // And a run like the others afterwards is as it was: all loaded, right.
     let last = run(dir.path(), None, &all).unwrap();

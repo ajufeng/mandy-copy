@@ -45,8 +45,8 @@
 //!    in the library by an earlier run, a compute one and a drawn one, are
 //!    loaded and must sample exactly as the same pipelines made now do (on
 //!    an RTX 5090 with 621.40 a loaded compute pipeline mostly samples
-//!    through its own samplers wherever they now are, a drawn one never
-//!    does). If one does not (something made
+//!    through its own samplers wherever they now are, a drawn one did not
+//!    in any run measured). If one does not (something made
 //!    static samplers on the device before us), pipelines with static
 //!    samplers are made by the driver for this run, as before.
 //!
@@ -556,7 +556,9 @@ impl Places {
     /// at its stored places in every run, and loaded compute pipelines
     /// mostly through their own samplers wherever they now were, so a check
     /// by compute pipelines alone held nothing against places that had
-    /// moved.
+    /// moved. (In the first run that has the drawn pipelines, none is in the
+    /// library yet: that run's verdict rests on the compute ones alone, as
+    /// every run's did before.)
     fn check(&self, device: &ID3D12Device, library: &Library) -> windows::core::Result<Checked> {
         let probe = Probe::new(device)?;
         // The code stored and the code made now, for each kind of sampler
@@ -598,7 +600,7 @@ impl Places {
                         "static sampler place"
                     },
                     upto.as_bytes(),
-                    &[&stage.stored[..]],
+                    &[&stage.vertex[..], &stage.stored[..]],
                     "",
                 );
                 // Slots: per place, the compute pair then the drawn one,
@@ -661,8 +663,9 @@ impl Places {
 }
 
 /// What [`Places::check`] found: places that hold what they held when their
-/// pipeline was stored, places no pipeline was stored for yet, and those
-/// (0: [`FRONT`], then the list's, then [`END`]) that hold something else.
+/// pipelines were stored, pipelines (two a place: compute and drawn) not
+/// stored for their place yet, and the places (0: [`FRONT`], then the
+/// list's, then [`END`]) that hold something else.
 #[derive(Default)]
 struct Checked {
     same: usize,
