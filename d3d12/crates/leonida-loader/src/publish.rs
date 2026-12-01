@@ -6,13 +6,37 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
+/// Content-addressed filename for a prepared image with full BLAKE3 `hash`.
+pub(crate) fn content_addressed_name(hash: &blake3::Hash) -> String {
+    format!("leonida-image-{}.dll", hash.to_hex())
+}
+
+/// Writes `bytes` to `path` unless a content-addressed file whose name matches
+/// the precomputed full BLAKE3 `hash` and whose byte length matches `bytes.len()`
+/// is already present. Safe to skip re-reading on startup because staging files
+/// are synced (`sync_all`) before the atomic rename into `path`.
+pub fn write_content_addressed(
+    path: &Path,
+    bytes: &[u8],
+    hash: &blake3::Hash,
+) -> std::io::Result<()> {
+    let expected = content_addressed_name(hash);
+    if path.file_name().is_some_and(|name| name == expected.as_str())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+    {
+        return Ok(());
+    }
+    write_if_changed(path, bytes)
+}
+
 /// Writes `bytes` to `path` unless it is already there, using a staging file
-/// unique to this process and call.
+/// unique to this process and call, synced to disk before the atomic rename.
 pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
@@ -26,8 +50,18 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ".{name}.{}.{sequence}.tmp",
         std::process::id()
     ));
-    std::fs::write(&staging, bytes)?;
+    write_staging(&staging, bytes)?;
     publish_staging(&staging, path, bytes)
+}
+
+fn write_staging(staging: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(staging)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(staging);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn publish_staging(staging: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -46,6 +80,34 @@ fn publish_staging(staging: &Path, path: &Path, bytes: &[u8]) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_addressed_fast_path_requires_matching_name_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"prepared image";
+        let hash = blake3::hash(bytes);
+        let path = dir.path().join(content_addressed_name(&hash));
+        write_content_addressed(&path, bytes, &hash).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Matching content-addressed name and exact length takes the fast path without re-reading.
+        let sentinel = b"SAME_LEN_MARK!";
+        assert_eq!(sentinel.len(), bytes.len());
+        std::fs::write(&path, sentinel).unwrap();
+        write_content_addressed(&path, bytes, &hash).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), sentinel);
+
+        // A truncated/different-sized file falls back to rewriting the full bytes.
+        std::fs::write(&path, b"short").unwrap();
+        write_content_addressed(&path, bytes, &hash).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // An ordinary (non-content-addressed) file name always verifies/rewrites even with matching length.
+        let ordinary = dir.path().join("image.dll");
+        std::fs::write(&ordinary, sentinel).unwrap();
+        write_content_addressed(&ordinary, bytes, &hash).unwrap();
+        assert_eq!(std::fs::read(ordinary).unwrap(), bytes);
+    }
 
     /// Two publishers staging the same destination at once both succeed,
     /// and neither leaves a staging file behind.
