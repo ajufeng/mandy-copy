@@ -47,7 +47,32 @@ sys.exit(101 if failed else 0)
 '''
 
 
+# A cargo whose rustc crashes like an access violation on Windows: always, or on its first call only (a marker file
+# beside it), then the stub above.
+CRASH_STUB = r'''
+import os, runpy, sys
+here = os.path.dirname(os.path.abspath(__file__))
+mark = os.path.join(here, "crashed")
+if __MODE__ == "always" or not os.path.exists(mark):
+    open(mark, "w").close()
+    print("   Compiling foo v0.1.0")
+    print("error: could not compile `foo` (lib test)")
+    print("")
+    print("Caused by:")
+    print("  process didn't exit successfully: `rustc --crate-name foo --edition=2021 src/lib.rs --test` "
+          "(exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)")
+    sys.exit(101)
+runpy.run_path(os.path.join(here, "cargo_stub.py"), run_name="__main__")
+'''
+
+
 class Repo:
+    def crash_stub(self, mode):
+        path = os.path.join(self.tmp.name, f"cargo_crash_{mode}.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(CRASH_STUB.replace("__MODE__", repr(mode)))
+        return path
+
     def __init__(self, test):
         self.tmp = tempfile.TemporaryDirectory(prefix="red-green-test-", ignore_cleanup_errors=True)
         test.addCleanup(self.tmp.cleanup)
@@ -209,6 +234,50 @@ class Python(unittest.TestCase):
         self.assertEqual(r["verdict"], "red does not build", r)
         self.assertIn("does not import", r["red"]["no_build"][0])
         self.assertEqual(code, 1)
+
+
+class CompilerCrash(unittest.TestCase):
+    def fixed_repo(self):
+        repo = crate_repo(self)
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": LIB.replace("    1\n", "    2\n").replace(
+            "fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+            "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        return repo
+
+    def test_a_compiler_that_crashes_once_is_run_again(self):
+        repo = self.fixed_repo()
+        code, r, err = repo.run("--cargo", repo.crash_stub("once"))
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual(r["red"]["rerun_after"], "0xc0000005, STATUS_ACCESS_VIOLATION")
+        self.assertIsNone(r["red"]["compiler_crashed"])
+        self.assertIn("the compiler crashed (0xc0000005, STATUS_ACCESS_VIOLATION), running again", err)
+
+    def test_a_compiler_that_crashes_twice_is_not_a_build_error(self):
+        repo = self.fixed_repo()
+        code, r, _ = repo.run("--cargo", repo.crash_stub("always"))
+        self.assertEqual((code, r["verdict"]), (1, "compiler crashed"), r)
+        self.assertEqual(r["red"]["compiler_crashed"], "0xc0000005, STATUS_ACCESS_VIOLATION")
+        self.assertEqual(r["red"]["no_build"], [])
+        self.assertIn("red: the compiler crashed twice", rg.report(r))
+
+    def test_what_counts_as_a_crashed_compiler(self):
+        crashed = [
+            "  process didn't exit successfully: `C:\\x\\rustc.exe --crate-name a` (exit code: 0xc00000fd, STATUS_STACK_OVERFLOW)",
+            "  process didn't exit successfully: `C:\\t\\build\\a-1\\build-script-build` (exit code: 0xc0000409)",
+            "error: internal compiler error: compiler/rustc_middle/src/ty/mod.rs:1: oops",
+            "note: the compiler unexpectedly panicked. this is a bug.",
+            "memory allocation of 1048576 bytes failed",
+        ]
+        for line in crashed:
+            self.assertIsNotNone(rg.COMPILER_CRASH.search(line), line)
+        not_crashed = [
+            # A test binary that crashes is a test result, and an ordinary failure is a build error.
+            "  process didn't exit successfully: `C:\\t\\debug\\deps\\foo-0123456789abcdef.exe` (exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)",
+            "  process didn't exit successfully: `C:\\x\\rustc.exe --crate-name a` (exit code: 1)",
+            "error[E0425]: cannot find value `x` in this scope",
+        ]
+        for line in not_crashed:
+            self.assertIsNone(rg.COMPILER_CRASH.search(line), line)
 
 
 class Hunks(unittest.TestCase):

@@ -246,6 +246,11 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
   min-width: 200px;
 }
 #stats-overlay b { color: #fff; }
+#stats-overlay summary { cursor: pointer; color: var(--text-main); margin-top: 2px; }
+#stat-material-list { max-height: 34vh; max-width: 340px; overflow-y: auto; margin-top: 4px; }
+.mat-row { padding: 3px 0; border-top: 1px solid rgba(255, 255, 255, 0.06); overflow-wrap: anywhere; }
+.mat-tex, .mat-none { padding-left: 10px; font-family: monospace; }
+.mat-none { color: var(--accent-gold); }
 
 /* Textures Gallery Layout */
 #textures-view {
@@ -418,7 +423,7 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
         <button class="tool-btn" id="btn-shade-normals" onclick="setShadingMode('normals')">Нормали</button>
         <button class="tool-btn" id="btn-wireframe" onclick="toggleWireframe()">Сетка</button>
         <button class="tool-btn" id="btn-autorotate" onclick="toggleAutoRotate()">Вращение</button>
-        <button class="tool-btn" onclick="resetCamera()">Сброс камеры</button>
+        <button class="tool-btn" id="btn-reset-camera" onclick="resetCamera()">Сброс камеры</button>
       </div>
       <div id="stats-overlay">
         <div>Модель: <b id="stat-name">—</b></div>
@@ -426,6 +431,12 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
         <div>Полигонов (треугольников): <b id="stat-triangles">0</b></div>
         <div>Вершин: <b id="stat-vertices">0</b></div>
         <div>Размер файла: <b id="stat-size">—</b></div>
+        <div><span id="t-stat-dimensions">Габариты (Ш × В × Г):</span> <b id="stat-dimensions">—</b></div>
+        <div><span id="t-stat-parts">Мешей / материалов / текстур:</span> <b id="stat-parts">—</b></div>
+        <details id="stat-materials" hidden>
+          <summary id="t-stat-materials">Материалы и текстуры</summary>
+          <div id="stat-material-list"></div>
+        </details>
       </div>
     </div>
   </section>
@@ -434,7 +445,7 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
   <section id="textures-view" class="view-panel">
     <div class="tex-controls">
       <div>
-        <h2 style="font-size: 16px; font-weight: 700; color: var(--accent-pink);">Галерея текстур (DDS & PNG)</h2>
+        <h2 id="tex-heading" style="font-size: 16px; font-weight: 700; color: var(--accent-pink);">Галерея текстур (DDS & PNG)</h2>
         <span id="tex-count" style="font-size: 12px; color: var(--text-muted);">Загрузка...</span>
       </div>
       <div class="tex-search">
@@ -481,10 +492,19 @@ const I18N = {
     statTriangles: "Полигонов (треугольников):",
     statVertices: "Вершин:",
     statSize: "Размер файла:",
+    statDimensions: "Габариты (Ш × В × Г):",
+    statParts: "Мешей / материалов / текстур:",
+    statMaterials: "Материалы и текстуры",
+    statMaterialMeshes: "мешей:",
+    unnamedMaterial: "(без имени)",
+    noTexture: "без текстур",
+    vertexColors: "цвета вершин",
     texHeading: "Галерея текстур (DDS & PNG)",
     texSearchPlaceholder: "Фильтр текстур...",
     texCountSuffix: "текстур найдено",
     texNotFound: "Текстуры не найдены",
+    texLoadError: "Ошибка загрузки текстур",
+    showAllTextures: "Показать все ({n} ещё)",
     modelsNotFound: "Ничего не найдено",
     previousModelPage: "Назад",
     nextModelPage: "Далее",
@@ -516,10 +536,19 @@ const I18N = {
     statTriangles: "Polygons (triangles):",
     statVertices: "Vertices:",
     statSize: "File size:",
+    statDimensions: "Size (W × H × D):",
+    statParts: "Meshes / materials / textures:",
+    statMaterials: "Materials and textures",
+    statMaterialMeshes: "meshes:",
+    unnamedMaterial: "(unnamed)",
+    noTexture: "no texture",
+    vertexColors: "vertex colours",
     texHeading: "Texture Gallery (DDS & PNG)",
     texSearchPlaceholder: "Filter textures...",
     texCountSuffix: "textures found",
     texNotFound: "No textures found",
+    texLoadError: "Could not load the textures",
+    showAllTextures: "Show all ({n} more)",
     modelsNotFound: "No models found",
     previousModelPage: "Previous",
     nextModelPage: "Next",
@@ -557,9 +586,21 @@ function applyTranslations() {
   document.getElementById('btn-autorotate').innerText = t.autoRotate;
   document.getElementById('tex-search-input').placeholder = t.texSearchPlaceholder;
   document.getElementById('modal-title').innerText = t.modalTitle;
+  document.getElementById('btn-reset-camera').innerText = t.resetCamera;
+  document.getElementById('tex-heading').innerText = t.texHeading;
+  const allChip = document.getElementById('chip-all');
+  if (allChip) allChip.innerText = `${t.allCategories} (${allModels.length})`;
+  if (texturesLoaded) document.getElementById('tex-count').innerText = `${allTextures.length} ${t.texCountSuffix}`;
+  // Each stats label is the text node in front of its value (<div>Модель: <b id="stat-name">).
+  for (const [id, key] of [['stat-name', 'statModel'], ['stat-category', 'statCategory'],
+      ['stat-triangles', 'statTriangles'], ['stat-vertices', 'statVertices'], ['stat-size', 'statSize']]) {
+    const label = document.getElementById(id).previousSibling;
+    if (label) label.nodeValue = t[key] + ' ';
+  }
 
   renderAccordionList();
   renderTexturesGrid();
+  renderModelDetails();
 }
 
 let allModels = [];
@@ -567,6 +608,7 @@ let selectedModel = null;
 let shownModel = null;
 const modelPages = new Map();
 let allTextures = [];
+let texturesLoaded = false;
 let activeCategory = 'ALL';
 let modelSearchQuery = '';
 let texSearchQuery = '';
@@ -596,6 +638,66 @@ function formatBytes(bytes) {
 
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+
+// What the stats panel lists for the shown model beyond its triangle and vertex counts, read from the loaded glTF
+// alone: its bounding-box size, its meshes (GLTFLoader makes one per glTF primitive, so this is the draw-call
+// count), and its materials with the textures each one uses and their sizes.
+// Null until a model is shown; a failed load keeps the previous model and so its details.
+let currentDetails = null;
+
+function textureSize(texture) {
+  const image = texture.image || {};
+  const width = image.naturalWidth || image.videoWidth || image.width || 0;
+  const height = image.naturalHeight || image.videoHeight || image.height || 0;
+  return width && height ? `${width}×${height}` : '?';
+}
+
+function describeModel(root) {
+  const materials = new Map(), textures = new Set();
+  let meshes = 0;
+  root.traverse(child => {
+    if (!child.isMesh) return;
+    meshes++;
+    // In clay/normals mode child.material is a shared studio material; the model's own is origMaterial.
+    for (const material of [].concat(child.userData.origMaterial || child.material || [])) {
+      const known = materials.get(material);
+      if (known) { known.meshes++; continue; }
+      const maps = Object.entries(material)
+        .filter(([, value]) => value && value.isTexture)
+        .map(([slot, texture]) => { textures.add(texture); return { slot, size: textureSize(texture) }; });
+      materials.set(material, { name: material.name || '', meshes: 1, vertexColors: !!material.vertexColors, maps });
+    }
+  });
+  return { meshes, materials: [...materials.values()], textures: textures.size };
+}
+
+// glTF units are metres. Three significant digits, so a ring reads 0.0215 m and a building 48.3 m.
+function formatDimensions(size) {
+  const axes = size ? [size.x, size.y, size.z] : [];
+  if (axes.length !== 3 || !axes.every(Number.isFinite)) return '—';
+  return axes.map(v => String(Number(v.toPrecision(3)))).join(' × ') + ' m';
+}
+
+function renderModelDetails() {
+  const t = I18N[currentLang], details = currentDetails;
+  document.getElementById('t-stat-dimensions').innerText = t.statDimensions;
+  document.getElementById('t-stat-parts').innerText = t.statParts;
+  document.getElementById('t-stat-materials').innerText = t.statMaterials;
+  document.getElementById('stat-dimensions').innerText = details ? formatDimensions(details.size) : '—';
+  document.getElementById('stat-parts').innerText = details
+    ? `${details.meshes} / ${details.materials.length} / ${details.textures}` : '—';
+  document.getElementById('stat-materials').hidden = !details || details.materials.length === 0;
+  document.getElementById('stat-material-list').innerHTML = (details ? details.materials : []).map(material => {
+    // A material with neither a texture nor vertex colours is a flat colour: often a texture the export lost.
+    const maps = material.maps.length
+      ? material.maps.map(map => `<div class="mat-tex">${escapeHtml(map.slot)} ${escapeHtml(map.size)}</div>`).join('')
+      : material.vertexColors
+        ? `<div class="mat-tex">${escapeHtml(t.vertexColors)}</div>`
+        : `<div class="mat-none">${escapeHtml(t.noTexture)}</div>`;
+    return `<div class="mat-row"><b>${escapeHtml(material.name || t.unnamedMaterial)}</b> · ` +
+      `${escapeHtml(t.statMaterialMeshes)} ${material.meshes}${maps}</div>`;
+  }).join('');
 }
 
 function switchTab(tab) {
@@ -775,6 +877,9 @@ function loadModel(url, name, category, size) {
     document.getElementById('stat-triangles').innerText = Math.round(tris).toLocaleString();
     document.getElementById('stat-vertices').innerText = Math.round(verts).toLocaleString();
     document.getElementById('stat-size').innerText = formatBytes(size);
+    const extent = new THREE.Box3().setFromObject(currentMesh).getSize(new THREE.Vector3());
+    currentDetails = { ...describeModel(currentMesh), size: { x: extent.x, y: extent.y, z: extent.z } };
+    renderModelDetails();
 
     // Auto-fit camera to bounding box
     const box = new THREE.Box3().setFromObject(currentMesh);
@@ -829,7 +934,8 @@ function renderCategoryChips(categories) {
 
   const allChip = document.createElement('div');
   allChip.className = 'filter-chip active';
-  allChip.innerText = `Все (${allModels.length})`;
+  allChip.id = 'chip-all';
+  allChip.innerText = `${I18N[currentLang].allCategories} (${allModels.length})`;
   allChip.onclick = () => selectCategory('ALL', allChip);
   container.appendChild(allChip);
 
@@ -873,7 +979,8 @@ function renderAccordionList() {
   });
 
   if (filtered.length === 0) {
-    container.innerHTML = '<div style="padding: 16px; color: var(--text-muted); font-size: 12px; text-align: center;">Ничего не найдено</div>';
+    container.innerHTML = '<div style="padding: 16px; color: var(--text-muted); font-size: 12px; text-align: center;">' +
+      escapeHtml(I18N[currentLang].modelsNotFound) + '</div>';
     return;
   }
 
@@ -978,11 +1085,12 @@ async function loadTextures() {
     const data = await res.json();
     allTextures = data.textures || [];
     document.getElementById('badge-textures').innerText = allTextures.length;
-    document.getElementById('tex-count').innerText = `${allTextures.length} текстур найдено`;
+    texturesLoaded = true;
+    document.getElementById('tex-count').innerText = `${allTextures.length} ${I18N[currentLang].texCountSuffix}`;
     renderTexturesGrid();
   } catch (e) {
     console.error('Failed to load textures:', e);
-    document.getElementById('tex-count').innerText = 'Ошибка загрузки текстур';
+    document.getElementById('tex-count').innerText = I18N[currentLang].texLoadError;
   }
 }
 
@@ -998,7 +1106,8 @@ function renderTexturesGrid() {
   const filtered = allTextures.filter(t => !texSearchQuery || t.name.toLowerCase().includes(texSearchQuery));
 
   if (filtered.length === 0) {
-    grid.innerHTML = '<div style="grid-column: 1/-1; padding: 30px; text-align: center; color: var(--text-muted);">Текстуры не найдены</div>';
+    grid.innerHTML = '<div style="grid-column: 1/-1; padding: 30px; text-align: center; color: var(--text-muted);">' +
+      escapeHtml(I18N[currentLang].texNotFound) + '</div>';
     return;
   }
 
@@ -1028,7 +1137,8 @@ function renderTexturesGrid() {
     loadMore.style.gridColumn = '1 / -1';
     loadMore.style.textAlign = 'center';
     loadMore.style.padding = '20px';
-    loadMore.innerHTML = `<button class="tab-btn" style="margin: 0 auto;">Показать все (${filtered.length - 80} ещё)</button>`;
+    loadMore.innerHTML = `<button class="tab-btn" style="margin: 0 auto;">${
+      escapeHtml(I18N[currentLang].showAllTextures.replace('{n}', filtered.length - 80))}</button>`;
     loadMore.onclick = () => {
       loadMore.remove();
       filtered.slice(80).forEach(t => {
