@@ -131,7 +131,7 @@ fn lower_fmt_load(
     let bool_ty = ctx.b.ty_bool();
     let v4u32_ty = ctx.b.ty_vec(u32_ty, 4);
 
-    let load_fn = ensure_fmt_load_fn(ctx, buf.glc_dlc);
+    let load_fn = ensure_fmt_load_fn(ctx, buf.glc_dlc, ncomp);
     let (base_lo, base_hi) = unpack_u64(ctx, buf.base_addr);
     let (off_lo, off_hi) = unpack_u64(ctx, buf.off64);
     let (tot_lo, tot_hi) = unpack_u64(ctx, buf.total_bytes64);

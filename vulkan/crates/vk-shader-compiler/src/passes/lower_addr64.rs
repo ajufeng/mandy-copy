@@ -253,16 +253,27 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                 }
                 Op::SConvert(src) => {
                     let src = remap(&subst, src);
-                    let src_i32 = if module.value_ty(src) == t.i32_ty {
-                        src
+                    if let Some(c) = const_u32_any_int(module, src) {
+                        let lo = module.intern_const(t.u32_ty, ConstValue::Int(u64::from(c)));
+                        let hi_bits = if (c as i32) < 0 { u32::MAX } else { 0 };
+                        let hi = module.intern_const(t.u32_ty, ConstValue::Int(u64::from(hi_bits)));
+                        pairs.insert(res_val, (lo, hi));
                     } else {
-                        emit(module, t.i32_ty, Op::Bitcast(src))
-                    };
-                    let c31 = module.intern_const(t.u32_ty, ConstValue::Int(31));
-                    let sign_i32 = emit(module, t.i32_ty, Op::ShiftRightArithmetic(src_i32, c31));
-                    let lo = emit(module, t.u32_ty, Op::Bitcast(src_i32));
-                    let hi = emit(module, t.u32_ty, Op::Bitcast(sign_i32));
-                    pairs.insert(res_val, (lo, hi));
+                        let src_i32 = if module.value_ty(src) == t.i32_ty {
+                            src
+                        } else {
+                            emit(module, t.i32_ty, Op::Bitcast(src))
+                        };
+                        let c31 = module.intern_const(t.u32_ty, ConstValue::Int(31));
+                        let sign_i32 = emit(module, t.i32_ty, Op::ShiftRightArithmetic(src_i32, c31));
+                        let lo = if module.value_ty(src) == t.u32_ty {
+                            src
+                        } else {
+                            emit(module, t.u32_ty, Op::Bitcast(src_i32))
+                        };
+                        let hi = emit(module, t.u32_ty, Op::Bitcast(sign_i32));
+                        pairs.insert(res_val, (lo, hi));
+                    }
                 }
                 Op::Bitcast(src) => {
                     let p = resolve_pair(module, &pairs, src);
@@ -323,46 +334,60 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                 Op::BitwiseAnd(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
-                    let lo = emit(module, t.u32_ty, Op::BitwiseAnd(alo, blo));
-                    let hi = emit(module, t.u32_ty, Op::BitwiseAnd(ahi, bhi));
+                    let lo = emit_and32(module, t.u32_ty, alo, blo, &mut emit);
+                    let hi = emit_and32(module, t.u32_ty, ahi, bhi, &mut emit);
                     pairs.insert(res_val, (lo, hi));
                 }
                 Op::BitwiseOr(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
-                    let lo = emit(module, t.u32_ty, Op::BitwiseOr(alo, blo));
-                    let hi = emit(module, t.u32_ty, Op::BitwiseOr(ahi, bhi));
+                    let lo = emit_or32(module, t.u32_ty, alo, blo, &mut emit);
+                    let hi = emit_or32(module, t.u32_ty, ahi, bhi, &mut emit);
                     pairs.insert(res_val, (lo, hi));
                 }
                 Op::BitwiseXor(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
-                    let lo = emit(module, t.u32_ty, Op::BitwiseXor(alo, blo));
-                    let hi = emit(module, t.u32_ty, Op::BitwiseXor(ahi, bhi));
+                    let lo = emit_xor32(module, t.u32_ty, alo, blo, &mut emit);
+                    let hi = emit_xor32(module, t.u32_ty, ahi, bhi, &mut emit);
                     pairs.insert(res_val, (lo, hi));
                 }
                 Op::IAdd(a, b) => {
                     let (alo, ahi) = resolve_pair(module, &pairs, a);
                     let (blo, bhi) = resolve_pair(module, &pairs, b);
-                    let st = emit(module, t.carry_struct_ty, Op::IAddCarry(alo, blo));
-                    let lo = emit(
-                        module,
-                        t.u32_ty,
-                        Op::CompositeExtract {
-                            composite: st,
-                            indices: SmallVec::from_slice(&[0]),
-                        },
-                    );
-                    let carry = emit(
-                        module,
-                        t.u32_ty,
-                        Op::CompositeExtract {
-                            composite: st,
-                            indices: SmallVec::from_slice(&[1]),
-                        },
-                    );
-                    let h1 = emit(module, t.u32_ty, Op::IAdd(ahi, bhi));
-                    let hi = emit(module, t.u32_ty, Op::IAdd(h1, carry));
+                    let (lo, carry) = match (const_u32(module, alo), const_u32(module, blo)) {
+                        (Some(0), _) => (blo, module.intern_const(t.u32_ty, ConstValue::Int(0))),
+                        (_, Some(0)) => (alo, module.intern_const(t.u32_ty, ConstValue::Int(0))),
+                        (Some(ca), Some(cb)) => {
+                            let (sum, ov) = ca.overflowing_add(cb);
+                            (
+                                module.intern_const(t.u32_ty, ConstValue::Int(u64::from(sum))),
+                                module.intern_const(t.u32_ty, ConstValue::Int(u64::from(ov))),
+                            )
+                        }
+                        _ => {
+                            let st = emit(module, t.carry_struct_ty, Op::IAddCarry(alo, blo));
+                            let l = emit(
+                                module,
+                                t.u32_ty,
+                                Op::CompositeExtract {
+                                    composite: st,
+                                    indices: SmallVec::from_slice(&[0]),
+                                },
+                            );
+                            let c = emit(
+                                module,
+                                t.u32_ty,
+                                Op::CompositeExtract {
+                                    composite: st,
+                                    indices: SmallVec::from_slice(&[1]),
+                                },
+                            );
+                            (l, c)
+                        }
+                    };
+                    let h1 = emit_add32(module, t.u32_ty, ahi, bhi, &mut emit);
+                    let hi = emit_add32(module, t.u32_ty, h1, carry, &mut emit);
                     pairs.insert(res_val, (lo, hi));
                 }
                 Op::ISub(a, b) => {
@@ -371,6 +396,14 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                     let (lo, borrow) = if alo == blo {
                         let z = module.intern_const(t.u32_ty, ConstValue::Int(0));
                         (z, z)
+                    } else if const_u32(module, blo) == Some(0) {
+                        (alo, module.intern_const(t.u32_ty, ConstValue::Int(0)))
+                    } else if let (Some(ca), Some(cb)) = (const_u32(module, alo), const_u32(module, blo)) {
+                        let (diff, ov) = ca.overflowing_sub(cb);
+                        (
+                            module.intern_const(t.u32_ty, ConstValue::Int(u64::from(diff))),
+                            module.intern_const(t.u32_ty, ConstValue::Int(u64::from(ov))),
+                        )
                     } else {
                         let st = emit(module, t.carry_struct_ty, Op::ISubBorrow(alo, blo));
                         let l = emit(
@@ -391,8 +424,8 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                         );
                         (l, br)
                     };
-                    let h1 = emit(module, t.u32_ty, Op::ISub(ahi, bhi));
-                    let hi = emit(module, t.u32_ty, Op::ISub(h1, borrow));
+                    let h1 = emit_sub32(module, t.u32_ty, ahi, bhi, &mut emit);
+                    let hi = emit_sub32(module, t.u32_ty, h1, borrow, &mut emit);
                     pairs.insert(res_val, (lo, hi));
                 }
                 Op::IEqual(a, b) => {
@@ -520,6 +553,122 @@ fn lower_func_addr64(module: &mut IrModule, fid: FuncId, t: Lower64Types) {
                 }
             }
         }
+    }
+}
+
+fn const_u32(module: &IrModule, v: ValueId) -> Option<u32> {
+    if *module.ty(module.value_ty(v)) != IrType::U32 {
+        return None;
+    }
+    match module.value(v).def {
+        ValueDef::Const(ConstValue::Int(k)) => Some(k as u32),
+        ValueDef::Const(ConstValue::Null) => Some(0),
+        _ => None,
+    }
+}
+
+fn const_u32_any_int(module: &IrModule, v: ValueId) -> Option<u32> {
+    if !matches!(module.ty(module.value_ty(v)), IrType::Int { width: 32, .. }) {
+        return None;
+    }
+    match module.value(v).def {
+        ValueDef::Const(ConstValue::Int(k)) => Some(k as u32),
+        ValueDef::Const(ConstValue::Null) => Some(0),
+        _ => None,
+    }
+}
+
+fn emit_add32(
+    module: &mut IrModule,
+    u32_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+    emit: &mut impl FnMut(&mut IrModule, TypeId, Op) -> ValueId,
+) -> ValueId {
+    match (const_u32(module, a), const_u32(module, b)) {
+        (Some(0), _) => b,
+        (_, Some(0)) => a,
+        (Some(ca), Some(cb)) => {
+            module.intern_const(u32_ty, ConstValue::Int(u64::from(ca.wrapping_add(cb))))
+        }
+        _ => emit(module, u32_ty, Op::IAdd(a, b)),
+    }
+}
+
+fn emit_sub32(
+    module: &mut IrModule,
+    u32_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+    emit: &mut impl FnMut(&mut IrModule, TypeId, Op) -> ValueId,
+) -> ValueId {
+    if a == b {
+        return module.intern_const(u32_ty, ConstValue::Int(0));
+    }
+    match (const_u32(module, a), const_u32(module, b)) {
+        (_, Some(0)) => a,
+        (Some(ca), Some(cb)) => {
+            module.intern_const(u32_ty, ConstValue::Int(u64::from(ca.wrapping_sub(cb))))
+        }
+        _ => emit(module, u32_ty, Op::ISub(a, b)),
+    }
+}
+
+fn emit_and32(
+    module: &mut IrModule,
+    u32_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+    emit: &mut impl FnMut(&mut IrModule, TypeId, Op) -> ValueId,
+) -> ValueId {
+    if a == b {
+        return a;
+    }
+    match (const_u32(module, a), const_u32(module, b)) {
+        (Some(0), _) | (_, Some(0)) => module.intern_const(u32_ty, ConstValue::Int(0)),
+        (Some(u32::MAX), _) => b,
+        (_, Some(u32::MAX)) => a,
+        (Some(ca), Some(cb)) => module.intern_const(u32_ty, ConstValue::Int(u64::from(ca & cb))),
+        _ => emit(module, u32_ty, Op::BitwiseAnd(a, b)),
+    }
+}
+
+fn emit_or32(
+    module: &mut IrModule,
+    u32_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+    emit: &mut impl FnMut(&mut IrModule, TypeId, Op) -> ValueId,
+) -> ValueId {
+    if a == b {
+        return a;
+    }
+    match (const_u32(module, a), const_u32(module, b)) {
+        (Some(0), _) => b,
+        (_, Some(0)) => a,
+        (Some(u32::MAX), _) | (_, Some(u32::MAX)) => {
+            module.intern_const(u32_ty, ConstValue::Int(u64::from(u32::MAX)))
+        }
+        (Some(ca), Some(cb)) => module.intern_const(u32_ty, ConstValue::Int(u64::from(ca | cb))),
+        _ => emit(module, u32_ty, Op::BitwiseOr(a, b)),
+    }
+}
+
+fn emit_xor32(
+    module: &mut IrModule,
+    u32_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+    emit: &mut impl FnMut(&mut IrModule, TypeId, Op) -> ValueId,
+) -> ValueId {
+    if a == b {
+        return module.intern_const(u32_ty, ConstValue::Int(0));
+    }
+    match (const_u32(module, a), const_u32(module, b)) {
+        (Some(0), _) => b,
+        (_, Some(0)) => a,
+        (Some(ca), Some(cb)) => module.intern_const(u32_ty, ConstValue::Int(u64::from(ca ^ cb))),
+        _ => emit(module, u32_ty, Op::BitwiseXor(a, b)),
     }
 }
 

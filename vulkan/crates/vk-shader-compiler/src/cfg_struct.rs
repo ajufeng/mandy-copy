@@ -1,6 +1,6 @@
 //! Dominator tree, Tarjan SCC reducibility, post-dominator, and SESE region structurizer.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cfg::{CfgBlock, CfgTerm, RegionNode};
 
 pub(crate) fn compute_rpo(blocks: &[CfgBlock]) -> Vec<usize> {
@@ -332,16 +332,187 @@ pub(crate) fn compute_ipdom(blocks: &[CfgBlock], rpo: &[usize]) -> Vec<Option<us
     ipdom
 }
 
+/// Computes immediate post-dominators restricted to `loop_blocks`, treating any back-edge to
+/// `header` or exit edge leaving `loop_blocks` as a jump to the loop's virtual exit.
+fn compute_loop_ipdom(
+    blocks: &[CfgBlock],
+    loop_blocks: &FxHashSet<usize>,
+    header: usize,
+) -> FxHashMap<usize, Option<usize>> {
+    let mut members: Vec<usize> = loop_blocks.iter().copied().collect();
+    members.sort_unstable();
+    let k = members.len();
+    let mut local_idx: FxHashMap<usize, usize> = FxHashMap::default();
+    for (i, &b) in members.iter().enumerate() {
+        local_idx.insert(b, i);
+    }
+
+    let virtual_exit = k;
+    let mut rev_succs: Vec<Vec<usize>> = vec![Vec::new(); k + 1];
+    let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); k + 1];
+
+    for (ui, &b) in members.iter().enumerate() {
+        let mut has_internal_succ = false;
+        let mut hits_boundary = false;
+        for &s in &blocks[b].succs {
+            if s != header
+                && let Some(&si) = local_idx.get(&s)
+            {
+                rev_succs[si].push(ui);
+                rev_preds[ui].push(si);
+                has_internal_succ = true;
+            } else {
+                hits_boundary = true;
+            }
+        }
+        if !has_internal_succ || hits_boundary {
+            rev_succs[virtual_exit].push(ui);
+            rev_preds[ui].push(virtual_exit);
+        }
+    }
+
+    let mut visited = vec![false; k + 1];
+    let mut postorder = Vec::with_capacity(k + 1);
+    let mut stack = vec![(virtual_exit, 0usize)];
+    visited[virtual_exit] = true;
+    while let Some((u, idx)) = stack.last_mut() {
+        let cur = *u;
+        if *idx < rev_succs[cur].len() {
+            let next = rev_succs[cur][*idx];
+            *idx += 1;
+            if !visited[next] {
+                visited[next] = true;
+                stack.push((next, 0));
+            }
+        } else {
+            stack.pop();
+            postorder.push(cur);
+        }
+    }
+    postorder.reverse();
+
+    let mut pos = vec![usize::MAX; k + 1];
+    for (i, &u) in postorder.iter().enumerate() {
+        pos[u] = i;
+    }
+
+    let rlen = postorder.len();
+    let mut idom_r = vec![usize::MAX; rlen];
+    if rlen > 0 {
+        idom_r[0] = 0;
+    }
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
+        while b1 != b2 {
+            while b1 > b2 {
+                b1 = idom[b1];
+            }
+            while b2 > b1 {
+                b2 = idom[b2];
+            }
+        }
+        b1
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 1..rlen {
+            let u = postorder[i];
+            let mut new_idom = usize::MAX;
+            for &p in &rev_preds[u] {
+                let pr = pos[p];
+                if pr == usize::MAX || idom_r[pr] == usize::MAX {
+                    continue;
+                }
+                new_idom = if new_idom == usize::MAX {
+                    pr
+                } else {
+                    intersect(pr, new_idom, &idom_r)
+                };
+            }
+            if new_idom != usize::MAX && idom_r[i] != new_idom {
+                idom_r[i] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    let mut out = FxHashMap::default();
+    for (i, &u) in postorder.iter().enumerate() {
+        if u < k && idom_r[i] != usize::MAX {
+            let p = postorder[idom_r[i]];
+            out.insert(members[u], (p < k).then(|| members[p]));
+        }
+    }
+    out
+}
+
+/// Computes the lowest common post-dominator of `exits` (strictly outside `excluded`),
+/// returning `None` if the exits only reconverge at virtual exit / outside the enclosing region.
+#[allow(clippy::too_many_arguments)]
+fn postdom_lca(
+    exits: &[usize],
+    excluded: &FxHashSet<usize>,
+    rpo_pos: &[usize],
+    ipdom: &[Option<usize>],
+    loop_ipdom: Option<&FxHashMap<usize, Option<usize>>>,
+    active_loop: Option<usize>,
+    loop_exit: Option<usize>,
+    outer_loop_blocks: Option<&FxHashSet<usize>>,
+) -> Option<usize> {
+    if exits.is_empty() {
+        return None;
+    }
+    let next_pdom = |b: usize| -> Option<usize> {
+        if let Some(lm) = loop_ipdom {
+            lm.get(&b).copied().flatten()
+        } else {
+            ipdom.get(b).copied().flatten()
+        }
+    };
+    let collect_chain = |start: usize| -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut cur = Some(start);
+        while let Some(b) = cur {
+            if !seen.insert(b) {
+                break;
+            }
+            chain.push(b);
+            cur = next_pdom(b);
+        }
+        chain
+    };
+
+    let mut common = collect_chain(exits[0]);
+    for &ex in &exits[1..] {
+        let chain = collect_chain(ex);
+        let set: FxHashSet<usize> = chain.into_iter().collect();
+        let pos = common.iter().position(|b| set.contains(b))?;
+        common.drain(..pos);
+    }
+
+    common.into_iter().find(|&m| {
+        !excluded.contains(&m)
+            && rpo_pos.get(m).copied().unwrap_or(usize::MAX) != usize::MAX
+            && Some(m) != active_loop
+            && Some(m) != loop_exit
+            && outer_loop_blocks.is_none_or(|lb| lb.contains(&m))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn structurize_region(
     blocks: &[CfgBlock],
     rpo_pos: &[usize],
     dom: &DomEuler,
     ipdom: &[Option<usize>],
+    loop_ipdom: Option<&FxHashMap<usize, Option<usize>>>,
     loop_headers: &FxHashSet<usize>,
     start: usize,
     stop: Option<usize>,
     active_loop: Option<usize>,
+    loop_exit: Option<usize>,
     loop_blocks: Option<&FxHashSet<usize>>,
     depth: usize,
     max_depth: usize,
@@ -354,6 +525,20 @@ pub(crate) fn structurize_region(
     let mut out = Vec::new();
     let mut cur = start;
     let mut seen = FxHashSet::default();
+
+    let lookup_ipdom = |b: usize| -> Option<usize> {
+        let raw = if let Some(lm) = loop_ipdom {
+            lm.get(&b).copied().flatten()
+        } else {
+            ipdom[b]
+        };
+        raw.filter(|&m| {
+            rpo_pos[m] != usize::MAX
+                && Some(m) != active_loop
+                && Some(m) != loop_exit
+                && loop_blocks.is_none_or(|lb| lb.contains(&m))
+        })
+    };
 
     loop {
         if Some(cur) == stop {
@@ -369,41 +554,180 @@ pub(crate) fn structurize_region(
 
         // Loop header (not currently inside its own body emission).
         if loop_headers.contains(&cur) && active_loop != Some(cur) {
-            let loop_blocks = collect_natural_loop(blocks, cur, dom);
+            let inner_loop_blocks = collect_natural_loop(blocks, cur, dom);
+            if inner_loop_blocks.iter().any(|&b| {
+                matches!(
+                    blocks[b].term,
+                    CfgTerm::Call { .. } | CfgTerm::IndirectReturn { .. }
+                )
+            }) {
+                return None;
+            }
             let mut exits: Vec<usize> = Vec::new();
-            for &lb in &loop_blocks {
+            for &lb in &inner_loop_blocks {
                 for &s in &blocks[lb].succs {
-                    if !loop_blocks.contains(&s) && !exits.contains(&s) {
+                    if !inner_loop_blocks.contains(&s)
+                        && rpo_pos[s] != usize::MAX
+                        && !exits.contains(&s)
+                    {
                         exits.push(s);
                     }
                 }
             }
-            if exits.len() > 1 {
+            exits.sort_by_key(|&b| rpo_pos[b]);
+
+            let mut loop_blks_rpo: Vec<usize> = inner_loop_blocks
+                .iter()
+                .copied()
+                .filter(|&b| rpo_pos[b] != usize::MAX)
+                .collect();
+            loop_blks_rpo.sort_by_key(|&b| rpo_pos[b]);
+
+            if exits.len() <= 1 {
+                let exit = exits.first().copied();
+                let saved_emitted = *emitted_blocks;
+                let inner_ipdom = compute_loop_ipdom(blocks, &inner_loop_blocks, cur);
+                if let Some(body) = structurize_region(
+                    blocks,
+                    rpo_pos,
+                    dom,
+                    ipdom,
+                    Some(&inner_ipdom),
+                    loop_headers,
+                    cur,
+                    exit,
+                    Some(cur),
+                    exit,
+                    Some(&inner_loop_blocks),
+                    depth + 1,
+                    max_depth,
+                    emitted_blocks,
+                    max_emitted_blocks,
+                ) {
+                    out.push(RegionNode::Loop {
+                        header: cur,
+                        exit,
+                        body,
+                    });
+                    match exit {
+                        Some(next) if Some(next) == active_loop => {
+                            out.push(RegionNode::LoopContinue);
+                            break;
+                        }
+                        Some(next) if Some(next) == loop_exit => {
+                            out.push(RegionNode::LoopBreak);
+                            break;
+                        }
+                        Some(next) if Some(next) != stop => {
+                            if let Some(lb) = loop_blocks
+                                && !lb.contains(&next)
+                            {
+                                return None;
+                            }
+                            cur = next;
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+
+                // Local SESE fallback for an unstructurable single-exit loop (avoids failing the entire shader).
+                *emitted_blocks = saved_emitted.saturating_add(loop_blks_rpo.len());
+                if *emitted_blocks > max_emitted_blocks {
+                    return None;
+                }
+                let local_exits = match exit {
+                    Some(ex) if Some(ex) == active_loop => {
+                        vec![(ex, vec![RegionNode::LoopContinue])]
+                    }
+                    Some(ex) if Some(ex) == loop_exit => {
+                        vec![(ex, vec![RegionNode::LoopBreak])]
+                    }
+                    Some(ex) => vec![(ex, Vec::new())],
+                    None => Vec::new(),
+                };
+                out.push(RegionNode::LocalDispatchLoop {
+                    entry: cur,
+                    blocks: loop_blks_rpo,
+                    exits: local_exits,
+                });
+                match exit {
+                    Some(next)
+                        if Some(next) != stop
+                            && Some(next) != active_loop
+                            && Some(next) != loop_exit =>
+                    {
+                        if let Some(lb) = loop_blocks
+                            && !lb.contains(&next)
+                        {
+                            return None;
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+
+            // Multi-exit natural loop (`exits.len() > 1`): wrap ONLY this loop in a local SESE
+            // dispatch loop and structurize each exit continuation up to the lowest common
+            // post-dominator `after_merge` of all exits (guaranteed outside `inner_loop_blocks`).
+            *emitted_blocks = emitted_blocks.saturating_add(loop_blks_rpo.len());
+            if *emitted_blocks > max_emitted_blocks {
                 return None;
             }
-            let exit = exits.first().copied();
-            let body = structurize_loop_body(
-                blocks,
+            let after_merge = postdom_lca(
+                &exits,
+                &inner_loop_blocks,
                 rpo_pos,
-                dom,
                 ipdom,
-                loop_headers,
-                cur,
-                exit,
-                &loop_blocks,
-                depth + 1,
-                max_depth,
-                emitted_blocks,
-                max_emitted_blocks,
-            )?;
-            out.push(RegionNode::Loop {
-                header: cur,
-                exit,
-                body,
+                loop_ipdom,
+                active_loop,
+                loop_exit,
+                loop_blocks,
+            );
+            let eff_stop = after_merge.or(stop);
+            let mut exit_entries: Vec<(usize, Vec<RegionNode>)> = Vec::with_capacity(exits.len());
+            for &ex in &exits {
+                let cont = if Some(ex) == active_loop {
+                    vec![RegionNode::LoopContinue]
+                } else if Some(ex) == loop_exit {
+                    vec![RegionNode::LoopBreak]
+                } else if Some(ex) == eff_stop {
+                    Vec::new()
+                } else if let Some(lb) = loop_blocks
+                    && !lb.contains(&ex)
+                {
+                    return None;
+                } else {
+                    structurize_region(
+                        blocks,
+                        rpo_pos,
+                        dom,
+                        ipdom,
+                        loop_ipdom,
+                        loop_headers,
+                        ex,
+                        eff_stop,
+                        active_loop,
+                        loop_exit,
+                        loop_blocks,
+                        depth + 1,
+                        max_depth,
+                        emitted_blocks,
+                        max_emitted_blocks,
+                    )?
+                };
+                exit_entries.push((ex, cont));
+            }
+            out.push(RegionNode::LocalDispatchLoop {
+                entry: cur,
+                blocks: loop_blks_rpo,
+                exits: exit_entries,
             });
-            match exit {
-                Some(next) if Some(next) != stop => {
-                    cur = next;
+            match after_merge {
+                Some(m) if Some(m) != stop => {
+                    cur = m;
                     continue;
                 }
                 _ => break,
@@ -425,10 +749,10 @@ pub(crate) fn structurize_region(
             }
             CfgTerm::Fallthrough(next) | CfgTerm::Jump(next) => {
                 out.push(RegionNode::Block(cur));
-                if Some(next) == active_loop || Some(next) == stop {
+                if Some(next) == active_loop || Some(next) == loop_exit || Some(next) == stop {
                     break;
                 }
-                // Multi-level break out of an inner loop to an outer block: fall back to DispatchLoop.
+                // Multi-level break out of an inner loop to an outer block: fall back locally.
                 if let Some(lb) = loop_blocks
                     && !lb.contains(&next)
                 {
@@ -441,37 +765,83 @@ pub(crate) fn structurize_region(
                 taken,
                 fallthrough,
             } => {
-                // Inside a loop body, a back-edge/exit branch is handled at loop level ONLY when
-                // both targets are loop header / loop exit; otherwise fall back to DispatchLoop
-                // so no loop interior block can ever be dropped.
-                if active_loop.is_some()
-                    && (Some(taken) == active_loop
-                        || Some(fallthrough) == active_loop
-                        || Some(taken) == stop
-                        || Some(fallthrough) == stop)
-                {
-                    let both_boundary = (Some(taken) == active_loop || Some(taken) == stop)
-                        && (Some(fallthrough) == active_loop || Some(fallthrough) == stop);
-                    if both_boundary {
-                        out.push(RegionNode::Block(cur));
-                        break;
+                let is_loop_boundary = |b: usize| -> bool {
+                    active_loop.is_some() && (Some(b) == active_loop || Some(b) == loop_exit)
+                };
+                let t_bound = is_loop_boundary(taken);
+                let f_bound = is_loop_boundary(fallthrough);
+
+                if t_bound && f_bound {
+                    out.push(RegionNode::Block(cur));
+                    break;
+                }
+                if t_bound && !f_bound {
+                    let then_node = if Some(taken) == active_loop {
+                        RegionNode::LoopContinue
                     } else {
+                        RegionNode::LoopBreak
+                    };
+                    out.push(RegionNode::Selection {
+                        header: cur,
+                        cond,
+                        then_region: vec![then_node],
+                        else_region: Vec::new(),
+                    });
+                    if Some(fallthrough) == stop {
+                        break;
+                    }
+                    if let Some(lb) = loop_blocks
+                        && !lb.contains(&fallthrough)
+                    {
                         return None;
                     }
+                    cur = fallthrough;
+                    continue;
                 }
-                let merge = ipdom[cur];
-                let then_region = if Some(taken) == merge {
+                if f_bound && !t_bound {
+                    let else_node = if Some(fallthrough) == active_loop {
+                        RegionNode::LoopContinue
+                    } else {
+                        RegionNode::LoopBreak
+                    };
+                    out.push(RegionNode::Selection {
+                        header: cur,
+                        cond,
+                        then_region: Vec::new(),
+                        else_region: vec![else_node],
+                    });
+                    if Some(taken) == stop {
+                        break;
+                    }
+                    if let Some(lb) = loop_blocks
+                        && !lb.contains(&taken)
+                    {
+                        return None;
+                    }
+                    cur = taken;
+                    continue;
+                }
+
+                let merge = lookup_ipdom(cur);
+                let eff_stop = merge.or(stop);
+                let then_region = if Some(taken) == eff_stop {
                     Vec::new()
+                } else if let Some(lb) = loop_blocks
+                    && !lb.contains(&taken)
+                {
+                    return None;
                 } else {
                     structurize_region(
                         blocks,
                         rpo_pos,
                         dom,
                         ipdom,
+                        loop_ipdom,
                         loop_headers,
                         taken,
-                        merge.or(stop),
+                        eff_stop,
                         active_loop,
+                        loop_exit,
                         loop_blocks,
                         depth + 1,
                         max_depth,
@@ -479,18 +849,24 @@ pub(crate) fn structurize_region(
                         max_emitted_blocks,
                     )?
                 };
-                let else_region = if Some(fallthrough) == merge {
+                let else_region = if Some(fallthrough) == eff_stop {
                     Vec::new()
+                } else if let Some(lb) = loop_blocks
+                    && !lb.contains(&fallthrough)
+                {
+                    return None;
                 } else {
                     structurize_region(
                         blocks,
                         rpo_pos,
                         dom,
                         ipdom,
+                        loop_ipdom,
                         loop_headers,
                         fallthrough,
-                        merge.or(stop),
+                        eff_stop,
                         active_loop,
+                        loop_exit,
                         loop_blocks,
                         depth + 1,
                         max_depth,
@@ -506,14 +882,6 @@ pub(crate) fn structurize_region(
                 });
                 match merge {
                     Some(m) if Some(m) != stop => {
-                        if rpo_pos[m] == usize::MAX {
-                            break;
-                        }
-                        if let Some(lb) = loop_blocks
-                            && !lb.contains(&m)
-                        {
-                            break;
-                        }
                         cur = m;
                     }
                     _ => break,
@@ -523,38 +891,6 @@ pub(crate) fn structurize_region(
     }
 
     Some(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn structurize_loop_body(
-    blocks: &[CfgBlock],
-    rpo_pos: &[usize],
-    dom: &DomEuler,
-    ipdom: &[Option<usize>],
-    loop_headers: &FxHashSet<usize>,
-    header: usize,
-    exit: Option<usize>,
-    loop_blocks: &FxHashSet<usize>,
-    depth: usize,
-    max_depth: usize,
-    emitted_blocks: &mut usize,
-    max_emitted_blocks: usize,
-) -> Option<Vec<RegionNode>> {
-    structurize_region(
-        blocks,
-        rpo_pos,
-        dom,
-        ipdom,
-        loop_headers,
-        header,
-        exit,
-        Some(header),
-        Some(loop_blocks),
-        depth,
-        max_depth,
-        emitted_blocks,
-        max_emitted_blocks,
-    )
 }
 
 fn collect_natural_loop(blocks: &[CfgBlock], header: usize, dom: &DomEuler) -> FxHashSet<usize> {

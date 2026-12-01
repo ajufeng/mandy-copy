@@ -576,7 +576,7 @@ fn ensure_available_in_post(
                 func: df,
                 block: db,
                 inst: di,
-            } if df == func && !post_set.contains(&db) => (db, di, info.ty),
+            } if df == func && db != BlockId(0) && !post_set.contains(&db) => (db, di, info.ty),
             _ => return val,
         }
     };

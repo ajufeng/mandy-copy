@@ -4,7 +4,7 @@
 //! - `%fmt_enc_chan(mode, val, w, is_signed)`: exact single-rounded UNORM/SNORM in 32-bit halves
 
 use smallvec::SmallVec;
-use vk_spv_ir::{FuncId, GlslOp, InstFlags, Op, StructMember, ValueId};
+use vk_spv_ir::{FuncId, GlslOp, InstFlags, Op, ValueId};
 
 use super::LowerCtx;
 use super::mem_format_tables::{
@@ -72,11 +72,7 @@ pub fn ensure_fmt_norm_fn(ctx: &mut LowerCtx<'_>) -> FuncId {
     let p1 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::IMul(m, r_lh));
     let p1_lo = ctx.b.shift_left(p1, c16);
     let p1_hi = ctx.b.shift_right_logical(p1, c16);
-    let pair_ty = ctx.b.ty_struct(
-        Some("CarryPair"),
-        vec![StructMember::plain(u32_ty), StructMember::plain(u32_ty)],
-        false,
-    );
+    let pair_ty = ctx.abi.ensure_carry_pair_ty(&mut ctx.b);
     let add_st = ctx
         .b
         .emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(p0, p1_lo));
@@ -411,11 +407,7 @@ pub fn ensure_fmt_enc_chan_fn(ctx: &mut LowerCtx<'_>) -> FuncId {
         .emit_val(u32_ty, InstFlags::NONE, Op::IMul(m_hi, scale));
     let p1_lo = ctx.b.shift_left(p1, c16);
     let p1_hi = ctx.b.shift_right_logical(p1, c16);
-    let pair_ty = ctx.b.ty_struct(
-        Some("CarryPair"),
-        vec![StructMember::plain(u32_ty), StructMember::plain(u32_ty)],
-        false,
-    );
+    let pair_ty = ctx.abi.ensure_carry_pair_ty(&mut ctx.b);
     let st0 = ctx
         .b
         .emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(p0, p1_lo));

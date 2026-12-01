@@ -5,7 +5,9 @@
 //! and `OpGroupNonUniformQuad*` for fragment quad-local `ds_swizzle_b32`.
 
 use vk_rdna_decode::DsSwizzleMode;
-use vk_spv_ir::{InstFlags, IrBuilder, Op, Scope, ShaderStage, ValueId, WaveSize};
+use vk_spv_ir::{
+    ConstValue, InstFlags, IrBuilder, Op, Scope, ShaderStage, ValueDef, ValueId, WaveSize,
+};
 
 use super::{
     ExecMaskOp, LaneMask, WaveOps, WaveState, combine_mask_word, compute_dpp16_src_lane,
@@ -22,14 +24,6 @@ impl NativeWave {
         let u32_ty = b.ty_u32();
         let v4u32_ty = b.ty_vec(u32_ty, 4);
         let c_true = b.const_bool(true);
-        let any_run = b.emit_val(
-            bool_ty,
-            InstFlags::NONE,
-            Op::GroupNonUniformAny {
-                scope: Scope::Subgroup,
-                pred: c_true,
-            },
-        );
         let bal_run = b.emit_val(
             v4u32_ty,
             InstFlags::NONE,
@@ -46,8 +40,22 @@ impl NativeWave {
                 value: bal_run,
             },
         );
-        let own = st.load_subgroup_local_id(b);
-        b.select(any_run, lsb_run, own)
+        if st.stage == ShaderStage::Fragment {
+            let any_run = b.emit_val(
+                bool_ty,
+                InstFlags::NONE,
+                Op::GroupNonUniformAny {
+                    scope: Scope::Subgroup,
+                    pred: c_true,
+                },
+            );
+            let own = st.load_subgroup_local_id(b);
+            b.select(any_run, lsb_run, own)
+        } else {
+            // Non-fragment stages have no helper invocations, so at least one physical lane is
+            // always active when this instruction executes.
+            lsb_run
+        }
     }
 }
 
@@ -98,6 +106,19 @@ impl WaveOps for NativeWave {
         val: ValueId,
         active: ValueId,
     ) -> ValueId {
+        if st.stage != ShaderStage::Fragment
+            && matches!(b.module().value(active).def, ValueDef::Const(ConstValue::Bool(true)))
+        {
+            let val_ty = b.module().value_ty(val);
+            return b.emit_val(
+                val_ty,
+                InstFlags::NONE,
+                Op::GroupNonUniformBroadcastFirst {
+                    scope: Scope::Subgroup,
+                    value: val,
+                },
+            );
+        }
         let bool_ty = b.ty_bool();
         let u32_ty = b.ty_u32();
         let v4u32_ty = b.ty_vec(u32_ty, 4);

@@ -1,7 +1,7 @@
 //! Scalar ALU helpers (`SOPC`, `SOPK`, `iadd_carry_ty`, `wqm_word`, 64-bit shifts, bitops).
 
 use vk_rdna_decode::{MachineInst, Opcode};
-use vk_spv_ir::{GlslOp, InstFlags, Op, StructMember, TypeId, ValueId, WaveSize};
+use vk_spv_ir::{GlslOp, InstFlags, Op, TypeId, ValueId, WaveSize};
 
 use super::LowerCtx;
 use crate::error::CompileError;
@@ -159,12 +159,7 @@ pub(crate) fn lower_sopc_sopk(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Res
 }
 
 pub(crate) fn iadd_carry_ty(ctx: &mut LowerCtx<'_>) -> TypeId {
-    let u32_ty = ctx.b.ty_u32();
-    ctx.b.ty_struct(
-        None,
-        vec![StructMember::plain(u32_ty), StructMember::plain(u32_ty)],
-        false,
-    )
+    ctx.abi.ensure_carry_pair_ty(&mut ctx.b)
 }
 
 /// 4-bit nibble OR-smear for `s_wqm_b32`/`s_wqm_b64`.

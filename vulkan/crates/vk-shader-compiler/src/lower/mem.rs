@@ -6,7 +6,7 @@
 //! - `SQ_RSRC_BUF.TYPE == 0` guard (`w3 < 0x4000_0000`) on `MUBUF`/`MTBUF`/`s_buffer_load*`
 
 use vk_rdna_decode::{Encoding, MachineInst, Opcode, OperandKind, SpecialReg};
-use vk_spv_ir::{InstFlags, MemoryAccess, Op, Scope, SelectionControl, ValueId};
+use vk_spv_ir::{ConstValue, InstFlags, MemoryAccess, Op, Scope, SelectionControl, ValueDef, ValueId};
 
 use super::LowerCtx;
 use super::mem_ds_exp::{emit_atomic_u32, lower_ds, lower_exp};
@@ -78,14 +78,7 @@ fn mul_u32_by_stride_u64(ctx: &mut LowerCtx<'_>, a: ValueId, stride: ValueId) ->
     let p1 = ctx.b.emit_val(u32_ty, InstFlags::NONE, Op::IMul(a_hi, stride));
     let p1_lo_sh = ctx.b.shift_left(p1, c16);
     let p1_hi = ctx.b.shift_right_logical(p1, c16);
-    let pair_ty = ctx.b.ty_struct(
-        Some("CarryPair"),
-        vec![
-            vk_spv_ir::StructMember::plain(u32_ty),
-            vk_spv_ir::StructMember::plain(u32_ty),
-        ],
-        false,
-    );
+    let pair_ty = ctx.abi.ensure_carry_pair_ty(&mut ctx.b);
     let sum_st = ctx
         .b
         .emit_val(pair_ty, InstFlags::NONE, Op::IAddCarry(p0, p1_lo_sh));
@@ -141,6 +134,12 @@ pub(crate) fn psb_load_u32(
     };
 
     if let Some(cond) = full_guard {
+        if matches!(
+            ctx.b.module().value(cond).def,
+            ValueDef::Const(ConstValue::Bool(true))
+        ) {
+            return do_load(ctx);
+        }
         let hdr_blk = ctx.b.current_block();
         let body_blk = ctx.b.create_block(Some("psb_ld_ok"));
         let merge_blk = ctx.b.create_block(Some("psb_ld_end"));
@@ -158,6 +157,95 @@ pub(crate) fn psb_load_u32(
     } else {
         do_load(ctx)
     }
+}
+
+/// Loads `count` consecutive 32-bit dwords from a bounds-checked buffer (`s_buffer_load_dwordx*`
+/// or `buffer_load_dwordx*`) under a SINGLE `if (ok_0)` diamond when `!address_guard` and
+/// `count > 1`.
+///
+/// Exactness proof:
+/// - `off64` is bounded below `2^48`, so `dword_i` (`i >= 1`) can only be in bounds if `dword_0`
+///   is in bounds (`ok_0 = base_guard && off64 + 4 <= total_bytes64`).
+/// - Inside `if (ok_0)`, `base_addr` is guaranteed valid and mapped, and `rem64 = total_bytes64 - off64 >= 4`
+///   cannot underflow.
+/// - For each `i = 1..count`, `in_i = rem64 >= 4 * (i + 1)`. We load from
+///   `safe_addr_i = base_addr + (in_i ? 4*i : 0)` (which is either the valid `dword_i` address or
+///   the already-proven-valid `base_addr`, never OOB) and select `in_i ? raw_i : 0`.
+fn psb_load_buffer_dwords(
+    ctx: &mut LowerCtx<'_>,
+    base_addr: ValueId,
+    off64: ValueId,
+    total_bytes64: ValueId,
+    base_guard: ValueId,
+    count: u8,
+    glc_dlc: bool,
+) -> Vec<ValueId> {
+    let u32_ty = ctx.b.ty_u32();
+    let u64_ty = ctx.b.ty_u64();
+    let bool_ty = ctx.b.ty_bool();
+    if count <= 1 || ctx.key.address_guard {
+        let mut out = Vec::with_capacity(usize::from(count));
+        for i in 0..count {
+            let off_i64 = if i == 0 {
+                off64
+            } else {
+                let ci64 = ctx.b.const_u64(u64::from(i) * 4);
+                ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64))
+            };
+            let in_b = super::mem_bounds::check_buf_bounds(ctx, off_i64, total_bytes64, 4);
+            let ok = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_guard, in_b));
+            let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
+            out.push(psb_load_u32(ctx, addr, Some(ok), glc_dlc));
+        }
+        return out;
+    }
+
+    let in_0 = super::mem_bounds::check_buf_bounds(ctx, off64, total_bytes64, 4);
+    let ok_0 = ctx
+        .b
+        .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(base_guard, in_0));
+
+    let hdr_blk = ctx.b.current_block();
+    let body_blk = ctx.b.create_block(Some("psb_bld_ok"));
+    let merge_blk = ctx.b.create_block(Some("psb_bld_end"));
+    ctx.b.set_lane_divergent_guard(body_blk, true);
+    ctx.b.selection_merge(merge_blk, SelectionControl::None);
+    ctx.b.branch_cond(ok_0, body_blk, merge_blk);
+
+    ctx.b.switch_to_block(body_blk);
+    let mut loaded = Vec::with_capacity(usize::from(count));
+    let v0 = psb_load_u32(ctx, base_addr, None, glc_dlc);
+    loaded.push(v0);
+
+    let rem64 = ctx
+        .b
+        .emit_val(u64_ty, InstFlags::NONE, Op::ISub(total_bytes64, off64));
+    let c0_u32 = ctx.b.const_u32(0);
+    for i in 1..count {
+        let need_i = ctx.b.const_u64(u64::from(i + 1) * 4);
+        let in_i = ctx
+            .b
+            .emit_val(bool_ty, InstFlags::NONE, Op::UGreaterThanEqual(rem64, need_i));
+        let delta_c = ctx.b.const_u32(u32::from(i) * 4);
+        let delta_u32 = ctx.b.select(in_i, delta_c, c0_u32);
+        let delta_u64 = ctx.zext_u32_to_u64(delta_u32);
+        let safe_addr = ctx
+            .b
+            .emit_val(u64_ty, InstFlags::NONE, Op::IAdd(base_addr, delta_u64));
+        let raw_i = psb_load_u32(ctx, safe_addr, None, glc_dlc);
+        loaded.push(ctx.b.select(in_i, raw_i, c0_u32));
+    }
+    ctx.b.branch(merge_blk);
+
+    ctx.b.switch_to_block(merge_blk);
+    let zero = ctx.b.const_u32(0);
+    let mut out = Vec::with_capacity(usize::from(count));
+    for v in loaded {
+        out.push(ctx.b.phi(u32_ty, &[(v, body_blk), (zero, hdr_blk)]));
+    }
+    out
 }
 
 pub(crate) fn psb_store_u32(
@@ -190,6 +278,13 @@ pub(crate) fn psb_store_u32(
     };
 
     if let Some(cond) = full_guard {
+        if matches!(
+            ctx.b.module().value(cond).def,
+            ValueDef::Const(ConstValue::Bool(true))
+        ) {
+            do_store(ctx);
+            return;
+        }
         let body_blk = ctx.b.create_block(Some("psb_st_ok"));
         let merge_blk = ctx.b.create_block(Some("psb_st_end"));
         ctx.b.set_lane_divergent_guard(body_blk, true);
@@ -243,7 +338,6 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
     let flags = inst.mem_flags();
     let glc_dlc = flags.glc || flags.dlc;
     let u64_ty = ctx.b.ty_u64();
-    let bool_ty = ctx.b.ty_bool();
 
     match inst.opcode {
         Opcode::SDcacheInv
@@ -323,16 +417,9 @@ fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), CompileE
             let off64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(soff64, imm64));
             let w2_64 = ctx.zext_u32_to_u64(w2);
             let base_addr = build_bda_u64(ctx, w0, base_hi, off64);
-            for i in 0..count {
-                let ci64 = ctx.b.const_u64(u64::from(i) * 4);
-                let off_i64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64));
-                let in_rec = super::mem_bounds::check_buf_bounds(ctx, off_i64, w2_64, 4);
-                let ok = ctx
-                    .b
-                    .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(is_buf, in_rec));
-                let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
-                let v = psb_load_u32(ctx, addr, Some(ok), glc_dlc);
-                ctx.write_op_u32_offset(inst.dst, i, v);
+            let vals = psb_load_buffer_dwords(ctx, base_addr, off64, w2_64, is_buf, count, glc_dlc);
+            for (i, v) in vals.into_iter().enumerate() {
+                ctx.write_op_u32_offset(inst.dst, i as u8, v);
             }
             Ok(())
         }
@@ -395,10 +482,42 @@ fn lower_flat_global(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), C
                 Opcode::GlobalLoadDwordx3 | Opcode::FlatLoadDwordx3 => 3,
                 _ => 4,
             };
-            for i in 0..count {
-                let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
-                let val = psb_load_u32(ctx, addr, Some(active), glc_dlc);
-                ctx.write_op_u32_offset(inst.dst, i, val);
+            let active_always_true = matches!(
+                ctx.b.module().value(active).def,
+                ValueDef::Const(ConstValue::Bool(true))
+            );
+            if count > 1 && !ctx.key.address_guard && !active_always_true {
+                let u32_ty = ctx.b.ty_u32();
+                let hdr_blk = ctx.b.current_block();
+                let body_blk = ctx.b.create_block(Some("psb_gld_ok"));
+                let merge_blk = ctx.b.create_block(Some("psb_gld_end"));
+                ctx.b.set_lane_divergent_guard(body_blk, true);
+                ctx.b.selection_merge(merge_blk, SelectionControl::None);
+                ctx.b.branch_cond(active, body_blk, merge_blk);
+
+                ctx.b.switch_to_block(body_blk);
+                let mut loaded = Vec::with_capacity(usize::from(count));
+                for i in 0..count {
+                    let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
+                    loaded.push(psb_load_u32(ctx, addr, None, glc_dlc));
+                }
+                ctx.b.branch(merge_blk);
+
+                ctx.b.switch_to_block(merge_blk);
+                let zero = ctx.b.const_u32(0);
+                let mut merged_vals = Vec::with_capacity(loaded.len());
+                for v in loaded {
+                    merged_vals.push(ctx.b.phi(u32_ty, &[(v, body_blk), (zero, hdr_blk)]));
+                }
+                for (i, merged) in merged_vals.into_iter().enumerate() {
+                    ctx.write_op_u32_offset(inst.dst, i as u8, merged);
+                }
+            } else {
+                for i in 0..count {
+                    let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
+                    let val = psb_load_u32(ctx, addr, Some(active), glc_dlc);
+                    ctx.write_op_u32_offset(inst.dst, i, val);
+                }
             }
             Ok(())
         }
@@ -417,10 +536,34 @@ fn lower_flat_global(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), C
                 Opcode::GlobalStoreDwordx3 | Opcode::FlatStoreDwordx3 => 3,
                 _ => 4,
             };
-            for i in 0..count {
-                let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
-                let v = ctx.read_op_u32_offset(inst.src[1], i, false);
-                psb_store_u32(ctx, addr, v, Some(active), glc_dlc);
+            let active_always_true = matches!(
+                ctx.b.module().value(active).def,
+                ValueDef::Const(ConstValue::Bool(true))
+            );
+            if count > 1 && !ctx.key.address_guard && !active_always_true {
+                let mut vals = Vec::with_capacity(usize::from(count));
+                for i in 0..count {
+                    vals.push(ctx.read_op_u32_offset(inst.src[1], i, false));
+                }
+                let body_blk = ctx.b.create_block(Some("psb_gst_ok"));
+                let merge_blk = ctx.b.create_block(Some("psb_gst_end"));
+                ctx.b.set_lane_divergent_guard(body_blk, true);
+                ctx.b.selection_merge(merge_blk, SelectionControl::None);
+                ctx.b.branch_cond(active, body_blk, merge_blk);
+
+                ctx.b.switch_to_block(body_blk);
+                for (i, v) in vals.into_iter().enumerate() {
+                    let addr = addr_plus_u64(ctx, base_addr, u64::from(i as u8) * 4);
+                    psb_store_u32(ctx, addr, v, None, glc_dlc);
+                }
+                ctx.b.branch(merge_blk);
+                ctx.b.switch_to_block(merge_blk);
+            } else {
+                for i in 0..count {
+                    let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
+                    let v = ctx.read_op_u32_offset(inst.src[1], i, false);
+                    psb_store_u32(ctx, addr, v, Some(active), glc_dlc);
+                }
             }
             Ok(())
         }
@@ -693,16 +836,17 @@ fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &MachineInst) -> Result<(), Compil
                 Opcode::BufferLoadDwordx3 => 3,
                 _ => 4,
             };
-            for i in 0..count {
-                let ci64 = ctx.b.const_u64(u64::from(i) * 4);
-                let off_i64 = ctx.b.emit_val(u64_ty, InstFlags::NONE, Op::IAdd(off64, ci64));
-                let in_b = super::mem_bounds::check_buf_bounds(ctx, off_i64, total_bytes64, 4);
-                let ok = ctx
-                    .b
-                    .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
-                let addr = addr_plus_u64(ctx, base_addr, u64::from(i) * 4);
-                let val = psb_load_u32(ctx, addr, Some(ok), glc_dlc);
-                ctx.write_op_u32_offset(inst.dst, i, val);
+            let vals = psb_load_buffer_dwords(
+                ctx,
+                base_addr,
+                off64,
+                total_bytes64,
+                act_buf,
+                count,
+                glc_dlc,
+            );
+            for (i, val) in vals.into_iter().enumerate() {
+                ctx.write_op_u32_offset(inst.dst, i as u8, val);
             }
             Ok(())
         }

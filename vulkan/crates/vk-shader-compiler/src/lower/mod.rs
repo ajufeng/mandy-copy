@@ -312,15 +312,25 @@ impl<'a> LowerCtx<'a> {
                             }
                             self.b.ret();
                         }
-                        CfgTerm::CondBranch { cond, taken, .. } => {
+                        CfgTerm::CondBranch {
+                            cond,
+                            taken,
+                            fallthrough,
+                        } => {
                             if let Some(lt) = enclosing_loop {
                                 let cond_val = self.eval_branch_cond(cond);
                                 self.invalidate_ssa_cache();
-                                if taken == lt.header {
-                                    self.b.branch_cond(cond_val, lt.cont_blk, lt.merge_blk);
+                                let t_blk = if taken == lt.header {
+                                    lt.cont_blk
                                 } else {
-                                    self.b.branch_cond(cond_val, lt.merge_blk, lt.cont_blk);
-                                }
+                                    lt.merge_blk
+                                };
+                                let f_blk = if fallthrough == lt.header {
+                                    lt.cont_blk
+                                } else {
+                                    lt.merge_blk
+                                };
+                                self.b.branch_cond(cond_val, t_blk, f_blk);
                             }
                         }
                         CfgTerm::Fallthrough(next) | CfgTerm::Jump(next) => {
@@ -344,40 +354,93 @@ impl<'a> LowerCtx<'a> {
                     else_region,
                 } => {
                     self.lower_basic_block_body(*header)?;
-                    let cond_val = self.eval_branch_cond(*cond);
+                    if then_region.is_empty() && else_region.is_empty() {
+                        continue;
+                    }
                     // Flush SSA cache before branching so both arms see consistent Function vars
                     // and no value defined inside an arm escapes across OpSelectionMerge.
-                    self.invalidate_ssa_cache();
+                    if then_region.is_empty() {
+                        // Invert `cond` when `then` is empty so `s_cbranch_execz` / `scc0` / `vccz`
+                        // avoids an extra `OpLogicalNot` and jumps directly to `merge_blk`.
+                        let inv_cond = match *cond {
+                            BranchCond::Scc0 => BranchCond::Scc1,
+                            BranchCond::Scc1 => BranchCond::Scc0,
+                            BranchCond::VccZ => BranchCond::VccNz,
+                            BranchCond::VccNz => BranchCond::VccZ,
+                            BranchCond::ExecZ => BranchCond::ExecNz,
+                            BranchCond::ExecNz => BranchCond::ExecZ,
+                        };
+                        let run_else = self.eval_branch_cond(inv_cond);
+                        self.invalidate_ssa_cache();
 
-                    let then_blk = self.b.create_block(Some("sel_then"));
-                    let else_blk = self.b.create_block(Some("sel_else"));
-                    let merge_blk = self.b.create_block(Some("sel_merge"));
+                        let else_blk = self.b.create_block(Some("sel_else"));
+                        let merge_blk = self.b.create_block(Some("sel_merge"));
+                        self.b.selection_merge(merge_blk, SelectionControl::None);
+                        self.b.branch_cond(run_else, else_blk, merge_blk);
 
-                    self.b.selection_merge(merge_blk, SelectionControl::None);
-                    self.b.branch_cond(cond_val, then_blk, else_blk);
+                        self.b.switch_to_block(else_blk);
+                        self.invalidate_ssa_cache();
+                        self.lower_region_list(else_region, enclosing_loop)?;
+                        if !self.cur_block_terminated() {
+                            self.b.branch(merge_blk);
+                        }
+                        self.invalidate_ssa_cache();
 
-                    let mut merge_has_pred = false;
-                    self.b.switch_to_block(then_blk);
-                    self.invalidate_ssa_cache();
-                    self.lower_region_list(then_region, enclosing_loop)?;
-                    if !self.cur_block_terminated() {
-                        self.b.branch(merge_blk);
-                        merge_has_pred = true;
-                    }
-                    self.invalidate_ssa_cache();
+                        self.b.switch_to_block(merge_blk);
+                        self.invalidate_ssa_cache();
+                    } else if else_region.is_empty() {
+                        let cond_val = self.eval_branch_cond(*cond);
+                        self.invalidate_ssa_cache();
 
-                    self.b.switch_to_block(else_blk);
-                    self.lower_region_list(else_region, enclosing_loop)?;
-                    if !self.cur_block_terminated() {
-                        self.b.branch(merge_blk);
-                        merge_has_pred = true;
-                    }
-                    self.invalidate_ssa_cache();
+                        let then_blk = self.b.create_block(Some("sel_then"));
+                        let merge_blk = self.b.create_block(Some("sel_merge"));
+                        self.b.selection_merge(merge_blk, SelectionControl::None);
+                        self.b.branch_cond(cond_val, then_blk, merge_blk);
 
-                    self.b.switch_to_block(merge_blk);
-                    self.invalidate_ssa_cache();
-                    if !merge_has_pred {
-                        self.b.unreachable();
+                        self.b.switch_to_block(then_blk);
+                        self.invalidate_ssa_cache();
+                        self.lower_region_list(then_region, enclosing_loop)?;
+                        if !self.cur_block_terminated() {
+                            self.b.branch(merge_blk);
+                        }
+                        self.invalidate_ssa_cache();
+
+                        self.b.switch_to_block(merge_blk);
+                        self.invalidate_ssa_cache();
+                    } else {
+                        let cond_val = self.eval_branch_cond(*cond);
+                        self.invalidate_ssa_cache();
+
+                        let then_blk = self.b.create_block(Some("sel_then"));
+                        let else_blk = self.b.create_block(Some("sel_else"));
+                        let merge_blk = self.b.create_block(Some("sel_merge"));
+
+                        self.b.selection_merge(merge_blk, SelectionControl::None);
+                        self.b.branch_cond(cond_val, then_blk, else_blk);
+
+                        let mut merge_has_pred = false;
+                        self.b.switch_to_block(then_blk);
+                        self.invalidate_ssa_cache();
+                        self.lower_region_list(then_region, enclosing_loop)?;
+                        if !self.cur_block_terminated() {
+                            self.b.branch(merge_blk);
+                            merge_has_pred = true;
+                        }
+                        self.invalidate_ssa_cache();
+
+                        self.b.switch_to_block(else_blk);
+                        self.lower_region_list(else_region, enclosing_loop)?;
+                        if !self.cur_block_terminated() {
+                            self.b.branch(merge_blk);
+                            merge_has_pred = true;
+                        }
+                        self.invalidate_ssa_cache();
+
+                        self.b.switch_to_block(merge_blk);
+                        self.invalidate_ssa_cache();
+                        if !merge_has_pred {
+                            self.b.unreachable();
+                        }
                     }
                 }
                 RegionNode::Loop { header, exit, body } => {
@@ -442,8 +505,27 @@ impl<'a> LowerCtx<'a> {
                     self.b.switch_to_block(merge_blk);
                     self.invalidate_ssa_cache();
                 }
+                RegionNode::LoopBreak => {
+                    if let Some(lt) = enclosing_loop {
+                        self.invalidate_ssa_cache();
+                        self.b.branch(lt.merge_blk);
+                    }
+                }
+                RegionNode::LoopContinue => {
+                    if let Some(lt) = enclosing_loop {
+                        self.invalidate_ssa_cache();
+                        self.b.branch(lt.cont_blk);
+                    }
+                }
                 RegionNode::DispatchLoop { blocks } => {
                     self.lower_dispatch_loop(blocks)?;
+                }
+                RegionNode::LocalDispatchLoop {
+                    entry,
+                    blocks,
+                    exits,
+                } => {
+                    self.lower_local_dispatch_loop(*entry, blocks, exits, enclosing_loop)?;
                 }
             }
         }
@@ -552,6 +634,216 @@ impl<'a> LowerCtx<'a> {
 
         self.b.switch_to_block(merge_blk);
         self.invalidate_ssa_cache();
+        Ok(())
+    }
+
+    fn lower_local_dispatch_loop(
+        &mut self,
+        entry: usize,
+        blocks: &[usize],
+        exits: &[(usize, Vec<RegionNode>)],
+        enclosing_loop: Option<LoopTargets>,
+    ) -> Result<(), CompileError> {
+        self.invalidate_ssa_cache();
+        let u32_ty = self.b.ty_u32();
+        let bool_ty = self.b.ty_bool();
+        let (_, pc_var) = self.b.add_local_var(u32_ty, Some("ldisp_pc"));
+        let (_, done_var) = self.b.add_local_var(bool_ty, Some("ldisp_done"));
+        let (_, trip_var) = self.b.add_local_var(u32_ty, Some("ldisp_trip"));
+        let c0 = self.b.const_u32(0);
+        let c_entry = self.b.const_u32(entry as u32);
+        let c_done = self.b.const_u32(u32::MAX);
+        let c_false = self.b.const_bool(false);
+        let c_true = self.b.const_bool(true);
+        self.b.store(pc_var, c_entry, MemoryAccess::NONE);
+        self.b.store(done_var, c_false, MemoryAccess::NONE);
+        self.b.store(trip_var, c0, MemoryAccess::NONE);
+
+        let in_loop: FxHashSet<usize> = blocks.iter().copied().collect();
+        let has_endpgm = blocks
+            .iter()
+            .any(|&b| matches!(self.cfg.blocks[b].term, CfgTerm::EndPgm));
+
+        let hdr_blk = self.b.create_block(Some("ldisp_hdr"));
+        let body_blk = self.b.create_block(Some("ldisp_body"));
+        let cont_blk = self.b.create_block(Some("ldisp_cont"));
+        let merge_blk = self.b.create_block(Some("ldisp_merge"));
+        let sw_merge = self.b.create_block(Some("ldisp_sw_merge"));
+        let sw_default = self.b.create_block(Some("ldisp_sw_default"));
+
+        self.b.branch(hdr_blk);
+
+        self.b.switch_to_block(hdr_blk);
+        let cur_pc = self
+            .b
+            .load(u32_ty, pc_var, MemoryAccess::NONE, InstFlags::NONE);
+        let is_done = self
+            .b
+            .load(bool_ty, done_var, MemoryAccess::NONE, InstFlags::NONE);
+        let not_done = self
+            .b
+            .emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(is_done));
+        let keep_going = if self.key.loop_limit > 0 {
+            let cur_trip = self
+                .b
+                .load(u32_ty, trip_var, MemoryAccess::NONE, InstFlags::NONE);
+            let lim = self.b.const_u32(self.key.loop_limit);
+            let under_lim = self.b.uless_than(cur_trip, lim);
+            self.b.emit_val(
+                bool_ty,
+                InstFlags::NONE,
+                Op::LogicalAnd(not_done, under_lim),
+            )
+        } else {
+            not_done
+        };
+        self.b.loop_merge(merge_blk, cont_blk, LoopControl::None);
+        self.b.branch_cond(keep_going, body_blk, merge_blk);
+
+        let mut case_targets = Vec::with_capacity(blocks.len());
+        let mut case_blks = Vec::with_capacity(blocks.len());
+        for &bid in blocks {
+            let name = format!("ldisp_b{bid}");
+            let cb = self.b.create_block(Some(&name));
+            case_targets.push((bid as u32, cb));
+            case_blks.push((bid, cb));
+        }
+
+        self.b.switch_to_block(body_blk);
+        self.b.selection_merge(sw_merge, SelectionControl::None);
+        self.b.switch(cur_pc, sw_default, &case_targets);
+
+        for (bid, cb) in case_blks {
+            self.b.switch_to_block(cb);
+            self.invalidate_ssa_cache();
+            self.lower_basic_block_body(bid)?;
+            match self.cfg.blocks[bid].term {
+                CfgTerm::Fallthrough(s) | CfgTerm::Jump(s) => {
+                    let ns = self.b.const_u32(s as u32);
+                    self.b.store(pc_var, ns, MemoryAccess::NONE);
+                    if !in_loop.contains(&s) {
+                        self.b.store(done_var, c_true, MemoryAccess::NONE);
+                    }
+                }
+                CfgTerm::CondBranch {
+                    cond,
+                    taken,
+                    fallthrough,
+                } => {
+                    let cv = self.eval_branch_cond(cond);
+                    let t = self.b.const_u32(taken as u32);
+                    let f = self.b.const_u32(fallthrough as u32);
+                    let next_pc = self.b.select(cv, t, f);
+                    self.b.store(pc_var, next_pc, MemoryAccess::NONE);
+                    let t_in = in_loop.contains(&taken);
+                    let f_in = in_loop.contains(&fallthrough);
+                    match (t_in, f_in) {
+                        (true, true) => {}
+                        (false, false) => {
+                            self.b.store(done_var, c_true, MemoryAccess::NONE);
+                        }
+                        (true, false) => {
+                            let leaving = self
+                                .b
+                                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalNot(cv));
+                            self.b.store(done_var, leaving, MemoryAccess::NONE);
+                        }
+                        (false, true) => {
+                            self.b.store(done_var, cv, MemoryAccess::NONE);
+                        }
+                    }
+                }
+                CfgTerm::EndPgm => {
+                    self.b.store(pc_var, c_done, MemoryAccess::NONE);
+                    self.b.store(done_var, c_true, MemoryAccess::NONE);
+                }
+                CfgTerm::Call { .. } | CfgTerm::IndirectReturn { .. } => {
+                    self.b.store(pc_var, c_done, MemoryAccess::NONE);
+                    self.b.store(done_var, c_true, MemoryAccess::NONE);
+                }
+            }
+            self.invalidate_ssa_cache();
+            self.b.branch(sw_merge);
+        }
+
+        self.b.switch_to_block(sw_default);
+        self.b.store(done_var, c_true, MemoryAccess::NONE);
+        self.b.branch(sw_merge);
+
+        self.b.switch_to_block(sw_merge);
+        self.b.branch(cont_blk);
+
+        self.b.switch_to_block(cont_blk);
+        if self.key.loop_limit > 0 {
+            let cur_trip = self
+                .b
+                .load(u32_ty, trip_var, MemoryAccess::NONE, InstFlags::NONE);
+            let c1 = self.b.const_u32(1);
+            let next_trip = self.b.iadd(cur_trip, c1);
+            self.b.store(trip_var, next_trip, MemoryAccess::NONE);
+        }
+        self.b.branch(hdr_blk);
+
+        self.b.switch_to_block(merge_blk);
+        self.invalidate_ssa_cache();
+
+        // Dispatch to any non-empty exit continuations (or early `s_endpgm`).
+        let needs_dispatch = has_endpgm || exits.iter().any(|(_, reg)| !reg.is_empty());
+        if needs_dispatch {
+            let final_pc = self
+                .b
+                .load(u32_ty, pc_var, MemoryAccess::NONE, InstFlags::NONE);
+            let exit_merge = self.b.create_block(Some("ldisp_exit_merge"));
+            let exit_default = self.b.create_block(Some("ldisp_exit_def"));
+            let mut exit_targets: Vec<(u32, vk_spv_ir::BlockId)> = Vec::new();
+            let mut exit_bodies: Vec<(vk_spv_ir::BlockId, &[RegionNode])> = Vec::new();
+            for (ex_id, ex_reg) in exits {
+                if !ex_reg.is_empty() {
+                    let eb = self.b.create_block(Some(&format!("ldisp_ex{ex_id}")));
+                    exit_targets.push((*ex_id as u32, eb));
+                    exit_bodies.push((eb, ex_reg.as_slice()));
+                }
+            }
+            let endpgm_blk = if has_endpgm {
+                let eb = self.b.create_block(Some("ldisp_endpgm"));
+                exit_targets.push((u32::MAX, eb));
+                Some(eb)
+            } else {
+                None
+            };
+
+            self.invalidate_ssa_cache();
+            self.b.selection_merge(exit_merge, SelectionControl::None);
+            self.b.switch(final_pc, exit_default, &exit_targets);
+
+            for (eb, ex_reg) in exit_bodies {
+                self.b.switch_to_block(eb);
+                self.invalidate_ssa_cache();
+                self.lower_region_list(ex_reg, enclosing_loop)?;
+                if !self.cur_block_terminated() {
+                    self.b.branch(exit_merge);
+                }
+                self.invalidate_ssa_cache();
+            }
+
+            if let Some(eb) = endpgm_blk {
+                self.b.switch_to_block(eb);
+                self.invalidate_ssa_cache();
+                if self.key.stage == ShaderStage::Mesh {
+                    self.abi.emit_mesh_epilogue(&mut self.b);
+                } else if self.key.stage == ShaderStage::Fragment {
+                    ps_io::emit_ps_epilogue(self);
+                }
+                self.b.ret();
+                self.invalidate_ssa_cache();
+            }
+
+            self.b.switch_to_block(exit_default);
+            self.b.branch(exit_merge);
+
+            self.b.switch_to_block(exit_merge);
+            self.invalidate_ssa_cache();
+        }
         Ok(())
     }
 

@@ -15,12 +15,15 @@ use super::mem_format_tables::{
 };
 use super::mem_vmem_ext::emit_atomic_masked_rmw_cas;
 
-/// Outlines `%fmt_load_eval[_coh]` taking `(base_lo, base_hi, off_lo, off_hi, tot_lo, tot_hi,
-/// w3, fixed_fmt_arg, act_buf)` and returning `v4u32` (4 decoded+swizzled channels).
+/// Outlines `%fmt_load_eval[_coh]_c{1..4}` taking `(base_lo, base_hi, off_lo, off_hi, tot_lo,
+/// tot_hi, w3, fixed_fmt_arg, act_buf)` and returning `v4u32` (with channels `0..ncomp` decoded
+/// and swizzled, and unused upper channels `>= ncomp` set to `0`).
 /// `fixed_fmt_arg == 0` selects dynamic MUBUF format from `w3[18:12]`; `0x80 | ff` selects MTBUF.
-pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool) -> FuncId {
+pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool, ncomp: u8) -> FuncId {
     let slot = usize::from(glc_dlc);
-    if let Some(fid) = ctx.abi.fmt_load_fns[slot] {
+    let nc = ncomp.clamp(1, 4);
+    let nc_slot = usize::from(nc - 1);
+    if let Some(fid) = ctx.abi.fmt_load_fns[slot][nc_slot] {
         return fid;
     }
     let size_tab = ensure_fmt_size_tab(ctx);
@@ -35,12 +38,12 @@ pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool) -> FuncI
     let bool_ty = ctx.b.ty_bool();
     let v4u32_ty = ctx.b.ty_vec(u32_ty, 4);
     let name = if glc_dlc {
-        "fmt_load_eval_coh"
+        format!("fmt_load_eval_coh_c{nc}")
     } else {
-        "fmt_load_eval"
+        format!("fmt_load_eval_c{nc}")
     };
     let fid = ctx.b.add_function(
-        name,
+        &name,
         v4u32_ty,
         &[
             u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, bool_ty,
@@ -146,14 +149,49 @@ pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool) -> FuncI
         .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(act_buf, in_b));
 
     let mut raw_words = [c0; 5];
-    for (i, slot) in raw_words.iter_mut().enumerate() {
-        let ci = ctx.b.const_u32(i as u32);
-        let need_i = ctx.b.uless_than(ci, need);
-        let ok_i = ctx
-            .b
-            .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(full_in_b, need_i));
-        let a_i = addr_plus_u64(ctx, aligned, (i as u64) * 4);
-        *slot = psb_load_u32(ctx, a_i, Some(ok_i), glc_dlc);
+    if ctx.key.address_guard {
+        for (i, slot) in raw_words.iter_mut().enumerate() {
+            let ci = ctx.b.const_u32(i as u32);
+            let need_i = ctx.b.uless_than(ci, need);
+            let ok_i = ctx
+                .b
+                .emit_val(bool_ty, InstFlags::NONE, Op::LogicalAnd(full_in_b, need_i));
+            let a_i = addr_plus_u64(ctx, aligned, (i as u64) * 4);
+            *slot = psb_load_u32(ctx, a_i, Some(ok_i), glc_dlc);
+        }
+    } else {
+        // Coalesce all 5 dword loads under ONE `if (full_in_b)` diamond: whenever `full_in_b` is
+        // true, `elem_size >= 1` so `need >= 1` and `aligned` (dword 0) is guaranteed valid. For
+        // dwords `i = 1..5`, redirect `i >= need` reads to `aligned` and select `0`, avoiding
+        // 4 extra branches per call site (8 blocks/call after driver inlining).
+        let hdr_blk = ctx.b.current_block();
+        let body_blk = ctx.b.create_block(Some("fmt_ld_ok"));
+        let merge_blk = ctx.b.create_block(Some("fmt_ld_end"));
+        ctx.b.set_lane_divergent_guard(body_blk, true);
+        ctx.b.selection_merge(merge_blk, SelectionControl::None);
+        ctx.b.branch_cond(full_in_b, body_blk, merge_blk);
+
+        ctx.b.switch_to_block(body_blk);
+        let mut loaded = [c0; 5];
+        loaded[0] = psb_load_u32(ctx, aligned, None, glc_dlc);
+        for (i, slot) in loaded.iter_mut().enumerate().skip(1) {
+            let ci = ctx.b.const_u32(i as u32);
+            let need_i = ctx.b.uless_than(ci, need);
+            let delta_c = ctx.b.const_u32((i as u32) * 4);
+            let delta_u32 = ctx.b.select(need_i, delta_c, c0);
+            let delta_u64 = ctx.zext_u32_to_u64(delta_u32);
+            let safe_a = ctx
+                .b
+                .emit_val(u64_ty, InstFlags::NONE, Op::IAdd(aligned, delta_u64));
+            let raw_i = psb_load_u32(ctx, safe_a, None, glc_dlc);
+            *slot = ctx.b.select(need_i, raw_i, c0);
+        }
+        ctx.b.branch(merge_blk);
+
+        ctx.b.switch_to_block(merge_blk);
+        for i in 0..5usize {
+            raw_words[i] = ctx.b.phi(u32_ty, &[(loaded[i], body_blk), (c0, hdr_blk)]);
+        }
     }
 
     let mut packed = [c0; 4];
@@ -178,7 +216,7 @@ pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool) -> FuncI
     let dst1 = ctx.b.select(is_int_fmt, c1, c_one_f);
 
     let mut outs = [c0; 4];
-    for (c, out_slot) in outs.iter_mut().enumerate() {
+    for (c, out_slot) in outs.iter_mut().enumerate().take(usize::from(nc)) {
         let off = ctx.b.const_u32(3 * (c as u32));
         let sel = ctx.b.emit_val(
             u32_ty,
@@ -209,7 +247,7 @@ pub(crate) fn ensure_fmt_load_fn(ctx: &mut LowerCtx<'_>, glc_dlc: bool) -> FuncI
 
     ctx.b.switch_to_func(saved_fn);
     ctx.b.switch_to_block(saved_blk);
-    ctx.abi.fmt_load_fns[slot] = Some(fid);
+    ctx.abi.fmt_load_fns[slot][nc_slot] = Some(fid);
     fid
 }
 

@@ -93,10 +93,22 @@ pub enum RegionNode {
         exit: Option<usize>,
         body: Vec<RegionNode>,
     },
+    /// Explicit branch to the enclosing structured loop's merge block (`break`).
+    LoopBreak,
+    /// Explicit branch to the enclosing structured loop's continue block (`continue`).
+    LoopContinue,
     /// Structured `%pc`-driven dispatch loop fallback for irreducible CFGs, deep nesting,
     /// or `force_dispatch_loop`.
     DispatchLoop {
         blocks: Vec<usize>,
+    },
+    /// Local SESE `%pc`-driven dispatch loop for a single natural loop whose body cannot be
+    /// directly structurized (e.g., multi-exit loop or multi-level break), with structured
+    /// exit continuations routed up to the loop's post-dominating merge block.
+    LocalDispatchLoop {
+        entry: usize,
+        blocks: Vec<usize>,
+        exits: Vec<(usize, Vec<RegionNode>)>,
     },
 }
 
@@ -384,8 +396,10 @@ impl CfgAnalysis {
                 &rpo_pos,
                 &dom_euler,
                 &ipdom,
+                None,
                 &loop_headers,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -482,7 +496,16 @@ fn node_has_nested_barrier(node: &RegionNode, blocks: &[CfgBlock], inside_branch
                     .iter()
                     .any(|n| node_has_nested_barrier(n, blocks, true))
         }
+        RegionNode::LoopBreak | RegionNode::LoopContinue => false,
         RegionNode::DispatchLoop { blocks: bs } => bs.iter().any(|&b| blocks[b].has_barrier),
+        RegionNode::LocalDispatchLoop {
+            blocks: bs, exits, ..
+        } => {
+            bs.iter().any(|&b| blocks[b].has_barrier)
+                || exits
+                    .iter()
+                    .any(|(_, reg)| reg.iter().any(|n| node_has_nested_barrier(n, blocks, true)))
+        }
     }
 }
 

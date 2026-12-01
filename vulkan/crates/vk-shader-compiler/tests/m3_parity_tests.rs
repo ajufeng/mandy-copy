@@ -49,6 +49,7 @@ fn m3_minlod_capability_emitted_for_image_sample_cl() {
         v_mov_b32 v6, 1.0
         image_sample_d_cl v[10:13], v[0:6], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
         s_waitcnt vmcnt(0)
+        global_store_dword v0, v10, s[12:13]
         s_endpgm
     "#;
     let (_code, prog) = decode_asm(asm, DecodeWave::Wave32);
@@ -558,6 +559,7 @@ fn m3_validate_f64_clamp_nan_and_fract_inf_spirv() {
     let asm = r#"
         v_add_f64 v[4:5], v[2:3], 0.0 clamp
         v_fract_f64 v[6:7], v[2:3]
+        global_store_dwordx4 v0, v[4:7], s[0:1]
         s_endpgm
     "#;
     let (code, prog) = decode_asm(asm, DecodeWave::Wave32);

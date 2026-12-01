@@ -4,7 +4,7 @@ use vk_rdna_decode::{
     Operand, OperandKind, SpecialReg, ValuMods, inline_const_f16_bits, inline_const_f32,
     inline_const_i32,
 };
-use vk_spv_ir::{GlslOp, InstFlags, MemoryAccess, Op, ValueId, WaveSize};
+use vk_spv_ir::{ConstValue, GlslOp, InstFlags, MemoryAccess, Op, ValueDef, ValueId, WaveSize};
 
 use super::{LowerCtx, NUM_SGPRS};
 use crate::wave::{LaneMask, WaveOps};
@@ -156,6 +156,13 @@ impl LowerCtx<'_> {
     /// `row_mask`/`bank_mask`/`bound_ctrl:0` write-enable override).
     pub fn write_vgpr(&mut self, reg: u8, val: ValueId) {
         let active = self.effective_write_active();
+        if matches!(
+            self.b.module().value(active).def,
+            ValueDef::Const(ConstValue::Bool(true))
+        ) {
+            self.write_vgpr_raw(reg, val);
+            return;
+        }
         let old = self.read_vgpr(reg);
         let merged = self.b.select(active, val, old);
         self.write_vgpr_raw(reg, merged);
@@ -389,6 +396,18 @@ impl LowerCtx<'_> {
 
     /// Reads a 64-bit operand (or lane mask) as `(lo: U32, hi: U32)`.
     pub fn read_op_pair(&mut self, op: Operand) -> (ValueId, ValueId) {
+        if let OperandKind::SpecialReg {
+            reg: SpecialReg::Exec,
+            ..
+        } = op.kind()
+        {
+            let active = self.read_active();
+            let mask = self
+                .wave
+                .active_exec_mask(&mut self.b, &mut self.wave_state, active);
+            let hi = mask.hi.unwrap_or_else(|| self.b.const_u32(0));
+            return (mask.lo, hi);
+        }
         (
             self.read_op_u32_offset(op, 0, false),
             self.read_op_u32_offset(op, 1, false),
@@ -397,6 +416,16 @@ impl LowerCtx<'_> {
 
     /// Reads an operand as a [`LaneMask`] respecting `program_wave`.
     pub fn read_op_mask(&mut self, op: Operand) -> LaneMask {
+        if let OperandKind::SpecialReg {
+            reg: SpecialReg::Exec,
+            ..
+        } = op.kind()
+        {
+            let active = self.read_active();
+            return self
+                .wave
+                .active_exec_mask(&mut self.b, &mut self.wave_state, active);
+        }
         let lo = self.read_op_u32_offset(op, 0, false);
         let hi = match self.key.program_wave {
             WaveSize::Wave32 => None,

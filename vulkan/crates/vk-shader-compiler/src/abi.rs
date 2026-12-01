@@ -270,9 +270,13 @@ pub struct ShaderAbi {
     pub fmt_norm_fn: Option<FuncId>,
     pub fmt_dec_fn: Option<FuncId>,
     pub fmt_enc_fn: Option<FuncId>,
-    // Outlined formatted buffer load/store helpers `[non_coherent, coherent]`.
-    pub fmt_load_fns: [Option<FuncId>; 2],
+    // Outlined formatted buffer load/store helpers `[non_coherent, coherent]` (loads specialized by ncomp 1..=4).
+    pub fmt_load_fns: [[Option<FuncId>; 4]; 2],
     pub fmt_store_fns: [Option<FuncId>; 2],
+    // Outlined BVH4 ray intersection helper (`image_bvh*_intersect_ray`).
+    pub bvh_intersect_fn: Option<FuncId>,
+    // Cached non-Block `OpTypeStruct(u32, u32)` for `OpIAddCarry`/`OpISubBorrow`.
+    pub carry_pair_ty: Option<TypeId>,
     // Cached `OpSpecConstant` values for literal S# sampler bypass slots (`slot -> ValueId`).
     pub literal_sampler_specs: FxHashMap<u32, ValueId>,
 }
@@ -410,8 +414,10 @@ impl ShaderAbi {
             fmt_norm_fn: None,
             fmt_dec_fn: None,
             fmt_enc_fn: None,
-            fmt_load_fns: [None, None],
+            fmt_load_fns: [[None; 4]; 2],
             fmt_store_fns: [None, None],
+            bvh_intersect_fn: None,
+            carry_pair_ty: None,
             literal_sampler_specs: FxHashMap::default(),
         };
 
@@ -749,6 +755,21 @@ impl ShaderAbi {
     /// Reads `user_pixel_mask` (`OMSetSampleMaskX` 4-bit 2x2 quad mask: offset 152 in `Full160`, 24 in `TailUbo128`).
     pub fn load_user_pixel_mask(&mut self, b: &mut IrBuilder) -> ValueId {
         self.load_tail_dword(b, 6)
+    }
+
+    /// Returns the module-shared `(u32, u32)` struct type used by `OpIAddCarry` / `OpISubBorrow`.
+    pub fn ensure_carry_pair_ty(&mut self, b: &mut IrBuilder) -> TypeId {
+        if let Some(ty) = self.carry_pair_ty {
+            return ty;
+        }
+        let u32_ty = b.ty_u32();
+        let ty = b.ty_struct(
+            Some("CarryPair"),
+            vec![StructMember::plain(u32_ty), StructMember::plain(u32_ty)],
+            false,
+        );
+        self.carry_pair_ty = Some(ty);
+        ty
     }
 
     /// Emits an unconditional OOB LDS bounds predicate `dword_idx < lds_bound_dwords` for CS/MS.
