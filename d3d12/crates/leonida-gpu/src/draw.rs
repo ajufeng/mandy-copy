@@ -3062,6 +3062,9 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            // A target laid out linearly goes back into title memory when the
+            // list closes (`crate::texback::targets_back`): the title's CPU reads it.
+            list.texture_written(t as This);
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.

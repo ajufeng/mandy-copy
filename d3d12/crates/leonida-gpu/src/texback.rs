@@ -64,11 +64,22 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
-/// Whether title texture `resource` is of a kind copied back.
+/// Whether title texture `resource` is of a kind copied back, or a render
+/// target laid out linearly ([`targets_back`]).
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    (!kinds.is_empty() && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)))
+        || (targets_back() && crate::resource::linear_target(resource))
+}
+
+/// Whether what draws render into a render target laid out linearly in title
+/// memory goes back into that memory (`LEONIDA_TARGET_BACK_LINEAR=0`: not, as
+/// before). A title lays a target out linearly when its CPU reads it, as a
+/// photo it encodes to an image file from title memory. Without this the
+/// memory under such a target stayed zero, and those photos were saved black.
+pub(crate) fn targets_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_TARGET_BACK_LINEAR").is_none_or(|v| v != "0"))
 }
 
 /// Whether copies and resolves into textures the title fills go back into
