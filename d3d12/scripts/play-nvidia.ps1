@@ -648,7 +648,11 @@ if ($console -ne 'series-x') {
     if ($nativeAspect -eq '16:9' -or ($nativeAspect -eq 'auto' -and ($Resolution -eq '2160' -or $More.ContainsKey('LEONIDA_OUTPUT')))) {
         $settings.LEONIDA_NATIVE_ULTRAWIDE = 'off'
     } elseif (Test-Path $leonida) {
-        $nativeOutput = "$(& $leonida aspect-output $nativeAspect 2>$null)".Trim()
+        $nativeOutput = "$(& {
+            # Windows PowerShell can treat native stderr as a terminating error.
+            $ErrorActionPreference = 'Continue'
+            & $leonida aspect-output $nativeAspect 2>$null
+        })".Trim()
         if ($LASTEXITCODE -ne 0) {
             if ($explicitNativeAspect) { throw 'Could not resolve the aspect ratio. Rebuild leonida.exe and try again.' }
             $settings.Remove('LEONIDA_ASPECT_RATIO')

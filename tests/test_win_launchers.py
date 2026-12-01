@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_BAT = ROOT / "Build.bat"
 MODS_BAT = ROOT / "Mods.bat"
 NVIDIA_LAUNCHER = ROOT / "d3d12" / "scripts" / "play-nvidia.ps1"
-POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
+WINDOWS_POWERSHELL = shutil.which("powershell.exe")
+POWERSHELL = shutil.which("pwsh") or WINDOWS_POWERSHELL
 
 FAKE_PY_CS = r"""
 using System;
@@ -136,7 +137,7 @@ $options = @{
                 self.assertEqual([line.split("=", 1)[1] for line in lines if line.startswith(key + "=")], values)
             self.assertFalse(any(line.startswith("LEONIDA_OUTPUT=") for line in lines))
 
-    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "requires Windows and PowerShell")
+    @unittest.skipUnless(WINDOWS_POWERSHELL, "requires Windows PowerShell")
     def test_existing_runtime_without_aspect_command_can_launch_at_default_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -146,19 +147,27 @@ $options = @{
             shutil.copyfile(NVIDIA_LAUNCHER, launcher)
             runtime = root / "target" / "diag" / "leonida.exe"
             runtime.parent.mkdir(parents=True)
-            shutil.copyfile(Path(os.environ["SystemRoot"], "System32", "where.exe"), runtime)
             executable = root / "synthetic title.exe"
             executable.touch()
 
             command = r"""
 $ErrorActionPreference = 'Stop'
+Add-Type -OutputAssembly $env:TEST_RUNTIME_EXE -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+class OldRuntime {
+    public static int Main() {
+        Console.Error.WriteLine("Unrecognized subcommand");
+        return 2;
+    }
+}
+'@
 function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
 & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -SeriesX -DryRun -NoDlss -NoFrameGen -NoPrecompile -WindowsBarMB 0
 """
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
-            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_RUNTIME_EXE=str(runtime))
             result = subprocess.run(
-                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
                 env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
