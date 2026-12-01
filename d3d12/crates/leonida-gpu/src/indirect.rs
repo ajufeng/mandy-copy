@@ -40,6 +40,7 @@ use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
+pub(crate) mod amplify;
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
@@ -918,6 +919,12 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// A wait for every earlier shader write (a UAV barrier on no resource): what a clamp pass begins
+/// with, recorded alone ahead of an execution the amplification stage launches ([`amplify`]).
+pub(crate) fn full_wait() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier()
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {

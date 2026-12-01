@@ -37,6 +37,25 @@ class Pairs(unittest.TestCase):
         self.assertAlmostEqual(r["result"]["effect"], 0.0, places=6)
         self.assertEqual(r["verdict"], "no clear difference")
 
+    def test_two_pairs_against_the_rest_give_no_verdict(self):
+        # Eight pairs: six with B 2 ms faster, two with B 0.1 ms slower. The interval leaves 0 out, but two pairs
+        # disagree in sign, one more than the rule allows: no verdict.
+        order = "ABBA" * 4
+        b = [18.0] * 6 + [20.1] * 2
+        values = []
+        for pair in range(8):
+            a_first = order[2 * pair] == "A"
+            values += [20.0, b[pair]] if a_first else [b[pair], 20.0]
+        r = ab.abba(items(order, values))
+        e = r["result"]
+        self.assertEqual(r["method"], "pairs")
+        self.assertLess(e["ci95"][1], 0)
+        self.assertEqual((e["agree"], e["k"]), (6, 8))
+        self.assertEqual(r["verdict"], "no clear difference")
+        # One pair against the rest is allowed.
+        r = ab.abba(items(order, values[:-2] + [18.0, 20.0]))
+        self.assertEqual(r["verdict"], "B faster")
+
     def test_one_odd_run_gives_no_verdict(self):
         r = ab.abba(items("ABBAABBA", [20.0, 16.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]))
         self.assertEqual(r["verdict"], "no clear difference")

@@ -105,6 +105,18 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is in the library now
+    /// (loaded from it, or made and stored), for `leonida warm`'s store ([`super::known::store`]). Plain
+    /// data, no destructor.
+    static LAST_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: [`LAST_KEPT`], which goes back to false.
+pub(crate) fn take_last_kept() -> bool {
+    LAST_KEPT.with(|kept| kept.replace(false))
+}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -699,7 +711,7 @@ impl Library {
         pso: &ID3D12PipelineState,
         generation: u64,
         refused: &windows::core::Error,
-    ) {
+    ) -> bool {
         let _all = one_call();
         let _one = same_name(name);
         let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
@@ -711,30 +723,33 @@ impl Library {
             match unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) } {
                 Ok(()) => {
                     self.stored(&active, name);
-                    return;
+                    return true;
                 }
                 Err(taken) if self.stale(&active, name, generation, &taken) => {}
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
-        let anew = {
+        let (anew, kept) = {
             let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
             if active.generation == generation {
-                self.begin_anew(&mut active, name, wide, pso, refused)
+                let anew = self.begin_anew(&mut active, name, wide, pso, refused);
+                (anew, anew)
             } else {
                 // Another thread began it anew meanwhile: that library is
                 // stored in.
                 // SAFETY: as above. The name is free there, or this run's
                 // (the other thread made the same pipeline).
-                if unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+                let stored = unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
+                if stored {
                     self.stored(&active, name);
                 }
-                false
+                (false, stored)
             }
         };
         if anew {
             self.let_go();
         }
+        kept
     }
 
     /// Whether `taken`, the host's refusal to store `name`, shows a library
@@ -1094,6 +1109,7 @@ fn pipeline_in(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            LAST_KEPT.with(|kept| kept.set(true));
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -1115,7 +1131,9 @@ fn pipeline_in(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    library.keep(name, &wide, &pso, generation, &refused);
+    if library.keep(name, &wide, &pso, generation, &refused) {
+        LAST_KEPT.with(|kept| kept.set(true));
+    }
     Ok(pso)
 }
 

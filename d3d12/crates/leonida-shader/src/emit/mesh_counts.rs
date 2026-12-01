@@ -382,6 +382,38 @@ mod tests {
     }
 
     /// With the switch the module differs (a group-shared dword, a barrier, counts that are
+    /// With `LEONIDA_MESH_AMPLIFY` a mesh shader declares the payload of the host's amplification
+    /// stage in its entry's mesh state and in `PSV0` (`MSInfo.PayloadSizeInBytes`, at 8 of the
+    /// runtime info), and dxil.dll, where there is one, takes it though nothing reads it.
+    #[test]
+    #[cfg(windows)]
+    fn the_amplification_payload_validates() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::shader::{MESH_PAYLOAD_BYTES, MESH_PAYLOAD_HERE};
+        let made = |on: bool| {
+            MESH_PAYLOAD_HERE.set(Some(on));
+            let shader = mesh(1, false);
+            MESH_PAYLOAD_HERE.set(None);
+            shader
+        };
+        let (plain, carried) = (made(false), made(true));
+        assert_ne!(plain.dxil, carried.dxil);
+        let payload = |dxil: &[u8]| {
+            let c = Container::parse(dxil).unwrap();
+            let psv = c.part(FourCC::PSV0).expect("PSV0").data;
+            // The runtime info's size, then the info.
+            u32::from_le_bytes(psv[4 + 8..4 + 12].try_into().unwrap())
+        };
+        assert_eq!((payload(&plain.dxil), payload(&carried.dxil)), (0, MESH_PAYLOAD_BYTES));
+        let validator =
+            super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).ok();
+        match validator {
+            Some(mut v) => v.validate(&mut carried.dxil.clone()).unwrap_or_else(|e| panic!("with the payload: {e}")),
+            None => eprintln!("no dxil.dll: emitted, not validated"),
+        }
+    }
+
+    /// With the switch the module differs (a group-shared dword, a barrier, counts that are
     /// no constants), and dxil.dll, where there is one, takes both: `SetMeshOutputCounts`
     /// dominates every output write.
     #[test]

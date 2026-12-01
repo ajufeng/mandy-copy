@@ -2962,12 +2962,9 @@ def install_runtime(game: str, out: str, artifacts: list, work: str | None = Non
     it published (publish(): all files or none). A failure while copying (disk full, an interrupt) or while
     publishing (a destination file held open) leaves the previous install untouched and no staging folder behind,
     instead of a new gta6rt.exe next to an old gta6rt_tls_host.dll. The one exception is a rollback that is itself
-    blocked (IncompleteRollback): the staging folder, which then holds the old files, is kept for recovery."""
+    blocked (IncompleteRollback): the staging folder, which then holds the old files, is kept for recovery until a
+    later install succeeds."""
     os.makedirs(out, exist_ok=True)
-    # A run that kept its staging folder (IncompleteRollback), or that could not delete the old gta6rt.exe it moved
-    # there because the game was still running, leaves one behind.
-    for stale in glob.glob(os.path.join(glob.escape(out), ".runtime-staging-*")):
-        shutil.rmtree(stale, ignore_errors=True)
     stage = tempfile.mkdtemp(prefix=".runtime-staging-", dir=out)
     try:
         staged = []
@@ -3003,6 +3000,11 @@ def install_runtime(game: str, out: str, artifacts: list, work: str | None = Non
         shutil.rmtree(stage, ignore_errors=True)
         raise
     shutil.rmtree(stage, ignore_errors=True)
+    # Only now: a folder kept by an earlier IncompleteRollback holds the only copies of the previous runtime files,
+    # so a retry that fails must leave it in place (the previous attempt deleted it before starting). A run that
+    # could not delete the old gta6rt.exe it moved there, because the game was still running, leaves one too.
+    for stale in glob.glob(os.path.join(glob.escape(out), ".runtime-staging-*")):
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 class IncompleteRollback(OSError):

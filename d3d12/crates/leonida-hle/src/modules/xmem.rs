@@ -128,7 +128,10 @@ pub extern "system" fn XMemVirtualAlloc(
             // the part is said all the same: the five parts of its 32-bit graphics heap,
             // which carry most of the bytes sent up and fetched a frame, come this way.)
             note_protection(asked, kind, flags, base as usize, size);
-            if gpu_read_only(asked) {
+            if !base.is_null() && asked & 0x400 != 0 {
+                leonida_gpu::title_memory_write_combined(base as usize, size);
+            }
+            if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
             }
             return base;
@@ -3217,5 +3220,55 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn placeholder_replace_registers_write_combined_and_gpu_read_only() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+
+        // 0: CPU RW + GPU RO (0x1004)
+        // 1: WC + GPU execute-read / RO (0x8404)
+        // 2: WC + GPU RW (0x2404)
+        // 3: CPU cached + GPU RW (0x2004)
+        let protects = [0x1004u32, 0x8404, 0x2404, 0x2004];
+        for (page, protect) in protects.iter().enumerate() {
+            let p = XMemVirtualAlloc(
+                at(page),
+                PAGE,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K,
+                GRAPHICS | ADDRESS_32BIT,
+                *protect,
+            );
+            assert_eq!(p, at(page));
+        }
+
+        let wc: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE))
+            .collect();
+        let ro: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE))
+            .collect();
+        assert_eq!(wc, vec![false, true, true, false]);
+        assert_eq!(ro, vec![true, true, false, false]);
+
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        for page in 0..4 {
+            assert!(
+                !leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE),
+                "WC cleared on page {page}"
+            );
+            assert!(
+                !leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE),
+                "GPU RO cleared on page {page}"
+            );
+        }
     }
 }
