@@ -11389,7 +11389,10 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED); the view questions came from: \
+         {:.0} whole ranges, {:.0} ends past uncommitted, {:.0} readable views, {:.0} ends of allocations, \
+         {:.0} guards re-armed, {:.0} writable regions, {:.0} inplace kinds, {:.0} inplace whole privates; \
+         cold copies skipped {:.0} askings (LEONIDA_WATCH_BACKOFF)",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -11407,6 +11410,15 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+        a[13],
+        a[14],
+        a[15],
+        a[16],
+        a[17],
+        a[18],
+        a[19],
+        a[20],
+        a[21],
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
