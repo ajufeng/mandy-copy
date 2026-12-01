@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-673 names; 633 have a sentence of a comment below, the others no comment or only a bare list.
+674 names; 634 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -87,6 +87,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_SKIP_CPU_CHECK` | see the code |  |  |  | `leonida/run.rs` |  |
 | `LEONIDA_TELEPORT` | see the code |  |  |  | `leonida/player.rs` +1 | Nothing leaves the machine; nothing of the title is stored here. - `LEONIDA_TELEPORT=&lt;delay s&gt;,&lt;x&gt;,&lt;y&gt;,&lt;z&gt;[,&lt;hold ms&gt;]` teleports once, that many seconds after start (the menu's Teleport page and `leonida.teleport` do th... |
 | `LEONIDA_TELEPORT_LIFT` | see the code |  |  |  | `leonida/player.rs` | ...port page and `leonida.teleport` do the same on demand). - `LEONIDA_TELEPORT_LIFT=&lt;metres&gt;` is added to the target's z (a few metres above the ground, so a position slightly under it does not trap the player). - `LEONIDA... |
+| `LEONIDA_TITLE_MEMORY_SCALE` | see the code |  |  |  | `leonida-gpu/console.rs` | `LEONIDA_TITLE_MEMORY_SCALE=&lt;x&gt;` (1 unless set, 1 to 2.5) tells the title it has that many times as much, both ranges, in whole 2 MiB pages (`title_memory_scale`). |
 | `LEONIDA_TRANSLATE_ONLY` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_TRANSLATE_ONLY=&lt;hash prefix&gt;,...` translates those containers alone. |
 | `LEONIDA_UPSCALE` | see the code |  | yes |  | `leonida/run.rs` +6 | `LEONIDA_UPSCALE=stretch\|dlss`: the upscale dispatch is ours (`leonida_hle::modules::ffx`: DLSS, or a plain stretch) instead of the title's own FidelityFX passes, which are slow translated on 32-lane hosts; the rest of t... |
 | `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
