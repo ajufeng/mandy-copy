@@ -277,6 +277,9 @@ pub fn run(
     leonida_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Experimental: native mod DLLs (a script hook, say) are told where the title is mapped, before
+    // any title code runs.
+    load_native_mods(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -284,6 +287,95 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Experimental, may change between releases. Loads every `.dll` of
+/// `%LOCALAPPDATA%\leonida\native-mods` (or of the folder `LEONIDA_NATIVE_MODS` names), by name,
+/// and calls `victory_on_title_mapped(&TitleInfo)` in each one that exports it, once the title is
+/// mapped and before any title code runs. A DLL that does not load, has no such export or returns
+/// nonzero is logged and skipped; the title runs on. A mod runs inside the process with full access:
+/// only put DLLs there that you trust, and say so when you report a crash.
+#[cfg(windows)]
+fn load_native_mods(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    /// Experimental: this struct and the callback may change between releases.
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    let dir = std::env::var_os("LEONIDA_NATIVE_MODS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|d| std::path::PathBuf::from(d).join("leonida").join("native-mods"))
+        });
+    let mut dlls: Vec<std::path::PathBuf> = dir
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        })
+        .collect();
+    dlls.sort();
+    // An absolute path, so a mod can find files beside the title's exe. Kept for the whole run.
+    let exe_abs = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let exe_w: &'static [u16] = Vec::leak(exe_abs.as_os_str().encode_wide().chain([0]).collect());
+    let mut report = Vec::new();
+    let mut loaded = Vec::new();
+    for dll in dlls {
+        let name = dll.file_name().map_or_else(
+            || dll.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let path_w: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        if module.is_null() {
+            let why = std::io::Error::last_os_error();
+            report.push(format!("Mod {name} did not load ({why}): running without it."));
+            continue;
+        }
+        loaded.push(name.clone());
+        // SAFETY: a NUL-terminated name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry.is_null() {
+            report.push(format!("Mod {name} loaded."));
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: the export's documented signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 =
+            unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        report.push(format!("Mod {name} loaded, told of the mapped title: returned {rc}."));
+    }
+    // Reports from a modded run have to say so.
+    println!(
+        "Mods: {}",
+        if loaded.is_empty() { "none".to_owned() } else { loaded.join(", ") }
+    );
+    for line in report {
+        println!("{line}");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

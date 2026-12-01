@@ -134,6 +134,7 @@ method, scope and caveats. No game data is included.
 | [mod-menu.md](mod-menu.md) | The in-game trainer menu drawn by the D3D12 runtime (`d3d12/`): on by default, `LEONIDA_MENU=0` turns it off; single player only, nothing online. |
 | [modding.md](modding.md) | Archetype-swap and camera mod format (`mods/<folder>/mod.json` next to `gta6rt.exe` or under `--mods DIR`), `tools/leonida_mods.py` manager (`Mods.bat` / `Mods.sh`), load order and start-up log (swaps wait for RT-5). |
 | [lua-modding.md](lua-modding.md) | Lua 5.4 mods in the D3D12 runtime: a folder in `mods\` with the same `mod.json` the mod manager lists, and a script next to it. |
+| [native-mods.md](native-mods.md) | Experimental native mod DLLs in the D3D12 runtime: the `%LOCALAPPDATA%\leonida\native-mods\` folder, the `victory_on_title_mapped` callback and its `TitleInfo` struct. |
 | [ultrawide.md](ultrawide.md) | How the output size goes from the window to the title and back to the screen, and what the opt-in 21:9 and 32:9 settings change; measured versus hypothesis marked. |
 | [test_inventory.md](test_inventory.md) | The subsystem test map and prerequisite catalog (`tools/test_inventory.py`, DX-10): how test modules across `tests/` and `runtime/test/` are discovered and grouped. |
 | [junit_triage.md](junit_triage.md) | Comparing two JUnit XML reports (`tools/junit_triage.py`, e.g. from `ctest --output-junit`): aggregate counts only, never test names or output. |

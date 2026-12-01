@@ -128,7 +128,7 @@ In the game: **F1** settings (frame generation, frame-rate cap, DLSS and more; l
 **F3** the numbers panel, **F4** the trainer menu. The game's own 30 frames a second cap is lifted to 60 by the
 loader (after [VI-Patch](docs/vi_patch.md)). Keyboard and mouse are laid out as in Grand Theft Auto V on PC: click in
 the window to give it the mouse, Esc pauses and frees it; the full key table is in
-[d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)).
+[d3d12/README.md](d3d12/README.md#keyboard-and-mouse). Lua mods go in `mods\` ([docs/lua-modding.md](docs/lua-modding.md)). Native mod DLLs (experimental) go in `%LOCALAPPDATA%\leonida\native-mods\` ([docs/native-mods.md](docs/native-mods.md)).
 
 On Linux the same runtime runs under Wine/Proton with VKD3D-Proton: `scripts/play-linux.sh` ([docs/linux.md](docs/linux.md)).
 It has not been measured by the maintainer.
