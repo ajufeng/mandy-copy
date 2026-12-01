@@ -1024,6 +1024,72 @@ fn v_cmp_lg_is_false_for_nan() {
     }
 }
 
+/// Leonida: every f32 compare tells a NaN by its bits (`LEONIDA_NAN_EXACT`, on), so the driver's
+/// fast math cannot fold its NaN case away: ordered compares are false with a NaN, unordered ones
+/// true, `o` and `u` say whether there is one (RDNA2 ISA). After voidopcode/vilocity 598050b
+/// (INFIERNOXIII, GPL-3.0-or-later), its `float_compares_with_nan_on_the_device`.
+#[test]
+fn float_compares_with_nan_on_the_device() {
+    super::lower::TEST_NAN_EXACT.set(Some(true));
+    let f = f32::to_bits;
+    let (qnan, snan, nnan) = (0x7FC0_0000u32, 0x7F80_0001u32, 0xFFC0_0000u32);
+    let (inf, ninf) = (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits());
+    let pairs: Vec<[u32; 4]> = [
+        (f(1.0), f(2.0)),
+        (f(2.0), f(1.0)),
+        (f(1.0), f(1.0)),
+        (f(0.0), f(-0.0)),
+        (inf, ninf),
+        (inf, inf),
+        (qnan, f(1.0)),
+        (f(1.0), qnan),
+        (qnan, qnan),
+        (snan, f(0.0)),
+        (f(-3.5), nnan),
+        (nnan, ninf),
+    ]
+    .into_iter()
+    .map(|(a, b)| [a, b, 0, 0])
+    .collect();
+    // RDNA2's sixteen f32 compares by VOPC opcode, as Rust's IEEE compares give them (a NaN
+    // compares false; the `n..` forms are the negations, so true with a NaN).
+    let want = |op: u16, a: f32, b: f32| -> bool {
+        let nan = a.is_nan() || b.is_nan();
+        match op {
+            0x0 => false,
+            0x1 => a < b,
+            0x2 => a == b,
+            0x3 => a <= b,
+            0x4 => a > b,
+            0x5 => a < b || a > b,
+            0x6 => a >= b,
+            0x7 => !nan,
+            0x8 => nan,
+            0x9 => !(a >= b),
+            0xa => !(a < b || a > b),
+            0xb => !(a > b),
+            0xc => !(a <= b),
+            0xd => !(a == b),
+            0xe => !(a < b),
+            _ => true,
+        }
+    };
+    // (Not `f` and `tru`, 0x0 and 0xf: constants either way, and WARP's device is removed at a dispatch of
+    // an fcmp false.)
+    for op in 0x001u16..=0x00e {
+        // v_cmp_*_f32_e64 s20, v1, v2; v_cndmask_b32_e64 v0, 0, 1, s20
+        let mut body = vop3(op, 20, vgpr(1), vgpr(2), 0x80).to_vec();
+        body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &pairs, |backend, _, inp, got| {
+            let (a, b) = (f32::from_bits(inp[0]), f32::from_bits(inp[1]));
+            let w = u32::from(want(op, a, b));
+            assert_eq!(got, w, "{backend}: compare {op:#05x}({:#010x}, {:#010x}) = {got}, want {w}", inp[0], inp[1]);
+        });
+    }
+    super::lower::TEST_NAN_EXACT.set(None);
+}
+
 #[test]
 fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
     // v_cvt_off_f32_i4 v0, v1 (VOP1 opcode 0x00e)

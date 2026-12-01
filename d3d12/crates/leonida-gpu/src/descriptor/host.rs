@@ -3864,12 +3864,13 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned_info(view, self.at(index), self.twin(index)).0;
         let bias = take_twin_bias();
-        if kept.is_none() {
+        let is_made = kept.is_some();
+        self.write_stride(index, if is_made { with_twin_bias(view_stride_word(view), bias) } else { 0 });
+        if !is_made {
             null_for(view, self.at(index));
         }
         self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { with_twin_bias(view_stride_word(view), bias) } else { 0 });
+        self.twin_made(index, is_made && twinned(view));
         self.keep(index, kept.flatten());
     }
 
@@ -3909,11 +3910,13 @@ impl HostHeap {
                 flush_listed();
                 let (s0, s1) = (views.slot(at), views.slot(at + 1));
                 let (kept, cast_serial) = make_twinned_info(&view, s0, Some(s1));
+                let bias = take_twin_bias();
                 let Some(kept) = kept else {
                     null_for(&view, s0);
                     if let Some(existing) = views.made.get_mut(&words) {
                         existing.kept = None;
                         existing.twin = false;
+                        existing.stride_word = 0;
                         existing.listed.ready = (0, 0, false);
                     }
                     views.cast_serials.insert(words, u64::MAX);
@@ -3921,6 +3924,7 @@ impl HostHeap {
                 };
                 if let Some(existing) = views.made.get_mut(&words) {
                     existing.kept = kept;
+                    existing.stride_word = with_twin_bias(view_stride_word(&view), bias);
                     existing.listed.ready = (0, 0, false);
                     match cast_serial {
                         Some(cs) => {
@@ -3959,9 +3963,9 @@ impl HostHeap {
             let made = &views.made[&words];
             self.copy_listed(index, views.slot(made.at));
             if made.twin && twins {
+                self.write_stride(index, made.stride_word);
                 self.copy_listed(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                self.write_stride(index, made.stride_word);
             } else {
                 self.clear_twin(index);
                 self.write_stride(index, with_twin_bias(made.stride_word, 0));
@@ -4357,6 +4361,12 @@ impl HostHeap {
             self.put(index);
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
+        let mark = if leonida_shader::emit::constant_marks() {
+            leonida_shader::emit::SLOT_STRIDE_CONSTANT
+        } else {
+            0
+        };
+        self.write_stride(index, mark);
         self.twin_made(index, true);
         self.keep_ref(index, Some(buffer));
         true
@@ -4672,18 +4682,18 @@ impl HostHeap {
                 make_twinned_info(&view, self.at(index), self.twin(index))
             };
             let bias = take_twin_bias();
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
-                self.put(index);
-            }
-            self.twin_made(index, kept.is_some() && twinned(&view));
             let is_made = kept.is_some();
             if is_made && bias != 0 {
-                // (`note_buffer` wrote the word without it.)
+                // (`note_buffer` wrote the word without it: write before publishing `put`/`twin_made`.)
                 self.write_stride(index, with_twin_bias(view_stride_word(&view), bias));
             }
+            if !is_made && !self.sampler {
+                null_for(&view, self.at(index));
+            }
+            if is_made || !self.sampler {
+                self.put(index);
+            }
+            self.twin_made(index, is_made && twinned(&view));
             self.keep(index, kept.flatten());
             self.note_cast_serial(index, cast_serial.filter(|&cs| is_made || cs != 0));
             self.quick_is(index, if later || cast_serial.is_some() { 0 } else { key });
@@ -5219,14 +5229,14 @@ fn with_twin_bias(word: u32, bias: u32) -> u32 {
 
 /// For a raw twin at `twin` showing from `start` (GPU address) `bytes`,
 /// `by` bytes before its view ([`twin_window`]): moved to the view
-/// ([`move_raw`]) where it can be, else kept with a bias ([`twin_bias`]),
-/// else made null.
+/// ([`move_raw`]) where it can be, else kept with a dword-aligned bias
+/// ([`twin_bias`]), else made null.
 fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     if by == 0 || (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, bytes, by)) {
         return;
     }
-    if twin_bias() && by < 16 && by < bytes {
+    if twin_bias() && by < 16 && by.is_multiple_of(4) && by < bytes {
         TWINS[3].fetch_add(1, Relaxed);
         TWIN_BIAS.with(|b| b.set(by));
     } else {
@@ -5287,11 +5297,11 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     if end <= start {
         return None;
     }
-    let dwords = u32::try_from((end - from) / 4).ok()?;
+    let bytes = u32::try_from(end - from).ok()?;
     if from != start {
         TWINS[1].fetch_add(1, Relaxed);
     }
-    Some((from / 4, dwords, (start - from) as u32))
+    Some((from / 4, bytes / 4, (start - from) as u32))
 }
 
 fn buffer_srv(

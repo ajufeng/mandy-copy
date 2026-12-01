@@ -2718,13 +2718,14 @@ fn note_stale(why: usize) {
 /// [`STALE_WHY`] in words (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stale_why() -> &'static str {
-    const WHY: [&str; 4] = [
+    const WHY: [&str; 5] = [
         "the memory is not watched",
         "the journal does not say what was written",
         "more changed runs than a submission sends up",
         "no snapshot",
+        "this kind of copy is settled (LEONIDA_MERGE_CARD_COPIES / _PC_COPIES)",
     ];
-    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(4)]
 }
 
 /// [`MERGED`], taken.
@@ -2780,6 +2781,26 @@ const KERNEL_PAGE: usize = 4096;
 /// same goes up whole, as before, and so does every other.
 fn land_echo() -> bool {
     crate::toggled!("LEONIDA_LAND_ECHO")
+}
+
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up (on by
+/// default; `LEONIDA_TAKE_BLOCKS=0`: the page goes up whole; `LEONIDA_AB` can
+/// name it).
+///
+/// Why: standing, the pages of such copies that the title wrote were 26 MB
+/// a frame and the dwords it changed in them 3 MB (run d264); sent whole they
+/// were 27 MB a frame over the bus, 3.1 to 3.9 ms of the card with their hash
+/// passes (run d263). Sending only the dwords took the card's part to 1.2 to
+/// 1.7 ms but made 280,000 ranges a frame, which cost the submitting thread
+/// 5 ms (run d266). Blocks of 4 KiB are few ranges: 10 MB sent a frame, the
+/// sends 1.3 to 1.8 ms of the card, and by turns of 4 s standing (run d271,
+/// 106 phases) the frame's median -1.69 +-0.38 ms, means -1.87 +-0.39, p90
+/// -2.48 +-0.68, the card -1.84 +-0.32, the submitting thread -1.87 +-0.31
+/// (it writes the 4 KiB that changed, not the page).
+fn take_blocks() -> bool {
+    crate::toggled!("LEONIDA_TAKE_BLOCKS")
 }
 
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
@@ -2967,6 +2988,13 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
 fn send_changed() -> bool {
+    // (By turns with `LEONIDA_AB=<s>,LEONIDA_SEND_CHANGED`: either way a refresh
+    // leaves the CPU's side as title memory, and the card's as what went up,
+    // so the way may change between submissions.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_SEND_CHANGED") {
+        return on && crate::copystat::mode() == 0;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         #[cfg(feature = "diagnostics")]
@@ -3667,7 +3695,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3675,13 +3703,39 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -4664,6 +4718,21 @@ impl Shadow {
             note_stale(0);
             return true;
         }
+        // `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of
+        // copy is settled instead of merged under the flights' writes. After voidopcode/vilocity ccb27fd (GPL-3.0):
+        // in its night walks with every frame looked at, the merge into copies in the card's memory was what tore
+        // moving cars, trailers and people into big flat triangles for single frames (3 of 1,322 frames merged, 0 of
+        // 1,032 settled; 0 of 2,331 in a longer walk), the same merge into copies in the PC's memory not; and it is
+        // what made a frame 16 ms shorter there (65 -> 49 ms), so it stays on by default.
+        let merge = if self.card.is_some() {
+            crate::toggled!("LEONIDA_MERGE_CARD_COPIES")
+        } else {
+            crate::toggled!("LEONIDA_MERGE_PC_COPIES")
+        };
+        if !merge {
+            note_stale(4);
+            return true;
+        }
         // The declared ranges overlap (views of the title's whole heap from
         // dozens of offsets): as one range each page is asked about and
         // compared once. Every byte of it is in a declared range, and of a
@@ -4815,7 +4884,7 @@ impl Shadow {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
                 }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    crate::host::upcheck::note_merged(self.id, at, &was, held);
                 }
                 return Ok(Some(runs));
             }
@@ -5126,8 +5195,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5141,11 +5211,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -5174,7 +5245,13 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        // (The up-copy check looks at what goes up here as at
+                        // any other refresh.)
+                        let was = crate::host::upcheck::on().then(|| held.to_vec());
                         held.copy_from_slice(title);
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
                         self.changed(at - start, next - start);
                         self.card_changed(at - start, next - start);
                     }
@@ -5193,8 +5270,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };

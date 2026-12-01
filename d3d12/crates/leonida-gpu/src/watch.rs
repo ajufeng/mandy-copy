@@ -2196,7 +2196,8 @@ fn published(start: usize, end: usize) -> bool {
     light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
 }
 
-/// Since the last frame line: what asking about title memory was. Kernel
+/// Running totals of what asking about title memory was, never reset (the frame line takes what
+/// came since its last take, [`asks`]; an A/B phase reads them, `crate::ab`). Kernel
 /// askings and the KiB they walked; view ranges answered by their bits, by
 /// the guards whole clean, and block by block; blocks made read-only; blocks
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
@@ -2205,16 +2206,42 @@ fn published(start: usize, end: usize) -> bool {
 /// 4 KiB pages they found written.
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// What of [`ASKS`] the frame line took.
+#[cfg(feature = "diagnostics")]
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
+#[cfg(feature = "diagnostics")]
+pub(crate) const ASK_NAMES: [&str; 13] = [
+    "kernel_asks",
+    "kernel_kib",
+    "ranges_by_bits",
+    "ranges_whole_clean",
+    "ranges_block_by_block",
+    "blocks_read_only",
+    "blocks_opened",
+    "guard_wait_ns",
+    "protect_ns",
+    "hole_questions",
+    "kernel_asks_refused",
+    "kernel_ask_ns",
+    "pages_written",
+];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`ASKS`], taken.
+/// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn asks() -> [u64; 13] {
-    std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    crate::ab::take(&ASKS, &ASKS_TAKEN)
+}
+
+/// [`ASKS`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ask_totals() -> [u64; 13] {
+    crate::ab::load(&ASKS)
 }
 
 /// The guards' lock, the wait for it counted.
@@ -4497,7 +4524,7 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
     said
 }
 
-/// Since the last frame line: what the title's faults asked Windows, and how
+/// Running totals, never reset (as [`ASKS`]), of what the title's faults asked Windows, and how
 /// long they were looked at. Questions about a region ([`writable`] and
 /// [`readable_view`] with `VirtualQuery`) and their nanoseconds; questions
 /// about one page that the page answered, those it did not, and the
@@ -4505,6 +4532,28 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
 /// nanoseconds, and the same with it on (all threads).
 #[cfg(feature = "diagnostics")]
 static FAULT_ASKS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// What of [`FAULT_ASKS`] the frame line took.
+#[cfg(feature = "diagnostics")]
+static FAULT_TAKEN: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// [`FAULT_ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
+#[cfg(feature = "diagnostics")]
+pub(crate) const FAULT_NAMES: [&str; 9] = [
+    "fault_region_questions",
+    "fault_region_ns",
+    "fault_page_questions",
+    "fault_page_unanswered",
+    "fault_page_ns",
+    "faults_regions_only",
+    "faults_regions_only_ns",
+    "faults_page_first",
+    "faults_page_first_ns",
+];
+
+/// [`FAULT_ASKS`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fault_totals() -> [u64; 9] {
+    crate::ab::load(&FAULT_ASKS)
+}
 #[cfg(feature = "diagnostics")]
 const FA_REGIONS: usize = 0;
 #[cfg(feature = "diagnostics")]
@@ -4540,7 +4589,7 @@ impl Drop for FaultTimed {
 /// The faults' line of the frame lines, per frame ([`FAULT_ASKS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_asks_line(frames: f64) {
-    let n: Vec<f64> = FAULT_ASKS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    let n: Vec<f64> = crate::ab::take(&FAULT_ASKS, &FAULT_TAKEN).iter().map(|&c| c as f64 / frames).collect();
     if n.iter().all(|&v| v == 0.0) {
         return;
     }
@@ -4693,6 +4742,18 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame line takes what came since its last take and leaves the total, which an A/B
+    /// phase reads as well (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_running_total_survives_the_frame_lines_take() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = ASKS[8].load(Relaxed);
+        tally(8, 1 << 40);
+        assert!(asks()[8] >= 1 << 40, "the take has what came");
+        assert!(ASKS[8].load(Relaxed) >= before + (1 << 40), "the take emptied the total");
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };

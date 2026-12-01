@@ -3263,6 +3263,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With [`ownstamps`]: the stamps of its lists, read when it has run.
+    stamps: Vec<ownstamps::Stamp>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3861,6 +3863,8 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: the declared writes of the flights being landed, in order ([`cross`]).
+    landing_back: Vec<Declared>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3877,6 +3881,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landing_back: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -5060,6 +5065,16 @@ fn relay_worker() {
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
+                if cross::on() {
+                    line.landing_back = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight.back.iter().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                }
                 break Ok(items);
             }
         };
@@ -5184,6 +5199,8 @@ fn late_line(frames: f64) {
         let n = CROSS_SETTLES.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!("relay cross settles per frame (LEONIDA_RELAY_CROSS=1): {n:.1}");
     }
+    cross::line_stats(frames);
+    ownstamps::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -5332,6 +5349,10 @@ pub(crate) mod awake;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod buffers_made;
 mod card_steps;
+// Leonida: refreshes that cross a flight's writes through another copy, mended on the card.
+mod cross;
+// Leonida: what our own lists take of the card (`LEONIDA_OWN_STAMPS=1`).
+mod ownstamps;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
@@ -5972,7 +5993,15 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    /// `cross`: bytes that go from one copy's card side to another's behind
+    /// the sends, in a list of their own ([`cross`]).
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        cross: &[&cross::Copy],
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5996,7 +6025,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && cross.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6018,6 +6047,7 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let mut stamps: Vec<ownstamps::Stamp> = Vec::new();
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -6035,6 +6065,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
+                    stamps.extend(stamp);
                     // (`send::take`'s long copies run beside this recording,
                     // which names offsets only; with the up-copy check they
                     // are waited for first, as before.)
@@ -6129,6 +6161,7 @@ impl Host {
                         let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
                         own.settle();
                     }
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6139,15 +6172,45 @@ impl Host {
             }
             used.push((false, sync));
         }
+        if !cross.is_empty() {
+            let Some(copies) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list for the copies between host copies in the card's memory"));
+            };
+            let (allocator, list) = &copies;
+            // SAFETY: as the list above; the copies' buffers are held by the
+            // plan until its submission has run.
+            let recorded = unsafe {
+                (|| -> windows::core::Result<()> {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Cross);
+                    stamps.extend(stamp);
+                    cross::record(list, cross);
+                    ownstamps::end(self, list, stamp);
+                    list.Close()?;
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })()
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("the copies between host copies in the card's memory could not be recorded ({e})"));
+            }
+            used.push((false, copies));
+        }
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty
+                .into_iter()
+                .map(|(shadow, _)| shadow)
+                .chain(cross.iter().flat_map(|c| [c.reader.clone(), c.writer.clone()]))
+                .collect(),
             lists: used,
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            stamps,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6211,6 +6274,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare);
+                    plan.stamps.extend(stamp);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -6245,6 +6310,7 @@ impl Host {
                         card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6278,6 +6344,7 @@ impl Host {
         if let Some(looks) = plan.looks {
             looks.read();
         }
+        ownstamps::read(&plan.stamps);
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
@@ -6740,11 +6807,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landing_back,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            landing_back.clear();
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -7613,6 +7682,25 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        // Refreshes of title memory that a flight in the air writes through
+        // another copy: those bytes go from that copy's card side to the
+        // refreshed one's, behind this submission's sends ([`cross`]). The
+        // writers' own card sides take the title's changes there first.
+        let crossing_found = if behind && cross::on() && !upcheck::cross_on() && crate::shadow::cards() {
+            cross::find(runs)
+        } else {
+            Vec::new()
+        };
+        let mut crossing = cross::usable(&crossing_found);
+        if !crossing.is_empty() {
+            cross::STATS[0].fetch_add(1, Ordering::Relaxed);
+            if !cross::merge_writers(&crossing) {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                settled += settling.elapsed();
+                crossing.clear();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
@@ -7682,7 +7770,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let card = self.card_before(&declared, &picked, flown, &crossing);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -10272,7 +10360,7 @@ mod address_hash_tests {
     }
 }
 
-/// Since the last frame-rate line, nanoseconds of the submitting thread's
+/// Running totals, never reset (`crate::watch`'s `ASKS`), of the nanoseconds of the submitting thread's
 /// preparing: the write-watch asking for a submission; the title's bytes put
 /// in under flights' writes; the lists' steps, the refreshes among them; the
 /// snapshots; what goes to copies in the card's memory; the lists sent; and
@@ -10285,6 +10373,35 @@ mod address_hash_tests {
 /// end, the wait for the heaps' records.
 #[cfg(feature = "diagnostics")]
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// What of [`SPLIT`] the frame-rate line took.
+#[cfg(feature = "diagnostics")]
+static SPLIT_TAKEN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// [`SPLIT`]'s names, for the A/B counters line (`_ns`: nanoseconds; 10 is a count).
+#[cfg(feature = "diagnostics")]
+pub(crate) const SPLIT_NAMES: [&str; 16] = [
+    "ask_watch_ns",
+    "title_bytes_ns",
+    "steps_ns",
+    "snapshots_ns",
+    "card_copies_ns",
+    "send_ns",
+    "refresh_ns",
+    "copies_fills_ns",
+    "ask_find_ns",
+    "refresh_one_at_a_time_ns",
+    "refreshes_one_at_a_time",
+    "submit_lock_ns",
+    "card_steps_ns",
+    "flights_wait_ns",
+    "heap_records_ns",
+    "heap_records_end_ns",
+];
+
+/// [`SPLIT`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn split_totals() -> [u64; 16] {
+    crate::ab::load(&SPLIT)
+}
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
@@ -10316,7 +10433,7 @@ impl Split {
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
-    let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    let ms: Vec<f64> = crate::ab::take(&SPLIT, &SPLIT_TAKEN).iter().map(|&n| n as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
@@ -13160,6 +13277,9 @@ impl Host {
             // (A recorded frame's present time, for the time from a key to the frame that shows it.)
             #[cfg(feature = "diagnostics")]
             crate::capture::note_present(frame);
+            // (Every present's time with `LEONIDA_FRAME_TIMES=<file>`, for long frames counted one by one.)
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_frame_time(frame);
             #[cfg(feature = "diagnostics")]
             let capture = (crate::capture::wanted(frame) || shot.is_some())
                 .then(|| {
@@ -13360,6 +13480,17 @@ impl Host {
             // Leonida: with `LEONIDA_CAPTURE_SHOWN=1`, what the swap chain shows is saved too (generated frames).
             #[cfg(feature = "diagnostics")]
             crate::shown::install(&swap_chain, &self.device, &self.queue);
+            // Leonida: Alt+Enter is the window's (borderless fullscreen, leonida-hle's lifecycle.rs), not DXGI's: its
+            // exclusive fullscreen left the picture frozen, as nothing here makes the buffers again for it. Asked of
+            // the factory that made the swap chain, as DXGI wants.
+            match swap_chain.GetParent::<IDXGIFactory1>() {
+                Ok(parent) => {
+                    if let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                        tracing::warn!(error = %e, "DXGI's own Alt+Enter could not be turned off");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "no factory of the swap chain: DXGI's own Alt+Enter stays"),
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -14614,6 +14745,11 @@ mod refresh_tests {
         if std::env::var_os("LEONIDA_SEND_CHANGED").is_some_and(|v| v != "0") {
             assert_eq!(again, []);
             assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
+        } else if crate::toggled!("LEONIDA_TAKE_BLOCKS") {
+            // The page the landing took is no longer reported whole: it went up as the 4 KiB pieces
+            // that differed, so nothing is left dirty for it. The volatile writes are the next page.
+            assert_eq!(again, []);
+            assert_eq!(written, [(2 * PAGE, 2 * PAGE + 4096)]);
         } else {
             assert_eq!(again, [(PAGE, 2 * PAGE)]);
             assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);
