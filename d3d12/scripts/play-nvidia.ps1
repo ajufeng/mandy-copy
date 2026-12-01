@@ -6,7 +6,8 @@
 # nvidia-sdk\. Without them the game runs with its picture stretched to the screen instead.
 # The layer is built here if it is not built yet, and built again with DLSS once those files are there.
 # In the game: F1 = settings (arrows pick and change, Enter saves; kept in leonida-settings.txt next to this
-# folder), F3 = the numbers panel.
+# folder), F3 = the numbers panel. The last choice wins, one setting at a time: a switch typed for a start wins over
+# the menu's saved value of what it sets (and the menu file drops that value); every other setting keeps the menu's.
 # -NoSmoothMotion  run target\<build>\leonida.exe itself. By default a copy named leonida_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -NoDlss          no DLSS: the picture is stretched (fast, softer)
@@ -28,6 +29,8 @@
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
 #                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
+# -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
+#                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
@@ -51,8 +54,8 @@
 #                  half drawn or stall while they are made.
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
-# -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM (by default 3072 on PCs with under
-#                  24 GB of RAM, else 0; -WindowsBarMB 0 turns it off).
+# -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
+#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
 # -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
 #                  instead of the built-in key caps
@@ -74,6 +77,7 @@ param(
     [switch]$MotionBlur,
     [switch]$FsrFrameGen,
     [string]$FidelityFxDir,
+    [switch]$Fullscreen,
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
@@ -86,7 +90,12 @@ param(
     [hashtable]$More = @{},
     [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # The switches the user typed, by this script's names, when another script starts this one with switches of its
+    # own (scripts\play-d3d12.ps1's Series X default): they win over the F1 menu's saved values. Unset: this start's.
+    [string[]]$Typed,
+    # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
+    [switch]$MenuRestart
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -242,6 +251,10 @@ $settings = @{
     # (In the same run LEONIDA_REFRESH_NEXT, the next submission's front spans refreshed early by helpers, found
     # ~24 spans and no bytes to copy and cost +1.2 ms (+-0.7); LEONIDA_WIDE_SPIN=30 -0.6 (+-1.8). Both left off.)
     LEONIDA_COPY_SCOPED = '1'
+    # Keep the buffer range covered by each host copy up to date as its heap slots change.
+    # Series X, RX 6800 (2026-11-30): ab-22, 130 walking phases, 63 pairs, frame median -4.8 ms,
+    # mean -4.7, p90 -6.0. In ab-21, 49 moving road phases, 20 pairs, median -3.7, mean -4.2, p90 -6.6.
+    LEONIDA_INDEX_HEAP_SPANS = '1'
     # Leonida: the list ahead of each frame recorded by two threads (above: left off on the RX 6800). Series X, RTX
     # 4060 Ti, Ryzen 5 7600X, standing (2026-11-30, runs whab1 and whab2, LEONIDA_AB in turns of 4 s with three other
     # helper switches, 77 world phases each): the frame -0.22 (+-0.29) and -0.73 (+-0.39) ms median, -0.65 (+-0.40) and
@@ -410,6 +423,7 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         $settings.LEONIDA_FG_LIMIT_FPS = '28'
     }
 }
+if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
 if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
@@ -438,24 +452,33 @@ if ($RayTracing) {
 # Its dispatches were dropped for that. With the paired-lane form (emit/paired.rs, after Vice-Tay 5e588e8: a host
 # thread runs two console lanes, so the halves never exchange) it has 5 group barriers, none in a loop, and is no
 # longer among the 40 costliest commands of the timing run (under 0.3 ms a frame), so it runs again.
-# It is dropped again all the same, until its picture is right: within the hour it ran by default, a dark band
-# with a hard horizontal edge and blocky fringes covered the lower third of the screen near water (the user's
-# screenshot, 2026-11-27), as if everything under a water line were inside the volume. LEONIDA_WATER_TRANSMISSION=1
-# runs it.
-if ($env:LEONIDA_WATER_TRANSMISSION -ne '1') {
-    # The whole family (the water's CS_TransmissionVolumetrics, findings.md): another configuration binds another
-    # variant (1440p output with render scale 1.0: 5dc3b25986622949, whose paired form left a band of blocks over the
-    # lower fifth of the picture, 2026-11-27).
-    # Five, not the seven dropped from cef91163b on: 2889c21328c69e58 and 888af37a584acf98 were counted with the
-    # family because they trip on the same thing (findings.md), but by the entry points in their containers they are
-    # CS_GenerateShadowMasks_SampleHairScreenSpace and CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace: the
-    # sun's shadow mask where hair is sampled on screen. Dropped, what they would have written keeps an old mask
-    # (edsuuu/VI-BR-PORT b120167 saw that as blocky, lit hair with another program of that pass out). They run again;
-    # the reason for the drop was the water's blocks, nothing is noted against these two, and they ran until that
-    # commit. Not looked at in a run since:
-    # LEONIDA_HAIR_SHADOW_MASKS=0 in the window's environment drops them as before.
-    $skip = @('6f225b641c5b0708', '5dc3b25986622949', '926c46bab3b86bd6', '6871d6e4b3ac9a10', 'a10179ab7eda0dc3')
-    if ($env:LEONIDA_HAIR_SHADOW_MASKS -eq '0') { $skip += '2889c21328c69e58', '888af37a584acf98' }
+# It was then dropped again until its picture was right: a dark band with a hard horizontal edge and blocky fringes
+# near water (2026-11-27). Dropped, the water is a dark opaque sheet seen from above and, under it, the scene's
+# light is lost (black or white, particles only). The blocks were the water's tile list
+# (CS_TransmissionVolumetrics_GenerateTiles 1aa247ed3653b616) losing tiles on 32-lane hosts, which the translator's
+# loop convergence on such hosts (LEONIDA_LOOPS_WAVE, on by default) fixed. So the family runs by default again: the
+# water clear from above, the seagrass and the seabed seen under it, no blocks (RTX 5070, Series X at 1440 lines,
+# 2026-11-30). LEONIDA_WATER_TRANSMISSION=0 drops the family as before.
+# The whole family (findings.md): another configuration binds another variant (1440p output with render scale 1.0:
+# 5dc3b25986622949).
+$skip = @()
+# The two opt-outs are kept in $settings too: the window's LEONIDA_* go before the start (below), and the restart
+# from F1 runs this script again in that environment.
+if ($env:LEONIDA_WATER_TRANSMISSION -eq '0') {
+    $skip += '6f225b641c5b0708', '5dc3b25986622949', '926c46bab3b86bd6', '6871d6e4b3ac9a10', 'a10179ab7eda0dc3'
+    $settings.LEONIDA_WATER_TRANSMISSION = '0'
+}
+# 2889c21328c69e58 and 888af37a584acf98 were counted with that family from cef91163b on because they trip on the same
+# thing (findings.md), but by the entry points in their containers they are CS_GenerateShadowMasks_SampleHairScreenSpace
+# and CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace: the sun's shadow mask where hair is sampled on screen.
+# Dropped, what they would have written keeps an old mask (edsuuu/VI-BR-PORT b120167 saw that as blocky, lit hair
+# with another program of that pass out). They run; LEONIDA_HAIR_SHADOW_MASKS=0 in the window's environment drops
+# them as before.
+if ($env:LEONIDA_HAIR_SHADOW_MASKS -eq '0') {
+    $skip += '2889c21328c69e58', '888af37a584acf98'
+    $settings.LEONIDA_HAIR_SHADOW_MASKS = '0'
+}
+if ($skip) {
     if ($settings.LEONIDA_SKIP_PIPELINES) { $skip = @($settings.LEONIDA_SKIP_PIPELINES) + $skip }
     $settings.LEONIDA_SKIP_PIPELINES = $skip -join ','
 }
@@ -475,7 +498,7 @@ if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
-    # Without -WindowsBarMB, PCs with under 24 GB of RAM get 3072 (PR #6). Windows lets a card share at most half
+    # Without -WindowsBarMB, PCs with under 48 GB of RAM get 3072 (under 24 GB at first, PR #6). Windows lets a card share at most half
     # the RAM, and the windows filled that on a 16 GB PC (RTX 3060) about a minute into the world (0x8007000E, then
     # a driver fault). 32 GB and more never got there, so they keep the runtime default (0, off).
     # Under 48 GB since 2026-11-27: on a 32 GB PC the layer held 28 GB (19 of it in memory), the PC had 745 MB
@@ -484,20 +507,104 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
     if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
-        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB (-WindowsBarMB 0 turns this off)"
+        # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
+        # without them the runtime says so once and the cap does nothing.
+        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
     }
 }
 
-# What the F1 menu saved (leonida-settings.txt, git-ignored), over the settings above. An empty value unsets one.
+# What the F1 menu saved (leonida-settings.txt, git-ignored) and the command line: the user's last choice wins, one
+# setting at a time. A setting a switch typed for this start makes (-Resolution, -SeriesS, -Fullscreen ...: $Typed,
+# which scripts\play-d3d12.ps1 passes, else this start's own switches) was chosen now: it wins over the menu's, and
+# the menu file drops that value, so F1 shows and saves the command line's. Every other setting keeps the menu's, which
+# was chosen after the defaults. A start that the menu's SAVE AND RESTART made (-MenuRestart) replays the switches of
+# the start before, so there the menu's values win: they were chosen after them. An empty value unsets a setting.
+# -More wins over the menu like a typed switch.
+function Read-SettingsFile([string]$path) {
+    $read = [ordered]@{}
+    if (Test-Path $path) {
+        foreach ($line in Get-Content $path) {
+            if ($line -match '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { $read[$Matches[1]] = $Matches[2].Trim() }
+        }
+    }
+    $read
+}
+# The settings each switch makes; a switch not listed makes none the menu holds.
+$switchSettings = @{
+    SeriesX = 'LEONIDA_MENU_CONSOLE'
+    NoSmoothMotion = 'LEONIDA_MENU_SMOOTH_MOTION'
+    Resolution = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_UPSCALE', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    Lowest = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_UPSCALE', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    Dlss = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_UPSCALE', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    NoDlss = 'LEONIDA_UPSCALE'
+    # DLSS's and FSR 3's frame generation are one choice (never both, below): a typed one replaces the menu's other.
+    FrameGen = 'LEONIDA_FRAME_GEN', 'LEONIDA_FSR_FRAMEGEN'
+    NoFrameGen = 'LEONIDA_FRAME_GEN'
+    FsrFrameGen = 'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FRAME_GEN'
+    Fullscreen = 'LEONIDA_FULLSCREEN'
+    Aspect = 'LEONIDA_ASPECT'
+    PresentScale = 'LEONIDA_PRESENT_SCALE'
+    Adapter = 'LEONIDA_ADAPTER'
+    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
+    Quality = 'LEONIDA_RELAY', 'LEONIDA_CARD_STEPS'
+}
+$typedNames = if ($PSBoundParameters.ContainsKey('Typed')) { @($Typed) } else { @($PSBoundParameters.Keys) }
+$chosenNow = @{}
+if (-not $MenuRestart) {
+    foreach ($name in $typedNames) {
+        # -SeriesS reaches this script as the console's switch, SeriesX.
+        # play-d3d12.ps1's -SeriesS and -SmoothMotion reach this script as SeriesX and NoSmoothMotion.
+        $said = switch ($name) {
+            'SeriesX' { '-SeriesS/-SeriesX' }
+            'NoSmoothMotion' { '-SmoothMotion/-NoSmoothMotion' }
+            default { "-$name" }
+        }
+        foreach ($k in @($switchSettings[$name])) { if ($k) { $chosenNow[$k] = $said } }
+    }
+    foreach ($k in $More.Keys) { $chosenNow[$k] = '-More' }
+}
 $menuFile = Join-Path $root 'leonida-settings.txt'
 $smooth = -not $NoSmoothMotion
-if (Test-Path $menuFile) {
-    foreach ($line in Get-Content $menuFile) {
-        if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { continue }
-        $k = $Matches[1]; $v = $Matches[2].Trim()
-        if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
-        if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
-        if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
+# The menu's console and Smooth Motion lines stand for $console and $smooth here.
+$fromLine = @{} + $settings
+$fromLine.LEONIDA_MENU_CONSOLE = $console
+$fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
+# -More is applied over the settings below; its values are what replaces the menu's.
+foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
+$menu = Read-SettingsFile $menuFile
+$menuRead = $menu.Count
+$fromMenu = @(); $replaced = @()
+foreach ($k in @($menu.Keys)) {
+    $v = $menu[$k]
+    if ($chosenNow.ContainsKey($k)) {
+        $now = "$($fromLine[$k])"
+        if ($now -ne $v) { $replaced += "$k $(if ($v) { $v } else { '(unset)' }) -> $(if ($now) { $now } else { '(unset)' }) ($($chosenNow[$k]))" }
+        $menu.Remove($k)
+        continue
+    }
+    $fromMenu += "$k=$(if ($v) { $v } else { '(unset)' })"
+    if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
+    if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
+    if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
+}
+if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
+if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
+# The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
+# start still runs with the command line's values and the file stays whole, so nothing saved is lost.
+if (-not $DryRun -and $menu.Count -ne $menuRead) {
+    $tmp = "$menuFile.tmp"
+    $wrote = $false
+    try {
+        # CRLF, as the menu writes the file (host/menu.rs).
+        $text = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).`r`n" +
+            (($menu.Keys | ForEach-Object { "$_=$($menu[$_])`r`n" }) -join '')
+        [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
+        $wrote = $true
+        Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
+    } catch {
+        # Only the file this start wrote goes: whatever stood at that name before is left alone.
+        if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+        Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
@@ -507,6 +614,17 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
     if ($console -eq 'series-x') { $settings.Remove('LEONIDA_UPSCALE') } else { $settings.LEONIDA_UPSCALE = 'stretch' }
+}
+# A saved DLSS choice can replace the game upscaler implied by a fixed resolution on Series S.
+# Use the stock 720p-to-1080p path, which needs neither the explicit scale nor its FidelityFX size patch.
+# Leave an explicitly overridden scale alone, even when it equals the stock ratio.
+if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $settings.LEONIDA_UPSCALE -eq 'dlss' -and
+    $settings.LEONIDA_OWN_UPSCALER -eq '1' -and $settings.LEONIDA_RENDER_SCALE -eq $dlssScale.quality -and
+    -not $settings.LEONIDA_RENDER_SCALE_MIN -and -not $More.ContainsKey('LEONIDA_RENDER_SCALE') -and
+    (-not $settings.LEONIDA_OUTPUT -or $settings.LEONIDA_OUTPUT -eq '1920x1080') -and
+    -not $menu.Contains('LEONIDA_OWN_UPSCALER') -and -not $More.ContainsKey('LEONIDA_OWN_UPSCALER')) {
+    $settings.Remove('LEONIDA_OWN_UPSCALER')
+    $settings.Remove('LEONIDA_RENDER_SCALE')
 }
 # DLSS frame generation and real ray tracing do not work together yet (0.1 frames a second): with ray tracing
 # on, frame generation is left off and Smooth Motion can do the extra frames.
@@ -572,13 +690,17 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
+# The menu's SAVE AND RESTART starts this script again with these switches, the ones this start was given (not the
+# settings they made), and -MenuRestart: the menu's values, saved after these switches were typed, win over them there
+# (see "What the F1 menu saved" above). Without it a typed -Resolution would undo the scale the menu had just saved.
+$again += '-MenuRestart'
 $settings.LEONIDA_MENU_ARGS = $again -join ' '
 
 $scaled = if ($settings.LEONIDA_RENDER_SCALE) { " from render scale $($settings.LEONIDA_RENDER_SCALE)" } else { '' }
@@ -622,7 +744,8 @@ $paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DAT
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
-# pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), and this builds both into
+# pc_prompt_glyphs.gfx and ps_prompt_glyphs.gfx in their place (docs/prompt_glyphs.md), or ps_live_prompt_glyphs.gfx
+# that follows a switch during play, and this builds them into
 # target\ from the built-in key caps (or -PcGlyphs) over the title's own glyph movie, read from the copy's
 # data.rpf. Seconds, and only when one is missing or its tool changed; a movie of yours (anywhere the layer looks,
 # or LEONIDA_PC_GLYPHS / LEONIDA_PS_GLYPHS in -More) is left alone. Needs Python; without it the Xbox glyphs stay.
@@ -737,7 +860,9 @@ if (-not $NoPrecompile) {
         # Leonida: the pipelines made before are not made again (warm-done.txt), so a driver cache emptied since (by
         # hand, or a full one moved aside) left them all to be compiled in the game: a tour at 8.6 frames a second
         # against 11, up to 480 ms a frame waiting for pipelines (runs d76, d96, 2026-11-29). The files the last
-        # precompile wrote are noted; if one of them is gone, every pipeline is made again.
+        # precompile wrote are noted with their sizes; if one of them is gone, or smaller than it was, every pipeline
+        # is made again. (Gone alone did not tell it: the driver makes a file of that name anew, small, before the
+        # precompile looks, and run d256 compiled in the game, frames of up to 5.9 s, 2026-11-30.)
         # (The cache folder: the variable, else `cache_dir` of leonida.toml beside the layer, as the layer reads it.)
         $cacheRoot = $env:LEONIDA_CACHE_DIR
         if (-not $cacheRoot -and (Test-Path $toml) -and ((Get-Content $toml -Raw) -match "(?m)^\s*cache_dir\s*=\s*['""]([^'""]+)['""]")) {
@@ -746,18 +871,33 @@ if (-not $NoPrecompile) {
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
         $warmArgs = @('warm', '--used')
+        $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
-            $gone = @(Get-Content $dxNoted | Where-Object { $_ -and -not (Test-Path (Join-Path $dxCache $_)) })
+            # Lines are "<file>" (older launchers) or "<file> <bytes>".
+            $gone = @(Get-Content $dxNoted | Where-Object { $_ } | Where-Object {
+                    $name, $bytes = $_ -split ' ', 2
+                    $file = Get-Item -LiteralPath (Join-Path $dxCache $name) -ErrorAction SilentlyContinue
+                    -not $file -or ($bytes -and $file.Length -lt [int64]$bytes)
+                } | ForEach-Object { ($_ -split ' ', 2)[0] })
             if ($gone.Count) {
                 Write-Host "  NVIDIA's shader cache for this game was emptied ($($gone -join ', ')): its pipelines are made again (minutes)."
                 $warmArgs += '--again'
             }
         }
-        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
             ForEach-Object { Write-Host "  $_" }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
-            $written = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } | ForEach-Object { $_.Name })
-            if ($written.Count) { $written | Set-Content -Path $dxNoted -Encoding ascii }
+            # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
+            # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
+            # set of the cache's files moved aside since was no longer looked for, and the next start compiled
+            # every pipeline in the game (run d278, 2026-12-01). After pipelines made again, the old note goes.
+            $noted = [ordered]@{}
+            if (-not $gone.Count -and (Test-Path $dxNoted)) {
+                Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { $name, $bytes = $_ -split ' ', 2; $noted[$name] = $bytes }
+            }
+            Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object { $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc } |
+                ForEach-Object { $noted[$_.Name] = $_.Length }
+            if ($noted.Count) { $noted.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)".TrimEnd() } | Set-Content -Path $dxNoted -Encoding ascii }
         }
         $dxFull = @(Get-ChildItem $dxCache -Filter '*.nvph' -ErrorAction SilentlyContinue | Where-Object {
                 $_.Length -ge 4GB -and $dxBefore[$_.Name] -ne $_.LastWriteTimeUtc })

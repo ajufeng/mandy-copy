@@ -12,6 +12,20 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# A function that reaches its closing brace without returning is undefined behaviour: the caller reads
+# whatever the register held. MSVC has two codes for it: C4716 when the function has no return at all,
+# which is an error by default, and C4715 when some paths return and others do not, which is only a
+# warning - at the default warning level, not just at /W4 (measured: cl /EHsc alone reports it). A change
+# in this tree dropped a return out; from a function with early returns, so it was C4715, and a green
+# build carried it. A full Release build of this commit reports none, so /we4715 costs nothing today and
+# stops the next one. Not /we4716: that code is already an error. Not guarded to /W4 targets either,
+# because C4715 is reported without /W4, which is exactly the third-party target that sets only /utf-8.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  # Only C and C++, for the same reason /utf-8 above carries the filter: ml64 (abi_probe.asm) warns A4018 for a
+  # switch it does not know, and the C++ half still gets the error.
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/we4715>)
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
 endif()
@@ -413,6 +427,12 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(d3d12_xs_alloc_size_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(d3d12_xs_alloc_size_test PRIVATE /OPT:NOREF)
 
+  # copy_elements of xg_xs_layout.h: fixed-width element copies against the runtime-sized loop, byte for byte.
+  add_executable(texel_copy_test test/texel_copy_test.cpp)
+  target_include_directories(texel_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_compile_definitions(texel_copy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(texel_copy_test PRIVATE /W4 /permissive- /utf-8)
+
   # acphal shim ABI test: resolves the registered acphal.dll exports through the registry.
   add_executable(acphal_test
     test/acphal_test.cpp
@@ -696,6 +716,11 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   target_compile_options(console_registry_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(console_registry_test PRIVATE /OPT:NOREF)
 
+  # Console resource allocation sizing and placement helper unit tests (CPU-only, no GPU or game data).
+  add_executable(xs_alloc_size_test test/xs_alloc_size_test.cpp)
+  target_include_directories(xs_alloc_size_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_compile_definitions(xs_alloc_size_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(xs_alloc_size_test PRIVATE /W4 /permissive- /utf-8)
   # PSM app-notification and WER file registration shims, driven through rt::shims::find.
   add_executable(appnotify_test
     test/appnotify_test.cpp
@@ -1034,6 +1059,9 @@ if(BUILD_TESTING)
   find_package(Threads REQUIRED)
   target_link_libraries(large_module_gate_test PRIVATE Threads::Threads)
   add_test(NAME large_module_gate COMMAND large_module_gate_test)
+  # Submission phase timer parsing and accounting (runtime/src/submit_phases.h): pure stdlib.
+  add_executable(submit_phases_test test/submit_phases_test.cpp)
+  add_test(NAME submit_phases COMMAND submit_phases_test)
   # vk_pipeline_check's isolate summary stage set: pure stdlib, no Vulkan device.
   add_executable(pipeline_summary_test test/pipeline_summary_test.cpp)
   add_test(NAME pipeline_summary COMMAND pipeline_summary_test)
@@ -1685,6 +1713,10 @@ if(BUILD_TESTING)
   endif()
   add_executable(command_list_test test/command_list_test.cpp)
   add_test(NAME command_list COMMAND command_list_test)
+  # BL-3: the console list's inline records replay as the vtable calls they stand for (src/console_list_records.h).
+  add_executable(console_list_records_test test/console_list_records_test.cpp)
+  target_include_directories(console_list_records_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME console_list_records COMMAND console_list_records_test)
   add_executable(gpu_label_memory_test test/gpu_label_memory_test.cpp)
   if(WIN32 AND MSVC)
     target_compile_options(gpu_label_memory_test PRIVATE /W4 /permissive- /utf-8)
@@ -1866,6 +1898,7 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET xg_xs_test)
     add_test(NAME xg_xs COMMAND xg_xs_test)
+    add_test(NAME texel_copy COMMAND texel_copy_test)
   endif()
   if(WIN32 AND TARGET d3d12_xs_alloc_size_test)
     add_test(NAME d3d12_xs_alloc_size COMMAND d3d12_xs_alloc_size_test)
@@ -1939,6 +1972,9 @@ if(BUILD_TESTING)
   endif()
   if(WIN32 AND TARGET console_registry_test)
     add_test(NAME console_registry COMMAND console_registry_test)
+  endif()
+  if(WIN32 AND TARGET xs_alloc_size_test)
+    add_test(NAME xs_alloc_size COMMAND xs_alloc_size_test)
   endif()
   if(WIN32 AND TARGET appnotify_test)
     add_test(NAME appnotify COMMAND appnotify_test)
@@ -2208,6 +2244,13 @@ if(NOT TARGET Vulkan::Headers)
     FetchContent_MakeAvailable(VulkanHeaders)
   endif()
 endif()
+# LEONIDA_D3D12=vulkan asked of a runtime with no Vulkan-backed device (shims/d3d12_backend.h). Outside the block
+# below on purpose: a configure without the Vulkan headers is the case it is about.
+add_executable(d3d12_backend_test test/d3d12_backend_test.cpp)
+if(WIN32 AND MSVC)
+  target_compile_options(d3d12_backend_test PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME d3d12_backend COMMAND d3d12_backend_test)
 # The Windows runtime's D3D12 layer needs newer headers than the portable Vulkan tools, so only its builds check.
 if(TARGET Vulkan::Headers AND WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/vulkan_headers_version.cmake")
@@ -2988,8 +3031,10 @@ if(TARGET Vulkan::Headers)
     add_test(NAME d3d12_noop_copy COMMAND d3d12_noop_copy_test)
     set_tests_properties(d3d12_noop_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 45)
     set_tests_properties(d3d12_queue_wait PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # The control pays the same device bring-up as the test above before it waits its 20 ms, so it gets the same
+    # budget: a parallel ctest killed it at 10 s, and WILL_FAIL inverts an exit code but not a ***Timeout.
     add_test(NAME d3d12_queue_wait_timeout COMMAND d3d12_queue_wait_test --timeout-control)
-    set_tests_properties(d3d12_queue_wait_timeout PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE TIMEOUT 10)
+    set_tests_properties(d3d12_queue_wait_timeout PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE TIMEOUT 60)
     # Textures share blocks of device memory, and a reused range neither leaks old texels nor touches its neighbours.
     add_executable(d3d12_texture_memory_test test/d3d12_texture_memory_test.cpp)
     target_link_libraries(d3d12_texture_memory_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
@@ -3232,6 +3277,14 @@ if(TARGET Vulkan::Headers)
     target_compile_options(d3d12_texture1d_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_texture1d COMMAND d3d12_texture1d_test)
     set_tests_properties(d3d12_texture1d PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(d3d12_srv_validation_test test/d3d12_srv_validation_test.cpp)
+    target_link_libraries(d3d12_srv_validation_test PRIVATE gta6rt_d3d12_com)
+    target_compile_definitions(d3d12_srv_validation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(d3d12_srv_validation_test PRIVATE /W4 /permissive- /utf-8)
+    add_test(NAME d3d12_srv_validation COMMAND d3d12_srv_validation_test)
+    set_tests_properties(d3d12_srv_validation PROPERTIES SKIP_RETURN_CODE 77
+                         FAIL_REGULAR_EXPRESSION "Validation Error;VUID-")
 
     # Placed 1D and 3D textures against the host runtime and WARP, and a copy round trip through them.
     add_executable(d3d12_placed_dimensions_test test/d3d12_placed_dimensions_test.cpp)
@@ -5309,6 +5362,13 @@ if(TARGET Vulkan::Headers)
     add_executable(arena_size_test test/arena_size_test.cpp)
     target_link_libraries(arena_size_test PRIVATE Vulkan::Headers)
     add_test(NAME arena_size COMMAND arena_size_test)
+    # Staged DEVICE_LOCAL GPU address arena policy and exact byte-range dirty tracker (src/arena_staging.h).
+    add_executable(arena_staging_test test/arena_staging_test.cpp)
+    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers)
+    if(WIN32 AND MSVC)
+      target_compile_options(arena_staging_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME arena_staging COMMAND arena_staging_test)
     # The GPU address arena's free-block map: first fit, coalescing, and a walk a nested call re-cuts on the same
     # thread (src/arena_blocks.h).
     add_executable(arena_blocks_test test/arena_blocks_test.cpp)
@@ -5373,6 +5433,12 @@ if(TARGET Vulkan::Headers)
       target_compile_options(title_heap_test PRIVATE /W4 /permissive- /utf-8)
     endif()
     add_test(NAME title_heap COMMAND title_heap_test)
+    # Console value write sink dispatch, guards, and registration (src/value_write_sink.h).
+    add_executable(value_write_sink_test test/value_write_sink_test.cpp)
+    if(WIN32 AND MSVC)
+      target_compile_options(value_write_sink_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME value_write_sink COMMAND value_write_sink_test)
     # Queue construction cleans its Vulkan handles if holder registration runs out of host memory.
     # Which title textures the refresh looks at: only those something says changed (src/title_texture_watch.h).
     add_executable(title_texture_watch_test test/title_texture_watch_test.cpp)

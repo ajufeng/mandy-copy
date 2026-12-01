@@ -66,6 +66,9 @@ set_default LEONIDA_COMPOSE 1
 set_default LEONIDA_NAN_SCRUB 1
 set_default LEONIDA_AMBIENT_AIR 1.5
 set_default LEONIDA_AMBIENT_MOST 2
+# Match the Windows launcher defaults; explicit 0 keeps either path off for comparisons.
+set_default LEONIDA_COPY_SCOPED 1
+set_default LEONIDA_PORT_DESCRIPTORS 1
 
 echo "Leonida: $console under Wine with the bundled VKD3D-Proton ($(head -n 1 "$vkd3d/SOURCE.txt" 2>/dev/null || echo bundled))"
 exec wine "$runtime" run "$game_exe" --execute --console "$console"

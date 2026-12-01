@@ -1061,7 +1061,7 @@ fn ask_early(every: std::time::Duration) {
                 idle = 0;
             }
             round += 1;
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 hot.retain(|_, n| {
                     *n /= 2;
                     *n > 0
@@ -2196,7 +2196,8 @@ fn published(start: usize, end: usize) -> bool {
     light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
 }
 
-/// Since the last frame line: what asking about title memory was. Kernel
+/// Running totals of what asking about title memory was, never reset (the frame line takes what
+/// came since its last take, [`asks`]; an A/B phase reads them, `crate::ab`). Kernel
 /// askings and the KiB they walked; view ranges answered by their bits, by
 /// the guards whole clean, and block by block; blocks made read-only; blocks
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
@@ -2205,16 +2206,42 @@ fn published(start: usize, end: usize) -> bool {
 /// 4 KiB pages they found written.
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// What of [`ASKS`] the frame line took.
+#[cfg(feature = "diagnostics")]
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+/// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
+#[cfg(feature = "diagnostics")]
+pub(crate) const ASK_NAMES: [&str; 13] = [
+    "kernel_asks",
+    "kernel_kib",
+    "ranges_by_bits",
+    "ranges_whole_clean",
+    "ranges_block_by_block",
+    "blocks_read_only",
+    "blocks_opened",
+    "guard_wait_ns",
+    "protect_ns",
+    "hole_questions",
+    "kernel_asks_refused",
+    "kernel_ask_ns",
+    "pages_written",
+];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`ASKS`], taken.
+/// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn asks() -> [u64; 13] {
-    std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    crate::ab::take(&ASKS, &ASKS_TAKEN)
+}
+
+/// [`ASKS`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ask_totals() -> [u64; 13] {
+    crate::ab::load(&ASKS)
 }
 
 /// The guards' lock, the wait for it counted.
@@ -4227,7 +4254,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4261,12 +4288,26 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // (`LEONIDA_WC_NO_BACK`: write-combined regions in it are forgotten.)
-    crate::shadow::write_combined_freed(at, len);
+    let mut alloc_end = None;
+    let resolve_end = |cached: &mut Option<usize>| -> usize {
+        if at == 0 {
+            return 0;
+        }
+        *cached.get_or_insert_with(|| allocation_end(at, at))
+    };
+    // (`LEONIDA_WC_NO_BACK`: write-combined and GPU read-only regions in it are forgotten.)
+    let wc_len = if len != 0 {
+        len
+    } else if crate::shadow::has_memory_classes() {
+        resolve_end(&mut alloc_end).saturating_sub(at)
+    } else {
+        0
+    };
+    crate::shadow::write_combined_freed(at, wc_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        forget_views(at / BLOCK, resolve_end(&mut alloc_end).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -4362,7 +4403,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -4390,7 +4431,14 @@ pub(crate) fn install() {
             || r.ExceptionInformation[0] != WRITE
         {
             return match ours {
-                Some(exit) => fail(exit),
+                Some(exit) => {
+                    // A guard page of title memory fails the copy as the kernel's read would: the
+                    // fault cleared its guard flag, so it is set again (or counted, if it cannot be).
+                    if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
+                        rearm_guard((r.NumberParameters >= 2).then(|| r.ExceptionInformation[1]));
+                    }
+                    fail(exit)
+                }
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                     && r.NumberParameters >= 2
                     && r.ExceptionInformation[0] == READ
@@ -4488,7 +4536,7 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
     let flags = unsafe { info.VirtualAttributes.Flags };
     // Bit 0: the page is in memory; then bits 4 to 14 are its protection and
     // bit 15 says that it can be shared.
-    let said = (ok && flags & 1 != 0).then(|| (((flags >> 4) & 0x7ff) as u32, flags >> 15 & 1 != 0));
+    let said = (ok && flags & 1 != 0).then_some((((flags >> 4) & 0x7ff) as u32, flags >> 15 & 1 != 0));
     #[cfg(feature = "diagnostics")]
     {
         fault_count(if said.is_some() { FA_PAGES } else { FA_PAGES_UNSAID }, 1);
@@ -4497,7 +4545,7 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
     said
 }
 
-/// Since the last frame line: what the title's faults asked Windows, and how
+/// Running totals, never reset (as [`ASKS`]), of what the title's faults asked Windows, and how
 /// long they were looked at. Questions about a region ([`writable`] and
 /// [`readable_view`] with `VirtualQuery`) and their nanoseconds; questions
 /// about one page that the page answered, those it did not, and the
@@ -4505,6 +4553,28 @@ fn page_protection(at: usize) -> Option<(u32, bool)> {
 /// nanoseconds, and the same with it on (all threads).
 #[cfg(feature = "diagnostics")]
 static FAULT_ASKS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// What of [`FAULT_ASKS`] the frame line took.
+#[cfg(feature = "diagnostics")]
+static FAULT_TAKEN: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// [`FAULT_ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
+#[cfg(feature = "diagnostics")]
+pub(crate) const FAULT_NAMES: [&str; 9] = [
+    "fault_region_questions",
+    "fault_region_ns",
+    "fault_page_questions",
+    "fault_page_unanswered",
+    "fault_page_ns",
+    "faults_regions_only",
+    "faults_regions_only_ns",
+    "faults_page_first",
+    "faults_page_first_ns",
+];
+
+/// [`FAULT_ASKS`] since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fault_totals() -> [u64; 9] {
+    crate::ab::load(&FAULT_ASKS)
+}
 #[cfg(feature = "diagnostics")]
 const FA_REGIONS: usize = 0;
 #[cfg(feature = "diagnostics")]
@@ -4540,7 +4610,7 @@ impl Drop for FaultTimed {
 /// The faults' line of the frame lines, per frame ([`FAULT_ASKS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_asks_line(frames: f64) {
-    let n: Vec<f64> = FAULT_ASKS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    let n: Vec<f64> = crate::ab::take(&FAULT_ASKS, &FAULT_TAKEN).iter().map(|&c| c as f64 / frames).collect();
     if n.iter().all(|&v| v == 0.0) {
         return;
     }
@@ -4560,6 +4630,45 @@ pub(crate) fn fault_asks_line(frames: f64) {
 }
 
 /// Whether `at` is committed read-write memory now.
+/// Sets the guard flag again on the page holding `at` (the address the fault reported, if it did),
+/// with the protection the page has now: the fault cleared the flag. False, and counted by
+/// [`not_rearmed`], if the address is not known, the page is not committed any more, or its
+/// protection cannot be set. (zocram4cc, TaynanGT/Vice-Tay fa11650 and c277533.)
+fn rearm_guard(at: Option<usize>) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery};
+    let done = at.is_some_and(|at| {
+        let page = at / KERNEL_PAGE * KERNEL_PAGE;
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut old = 0;
+        // SAFETY: valid out pointers of the right size; the protection change is of one page, and
+        // only if that page is committed.
+        unsafe {
+            VirtualQuery(page as *const _, &mut info, size_of_val(&info)) != 0
+                && info.State == MEM_COMMIT
+                && VirtualProtect(page as *const _, KERNEL_PAGE, info.Protect | PAGE_GUARD, &mut old) != 0
+        }
+    });
+    if !done {
+        not_rearmed(at);
+    }
+    done
+}
+
+/// Guard pages that a copy stopped at and that could not be guarded again.
+static NOT_REARMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a guard page that could not be guarded again; the first is said (the title may then not
+/// grow its stack, or catch that guard, at the page).
+fn not_rearmed(at: Option<usize>) {
+    if NOT_REARMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            at = format_args!("{:#x}", at.unwrap_or(0)),
+            "guard not re-armed: a copy of title memory took a guard page and it could not be set again (0: no address)"
+        );
+    }
+}
+
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if page_ask()
@@ -4693,6 +4802,18 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame line takes what came since its last take and leaves the total, which an A/B
+    /// phase reads as well (`crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_running_total_survives_the_frame_lines_take() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = ASKS[8].load(Relaxed);
+        tally(8, 1 << 40);
+        assert!(asks()[8] >= 1 << 40, "the take has what came");
+        assert!(ASKS[8].load(Relaxed) >= before + (1 << 40), "the take emptied the total");
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -5837,7 +5958,7 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) as usize % n
         };
-        for round in 0..40_000 {
+        for round in 0..40_000u32 {
             // About the ends of pieces and words.
             let block = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
             if next(3) == 0 {
@@ -5846,7 +5967,7 @@ mod tests {
                 assert_eq!(set.insert(block), other.insert(block));
             }
             assert_eq!(set.contains(block), other.contains(&block));
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 let a = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
                 let b = a + [next(10), next(300), 2 * Blocks::IN_PIECE + next(100)][next(3)];
                 assert!(set.range(a..b).eq(other.range(a..b).copied()), "{a}..{b}");
@@ -6935,5 +7056,37 @@ mod port7_tests {
         assert!(PORT7[P7_SKIPPED].load(Relaxed) > skipped_before, "needless takings alone were left out");
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod rearm_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    /// A committed page is guarded again; one that is not committed any more is not, and that is
+    /// counted, as is a fault that gave no address.
+    #[test]
+    fn a_page_that_cannot_be_guarded_again_is_counted() {
+        // SAFETY: a fresh page of our own.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        let before = NOT_REARMED.load(Relaxed);
+        assert!(rearm_guard(Some(page)));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert_ne!(info.Protect & PAGE_GUARD, 0, "a committed page is guarded again");
+        // SAFETY: our page; decommitted, it is reserved and not committed.
+        unsafe { VirtualFree(page as *mut _, 4096, MEM_DECOMMIT) };
+        assert!(!rearm_guard(Some(page)), "a page that is not committed cannot be guarded");
+        assert!(!rearm_guard(None), "a fault that gave no address");
+        assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }

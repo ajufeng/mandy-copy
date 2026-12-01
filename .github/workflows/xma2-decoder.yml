@@ -1,27 +1,19 @@
+# Builds and tests the legacy C++ runtime's Rust XMA2 FFI crate (runtime/xma_decoder/).
+# The legacy C++ Vulkan runtime/ is deprecated in favor of the Rust DX12 runtime (d3d12/) and the new Rust Vulkan
+# runtime (in progress), so automatic push and pull_request CI runs are disabled. Trigger manually via
+# workflow_dispatch when needed.
 name: XMA2 decoder
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "runtime/xma_decoder/**"
-      - "third_party/xma/**"
-      - ".github/workflows/xma2-decoder.yml"
-  pull_request:
-    paths:
-      - "runtime/xma_decoder/**"
-      - "third_party/xma/**"
-      - ".github/workflows/xma2-decoder.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # Pull requests coalesce and cancel superseded pending runs per number; a push gets its own group
-  # (run_id is unique per run), so a merge burst cannot replace queued main runs before they start.
-  group: xma2-decoder-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Each manual dispatch gets its own group so runs do not cancel each other.
+  group: xma2-decoder-${{ github.event_name }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   windows-ffi:

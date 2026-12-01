@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace leonida::submit_phases {
 
@@ -66,18 +67,41 @@ inline double process_age() {
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
     GetSystemTimeAsFileTime(&now);
     const auto ticks = [](const FILETIME& f) { return (std::uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    return double(ticks(now) - ticks(created)) * 1e-7;
+    const std::uint64_t n = ticks(now), c = ticks(created);
+    return n >= c ? double(n - c) * 1e-7 : 0.0;
 #else
     return 0;
 #endif
 }
 
+inline constexpr std::int64_t kNsPerSecond = 1000000000LL;
+inline constexpr std::int64_t kDefaultPeriodSeconds = 5;
+inline constexpr std::uint64_t kMaxPeriodSeconds =
+    static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)() / kNsPerSecond);
+
+// Parses LEONIDA_SUBMIT_PHASES_SECONDS (non-negative decimal seconds; 0 disables the periodic line).
+// Missing, empty, negative or non-numeric text uses the 5 s default; huge values saturate safely without
+// signed int64 overflow.
+inline std::int64_t parse_period_ns(const char* text) {
+    if (!text) return kDefaultPeriodSeconds * kNsPerSecond;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (*text < '0' || *text > '9') return kDefaultPeriodSeconds * kNsPerSecond;
+    std::uint64_t seconds = 0;
+    while (*text >= '0' && *text <= '9') {
+        const std::uint64_t digit = static_cast<std::uint64_t>(*text - '0');
+        if (seconds > (kMaxPeriodSeconds - digit) / 10)
+            seconds = kMaxPeriodSeconds;
+        else
+            seconds = seconds * 10 + digit;
+        ++text;
+    }
+    while (*text == ' ' || *text == '\t') ++text;
+    if (*text != '\0') return kDefaultPeriodSeconds * kNsPerSecond;
+    return static_cast<std::int64_t>(seconds) * kNsPerSecond;
+}
+
 inline std::int64_t period_ns() {
-    static const std::int64_t value = [] {
-        const char* text = std::getenv("LEONIDA_SUBMIT_PHASES_SECONDS");
-        const unsigned long long s = text && *text ? std::strtoull(text, nullptr, 10) : 5;
-        return std::int64_t(s) * 1000000000;
-    }();
+    static const std::int64_t value = parse_period_ns(std::getenv("LEONIDA_SUBMIT_PHASES_SECONDS"));
     return value;
 }
 
@@ -255,6 +279,7 @@ inline void begin_submission() {
 }
 
 inline void add(Phase p, std::uint64_t ns) {
+    if (p >= kCount) return;
     Totals& t = totals();
     t.ns[p].fetch_add(ns, std::memory_order_relaxed);
     std::uint64_t m = t.max_ns[p].load(std::memory_order_relaxed);
@@ -263,19 +288,45 @@ inline void add(Phase p, std::uint64_t ns) {
     frame_add_phase(p, ns);
 }
 
-// Times its own lifetime into a phase.
+inline std::int64_t frame_period_ns();
+
+// Whether a Scope times anything: the periodic line (period_ns() > 0), the frame and floor lines
+// (frame_period_ns() > 0, LEONIDA_SUBMIT_FRAME_SECONDS, 10 s by default: they read the phase times too) or
+// LEONIDA_DEV_OVERLAY=1 (src/dev_overlay.h, which reads the phase totals and the active phase itself) wants it.
+// Decided once per process.
+inline bool timing_wanted() {
+    static const bool on = [] {
+        if (period_ns() > 0 || frame_period_ns() > 0) return true;
+#ifdef _WIN32
+        char value[3]{};
+        std::size_t length = 0;
+        return getenv_s(&length, value, sizeof value, "LEONIDA_DEV_OVERLAY") == 0 && length == 2 && value[0] == '1';
+#else
+        const char* value = std::getenv("LEONIDA_DEV_OVERLAY");
+        return value && value[0] == '1' && !value[1];
+#endif
+    }();
+    return on;
+}
+
+// Times its own lifetime into a phase. When nothing reads the times (timing_wanted() is false: the periodic line, the
+// frame and floor lines and the dev overlay are all off), skips the steady_clock reads and atomic updates completely.
 struct Scope {
     Phase phase;
-    std::int64_t start = now_ns();
-    int outer;  // the phase of this thread's Scope around this one, -1 for none
-    explicit Scope(Phase p) : phase(p), outer(innermost()) {
+    bool active = timing_wanted();
+    std::int64_t start = active ? now_ns() : 0;
+    int outer = -1;  // the phase of this thread's Scope around this one, -1 for none
+    explicit Scope(Phase p) : phase(p) {
+        if (!active) return;
+        outer = innermost();
         if (outer >= 0) leave(outer);
         enter(int(p), start);
         innermost() = int(p);
     }
     ~Scope() {
+        if (!active) return;
         const std::int64_t end = now_ns();
-        add(phase, std::uint64_t(end - start));
+        if (end > start) add(phase, std::uint64_t(end - start));
         leave(int(phase));
         if (outer >= 0) enter(outer, end);
         innermost() = outer;
@@ -416,7 +467,7 @@ inline void submitted() {
     t.thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
 #endif
     const std::int64_t period = period_ns();
-    if (!period) return;
+    if (period <= 0) return;
     const std::int64_t now = now_ns();
     std::int64_t last = t.last_log.load(std::memory_order_relaxed);
     if (!last) {
