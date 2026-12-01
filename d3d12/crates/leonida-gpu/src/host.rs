@@ -1361,9 +1361,13 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
+        let adapter_result = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()));
+        match &adapter_result {
+            Ok(adapter) => log_host_adapter(adapter),
+            Err(error) => tracing::warn!(error = %error, "host D3D12 adapter not identified by device LUID"),
+        }
+        let adapter = adapter_result.ok();
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             relay_copying: OnceLock::new(),
@@ -1385,6 +1389,47 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AdapterDetails {
+    name: String,
+    kind: &'static str,
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_video_memory_mb: u64,
+}
+
+fn adapter_details(desc: &DXGI_ADAPTER_DESC1) -> AdapterDetails {
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    AdapterDetails {
+        name: String::from_utf16_lossy(&desc.Description[..len]),
+        kind: if software { "software" } else { "hardware" },
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        dedicated_video_memory_mb: desc.DedicatedVideoMemory as u64 / (1024 * 1024),
+    }
+}
+
+fn log_host_adapter(adapter: &IDXGIAdapter3) {
+    // SAFETY: a plain query on the adapter associated with the created device's LUID.
+    let desc = match unsafe { adapter.GetDesc1() } {
+        Ok(desc) => desc,
+        Err(error) => {
+            tracing::warn!(error = %error, "host D3D12 adapter description unavailable");
+            return;
+        }
+    };
+    let details = adapter_details(&desc);
+    tracing::info!(
+        adapter = %details.name,
+        kind = details.kind,
+        vendor_id = format_args!("{:#06x}", details.vendor_id),
+        device_id = format_args!("{:#06x}", details.device_id),
+        dedicated_video_memory_mb = details.dedicated_video_memory_mb,
+        "host D3D12 adapter"
+    );
 }
 
 impl Host {
@@ -1578,6 +1623,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn adapter_details_report_name_class_ids_and_video_memory() {
+        let mut desc = DXGI_ADAPTER_DESC1::default();
+        let name: Vec<_> = "Test Adapter".encode_utf16().collect();
+        desc.Description[..name.len()].copy_from_slice(&name);
+        desc.VendorId = 0x1234;
+        desc.DeviceId = 0x5678;
+        desc.DedicatedVideoMemory = 2 * 1024 * 1024 * 1024;
+        assert_eq!(
+            adapter_details(&desc),
+            AdapterDetails {
+                name: "Test Adapter".into(),
+                kind: "hardware",
+                vendor_id: 0x1234,
+                device_id: 0x5678,
+                dedicated_video_memory_mb: 2048,
+            }
+        );
+
+        desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+        assert_eq!(adapter_details(&desc).kind, "software");
+    }
 
     #[test]
     fn warp_adapter_accepts_only_software() {
