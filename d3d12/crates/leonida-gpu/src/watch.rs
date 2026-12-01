@@ -5612,6 +5612,217 @@ mod tests {
         // other children, and the numbers were the point.)
     }
 
+    /// Note 0016's R3, the cap rig the falsifier pass 2 demands before any
+    /// V3-shaped per-frame ask budget: a range whose gap is FOUR separate
+    /// one-block placeholder regions (the per-block population #2391's census
+    /// says the title walks) must be known WHOLE in every frame — one
+    /// question per region per frame, every region known after every refresh,
+    /// and a fill-in landing in the SAME refresh, never a later frame. A
+    /// budget counted per call-site starves `protect_here`'s fill-in loop:
+    /// grafting that in fails the numbers below at once; grafting a cap that
+    /// marks skipped regions "already looked at" livelocks them out of every
+    /// later frame.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_work_of_a_frame_is_never_half_a_range() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::four_regions_known_whole_every_frame",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the four-region child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("regions across a frame"), "the child compared nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("regions across a frame")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "a range was only half known in a frame:\n{log}\n{err}");
+    }
+
+    /// The child of [`the_work_of_a_frame_is_never_half_a_range`]: six blocks,
+    /// views at 0 and 5, blocks 1..5 as FOUR adjacent one-block placeholder
+    /// regions. Every refresh: all four regions asked (one question each,
+    /// four frames in a row, `frame::test_advance` between them), all four
+    /// known afterwards, none held clean/foreign, nothing published. Then
+    /// block 3 is taken back by an ordinary commit with no word given: the
+    /// NEXT refresh reports it alone, still asks four questions that frame
+    /// (the gone region's answer ends at once), and later frames ask three —
+    /// the fill-in never waits for a frame and never costs the others their
+    /// question.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore]
+    fn four_regions_known_whole_every_frame() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): address space of our own, six blocks, views at
+        // the ends, the four between as one-block placeholders each.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                6 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for block in 1..5 {
+                assert_ne!(
+                    VirtualFree(
+                        (p + block * BLOCK) as *mut _,
+                        BLOCK,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0
+                );
+            }
+            for from in [0usize, 5] {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    BLOCK as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        let (first, last) = (p / BLOCK, p / BLOCK + 6);
+        // As in R1: where Windows names the placeholders the walker owns the
+        // notice and the refresh stops asking; today's Wine names nothing, so
+        // the numbers below are the re-asked ones.
+        let named = u64::from((1..5).all(|block| super::placeholder(first + block)));
+        let refresh = || {
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            let written = guard(p, p + 6 * BLOCK);
+            (written, (asked(13) - range0, asked(9) - hole0, asked(14) - end0))
+        };
+        let whole = |g: &Guards| {
+            (1..5).all(|block| {
+                let b = first + block;
+                g.absent.contains(b) || g.held.contains(b)
+            })
+        };
+        // Every placeholder known, and `filled` (the heap's now) known NOT to be.
+        let whole_but = |g: &Guards, filled: usize| {
+            (1..5).all(|b| {
+                let block = first + b;
+                if block == filled {
+                    !g.absent.contains(block) && !g.held.contains(block)
+                } else {
+                    g.absent.contains(block) || g.held.contains(block)
+                }
+            })
+        };
+        // One refresh knows the WHOLE range: four questions, one per region
+        // (a budget cut mid-range asks fewer and leaves regions unknown).
+        let (written, asks) = refresh();
+        assert_eq!(written, Some((first..last).collect::<Vec<_>>()), "the first report missed a block");
+        assert_eq!(asks, (1, 4, 4), "the four regions are not asked one question each");
+        // And it stays whole frame after frame: `frame::test_advance()` is the
+        // seam a frame-keyed budget refills on; today nothing is keyed, and
+        // every frame still pays for every region — the storm's number.
+        for frame in 1..=3 {
+            crate::frame::test_advance();
+            let (written, asks) = refresh();
+            assert_eq!(written, Some(Vec::new()), "frame {frame} found work");
+            assert_eq!(
+                asks,
+                (0, 4 - 4 * named, 4 - 4 * named),
+                "frame {frame} not asked about by region"
+            );
+            let g = guards();
+            assert!(whole(&g), "frame {frame} knows the range only halfway");
+            for block in 1..5 {
+                assert!(!g.clean.contains(first + block), "a hole held clean in frame {frame}");
+                assert!(!g.foreign.contains(&(first + block)), "a hole held foreign in frame {frame}");
+            }
+        }
+        assert!(
+            !published(p, p + 6 * BLOCK),
+            "holes and views published without being written"
+        );
+        // Block 3 becomes the heap's, with bytes, mid-range, no word given.
+        // SAFETY: our own placeholder, replaced by committed private memory.
+        unsafe {
+            let got = VirtualAlloc2(
+                GetCurrentProcess(),
+                (p + 3 * BLOCK) as *const _,
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(got as usize, p + 3 * BLOCK, "the commit did not take block 3 back");
+            std::ptr::write_bytes((p + 3 * BLOCK) as *mut u8, 0xA7, BLOCK);
+        }
+        for _ in 0..10 {
+            if guards().held.range(first..last).count() == 0 {
+                break;
+            }
+            look_at_holes();
+        }
+        crate::frame::test_advance();
+        // The fill-in lands THIS frame — alone, and every other region still
+        // asked its own question in the same refresh (a per-call-site budget
+        // spends itself before the later regions and leaves them unknown).
+        let (written, asks) = refresh();
+        assert_eq!(written, Some(vec![first + 3]), "the fill-in waited or hid behind its neighbours");
+        assert_eq!(asks, (1, 4 - named, 4 - named), "the fill-in cost a region its question");
+        {
+            let g = guards();
+            assert!(whole_but(&g, first + 3), "the range went unknown around the fill");
+            assert!(g.foreign.contains(&(first + 3)), "the fill not held foreign");
+            assert!(
+                !g.absent.contains(first + 3) && !g.held.contains(first + 3),
+                "the fill still a hole"
+            );
+        }
+        for frame in 1..=2 {
+            crate::frame::test_advance();
+            let (written, asks) = refresh();
+            assert_eq!(written, Some(vec![first + 3]), "frame {frame} after the fill forgot it");
+            assert_eq!(asks, (0, 3 - 3 * named, 3 - 3 * named), "frame {frame} after the fill not asked by region");
+            let g = guards();
+            assert!(whole_but(&g, first + 3), "frame {frame} after the fill knows only half");
+        }
+        println!(
+            "regions across a frame: four regions asked {} a frame and known WHOLE every frame; a mid-range fill-in lands the same frame and later frames ask 3 (named={})",
+            4 - 4 * named,
+            named,
+        );
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
