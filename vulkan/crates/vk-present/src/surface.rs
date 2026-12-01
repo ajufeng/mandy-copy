@@ -669,6 +669,55 @@ impl SurfaceHost for Win32SurfaceHost {
     }
 }
 
+impl<T: SurfaceHost + ?Sized> SurfaceHost for std::sync::Arc<T> {
+    fn surface_mode(&self) -> SurfaceMode {
+        (**self).surface_mode()
+    }
+
+    fn required_instance_extensions(&self) -> &'static [&'static CStr] {
+        (**self).required_instance_extensions()
+    }
+
+    fn is_headless(&self) -> bool {
+        (**self).is_headless()
+    }
+
+    fn create_vk_surface(
+        &self,
+        instance: &VulkanInstance,
+    ) -> Result<Option<vk::SurfaceKHR>, PresentError> {
+        (**self).create_vk_surface(instance)
+    }
+
+    fn client_extent(&self) -> SurfaceExtent {
+        (**self).client_extent()
+    }
+
+    fn is_minimized(&self) -> bool {
+        (**self).is_minimized()
+    }
+
+    fn color_space(&self) -> SurfaceColorSpace {
+        (**self).color_space()
+    }
+
+    fn is_focused(&self) -> bool {
+        (**self).is_focused()
+    }
+
+    fn set_pointer_capture(&self, captured: bool) {
+        (**self).set_pointer_capture(captured)
+    }
+
+    fn drain_events(&self) -> Vec<SurfaceEvent> {
+        (**self).drain_events()
+    }
+
+    fn on_frame_captured(&self, frame: CapturedFrame) {
+        (**self).on_frame_captured(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +813,75 @@ mod tests {
         assert_eq!(host.surface_mode(), SurfaceMode::Wayland);
         let exts = host.required_instance_extensions();
         assert_eq!(exts, &[ash::khr::surface::NAME, ash::khr::wayland_surface::NAME]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_host_rejects_null_handles_and_tracks_lifecycle() {
+        // SAFETY: Passing null pointers solely to verify immediate null-check rejection.
+        let res_both = unsafe {
+            Win32SurfaceHost::from_raw_parts(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                SurfaceExtent::new(1920, 1080),
+            )
+        };
+        assert!(res_both.is_err());
+
+        let dummy_hinst = 0x1000usize as *mut c_void;
+        let dummy_hwnd = 0x2000usize as *mut c_void;
+        // SAFETY: Testing partial-null rejection without calling Vulkan.
+        assert!(unsafe {
+            Win32SurfaceHost::from_raw_parts(dummy_hinst, std::ptr::null_mut(), SurfaceExtent::new(1, 1))
+        }
+        .is_err());
+        // SAFETY: Testing partial-null rejection without calling Vulkan.
+        assert!(unsafe {
+            Win32SurfaceHost::from_raw_parts(std::ptr::null_mut(), dummy_hwnd, SurfaceExtent::new(1, 1))
+        }
+        .is_err());
+
+        // SAFETY: Sentinel handles are never passed to `create_vk_surface`; only metadata and
+        // event tracking are exercised.
+        let host = unsafe {
+            Win32SurfaceHost::from_raw_parts(
+                dummy_hinst,
+                dummy_hwnd,
+                SurfaceExtent::new(1280, 720),
+            )
+        }
+        .expect("non-null Win32 handles accepted");
+        assert_eq!(host.surface_mode(), SurfaceMode::Win32);
+        assert!(!host.is_headless());
+        assert_eq!(
+            host.required_instance_extensions(),
+            &[ash::khr::surface::NAME, ash::khr::win32_surface::NAME]
+        );
+        assert_eq!(host.hinstance(), dummy_hinst);
+        assert_eq!(host.hwnd(), dummy_hwnd);
+        assert_eq!(host.client_extent(), SurfaceExtent::new(1280, 720));
+
+        host.notify_resize(SurfaceExtent::new(0, 0));
+        assert!(host.is_minimized());
+        host.notify_resize(SurfaceExtent::new(1920, 1080));
+        assert!(!host.is_minimized());
+        host.notify_focus(false);
+        assert!(!host.is_focused());
+        host.set_pointer_capture(true);
+        host.notify_color_space(SurfaceColorSpace::Hdr10St2084);
+        assert!(host.color_space().is_hdr10());
+
+        let events = host.drain_events();
+        assert_eq!(
+            events,
+            vec![
+                SurfaceEvent::Resized(SurfaceExtent::new(0, 0)),
+                SurfaceEvent::Resized(SurfaceExtent::new(1920, 1080)),
+                SurfaceEvent::FocusChanged(false),
+                SurfaceEvent::PointerCaptureChanged(true),
+                SurfaceEvent::ColorSpaceChanged(SurfaceColorSpace::Hdr10St2084),
+            ]
+        );
+        assert!(host.drain_events().is_empty());
     }
 }

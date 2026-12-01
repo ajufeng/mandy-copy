@@ -69,3 +69,7 @@ impl<'a> ScopedGuestGs<'a> {
         GsBaseMechanism::NativeWindowsTeb
     }
 }
+
+impl Drop for ScopedGuestGs<'_> {
+    fn drop(&mut self) {}
+}

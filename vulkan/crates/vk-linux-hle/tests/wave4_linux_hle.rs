@@ -44,17 +44,21 @@ use vk_linux_hle::xgameruntime::{
     XUSER_GAMERTAG_MODERN_SUFFIX, XSystemAnalyticsInfo,
 };
 use vk_linux_hle::zlib_inflate;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_hle::{MEM_IMAGE, PAGE_EXECUTE_READ, PAGE_READONLY};
 use vk_linux_hle::{
     CREATE_SUSPENDED, CURRENT_PROCESS_PSEUDO_HANDLE, CURRENT_THREAD_PSEUDO_HANDLE,
     ConsoleDeviceType, ERROR_SIGNAL_REFUSED, FALSE, HleHostState, LinuxHleResolver,
-    MAXIMUM_SUSPEND_COUNT, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
-    MemoryBasicInformation, MemoryStatusEx, PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE,
-    STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS, STATUS_SUCCESS, STILL_ACTIVE,
-    SystemInfo, TRUE, WAIT_OBJECT_0, d3d12_bridge, kernelbase, ntdll, threads,
+    MAXIMUM_SUSPEND_COUNT, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE,
+    MemoryBasicInformation, MemoryStatusEx, PAGE_READWRITE, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_INFO_CLASS, STATUS_SUCCESS, STILL_ACTIVE, SystemInfo, TRUE, WAIT_OBJECT_0,
+    d3d12_bridge, kernelbase, ntdll, threads,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_loader::{LoadError, MapOptions, PeImageSet, SyntheticPeBuilder};
 use vk_linux_loader::{
-    GuestThreadContext, ImportResolver, LoadError, MapOptions, PeImageSet, RuntimeFunction,
-    StaticTlsTemplate, SyntheticPeBuilder, decode_pe_tls_alignment,
+    GuestThreadContext, ImportResolver, RuntimeFunction, StaticTlsTemplate,
+    decode_pe_tls_alignment,
 };
 
 // ============================================================================
@@ -131,6 +135,7 @@ impl Asm64 {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn guid_bytes(g: &Guid) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&g.data1.to_le_bytes());
@@ -140,6 +145,7 @@ fn guid_bytes(g: &Guid) -> [u8; 16] {
     b
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn to_utf16_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for u in s.encode_utf16().chain(std::iter::once(0)) {

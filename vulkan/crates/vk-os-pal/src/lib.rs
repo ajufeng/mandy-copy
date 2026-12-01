@@ -14,7 +14,13 @@ pub mod host_io;
 pub mod sync;
 pub mod teb;
 pub mod vmem;
+#[cfg(windows)]
+pub mod wasapi_audio;
 pub mod watch;
+#[cfg(windows)]
+pub mod win32_input;
+#[cfg(windows)]
+pub mod win32_window;
 
 pub use error::PalError;
 /// Re-exported fast userspace mutex (`parking_lot::Mutex`) shared across PAL/host crates.
@@ -53,4 +59,18 @@ pub use watch::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use watch::{GuestTrapGuard, guest_trap_stats, register_guest_trap_handler};
 #[cfg(windows)]
+pub use wasapi_audio::{
+    DEFAULT_WASAPI_RING_SAMPLES, WasapiAudioSink, WasapiRingBuffer, WasapiSinkMode,
+};
+#[cfg(windows)]
 pub use watch::{WinVehGuard, WinWriteWatch};
+#[cfg(windows)]
+pub use win32_input::{
+    MAX_XINPUT_CONTROLLERS, RawXInputGamepad, RawXInputState, RawXInputVibration, Win32InputSource,
+    decode_xinput_gamepad, encode_xinput_vibration, normalize_xinput_thumb,
+    normalize_xinput_trigger,
+};
+#[cfg(windows)]
+pub use win32_window::{
+    FocusCallback, ResizeCallback, Win32WindowConfig, Win32WindowHost, Win32WindowKeepalive,
+};

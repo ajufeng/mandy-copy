@@ -70,18 +70,19 @@ use vk_linux_hle::xaudio2::{
 };
 use vk_linux_hle::zlib_inflate::{self, ZlibError};
 use vk_linux_hle::abi::{FILE_ATTRIBUTE_NORMAL, STD_OUTPUT_HANDLE};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_hle::{MEM_IMAGE, MemoryBasicInformation};
 use vk_linux_hle::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, HleHostState,
     HostMediaConfig, HostMediaRuntime, INVALID_HANDLE_VALUE, KeepAliveSurfaceHost,
-    LinuxHleResolver, MEM_4MB_PAGES, MEM_COMMIT, MEM_GRAPHICS, MEM_IMAGE, MEM_LARGE_PAGES,
-    MEM_RESERVE, MEM_TOP_DOWN, MemoryBasicInformation, OPEN_EXISTING, PAGE_EXECUTE_READWRITE,
-    PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READWRITE, PAGE_WRITECOMBINE, PipeWireAudioSink,
-    STATUS_SUCCESS, TRUE, WAIT_OBJECT_0, WaylandWindow, kernelbase, ntdll, threads, xmem,
+    LinuxHleResolver, MEM_4MB_PAGES, MEM_COMMIT, MEM_GRAPHICS, MEM_LARGE_PAGES, MEM_RESERVE,
+    MEM_TOP_DOWN, OPEN_EXISTING, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, PipeWireAudioSink, STATUS_SUCCESS, TRUE, WAIT_OBJECT_0,
+    WaylandWindow, kernelbase, ntdll, threads, xmem,
 };
-use vk_linux_loader::{
-    ImportResolver, MapOptions, MappedPeModule, RuntimeFunction, SyntheticPeBuilder,
-    UnresolvedImportPolicy,
-};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_loader::{MapOptions, MappedPeModule, SyntheticPeBuilder};
+use vk_linux_loader::{ImportResolver, RuntimeFunction, UnresolvedImportPolicy};
 use vk_memory::{AddressSpace, AddressSpaceConfig, VirtualPageProtectOps};
 use vk_os_pal::{AudioFormat, AudioSink, WindowEvent};
 use vk_present::{HeadlessSurfaceHost, SurfaceExtent, SurfaceHost};
@@ -1627,15 +1628,16 @@ fn r2_seh_naked_capture_chain_fp_target_and_recursion_cap() {
 fn r2_vfs_dangling_symlink_findfirst_leading_slash_and_cmdline_arena() {
     let dir = std::env::temp_dir().join(format!("leonida_w6c_r2_vfs_{}", std::process::id()));
     let overlay = dir.join("overlay");
-    let escape_target = dir.join("outside_escape.txt");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&overlay).unwrap();
 
     #[cfg(unix)]
-    {
+    let escape_target = {
+        let target = dir.join("outside_escape.txt");
         let link_path = overlay.join("dangling_escape.txt");
-        std::os::unix::fs::symlink(&escape_target, &link_path).unwrap();
-    }
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+        target
+    };
 
     let host = HleHostState::new();
     host.set_writable_overlay_root(&overlay).unwrap();

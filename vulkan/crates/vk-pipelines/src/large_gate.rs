@@ -19,8 +19,8 @@ pub const fn estimate_compile_ram_bytes(spirv_bytes: usize) -> u64 {
     (spirv_bytes as u64).saturating_mul(BYTES_PER_SPIRV_BYTE)
 }
 
-/// Queries OS available physical memory (respecting Linux cgroup v2 `memory.max`), returning
-/// `None` if unavailable on the current platform.
+/// Queries OS available physical memory (respecting Linux cgroup v2 `memory.max` on Linux and
+/// `GlobalMemoryStatusEx` on Windows), returning `None` if unavailable on the current platform.
 pub fn query_available_host_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -37,8 +37,53 @@ pub fn query_available_host_memory_bytes() -> Option<u64> {
         let cgroup_room = query_linux_cgroup_room().unwrap_or(u64::MAX);
         Some(avail_bytes.min(cgroup_room).max(1))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
+        query_windows_available_memory_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_available_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is properly initialized with `dw_length == size_of::<MemoryStatusEx>()`
+    // and valid for writes by `kernel32!GlobalMemoryStatusEx`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_avail_phys > 0 {
+        Some(status.ull_avail_phys)
+    } else {
         None
     }
 }
@@ -341,5 +386,22 @@ impl Drop for LargeModuleDemandGuard<'_> {
         let mut st = self.gate.state.lock();
         st.demanded_scopes = st.demanded_scopes.saturating_sub(1);
         self.gate.changed.notify_all();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_global_memory_status_ex_reports_available_ram() {
+        let avail = query_available_host_memory_bytes()
+            .expect("GlobalMemoryStatusEx must report available physical RAM on Windows");
+        assert!(
+            avail >= 64 * 1024 * 1024,
+            "expected at least 64 MiB available host RAM, got {avail}"
+        );
+        let gate = LargeModuleGate::new(LargeModuleGateConfig::default());
+        assert_eq!(gate.effective_budget_bytes(), (avail / 4).saturating_mul(3));
     }
 }

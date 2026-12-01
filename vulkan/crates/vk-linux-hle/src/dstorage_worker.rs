@@ -2,10 +2,12 @@
 //! (uncompressed, SIMD `zlib-rs`, parallel BCPack, ZLIB+BCPack) for [`crate::dstorage_queue`].
 
 use std::fs::File;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::ptr;
 use std::sync::Arc;
 
@@ -199,7 +201,23 @@ pub(crate) fn execute_request(
                 return E_DSTORAGE_END_OF_FILE;
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let mut remaining = scratch.src_buf.as_mut_slice();
+            let mut offset = req.file_offset;
+            while !remaining.is_empty() {
+                match file.seek_read(remaining, offset) {
+                    Ok(0) => return E_DSTORAGE_END_OF_FILE,
+                    Ok(n) => {
+                        remaining = &mut remaining[n..];
+                        offset = offset.saturating_add(n as u64);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return E_DSTORAGE_END_OF_FILE,
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if file.seek(SeekFrom::Start(req.file_offset)).is_err() {
                 return E_DSTORAGE_INVALID_FILE_OFFSET;

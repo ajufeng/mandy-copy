@@ -1,12 +1,15 @@
-//! Wave 5A interactive Linux Wayland presentation, `evdev` input (`GameInput`/`XInput`), and
-//! PipeWire / `SilentAudioSink` audio wiring for `leonida-vk run` and `leonida-vk self-test`.
+//! Interactive presentation, input (`GameInput`/`XInput`), and audio wiring for `leonida-vk run`
+//! and `leonida-vk self-test`.
 //!
-//! Strictly Wayland-only on Linux (zero legacy display servers) with clean portable stubs for
-//! non-Linux targets (`x86_64-pc-windows-gnu`).
+//! - On Linux: native Wayland (`WaylandWindow`), `evdev` (`EvdevGamepadManager`), and PipeWire
+//!   (`PipeWireAudioSink`) with clean headless/silent fallbacks.
+//! - On Windows: native DPI-aware Win32 (`Win32WindowHost` + `vk-present::Win32SurfaceHost`),
+//!   dynamic XInput/RawInput (`Win32InputSource`), and shared-mode event-driven WASAPI
+//!   (`WasapiAudioSink`) with clean headless/silent fallbacks.
 
 use std::ffi::c_void;
 use std::ptr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -23,12 +26,17 @@ use vk_linux_hle::{FpsTitlePoller, HostMediaConfig, HostMediaRuntime, HostMediaS
 use vk_linux_hle::{
     ERROR_SUCCESS, EvdevInputEvent, HleHostState, PipeWireSinkMode, S_OK, WaylandWindow,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use vk_os_pal::{AudioSink, PalMutex};
+#[cfg(windows)]
+use vk_os_pal::{
+    RawXInputGamepad, WasapiAudioSink, WasapiSinkMode, Win32InputSource, Win32WindowConfig,
+    Win32WindowHost, decode_xinput_gamepad, encode_xinput_vibration,
+};
 use vk_os_pal::{AudioFormat, InputSource, WindowEvent, WindowExtent, WindowHost};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
 use vk_present::SurfaceExtent;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use vk_present::SurfaceHost;
 
 /// Default interactive surface width in physical pixels.
@@ -71,32 +79,81 @@ impl Default for InteractiveConfig {
 /// Active presentation, audio, and input backend labels reported in `RunReport`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractiveBackends {
-    /// Active presentation mode: `"wayland"` or `"headless"`.
+    /// Active presentation mode: `"wayland"`, `"win32"`, or `"headless"`.
     pub presentation_mode: String,
-    /// Active audio backend: `"pipewire"` or `"silent"`.
+    /// Active audio backend: `"pipewire"`, `"wasapi"`, or `"silent"`.
     pub audio_backend: String,
-    /// Active input backend: `"evdev"` or `"synthetic"`.
+    /// Active input backend: `"evdev"`, `"xinput"`, or `"synthetic"`.
     pub input_backend: String,
 }
 
-/// Linux interactive Wayland + `evdev` + PipeWire session owner (clean stub on non-Linux).
+#[cfg(windows)]
+fn build_win32_present_surface_host(
+    window: &Win32WindowHost,
+) -> Result<Arc<dyn SurfaceHost>, String> {
+    if let Some(keepalive) = window.keepalive() {
+        let ext = keepalive.extent();
+        let initial_extent = SurfaceExtent::new(ext.width.max(1), ext.height.max(1));
+        // SAFETY: `keepalive` guarantees `hinstance` and `hwnd` remain valid until the last
+        // `Arc<Win32WindowKeepalive>` drops, and `KeepAliveSurfaceHost` holds `keepalive` strictly
+        // after `inner` in field drop order.
+        let inner = Arc::new(
+            unsafe {
+                vk_present::Win32SurfaceHost::from_raw_parts(
+                    keepalive.hinstance(),
+                    keepalive.hwnd(),
+                    initial_extent,
+                )
+            }
+            .map_err(|e| format!("failed to construct Win32SurfaceHost: {e}"))?,
+        );
+        let resize_weak = Arc::downgrade(&inner);
+        let focus_weak = Arc::downgrade(&inner);
+        window.set_surface_callbacks(
+            Some(Arc::new(move |new_ext| {
+                if let Some(host) = resize_weak.upgrade() {
+                    host.notify_resize(SurfaceExtent::new(new_ext.width, new_ext.height));
+                }
+            })),
+            Some(Arc::new(move |focused| {
+                if let Some(host) = focus_weak.upgrade() {
+                    host.notify_focus(focused);
+                }
+            })),
+        );
+        Ok(Arc::new(vk_linux_hle::KeepAliveSurfaceHost::new(
+            inner, keepalive,
+        )))
+    } else {
+        let ext = window.extent();
+        Ok(Arc::new(vk_present::HeadlessSurfaceHost::new(
+            ext.width.max(1),
+            ext.height.max(1),
+        )))
+    }
+}
+
+/// Interactive presentation, input, and audio session owner (Wayland/evdev/PipeWire on Linux;
+/// Win32/XInput/WASAPI on Windows).
 pub struct InteractiveSession {
     // Field order enforces strict zero-UAF teardown:
-    // 1. `media_runtime` stops & joins background Wayland/evdev + XAudio2 threads first.
-    // 2. `surface_host` drops strictly BEFORE `window` so Wayland handles stay valid.
+    // 1. `media_runtime` stops & joins background pump + XAudio2 threads first.
+    // 2. `surface_host` drops strictly BEFORE `window` so native surface handles stay valid.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     media_runtime: Option<HostMediaRuntime>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     surface_host: Option<Arc<dyn SurfaceHost>>,
     #[cfg(target_os = "linux")]
     window: Arc<PalMutex<WaylandWindow>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    window: Arc<PalMutex<Win32WindowHost>>,
+    #[cfg(any(target_os = "linux", windows))]
     initial_events: Vec<WindowEvent>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     no_audio: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     base_title: String,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
     surface_extent: SurfaceExtent,
     presentation_mode: &'static str,
 }
@@ -150,8 +207,44 @@ impl InteractiveSession {
         })
     }
 
-    /// Portable non-Linux stub always reporting headless presentation and silent/synthetic backends.
-    #[cfg(not(target_os = "linux"))]
+    /// Opens the Win32 presentation host on Windows (falling back cleanly to headless when
+    /// `--headless`, when `--window` was not requested, or when no desktop session is available).
+    #[cfg(windows)]
+    pub fn open(cfg: &InteractiveConfig) -> Result<Self, String> {
+        let width = cfg.width.max(1);
+        let height = cfg.height.max(1);
+        let win_cfg = Win32WindowConfig {
+            title: cfg.title.clone(),
+            width,
+            height,
+            headless: cfg.headless || !cfg.window,
+        };
+        let mut window = Win32WindowHost::open(win_cfg);
+        let surface_host = build_win32_present_surface_host(&window)?;
+        let presentation_mode = if window.is_headless() || surface_host.is_headless() {
+            "headless"
+        } else {
+            "win32"
+        };
+        let surface_extent = surface_host.client_extent();
+        let mut initial_events = Vec::new();
+        window.poll_events(&mut initial_events);
+
+        Ok(Self {
+            surface_host: Some(surface_host),
+            window: Arc::new(PalMutex::new(window)),
+            initial_events,
+            no_audio: cfg.no_audio,
+            surface_extent: SurfaceExtent::new(
+                surface_extent.width.max(1),
+                surface_extent.height.max(1),
+            ),
+            presentation_mode,
+        })
+    }
+
+    /// Portable fallback stub for targets that are neither Linux nor Windows.
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn open(_cfg: &InteractiveConfig) -> Result<Self, String> {
         Ok(Self {
             presentation_mode: "headless",
@@ -159,21 +252,21 @@ impl InteractiveSession {
     }
 
     /// Returns `true` if this session is running in headless offscreen presentation mode.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
     #[inline]
     pub fn is_headless(&self) -> bool {
         self.presentation_mode == "headless"
     }
 
     /// Returns the active presentation surface extent in physical pixels.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
     #[inline]
     pub fn surface_extent(&self) -> SurfaceExtent {
         self.surface_extent
     }
 
     /// Transfers the live presentation [`SurfaceHost`] to [`vk_hle_bridge::VulkanRuntimeHost`]
-    /// so `PresentWorker` targets the active Wayland surface instead of dropping it.
+    /// so `PresentWorker` targets the active surface instead of dropping it.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn take_surface_host(&mut self) -> Result<Arc<dyn SurfaceHost>, String> {
         if let Some(host) = self.surface_host.take() {
@@ -183,6 +276,16 @@ impl InteractiveSession {
             .lock()
             .build_present_surface_host()
             .map_err(|e| format!("failed to construct presentation SurfaceHost: {e}"))
+    }
+
+    /// Transfers the live Win32 or headless [`SurfaceHost`] for Vulkan presentation on Windows.
+    #[cfg(windows)]
+    pub fn take_surface_host(&mut self) -> Result<Arc<dyn SurfaceHost>, String> {
+        if let Some(host) = self.surface_host.take() {
+            return Ok(host);
+        }
+        let guard = self.window.lock();
+        build_win32_present_surface_host(&guard)
     }
 
     /// Probes standalone audio (`PipeWireAudioSink` / `SilentAudioSink`) and `evdev` input backends
@@ -215,8 +318,39 @@ impl InteractiveSession {
         }
     }
 
-    /// Portable non-Linux standalone backend probe stub.
-    #[cfg(not(target_os = "linux"))]
+    /// Probes standalone WASAPI (`WasapiAudioSink` / `SilentAudioSink`) and XInput/RawInput
+    /// (`Win32InputSource`) backends on Windows, tearing down cleanly before return.
+    #[cfg(windows)]
+    pub fn probe_standalone(&mut self) -> InteractiveBackends {
+        let mut sink = WasapiAudioSink::open(AudioFormat::stereo_48khz(), !self.no_audio);
+        let audio_backend = match sink.mode() {
+            WasapiSinkMode::LiveWasapi => "wasapi",
+            WasapiSinkMode::SilentRingFallback => "silent",
+        };
+        let _ = sink.stop();
+        drop(sink);
+
+        let mut input = Win32InputSource::new();
+        for ev in self.initial_events.drain(..) {
+            input.apply_window_event(&ev);
+        }
+        input.poll();
+        let input_backend = if input.gamepad_count() > 0 {
+            "xinput"
+        } else {
+            "synthetic"
+        };
+        drop(input);
+
+        InteractiveBackends {
+            presentation_mode: self.presentation_mode.to_owned(),
+            audio_backend: audio_backend.to_owned(),
+            input_backend: input_backend.to_owned(),
+        }
+    }
+
+    /// Portable standalone backend probe stub for targets that are neither Linux nor Windows.
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn probe_standalone(&mut self) -> InteractiveBackends {
         InteractiveBackends {
             presentation_mode: self.presentation_mode.to_owned(),
@@ -339,6 +473,9 @@ pub fn run_wave5_self_test() -> Wave5SelfTestReport {
     let _guard = host.activate();
 
     let wayland_headless_fallback_ok = verify_wayland_headless_fallback(&host, &mut details);
+    #[cfg(windows)]
+    let wayland_headless_fallback_ok =
+        wayland_headless_fallback_ok && verify_windows_host_self_test(&mut details);
     let evdev_synthetic_input_ok = verify_evdev_synthetic_input(&host, &mut details);
     let (xaudio2_ring_mix_ok, mixed_frames) = verify_xaudio2_spsc_ring_mix(&host, &mut details);
 
@@ -666,6 +803,169 @@ fn verify_xaudio2_spsc_ring_mix(host: &HleHostState, details: &mut Vec<String>) 
     (true, mixed_frames)
 }
 
+#[cfg(windows)]
+fn verify_windows_host_self_test(details: &mut Vec<String>) -> bool {
+    // 1. Verify headless `Win32WindowHost` + `InteractiveSession` surface & event bridge.
+    let cfg = InteractiveConfig {
+        window: false,
+        headless: true,
+        width: 320,
+        height: 240,
+        title: "Leonida SelfTest".to_owned(),
+        no_audio: true,
+    };
+    let mut session = match InteractiveSession::open(&cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            details.push(format!("Win32 InteractiveSession::open failed: {e}"));
+            return false;
+        }
+    };
+    if !session.is_headless()
+        || session.surface_extent().width != 320
+        || session.surface_extent().height != 240
+    {
+        details.push("Win32 InteractiveSession headless state/extent mismatch".to_owned());
+        return false;
+    }
+    let surface_host = match session.take_surface_host() {
+        Ok(s) => s,
+        Err(e) => {
+            details.push(format!("Win32 InteractiveSession::take_surface_host failed: {e}"));
+            return false;
+        }
+    };
+    if !surface_host.is_headless() {
+        details.push("Win32 headless SurfaceHost reported non-headless".to_owned());
+        return false;
+    }
+    drop(surface_host);
+    let backends = session.probe_standalone();
+    if backends.presentation_mode != "headless" || backends.audio_backend != "silent" {
+        details.push(format!("Win32 headless probe mismatch: {backends:?}"));
+        return false;
+    }
+    drop(session);
+
+    // 2. Verify `Win32WindowHost` synthetic events -> `Win32InputSource` + XInput decode/rumble.
+    let mut win = Win32WindowHost::new_headless(320, 240);
+    win.push_synthetic_event(WindowEvent::Key {
+        scancode: 17,
+        pressed: true,
+    });
+    win.push_synthetic_event(WindowEvent::PointerMotion { dx: 6.0, dy: -3.0 });
+    win.push_synthetic_event(WindowEvent::PointerButton {
+        button: 0,
+        pressed: true,
+    });
+    win.push_synthetic_event(WindowEvent::MouseWheel { dx: 0.0, dy: 1.0 });
+    win.push_synthetic_event(WindowEvent::CloseRequested);
+    let mut events = Vec::new();
+    win.poll_events(&mut events);
+    if !win.close_requested() || events.len() != 5 {
+        details.push(format!(
+            "Win32WindowHost headless event pump mismatch (close={}, len={})",
+            win.close_requested(),
+            events.len()
+        ));
+        return false;
+    }
+
+    let mut input = Win32InputSource::new();
+    for ev in &events {
+        input.apply_window_event(ev);
+    }
+    input.poll();
+    let delta = input.take_mouse_delta();
+    if !input.pressed_keys().contains(&17)
+        || (input.mouse_state().buttons & 1) == 0
+        || (input.mouse_state().wheel_y - 1.0).abs() > 1e-3
+        || (delta.0 - 6.0).abs() > 1e-3
+        || (delta.1 + 3.0).abs() > 1e-3
+    {
+        details.push("Win32InputSource window event bridge mismatch".to_owned());
+        return false;
+    }
+    let decoded = decode_xinput_gamepad(
+        &RawXInputGamepad {
+            w_buttons: 0x1000, // A
+            b_left_trigger: 255,
+            b_right_trigger: 0,
+            s_thumb_lx: 32_767,
+            s_thumb_ly: -32_768,
+            s_thumb_rx: 0,
+            s_thumb_ry: 0,
+        },
+        42,
+    );
+    if !decoded.buttons.contains(vk_os_pal::GamepadButtons::A)
+        || (decoded.left_trigger - 1.0).abs() > 1e-3
+        || (decoded.left_thumbstick_x - 1.0).abs() > 1e-3
+        || (decoded.left_thumbstick_y + 1.0).abs() > 1e-3
+    {
+        details.push("Win32InputSource XInput gamepad decode mismatch".to_owned());
+        return false;
+    }
+    let vib = encode_xinput_vibration(0.5, 1.0);
+    if vib.w_left_motor_speed < 32_000 || vib.w_right_motor_speed != 65_535 {
+        details.push("Win32InputSource XInput vibration encode mismatch".to_owned());
+        return false;
+    }
+    if input.set_gamepad_rumble(0, 0.5, 1.0, 0.0, 0.0).is_err()
+        || input.last_rumble(0).is_none()
+    {
+        details.push("Win32InputSource set_gamepad_rumble failed".to_owned());
+        return false;
+    }
+
+    // 3. Verify `WasapiAudioSink` silent fallback ring mix/drain + live probe teardown.
+    let mut silent_sink = WasapiAudioSink::new_silent(AudioFormat::stereo_48khz());
+    if silent_sink.mode() != WasapiSinkMode::SilentRingFallback || !silent_sink.is_silent() {
+        details.push("WasapiAudioSink::new_silent did not enter SilentRingFallback".to_owned());
+        return false;
+    }
+    if silent_sink.start().is_err() {
+        details.push("WasapiAudioSink silent start failed".to_owned());
+        return false;
+    }
+    let mut pcm = Vec::with_capacity(64 * 2);
+    for _ in 0..64 {
+        pcm.push(0.5);
+        pcm.push(-0.5);
+    }
+    let accepted = match silent_sink.write_interleaved_f32(&pcm) {
+        Ok(n) => n,
+        Err(e) => {
+            details.push(format!("WasapiAudioSink write failed: {e}"));
+            return false;
+        }
+    };
+    let mut drained = vec![0.0f32; 128];
+    let popped = silent_sink.drain_ring(&mut drained);
+    let _ = silent_sink.stop();
+    if accepted != 64
+        || popped != 128
+        || silent_sink.silent_frames_accepted() != 64
+        || (drained[0] - 0.5).abs() > 1e-4
+        || (drained[1] + 0.5).abs() > 1e-4
+    {
+        details.push(format!(
+            "WasapiAudioSink silent ring mismatch (accepted={accepted}, popped={popped})"
+        ));
+        return false;
+    }
+
+    // Best-effort live WASAPI open/start/write/stop/drop (succeeds cleanly whether a live
+    // render endpoint is present or falls back to silent in headless Wine/CI).
+    let mut live_probe = WasapiAudioSink::open(AudioFormat::stereo_48khz(), true);
+    let _ = live_probe.start();
+    let _ = live_probe.write_interleaved_f32(&vec![0.0f32; 128]);
+    let _ = live_probe.stop();
+    drop(live_probe);
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,7 +995,10 @@ mod tests {
         assert_eq!(backends.presentation_mode, "headless");
         assert_eq!(backends.audio_backend, "silent");
         assert!(
-            backends.input_backend == "evdev" || backends.input_backend == "synthetic",
+            matches!(
+                backends.input_backend.as_str(),
+                "evdev" | "xinput" | "synthetic"
+            ),
             "unexpected input_backend: {}",
             backends.input_backend
         );

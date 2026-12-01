@@ -754,6 +754,18 @@ fn alloc_thread_id() -> u32 {
             return tid as u32;
         }
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        // SAFETY: `kernel32!GetCurrentThreadId` has no preconditions and returns the OS TID.
+        let tid = unsafe { GetCurrentThreadId() };
+        if tid != 0 {
+            return tid;
+        }
+    }
     NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed) as u32
 }
 

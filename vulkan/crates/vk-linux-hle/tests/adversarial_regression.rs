@@ -8,18 +8,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use std::thread;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_hle::LinuxHleResolver;
 use vk_linux_hle::{
     DELETE, ERROR_ACCESS_DENIED, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_ENOUGH_MEMORY, FALSE, FILE_WRITE_DATA, GENERIC_ALL,
-    GENERIC_READ, HleHostState, INVALID_HANDLE_VALUE, LinuxHleResolver, MAXIMUM_ALLOWED,
-    MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MemoryBasicInformation, OPEN_EXISTING,
-    PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, SandboxedVfs,
-    TLS_OUT_OF_INDEXES, TRUE, WAIT_FAILED, kernelbase, xmem,
+    ERROR_NOT_ENOUGH_MEMORY, FALSE, FILE_WRITE_DATA, GENERIC_ALL, GENERIC_READ, HleHostState,
+    INVALID_HANDLE_VALUE, MAXIMUM_ALLOWED, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+    MemoryBasicInformation, OPEN_EXISTING, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, SandboxedVfs, TLS_OUT_OF_INDEXES, TRUE, WAIT_FAILED,
+    kernelbase, xmem,
 };
-use vk_linux_loader::{
-    DIR_EXPORT, DIR_TLS, LoadedModuleTable, MapOptions, MappedPeModule, PeError, PeImage,
-    RuntimeFunction, SyntheticPeBuilder,
-};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use vk_linux_loader::{LoadedModuleTable, MapOptions, MappedPeModule};
+use vk_linux_loader::{DIR_EXPORT, DIR_TLS, PeError, PeImage, RuntimeFunction, SyntheticPeBuilder};
 
 #[test]
 fn adversarial_pe_tls_out_of_image_aliased_exports_and_pdata_lookup() {

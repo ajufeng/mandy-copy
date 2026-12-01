@@ -4,11 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use vk_os_pal::{PAGE_GRANULARITY, PageProt, VirtualMemoryPal};
 use vk_os_pal::{
     AudioFormat, AudioSink, DisplaySurfaceKind, GamepadButtons, GuestPeb, GuestTeb,
-    HeadlessWindowHost, InputSource, NtSyncDriver, NtWaitResult, NullInputSource,
-    PAGE_GRANULARITY, PageProt, PalError, SilentAudioSink, VirtualMemoryPal, WaitResult,
-    WindowHost, wait_on_address_u64, wake_by_address_all, wake_by_address_single,
+    HeadlessWindowHost, InputSource, NtSyncDriver, NtWaitResult, NullInputSource, PalError,
+    SilentAudioSink, WaitResult, WindowHost, wait_on_address_u64, wake_by_address_all,
+    wake_by_address_single,
 };
 
 #[test]

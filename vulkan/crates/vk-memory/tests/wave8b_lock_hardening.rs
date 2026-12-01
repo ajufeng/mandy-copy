@@ -5,7 +5,9 @@
 //! - Async-signal-safe `VehContextGuard` + debug lock-order tracker under real POSIX signal
 //!   reentrancy (`SIGUSR1` interrupting live `enter`/`exit` loops in debug builds).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;

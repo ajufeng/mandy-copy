@@ -14,12 +14,14 @@ use windows_sys::core::BOOL;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, DiscardVirtualMemory, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_EXTENDED_PARAMETER_0, MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
     MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFileEx, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
-    SEC_COMMIT, UNMAP_VIEW_OF_FILE_FLAGS, UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc,
-    VirtualFree, VirtualProtect, VirtualQuery,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFileEx,
+    MemExtendedParameterAddressRequirements, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, SEC_COMMIT,
+    UNMAP_VIEW_OF_FILE_FLAGS, UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree,
+    VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -296,14 +298,158 @@ impl HostVirtualMemory {
         Self
     }
 
-    /// Reserves a virtual placeholder (delegates to 64 KiB placeholder reservation on Windows).
+    /// Reserves a virtual placeholder aligned to `align` (a power of two `>= 64 KiB`).
+    ///
+    /// For alignments above 64 KiB (such as 2 MiB / 4 MiB console reservations), uses
+    /// `VirtualAlloc2` with `MEM_ADDRESS_REQUIREMENTS` (`MemExtendedParameterAddressRequirements`),
+    /// falling back cleanly to over-reservation + placeholder splitting if the host OS or Wine
+    /// rejects extended alignment parameters.
     pub fn reserve_placeholder_aligned(
         &self,
         hint_va: Option<usize>,
         byte_len: usize,
-        _align: usize,
+        align: usize,
     ) -> Result<PlaceholderHandle, PalError> {
-        self.reserve_placeholder(hint_va, byte_len)
+        check_nonzero_granularity("byte_len", byte_len)?;
+        if !align.is_power_of_two() || align < PAGE_GRANULARITY {
+            return Err(PalError::InvalidArgument {
+                detail: "alignment must be a power of two >= 64 KiB",
+            });
+        }
+        if align == PAGE_GRANULARITY {
+            return self.reserve_placeholder(hint_va, byte_len);
+        }
+
+        // Fast path: if caller supplied an already-aligned hint, attempt reserving directly there.
+        if let Some(va) = hint_va {
+            let _ = check_va_range("hint_va", va, byte_len)?;
+            if va.is_multiple_of(align)
+                && let Ok(ph) = self.reserve_placeholder(Some(va), byte_len)
+            {
+                if ph.base_va.is_multiple_of(align) {
+                    return Ok(ph);
+                }
+                // SAFETY: `ph` was just reserved above and must be released before fallback.
+                unsafe {
+                    let _ = self.release_placeholder(ph.base_va, ph.byte_len);
+                }
+            }
+        }
+
+        let api = dynamic_memory_api();
+        if let Some(va2) = api.virtual_alloc2 {
+            let mut req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: ptr::null_mut(),
+                HighestEndingAddress: ptr::null_mut(),
+                Alignment: align,
+            };
+            let mut ext = MEM_EXTENDED_PARAMETER {
+                Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                    _bitfield: MemExtendedParameterAddressRequirements as u64,
+                },
+                Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+                    Pointer: (&mut req as *mut MEM_ADDRESS_REQUIREMENTS).cast::<c_void>(),
+                },
+            };
+            // SAFETY: `va2` is dynamically resolved `kernelbase.dll!VirtualAlloc2`; `BaseAddress`
+            // is null as required with `MEM_ADDRESS_REQUIREMENTS`, `ext` points to stack-resident
+            // `req` valid for this call, and `align` is a validated power of two >= 64 KiB.
+            let ptr = unsafe {
+                va2(
+                    GetCurrentProcess(),
+                    ptr::null(),
+                    byte_len,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    &mut ext,
+                    1,
+                )
+            };
+            if !ptr.is_null() {
+                let base_va = ptr as usize;
+                if base_va.is_multiple_of(align) {
+                    return Ok(PlaceholderHandle { base_va, byte_len });
+                }
+                // SAFETY: Unexpected misaligned address; release before trying fallback.
+                unsafe {
+                    let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                }
+            }
+
+            // Fallback when the host OS or Wine rejects `MemExtendedParameterAddressRequirements`:
+            // over-reserve by `align - PAGE_GRANULARITY` and trim leading/trailing slack via
+            // `split_placeholder` + `release_placeholder`.
+            let slack = align - PAGE_GRANULARITY;
+            let alloc_len = byte_len.checked_add(slack).ok_or(PalError::InvalidArgument {
+                detail: "byte_len overflow adding alignment slack",
+            })?;
+            let raw = self.reserve_placeholder(None, alloc_len)?;
+            let aligned = raw
+                .base_va
+                .checked_add(align - 1)
+                .map(|v| v & !(align - 1))
+                .ok_or_else(|| {
+                    // SAFETY: Roll back the freshly reserved `raw` placeholder on overflow.
+                    unsafe {
+                        let _ = self.release_placeholder(raw.base_va, raw.byte_len);
+                    }
+                    PalError::InvalidArgument {
+                        detail: "aligned placeholder base address overflow",
+                    }
+                })?;
+            let prefix = aligned - raw.base_va;
+            let mut cur_va = raw.base_va;
+            let mut cur_len = raw.byte_len;
+            if prefix > 0 {
+                // SAFETY: `raw` is exclusively owned by this function and `0 < prefix < cur_len`.
+                match unsafe { self.split_placeholder(cur_va, prefix, cur_len) } {
+                    Ok((lead, rest)) => {
+                        // SAFETY: Release trimmed unaligned prefix placeholder.
+                        unsafe {
+                            let _ = self.release_placeholder(lead.base_va, lead.byte_len);
+                        }
+                        cur_va = rest.base_va;
+                        cur_len = rest.byte_len;
+                    }
+                    Err(e) => {
+                        // SAFETY: Release unsplit placeholder on split failure.
+                        unsafe {
+                            let _ = self.release_placeholder(cur_va, cur_len);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if cur_len > byte_len {
+                // SAFETY: `[cur_va, cur_va + cur_len)` is exclusively owned and `byte_len < cur_len`.
+                match unsafe { self.split_placeholder(cur_va, byte_len, cur_len) } {
+                    Ok((kept, tail)) => {
+                        // SAFETY: Release trimmed trailing slack placeholder.
+                        unsafe {
+                            let _ = self.release_placeholder(tail.base_va, tail.byte_len);
+                        }
+                        return Ok(kept);
+                    }
+                    Err(e) => {
+                        // SAFETY: Release remaining placeholder on split failure.
+                        unsafe {
+                            let _ = self.release_placeholder(cur_va, cur_len);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(PlaceholderHandle {
+                base_va: cur_va,
+                byte_len: cur_len,
+            });
+        }
+
+        Err(PalError::Unsupported {
+            feature: "VirtualAlloc2(MEM_ADDRESS_REQUIREMENTS)",
+            reason: "kernelbase.dll!VirtualAlloc2 is required for placeholder alignments > 64 KiB"
+                .to_string(),
+        })
     }
 }
 
