@@ -365,7 +365,9 @@ class JobsHandlingTest(unittest.TestCase):
                                         patch("make_game.runtime_gpu_per_vertex", return_value=None), \
                                         patch("make_game.runtime_gpu_barycentric_fallback", return_value=None), \
                                         patch("make_game.runtime_gpu_max_push_constants", return_value=None), \
-                                        patch("make_game.runtime_gpu_mesh_draws_crash", return_value=None):
+                                        patch("make_game.runtime_gpu_mesh_draws_crash", return_value=None), \
+                                        patch("make_game.runtime_gpu_integer_dot_product", return_value=None), \
+                                        patch("make_game.runtime_gpu_denorm_ftz_f32", return_value=None):
                                     ret = make_game.main()
                                     self.assertEqual(ret, 0)
                                     probe.assert_called_once_with("auto", mesh_compute=False)

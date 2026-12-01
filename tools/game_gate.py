@@ -67,7 +67,7 @@ SOURCES = {
     "Leonida: {what} {:#010x} at {}{detail}": "d3d12/crates/leonida-loader/src/crash.rs",
     "unhandled exception": "d3d12/crates/leonida-loader/src/crash.rs",
     "shaders in the cache, {} do not translate, {:.0} s": "d3d12/apps/leonida/src/translate.rs",
-    "pipelines known, {} made before ({fingerprint}), {} bad; {} to make": "d3d12/apps/leonida/src/warm.rs",
+    "pipelines known, {} made before ({mark}), {} bad; {} to make": "d3d12/apps/leonida/src/warm.rs",
     "made in {:.0} s (": "d3d12/apps/leonida/src/warm.rs",
     "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB":
         "d3d12/crates/leonida-gpu/src/copystat.rs",

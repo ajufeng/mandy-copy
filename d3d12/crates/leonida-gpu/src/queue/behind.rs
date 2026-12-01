@@ -945,12 +945,6 @@ fn alias_wait(number: u64) {
     }
 }
 
-/// For whoever must see every page mapping the title asked for so far (a read of title memory
-/// outside the line's order): until they are all done.
-pub(super) fn alias_drain() {
-    alias_wait(ALIAS_SENT.load(Relaxed));
-}
-
 /// This thread does work the line waits for.
 pub(super) fn no_drain_here() {
     OURS.set(true);

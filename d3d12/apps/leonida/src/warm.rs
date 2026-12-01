@@ -34,6 +34,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
+    // Leonida: the driver keeps a cache on disk for each name a process runs under (the launcher's
+    // `leonida_sm.exe` beside `leonida.exe`), so what was made is noted for the name it was made under.
+    let mark = driver_mark(&fingerprint);
+    // Those in the pipeline library already are not compiled here: the store loads them under this
+    // name, which fills the name's cache in a fraction of the time ([`store_in_library`]).
+    let in_library = library_done(&dir, &fingerprint);
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -41,7 +47,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
+            && of == mark
         {
             done.insert(key);
         }
@@ -54,7 +60,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || !done.contains(key))
+                && !in_library.contains(key)
+                && !bad.contains(key)
+                && (!used || early.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -62,7 +71,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
@@ -90,12 +99,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
+                            if count.is_multiple_of(1000) {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             if there || done_all {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                let _ = writeln!(lock(&done_out), "{mark} {}", keys[n]);
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -127,25 +136,58 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    // Leonida: then into the pipeline library, where the game looks them up first: those made for this
-    // translation (this time or before), in the order they were made in.
+    // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
+    // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
+    // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
         .lines()
         .filter_map(|l| l.split_once(' '))
-        .filter(|(of, _)| *of == fingerprint)
+        .filter(|(of, _)| *of == mark)
         .map(|(_, key)| key)
         .collect();
-    let mut wanted: Vec<usize> = (0..keys.len())
+    let mut todo: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            made_now.contains(key) && !bad.contains(key) && (!used || early.contains(key))
+            let (made, kept) = (made_now.contains(key), in_library.contains(key));
+            (made || kept) && (again || !(made && kept)) && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
-    wanted.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    wanted.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &keys, &wanted);
+    todo.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    todo.truncate(limit.unwrap_or(usize::MAX));
+    store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
     Ok(())
+}
+
+/// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
+/// executable's name after it where that is not `leonida` (the driver's cache on disk is the name's;
+/// the launcher's Smooth Motion copy runs as `leonida_sm.exe`). `leonida.exe` keeps the bare
+/// fingerprint the precompile noted before names were.
+fn driver_mark(fingerprint: &str) -> String {
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    if name.is_empty() || name.eq_ignore_ascii_case("leonida") {
+        fingerprint.to_owned()
+    } else {
+        format!("{fingerprint}-{name}")
+    }
+}
+
+/// Leonida: the keys `library-done.txt` notes in the pipeline library for this translation; none
+/// where the library's file is gone (one begun anew holds none of them).
+fn library_done(dir: &Path, fingerprint: &str) -> HashSet<String> {
+    if !dir.join("host-pipelines.bin").exists() {
+        return HashSet::new();
+    }
+    std::fs::read_to_string(dir.join("library-done.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == fingerprint)
+        .map(|(_, key)| key.to_owned())
+        .collect()
 }
 
 /// Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`,
@@ -154,11 +196,13 @@ fn library_store_on() -> bool {
     std::env::var("LEONIDA_WARM_LIBRARY").map_or(true, |v| v.trim() != "0")
 }
 
-/// Leonida: the pipelines of `wanted` not yet put into the pipeline library for this translation
-/// (`library-done.txt`, as `warm-done.txt`) are put there by one process of their own
-/// ([`store_these`]): loaded from the library by the name the game looks each up by, or made again
-/// (from the driver's cache, which the processes before filled: some milliseconds each) and stored,
-/// then the library is written. They are noted as done only once it is written.
+/// Leonida: the pipelines of `todo` go through one process of their own ([`store_these`]) with the
+/// pipeline library in use: each is loaded from the library by the name the game looks it up by, or
+/// made (from the driver's cache, which the processes before filled, where it still has them) and
+/// stored, then the library is written. Those in the library are noted in `library-done.txt` for the
+/// translation and in `warm-done.txt` for this name's driver cache (`mark`), only once it is written.
+/// A load fills the name's driver cache too: 400 pipelines loaded as `leonida_sm.exe` the first time
+/// took 43 s together (90th percentile 214 ms), the next time 16 s, as `leonida.exe` 28 s.
 ///
 /// The precompile left its pipelines to the driver's own cache on disk, and the game's runs did not
 /// take them from it: right after a precompile that had made them, 1,100 to 2,300 pipelines were
@@ -166,27 +210,11 @@ fn library_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling. The game loads
 /// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, keys: &[String], wanted: &[usize]) {
-    if !library_store_on() || wanted.is_empty() {
+fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+    if !library_store_on() || todo.is_empty() {
         return;
     }
     let done_file = dir.join("library-done.txt");
-    // A library begun anew holds none of them.
-    let listed = if dir.join("host-pipelines.bin").exists() {
-        std::fs::read_to_string(&done_file).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let stored: HashSet<&str> = listed
-        .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(of, _)| *of == fingerprint)
-        .map(|(_, key)| key)
-        .collect();
-    let todo: Vec<usize> = wanted.iter().copied().filter(|&n| !stored.contains(keys[n].as_str())).collect();
-    if todo.is_empty() {
-        return;
-    }
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
     // again for it: every start would lose that time.
     let failed_file = dir.join("library-failed.txt");
@@ -195,7 +223,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, keys: &[String], wanted: &[us
         println!("the pipeline library is not written for this translation (its store failed twice)");
         return;
     }
-    println!("{} pipelines to put into the pipeline library", todo.len());
+    println!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
     let began = Instant::now();
     let mut there = Vec::new();
     let mut count = 0;
@@ -205,7 +233,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, keys: &[String], wanted: &[us
         println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
-    let (_, ended) = child(&todo, Some(&listed), |n, _, kept| {
+    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
         if kept {
             there.push(n);
         }
@@ -217,14 +245,17 @@ fn store_in_library(dir: &Path, fingerprint: &str, keys: &[String], wanted: &[us
     let _ = std::fs::remove_file(&listed);
     match ended {
         None => {
-            let lines: String = there.iter().map(|&n| format!("{fingerprint} {}\n", keys[n])).collect();
-            let noted = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&done_file)
-                .and_then(|mut f| f.write_all(lines.as_bytes()));
-            if let Err(e) = noted {
-                println!("the pipeline library's list could not be written: {e}");
+            // In the library for the translation, and seen by this name's driver cache.
+            for (file, of) in [(done_file, fingerprint), (dir.join("warm-done.txt"), mark)] {
+                let lines: String = there.iter().map(|&n| format!("{of} {}\n", keys[n])).collect();
+                let noted = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&file)
+                    .and_then(|mut f| f.write_all(lines.as_bytes()));
+                if let Err(e) = noted {
+                    println!("the pipeline library's lists could not be written: {e}");
+                }
             }
             println!(
                 "{} of {} in the pipeline library, written in {:.0} s",

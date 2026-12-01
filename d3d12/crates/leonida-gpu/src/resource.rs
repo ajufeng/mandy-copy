@@ -101,7 +101,7 @@ pub(crate) struct ResourceDesc {
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
-    fn from_level(&self, base: u32) -> ResourceDesc {
+    fn at_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
         if base > 0 {
             d.width = (d.width >> base).max(1);
@@ -1928,7 +1928,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let made_texture = match texture {
             Some(texture) => Ok((texture, false, None)),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.at_level(base), r.host.state, clear),
         };
         let (texture, castable_r9g9b9e5, initial_state) = match made_texture {
             Ok(made) => made,
@@ -2708,13 +2708,15 @@ const FLOOR_IDLE_FRAMES: u64 = 60;
 /// and a scene went dark.)
 #[cfg(windows)]
 fn commit_floor() -> bool {
+    fn env_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMIT_FLOOR").is_some_and(|v| v == "1"))
+    }
     #[cfg(feature = "diagnostics")]
-    let picked = crate::ab::pick("LEONIDA_COMMIT_FLOOR");
+    let on = crate::ab::pick("LEONIDA_COMMIT_FLOOR").unwrap_or_else(env_on);
     #[cfg(not(feature = "diagnostics"))]
-    let picked = None;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = env_on();
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let on = picked.unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMIT_FLOOR").is_some_and(|v| v == "1")));
     on && crate::residency::available_commit()
         < *FLOOR.get_or_init(|| {
             std::env::var("LEONIDA_COMMIT_FLOOR_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
@@ -5670,7 +5672,7 @@ float4 lit() : SV_Target { return 1.0; }
         // A rule that lets all go sooner than the floor would: the floor adds nothing.
         assert_eq!(commit_floor_times(true, 1_000, u64::MAX, 4), None);
         assert_eq!(commit_floor_times(true, FLOOR_IDLE_MS, u64::MAX, 4), None);
-        assert!(FLOOR_IDLE_MS >= 2_500 && FLOOR_IDLE_FRAMES >= 60);
+        const { assert!(FLOOR_IDLE_MS >= 2_500 && FLOOR_IDLE_FRAMES >= 60) };
     }
 
     #[test]

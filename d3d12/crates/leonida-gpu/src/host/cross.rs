@@ -146,7 +146,7 @@ pub(super) fn find(runs: &[&HostList]) -> Vec<Copy> {
         return Vec::new();
     }
     // The newest first (a stable sort: one flight's writes keep their order).
-    writes.sort_by(|a, b| b.3.cmp(&a.3));
+    writes.sort_by_key(|w| std::cmp::Reverse(w.3));
     let mut out = Vec::new();
     for (reader, spans) in read {
         last_writers(&reader, &spans, &writes, &mut out);
@@ -285,7 +285,7 @@ mod tests {
         let a = copy(0x10_1000, 0x100);
         let b = copy(0x10_1080, 0x100);
         let found = |mut writes: Vec<(Arc<Shadow>, usize, usize, usize)>| {
-            writes.sort_by(|x, y| y.3.cmp(&x.3));
+            writes.sort_by_key(|w| std::cmp::Reverse(w.3));
             let mut out = Vec::new();
             last_writers(&big, &[(0x10_1000, 0x11_0000)], &writes, &mut out);
             let mut out: Vec<(usize, usize, usize)> = out.iter().map(|c| (Arc::as_ptr(&c.writer) as usize, c.from, c.to)).collect();

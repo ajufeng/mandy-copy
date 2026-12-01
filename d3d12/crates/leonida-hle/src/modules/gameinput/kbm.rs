@@ -650,7 +650,7 @@ mod tests {
             assert_eq!(pad, PadState { left_x: -1.0, ..Default::default() }, "{ms} ms");
         }
         // The mouse button let go and pressed again: it shoots from the vehicle, and is still no accelerator.
-        k.pad(&keys(&[b'W', b'A']), CAR, 60_008 * MS);
+        k.pad(&keys(b"WA"), CAR, 60_008 * MS);
         let pad = k.pad(&held, CAR, 60_016 * MS);
         assert_eq!(pad, PadState { buttons: RIGHT_SHOULDER, left_x: -1.0, ..Default::default() });
         // W let go and pressed again: it accelerates.

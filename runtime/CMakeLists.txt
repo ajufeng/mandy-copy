@@ -12,6 +12,20 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# A function that reaches its closing brace without returning is undefined behaviour: the caller reads
+# whatever the register held. MSVC has two codes for it: C4716 when the function has no return at all,
+# which is an error by default, and C4715 when some paths return and others do not, which is only a
+# warning - at the default warning level, not just at /W4 (measured: cl /EHsc alone reports it). A change
+# in this tree dropped a return out; from a function with early returns, so it was C4715, and a green
+# build carried it. A full Release build of this commit reports none, so /we4715 costs nothing today and
+# stops the next one. Not /we4716: that code is already an error. Not guarded to /W4 targets either,
+# because C4715 is reported without /W4, which is exactly the third-party target that sets only /utf-8.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  # Only C and C++, for the same reason /utf-8 above carries the filter: ml64 (abi_probe.asm) warns A4018 for a
+  # switch it does not know, and the C++ half still gets the error.
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/we4715>)
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
 endif()
@@ -3010,8 +3024,10 @@ if(TARGET Vulkan::Headers)
     add_test(NAME d3d12_noop_copy COMMAND d3d12_noop_copy_test)
     set_tests_properties(d3d12_noop_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 45)
     set_tests_properties(d3d12_queue_wait PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # The control pays the same device bring-up as the test above before it waits its 20 ms, so it gets the same
+    # budget: a parallel ctest killed it at 10 s, and WILL_FAIL inverts an exit code but not a ***Timeout.
     add_test(NAME d3d12_queue_wait_timeout COMMAND d3d12_queue_wait_test --timeout-control)
-    set_tests_properties(d3d12_queue_wait_timeout PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE TIMEOUT 10)
+    set_tests_properties(d3d12_queue_wait_timeout PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE TIMEOUT 60)
     # Textures share blocks of device memory, and a reused range neither leaks old texels nor touches its neighbours.
     add_executable(d3d12_texture_memory_test test/d3d12_texture_memory_test.cpp)
     target_link_libraries(d3d12_texture_memory_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)

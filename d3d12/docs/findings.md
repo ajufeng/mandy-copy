@@ -594,6 +594,14 @@ The checks of a precompile against a fresh driver cache use test runs that end b
 which writes neither the library nor (it seems) the driver's cache: a storm in the run after one is
 what the next start of the game would meet too.
 
+A load from the library is quick once the driver's cache for the process's name has seen the pipeline:
+400 loaded as `leonida_sm.exe` (the launcher's name with frame generation off) took 43 s together the
+first time (90th percentile 214 ms), 16 s the next; as `leonida.exe` 28 s. With the precompile's notes
+by translation alone, a start as `leonida_sm.exe` after one as `leonida.exe` made nothing and came up
+with 1,700 pipelines still loading, 5.4 s a frame (run d291). The notes are per name now and the store
+loads what the library has under the new name (61 s for 4,875 instead of a 10-minute compile); the next
+start (d293) came up with 505 loading, at 74 to 110 ms a frame, none left after two and a half minutes.
+
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
@@ -1089,7 +1097,9 @@ the card's own 55 ms.
   9,216 copies and 52 MB in a run of 8 minutes) cost the frame's median -0.33 +-0.50 and +0.34 +-0.25 ms, the
   submitting thread +0.06 +-0.33 and +0.28 +-0.17: on. And 16 parts against 8 (runs d49, 147 phases): the frame's
   median -0.05 +-0.40 and +0.12 +-0.31 ms, the submitting thread -0.43 +-0.31 and -0.40 +-0.21; the frame does not
-  stand at that thread alone, so the launcher keeps 8.
+  stand at that thread alone, so the launcher keeps 8. And 8 against 4 (run d296, 2026-12-01, 112 phases; at most 4
+  is what ImTaneax/VIctory-RTX3050-4gb 2b3030f measured faster than 16 on a laptop RTX 3050): with 8 the frame's
+  median -0.43 +-0.88 ms, means +0.37 +-0.98, the card +0.12 +-0.35, the submitting thread -3.18 +-0.32: 8 stays.
 - **What a frame waits for, from a timeline of three frames standing (run d46, 50 ms a frame; the first start of a
   new translation, so the driver's background thread was still compiling, 39 ms a frame):** the card ran 27.5 ms a
   frame and stood 22.4 ms between submissions, behind a DirectStorage thread (7.6 ms of that idle chain), textures'
@@ -1432,6 +1442,15 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   `framescan.py` flags every dark thing the camera moves across a cell (the "black floor" above).
 
 ### Where the card's time is not (2026-11-30)
+
+- **Legacy multiplies as plain products where the zero rule cannot apply are worth about 1 %** (2026-12-01,
+  `LEONIDA_LEGACY_PLAIN=1`, off). Timing runs standing at 1,080 lines, no generated frames, the same build, with
+  every pipeline loaded from the library (d294 without, 81 reports; d297 with, 85): the card's timed work 51.82 ->
+  51.25 ms a frame, the heaviest kinds moving both ways by up to 0.17 ms (as much as two runs of one build differ:
+  d283 and d294, 51.75 and 51.82). In the heaviest mesh programs compares and selects run one to one with the
+  multiplies (the foliage skin program, `89a622617919c92a`: 14,872 DXIL instructions, 1,468 compares, 1,408 selects,
+  1,018 multiplies, 627 raw loads), so taking part of them away is little for a card that waits inside its work
+  rather than computing (below). Left off.
 
 - **The card runs at full speed and well under its power.** Sampled every second through a tour (run d234,
   `nvidia-smi`, the 269 samples at 80 % use or more): graphics clock 2,715 to 2,730 MHz, memory 9,001 MHz (its
