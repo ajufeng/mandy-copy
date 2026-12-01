@@ -157,7 +157,7 @@ fn copy_span(to: u64, n: u64, start: u64, len: u64) -> Option<(u64, u64)> {
 /// The start of slot `slot` and its first word, if both fit before `hi`.
 fn slot_word(slot: u64, start: u64, hi: u64) -> Option<u64> {
     let at = start.checked_add(slot.checked_mul(32)?)?;
-    (at + 4 <= hi).then_some(at)
+    (at.checked_add(4)? <= hi).then_some(at)
 }
 
 fn next_page(page: usize) -> Option<usize> {
@@ -270,7 +270,9 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         // Cleared before its slots are read: a mark set meanwhile sets it again.
         chunk.swap(0, AcqRel);
         let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
+        // The maps can be larger than this heap ([`MAP_COUNT`]): a chunk past
+        // it has no slots of it.
+        for (i, slot) in a.slots[first.min(a.count)..(first + CHUNK).min(a.count)].iter().enumerate() {
             if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
                 continue;
             }
@@ -710,6 +712,12 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+        // A smaller heap keeps the larger maps: a mark past it is not a slot of it.
+        assert!(adopt_now(start, 4));
+        mark(start + 200 * 32);
+        mark(start + 2 * 32);
+        assert_eq!(take(start).unwrap(), [(2, 1)]);
+        let_go(start);
     }
 
     unsafe extern "system-unwind" fn libc_memcpy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
