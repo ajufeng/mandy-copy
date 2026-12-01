@@ -420,9 +420,14 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
             chmod_calls.append((p, mode))
             real_chmod(p, mode)
 
-        with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+        with mock.patch("os.name", "nt"), \
+             mock.patch.object(probe, "published_mode", return_value=0o640), \
+             mock.patch("os.chmod", side_effect=track_chmod):
             probe._write_json_report(report, [])
-        self.assertTrue(len(chmod_calls) > 0)
+        self.assertTrue(
+            any(mode == 0o640 for _, mode in chmod_calls),
+            f"expected published_mode 0o640 to be applied, got {chmod_calls!r}",
+        )
 
 
 if __name__ == "__main__":
