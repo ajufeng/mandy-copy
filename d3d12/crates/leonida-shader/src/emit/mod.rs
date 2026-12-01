@@ -365,18 +365,18 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// The lanes the translator takes a host whose widest wave is `lanes` to have: 32 where they
-/// are more, on an AMD card with waves of 32 to 64 (`rdna`: [`set_host_rdna`]) that is `asked`
-/// for it with `LEONIDA_HOST_WAVE32=1` (off by default). That translates for such a card as for
-/// a card with waves of 32, to tell the two sets of forms apart on it: those for 32 lanes are
-/// what every NVIDIA card runs (a program then declares `WaveSize(32)`, which such a card takes;
-/// one whose narrowest wave is wider would not, so it is left alone), those for 64 lanes run
-/// only on a card that has such waves. A program the forms for 32 lanes cannot take is refused,
-/// as on a card of 32 lanes ("no wave32 lowering for this wave64 program"; monte-alt/vesper
-/// 7b7e556, GPL-3.0 as this, takes the forms for 32 by default on such a card for the programs
-/// they fit and leaves the others at 64: its `VESPER_RDNA_WAVE32`, which the reports name among
-/// what was not told apart). For #2770 and #2771 (black patches of ground on an RX 9070 XT and
-/// an RX 7800 XT); not run on such a card here.
+/// `LEONIDA_HOST_WAVE32=1` (off by default): an AMD card with waves of 32 to 64 lanes is taken
+/// for one of 32 and gets the forms an NVIDIA card gets, to tell the two sets of forms apart on
+/// it. This is the lanes the translator takes a host whose widest wave is `lanes` to have: 32
+/// where they are more, if it is such a card (`rdna`: [`set_host_rdna`]) and it is `asked`. The
+/// forms for 32 lanes are what every NVIDIA card runs (a program then declares `WaveSize(32)`,
+/// which such a card takes; one whose narrowest wave is wider would not, so it is left alone),
+/// those for 64 lanes run only on a card that has such waves. A program the forms for 32 lanes
+/// cannot take is refused, as on a card of 32 lanes ("no wave32 lowering for this wave64
+/// program"; monte-alt/vesper 7b7e556, GPL-3.0 as this, takes the forms for 32 by default on
+/// such a card for the programs they fit and leaves the others at 64: its `VESPER_RDNA_WAVE32`,
+/// which the reports name among what was not told apart). For #2770 and #2771 (black patches
+/// of ground on an RX 9070 XT and an RX 7800 XT); not run on such a card here.
 ///
 /// Part of the translation: the shader cache keys on the lanes taken ([`host_settings`]).
 fn told_lanes(lanes: u32, rdna: bool, asked: bool) -> u32 {

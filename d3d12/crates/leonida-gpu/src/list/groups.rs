@@ -1,6 +1,6 @@
-//! What the title's barriers and pipeline syncs behind draws into targets ask
-//! of the host's textures: `LEONIDA_TARGET_BARRIERS=3` (1: named textures
-//! moved to their read state, 2: waits for what was drawn; off by default).
+//! `LEONIDA_TARGET_BARRIERS=3` does to the host's textures what the title's
+//! barriers and syncs behind draws into targets ask (1: named textures moved
+//! to their read state, 2: waits for what was drawn; off by default).
 //!
 //! The title tells the console when what it drew into a target has to be
 //! there for the shaders that read it next: with a texture barrier of its
