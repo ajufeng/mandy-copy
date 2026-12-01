@@ -109,6 +109,15 @@ pub(crate) const OUTPUT_ENV: &str = "LEONIDA_OUTPUT";
 /// 2160p, all 60 Hz): its last row, 3840x2160. The code that builds the mode list copies the rows, and the two
 /// checks for a 4K output look 3840x2160 up in that list.
 const OUTPUT_ROW: usize = 0x615c100;
+/// The three intermediate rows immediately before [`OUTPUT_ROW`] (16 bytes per row: width, height, refresh, 1;
+/// see `docs/ultrawide.md`). Any row larger than the requested `LEONIDA_OUTPUT` size must also be lowered,
+/// otherwise the title selects that larger mode and overflows the smaller scanout reservation. The 1280x720 row
+/// (`OUTPUT_ROW - 0x40`) is the minimum [`parse_output`] accepts.
+const LOWER_OUTPUT_ROWS: [(usize, u32, u32, &str); 3] = [
+    (OUTPUT_ROW - 0x10, 2560, 1440, "output: cap the 2560x1440 mode row"),
+    (OUTPUT_ROW - 0x20, 1920, 1080, "output: cap the 1920x1080 mode row"),
+    (OUTPUT_ROW - 0x30, 1664, 936, "output: cap the 1664x936 mode row"),
+];
 /// `mov ecx, 0x4000000`: the bytes reserved for the scanout buffers off Series S (Series S takes another
 /// immediate, by the `cmovne` after it).
 const SCANOUT_RESERVATION: usize = 0x247ad4a;
@@ -132,12 +141,13 @@ fn scanout_pool_bytes(width: u32, height: u32) -> u32 {
 
 /// The patches for an output of `width` x `height` in place of 3840x2160: the mode row, the scanout
 /// reservation that fits it, and the Settings viewport pointed at the mode row (it reads a pair of its own
-/// otherwise). All three or none ([`apply_all`]).
+/// otherwise), plus capping every lower mode row in [`LOWER_OUTPUT_ROWS`] that exceeds `(width, height)`.
+/// All or none ([`apply_all`]).
 fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
     let pair = |w: u32, h: u32| [w.to_le_bytes(), h.to_le_bytes()].concat();
     let reservation = |bytes: u32| [&[0xB9][..], &bytes.to_le_bytes()].concat();
     let viewport = (OUTPUT_ROW as i64 - (SETTINGS_VIEWPORT as i64 + 8)) as i32;
-    vec![
+    let mut patches = vec![
         OwnedPatch {
             what: "output: the 3840x2160 mode row",
             rva: OUTPUT_ROW,
@@ -156,7 +166,18 @@ fn output_patches(width: u32, height: u32) -> Vec<OwnedPatch> {
             expect: vec![0xC5, 0xFB, 0x10, 0x0D, 0x10, 0xF0, 0x13, 0x05],
             new: [&[0xC5, 0xFB, 0x10, 0x0D][..], &viewport.to_le_bytes()].concat(),
         },
-    ]
+    ];
+    for (rva, row_w, row_h, what) in LOWER_OUTPUT_ROWS {
+        if width < row_w || height < row_h {
+            patches.push(OwnedPatch {
+                what,
+                rva,
+                expect: pair(row_w, row_h),
+                new: pair(width, height),
+            });
+        }
+    }
+    patches
 }
 
 /// A patch whose bytes are computed at load time.
@@ -694,6 +715,44 @@ mod tests {
     }
 
     #[test]
+    fn output_below_table_rows_caps_every_larger_mode_row() {
+        let pair = |b: &[u8]| {
+            (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()))
+        };
+        let p1080 = output_patches(1920, 1080);
+        assert_eq!(p1080.len(), 4);
+        assert_eq!((p1080[3].rva, pair(&p1080[3].expect), pair(&p1080[3].new)), (0x615c0f0, (2560, 1440), (1920, 1080)));
+        assert!(p1080.iter().all(|p| p.new.len() == p.expect.len() && p.new != p.expect));
+
+        // Partial dimension below 1440p (e.g. ultrawide 2560x1080) also shrinks the scanout pool below 1440p.
+        let wide = output_patches(2560, 1080);
+        assert_eq!(wide.len(), 4);
+        assert_eq!((wide[3].rva, pair(&wide[3].expect), pair(&wide[3].new)), (0x615c0f0, (2560, 1440), (2560, 1080)));
+
+        // Below 1080p caps both 2560x1440 and 1920x1080 rows.
+        let p936 = output_patches(1664, 936);
+        assert_eq!(p936.len(), 5);
+        assert_eq!((p936[3].rva, pair(&p936[3].expect), pair(&p936[3].new)), (0x615c0f0, (2560, 1440), (1664, 936)));
+        assert_eq!((p936[4].rva, pair(&p936[4].expect), pair(&p936[4].new)), (0x615c0e0, (1920, 1080), (1664, 936)));
+        assert!(p936.iter().all(|p| p.new.len() == p.expect.len() && p.new != p.expect));
+
+        // Below 936p (down to parse_output's 1280x720 floor) caps 1440p, 1080p, and 936p rows.
+        for (w, h) in [(1600, 900), (1280, 720)] {
+            let p = output_patches(w, h);
+            assert_eq!(p.len(), 6, "{w}x{h}");
+            assert_eq!((p[3].rva, pair(&p[3].expect), pair(&p[3].new)), (0x615c0f0, (2560, 1440), (w, h)));
+            assert_eq!((p[4].rva, pair(&p[4].expect), pair(&p[4].new)), (0x615c0e0, (1920, 1080), (w, h)));
+            assert_eq!((p[5].rva, pair(&p[5].expect), pair(&p[5].new)), (0x615c0d0, (1664, 936), (w, h)));
+            assert!(p.iter().all(|p| p.new.len() == p.expect.len() && p.new != p.expect));
+        }
+
+        // At or above 2560x1440, no lower mode row is touched.
+        assert_eq!(output_patches(2560, 1440).len(), 3);
+        assert_eq!(output_patches(3440, 1440).len(), 3);
+        assert_eq!(output_patches(3840, 2160).len(), 3);
+    }
+
+    #[test]
     fn the_scanout_reservation_is_two_tiled_buffers_to_two_mib() {
         assert_eq!(scanout_pool_bytes(3840, 2160), 0x400_0000);
         assert_eq!(scanout_pool_bytes(2560, 1440), 0x1E0_0000);
@@ -784,8 +843,9 @@ mod tests {
         // The other consoles' row: what the Series S pool is given.
         assert_eq!(at(SERIES_S_TARGET_POOL.rva + 0x50, 8), SERIES_S_TARGET_POOL.new, "the other consoles' pool");
         // The image's base does not matter to these: the vtable slot (a relocated pointer) is left out.
+        // 1280x720 exercises all 6 output patches (the 3 base patches plus all 3 LOWER_OUTPUT_ROWS).
         let scales = render_scale_patches(0, 0.5, true, true);
-        for p in output_patches(2560, 1440).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
+        for p in output_patches(1280, 720).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
         for (value, rva) in FSR_SCALES {
