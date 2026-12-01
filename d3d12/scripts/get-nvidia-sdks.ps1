@@ -4,7 +4,8 @@
 # Get-NVIDIA-DLSS.cmd in the repository's folder runs this.
 #   scripts\get-nvidia-sdks.ps1                 DLSS and frame generation
 #   scripts\get-nvidia-sdks.ps1 -NoStreamline   DLSS only (about 60 MB)
-# Then: scripts\build-nvidia.ps1 (scripts\play-nvidia.ps1 does it by itself at its next start).
+# Then: d3d12\scripts\build-nvidia.ps1 (d3d12\scripts\play-nvidia.ps1 does it by itself at its
+# next start). Those paths are from the repository's root: this folder is d3d12\scripts\.
 param(
     [string]$DlssTag = 'v310.9.16',
     [string]$StreamlineTag = 'v2.14.16',
@@ -151,4 +152,4 @@ if (-not $NoStreamline) {
     Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and NVIDIA's DLSS licence above (nvngx_dlssg.dll)"
 }
 Write-Host ''
-Write-Host 'Done. The next start of scripts\play-nvidia.ps1 builds the layer with DLSS (about a minute) and uses it.'
+Write-Host 'Done. The next start of d3d12\scripts\play-nvidia.ps1 builds the layer with DLSS (about a minute) and uses it.'
