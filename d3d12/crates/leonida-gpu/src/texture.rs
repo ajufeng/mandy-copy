@@ -123,7 +123,8 @@ impl Last {
     /// Whether a read of a partly mapped texture has texels to detile, its
     /// digest then kept. A read that catches only holes (all zeros) changes
     /// nothing: the digest of the texels staged stays, so a later read of
-    /// those same texels does not detile and upload them again.
+    /// those same texels does not detile and upload them again. After
+    /// a fix in TaynanGT/Vice-Tay (26aeded, GPL-3.0).
     fn accept_partial(&mut self, bytes: &[u8]) -> bool {
         if bytes.iter().all(|&b| b == 0) {
             return false;
@@ -6025,6 +6026,9 @@ mod partial_tests {
         assert!(!last.accept_partial(&holes));
         assert_eq!(last.hash, Some(digest(&texels)), "the staged texels' digest stays");
         assert!(!last.accept_partial(&texels), "the same texels again: nothing to detile");
+        let others = [0x3cu8; 128];
+        assert!(last.accept_partial(&others), "other texels are detiled");
+        assert_eq!(last.hash, Some(digest(&others)), "and their digest is the one kept");
     }
 
     /// A partly mapped texture read with the bytes its pages held before
