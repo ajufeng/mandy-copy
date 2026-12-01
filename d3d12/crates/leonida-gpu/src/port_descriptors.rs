@@ -401,7 +401,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         return;
     }
     CHECKED[1].fetch_add(1, Relaxed);
-    let n = WARNED.fetch_add(1, Relaxed);
+    let warn = next_warning();
     MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
@@ -410,7 +410,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
     }
-    if warn_worthy(n) {
+    if warn {
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
@@ -507,6 +507,11 @@ static WARNED: AtomicU64 = AtomicU64::new(0);
 fn warn_worthy(n: u64) -> bool {
     n < 20 || n.is_power_of_two()
 }
+
+/// Counts a missed record; whether it is one to say.
+fn next_warning() -> bool {
+    warn_worthy(WARNED.fetch_add(1, Relaxed))
+}
 /// Since the start: the missed records by the place that last faulted on their block.
 static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
@@ -575,6 +580,18 @@ mod tests {
         assert!(warn_worthy(0));
         assert!(!warn_worthy(21));
         assert!(warn_worthy(1 << 20));
+    }
+
+    /// The frame line swaps `CHECKED[1]` to zero every period: that does not
+    /// say the first twenty again.
+    #[test]
+    fn a_new_period_does_not_start_the_warnings_again() {
+        let mut said = 0;
+        for _ in 0..100 {
+            CHECKED[1].store(0, Relaxed);
+            said += (0..100).filter(|_| next_warning()).count();
+        }
+        assert!(said <= 40, "said {said} warnings in 10,000 misses over 100 periods");
     }
 
     #[test]
