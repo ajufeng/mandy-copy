@@ -295,8 +295,11 @@ impl Reader {
     }
 }
 
+/// Tells on stderr. Does NOT use `eprintln!`, which panics if writing to
+/// stderr fails (e.g. a closed pipe at shutdown, on this thread, which has no
+/// stop signal); a player-context message must never panic.
 fn say(line: &str) {
-    eprintln!("Leonida: player context: {line}");
+    let _ = writeln!(std::io::stderr(), "Leonida: player context: {line}");
 }
 
 /// The local date and time: year, month, day, hour, minute, second, millisecond.
