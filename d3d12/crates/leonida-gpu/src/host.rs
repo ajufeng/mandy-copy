@@ -1365,7 +1365,9 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()));
         match &adapter_result {
             Ok(adapter) => log_host_adapter(adapter),
-            Err(error) => tracing::warn!(error = %error, "host D3D12 adapter not identified by device LUID"),
+            Err(error) => {
+                tracing::warn!(error = %error, "host D3D12 adapter not identified by device LUID")
+            }
         }
         let adapter = adapter_result.ok();
         tracing::info!("host D3D12 device ready");
@@ -1401,7 +1403,11 @@ struct AdapterDetails {
 }
 
 fn adapter_details(desc: &DXGI_ADAPTER_DESC1) -> AdapterDetails {
-    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
     let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
     AdapterDetails {
         name: String::from_utf16_lossy(&desc.Description[..len]),
