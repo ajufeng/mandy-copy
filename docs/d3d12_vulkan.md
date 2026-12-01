@@ -1908,9 +1908,27 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
     `GPU address arena: 4080 MiB of the 4095 MiB asked for, capped by the device's Resizable BAR memory types`.
     Without Resizable BAR nothing changes.
 - M4+: allocate the arena `DEVICE_LOCAL` and stage CPU writes (descriptor heaps, shader blobs, buffer uploads)
-  through a host-visible staging buffer, copied before the commands that use them. The hash table is not in the
-  arena either: it is a normal storage buffer in `DEVICE_LOCAL` memory, uploaded from a mapped staging copy before
-  the commands that read it (D3D-76).
+  through a host-visible staging buffer, copied before the commands that use them (`runtime/src/arena_staging.h`,
+  `LEONIDA_DEVICE_LOCAL_ARENA=auto|1|0`).
+  - In `auto` mode (the default), when the arena does not fit in `DEVICE_LOCAL | HOST_VISIBLE` memory (e.g. discrete
+    GPUs without Resizable BAR where BAR1 is 256 MiB or less) and both a pure `DEVICE_LOCAL` VRAM type and a
+    `HOST_VISIBLE | HOST_COHERENT` system-RAM staging type fit, `arena.buffer` is allocated in pure `DEVICE_LOCAL`
+    VRAM and `arena.mapped` points at the `HOST_VISIBLE | HOST_COHERENT` staging mirror (`arena.staging_buffer`). On
+    GPUs with Resizable BAR or unified memory, `auto` keeps the zero-copy single buffer; `LEONIDA_DEVICE_LOCAL_ARENA=1`
+    forces the staged path for testing, and `LEONIDA_DEVICE_LOCAL_ARENA=0` keeps the single host-visible arena.
+  - Overflow `TitleBufferWindows` slabs outside the main arena are budgeted by `LEONIDA_EXTERNAL_WINDOWS_MB` (default
+    4096 MiB total when staged — counting both VRAM and host staging mirror — or 2048 MiB when unstaged). Empty slabs
+    beyond one spare are reclaimed.
+  - CPU writes into `arena.mapped` (`ShadowPages`, console and standard shader-visible descriptor heaps, shader blobs,
+    `write_arena_value`, geometry leases, placed/committed buffer init and `Map`/`Unmap`) are tracked at exact byte
+    granularity (never rounded up to 4 KiB pages, so flushing a 256-byte shadow piece or 32-byte descriptor never
+    overwrites neighboring GPU writes on the same page), coalesced, and uploaded with batched `vkCmdCopyBuffer` plus
+    cross-queue timeline synchronization before each submission. GPU-to-CPU readbacks (`write_back_titles`, retired
+    shadow write-back, readable placed-buffer `Map()`, `read_arena`) subtract any unflushed dirty spans before copying
+    back via `VulkanContext::copy_buffer_sync()`. `arena_staging_test` (CPU) covers the policy and dirty tracker.
+  - The hash table is not in the
+    arena either: it is a normal storage buffer in `DEVICE_LOCAL` memory, uploaded from a mapped staging copy before
+    the commands that read it (D3D-76).
 - Upload-heap buffers prefer `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory when the GPU has Resizable BAR
   (D3D-96): the CPU writes them through the BAR and the GPU reads them from VRAM. `leonida::resizable_bar`
   (`runtime/src/vulkan_memory.h`) calls it Resizable BAR when such a type sits in a device-local heap larger than

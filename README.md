@@ -162,7 +162,7 @@ game's shaders and exports its assets, and a second, recompiled runtime. **None 
 
 `Build.bat` (Linux and macOS: `./Build.sh`) finds your copy, checks it against the version manifest in `game/`, and
 builds into `Documents\Leonida`; `python -I make_game.py --help` lists every option. A full build needs about 400 GB
-of work space (the asset export alone about 370 GB), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
+of work space (the asset export alone about 370 GB, or about 340 GB with `--no-audio`), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
 `git clone --recursive https://github.com/ProjectLeonida/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the

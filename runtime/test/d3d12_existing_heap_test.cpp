@@ -835,8 +835,8 @@ int check_commit_changes(ID3D12Device* device) {
         EXPECT(reader.read(buffer.p, got) == 0);
         wchar_t flag[2]{};
         const bool full_walk = GetEnvironmentVariableW(L"LEONIDA_SHADOW_FULL_WALK", flag, 2) == 1 && flag[0] == L'1';
-        // The full walk also queries the clean, protected half.
-        EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == (full_walk ? 2 : 1));
+        // The full walk queries both the clean protected half and the uncommitted zero half; normal walk skips both.
+        EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == (full_walk ? 2 : 0));
         EXPECT(first_difference(got, want) == -1);
         // Committed after the shadow was made, then written.
         std::uint8_t* later = pages + 3 * 0x10000;
@@ -3694,17 +3694,17 @@ int check_shadow_adopts_geometry_guard(ID3D12Device* device) {
             if (reader.init(device, size)) return 1;
             // First submission copies the initial bytes and adopts kProtected on the geometry_writes-guarded tile.
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
-            // Second clean submission skips the committed tile (only the reserved second half is queried: 1 query, not 2).
+            // Second clean submission skips both the committed tile (kProtected) and the reserved tail (kZero).
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
-            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 1);
+            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 0);
             // A write to the shared tile faults through geometry_writes + ShadowPages::reopen_range(), re-arms via
             // geometry_writes ahead of refresh_shadows(), and reaches the GPU on the next submission.
             for (SIZE_T i = 0x1000; i < 0x2000; ++i) want[i] = pages[i] = pattern_byte(i, 199);
             EXPECT(leonida::geometry_writes::arm(tile, *cell));
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
-            // After re-adopting kProtected, the following clean submission again skips the committed tile.
+            // After re-adopting kProtected, the following clean submission again skips both halves.
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
-            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 1);
+            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 0);
             // Marking the tile hot reopens it without a write fault and notifies title_memory_map::changed():
             // adopted ShadowPages must requery and copy writes made while hot.
             leonida::geometry_writes::set_hot(tile, true);
@@ -3719,7 +3719,7 @@ int check_shadow_adopts_geometry_guard(ID3D12Device* device) {
             EXPECT((protection_of(pages) & 0xff) == PAGE_READONLY);
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
             EXPECT(reader.read(buffer.p, got) == 0 && first_difference(got, want) == -1);
-            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 1);
+            EXPECT(rt::d3d12::title_shadow_refresh_queries(device) == 0);
         }
         // ShadowPages destruction reopened the adopted tile and called note_external_reopen(), clearing Cell::restore[].
         EXPECT((protection_of(pages) & 0xff) == PAGE_READWRITE);

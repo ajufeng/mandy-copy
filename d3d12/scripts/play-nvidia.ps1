@@ -6,7 +6,8 @@
 # nvidia-sdk\. Without them the game runs with its picture stretched to the screen instead.
 # The layer is built here if it is not built yet, and built again with DLSS once those files are there.
 # In the game: F1 = settings (arrows pick and change, Enter saves; kept in leonida-settings.txt next to this
-# folder), F3 = the numbers panel.
+# folder), F3 = the numbers panel. The last choice wins, one setting at a time: a switch typed for a start wins over
+# the menu's saved value of what it sets (and the menu file drops that value); every other setting keeps the menu's.
 # -NoSmoothMotion  run target\<build>\leonida.exe itself. By default a copy named leonida_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -NoDlss          no DLSS: the picture is stretched (fast, softer)
@@ -89,7 +90,12 @@ param(
     [hashtable]$More = @{},
     [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # The switches the user typed, by this script's names, when another script starts this one with switches of its
+    # own (scripts\play-d3d12.ps1's Series X default): they win over the F1 menu's saved values. Unset: this start's.
+    [string[]]$Typed,
+    # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
+    [switch]$MenuRestart
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -507,16 +513,98 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     }
 }
 
-# What the F1 menu saved (leonida-settings.txt, git-ignored), over the settings above. An empty value unsets one.
+# What the F1 menu saved (leonida-settings.txt, git-ignored) and the command line: the user's last choice wins, one
+# setting at a time. A setting a switch typed for this start makes (-Resolution, -SeriesS, -Fullscreen ...: $Typed,
+# which scripts\play-d3d12.ps1 passes, else this start's own switches) was chosen now: it wins over the menu's, and
+# the menu file drops that value, so F1 shows and saves the command line's. Every other setting keeps the menu's, which
+# was chosen after the defaults. A start that the menu's SAVE AND RESTART made (-MenuRestart) replays the switches of
+# the start before, so there the menu's values win: they were chosen after them. An empty value unsets a setting.
+# -More wins over the menu like a typed switch.
+function Read-SettingsFile([string]$path) {
+    $read = [ordered]@{}
+    if (Test-Path $path) {
+        foreach ($line in Get-Content $path) {
+            if ($line -match '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { $read[$Matches[1]] = $Matches[2].Trim() }
+        }
+    }
+    $read
+}
+# The settings each switch makes; a switch not listed makes none the menu holds.
+$switchSettings = @{
+    SeriesX = 'LEONIDA_MENU_CONSOLE'
+    NoSmoothMotion = 'LEONIDA_MENU_SMOOTH_MOTION'
+    Resolution = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_UPSCALE', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    Lowest = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_UPSCALE', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    Dlss = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_UPSCALE', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
+    NoDlss = 'LEONIDA_UPSCALE'
+    # DLSS's and FSR 3's frame generation are one choice (never both, below): a typed one replaces the menu's other.
+    FrameGen = 'LEONIDA_FRAME_GEN', 'LEONIDA_FSR_FRAMEGEN'
+    NoFrameGen = 'LEONIDA_FRAME_GEN'
+    FsrFrameGen = 'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FRAME_GEN'
+    Fullscreen = 'LEONIDA_FULLSCREEN'
+    Aspect = 'LEONIDA_ASPECT'
+    PresentScale = 'LEONIDA_PRESENT_SCALE'
+    Adapter = 'LEONIDA_ADAPTER'
+    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
+    Quality = 'LEONIDA_RELAY', 'LEONIDA_CARD_STEPS'
+}
+$typedNames = if ($PSBoundParameters.ContainsKey('Typed')) { @($Typed) } else { @($PSBoundParameters.Keys) }
+$chosenNow = @{}
+if (-not $MenuRestart) {
+    foreach ($name in $typedNames) {
+        # -SeriesS reaches this script as the console's switch, SeriesX.
+        # play-d3d12.ps1's -SeriesS and -SmoothMotion reach this script as SeriesX and NoSmoothMotion.
+        $said = switch ($name) {
+            'SeriesX' { '-SeriesS/-SeriesX' }
+            'NoSmoothMotion' { '-SmoothMotion/-NoSmoothMotion' }
+            default { "-$name" }
+        }
+        foreach ($k in @($switchSettings[$name])) { if ($k) { $chosenNow[$k] = $said } }
+    }
+    foreach ($k in $More.Keys) { $chosenNow[$k] = '-More' }
+}
 $menuFile = Join-Path $root 'leonida-settings.txt'
 $smooth = -not $NoSmoothMotion
-if (Test-Path $menuFile) {
-    foreach ($line in Get-Content $menuFile) {
-        if ($line -notmatch '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { continue }
-        $k = $Matches[1]; $v = $Matches[2].Trim()
-        if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
-        if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
-        if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
+# The menu's console and Smooth Motion lines stand for $console and $smooth here.
+$fromLine = @{} + $settings
+$fromLine.LEONIDA_MENU_CONSOLE = $console
+$fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
+# -More is applied over the settings below; its values are what replaces the menu's.
+foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
+$menu = Read-SettingsFile $menuFile
+$menuRead = $menu.Count
+$fromMenu = @(); $replaced = @()
+foreach ($k in @($menu.Keys)) {
+    $v = $menu[$k]
+    if ($chosenNow.ContainsKey($k)) {
+        $now = "$($fromLine[$k])"
+        if ($now -ne $v) { $replaced += "$k $(if ($v) { $v } else { '(unset)' }) -> $(if ($now) { $now } else { '(unset)' }) ($($chosenNow[$k]))" }
+        $menu.Remove($k)
+        continue
+    }
+    $fromMenu += "$k=$(if ($v) { $v } else { '(unset)' })"
+    if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
+    if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
+    if ($v) { $settings[$k] = $v } else { $settings.Remove($k) }
+}
+if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
+if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
+# The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
+# start still runs with the command line's values and the file stays whole, so nothing saved is lost.
+if (-not $DryRun -and $menu.Count -ne $menuRead) {
+    $tmp = "$menuFile.tmp"
+    $wrote = $false
+    try {
+        # CRLF, as the menu writes the file (host/menu.rs).
+        $text = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).`r`n" +
+            (($menu.Keys | ForEach-Object { "$_=$($menu[$_])`r`n" }) -join '')
+        [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
+        $wrote = $true
+        Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
+    } catch {
+        # Only the file this start wrote goes: whatever stood at that name before is left alone.
+        if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+        Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
@@ -591,13 +679,17 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
+# The menu's SAVE AND RESTART starts this script again with these switches, the ones this start was given (not the
+# settings they made), and -MenuRestart: the menu's values, saved after these switches were typed, win over them there
+# (see "What the F1 menu saved" above). Without it a typed -Resolution would undo the scale the menu had just saved.
+$again += '-MenuRestart'
 $settings.LEONIDA_MENU_ARGS = $again -join ' '
 
 $scaled = if ($settings.LEONIDA_RENDER_SCALE) { " from render scale $($settings.LEONIDA_RENDER_SCALE)" } else { '' }

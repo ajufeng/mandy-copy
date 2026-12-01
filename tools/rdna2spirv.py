@@ -133,6 +133,14 @@ MESH_COMPUTE = False
 # runs its waves one after the other in 64 invocations, one pass per wave, so each pass is a single wave (the
 # inline_all structured form) instead of several waves side by side under mini-schedulers. See assemble().
 MESH_SERIAL_WAVES = False
+# --compute-serial-waves (with --wave64-emulate): the same for a compute shader of more than 64 threads with no LDS
+# access, s_barrier or atomic: its waves are not ordered against each other, so they run one after the other in 64
+# invocations, one pass per wave, turning 2-wave OpSwitch schedulers into single-wave inline_all structured SPIR-V.
+COMPUTE_SERIAL_WAVES = False
+# --mesh-native-wave32 (with --wave64-emulate): a partition-invariant mesh shader (no LDS, store, atomic,
+# cross-lane shuffle/ballot/reduction, and only constant -1 v_mbcnt for lane ID) skips --wave64-emulate and runs
+# all threads natively in 1 pass at LocalSize (e.g. 128) on 32-wide subgroups (zero %x_buf LDS/barriers).
+MESH_NATIVE_WAVE32 = False
 # --pc-tail-ubo: for devices with 128 bytes of push constants, Vulkan's minimum (AMD's Windows driver on RDNA2 iGPUs,
 # some Intel Arc drivers; D3D-14's push_constants_need_fallback). The push-constant block keeps s0..s31 (128 bytes).
 # The tail that follows them by default (dwords 32..35: heap base, code base; 36..37: the --mesh-compute output
@@ -557,6 +565,7 @@ class Gen:
         self.coherent_images = False    # a glc image_load/image_store: the storage views are decorated Coherent
         self.uses_vmm = False           # glc/dlc or intra-workgroup barrier coherency: VulkanMemoryModel + DeviceScope
         self.uses_barrier = False       # s_barrier or wave64-emulate ordering barrier executed in cs/ms
+        self.uses_s_barrier = False     # explicit RDNA2 s_barrier executed in cs/ms
         self.reads_glc_buffer = False   # glc/dlc buffer/global/scalar load: runtime pre-dispatch barrier hint
         self.writes_depth = False
         self.db_shader_control = None  # PS: DB_SHADER_CONTROL register from FSSM header (E + 0x138)
@@ -631,6 +640,7 @@ class Gen:
         self.scalar_spills = set() # (vgpr, lane) pure scalar spill slots lowered to self.parked (all waves/stages)
         self.spill_readlanes = set()  # id(ins) of mixed-VGPR v_readlane_b32 proven to reload a parked spill slot
         self.emulate = False       # --wave64-emulate: exact wave64 on any subgroup size (cs/ms; see x_round)
+        self.ms_native_wave32 = False  # --mesh-native-wave32: partition-invariant MS skipped wave64 emulation
         self.emulate_inline = False  # emulate: current block emits direct inline barriers (no x_split)
         self.emulate_plan = None   # emulate: structured plan from wave64_emulate_opt.plan_structured_emulation
         self.x_one_lane = False    # emulate: emitting a fold that at most one lane of the wave runs ("one_lane")
@@ -650,6 +660,7 @@ class Gen:
         self.cur_either = ()
         self.x_lanes = 64          # emulate: workgroup invocations rounded up to whole waves
         self.ms_serial = 0         # --mesh-serial-waves: number of passes (waves run one after the other), or 0
+        self.cs_serial = 0         # --compute-serial-waves: the same for a compute shader
         self.scc_live = None       # emulate: set of id(ins) whose SCC write is live-out (wave64_emulate_opt)
         self.cur_scc_live = True   # emulate: whether the current instruction's SCC result is live-out
         self.bar_rounds = False    # native wave32 cs with an s_barrier outside uniform control flow (bar_scheduler)
@@ -6517,8 +6528,9 @@ class Gen:
 
         Outlines the ~20-30 instructions of ring-buffer slot clearing (`sn = (it + 1) % 3`), mask/data slot indexing,
         and pre-barrier %x_buf store/OpAtomicOr out of %main while keeping OpControlBarrier directly at the callsite
-        in %main. Returns the helper function's SPIR-V id (`%x_pre_vote_fn`, `%x_pre_mask_fn`, or `%x_pre_data_fn`).
+        in %main. Returns the helper function's SPIR-V id (`%x_pre_{kind}_fn`).
         """
+        fn_key = kind
         fn_name = f"%x_pre_{kind}_fn"
         if kind in self.x_round_fns:
             return fn_name
@@ -6530,7 +6542,7 @@ class Gen:
             p_names = ["it", "li", "lane", "wave"] + tail_params
         arity = len(p_names)
         fn_type = self.x_round_fn_types.setdefault(arity, f"%fn_x_pre{arity}")
-        params = {k: f"%xp_{kind}_{k}" for k in p_names}
+        params = {k: f"%xp_{fn_key}_{k}" for k in p_names}
         p_it, p_li = params["it"], params["li"]
         saved, self.body = self.body, []
         n1, sn = self.tmp(), self.tmp()
@@ -6605,7 +6617,7 @@ class Gen:
                 self.emit(f"{old1} = OpAtomicOr %uint {p1} {self.cu(2)} {self.cu(0)} {params['b1']}")
             ret_id = rm
         lines, self.body = self.body, saved
-        self.x_round_fns[kind] = (
+        self.x_round_fns[fn_key] = (
             [f"{fn_name} = OpFunction %uint None {fn_type}"] +
             [f"{params[k]} = OpFunctionParameter %uint" for k in p_names] +
             [f"{fn_name}_entry = OpLabel"] +
@@ -8343,6 +8355,13 @@ class Gen:
             self.x_memory_order(base_op(ins["op"]))
         self.cur_either = self.lane_either.get(id(ins), ())
         try:
+            if ins["op"] == lane_masks.TO_DATA:
+                # A lane mask that a merge further on takes as data (lane_masks.insert_data_merges): the
+                # register gets the wave's real bits, the same number in every lane.
+                src = ins["args"][1]
+                val = self.lane_mask_word(src) if self.holds_lane_mask(src) else self.src_u(src)
+                self.dst(ins["args"][0], val)
+                return None
             if ins["op"].endswith("_dpp"):
                 bop = base_op(ins["op"])
                 if bop in SOPC_CMP32_OPS or bop in SOPC_CMP64_OPS or bop in SOPC_BITCMP_OPS:
@@ -10020,6 +10039,7 @@ class Gen:
             if self.stage not in ("cs", "ms"):
                 raise Unsupported("s_barrier outside compute")
             self.uses_barrier = True
+            self.uses_s_barrier = True
             bar_sem = 0x6948 if self.uses_vmm else 0x948
             if self.emulate_inline:
                 self.emit(f"OpControlBarrier {self.cu(2)} {self.cu(2)} {self.cu(bar_sem)}")
@@ -17920,21 +17940,15 @@ def insert_late_constants(gen, out, written):
 
 
 def ms_serial_passes(gen, fn, lists):
-    """--mesh-serial-waves: the function's variables, then a loop over the passes around the prologue (and, appended
-    by the caller, the body). Returns the new `fn`, the lines that close the loop after the body, and the export
-    variables with their per-pass twins.
-
-    Pass w runs the invocations as lanes 64 * w .. 64 * w + 63 of the workgroup: `%local_index` is a Function variable
-    here, the built-in (now `%real_local_index`) plus 64 * w, so the launch state (v5, the wave id in s3), the lane
-    and everything else that reads it see wave w. Every initialised Function variable gets its initial value again at
-    the start of a pass. What a pass exported sits in Function variables (`%ms_pos`, `%ms_prim`, ...): they are copied
-    to the pass's twins before the next pass overwrites them, and the epilogue writes each pass's outputs from its
-    twins after the loop, once the counts are known."""
-    w_count = gen.ms_serial
+    """--mesh-serial-waves, --compute-serial-waves: the function's variables, then a loop over the passes around the
+    prologue (and, appended by the caller, the body). Returns the new `fn`, the lines that close the loop after the
+    body, and the export variables with their per-pass twins."""
+    w_count = gen.ms_serial or gen.cs_serial
+    builtin = "%local_index" if gen.ms_serial else "%local_id"
     for lines in lists:
         for i, l in enumerate(lines):
-            if "%local_index" in l:
-                lines[i] = re.sub(r"%local_index\b", "%real_local_index", l)
+            if builtin in l:
+                lines[i] = re.sub(builtin + r"\b", "%real_" + builtin[1:], l)
     last_var = max(i for i, l in enumerate(fn) if " = OpVariable " in l)
     head, rest = fn[:last_var + 1], fn[last_var + 1:]
     var = re.compile(r"^(%\w+) = OpVariable (\S+) Function(?: (\S+))?$")
@@ -17950,15 +17964,25 @@ def ms_serial_passes(gen, fn, lists):
             exports.append(name)
             twins += [f"{name}__w{w} = OpVariable {ptr} Function" + (f" {init}" if init else "") for w in range(w_count)]
     c = gen.cu
-    head = head + ["%local_index = OpVariable %_ptr_Function_uint Function " + c(0),
+    head = head + [("%local_index = OpVariable %_ptr_Function_uint Function " + c(0) if gen.ms_serial else
+                    "%local_id = OpVariable %_ptr_Function_v3u Function"),
                    "%msw_pass = OpVariable %_ptr_Function_uint Function " + c(0)] + twins
     open_loop = ["OpBranch %msw_head", "%msw_head = OpLabel", "OpLoopMerge %msw_exit %msw_cont None",
-                 "OpBranch %msw_body", "%msw_body = OpLabel"] + reinit + [
-                 "%msw_w = OpLoad %uint %msw_pass", "%msw_rl = OpLoad %uint %real_local_index",
-                 f"%msw_off = OpIMul %uint %msw_w {c(64)}", "%msw_li = OpIAdd %uint %msw_rl %msw_off",
-                 "OpStore %local_index %msw_li"]
+                 "OpBranch %msw_body", "%msw_body = OpLabel"] + reinit + ["%msw_w = OpLoad %uint %msw_pass"]
+    if gen.ms_serial:
+        open_loop += ["%msw_rl = OpLoad %uint %real_local_index"]
+    else:
+        open_loop += ["%msw_rid = OpLoad %v3uint %real_local_id", "%msw_rl = OpCompositeExtract %uint %msw_rid 0"]
+    open_loop += [f"%msw_off = OpIMul %uint %msw_w {c(64)}", "%msw_li = OpIAdd %uint %msw_rl %msw_off"]
+    if gen.ms_serial:
+        open_loop += ["OpStore %local_index %msw_li"]
+    else:
+        sx, sy, _ = gen.cs["size"]
+        open_loop += [f"%msw_x = OpUMod %uint %msw_li {c(sx)}", f"%msw_yz = OpUDiv %uint %msw_li {c(sx)}",
+                      f"%msw_y = OpUMod %uint %msw_yz {c(sy)}", f"%msw_z = OpUDiv %uint %msw_yz {c(sy)}",
+                      "%msw_id = OpCompositeConstruct %v3uint %msw_x %msw_y %msw_z", "OpStore %local_id %msw_id"]
     close = []
-    for w in range(w_count):
+    for w in range(w_count if exports else 0):
         close += [f"%msw_is{w} = OpIEqual %bool %msw_w {c(w)}",
                   f"OpSelectionMerge %msw_sv_end{w} None", f"OpBranchConditional %msw_is{w} %msw_sv{w} %msw_sv_end{w}",
                   f"%msw_sv{w} = OpLabel"]
@@ -18155,13 +18179,13 @@ def assemble(gen):
         if any("OpGroupNonUniform" in l or "%sg_lane" in l
                for b in gen.blocks + list(gen.x_segs.values()) if b is not None for l in b):
             raise Unsupported("wave64 emulation: a subgroup operation is left")
-        gen.uses_subgroup = gen.uses_vote = gen.uses_ballot = gen.uses_wave_bits = gen.uses_quad = False
-        gen.uses_bcast_first = False
+        gen.uses_subgroup = gen.uses_vote = gen.uses_ballot = gen.uses_quad = False
+        gen.uses_wave_bits = gen.uses_bcast_first = False
         x_waves, x_mask, x_sched, x_sink = gen.x_sizes()
         x_zero = x_sink - x_mask           # mask and schedule words: zeroed before the first round
         x_threads = (gen.cs or gen.ms)["size"]
         x_threads = x_threads[0] * x_threads[1] * x_threads[2]
-        if gen.ms_serial:
+        if gen.ms_serial or gen.cs_serial:
             x_threads = 64               # the invocations of one pass
         sx, sy, _ = (gen.cs or gen.ms)["size"]
         for v in (0, 1, 2, 3, 6, 31, 63, 0x948, x_mask, x_sched, x_sink, x_sink + 1, x_zero - 1, x_threads,
@@ -18335,7 +18359,7 @@ def assemble(gen):
            f"OpMemoryModel {'PhysicalStorageBuffer64' if psb else 'Logical'} {'Vulkan' if gen.uses_vmm else 'GLSL450'}",
            f"OpEntryPoint {model} %main \"main\" {' '.join(iface)}"]
     if cs:
-        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*gen.cs["size"]))
+        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.cs_serial else gen.cs["size"])))
     if gsx:
         hdr += ["OpExecutionMode %main Triangles", "OpExecutionMode %main Invocations 1",
                 "OpExecutionMode %main OutputTriangleStrip", f"OpExecutionMode %main OutputVertices {gen.gs['maxv']}"]
@@ -18813,6 +18837,8 @@ def assemble(gen):
     if cs:
         types += ["%v3uint = OpTypeVector %uint 3", "%_ptr_Input_v3u = OpTypePointer Input %v3uint"]
         gvars += ["%wg_id = OpVariable %_ptr_Input_v3u Input", "%local_id = OpVariable %_ptr_Input_v3u Input"]
+        if gen.cs_serial:
+            types += ["%_ptr_Function_v3u = OpTypePointer Function %v3uint"]
         if gen.uses_lds:
             types += [f"%lds_arr = OpTypeArray %uint {gen.cu(max(gen.lds_dwords, 1))}",
                       "%_ptr_WG_lds = OpTypePointer Workgroup %lds_arr", "%_ptr_WG_uint = OpTypePointer Workgroup %uint"]
@@ -19257,7 +19283,7 @@ def assemble(gen):
     if pops:
         fn.append("OpBeginInvocationInterlockEXT")   # end of the entry block: uniform, executed once
     serial_close, serial_exports = [], []
-    if ms and gen.ms_serial:
+    if (ms and gen.ms_serial) or gen.cs_serial:
         fn, serial_close, serial_exports = ms_serial_passes(gen, fn, (hdr, dec, gvars))
     out = hdr + dec + types + gvars + helpers + fn
     end_lock = "         OpEndInvocationInterlockEXT\n" if pops else ""
@@ -22655,21 +22681,44 @@ def _translate(path):
     user_limit = g.cs["user"] if g.cs else USER_SGPRS
     sys_sgprs = (3,) if stage in ("ms", "gs") else ()
     if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms"):
-        g.emulate = True
-        size = (g.cs or g.ms)["size"]
-        g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
-        threads = size[0] * size[1] * size[2]
-        if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
-                and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
-            # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
-            # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
-            # the side-by-side form). What is left between them is the allocation request and the exports, which
-            # assemble() orders itself. The order of the waves is then not observable.
-            g.ms_serial = threads // 64      # passes; every pass is one whole wave
-            g.x_lanes = 64
-            for k in range(g.ms_serial + 1):
-                g.cu(k)
-                g.cu(64 * k)
+        # A first-active-lane read can see different values in the two physical subgroups: the lowering takes the
+        # first active lane of the executing subgroup. Every corpus mesh shader has one on a VGPR other than v5
+        # (9,282/9,282), so the flag selects none of them until a per-use rule proves the source wave-uniform.
+        if (MESH_NATIVE_WAVE32 and stage == "ms"
+                and not any(
+                    i["op"].startswith("ds_")
+                    or any(b in i["op"] for b in ("v_readlane", "v_readfirstlane", "v_writelane", "v_permlane", "s_bcnt1",
+                                                  "s_ff1", "s_flbit", "_dpp", "quad", "atomic", "store"))
+                    or (i["op"].startswith("v_mbcnt_")
+                        and not (len(i["args"]) >= 2 and i["args"][1]["k"] == "imm" and i["args"][1]["v"] == -1))
+                    for i in insns)):
+            g.ms_native_wave32 = True
+        else:
+            g.emulate = True
+            size = (g.cs or g.ms)["size"]
+            g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
+            threads = size[0] * size[1] * size[2]
+            if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
+                    and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
+                # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
+                # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
+                # the side-by-side form). What is left between them is the allocation request and the exports, which
+                # assemble() orders itself. The order of the waves is then not observable.
+                g.ms_serial = threads // 64      # passes; every pass is one whole wave
+                g.x_lanes = 64
+                for k in range(g.ms_serial + 1):
+                    g.cu(k)
+                    g.cu(64 * k)
+            elif (COMPUTE_SERIAL_WAVES and stage == "cs" and threads > 64 and threads % 64 == 0
+                    and not any(i["op"].startswith("ds_") or "atomic" in i["op"] or base_op(i["op"]) == "s_barrier"
+                                for i in insns)):
+                g.cs_serial = threads // 64
+                g.x_lanes = 64
+                for v in size[:2]:
+                    g.cu(v)
+                for k in range(g.cs_serial + 1):
+                    g.cu(k)
+                    g.cu(64 * k)
     insns = fold_far_branches(insns)
     if stage == "ps" and g.mrt_types:
         insns = unpatch_int_mrt_exports(insns, g.mrt_targets, g.mrt_types, g.mrt_masks)
@@ -22781,6 +22830,8 @@ def _translate(path):
     succ = [list(dict.fromkeys(e)) for e in raw_edges]
     g.out_pcs = _block_out_pcs(blocks, raw_edges, succ)
     g.vm_latch = stage == "ps" and exec_changes_after_vm(blocks, succ)
+    # A lane mask that meets data at a merge is turned into the wave's bits on the way there (lane_masks.py).
+    lane_masks.insert_data_merges(blocks, succ, BRANCHES | {"s_endpgm"}, wave64=g.wave64)
     g.park_masks((blocks, succ))
     halves_analysis(g, blocks, succ)
     meta_extra = {}
@@ -23254,7 +23305,7 @@ def x_prologue(gen, threads):
         # (0-63), not from the workgroup index of the lane it runs in this pass (ms_serial_passes).
         L += ["%x_li = OpLoad %uint " + ("%real_local_index" if gen.ms_serial else "%local_index")]
     else:
-        L += ["%x_lid = OpLoad %v3uint %local_id", "%x_lx = OpCompositeExtract %uint %x_lid 0",
+        L += ["%x_lid = OpLoad %v3uint " + ("%real_local_id" if gen.cs_serial else "%local_id"), "%x_lx = OpCompositeExtract %uint %x_lid 0",
               "%x_ly = OpCompositeExtract %uint %x_lid 1", "%x_lz = OpCompositeExtract %uint %x_lid 2",
               f"%x_ly2 = OpIMul %uint %x_ly {c(sx)}", f"%x_lz2 = OpIMul %uint %x_lz {c(sx * sy)}",
               "%x_lxy = OpIAdd %uint %x_lx %x_ly2", "%x_li = OpIAdd %uint %x_lxy %x_lz2"]
@@ -23650,6 +23701,10 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         # Exact on any subgroup size: no subgroup operation, cross-lane data in %x_buf (workgroup memory).
         m["wave64_exchange"] = "workgroup"
         m["subgroup_size"] = None
+    elif g.ms_native_wave32:
+        m["mesh_native_wave32"] = True
+        m["wave64_emulated"] = True
+        m["subgroup_size"] = None
     if "Offset " in asm and re.search(r"OpImageSample\w+ [^\n]*Offset", asm):
         m["needs_maintenance8"] = True
     if "SignedZeroInfNanPreserve" in caps:
@@ -23666,6 +23721,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         m["uses_code_base"] = True
     if g.cs:
         m["local_size"] = list(g.cs["size"])
+        if g.cs_serial:
+            m["compute_serial_waves"] = g.cs_serial
         m["user_sgprs"] = g.cs["user"]
     if getattr(g, "msc_layout", None):
         # --mesh-compute: dispatch it as compute (same grid), then draw the slots with tools/mesh_compute_vs.py.
@@ -23977,7 +24034,15 @@ COMPACT_PASSES = ("--preserve-interface", "--preserve-bindings", "--preserve-spe
                   "--eliminate-local-single-block", "--redundancy-elimination", "--eliminate-dead-code-aggressive")
 
 
-def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, compact=False):
+SPIRV_OPT_SSA_PASSES = (
+    "--convert-local-access-chains", "--ssa-rewrite", "--eliminate-dead-code-aggressive",
+    "--ccp", "--simplify-instructions", "--redundancy-elimination",
+    "--eliminate-dead-const", "--merge-blocks",
+)
+SPIRV_OPT_LARGE_BYTES = 512 * 1024  # >= 512 KiB uses SSA passes to avoid NVIDIA 590 --scalar-replacement=0 crash
+
+
+def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, compact=False, spirv_opt=False):
     """Keep the assembled module out of the final path until validation succeeds.
 
     `assembler="spirv-as"` invokes the external spirv-as binary on `sa` (default);
@@ -24014,7 +24079,26 @@ def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, c
                     result.stdout = result.stdout.decode("utf-8", "replace")
                 if isinstance(result.stderr, bytes):
                     result.stderr = result.stderr.decode("utf-8", "replace")
-        if result.returncode == 0 and compact:
+        if result.returncode == 0 and spirv_opt:
+            opt_tmp = Path(str(tmp) + ".opt.spv")
+            try:
+                sz = tmp.stat().st_size
+                opt_flags = SPIRV_OPT_SSA_PASSES if sz >= SPIRV_OPT_LARGE_BYTES else ("-O",)
+                opt_res = _run_spirv_tool(["spirv-opt", "--target-env=vulkan1.3", "--skip-validation",
+                                           *opt_flags, tmp.name, "-o", opt_tmp.name],
+                                          capture_output=True, text=True, cwd=folder)
+                if opt_res.returncode == 0:
+                    if validate:
+                        val_opt = _run_spirv_tool(["spirv-val", "--target-env", "vulkan1.2",
+                                                   "--allow-offset-texture-operand", opt_tmp.name],
+                                                  capture_output=True, text=True, cwd=folder)
+                        if val_opt.returncode == 0:
+                            opt_tmp.replace(tmp)
+                    else:
+                        opt_tmp.replace(tmp)
+            finally:
+                opt_tmp.unlink(missing_ok=True)
+        elif result.returncode == 0 and compact:
             # spirv-opt lacks spirv-val's maintenance8 offset switch. Use the same project validator
             # below on the optimized binary, before publishing it. Both paths stay ASCII for Windows.
             result = _run_spirv_tool(["spirv-opt", "--target-env=vulkan1.2", "--skip-validation",
@@ -24173,6 +24257,12 @@ def main():
                     help="with --wave64-emulate: a mesh shader of more than 64 threads whose waves cannot pass each "
                          "other anything (no LDS, no store or atomic) runs its waves one after the other in 64 "
                          "invocations, one single-wave pass per wave, instead of side by side (docs/design.md)")
+    ap.add_argument("--compute-serial-waves", action="store_true",
+                    help="with --wave64-emulate: a compute shader of more than 64 threads with no LDS, s_barrier or "
+                         "atomic runs its waves one after the other in 64 invocations (metadata: compute_serial_waves)")
+    ap.add_argument("--mesh-native-wave32", action="store_true",
+                    help="with --wave64-emulate: partition-invariant mesh shaders skip wave64 emulation and run "
+                         "natively in 1 pass at full LocalSize on 32-wide subgroups (metadata: mesh_native_wave32)")
     ap.add_argument("--shader-clock", choices=("off", "khr"), default="off",
                     help="s_memtime / s_memrealtime: off = Unsupported (default), khr = OpReadClockKHR (needs "
                          "VK_KHR_shader_clock; feature shaderSubgroupClock / shaderDeviceClock in the metadata)")
@@ -24214,6 +24304,9 @@ def main():
                          "but compiles 1.7-2x slower on NVIDIA (SHADER-427, docs/design.md \"Control flow\")")
     ap.add_argument("--compact-spirv", action="store_true",
                     help="remove redundant local loads, repeated values and dead instructions with spirv-opt")
+    ap.add_argument("--spirv-opt", action="store_true",
+                    help="run spirv-opt (-O below 512 KiB, safe SSA pass set at >= 512 KiB) with automatic fallback "
+                         "to unoptimized SPIR-V if spirv-opt or spirv-val rejects the optimized module")
     ap.add_argument("--opt", action="store_true",
                     help="run basic-block SPIR-V peephole optimization (tools/spirv_opt.py: register store-to-load "
                          "forwarding, OpAccessChain CSE, dead-store elimination, OpSelect/CopyObject folding, DCE)")
@@ -24247,7 +24340,7 @@ def main():
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global INTEGER_DOT_FALLBACK
     global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, EXPLICIT_LOD_BIAS, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
-    global MESH_SERIAL_WAVES
+    global MESH_SERIAL_WAVES, COMPUTE_SERIAL_WAVES, MESH_NATIVE_WAVE32
     global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
     ADDRESS_GUARD = a.address_guard
@@ -24270,6 +24363,8 @@ def main():
     EXPLICIT_LOD_BIAS = a.explicit_lod_bias
     MESH_COMPUTE = a.mesh_compute
     MESH_SERIAL_WAVES = a.mesh_serial_waves
+    COMPUTE_SERIAL_WAVES = a.compute_serial_waves
+    MESH_NATIVE_WAVE32 = a.mesh_native_wave32
     F16_HALVES = a.f16_interp_fallback
     OPT_SPIRV = a.opt
     if a.merge:
@@ -24375,7 +24470,7 @@ def main():
                 f.write(asm)
         try:
             r = assemble_spirv(sa, sv, asm_text=asm, assembler=a.assembler, validate=not a.no_validate,
-                               compact=a.compact_spirv)
+                               compact=a.compact_spirv, spirv_opt=a.spirv_opt)
         except OSError as e:
             # A missing spirv-as/spirv-val fails every shader the same way; report it once as a setup
             # error (exit 2) instead of a FileNotFoundError traceback from the first one.
