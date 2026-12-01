@@ -77,8 +77,15 @@ impl ReplayRecorder {
                 let rtvs = arena.get(binding.rtvs);
                 // SAFETY: `cmd` is recording.
                 unsafe {
-                    self.rendering
-                        .set_render_targets(&ctx.device, cmd, resources, rtvs, binding.dsv);
+                    self.rendering.set_render_targets(
+                        &ctx.device,
+                        cmd,
+                        resources,
+                        layouts,
+                        &mut self.scratch,
+                        rtvs,
+                        binding.dsv,
+                    )?;
                 }
             }
             Command::SetRootData {
@@ -94,7 +101,7 @@ impl ReplayRecorder {
                 // Predication capture MUST run outside dynamic rendering AND outside any prior
                 // conditional rendering scope.
                 // SAFETY: `cmd` is recording.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 if va.is_null() {
                     self.active_predication = None;
                 } else {
@@ -141,7 +148,7 @@ impl ReplayRecorder {
             }
             Command::Dispatch { x, y, z } => {
                 // SAFETY: Suspend dynamic rendering before compute dispatch.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 // SAFETY: Outside dynamic rendering.
                 unsafe { self.ensure_predication_open(ctx, cmd) };
 
@@ -270,7 +277,7 @@ impl ReplayRecorder {
                 size_bytes,
             } => {
                 // SAFETY: Suspend dynamic rendering before transfer/compute copy.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 if self.active_predication.is_some() {
                     // SAFETY: Open conditional rendering around predicated compute copy.
                     unsafe {
@@ -309,7 +316,7 @@ impl ReplayRecorder {
                 size_bytes,
             } => {
                 // SAFETY: Suspend dynamic rendering before copy.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 if self.active_predication.is_some() {
                     // SAFETY: Open conditional rendering around predicated compute copy.
                     unsafe {
@@ -351,7 +358,7 @@ impl ReplayRecorder {
                     );
                 }
                 // SAFETY: Suspend dynamic rendering before texture copy.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 let emitted = unsafe {
                     record_copy_texture_region(
@@ -379,7 +386,7 @@ impl ReplayRecorder {
                     let len = dst_buf.size.min(src_buf.size);
                     // SAFETY: Suspend dynamic rendering while preserving conditional rendering.
                     unsafe {
-                        self.suspend_for_non_rendering(ctx, cmd, resources, false);
+                        self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)?;
                         self.ensure_predication_open(ctx, cmd);
                         ctx.predication.record_predicated_copy_bda(
                             cmd,
@@ -399,7 +406,7 @@ impl ReplayRecorder {
                         );
                     }
                     // SAFETY: Suspend dynamic rendering before copy.
-                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                     // SAFETY: Outside dynamic rendering.
                     unsafe {
                         record_copy_resource(
@@ -426,7 +433,7 @@ impl ReplayRecorder {
                     );
                 }
                 // SAFETY: Suspend dynamic rendering before `vkCmdResolveImage`.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 unsafe {
                     record_resolve_subresource(
@@ -444,7 +451,7 @@ impl ReplayRecorder {
             Command::DiscardResource(desc_ref) => {
                 let desc = *arena.get_one(desc_ref);
                 // SAFETY: Suspend dynamic rendering so discarded layout takes effect cleanly.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 record_discard_resource(resources, layouts, &desc);
                 stats.discards += 1;
             }
@@ -501,7 +508,7 @@ impl ReplayRecorder {
             Command::ClearUavUint(desc_ref) => {
                 let desc = *arena.get_one(desc_ref);
                 // SAFETY: Suspend dynamic rendering before compute UAV clear.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 // SAFETY: Open conditional rendering so predicated UAV clears skip on GPU.
                 unsafe {
                     self.ensure_predication_open(ctx, cmd);
@@ -518,7 +525,7 @@ impl ReplayRecorder {
             Command::ClearUavFloat(desc_ref) => {
                 let desc = *arena.get_one(desc_ref);
                 // SAFETY: Suspend dynamic rendering before compute UAV clear.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, false) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, false)? };
                 // SAFETY: Open conditional rendering so predicated UAV clears skip on GPU.
                 unsafe {
                     self.ensure_predication_open(ctx, cmd);
@@ -535,7 +542,7 @@ impl ReplayRecorder {
             // --- Synchronization & WriteValue ---
             Command::ResourceBarrier { barriers } => {
                 // SAFETY: Barriers must execute strictly outside dynamic rendering.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 unsafe {
                     emit_resource_barriers(
@@ -552,7 +559,7 @@ impl ReplayRecorder {
 
             Command::GlobalPipelineSync { flags } => {
                 // SAFETY: Global sync2 barrier must execute strictly outside dynamic rendering.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 let synced = unsafe { emit_global_pipeline_sync(&ctx.device, cmd, flags) };
                 if synced {
@@ -568,7 +575,7 @@ impl ReplayRecorder {
                 flags,
             } => {
                 // SAFETY: In-stream `WriteValue` runs strictly outside dynamic rendering.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 let (rec, clobbered_cmp) = unsafe {
                     ctx.write_value
@@ -617,7 +624,7 @@ impl ReplayRecorder {
             Command::ResolveQueryData(desc_ref) => {
                 let desc = *arena.get_one(desc_ref);
                 // SAFETY: Query resolution runs strictly outside dynamic rendering.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: Outside dynamic rendering.
                 let clobbered = unsafe {
                     ctx.clears_queries
@@ -633,7 +640,7 @@ impl ReplayRecorder {
                 let desc = *arena.get_one(desc_ref);
                 let inputs = arena.get(desc.inputs);
                 // SAFETY: XDXR compute builder runs strictly outside dynamic rendering.
-                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                 // SAFETY: `cmd` is recording outside dynamic rendering.
                 let seq = unsafe {
                     ctx.breadcrumbs.mark_begin(

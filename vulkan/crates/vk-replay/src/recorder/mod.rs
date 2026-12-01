@@ -400,7 +400,7 @@ impl ReplayRecorder {
                 }
                 // SAFETY: `cmd` is recording outside dynamic rendering.
                 if let Err(err) = unsafe {
-                    self.apply_restore_op(ctx, cmd, resources, &mut scratch_batch, op)
+                    self.apply_restore_op(ctx, cmd, resources, layouts, &mut scratch_batch, op)
                 } {
                     restore_err = Some(err);
                 }
@@ -446,9 +446,20 @@ impl ReplayRecorder {
             }
         }
 
-        // 3. Close any open dynamic rendering scope and conditional rendering scope cleanly.
+        // 3. Flush any pending deferred clears that had no subsequent draw, then close all scopes.
+        // SAFETY: `cmd` is still in recording state.
+        let flush_res = unsafe {
+            self.rendering.flush_pending_clears(
+                &ctx.device,
+                cmd,
+                resources,
+                layouts,
+                &mut self.scratch,
+            )
+        };
         // SAFETY: `cmd` is still in recording state.
         unsafe { self.close_all_scopes(ctx, cmd, resources) };
+        flush_res?;
 
         stats.indirect_args_synced = self.indirect_args_synced;
         stats.rendering = self.rendering.stats;
@@ -507,15 +518,26 @@ impl ReplayRecorder {
         ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         pause_predication: bool,
-    ) {
-        // SAFETY: Caller guarantees `cmd` is recording.
+    ) -> Result<(), ReplayError> {
+        // SAFETY: Caller guarantees `cmd` is recording. Any folded deferred clear is unpredicated
+        // and precedes any active render pass, so flush it before suspending rendering and ending
+        // conditional rendering (`VUID-vkCmdEndConditionalRenderingEXT-None-01987`).
         unsafe {
+            self.rendering.flush_pending_clears(
+                &ctx.device,
+                cmd,
+                resources,
+                layouts,
+                &mut self.scratch,
+            )?;
             self.rendering.suspend(&ctx.device, cmd, resources);
             if pause_predication && let Some(ref mut pred) = self.active_predication {
                 ctx.predication.end_scope(cmd, pred);
             }
         }
+        Ok(())
     }
 
     pub(super) unsafe fn ensure_predication_open(
@@ -534,6 +556,7 @@ impl ReplayRecorder {
         ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         scratch_batch: &mut ScratchBatch,
         op: RestoreOp<'_>,
     ) -> Result<(), ReplayError> {
@@ -556,8 +579,15 @@ impl ReplayRecorder {
             RestoreOp::SetRenderTargets { rtvs, dsv } => {
                 // SAFETY: `cmd` is recording outside dynamic rendering.
                 unsafe {
-                    self.rendering
-                        .set_render_targets(&ctx.device, cmd, resources, rtvs, dsv);
+                    self.rendering.set_render_targets(
+                        &ctx.device,
+                        cmd,
+                        resources,
+                        layouts,
+                        &mut self.scratch,
+                        rtvs,
+                        dsv,
+                    )?;
                 }
             }
             RestoreOp::SetViewports(vps) => self.state.set_viewports(vps),

@@ -590,6 +590,7 @@ impl TestGraphicsBundle {
                         | vk::DynamicState::PRIMITIVE_TOPOLOGY
                         | vk::DynamicState::BLEND_CONSTANTS
                         | vk::DynamicState::STENCIL_REFERENCE
+                        | vk::DynamicState::DEPTH_BOUNDS
                 )
             })
             .collect();

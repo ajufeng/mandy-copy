@@ -422,6 +422,24 @@ impl DeviceCapabilities {
             vertex_pipeline_stores_and_atomics: f10.vertex_pipeline_stores_and_atomics == vk::TRUE,
             image_cube_array: f10.image_cube_array == vk::TRUE,
             multi_draw_indirect: f10.multi_draw_indirect == vk::TRUE,
+            texture_compression_bc: f10.texture_compression_bc == vk::TRUE,
+            shader_sampled_image_array_dynamic_indexing: f10
+                .shader_sampled_image_array_dynamic_indexing
+                == vk::TRUE,
+            shader_storage_image_array_dynamic_indexing: f10
+                .shader_storage_image_array_dynamic_indexing
+                == vk::TRUE,
+            shader_storage_image_extended_formats: f10.shader_storage_image_extended_formats
+                == vk::TRUE,
+            shader_resource_min_lod: f10.shader_resource_min_lod == vk::TRUE,
+            depth_clamp: f10.depth_clamp == vk::TRUE,
+            depth_bias_clamp: f10.depth_bias_clamp == vk::TRUE,
+            fill_mode_non_solid: f10.fill_mode_non_solid == vk::TRUE,
+            multi_viewport: f10.multi_viewport == vk::TRUE,
+            logic_op: f10.logic_op == vk::TRUE,
+            occlusion_query_precise: f10.occlusion_query_precise == vk::TRUE,
+            pipeline_statistics_query: f10.pipeline_statistics_query == vk::TRUE,
+            draw_indirect_first_instance: f10.draw_indirect_first_instance == vk::TRUE,
             storage_buffer16_bit_access: feat11.storage_buffer16_bit_access == vk::TRUE,
             uniform_and_storage_buffer16_bit_access: feat11.uniform_and_storage_buffer16_bit_access
                 == vk::TRUE,
@@ -446,6 +464,8 @@ impl DeviceCapabilities {
             descriptor_variable_count: feat12.descriptor_binding_variable_descriptor_count
                 == vk::TRUE,
             runtime_descriptor_array: feat12.runtime_descriptor_array == vk::TRUE,
+            sampler_mirror_clamp_to_edge: feat12.sampler_mirror_clamp_to_edge == vk::TRUE,
+            sampler_filter_minmax: feat12.sampler_filter_minmax == vk::TRUE,
             scalar_block_layout: feat12.scalar_block_layout == vk::TRUE,
             separate_depth_stencil_layouts: feat12.separate_depth_stencil_layouts == vk::TRUE,
             subgroup_extended_types: feat12.shader_subgroup_extended_types == vk::TRUE,
@@ -457,6 +477,7 @@ impl DeviceCapabilities {
             dynamic_rendering: feat13.dynamic_rendering == vk::TRUE,
             synchronization2: feat13.synchronization2 == vk::TRUE,
             maintenance4: feat13.maintenance4 == vk::TRUE,
+            robust_image_access: feat13.robust_image_access == vk::TRUE,
             shader_demote_to_helper_invocation: feat13.shader_demote_to_helper_invocation
                 == vk::TRUE,
             shader_integer_dot_product: feat13.shader_integer_dot_product == vk::TRUE,

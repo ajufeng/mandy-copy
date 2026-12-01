@@ -85,6 +85,7 @@ pub struct ReplayStateCache {
     pub(super) emitted_cmp_pc_key: Option<PushConstantKey>,
     pub(super) emitted_viewports_dirty: bool,
     pub(super) emitted_scissors_dirty: bool,
+    pub(super) emitted_zero_viewport_mask: u32,
     pub(super) emitted_blend_dirty: bool,
     pub(super) emitted_stencil_dirty: bool,
     pub(super) emitted_depth_bounds_dirty: bool,
@@ -147,6 +148,7 @@ impl ReplayStateCache {
             emitted_cmp_pc_key: None,
             emitted_viewports_dirty: false,
             emitted_scissors_dirty: false,
+            emitted_zero_viewport_mask: 0,
             emitted_blend_dirty: false,
             emitted_stencil_dirty: false,
             emitted_depth_bounds_dirty: false,
@@ -194,7 +196,11 @@ impl ReplayStateCache {
         self.emitted_gfx_pc_key = None;
         self.emitted_cmp_pc_key = None;
         self.emitted_viewports_dirty = self.viewport_count > 0;
-        self.emitted_scissors_dirty = self.scissor_count > 0;
+        self.emitted_zero_viewport_mask = 0;
+        let has_zero_vp = self.viewports[..self.viewport_count]
+            .iter()
+            .any(|&vp| is_zero_viewport(vp));
+        self.emitted_scissors_dirty = self.scissor_count > 0 || has_zero_vp;
         self.emitted_blend_dirty = self.blend_factor.is_some();
         self.emitted_stencil_dirty = self.stencil_ref.is_some();
         self.emitted_depth_bounds_dirty = self.depth_bounds.is_some();
@@ -538,6 +544,57 @@ impl ReplayStateCache {
     }
 }
 
+/// Returns `true` if `vp` has zero/negative/non-finite dimensions or origin (invalid in Vulkan
+/// `VUID-VkViewport-width-01770`; D3D12 discards all primitives for such viewports).
+#[inline]
+pub(super) fn is_zero_viewport(vp: Viewport) -> bool {
+    !vp.x.is_finite()
+        || !vp.y.is_finite()
+        || !vp.width.is_finite()
+        || !vp.height.is_finite()
+        || !(vp.y + vp.height).is_finite()
+        || vp.width <= 0.0
+        || vp.height <= 0.0
+}
+
+/// Clamps a depth value to `[0.0, 1.0]` when `VK_EXT_depth_range_unrestricted` is not enabled.
+#[inline]
+pub(super) fn clamp_depth(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+/// Translates a D3D12 Y-up clip-space [`Viewport`] to a Vulkan 1.1+ negative-height `vk::Viewport`
+/// (matching `vkd3d-proton`), clamping depth to `[0.0, 1.0]` and replacing degenerate/zero-sized
+/// viewports with a VUID-valid `1x1` placeholder (paired with an empty scissor during flush).
+#[inline]
+pub fn to_vk_viewport(vp: Viewport) -> vk::Viewport {
+    let min_depth = clamp_depth(vp.min_depth, 0.0);
+    let max_depth = clamp_depth(vp.max_depth, 1.0);
+    if is_zero_viewport(vp) {
+        vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth,
+            max_depth,
+        }
+    } else {
+        vk::Viewport {
+            x: vp.x,
+            y: vp.y + vp.height,
+            width: vp.width,
+            height: -vp.height,
+            min_depth,
+            max_depth,
+        }
+    }
+}
+
 /// Maps a D3D12-X [`PrimitiveTopology`] to the Vulkan `vk::PrimitiveTopology` used for native
 /// rasterization (Xbox-only `QuadList` and `RectList` expand to `TRIANGLE_LIST`).
 #[inline]
@@ -644,5 +701,71 @@ mod tests {
         cache.set_sample_positions(Some(sp));
         assert_eq!(cache.stats.sample_positions_elided, 1);
         assert!(!cache.take_sample_positions_dirty());
+    }
+
+    #[test]
+    fn to_vk_viewport_flips_y_clamps_depth_and_handles_zero_size() {
+        let flipped = to_vk_viewport(Viewport {
+            x: 10.0,
+            y: 20.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: -0.25,
+            max_depth: 1.5,
+        });
+        assert_eq!(flipped.x, 10.0);
+        assert_eq!(flipped.y, 740.0);
+        assert_eq!(flipped.width, 1280.0);
+        assert_eq!(flipped.height, -720.0);
+        assert_eq!(flipped.min_depth, 0.0);
+        assert_eq!(flipped.max_depth, 1.0);
+
+        // Reversed-Z (`min_depth > max_depth`) must be preserved within `[0.0, 1.0]`.
+        let rev_z = to_vk_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+            min_depth: 1.0,
+            max_depth: 0.0,
+        });
+        assert_eq!(rev_z.min_depth, 1.0);
+        assert_eq!(rev_z.max_depth, 0.0);
+
+        // Zero-sized / negative viewports become a VUID-valid 1x1 placeholder.
+        for bad in [
+            Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: -4.0,
+                height: 8.0,
+                min_depth: f32::NAN,
+                max_depth: f32::INFINITY,
+            },
+            Viewport {
+                x: 0.0,
+                y: f32::MAX,
+                width: 8.0,
+                height: f32::MAX,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+        ] {
+            let v = to_vk_viewport(bad);
+            assert_eq!(v.x, 0.0);
+            assert_eq!(v.y, 0.0);
+            assert_eq!(v.width, 1.0);
+            assert_eq!(v.height, 1.0);
+            assert_eq!(v.min_depth, 0.0);
+            assert_eq!(v.max_depth, 1.0);
+        }
     }
 }

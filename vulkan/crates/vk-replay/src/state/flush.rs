@@ -5,14 +5,17 @@ use vk_backend::{
     FULL_PC_USER_PIXEL_MASK_OFFSET, PipelineLayoutTier, PUSH_CONSTANT_BYTES_FULL,
     PUSH_CONSTANT_BYTES_TAIL_UBO, VulkanDevice,
 };
-use vk_cmd_ir::IndexFormat;
+use vk_cmd_ir::{IndexFormat, MAX_SCISSORS};
 
 use crate::error::ReplayError;
 use crate::gpu_alloc::{TailUboData, TailUboRing};
 use crate::resources::{ReplayPipelineEntry, ReplayResourceTable};
 use crate::scratch::EmitScratch;
 
-use super::{ReplayStateCache, USER_ROOT_DWORDS, map_primitive_topology};
+use super::{
+    ReplayStateCache, USER_ROOT_DWORDS, clamp_depth, is_zero_viewport, map_primitive_topology,
+    to_vk_viewport,
+};
 
 impl ReplayStateCache {
     /// Flushes all dirty graphics pipeline, descriptor-set, push-constant/tail-UBO, and dynamic
@@ -95,43 +98,64 @@ impl ReplayStateCache {
             )?;
         }
 
-        // 4. Dynamic viewports.
+        // 4. Dynamic viewports (D3D12 clip-space Y-up -> Vulkan 1.1+ negative-height Y-flip,
+        //    plus 1x1 placeholder + empty scissor for zero-sized viewports per VUID-01770).
+        let mut cur_zero_vp_mask = 0u32;
+        for (i, &vp) in self.viewports[..self.viewport_count].iter().enumerate() {
+            if is_zero_viewport(vp) {
+                cur_zero_vp_mask |= 1u32 << i;
+            }
+        }
         if self.emitted_viewports_dirty && self.viewport_count > 0 {
             scratch.viewports.clear();
-            for vp in &self.viewports[..self.viewport_count] {
-                scratch.viewports.push(vk::Viewport {
-                    x: vp.x,
-                    y: vp.y,
-                    width: vp.width,
-                    height: vp.height,
-                    min_depth: vp.min_depth,
-                    max_depth: vp.max_depth,
-                });
+            for &vp in &self.viewports[..self.viewport_count] {
+                scratch.viewports.push(to_vk_viewport(vp));
             }
-            // SAFETY: `scratch.viewports` is non-empty and within device limits.
+            // SAFETY: `scratch.viewports` is non-empty, every viewport has positive `width`
+            // (`VUID-VkViewport-width-01770`), and depth is clamped to `[0.0, 1.0]`.
             unsafe { raw.cmd_set_viewport(cmd, 0, &scratch.viewports) };
             self.emitted_viewports_dirty = false;
             self.stats.viewport_sets += 1;
+            if cur_zero_vp_mask != self.emitted_zero_viewport_mask {
+                self.emitted_scissors_dirty = true;
+            }
         }
 
-        // 5. Dynamic scissors.
-        if self.emitted_scissors_dirty && self.scissor_count > 0 {
+        // 5. Dynamic scissors (empty scissor for any slot whose viewport is zero-sized).
+        if self.emitted_scissors_dirty && (self.scissor_count > 0 || cur_zero_vp_mask != 0) {
             scratch.scissors.clear();
-            for sc in &self.scissors[..self.scissor_count] {
-                let x = sc.left.max(0);
-                let y = sc.top.max(0);
-                let w = sc.right.saturating_sub(x).max(0) as u32;
-                let h = sc.bottom.saturating_sub(y).max(0) as u32;
-                scratch.scissors.push(vk::Rect2D {
-                    offset: vk::Offset2D { x, y },
-                    extent: vk::Extent2D {
-                        width: w,
-                        height: h,
-                    },
-                });
+            let count = if cur_zero_vp_mask != 0 {
+                self.scissor_count.max(self.viewport_count.min(MAX_SCISSORS))
+            } else {
+                self.scissor_count
+            };
+            for i in 0..count {
+                if (cur_zero_vp_mask & (1u32 << i)) != 0 || i >= self.scissor_count {
+                    scratch.scissors.push(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: 0,
+                            height: 0,
+                        },
+                    });
+                } else {
+                    let sc = self.scissors[i];
+                    let x = sc.left.max(0);
+                    let y = sc.top.max(0);
+                    let w = sc.right.saturating_sub(x).max(0) as u32;
+                    let h = sc.bottom.saturating_sub(y).max(0) as u32;
+                    scratch.scissors.push(vk::Rect2D {
+                        offset: vk::Offset2D { x, y },
+                        extent: vk::Extent2D {
+                            width: w,
+                            height: h,
+                        },
+                    });
+                }
             }
             // SAFETY: `scratch.scissors` contains valid non-negative offsets and extents.
             unsafe { raw.cmd_set_scissor(cmd, 0, &scratch.scissors) };
+            self.emitted_zero_viewport_mask = cur_zero_vp_mask;
             self.emitted_scissors_dirty = false;
             self.stats.scissor_sets += 1;
         }
@@ -157,8 +181,11 @@ impl ReplayStateCache {
             && caps.depth_bounds
             && let Some((min, max)) = self.depth_bounds
         {
-            // SAFETY: `caps.depth_bounds` is enabled on this device.
-            unsafe { raw.cmd_set_depth_bounds(cmd, min, max) };
+            let clamped_min = clamp_depth(min, 0.0);
+            let clamped_max = clamp_depth(max, 1.0);
+            // SAFETY: `caps.depth_bounds` is enabled on this device and bounds are clamped to
+            // `[0.0, 1.0]` (`VUID-vkCmdSetDepthBounds-minDepthBounds-00600`/`00601`).
+            unsafe { raw.cmd_set_depth_bounds(cmd, clamped_min, clamped_max) };
             self.emitted_depth_bounds_dirty = false;
         }
 

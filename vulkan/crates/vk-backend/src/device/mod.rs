@@ -320,7 +320,24 @@ impl VulkanDevice {
             .fragment_stores_and_atomics(caps.fragment_stores_and_atomics)
             .vertex_pipeline_stores_and_atomics(caps.vertex_pipeline_stores_and_atomics)
             .image_cube_array(caps.image_cube_array)
-            .multi_draw_indirect(caps.multi_draw_indirect);
+            .multi_draw_indirect(caps.multi_draw_indirect)
+            .texture_compression_bc(caps.texture_compression_bc)
+            .shader_sampled_image_array_dynamic_indexing(
+                caps.shader_sampled_image_array_dynamic_indexing,
+            )
+            .shader_storage_image_array_dynamic_indexing(
+                caps.shader_storage_image_array_dynamic_indexing,
+            )
+            .shader_storage_image_extended_formats(caps.shader_storage_image_extended_formats)
+            .shader_resource_min_lod(caps.shader_resource_min_lod)
+            .depth_clamp(caps.depth_clamp)
+            .depth_bias_clamp(caps.depth_bias_clamp)
+            .fill_mode_non_solid(caps.fill_mode_non_solid)
+            .multi_viewport(caps.multi_viewport)
+            .logic_op(caps.logic_op)
+            .occlusion_query_precise(caps.occlusion_query_precise)
+            .pipeline_statistics_query(caps.pipeline_statistics_query)
+            .draw_indirect_first_instance(caps.draw_indirect_first_instance);
 
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
             .storage_buffer16_bit_access(caps.storage_buffer16_bit_access)
@@ -348,6 +365,8 @@ impl VulkanDevice {
             .descriptor_binding_storage_buffer_update_after_bind(caps.descriptor_update_after_bind)
             .descriptor_binding_partially_bound(caps.descriptor_partially_bound)
             .descriptor_binding_variable_descriptor_count(caps.descriptor_variable_count)
+            .sampler_mirror_clamp_to_edge(caps.sampler_mirror_clamp_to_edge)
+            .sampler_filter_minmax(caps.sampler_filter_minmax)
             .scalar_block_layout(caps.scalar_block_layout)
             .separate_depth_stencil_layouts(caps.separate_depth_stencil_layouts)
             .shader_subgroup_extended_types(caps.subgroup_extended_types)
@@ -360,6 +379,7 @@ impl VulkanDevice {
             .dynamic_rendering(caps.dynamic_rendering)
             .synchronization2(caps.synchronization2)
             .maintenance4(caps.maintenance4)
+            .robust_image_access(caps.robust_image_access)
             .shader_demote_to_helper_invocation(caps.shader_demote_to_helper_invocation)
             .shader_integer_dot_product(caps.shader_integer_dot_product)
             .pipeline_creation_cache_control(caps.pipeline_creation_cache_control)

@@ -123,3 +123,200 @@ fn summarize_memory_heaps_detects_rebar_and_apu() {
     assert_eq!(apu_rebar, 16 * 1024 * 1024 * 1024);
     assert!(apu_unified);
 }
+
+#[test]
+fn feature_extension_mask_includes_all_pass2a_core_features() {
+    use super::{DescriptorLimits, DeviceCapabilities, DeviceIdentity, DeviceTier};
+    use crate::device::compute_cache_identity_hash;
+    use crate::quirks::DriverQuirks;
+
+    let base = DeviceCapabilities {
+        identity: DeviceIdentity {
+            device_name: "unit".into(),
+            api_version: vk::API_VERSION_1_3,
+            driver_version: 1,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: vk::PhysicalDeviceType::OTHER,
+            pipeline_cache_uuid: [0; 16],
+            driver_id: vk::DriverId::default(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+        },
+        chain_plan: PNextChainPlan::default(),
+        tier: DeviceTier::HeadlessBringUp,
+        sparse_binding: true,
+        sparse_residency_buffer: true,
+        sparse_residency_aliased: false,
+        residency_non_resident_strict: false,
+        geometry_shader: false,
+        shader_int64: false,
+        shader_int16: false,
+        shader_float64: false,
+        shader_storage_image_read_without_format: false,
+        shader_storage_image_write_without_format: false,
+        shader_clip_distance: false,
+        shader_cull_distance: false,
+        sample_rate_shading: false,
+        shader_image_gather_extended: false,
+        dual_src_blend: false,
+        sampler_anisotropy: false,
+        depth_bounds: false,
+        independent_blend: false,
+        fragment_stores_and_atomics: false,
+        vertex_pipeline_stores_and_atomics: false,
+        image_cube_array: false,
+        multi_draw_indirect: false,
+        texture_compression_bc: false,
+        shader_sampled_image_array_dynamic_indexing: false,
+        shader_storage_image_array_dynamic_indexing: false,
+        shader_storage_image_extended_formats: false,
+        shader_resource_min_lod: false,
+        depth_clamp: false,
+        depth_bias_clamp: false,
+        fill_mode_non_solid: false,
+        multi_viewport: false,
+        logic_op: false,
+        occlusion_query_precise: false,
+        pipeline_statistics_query: false,
+        draw_indirect_first_instance: false,
+        storage_buffer16_bit_access: false,
+        uniform_and_storage_buffer16_bit_access: false,
+        shader_draw_parameters: false,
+        shader_float16: false,
+        shader_int8: false,
+        storage_buffer8_bit_access: false,
+        uniform_and_storage_buffer8_bit_access: false,
+        shader_buffer_int64_atomics: false,
+        shader_shared_int64_atomics: false,
+        shader_output_layer: false,
+        shader_output_viewport_index: false,
+        timeline_semaphore: true,
+        max_timeline_semaphore_value_difference: 1 << 20,
+        buffer_device_address: true,
+        buffer_device_address_capture_replay: false,
+        descriptor_indexing: true,
+        descriptor_update_after_bind: false,
+        descriptor_partially_bound: false,
+        descriptor_variable_count: false,
+        runtime_descriptor_array: false,
+        sampler_mirror_clamp_to_edge: false,
+        sampler_filter_minmax: false,
+        scalar_block_layout: true,
+        separate_depth_stencil_layouts: true,
+        subgroup_extended_types: false,
+        vulkan_memory_model: false,
+        vulkan_memory_model_device_scope: false,
+        host_query_reset: false,
+        draw_indirect_count: false,
+        denorm_flush_to_zero_f32: false,
+        dynamic_rendering: true,
+        synchronization2: true,
+        maintenance4: false,
+        robust_image_access: false,
+        shader_demote_to_helper_invocation: true,
+        shader_integer_dot_product: false,
+        pipeline_creation_cache_control: false,
+        subgroup_size_control: false,
+        compute_full_subgroups: false,
+        subgroup_size: 32,
+        min_subgroup_size: 32,
+        max_subgroup_size: 32,
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        supported_subgroup_stages: vk::ShaderStageFlags::empty(),
+        supported_subgroup_ops: vk::SubgroupFeatureFlags::empty(),
+        mesh_shader: false,
+        task_shader: false,
+        image_view_min_lod: false,
+        shader_image_atomic_int64: false,
+        barycentric: false,
+        device_fault: false,
+        memory_budget: false,
+        ext_external_memory_host: false,
+        min_imported_host_pointer_alignment: 4096,
+        null_descriptor: false,
+        conditional_rendering: false,
+        dynamic_rendering_unused_attachments: false,
+        graphics_pipeline_library: false,
+        graphics_pipeline_library_fast_linking: false,
+        vertex_input_dynamic_state: false,
+        shader_object: false,
+        pipeline_binary: false,
+        memory_priority: false,
+        pageable_device_local_memory: false,
+        extended_dynamic_state: true,
+        extended_dynamic_state2: true,
+        extended_dynamic_state3: false,
+        eds3_polygon_mode: false,
+        eds3_color_write_mask: false,
+        eds3_sample_mask: false,
+        eds3_color_blend_enable: false,
+        eds3_color_blend_equation: false,
+        eds3_depth_clamp_enable: false,
+        eds3_depth_clip_enable: false,
+        host_image_copy: false,
+        host_image_copy_via_vulkan14: false,
+        maintenance7: false,
+        separate_depth_stencil_attachment_access: false,
+        swapchain: false,
+        d16_unorm_s8_uint_supported: false,
+        ms_fallback_samples: [vk::SampleCountFlags::TYPE_1; 3],
+        max_push_constants_size: 160,
+        min_uniform_buffer_offset_alignment: 64,
+        timestamp_period: 1.0,
+        max_buffer_size: 1 << 30,
+        sparse_address_space_size: 1 << 32,
+        descriptor_limits: DescriptorLimits::default(),
+        memory_types: Vec::new(),
+        memory_heaps: Vec::new(),
+        rebar_heap_bytes: 0,
+        is_unified_memory: false,
+        total_device_local_bytes: 0,
+    };
+
+    let base_mask = base.feature_extension_mask();
+    let base_hash = compute_cache_identity_hash(&base, DriverQuirks::default(), &[]);
+    type CapToggle = (&'static str, fn(&mut DeviceCapabilities));
+    let toggles: [CapToggle; 16] = [
+        ("texture_compression_bc", |c| c.texture_compression_bc = true),
+        ("shader_sampled_image_array_dynamic_indexing", |c| {
+            c.shader_sampled_image_array_dynamic_indexing = true
+        }),
+        ("shader_storage_image_array_dynamic_indexing", |c| {
+            c.shader_storage_image_array_dynamic_indexing = true
+        }),
+        ("shader_storage_image_extended_formats", |c| {
+            c.shader_storage_image_extended_formats = true
+        }),
+        ("shader_resource_min_lod", |c| c.shader_resource_min_lod = true),
+        ("depth_clamp", |c| c.depth_clamp = true),
+        ("depth_bias_clamp", |c| c.depth_bias_clamp = true),
+        ("fill_mode_non_solid", |c| c.fill_mode_non_solid = true),
+        ("multi_viewport", |c| c.multi_viewport = true),
+        ("logic_op", |c| c.logic_op = true),
+        ("occlusion_query_precise", |c| c.occlusion_query_precise = true),
+        ("pipeline_statistics_query", |c| c.pipeline_statistics_query = true),
+        ("draw_indirect_first_instance", |c| {
+            c.draw_indirect_first_instance = true
+        }),
+        ("sampler_mirror_clamp_to_edge", |c| {
+            c.sampler_mirror_clamp_to_edge = true
+        }),
+        ("sampler_filter_minmax", |c| c.sampler_filter_minmax = true),
+        ("robust_image_access", |c| c.robust_image_access = true),
+    ];
+
+    let mut seen_bits = BTreeSet::new();
+    for (name, toggle) in toggles {
+        let mut c = base.clone();
+        toggle(&mut c);
+        let diff = c.feature_extension_mask() ^ base_mask;
+        assert_eq!(diff.count_ones(), 1, "{name} must toggle exactly 1 unique mask bit");
+        assert!(seen_bits.insert(diff), "{name} collided with another mask bit");
+        assert_ne!(
+            compute_cache_identity_hash(&c, DriverQuirks::default(), &[]),
+            base_hash,
+            "{name} must affect compute_cache_identity_hash"
+        );
+    }
+}

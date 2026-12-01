@@ -441,12 +441,18 @@ impl BridgeDescriptorManager {
             return None;
         }
 
-        // `vk-backend` does not enable `samplerMirrorClampToEdge`, so map D3D12 `MIRROR_ONCE` (5)
-        // safely to `CLAMP_TO_EDGE` (prevents `VUID-VkSamplerCreateInfo-addressModeU-01079`).
+        // Use native `MIRROR_CLAMP_TO_EDGE` for D3D12 `MIRROR_ONCE` (5) when enabled on the
+        // device; fall back safely to `CLAMP_TO_EDGE` otherwise (`VUID-VkSamplerCreateInfo-addressModeU-01079`).
+        let mirror_once = if self.device.caps().sampler_mirror_clamp_to_edge {
+            vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
+        } else {
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        };
         let map_addr = |mode: u32| match mode {
             2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
-            3 | 5 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            5 => mirror_once,
             _ => vk::SamplerAddressMode::REPEAT,
         };
         let map_cmp = |func: u32| match func {

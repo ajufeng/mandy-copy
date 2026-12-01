@@ -48,7 +48,7 @@ impl ReplayRecorder {
                 // dynamic rendering and outside conditional rendering!
                 let quad_expanded = if is_quad {
                     // SAFETY: `cmd` is recording.
-                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                     // SAFETY: Outside dynamic rendering and conditional rendering.
                     let exp = unsafe {
                         ctx.quad_expander.expand_non_indexed(
@@ -67,7 +67,7 @@ impl ReplayRecorder {
                 let rect_expanded = if is_rect && !has_rect_gs {
                     if let Some(vb0) = self.state.vertex_buffer(0) {
                         // SAFETY: `cmd` is recording.
-                        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                         // SAFETY: Outside dynamic rendering and conditional rendering.
                         let exp = unsafe {
                             ctx.rect_expander.expand(
@@ -102,6 +102,7 @@ impl ReplayRecorder {
                         ctx,
                         cmd,
                         resources,
+                        layouts,
                         scratch_batch,
                         rect_expanded.as_ref(),
                     )?;
@@ -278,7 +279,7 @@ impl ReplayRecorder {
                         ReplayError::InvalidArgument("QUADLIST DrawIndexed without index buffer".into())
                     })?;
                     // SAFETY: `cmd` is recording.
-                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+                    unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
                     // SAFETY: Outside dynamic rendering and conditional rendering.
                     let exp = unsafe {
                         ctx.quad_expander.expand_indexed(
@@ -310,7 +311,7 @@ impl ReplayRecorder {
 
                 // SAFETY: Suspends dynamic rendering if needed before `vkCmdUpdateBuffer`.
                 unsafe {
-                    self.prepare_inline_vb_table(ctx, cmd, resources, scratch_batch, None)?;
+                    self.prepare_inline_vb_table(ctx, cmd, resources, layouts, scratch_batch, None)?;
                 }
 
                 if !self.rendering.is_active() {
@@ -435,7 +436,7 @@ impl ReplayRecorder {
         // 1. Suspend dynamic rendering AND conditional rendering before running `indirect_clamp.comp`
         //    (clamping MUST execute strictly outside dynamic rendering and unconditionally!).
         // SAFETY: `cmd` is recording.
-        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+        unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
 
         // 2. Run GPU argument clamp pre-pass (or resolve raw buffers if `LEONIDA_VK_INDIRECT_CLAMP=0`).
         // SAFETY: Strictly outside dynamic rendering and conditional rendering.
@@ -494,7 +495,7 @@ impl ReplayRecorder {
             ) {
                 // SAFETY: Dynamic rendering is already suspended for indirect pre-passes.
                 unsafe {
-                    self.prepare_inline_vb_table(ctx, cmd, resources, scratch_batch, None)?;
+                    self.prepare_inline_vb_table(ctx, cmd, resources, layouts, scratch_batch, None)?;
                 }
             }
             self.rendering
@@ -557,6 +558,7 @@ impl ReplayRecorder {
         ctx: &ReplayPipelines,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
         scratch_batch: &mut ScratchBatch,
         rect_expanded: Option<&ExpandedRectVertices>,
     ) -> Result<(), ReplayError> {
@@ -615,7 +617,7 @@ impl ReplayRecorder {
         let slice = scratch_batch.alloc(table.len() as u64, 16)?;
         if self.rendering.is_active() {
             // SAFETY: `cmd` is recording; `vkCmdUpdateBuffer` must run outside dynamic rendering.
-            unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, true) };
+            unsafe { self.suspend_for_non_rendering(ctx, cmd, resources, layouts, true)? };
         }
         let raw = ctx.device.raw();
         let barrier = [vk::MemoryBarrier2::default()

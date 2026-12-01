@@ -201,25 +201,63 @@ impl RenderingScope {
         self.suspended_queries.retain(|q| *q != query);
     }
 
-    /// Updates bound render targets. If targets actually changed while a scope is active, suspends
-    /// the current scope cleanly first.
+    /// Returns `true` if any folded color or depth/stencil clear is still waiting to execute.
+    #[inline]
+    pub fn has_pending_clears(&self) -> bool {
+        self.pending_ds_clear.is_some()
+            || self.pending_color_clears.iter().any(Option::is_some)
+    }
+
+    /// Flushes any pending deferred whole-target clears via a minimal dynamic rendering
+    /// begin/end pass (`LOAD_OP_CLEAR` -> `STORE_OP_STORE`) so folded clears are never silently
+    /// dropped on `OMSetRenderTargets` changes, non-rendering commands, or segment end.
+    ///
+    /// # Safety
+    /// `cmd` must be recording outside any render pass (or already inside this scope).
+    pub unsafe fn flush_pending_clears(
+        &mut self,
+        device: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
+        scratch: &mut EmitScratch,
+    ) -> Result<(), ReplayError> {
+        if !self.has_pending_clears() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `cmd` is recording; opening executes folded `LOAD_OP_CLEAR`
+        // operations and immediately suspending leaves the targets in attachment layout with
+        // `has_opened_current_targets = true` so subsequent draws resume with `LOAD_OP_LOAD`.
+        unsafe {
+            self.ensure_active(device, cmd, resources, layouts, scratch)?;
+            self.suspend(device, cmd, resources);
+        }
+        Ok(())
+    }
+
+    /// Updates bound render targets. Flushes any pending deferred clears and suspends any active
+    /// scope cleanly first so no folded clear is ever dropped.
     ///
     /// # Safety
     /// `cmd` must be recording.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn set_render_targets(
         &mut self,
         device: &VulkanDevice,
         cmd: vk::CommandBuffer,
         resources: &ReplayResourceTable,
+        layouts: &mut LayoutAccess<'_>,
+        scratch: &mut EmitScratch,
         rtvs: &[RenderTargetView],
         dsv: Option<DepthStencilView>,
-    ) {
+    ) -> Result<(), ReplayError> {
         let count = rtvs.len().min(MAX_RENDER_TARGETS);
         if self.rtvs.as_slice() == &rtvs[..count] && self.dsv == dsv {
-            return;
+            return Ok(());
         }
         // SAFETY: Caller guarantees `cmd` is recording.
         unsafe {
+            self.flush_pending_clears(device, cmd, resources, layouts, scratch)?;
             self.suspend(device, cmd, resources);
         }
         self.rtvs.clear();
@@ -228,6 +266,7 @@ impl RenderingScope {
         self.pending_color_clears = [None; MAX_RENDER_TARGETS];
         self.pending_ds_clear = None;
         self.has_opened_current_targets = false;
+        Ok(())
     }
 
     /// Attempts to fold a whole-target color clear into the upcoming first `vkCmdBeginRendering`
@@ -253,7 +292,11 @@ impl RenderingScope {
         depth: f32,
         stencil: u8,
     ) -> bool {
-        if self.active || self.has_opened_current_targets {
+        if self.active
+            || self.has_opened_current_targets
+            || (clear_depth && dsv.flags.read_only_depth)
+            || (clear_stencil && dsv.flags.read_only_stencil)
+        {
             return false;
         }
         if self.dsv == Some(dsv) {
@@ -378,26 +421,7 @@ impl RenderingScope {
                 .level_count(1)
                 .base_array_layer(view.base_array_layer)
                 .layer_count(view.layer_count.max(1));
-            if old_layout != target_layout {
-                let effective_old = if discarding {
-                    vk::ImageLayout::UNDEFINED
-                } else {
-                    old_layout
-                };
-                scratch.image_barriers.push(
-                    vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                        .dst_access_mask(
-                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        )
-                        .old_layout(effective_old)
-                        .new_layout(target_layout)
-                        .image(view.image)
-                        .subresource_range(subrange),
-                );
+            let (src_stage, src_access, effective_old) = if old_layout != target_layout {
                 layouts.set_range(
                     view.resource,
                     view.mip_level,
@@ -407,23 +431,31 @@ impl RenderingScope {
                     view.aspects,
                     target_layout,
                 );
-            } else if is_resume {
-                // Explicit STORE -> LOAD synchronization across suspend/resume boundaries.
-                scratch.image_barriers.push(
-                    vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                        .dst_access_mask(
-                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                        )
-                        .old_layout(target_layout)
-                        .new_layout(target_layout)
-                        .image(view.image)
-                        .subresource_range(subrange),
-                );
-            }
+                let eff = if discarding { vk::ImageLayout::UNDEFINED } else { old_layout };
+                (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE, eff)
+            } else if target_layout == vk::ImageLayout::GENERAL {
+                (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE, target_layout)
+            } else {
+                (
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    target_layout,
+                )
+            };
+            scratch.image_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .old_layout(effective_old)
+                    .new_layout(target_layout)
+                    .image(view.image)
+                    .subresource_range(subrange),
+            );
         }
 
         let mut depth_target_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -456,7 +488,7 @@ impl RenderingScope {
                         dsv.flags.read_only_stencil,
                     ),
                 ] {
-                    push_dsv_plane_barrier(layouts, scratch, view, aspect, target, ro, is_resume);
+                    push_dsv_plane_barrier(layouts, scratch, view, aspect, target, ro);
                 }
             } else {
                 let ro = dsv.flags.read_only_depth && dsv.flags.read_only_stencil;
@@ -474,7 +506,6 @@ impl RenderingScope {
                     view.aspects,
                     combined_layout,
                     ro,
-                    is_resume,
                 );
             }
         }
@@ -666,7 +697,7 @@ impl RenderingScope {
     }
 }
 
-/// Pushes a layout-transition or resume (`STORE -> LOAD`) barrier for one depth/stencil plane.
+/// Pushes a layout-transition or same-layout (`STORE -> LOAD/CLEAR`) barrier for one DSV plane.
 fn push_dsv_plane_barrier(
     layouts: &mut LayoutAccess<'_>,
     scratch: &mut EmitScratch,
@@ -674,7 +705,6 @@ fn push_dsv_plane_barrier(
     aspect: vk::ImageAspectFlags,
     target_layout: vk::ImageLayout,
     read_only: bool,
-    is_resume: bool,
 ) {
     let old_layout = layouts.get(view.resource, view.mip_level, view.base_array_layer, aspect);
     let subrange = vk::ImageSubresourceRange::default()
@@ -689,21 +719,9 @@ fn push_dsv_plane_barrier(
         vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
             | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
     };
-    if old_layout != target_layout {
-        scratch.image_barriers.push(
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                )
-                .dst_access_mask(dst_access)
-                .old_layout(old_layout)
-                .new_layout(target_layout)
-                .image(view.image)
-                .subresource_range(subrange),
-        );
+    let ds_stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+    let (src_stage, src_access) = if old_layout != target_layout {
         layouts.set_range(
             view.resource,
             view.mip_level,
@@ -713,22 +731,23 @@ fn push_dsv_plane_barrier(
             aspect,
             target_layout,
         );
-    } else if is_resume && !read_only {
-        scratch.image_barriers.push(
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
-                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                )
-                .dst_access_mask(dst_access)
-                .old_layout(target_layout)
-                .new_layout(target_layout)
-                .image(view.image)
-                .subresource_range(subrange),
-        );
-    }
+        (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE)
+    } else if !read_only {
+        (ds_stages, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+    } else {
+        return;
+    };
+    scratch.image_barriers.push(
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(ds_stages)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(target_layout)
+            .image(view.image)
+            .subresource_range(subrange),
+    );
 }
 
 #[cfg(test)]

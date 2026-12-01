@@ -150,7 +150,10 @@ impl ClearQueryEngine {
         // dynamic rendering scope + `vkCmdClearAttachments` (respects predication!).
         if !rects.is_empty() || predication_active {
             // SAFETY: Caller guarantees `cmd` is recording.
-            unsafe { rendering.suspend(&self.device, cmd, resources) };
+            unsafe {
+                rendering.flush_pending_clears(&self.device, cmd, resources, layouts, scratch)?;
+                rendering.suspend(&self.device, cmd, resources);
+            }
             let view = resources
                 .view(
                     desc.rtv.resource,
@@ -222,7 +225,10 @@ impl ClearQueryEngine {
 
         // Path 4: Whole-target unpredicated clear outside dynamic rendering (`vkCmdClearColorImage`).
         // SAFETY: Caller guarantees `cmd` is recording.
-        unsafe { rendering.suspend(&self.device, cmd, resources) };
+        unsafe {
+            rendering.flush_pending_clears(&self.device, cmd, resources, layouts, scratch)?;
+            rendering.suspend(&self.device, cmd, resources);
+        }
         let img = resources
             .image(desc.rtv.resource)
             .ok_or(ReplayError::MissingResource(desc.rtv.resource))?;
@@ -350,7 +356,10 @@ impl ClearQueryEngine {
         // dynamic rendering scope + `vkCmdClearAttachments` (honors sub-rects AND predication!).
         if !rects.is_empty() || predication_active {
             // SAFETY: Caller guarantees `cmd` is recording.
-            unsafe { rendering.suspend(&self.device, cmd, resources) };
+            unsafe {
+                rendering.flush_pending_clears(&self.device, cmd, resources, layouts, scratch)?;
+                rendering.suspend(&self.device, cmd, resources);
+            }
             let view = resources
                 .view(
                     desc.dsv.resource,
@@ -429,7 +438,10 @@ impl ClearQueryEngine {
 
         // Path 4: Whole-target unpredicated clear outside dynamic rendering (`vkCmdClearDepthStencilImage`).
         // SAFETY: Caller guarantees `cmd` is recording.
-        unsafe { rendering.suspend(&self.device, cmd, resources) };
+        unsafe {
+            rendering.flush_pending_clears(&self.device, cmd, resources, layouts, scratch)?;
+            rendering.suspend(&self.device, cmd, resources);
+        }
         let img = resources
             .image(desc.dsv.resource)
             .ok_or(ReplayError::MissingResource(desc.dsv.resource))?;
