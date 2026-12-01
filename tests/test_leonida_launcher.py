@@ -142,7 +142,9 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(launcher.ultrawide_selected(settings(), dict(display, default_series_x=False), windows=True))
 
     def test_monitor_detection_matches_the_native_output_profiles(self):
-        for size in ((3440, 1440), (3840, 1080), (5120, 1440), (5120, 2160)):
+        for size in (
+            (2560, 1080), (3440, 1440), (3840, 1600), (3840, 1080), (5120, 1440), (5120, 2160)
+        ):
             self.assertTrue(launcher.monitor_is_ultrawide(size), size)
         for size in ((1920, 1080), (2560, 1440), (3840, 2160)):
             self.assertFalse(launcher.monitor_is_ultrawide(size), size)

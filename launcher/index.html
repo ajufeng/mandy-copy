@@ -491,10 +491,10 @@ function ultrawideSelected(s) {
   const min32 = Math.ceil(Math.max(minWidth / 32, Math.max(minHeight, 1080) / 9));
   const max32 = Math.floor(Math.min(maxWidth / 32, maxHeight / 9));
   if (min32 <= max32) return true;
-  const wideMinWidth = Math.max(minWidth, 3440), wideMinHeight = Math.max(minHeight, 1440);
+  const wideMinWidth = Math.max(minWidth, 2560), wideMinHeight = Math.max(minHeight, 1080);
   return wideMinWidth <= maxWidth && wideMinHeight <= maxHeight
-    && wideMinWidth * 27 * 100 <= maxHeight * 64 * 101
-    && maxWidth * 27 * 100 >= wideMinHeight * 64 * 99;
+    && wideMinWidth * 27 * 100 <= maxHeight * 64 * 102
+    && maxWidth * 27 * 100 >= wideMinHeight * 64 * 98;
 }
 function consolePatch(v) { return v === "s" ? { series_s: true, series_x: false } : { series_s: false, series_x: true }; }
 function presetOn(p, s) { return consoleOf(s) === p.console && Object.entries(p.set).every(([k, v]) => s[k] === v); }

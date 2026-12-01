@@ -13814,7 +13814,6 @@ impl Host {
         }
         let source_placement = placement;
         let mut placement = placement;
-        let mut overlay_centered = false;
         let mut wide_overlay = false;
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
@@ -13833,7 +13832,6 @@ impl Host {
                 } else {
                     original.center_legacy_ui((over_desc.Width, over_desc.Height), output)
                 };
-                overlay_centered = original != placement[1];
             }
             Some((
                 over,
@@ -13849,7 +13847,6 @@ impl Host {
         };
         let edges = wide_overlay && crate::aspect::hud_at_edges();
         let hud_layout = crate::compose::HudLayout::for_present(
-            overlay_centered,
             wide_overlay,
             ui,
             edges,

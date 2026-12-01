@@ -4,8 +4,10 @@
 
 In the desktop launcher, check **Series X profile** to show **Aspect ratio (-AspectRatio)**. Choose
 **Match monitor**, **16:9**, **21:9**, or **32:9**, then start or restart the game.
-Match monitor is the Series X default. 21:9 uses 3440×1440. 32:9 uses 5120×1440, or 3840×1080 when the primary
-display reports 32:9 modes only up to 1080p. These modes use the retail 1.0.2.1 executable.
+Match monitor is the Series X default and chooses among fixed output presets. It selects 3440×1440 for
+21:9-class displays, including 2560×1080, 3840×1600, and 5120×2160. For 32:9 it selects 5120×1440, or
+3840×1080 when the primary display reports 32:9 modes only up to 1080p. The launcher reports its selection.
+Choose **16:9** to use the standard Series X output. These native ultrawide presets use the retail 1.0.2.1 executable.
 
 The launchers and F1 show **Ultrawide HUD correction** when **21:9** or **32:9** is selected or detected by
 Match monitor. The default follows the saved F1 aspect choice and otherwise matches the monitor.
@@ -29,6 +31,15 @@ The preset sizes the Xbox display surfaces independently of the scene render sca
 render-target and scene-pool budgets when the scene can exceed the stock 2560×1440 pixel count. For scenes wider than
 4096 pixels it translates the retail directional shadow-list shaders with a wider horizontal field and a distinct
 shader-cache key. When Windows reports insufficient commit, lower the render scale or increase the page file.
+
+The automatic budgets are 7200 MiB for the 3440×1440 and 3840×1080 render-target heaps, 8000 MiB for the
+5120×1440 heap, and 1600 MiB for the scene pool. Unit tests cover the budget selection. In-game stability
+at those budgets remains unverified on this branch.
+
+- `LEONIDA_RT_HEAP_MB` overrides the render-target heap reservation in MiB (2200–24576).
+- `LEONIDA_SCENE_POOL_MB` overrides the scene-pool reservation in MiB (711–4095).
+- Set either override to `0` to retain the corresponding stock budget.
+- `LEONIDA_UI_LETTERBOX=0` disables the centered loading-movie viewport hook.
 
 The notes below describe Mandy's earlier window-only controls and the experiments that led to native output.
 

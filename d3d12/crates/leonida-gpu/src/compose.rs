@@ -175,31 +175,25 @@ impl FrameUi {
 #[derive(Clone, Copy)]
 pub(crate) enum HudLayout {
     Whole,
-    ToEdges,
     FromEdges([f32; 2]),
 }
 
 impl HudLayout {
     pub(crate) fn for_present(
-        centered: bool,
         wide: bool,
         ui: FrameUi,
         edges: bool,
         output: (u64, u32),
     ) -> Self {
-        if !(centered || wide) || !(ui == FrameUi::Game || (wide && ui == FrameUi::Pause)) {
+        if !wide || edges || !matches!(ui, FrameUi::Game | FrameUi::Pause) {
             return Self::Whole;
         }
-        match (wide, edges) {
-            (true, false) => Placement::WHOLE
-                .center_legacy_ui((3840, 2160), output)
-                .dest
-                .map_or(Self::Whole, |[left, _, right, _]| {
-                    Self::FromEdges([left, right])
-                }),
-            (false, true) => Self::ToEdges,
-            _ => Self::Whole,
-        }
+        Placement::WHOLE
+            .center_legacy_ui((3840, 2160), output)
+            .dest
+            .map_or(Self::Whole, |[left, _, right, _]| {
+                Self::FromEdges([left, right])
+            })
     }
 
     pub(crate) fn uses_split(self) -> bool {
@@ -378,22 +372,6 @@ void find_splits(uint3 id : SV_GroupThreadID, uint index : SV_GroupIndex) {
     }
 }
 
-float4 edge_hud(float2 uv) {
-    uint width, height;
-    over.GetDimensions(width, height);
-    float2 cut = float2(splits[0], splits[1]) / width;
-    float span = over_place.z - over_place.x;
-    float x = (uv.x - over_place.x) / span;
-    if (uv.x < cut.x * span) {
-        x = uv.x / span;
-    } else if (uv.x > 1 - (1 - cut.y) * span) {
-        x = 1 + (uv.x - 1) / span;
-    } else if (x < cut.x || x > cut.y) {
-        return 0;
-    }
-    return over.SampleLevel(smooth_, float2(x, uv.y), 0);
-}
-
 float4 center_hud(float2 uv) {
     uint width, height;
     over.GetDimensions(width, height);
@@ -430,7 +408,6 @@ float4 ps(V v) : SV_Target {
     }
     float4 o = 0;
     if ((layers & 8) != 0) o = center_hud(v.uv);
-    else if ((layers & 4) != 0) o = edge_hud(v.uv);
     else if ((layers & 1) != 0) o = plane(over, over_source, over_place, v.uv, false);
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
@@ -730,7 +707,10 @@ impl Composer {
         }
         let slot = &self.views[slot];
         let views = &slot.views;
-        let edges = if self.wide && hud_layout.uses_split() && overlay.is_some() {
+        let edges = if let HudLayout::FromEdges(bounds) = hud_layout
+            && self.wide
+            && overlay.is_some()
+        {
             let pipeline = self.edges.get_or_init(|| edge_pipeline(&host.device, &self.root)
                 .inspect_err(|error| tracing::warn!(%error, "could not prepare screen-edge HUD placement")).ok());
             let splits = slot.splits.get_or_init(|| {
@@ -742,7 +722,10 @@ impl Composer {
                 edge_views(&host.device, views, self.step, Some(&buffer));
                 Some(buffer)
             });
-            pipeline.as_ref().zip(splits.as_ref())
+            pipeline
+                .as_ref()
+                .zip(splits.as_ref())
+                .map(|(pipeline, splits)| (pipeline, splits, bounds))
         } else {
             None
         };
@@ -776,14 +759,10 @@ impl Composer {
             }
             let rtv = host.rtv(Some(back), None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
-            if let Some((pipeline, splits)) = edges {
-                if let HudLayout::FromEdges([left, right]) = hud_layout {
-                    constants[12] = left.to_bits();
-                    constants[14] = right.to_bits();
-                    constants[16] |= 8;
-                } else {
-                    constants[16] |= 4;
-                }
+            if let Some((pipeline, splits, [left, right])) = edges {
+                constants[12] = left.to_bits();
+                constants[14] = right.to_bits();
+                constants[16] |= 8;
                 list.SetComputeRootSignature(&self.root);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
                 list.SetComputeRootDescriptorTable(1, gpu);
@@ -820,7 +799,7 @@ impl Composer {
                 bottom: (top + height) as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
-            if let Some((_, splits)) = edges {
+            if let Some((_, splits, _)) = edges {
                 list.ResourceBarrier(&[crate::host::transition(
                     splits,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -1120,17 +1099,17 @@ mod placement_tests {
         let gameplay = FrameUi::classify(false, false, false, || hud.get());
         hud.set(HudState::Pause);
         let pause = FrameUi::classify(false, false, false, || hud.get());
-        assert!(!HudLayout::for_present(false, true, menu, false, output).uses_split());
+        assert!(!HudLayout::for_present(true, menu, false, output).uses_split());
         assert!(matches!(
-            HudLayout::for_present(false, true, gameplay, false, output),
+            HudLayout::for_present(true, gameplay, false, output),
             HudLayout::FromEdges(_)
         ));
         assert!(matches!(
-            HudLayout::for_present(false, true, pause, false, output),
+            HudLayout::for_present(true, pause, false, output),
             HudLayout::FromEdges(_)
         ));
-        assert!(!HudLayout::for_present(false, true, pause, true, output).uses_split());
-        assert!(!HudLayout::for_present(true, false, pause, true, output).uses_split());
+        assert!(!HudLayout::for_present(true, pause, true, output).uses_split());
+        assert!(!HudLayout::for_present(false, gameplay, true, output).uses_split());
     }
 
     #[test]

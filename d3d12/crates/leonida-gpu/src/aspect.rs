@@ -38,7 +38,18 @@ impl NativeAspect {
         #[cfg(windows)]
         {
             let current = display_mode(u32::MAX).or_else(screen);
-            self.output_for(current, (0..).map_while(display_mode))
+            let selected = self.output_for(current, (0..).map_while(display_mode));
+            if self == Self::Auto
+                && let (Some(monitor), Some(preset)) = (current, selected)
+                && monitor != preset
+            {
+                tracing::warn!(
+                    ?monitor,
+                    ?preset,
+                    "Match monitor selected a supported Series X output preset"
+                );
+            }
+            selected
         }
         #[cfg(not(windows))]
         self.output_for(None, [])
@@ -74,7 +85,7 @@ impl NativeAspect {
         let (w, h) = (u64::from(width), u64::from(height));
         if height >= 1080 && w * 9 == h * 32 {
             Some(Self::Superwide)
-        } else if width >= 3440 && height >= 1440 && (w * 27).abs_diff(h * 64) * 100 <= h * 64 {
+        } else if width >= 2560 && height >= 1080 && (w * 27).abs_diff(h * 64) * 100 <= h * 64 * 2 {
             Some(Self::Wide)
         } else {
             None
@@ -284,7 +295,13 @@ mod tests {
         let standard = Some((2560, 1440));
         let low_wide = Some((3840, 1080));
         assert_eq!(NativeAspect::Auto.output_for(standard, [(5120, 1440)]), None);
-        assert_eq!(NativeAspect::Auto.output_for(Some((5120, 2160)), []), Some((3440, 1440)));
+        for desktop in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160)] {
+            assert_eq!(
+                NativeAspect::Auto.output_for(Some(desktop), []),
+                Some((3440, 1440)),
+                "{desktop:?}"
+            );
+        }
         assert_eq!(NativeAspect::Auto.output_for(low_wide, []), Some((3840, 1080)));
         assert_eq!(NativeAspect::Superwide.output_for(low_wide, [(5120, 1440)]), Some((5120, 1440)));
         assert_eq!(NativeAspect::Superwide.output_for(standard, [(3840, 1080)]), Some((3840, 1080)));

@@ -6288,7 +6288,8 @@ impl State {
             }
         });
         let x = label.map_or(x, |label| label.x);
-        Some((crate::world_marker::fit_sprite(*viewport, x)?, label))
+        let (width, _) = crate::world_marker::canvas_size();
+        Some((crate::world_marker::fit_sprite(*viewport, x, width)?, label))
     }
 
     fn projected_prompt_viewport(
@@ -6307,14 +6308,11 @@ impl State {
         let previous = previous
             .filter(|&(surface, _)| surface == target)
             .map(|(_, state)| state);
-        let (prompt, anchor) = crate::world_marker::ProjectedPrompt::advance(
-            previous,
-            batch,
-            origin,
-            crate::world_marker::canvas_size(),
-        )?;
+        let canvas = crate::world_marker::canvas_size();
+        let (prompt, anchor) =
+            crate::world_marker::ProjectedPrompt::advance(previous, batch, origin, canvas)?;
         self.projected_prompt = Some((target, prompt));
-        crate::world_marker::fit_sprite(*viewport, anchor?)
+        crate::world_marker::fit_sprite(*viewport, anchor?, canvas.0)
     }
 
     fn prompt_origin(&self, offset: u64, bytes: u32) -> Option<[f32; 2]> {

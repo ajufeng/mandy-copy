@@ -232,9 +232,12 @@ impl LabelAnchor {
     }
 }
 
-pub(crate) fn fit_sprite(viewport: D3D12_VIEWPORT, anchor: f32) -> Option<D3D12_VIEWPORT> {
-    let canvas_scale = canvas_size().0 as f32 / LEGACY_CANVAS.0 as f32;
-    fit_at(viewport, anchor, (scale() * canvas_scale).min(1.0))
+pub(crate) fn fit_sprite(
+    viewport: D3D12_VIEWPORT,
+    anchor: f32,
+    canvas_width: i32,
+) -> Option<D3D12_VIEWPORT> {
+    fit_at(viewport, anchor, LEGACY_CANVAS.0 as f32 / canvas_width as f32)
 }
 
 pub(crate) fn fit_startup_prompt(
@@ -389,6 +392,22 @@ mod tests {
             ..Default::default()
         };
         assert!(fit_startup_prompt(native, [0.8, -0.9]).is_none());
+    }
+
+    #[test]
+    fn fit_sprite_narrows_the_wide_canvas_around_its_anchor() {
+        let viewport = D3D12_VIEWPORT {
+            Width: 7680.0,
+            Height: 2160.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        let fitted = fit_sprite(viewport, 0.5, 7680).unwrap();
+        assert_eq!(
+            (fitted.TopLeftX, fitted.Width, fitted.Height),
+            (2880.0, 3840.0, 2160.0)
+        );
+        assert_eq!(fitted.TopLeftX + 0.75 * fitted.Width, 0.75 * viewport.Width);
     }
 
     #[test]

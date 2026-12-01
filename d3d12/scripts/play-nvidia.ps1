@@ -663,7 +663,10 @@ if ($console -ne 'series-x') {
     } elseif ($nativeAspect -eq '21:9') {
         $nativeOutput = '3440x1440'
     }
-    if ($nativeOutput) { $settings.LEONIDA_NATIVE_ULTRAWIDE = $nativeOutput }
+    if ($nativeOutput) {
+        $settings.LEONIDA_NATIVE_ULTRAWIDE = $nativeOutput
+        if ($nativeAspect -eq 'auto') { Write-Host "Match monitor selected the supported $nativeOutput output preset." }
+    }
 } elseif ($nativeOutput -in 'off', '0') {
     $nativeOutput = ''
 }

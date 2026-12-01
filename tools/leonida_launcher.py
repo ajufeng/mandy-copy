@@ -171,7 +171,7 @@ def monitor_is_ultrawide(size: tuple[int, int]) -> bool:
     """Match the native aspect classifier in leonida-gpu/src/aspect.rs."""
     width, height = size
     return ((height >= 1080 and width * 9 == height * 32)
-            or (width >= 3440 and height >= 1440 and abs(width * 27 - height * 64) * 100 <= height * 64))
+            or (width >= 2560 and height >= 1080 and abs(width * 27 - height * 64) * 100 <= height * 64 * 2))
 
 
 def picture_context(repo: str = REPO, windows: bool = WINDOWS,

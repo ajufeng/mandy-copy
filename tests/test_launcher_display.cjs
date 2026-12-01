@@ -26,8 +26,16 @@ test("Match monitor retains the HUD switch on a 32:9 screen rounded at 175% DPI"
     });
 });
 
-test("Match monitor allows rounding at the minimum ultrawide output size", () => {
-    assert.equal(launcherPicture(1058, 443, 3.25).wide, true);
+test("Match monitor allows rounding at the minimum ultrawide panel size", () => {
+    assert.equal(launcherPicture(788, 332, 3.25).wide, true);
+});
+
+test("Match monitor keeps the HUD choice on other 21:9 panel sizes", () => {
+    for (const [width, height] of [[2560, 1080], [3840, 1600], [5120, 2160]]) {
+        assert.deepEqual(launcherPicture(width, height, 1), {
+            wide: true, args: ["-SeriesX", "-AspectRatio", "auto", "-HudPosition", "center"],
+        }, `${width}×${height}`);
+    }
 });
 
 test("Match monitor leaves the HUD switch off for standard or inexact screens", () => {
