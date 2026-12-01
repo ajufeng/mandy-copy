@@ -2583,29 +2583,40 @@ class Gen:
         """s_bitcmp0/1_b32/b64: test if bit (a[1]) of scalar a[0] is 0 or 1, result in SCC."""
         is_64 = op.endswith("b64")
         test_one = op.startswith("s_bitcmp1")
-        if self.holds_lane_mask(a[0]):
-            lo, hi = self.wave_mask(a[0])
-            if not is_64 and self.wave64:
-                half = self.mask_half(a[0])
-                if half == "hi":
-                    lo = hi
-        elif is_64 and a[0]["k"] == "sgpr" and a[0].get("n") == 2:
-            lo, hi = self.load_reg("sgpr", a[0]["r"]), self.load_reg("sgpr", a[0]["r"] + 1)
-        elif is_64 and a[0]["k"] == "imm":
-            v = a[0]["v"] & 0xFFFFFFFFFFFFFFFF
+        src0 = a[0]
+        if not is_64:
+            lo = self.lane_mask_word(src0) if self.holds_lane_mask(src0) else self.src_u(src0)
+        elif src0["k"] == "sgpr" and src0.get("n") == 2:
+            r = src0["r"]
+            if (self.wave64 and self.cur_masks.get(r) == lane_masks.MASK_LO
+                    and self.cur_masks.get(r + 1) == lane_masks.MASK_HI):
+                lo, hi = self.wave_mask(src0)
+            else:
+                words = []
+                for i in range(2):
+                    reg = {"k": "sgpr", "r": r + i, "n": 1}
+                    words.append(self.lane_mask_word(reg) if (r + i) in self.cur_masks else self.load_reg("sgpr", r + i))
+                lo, hi = words[0], words[1]
+        elif not self.wave64 and src0["k"] == "special" and src0.get("t") == "vcc":
+            vlo = {"k": "special", "t": "vcc_lo"}
+            vhi = {"k": "special", "t": "vcc_hi"}
+            lo = self.lane_mask_word(vlo) if self.holds_lane_mask(vlo) else self.src_u(vlo)
+            hi = self.lane_mask_word(vhi) if self.holds_lane_mask(vhi) else self.src_u(vhi)
+        elif self.holds_lane_mask(src0):
+            lo, hi = self.wave_mask(src0)
+        elif src0["k"] == "imm":
+            v = src0["v"] & 0xFFFFFFFFFFFFFFFF
             lo, hi = self.cu(v & 0xFFFFFFFF), self.cu(v >> 32)
-        elif is_64 and a[0]["k"] == "special" and a[0].get("t") == "null":
+        elif src0["k"] == "special" and src0.get("t") == "null":
             lo, hi = self.cu(0), self.cu(0)
-        elif is_64 and a[0]["k"] == "special" and a[0].get("t") == "vcc":
+        elif src0["k"] == "special" and src0.get("t") == "vcc":
             lo, hi = self.tmp(), self.tmp()
             self.emit(f"{lo} = OpLoad %uint %vcc")
             self.emit(f"{hi} = OpLoad %uint %vcc_hi")
-        elif is_64:
-            lo, hi = self.mask_src(a[0]), self.cu(0)
         else:
-            lo = self.src_u(a[0])
+            lo, hi = self.src_u(src0), self.cu(0)
 
-        sh = self.src_u(a[1])
+        sh = self.lane_mask_word(a[1]) if self.holds_lane_mask(a[1]) else self.src_u(a[1])
         mask_bits = 63 if is_64 else 31
         m = self.tmp()
         self.emit(f"{m} = OpBitwiseAnd %uint {sh} {self.cu(mask_bits)}")
@@ -4803,8 +4814,13 @@ class Gen:
                 prod = self.tmp()
                 self.emit(f"{prod} = OpIMul %ulong {u64(idx)} {u64(stride)}")
                 wide = add64(wide, prod)
-            fits = self.tmp()
-            self.emit(f"{fits} = OpULessThanEqual %bool {wide} {self.cl(0xFFFFFFFF)}")
+            # Test the high 32 bits instead of `OpULessThanEqual %bool wide 0xFFFFFFFF` (or
+            # `OpULessThan wide 0x100000000`): NVIDIA 580.82.07 NVVM aborts pipeline creation
+            # (`NVVM compilation failed: 3`, VkResult -13) on that compare when a literal V# folds
+            # `wide` to `0 + idx * stride`.
+            hi_w, fits = self.tmp(), self.tmp()
+            self.emit(f"{hi_w} = OpShiftRightLogical %ulong {wide} %c64_32")
+            self.emit(f"{fits} = OpIEqual %bool {hi_w} {self.cl(0)}")
             self.uses_long = True
         # SQ_RSRC_BUF.TYPE is word3[31:30] and must be 0 (uint32(word3) < 0x40000000); non-zero types
         # (T# image descriptors, S# samplers, etc.) are not valid buffers and are treated as OOB.
@@ -10227,15 +10243,37 @@ class Gen:
                     self.emit(f"{want} = OpNot %uint {mk}")
                     self.emit(f"{r} = OpBitwiseAnd %uint {old} {want}")
                 self.store_reg("sgpr", d["r"] + half, r)
-        elif op == "s_bitset1_b32":
-            # sD |= 1 << (src & 31)   (sD is both source and destination)
-            b = self.src_u(a[1])
-            m, sh, old, r = (self.tmp() for _ in range(4))
+        elif op in ("s_bitset0_b32", "s_bitset1_b32"):
+            # sD = sD & ~(1 << (src & 31)) / sD | (1 << (src & 31)); sD is both source and destination, SCC unchanged.
+            # When sD holds a lane mask (exec_lo/hi, vcc_lo/hi, or a mask SGPR), mutate only the addressed lane's bit.
+            b = self.lane_mask_word(a[1]) if self.holds_lane_mask(a[1]) else self.src_u(a[1])
+            m = self.tmp()
             self.emit(f"{m} = OpBitwiseAnd %uint {b} {self.cu(31)}")
-            self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
-            self.emit(f"{old} = OpCopyObject %uint {self.src_u(a[0])}")
-            self.emit(f"{r} = OpBitwiseOr %uint {old} {sh}")
-            self.dst(a[0], r)
+            if self.holds_lane_mask(a[0]):
+                half = self.mask_half(a[0]) if self.wave64 else None
+                tgt = m
+                if half == "hi":
+                    tgt = self.tmp()
+                    self.emit(f"{tgt} = OpIAdd %uint {m} {self.cu(32)}")
+                hit, r = self.tmp(), self.tmp()
+                self.emit(f"{hit} = OpIEqual %bool {self.wave_lane()} {tgt}")
+                old = (self.exec_value() if (a[0]["k"] == "special" and a[0].get("t", "").startswith("exec"))
+                       else self.mask_src(a[0], wide=False))
+                self.emit(f"{r} = OpSelect %uint {hit} {self.cu(0xFFFFFFFF if op == 's_bitset1_b32' else 0)} {old}")
+                self.put_mask(a[0], r, half)
+                if self.wave64 and a[0]["k"] == "special" and a[0].get("t") == "vcc_hi":
+                    self.emit(f"OpStore %vcc_hi {r}")
+            else:
+                sh, old, r = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
+                self.emit(f"{old} = OpCopyObject %uint {self.src_u(a[0])}")
+                if op == "s_bitset1_b32":
+                    self.emit(f"{r} = OpBitwiseOr %uint {old} {sh}")
+                else:
+                    n = self.tmp()
+                    self.emit(f"{n} = OpNot %uint {sh}")
+                    self.emit(f"{r} = OpBitwiseAnd %uint {old} {n}")
+                self.dst(a[0], r)
         elif op in ("v_mul_hi_u32_u24", "v_mul_hi_i32_i24"):
             # High 32 bits of the 48-bit product of the low 24 bits of each source: zero-extended for u24,
             # sign-extended from bit 23 for i24 (RDNA2 ISA). The low 32 bits are v_mul_u32_u24 / v_mul_i32_i24.
@@ -10655,14 +10693,6 @@ class Gen:
             c, r = self.tmp(), self.tmp()
             self.emit(f"{c} = OpBitCount %uint {x}")
             self.emit(f"{r} = OpIAdd %uint {c} {acc}")
-            self.dst(a[0], r)
-        elif op == "s_bitset0_b32":
-            b = self.src_u(a[1])
-            m, sh, n, r = (self.tmp() for _ in range(4))
-            self.emit(f"{m} = OpBitwiseAnd %uint {b} {self.cu(31)}")
-            self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
-            self.emit(f"{n} = OpNot %uint {sh}")
-            self.emit(f"{r} = OpBitwiseAnd %uint {self.src_u(a[0])} {n}")
             self.dst(a[0], r)
         elif op in ("s_min_i32", "s_max_i32"):
             x_val, y_val = self.imm_val(a[1]), self.imm_val(a[2])
@@ -23891,14 +23921,38 @@ def merge_shard_parts(out):
     return merged
 
 
+# The longest run of refusals measured was 3.8 s, with every hardware thread busy at the workers' priority.
+SPAWN_RETRY_SECONDS = 10.0
+_NOT_ENOUGH_QUOTA = 1816  # ERROR_NOT_ENOUGH_QUOTA
+
+
 def _run_spirv_tool(cmd, **kwargs):
-    try:
-        return subprocess.run(cmd, **kwargs)
-    except FileNotFoundError as exc:
-        # Windows CreateProcess omits the executable name from WinError 2.
-        if getattr(exc, "winerror", None) == 2 and exc.filename is None:
-            exc.filename = cmd[0]
-        raise
+    # A Windows job's active-process limit can still count a tool that has just exited, and CreateProcess then
+    # refuses the next one with ERROR_NOT_ENOUGH_QUOTA: the compute worker's job allows itself and one tool
+    # (scripts/compute_workers_win.py). The refused tool never started, so it is started again for a bounded time.
+    # Same backoff as tools/replace_retry.py, kept apart because that one retries a rename, not a process start.
+    start = time.monotonic()
+    deadline = start + SPAWN_RETRY_SECONDS
+    delay = 0.005
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except FileNotFoundError as exc:
+            # Windows CreateProcess omits the executable name from WinError 2.
+            if getattr(exc, "winerror", None) == 2 and exc.filename is None:
+                exc.filename = cmd[0]
+            raise
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != _NOT_ENOUGH_QUOTA:
+                raise
+            if time.monotonic() >= deadline:
+                exc.add_note(f"{cmd[0]}: refused {attempts} times in {time.monotonic() - start:.1f} s "
+                             f"(SPAWN_RETRY_SECONDS = {SPAWN_RETRY_SECONDS})")
+                raise
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 2, 0.1)
 
 
 def _clean_stale_spirv_temps(out):
