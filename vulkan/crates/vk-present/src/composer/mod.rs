@@ -8,9 +8,9 @@ pub use blit::{ReadbackBuffer, record_blit_present_target};
 pub use params::{
     COMPOSE_FLAG_GAMMA22_INPUT, COMPOSE_FLAG_HDR10_INPUT, COMPOSE_FLAG_LINEAR_INPUT,
     COMPOSE_FLAG_OPAQUE, COMPOSE_FLAG_POINT, COMPOSE_FLAG_SRGB_VIEW, COMPOSE_FLAG_STRAIGHT_ALPHA,
-    ComposeParams, ComposePushConstants, PlaneDesc, ScalingMode, TexelRect, TransferFunction,
-    build_compose_push_constants, compute_dest_rect, effective_output_transfer, is_srgb_format,
-    nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
+    ComposeParams, ComposePushConstants, FPS_OVERLAY_ENABLE_BIT, PlaneDesc, ScalingMode, TexelRect,
+    TransferFunction, build_compose_push_constants, compute_dest_rect, effective_output_transfer,
+    encode_fps_overlay, is_srgb_format, nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
 };
 
 use std::sync::Arc;

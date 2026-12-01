@@ -12,7 +12,9 @@ use vk_textures::format::{
     DXGI_FORMAT_X16_TYPELESS_G8_UINT, DXGI_FORMAT_X24_TYPELESS_G8_UINT,
     DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
 };
-use vk_textures::{DecodedTsharp, FormatSupport, dxgi_to_vk, gfx10_to_vk_format};
+use vk_textures::{
+    DecodedTsharp, FormatSupport, dxgi_to_vk, gfx10_to_vk_format, gfx10_view_format_for_image,
+};
 
 use crate::submitter::ImageDescriptorInfo;
 
@@ -160,7 +162,7 @@ pub(crate) fn build_bindless_view_key(
             .map(|fi| fi.vk_format)
             .filter(|&f| f != vk::Format::UNDEFINED)
     } else {
-        decoded.and_then(|d| gfx10_to_vk_format(d.gfx10_format))
+        decoded.and_then(|d| gfx10_view_format_for_image(info.format, d.gfx10_format))
     };
     let target_usage = if is_storage {
         vk::ImageUsageFlags::STORAGE

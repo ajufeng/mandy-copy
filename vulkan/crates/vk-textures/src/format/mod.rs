@@ -7,8 +7,9 @@ mod tsharp;
 
 pub use tsharp::{
     DecodedTsharp, Gfx10ImageType, TSHARP_INDEX_DWORD, TSHARP_INDEX_LIMIT, TSHARP_INDEX_TAG,
-    format_channels, gfx10_to_vk_format, has_tsharp_index, is_zombie_tsharp, tsharp_index_of,
-    tsharp_index_word, tsharp_key, tsharp_kind_of,
+    format_channels, gfx10_to_vk_format, gfx10_view_format_for_image, has_tsharp_index,
+    is_zombie_tsharp, tsharp_index_of, tsharp_index_word, tsharp_key, tsharp_kind_of,
+    vk_to_gfx10_format,
 };
 
 use ash::vk;

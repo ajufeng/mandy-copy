@@ -28,7 +28,7 @@ use vk_scheduler::{
 };
 
 use crate::error::BridgeError;
-use crate::submitter::{LiveVulkanSubmitter, map_vk_err};
+use crate::submitter::{LiveVulkanSubmitter, PlacedTextureRecord, map_vk_err};
 use crate::submitter_helpers::OwnedGpuImage;
 
 /// Lock-safe [`AttachmentViewProvider`] backed by [`LiveVulkanSubmitter::owned_textures`].
@@ -109,6 +109,363 @@ impl LiveVulkanSubmitter {
         self.submit_gate.mark_ready(derived_id);
         true
     }
+
+    /// Resolves an existing compatible live texture at `placed_va` or materializes a `TitleCpu`
+    /// optimal-tiling [`OwnedGpuImage`] on demand for Xbox `CreatePlacedShaderResourceViewX`
+    /// (slot 70), registering it for automatic dirty-page CPU-to-GPU upload in `cpu_tex_sync`.
+    pub(crate) fn ensure_placed_texture(
+        &self,
+        placed_va: u64,
+        desc: &D3d12ResourceDesc,
+    ) -> Option<ResourceId> {
+        if self.destroyed.load(Ordering::Acquire)
+            || placed_va == 0
+            || !(2..=4).contains(&desc.dimension)
+        {
+            return None;
+        }
+        let width = u32::try_from(desc.width.clamp(1, 16_384)).ok()?;
+        let height = if desc.dimension == 2 {
+            1
+        } else {
+            desc.height.clamp(1, 16_384)
+        };
+        let (depth, array_layers) = if desc.dimension == 4 {
+            (u32::from(desc.depth_or_array_size).clamp(1, 2_048), 1)
+        } else {
+            (1, u32::from(desc.depth_or_array_size).clamp(1, 2_048))
+        };
+        let max_dim = width.max(height).max(depth);
+        let max_mips = 32 - max_dim.leading_zeros();
+        let eff_mips = if desc.mip_levels == 0 {
+            max_mips
+        } else {
+            u32::from(desc.mip_levels).clamp(1, max_mips)
+        };
+        let expected_type = match desc.dimension {
+            2 => vk::ImageType::TYPE_1D,
+            4 => vk::ImageType::TYPE_3D,
+            _ => vk::ImageType::TYPE_2D,
+        };
+        let expected_samples = if expected_type == vk::ImageType::TYPE_2D && eff_mips == 1 {
+            match desc.sample_desc.count {
+                2 => vk::SampleCountFlags::TYPE_2,
+                4 => vk::SampleCountFlags::TYPE_4,
+                8 => vk::SampleCountFlags::TYPE_8,
+                _ => vk::SampleCountFlags::TYPE_1,
+            }
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        };
+
+        // Fast read-only path: compatible materialized placed texture or live COM texture at `placed_va`.
+        if let Some(rec) = self.placed_textures.read().get(&placed_va).copied()
+            && placed_desc_matches(&rec.desc, desc, width, height, depth, array_layers, eff_mips)
+        {
+            return Some(rec.id);
+        }
+        if let Some(&existing_id) = self.texture_va_to_id.read().get(&placed_va)
+            && !self.placed_textures.read().contains_key(&placed_va)
+            && let Some(info) = self.lookup_image_descriptor_info(existing_id)
+            && self.com_texture_compatible_for_placed_srv(
+                existing_id,
+                &info,
+                desc,
+                expected_type,
+                width,
+                height,
+                depth,
+                eff_mips,
+                array_layers,
+                expected_samples,
+            )
+        {
+            return Some(existing_id);
+        }
+
+        // Slow serialized materialization path so concurrent slot-70 calls on the same VA never race.
+        let _guard = self.placed_tex_lock.lock();
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let stale_placed = {
+            let guard = self.placed_textures.read();
+            match guard.get(&placed_va).copied() {
+                Some(rec)
+                    if placed_desc_matches(
+                        &rec.desc,
+                        desc,
+                        width,
+                        height,
+                        depth,
+                        array_layers,
+                        eff_mips,
+                    ) =>
+                {
+                    return Some(rec.id);
+                }
+                other => other,
+            }
+        };
+        if stale_placed.is_none()
+            && let Some(&existing_id) = self.texture_va_to_id.read().get(&placed_va)
+            && let Some(info) = self.lookup_image_descriptor_info(existing_id)
+            && self.com_texture_compatible_for_placed_srv(
+                existing_id,
+                &info,
+                desc,
+                expected_type,
+                width,
+                height,
+                depth,
+                eff_mips,
+                array_layers,
+                expected_samples,
+            )
+        {
+            return Some(existing_id);
+        }
+
+        // Strip RTV/DSV/UAV bits for newly materialized CPU-owned placed textures so compressed
+        // and read-only sampled surfaces register cleanly in `CpuTextureSyncManager`.
+        let mut mat_desc = *desc;
+        mat_desc.flags &= !0x7;
+
+        let tex = match OwnedGpuImage::from_d3d12_desc(
+            Arc::clone(&self.device),
+            &self.suballoc,
+            &mat_desc,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::debug!(
+                    placed_va = format_args!("{placed_va:#x}"),
+                    dimension = desc.dimension,
+                    format = desc.format,
+                    width,
+                    height,
+                    error = %err,
+                    "ensure_placed_texture skipped unsupported texture format/dimension"
+                );
+                return None;
+            }
+        };
+
+        if let Some(stale) = stale_placed {
+            self.retire_placed_texture_entry(placed_va, stale);
+        }
+
+        let id = ResourceId(self.next_placed_resource_id.fetch_add(1, Ordering::Relaxed));
+        let binding = tex.replay_binding();
+        let view = tex.replay_view(id);
+        let supports_transfer_dst = tex.supports_transfer_dst();
+        let supports_sampled = tex.supports_sampled();
+        {
+            let mut owned = self.owned_textures.write();
+            if self.destroyed.load(Ordering::Acquire) {
+                return None;
+            }
+            owned.insert(id, tex);
+        }
+        {
+            let mut res = self.resources.write();
+            res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
+            if let Some(view) = view {
+                res.insert_view(view);
+            }
+        }
+        self.texture_va_to_id.write().insert(placed_va, id);
+
+        if let Some(reg) = self.texture_registry.read().as_ref() {
+            let entry = vk_textures::TextureRegistration {
+                resource_id: id,
+                guest_va: placed_va,
+                other_view_va: None,
+                active_span: (placed_va, placed_va.saturating_add(4096)),
+                gpu_owned_span: None,
+                in_known_heap: true,
+                dxgi_format: mat_desc.format,
+                shape: vk_memory::TextureShape {
+                    width,
+                    height,
+                    samples: desc.sample_desc.count.clamp(1, 16) as u8,
+                    mip_levels: binding.mip_levels.min(16) as u8,
+                    array_layers: binding.array_layers.min(u32::from(u16::MAX)) as u16,
+                },
+                total_mips: binding.mip_levels,
+                initial_uploaded_mip_mask: 0,
+                pending_stream: false,
+                ownership: vk_textures::TextureOwnership::TitleCpu,
+                allow_render_target: false,
+                allow_depth_stencil: false,
+                allow_uav: false,
+                is_live_gpu_target: false,
+            };
+            reg.lock().register(entry);
+        }
+
+        self.cpu_tex_sync.register_texture(
+            id,
+            &mat_desc,
+            GpuVa(placed_va),
+            binding.image,
+            binding.aspects,
+            binding.mip_levels,
+            binding.array_layers,
+            supports_transfer_dst,
+            supports_sampled,
+        );
+        self.placed_textures.write().insert(
+            placed_va,
+            PlacedTextureRecord { id, desc: mat_desc },
+        );
+        Some(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn com_texture_compatible_for_placed_srv(
+        &self,
+        existing_id: ResourceId,
+        info: &crate::submitter::ImageDescriptorInfo,
+        desc: &D3d12ResourceDesc,
+        expected_type: vk::ImageType,
+        width: u32,
+        height: u32,
+        depth: u32,
+        eff_mips: u32,
+        array_layers: u32,
+        expected_samples: vk::SampleCountFlags,
+    ) -> bool {
+        if !info.supports_sampled
+            || info.image_type != expected_type
+            || info.extent.width != width
+            || info.extent.height != height
+            || info.extent.depth != depth
+            || info.mip_levels != eff_mips
+            || info.array_layers != array_layers
+            || info.samples != expected_samples
+        {
+            return false;
+        }
+        if desc.format == 0 {
+            return true;
+        }
+        let ds_family_match = match desc.format {
+            // R32_TYPELESS / D32_FLOAT / R32_FLOAT
+            39..=41 => matches!(
+                info.format,
+                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::R32_SFLOAT
+            ),
+            // R16_TYPELESS / R16_FLOAT / D16_UNORM / R16_UNORM
+            53..=56 => matches!(
+                info.format,
+                vk::Format::D16_UNORM
+                    | vk::Format::D16_UNORM_S8_UINT
+                    | vk::Format::R16_UNORM
+                    | vk::Format::R16_SFLOAT
+            ),
+            // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT / R32_FLOAT_X8X24 / X32_TYPELESS_G8X24
+            19..=22 => info.format == vk::Format::D32_SFLOAT_S8_UINT,
+            // R24G8_TYPELESS / D24_UNORM_S8_UINT / R24_UNORM_X8 / X24_TYPELESS_G8
+            44..=47 => matches!(
+                info.format,
+                vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+            ),
+            // Xbox D16_UNORM_S8_UINT family
+            118..=120 => matches!(
+                info.format,
+                vk::Format::D16_UNORM_S8_UINT
+                    | vk::Format::D24_UNORM_S8_UINT
+                    | vk::Format::D32_SFLOAT_S8_UINT
+            ),
+            _ => false,
+        };
+        if ds_family_match {
+            return true;
+        }
+        // SAFETY: `self.device.physical_device()` belongs to `self.device.instance()`.
+        let fmt_support = unsafe {
+            vk_textures::FormatSupport::probe(
+                self.device.instance().raw(),
+                self.device.physical_device(),
+                self.device.caps(),
+            )
+        };
+        let Ok(fi) = vk_textures::dxgi_to_vk(desc.format, fmt_support) else {
+            return false;
+        };
+        let req_vk = fi.vk_format;
+        req_vk != vk::Format::UNDEFINED
+            && (req_vk == info.format
+                || self.supports_image_view_format_for_usage(
+                    existing_id,
+                    req_vk,
+                    vk::ImageUsageFlags::SAMPLED,
+                ))
+    }
+
+    fn retire_placed_texture_entry(&self, placed_va: u64, rec: PlacedTextureRecord) {
+        self.placed_textures.write().remove(&placed_va);
+        if let Some(reg) = self.texture_registry.read().as_ref() {
+            reg.lock().release_resource(placed_va, rec.id);
+        }
+        self.texture_va_to_id
+            .write()
+            .retain(|_, v| *v != rec.id);
+        self.cpu_tex_sync.unregister_texture(rec.id);
+        let tex = self.owned_textures.write().remove(&rec.id);
+        let pe = self.capture_present_retire_epoch();
+        let seq = {
+            let mut res = self.resources.write();
+            res.remove_resource(rec.id);
+            self.global_submit_seq.load(Ordering::Acquire)
+        };
+        if let Some(tex) = tex {
+            self.retired_textures.lock().push_back((seq, pe, tex));
+        }
+        // Retire Set 0 bindless slots strictly AFTER `rec.id` is removed from `texture_va_to_id`,
+        // `owned_textures`, and `resources` so `dm` always snapshots `retire_seq >= seq`.
+        if let Some(dm) = self.descriptor_mgr.read().as_ref().and_then(Weak::upgrade) {
+            vk_d3d12x::DescriptorHook::on_destroy_resource(dm.as_ref(), rec.id);
+        }
+    }
+}
+
+fn placed_desc_matches(
+    existing: &D3d12ResourceDesc,
+    incoming: &D3d12ResourceDesc,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_layers: u32,
+    eff_mips: u32,
+) -> bool {
+    let ew = u32::try_from(existing.width.clamp(1, 16_384)).unwrap_or(1);
+    let eh = if existing.dimension == 2 {
+        1
+    } else {
+        existing.height.clamp(1, 16_384)
+    };
+    let (ed, el) = if existing.dimension == 4 {
+        (u32::from(existing.depth_or_array_size).clamp(1, 2_048), 1)
+    } else {
+        (1, u32::from(existing.depth_or_array_size).clamp(1, 2_048))
+    };
+    let emax = ew.max(eh).max(ed);
+    let emips = if existing.mip_levels == 0 {
+        32 - emax.leading_zeros()
+    } else {
+        u32::from(existing.mip_levels).clamp(1, 32 - emax.leading_zeros())
+    };
+    existing.dimension == incoming.dimension
+        && ew == width
+        && eh == height
+        && ed == depth
+        && el == array_layers
+        && emips == eff_mips
+        && existing.format == incoming.format
+        && existing.layout == incoming.layout
+        && existing.sample_desc.count.max(1) == incoming.sample_desc.count.max(1)
 }
 
 #[derive(Default)]
@@ -684,6 +1041,14 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
             self.global_submit_seq.load(Ordering::Acquire)
         };
         if !gpu_va.is_null() {
+            // Serialize with `ensure_placed_texture` (`placed_tex_lock` -> inner maps) so a
+            // concurrent slot-70 placed SRV cannot overwrite this COM resource's VA mapping or
+            // race with placed-entry retirement.
+            let _placed_guard = self.placed_tex_lock.lock();
+            let stale_placed = self.placed_textures.read().get(&gpu_va.0).copied();
+            if let Some(stale) = stale_placed {
+                self.retire_placed_texture_entry(gpu_va.0, stale);
+            }
             self.texture_va_to_id.write().insert(gpu_va.0, id);
             self.cpu_tex_sync.register_texture(
                 id,

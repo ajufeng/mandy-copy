@@ -8,6 +8,7 @@
 pub const STATE_A_TAG: u32 = 0x4005_D800;
 const STATE_A_TAG_MASK: u32 = !0x18;
 
+const OFF_SPI_PS_INPUT_ADDR: usize = 0x58;
 const OFF_SHADER_MASK: usize = 0x78;
 const OFF_COLOR_CONTROL: usize = 0x7C;
 const OFF_CLIP_CNTL: usize = 0x9C;
@@ -150,4 +151,18 @@ pub fn decode_blob_a_depth_raster(blob: &[u8]) -> Option<DepthRasterRegisters> {
         stencil_ref_mask: read_u32(blob, OFF_STENCIL_REF_MASK + shift)?,
         stencil_ref_mask_bf: read_u32(blob, OFF_STENCIL_REF_MASK_BF + shift)?,
     })
+}
+
+/// Decode `SPI_PS_INPUT_ADDR` (`+0x58` for VS pipelines, `+0x58 + 84` for MS pipelines) from
+/// state blob A.
+///
+/// Returns `None` when the blob shape is unrecognized, reserved upper bits `[31:16]` are non-zero,
+/// or the word is zero (allowing minimal zero-filled synthetic blobs to fall back cleanly).
+pub fn decode_blob_a_ps_input_addr(blob: &[u8]) -> Option<u32> {
+    let shift = state_a_shift(blob)?;
+    let raw = read_u32(blob, OFF_SPI_PS_INPUT_ADDR + shift)?;
+    if raw == 0 || (raw & 0xFFFF_0000) != 0 {
+        return None;
+    }
+    Some(raw)
 }

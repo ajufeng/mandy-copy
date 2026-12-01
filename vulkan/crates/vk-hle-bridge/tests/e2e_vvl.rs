@@ -1062,6 +1062,7 @@ fn e2e_aot_warmer_cold_then_warm_cache_hit() {
                 exports_depth_or_stencil: false,
                 uses_post_depth_coverage: false,
                 early_fragment_tests: false,
+                literal_samplers: compiled.manifest.literal_samplers,
                 spirv_path: Some(spv_file),
             },
         );

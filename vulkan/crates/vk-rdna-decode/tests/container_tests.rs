@@ -271,6 +271,27 @@ fn blob_a_cb_target_mask_vs_and_mesh() {
 }
 
 #[test]
+fn blob_a_ps_input_addr_vs_and_mesh() {
+    for (size, shift) in [(388usize, 0usize), (464usize, 84usize)] {
+        let mut blob = vec![0u8; size];
+        blob[0..4].copy_from_slice(&0x4005_D808u32.to_le_bytes());
+        // Zero word falls back cleanly to None for minimal synthetic blobs.
+        assert_eq!(vk_rdna_decode::decode_blob_a_ps_input_addr(&blob), None);
+
+        // PERSP_CENTER (bit 1) | POS_FIXED_PT (bit 15) = 0x8002.
+        blob[0x58 + shift..0x5C + shift].copy_from_slice(&0x8002u32.to_le_bytes());
+        assert_eq!(
+            vk_rdna_decode::decode_blob_a_ps_input_addr(&blob),
+            Some(0x8002)
+        );
+
+        // Reserved upper bits [31:16] must be rejected.
+        blob[0x58 + shift..0x5C + shift].copy_from_slice(&0x0001_8002u32.to_le_bytes());
+        assert_eq!(vk_rdna_decode::decode_blob_a_ps_input_addr(&blob), None);
+    }
+}
+
+#[test]
 fn xbch_decompression_bombs_and_pal_psv0_mesh_3d_threads() {
     // 1. XBCH decompression bomb: unpacked > 16 MiB rejected immediately
     let mut bomb_hdr = b"XBCH".to_vec();

@@ -215,6 +215,9 @@ pub enum DescriptorUpdate {
         view_dimension: u32,
         is_buffer: bool,
         words: [u32; 8],
+        /// Optional resource description for `CreatePlacedShaderResourceViewX` (slot 70) views
+        /// created directly over title-placed memory without an `ID3D12Resource`.
+        placed_desc: Option<D3d12ResourceDesc>,
     },
     /// 32-byte UAV (`T#` or `V#`) descriptor written at `dest_va`.
     Uav {

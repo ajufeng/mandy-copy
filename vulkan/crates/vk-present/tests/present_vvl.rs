@@ -92,12 +92,26 @@ impl TestTexture {
         extent: SurfaceExtent,
         rgba: [u8; 4],
     ) -> Self {
-        let format = vk::Format::R8G8B8A8_UNORM;
         let pixel_count = (extent.width as usize) * (extent.height as usize);
         let mut pixels = Vec::with_capacity(pixel_count * 4);
         for _ in 0..pixel_count {
             pixels.extend_from_slice(&rgba);
         }
+        Self::new_rgba8_pixels(device, cmd_pool, queue, extent, &pixels)
+    }
+
+    fn new_rgba8_pixels(
+        device: Arc<VulkanDevice>,
+        cmd_pool: vk::CommandPool,
+        queue: &QueueHandle,
+        extent: SurfaceExtent,
+        pixels: &[u8],
+    ) -> Self {
+        let format = vk::Format::R8G8B8A8_UNORM;
+        assert_eq!(
+            pixels.len(),
+            (extent.width as usize) * (extent.height as usize) * 4
+        );
 
         // Create optimal sampled + transfer_dst image.
         let img_ci = vk::ImageCreateInfo::default()
@@ -1001,4 +1015,168 @@ fn vvl_compose_abort_never_orphans_timeline_and_swapchain_non_thrash_and_sem_tra
 
     drop(device);
     assert_zero_vvl_errors(&instance, "abort non-orphan timeline & swapchain non-thrash");
+}
+
+#[test]
+fn vvl_fps_overlay_renders_top_left_pill_and_digits_preserving_exterior() {
+    let Some((instance, device)) = try_create_headless_device() else {
+        return;
+    };
+
+    {
+        let extent = SurfaceExtent::new(160, 64);
+        let host = Arc::new(HeadlessSurfaceHost::new(extent.width, extent.height));
+        let ring = Arc::new(ComposeRing::new(device.clone(), extent).unwrap());
+        let composer = PresentComposer::new(device.clone()).unwrap();
+        let pacer = Arc::new(FramePacer::new(Arc::new(ManualClock::new()), None, false));
+        let direct_q = device.queues().direct.clone();
+        let direct_pool = DirectComposePool::new(device.clone());
+        let worker = PresentWorker::spawn(
+            device.clone(),
+            host.clone(),
+            ring.clone(),
+            pacer,
+            PresentWorkerConfig::default(),
+        )
+        .unwrap();
+        let handle = worker.handle();
+
+        // Uniform mid-blue background so dark pill + bright digits both stand out cleanly.
+        let bg = [40u8, 90, 170, 255];
+        let tex_bg = TestTexture::new_rgba8(device.clone(), direct_pool.pool, &direct_q, extent, bg);
+
+        // 1. Compose WITHOUT FPS overlay: top-left region matches background verbatim.
+        let p_off = ComposeParams::single_plane(
+            tex_bg.as_plane(ScalingMode::Stretch, TransferFunction::SdrSrgb, false),
+            TransferFunction::SdrSrgb,
+        );
+        assert!(direct_pool.submit_compose(&ring, &composer, extent, &p_off, 0));
+        handle.notify_frame_ready().unwrap();
+        handle.flush().unwrap();
+        let cap_off = host.last_captured_frame().expect("captured frame without overlay");
+        let off_tl = pixel_rgba8(&cap_off.pixels, extent.width, 20, 16);
+        assert!(
+            (off_tl[0] as i32 - bg[0] as i32).abs() <= 2
+                && (off_tl[1] as i32 - bg[1] as i32).abs() <= 2
+                && (off_tl[2] as i32 - bg[2] as i32).abs() <= 2,
+            "disabled overlay must not modify top-left pixels: {off_tl:?}"
+        );
+
+        // 2. Compose WITH FPS overlay (`60.0 FPS`): top-left pill draws both dark background
+        //    and crisp bright glyph pixels while exterior pixels remain untouched.
+        let p_on = ComposeParams::single_plane(
+            tex_bg.as_plane(ScalingMode::Stretch, TransferFunction::SdrSrgb, false),
+            TransferFunction::SdrSrgb,
+        )
+        .with_fps_overlay(Some(60.0));
+        assert!(direct_pool.submit_compose(&ring, &composer, extent, &p_on, 0));
+        handle.notify_frame_ready().unwrap();
+        handle.flush().unwrap();
+        let cap_on = host.last_captured_frame().expect("captured frame with overlay");
+
+        let mut dark_pill_pixels = 0usize;
+        let mut bright_glyph_pixels = 0usize;
+        for y in 6..28u32 {
+            for x in 10..118u32 {
+                let px = pixel_rgba8(&cap_on.pixels, extent.width, x, y);
+                if px[2] < 100 && px[0] < 70 && px[1] < 80 {
+                    dark_pill_pixels += 1;
+                }
+                if px[0] >= 180 && px[1] >= 190 && px[2] >= 190 {
+                    bright_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_pill_pixels >= 400,
+            "expected semi-transparent dark pill pixels in top-left corner, got {dark_pill_pixels}"
+        );
+        assert!(
+            bright_glyph_pixels >= 120,
+            "expected crisp bright bitmap glyph pixels for '60.0 FPS', got {bright_glyph_pixels}"
+        );
+
+        // Exterior bottom-right pixel must remain identical to the background color.
+        let ext_px = pixel_rgba8(&cap_on.pixels, extent.width, 150, 56);
+        assert!(
+            (ext_px[0] as i32 - bg[0] as i32).abs() <= 2
+                && (ext_px[1] as i32 - bg[1] as i32).abs() <= 2
+                && (ext_px[2] as i32 - bg[2] as i32).abs() <= 2,
+            "exterior pixels outside FPS pill must be untouched: {ext_px:?}"
+        );
+
+        worker.shutdown();
+        device.wait_idle().unwrap();
+    }
+
+    drop(device);
+    assert_zero_vvl_errors(&instance, "top-left GPU FPS overlay readback");
+}
+
+#[test]
+fn vvl_box_downscale_3x_integrates_thin_vertical_lines_without_aliasing() {
+    let Some((instance, device)) = try_create_headless_device() else {
+        return;
+    };
+
+    {
+        let src_ext = SurfaceExtent::new(192, 96);
+        let dst_ext = SurfaceExtent::new(64, 32);
+        let host = Arc::new(HeadlessSurfaceHost::new(dst_ext.width, dst_ext.height));
+        let ring = Arc::new(ComposeRing::new(device.clone(), dst_ext).unwrap());
+        let composer = PresentComposer::new(device.clone()).unwrap();
+        let pacer = Arc::new(FramePacer::new(Arc::new(ManualClock::new()), None, false));
+        let direct_q = device.queues().direct.clone();
+        let direct_pool = DirectComposePool::new(device.clone());
+        let worker = PresentWorker::spawn(
+            device.clone(),
+            host.clone(),
+            ring.clone(),
+            pacer,
+            PresentWorkerConfig::default(),
+        )
+        .unwrap();
+        let handle = worker.handle();
+
+        // 1-texel-wide vertical white lines on every 3rd column (`x % 3 == 2`) — the exact
+        // pattern dropped by a 2x2 bilinear tap at 3.0x downscale (e.g. 4K -> 720p UI text).
+        let mut pixels = vec![0u8; (src_ext.width * src_ext.height * 4) as usize];
+        for y in 0..src_ext.height {
+            for x in 0..src_ext.width {
+                let off = ((y * src_ext.width + x) * 4) as usize;
+                let v = if x % 3 == 2 { 255u8 } else { 0u8 };
+                pixels[off] = v;
+                pixels[off + 1] = v;
+                pixels[off + 2] = v;
+                pixels[off + 3] = 255;
+            }
+        }
+        let tex_stripes =
+            TestTexture::new_rgba8_pixels(device.clone(), direct_pool.pool, &direct_q, src_ext, &pixels);
+        let mut plane = tex_stripes.as_plane(ScalingMode::Stretch, TransferFunction::SdrSrgb, false);
+        plane.point_filter = false;
+
+        let params = ComposeParams::single_plane(plane, TransferFunction::SdrSrgb);
+        assert!(direct_pool.submit_compose(&ring, &composer, dst_ext, &params, 0));
+        handle.notify_frame_ready().unwrap();
+        handle.flush().unwrap();
+
+        let cap = host.last_captured_frame().expect("captured 3x downscale frame");
+        let expected_srgb = (srgb_encode_f32(1.0 / 3.0) * 255.0).round() as i32;
+        for x in 0..dst_ext.width {
+            let px = pixel_rgba8(&cap.pixels, dst_ext.width, x, dst_ext.height / 2);
+            assert!(
+                (px[0] as i32 - expected_srgb).abs() <= 4
+                    && (px[1] as i32 - expected_srgb).abs() <= 4
+                    && (px[2] as i32 - expected_srgb).abs() <= 4,
+                "3x box downscale at x={x} must integrate 1/3 coverage (~{expected_srgb}), got {px:?}"
+            );
+        }
+
+        worker.shutdown();
+        device.wait_idle().unwrap();
+    }
+
+    drop(device);
+    assert_zero_vvl_errors(&instance, "3x linear-light box downscale filter");
 }

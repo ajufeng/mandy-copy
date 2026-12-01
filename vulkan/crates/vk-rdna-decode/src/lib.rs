@@ -26,7 +26,7 @@ use thiserror::Error;
 
 pub use blob_a::{
     BlendRegisters, DepthRasterRegisters, decode_blob_a_blend, decode_blob_a_depth_raster,
-    effective_cb_target_mask, mrt_nibble,
+    decode_blob_a_ps_input_addr, effective_cb_target_mask, mrt_nibble,
 };
 pub use blob_b::{BlobBInputElement, BlobBState, decode_blob_b};
 pub use container::{

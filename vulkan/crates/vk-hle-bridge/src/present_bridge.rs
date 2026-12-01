@@ -34,6 +34,15 @@ fn compose_plane1_by_default() -> bool {
     })
 }
 
+fn fps_overlay_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEONIDA_FPS_OVERLAY")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
 fn default_sdr_input_transfer() -> TransferFunction {
     static TF: OnceLock<TransferFunction> = OnceLock::new();
     *TF.get_or_init(|| match std::env::var("LEONIDA_SDR_EOTF") {
@@ -230,13 +239,22 @@ impl PresentBridge {
             target_format,
         );
         let plane0 = build_plane_desc(src, p0_info);
+        let fps_overlay = (fps_overlay_enabled()
+            && target_extent.width >= 256
+            && target_extent.height >= 128)
+            .then(|| {
+                self.present_handle
+                    .latest_fps()
+                    .map_or(0.0, |(_, snap)| snap.fps as f32)
+            });
         let params = match overlay_src {
             Some((_, p1_info, src1)) => {
                 let plane1 = build_plane_desc(src1, p1_info);
                 ComposeParams::two_plane(plane0, plane1, output_transfer)
             }
             None => ComposeParams::single_plane(plane0, output_transfer),
-        };
+        }
+        .with_fps_overlay(fps_overlay);
         let needs_mem_barrier = matches!(
             src.layout,
             vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL

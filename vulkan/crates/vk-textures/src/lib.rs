@@ -38,9 +38,9 @@ pub use error::TextureError;
 pub use format::{
     DecodedTsharp, DxgiFormatInfo, FormatSupport, Gfx10ImageType, TSHARP_INDEX_DWORD,
     TSHARP_INDEX_LIMIT, TSHARP_INDEX_TAG, dxgi_to_vk, format_channels, gfx10_to_vk_format,
-    has_tsharp_index, is_r64ui_atomic_format, is_zombie_tsharp, minimal_mutable_format_list,
-    mutable_image_create_flags, tsharp_index_of, tsharp_index_word, tsharp_key, tsharp_kind_of,
-    vk_format_element,
+    gfx10_view_format_for_image, has_tsharp_index, is_r64ui_atomic_format, is_zombie_tsharp,
+    minimal_mutable_format_list, mutable_image_create_flags, tsharp_index_of, tsharp_index_word,
+    tsharp_key, tsharp_kind_of, vk_format_element, vk_to_gfx10_format,
 };
 pub use gpu_detile::{
     BdaStagingBuffer, GpuDetileBarrier, GpuDetileDispatch, GpuDetileHelper, GpuDetileParams,

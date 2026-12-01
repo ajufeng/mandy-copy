@@ -282,6 +282,7 @@ impl DecodedTsharp {
 pub const fn format_channels(view_format: vk::Format) -> [u8; 4] {
     use vk::Format as F;
     const CH_R: [u8; 4] = [SEL_X, SEL_ZERO, SEL_ZERO, SEL_ONE];
+    const CH_A: [u8; 4] = [SEL_ZERO, SEL_ZERO, SEL_ZERO, SEL_X];
     const CH_RG: [u8; 4] = [SEL_X, SEL_Y, SEL_ZERO, SEL_ONE];
     const CH_RGB: [u8; 4] = [SEL_X, SEL_Y, SEL_Z, SEL_ONE];
     const CH_RGBA: [u8; 4] = [SEL_X, SEL_Y, SEL_Z, SEL_W];
@@ -289,6 +290,7 @@ pub const fn format_channels(view_format: vk::Format) -> [u8; 4] {
     const CH_BGRA: [u8; 4] = [SEL_Z, SEL_Y, SEL_X, SEL_W];
     const CH_ABGR: [u8; 4] = [SEL_W, SEL_Z, SEL_Y, SEL_X];
     match view_format {
+        F::A8_UNORM_KHR => CH_A,
         F::R8_UNORM
         | F::R8_SNORM
         | F::R8_USCALED
@@ -453,6 +455,100 @@ pub const fn gfx10_to_vk_format(gfx10: u32) -> Option<vk::Format> {
     })
 }
 
+/// Maps a Vulkan image format back to its canonical 9-bit `GFX10_FORMAT` code (`None` if unknown).
+pub const fn vk_to_gfx10_format(format: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    Some(match format {
+        F::R8_UNORM | F::A8_UNORM_KHR => 1,
+        F::R8_SNORM => 2,
+        F::R8_UINT | F::S8_UINT => 5,
+        F::R8_SINT => 6,
+        F::R16_UNORM | F::D16_UNORM | F::D16_UNORM_S8_UINT => 7,
+        F::R16_SNORM => 8,
+        F::R16_UINT => 11,
+        F::R16_SINT => 12,
+        F::R16_SFLOAT => 13,
+        F::R8G8_UNORM => 14,
+        F::R8G8_SNORM => 15,
+        F::R8G8_UINT => 18,
+        F::R8G8_SINT => 19,
+        F::R32_UINT => 20,
+        F::R32_SINT => 21,
+        F::R32_SFLOAT | F::D32_SFLOAT => 22,
+        F::R16G16_UNORM => 23,
+        F::R16G16_SNORM => 24,
+        F::R16G16_UINT => 27,
+        F::R16G16_SINT => 28,
+        F::R16G16_SFLOAT => 29,
+        F::B10G11R11_UFLOAT_PACK32 => 36,
+        F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32 => 50,
+        F::A2B10G10R10_UINT_PACK32 | F::A2R10G10B10_UINT_PACK32 => 54,
+        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM => 56,
+        F::R8G8B8A8_SNORM => 57,
+        F::R8G8B8A8_UINT => 60,
+        F::R8G8B8A8_SINT => 61,
+        F::R32G32_UINT => 62,
+        F::R32G32_SINT => 63,
+        F::R32G32_SFLOAT => 64,
+        F::R16G16B16A16_UNORM => 65,
+        F::R16G16B16A16_SNORM => 66,
+        F::R16G16B16A16_UINT => 69,
+        F::R16G16B16A16_SINT => 70,
+        F::R16G16B16A16_SFLOAT => 71,
+        F::R32G32B32_UINT => 72,
+        F::R32G32B32_SINT => 73,
+        F::R32G32B32_SFLOAT => 74,
+        F::R32G32B32A32_UINT => 75,
+        F::R32G32B32A32_SINT => 76,
+        F::R32G32B32A32_SFLOAT => 77,
+        F::R8_SRGB => 128,
+        F::R8G8_SRGB => 129,
+        F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB => 130,
+        F::E5B9G9R9_UFLOAT_PACK32 => 132,
+        F::B5G6R5_UNORM_PACK16 | F::R5G6B5_UNORM_PACK16 => 133,
+        F::A1R5G5B5_UNORM_PACK16 => 134,
+        F::A4B4G4R4_UNORM_PACK16 | F::A4R4G4B4_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 => 136,
+        F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => 141,
+        F::D32_SFLOAT_S8_UINT => 146,
+        F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGB_UNORM_BLOCK => 169,
+        F::BC1_RGBA_SRGB_BLOCK | F::BC1_RGB_SRGB_BLOCK => 170,
+        F::BC2_UNORM_BLOCK => 171,
+        F::BC2_SRGB_BLOCK => 172,
+        F::BC3_UNORM_BLOCK => 173,
+        F::BC3_SRGB_BLOCK => 174,
+        F::BC4_UNORM_BLOCK => 175,
+        F::BC4_SNORM_BLOCK => 176,
+        F::BC5_UNORM_BLOCK => 177,
+        F::BC5_SNORM_BLOCK => 178,
+        F::BC6H_UFLOAT_BLOCK => 179,
+        F::BC6H_SFLOAT_BLOCK => 180,
+        F::BC7_UNORM_BLOCK => 181,
+        F::BC7_SRGB_BLOCK => 182,
+        _ => return None,
+    })
+}
+
+/// Resolves the Vulkan view format for a `T#` naming `gfx10_format` on an image of `image_format`,
+/// preserving channel order (e.g. `A8_UNORM_KHR` for `8_UNORM`, `B8G8R8A8_SRGB` for `8_8_8_8_SRGB`
+/// on a `B8G8R8A8_UNORM` image) matching `runtime/src/gfx10_descriptors.h::vulkan_view_format`.
+pub const fn gfx10_view_format_for_image(
+    image_format: vk::Format,
+    gfx10_format: u32,
+) -> Option<vk::Format> {
+    if let Some(img_code) = vk_to_gfx10_format(image_format)
+        && img_code == gfx10_format
+    {
+        return Some(image_format);
+    }
+    match (image_format, gfx10_format) {
+        (vk::Format::B8G8R8A8_UNORM, 130) => Some(vk::Format::B8G8R8A8_SRGB),
+        (vk::Format::B8G8R8A8_SRGB, 56) => Some(vk::Format::B8G8R8A8_UNORM),
+        (vk::Format::A2R10G10B10_UNORM_PACK32, 54) => Some(vk::Format::A2R10G10B10_UINT_PACK32),
+        (vk::Format::A2R10G10B10_UINT_PACK32, 50) => Some(vk::Format::A2R10G10B10_UNORM_PACK32),
+        _ => gfx10_to_vk_format(gfx10_format),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +604,46 @@ mod tests {
                 vk::ComponentSwizzle::R,
                 vk::ComponentSwizzle::A,
             ]
+        );
+    }
+
+    #[test]
+    fn a8_unorm_swizzle_and_gfx10_view_format_channel_preservation() {
+        // An A8_UNORM T# encodes DST_SEL = [0, 0, 0, X] on GFX10_FORMAT_8_UNORM (1).
+        let mut words = [0u32; 8];
+        words[1] = 1u32 << 20;
+        words[3] = (9u32 << 28)
+            | u32::from(SEL_ZERO)
+            | (u32::from(SEL_ZERO) << 3)
+            | (u32::from(SEL_ZERO) << 6)
+            | (u32::from(SEL_X) << 9);
+        let decoded = DecodedTsharp::decode(&words).unwrap();
+        // Viewing as A8_UNORM_KHR maps [0, 0, 0, X] to [ZERO, ZERO, ZERO, A] (alpha preserved!).
+        assert_eq!(
+            decoded.vk_swizzle_for_format(vk::Format::A8_UNORM_KHR),
+            [
+                vk::ComponentSwizzle::ZERO,
+                vk::ComponentSwizzle::ZERO,
+                vk::ComponentSwizzle::ZERO,
+                vk::ComponentSwizzle::A,
+            ]
+        );
+        // Preserves A8_UNORM_KHR and B8G8R8A8 channel order when resolving raw GFX10 codes.
+        assert_eq!(
+            gfx10_view_format_for_image(vk::Format::A8_UNORM_KHR, 1),
+            Some(vk::Format::A8_UNORM_KHR)
+        );
+        assert_eq!(
+            gfx10_view_format_for_image(vk::Format::B8G8R8A8_UNORM, 56),
+            Some(vk::Format::B8G8R8A8_UNORM)
+        );
+        assert_eq!(
+            gfx10_view_format_for_image(vk::Format::B8G8R8A8_UNORM, 130),
+            Some(vk::Format::B8G8R8A8_SRGB)
+        );
+        assert_eq!(
+            gfx10_view_format_for_image(vk::Format::R8G8B8A8_UNORM, 130),
+            Some(vk::Format::R8G8B8A8_SRGB)
         );
     }
 }

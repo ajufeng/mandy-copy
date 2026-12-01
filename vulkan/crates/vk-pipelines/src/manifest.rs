@@ -130,6 +130,10 @@ pub struct ShaderArtifactManifest {
     pub uses_post_depth_coverage: bool,
     #[serde(default)]
     pub early_fragment_tests: bool,
+    /// Constant-propagated 4-dword GFX10 literal `S#` sampler descriptors built from immediates
+    /// inside the shader, ordered to match `SPEC_ID_LITERAL_SAMPLER_BASE + slot`.
+    #[serde(default)]
+    pub literal_samplers: Vec<[u32; 4]>,
     /// Relative path to the `.spv` binary when stored in an on-disk offline index.
     #[serde(default)]
     pub spirv_path: Option<String>,

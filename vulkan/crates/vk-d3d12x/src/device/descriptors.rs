@@ -158,32 +158,50 @@ pub(crate) unsafe extern "win64" fn dev_create_srv(
             encode_vsharp(base_va.saturating_add(offset_bytes), num_bytes, stride)
         } else if let Some(res) = res_opt {
             let img_type = infer_image_type_from_resource(res, view_dimension);
-            let res_mips = u32::from(res.inner.desc.mip_levels).max(1);
+            let res_mips = super::resource_layout::effective_mip_levels(&res.inner.desc);
             let res_layers = u32::from(res.inner.desc.depth_or_array_size).max(1);
-            let (first_mip, mip_count, first_layer, layer_count) = match (desc_opt, view_dimension) {
-                (Some(d), 2 | 4) => {
-                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
-                    (d.param0, m, 0, 1)
+            let rem_mips = |first_mip: u32, requested: u32| {
+                if requested == 0 || requested == u32::MAX {
+                    res_mips.saturating_sub(first_mip).max(1)
+                } else {
+                    requested
                 }
+            };
+            let (first_mip, mip_count, first_layer, layer_count) = match (desc_opt, view_dimension) {
+                (Some(d), 2 | 4) => (d.param0, rem_mips(d.param0, d.param1), 0, 1),
                 (Some(d), 3 | 5) => {
-                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
-                    (d.param0, m, d.param2, d.param3.max(1))
+                    let l = if d.param3 == 0 || d.param3 == u32::MAX {
+                        res_layers.saturating_sub(d.param2).max(1)
+                    } else {
+                        d.param3
+                    };
+                    (d.param0, rem_mips(d.param0, d.param1), d.param2, l)
                 }
                 (Some(_), 6) => (0, 1, 0, 1),
-                (Some(d), 7) => (0, 1, d.param0, d.param1.max(1)),
-                (Some(d), 8) => {
-                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
-                    (d.param0, m, 0, res_layers)
+                (Some(d), 7) => {
+                    let l = if d.param1 == 0 || d.param1 == u32::MAX {
+                        res_layers.saturating_sub(d.param0).max(1)
+                    } else {
+                        d.param1
+                    };
+                    (0, 1, d.param0, l)
                 }
+                (Some(d), 8) => (d.param0, rem_mips(d.param0, d.param1), 0, res_layers),
                 // `TextureCube` (9): `param2` is `ResourceMinLODClamp: f32` (not an array slice!).
-                (Some(d), 9) => {
-                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
-                    (d.param0, m, 0, 6)
-                }
+                (Some(d), 9) => (d.param0, rem_mips(d.param0, d.param1), 0, 6),
                 // `TextureCubeArray` (10): `param2 = First2DArrayFace`, `param3 = NumCubes`.
                 (Some(d), 10) => {
-                    let m = if d.param1 == 0 || d.param1 == u32::MAX { res_mips } else { d.param1 };
-                    (d.param0, m, d.param2, d.param3.max(1).saturating_mul(6))
+                    let c = if d.param3 == 0 || d.param3 == u32::MAX {
+                        (res_layers.saturating_sub(d.param2) / 6).max(1)
+                    } else {
+                        d.param3
+                    };
+                    (
+                        d.param0,
+                        rem_mips(d.param0, d.param1),
+                        d.param2,
+                        c.saturating_mul(6),
+                    )
                 }
                 _ => (0, res_mips, 0, res_layers),
             };
@@ -218,6 +236,7 @@ pub(crate) unsafe extern "win64" fn dev_create_srv(
                 view_dimension,
                 is_buffer,
                 words,
+                placed_desc: None,
             },
             6,
         );
@@ -273,7 +292,7 @@ pub(crate) unsafe extern "win64" fn dev_create_uav(
             encode_vsharp(base_va.saturating_add(offset_bytes), num_bytes, stride)
         } else if let Some(res) = res_opt {
             let img_type = infer_image_type_from_resource(res, view_dimension);
-            let res_mips = u32::from(res.inner.desc.mip_levels).max(1);
+            let res_mips = super::resource_layout::effective_mip_levels(&res.inner.desc);
             let res_layers = u32::from(res.inner.desc.depth_or_array_size).max(1);
             // `Texture2D` (4) has `PlaneSlice` at `param1`, NOT `FirstArraySlice`.
             let (mip_slice, first_layer, layer_count) = match (desc_opt, view_dimension) {

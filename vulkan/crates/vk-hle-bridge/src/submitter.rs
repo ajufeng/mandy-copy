@@ -11,6 +11,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use vk_backend::{QueueRole, UnifiedPipelineLayout, VulkanDevice};
 use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
+use vk_d3d12x::D3d12ResourceDesc;
 use vk_memory::{AddressSpace, PhysFrameId, SubmissionSnapshot};
 use vk_pipelines::CompiledPipeline;
 use vk_present::SurfaceExtent;
@@ -39,6 +40,17 @@ pub use crate::submitter_render_tex::{
 };
 use crate::submitter_render_tex::emit_initial_dynamic_state_defaults;
 
+/// First synthetic [`ResourceId`] reserved for on-demand title-placed textures materialized by
+/// `CreatePlacedShaderResourceViewX` (slot 70), disjoint from COM `DeviceState::alloc_resource_id`.
+pub(crate) const FIRST_PLACED_RESOURCE_ID: u64 = 1u64 << 62;
+
+/// Metadata for a title-placed texture materialized on demand from `CreatePlacedShaderResourceViewX`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlacedTextureRecord {
+    pub(crate) id: ResourceId,
+    pub(crate) desc: D3d12ResourceDesc,
+}
+
 /// Live Vulkan command-IR replay and submission engine bridging `vk-cmd-ir`, `vk-replay`,
 /// `vk-pipelines`, `vk-textures`, and `vk-scheduler`.
 pub struct LiveVulkanSubmitter {
@@ -53,6 +65,9 @@ pub struct LiveVulkanSubmitter {
     pub(crate) owned_textures: Arc<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
     pub(crate) owned_pipelines: RwLock<FxHashMap<PipelineId, Arc<CompiledPipeline>>>,
     pub(crate) texture_va_to_id: RwLock<FxHashMap<u64, ResourceId>>,
+    pub(crate) placed_textures: RwLock<FxHashMap<u64, PlacedTextureRecord>>,
+    pub(crate) placed_tex_lock: Mutex<()>,
+    pub(crate) next_placed_resource_id: AtomicU64,
     pub(crate) cpu_tex_sync: crate::cpu_tex_sync::CpuTextureSyncManager,
     pub(crate) sparse_bridge: RwLock<Option<Arc<LiveSparseBridge>>>,
     pub(crate) address_space: RwLock<Option<Arc<AddressSpace>>>,
@@ -136,6 +151,9 @@ impl LiveVulkanSubmitter {
             owned_textures,
             owned_pipelines: RwLock::new(FxHashMap::default()),
             texture_va_to_id: RwLock::new(FxHashMap::default()),
+            placed_textures: RwLock::new(FxHashMap::default()),
+            placed_tex_lock: Mutex::new(()),
+            next_placed_resource_id: AtomicU64::new(FIRST_PLACED_RESOURCE_ID),
             cpu_tex_sync: crate::cpu_tex_sync::CpuTextureSyncManager::new(),
             sparse_bridge: RwLock::new(None),
             address_space: RwLock::new(None),
@@ -771,6 +789,7 @@ impl LiveVulkanSubmitter {
         self.owned_buffers.write().clear();
         self.owned_pipelines.write().clear();
         self.texture_va_to_id.write().clear();
+        self.placed_textures.write().clear();
         self.cpu_tex_sync.clear();
         self.sparse_bridge.write().take();
         self.address_space.write().take();

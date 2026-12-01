@@ -247,7 +247,8 @@ impl BridgeDescriptorManager {
             mip_levels: decoded.mip_count.clamp(1, u8::MAX as u32) as u8,
             array_layers: decoded.layer_count.clamp(1, u16::MAX as u32) as u16,
         };
-        let resource_id = submitter.lookup_texture_id_by_va(decoded.address, Some(expected_shape))?;
+        let resource_id =
+            submitter.lookup_texture_id_by_va(decoded.address, Some(expected_shape))?;
         let view_dim = match decoded.image_type {
             Gfx10ImageType::Image1d => 2,
             Gfx10ImageType::Image1dArray => 3,
@@ -259,6 +260,29 @@ impl BridgeDescriptorManager {
             Gfx10ImageType::Cube => 9,
         };
         self.bind_image_descriptor(resource_id, 0, view_dim, is_storage, clean_words)
+    }
+
+    fn bind_placed_srv_descriptor(
+        &self,
+        dest_va: u64,
+        placed_desc: &vk_d3d12x::D3d12ResourceDesc,
+        dxgi_format: u32,
+        view_dimension: u32,
+        words: [u32; 8],
+    ) -> Option<u32> {
+        let clean_words = tsharp_key(words);
+        let decoded = DecodedTsharp::decode(&clean_words)?;
+        let submitter = self.submitter.upgrade()?;
+        if let Some(resource_id) = submitter.ensure_placed_texture(decoded.address, placed_desc) {
+            return self.bind_image_descriptor(
+                resource_id,
+                dxgi_format,
+                view_dimension,
+                false,
+                clean_words,
+            );
+        }
+        self.resolve_tsharp_for_filter(dest_va, clean_words, false)
     }
 
     fn bind_image_descriptor(
@@ -419,6 +443,9 @@ impl BridgeDescriptorManager {
         };
         let cache_key = (spec.words, bc_key);
         let mut cache = self.samplers.lock();
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
         if let Some(&(slot, _)) = cache.get(&cache_key) {
             self.write_desc_table_entry(sampler_key, slot, 0);
             return None;
@@ -599,6 +626,215 @@ impl BridgeDescriptorManager {
         // hashing `[w0, w1, w2, w3, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]`.
         None
     }
+
+    /// Decodes a raw 4-dword GFX10 hardware `S#` sampler descriptor (such as a shader-embedded
+    /// literal static sampler from `ShaderArtifactManifest::literal_samplers`) into a Set 0
+    /// `VkSampler`, binds it in `BINDING_SAMPLER`, and inserts `[w0..w3, u32::MAX*4] -> slot`
+    /// into `BINDING_DESCRIPTOR_TABLE`.
+    ///
+    /// Bit layout follows AMD GFX10 `SQ_IMG_SAMP_WORD0..3`:
+    /// - `WORD0`: `CLAMP_X[2:0]`, `CLAMP_Y[5:3]`, `CLAMP_Z[8:6]`, `MAX_ANISO_RATIO[11:9]`,
+    ///   `DEPTH_COMPARE_FUNC[14:12]`, `FORCE_UNNORMALIZED[15]`, `FILTER_MODE[30:29]`.
+    /// - `WORD1`: `MIN_LOD[11:0]`, `MAX_LOD[23:12]` (4.8 unsigned fixed-point).
+    /// - `WORD2`: `LOD_BIAS[13:0]` (signed 5.8 fixed-point), `XY_MAG_FILTER[21:20]`,
+    ///   `XY_MIN_FILTER[23:22]`, `MIP_FILTER[27:26]`.
+    /// - `WORD3`: `BORDER_COLOR_PTR[11:0]`, `BORDER_COLOR_TYPE[31:30]`.
+    pub fn register_literal_sampler(&self, words: [u32; 4]) -> Option<u32> {
+        if self.destroyed.load(Ordering::Acquire) || !self.config.binding_enabled(BINDING_SAMPLER) {
+            return None;
+        }
+        let sampler_key = [
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+        ];
+        let cache_key = (words, [0u32; 4]);
+        let mut cache = self.samplers.lock();
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(&(slot, _)) = cache.get(&cache_key) {
+            self.write_desc_table_entry(sampler_key, slot, 0);
+            return Some(slot);
+        }
+
+        let handle = {
+            let mut alloc = self.allocator.lock();
+            if let Some(sub) = self.submitter.upgrade() {
+                let (_, completed) = sub.retire_seq_watermark();
+                alloc.gc_retired(completed);
+            }
+            alloc.alloc_sampler().ok()?
+        };
+        let slot = handle.index;
+        if slot == 0 || slot >= self.config.sampler_capacity() {
+            let mut alloc = self.allocator.lock();
+            alloc.retire_sampler(handle, 0);
+            alloc.gc_retired(0);
+            return None;
+        }
+
+        let caps = self.device.caps();
+        let mirror_once = if caps.sampler_mirror_clamp_to_edge {
+            vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
+        } else {
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        };
+        let map_gfx10_clamp = |mode: u32| match mode & 7 {
+            0 => vk::SamplerAddressMode::REPEAT,
+            1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            3 | 5 | 7 => mirror_once,
+            _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        };
+        let map_xy_filter = |f: u32| match f & 3 {
+            1 | 3 => vk::Filter::LINEAR,
+            _ => vk::Filter::NEAREST,
+        };
+        let map_gfx10_cmp = |func: u32| match func & 7 {
+            1 => vk::CompareOp::LESS,
+            2 => vk::CompareOp::EQUAL,
+            3 => vk::CompareOp::LESS_OR_EQUAL,
+            4 => vk::CompareOp::GREATER,
+            5 => vk::CompareOp::NOT_EQUAL,
+            6 => vk::CompareOp::GREATER_OR_EQUAL,
+            7 => vk::CompareOp::ALWAYS,
+            _ => vk::CompareOp::NEVER,
+        };
+
+        let w0 = words[0];
+        let w1 = words[1];
+        let w2 = words[2];
+        let w3 = words[3];
+
+        let mut addr_u = map_gfx10_clamp(w0);
+        let mut addr_v = map_gfx10_clamp(w0 >> 3);
+        let addr_w = map_gfx10_clamp(w0 >> 6);
+        let max_aniso_u = 1u32 << ((w0 >> 9) & 7).min(4);
+        let cmp_raw = (w0 >> 12) & 7;
+        let unnormalized = ((w0 >> 15) & 1) != 0;
+        let filter_mode = (w0 >> 29) & 3;
+
+        let mut min_lod = (w1 & 0xFFF) as f32 / 256.0;
+        let mut max_lod = (((w1 >> 12) & 0xFFF) as f32 / 256.0).max(min_lod);
+
+        let bias_raw = w2 & 0x3FFF;
+        let mut lod_bias = (((bias_raw ^ 0x2000) as i32 - 0x2000) as f32 / 256.0)
+            .clamp(-self.max_sampler_lod_bias, self.max_sampler_lod_bias);
+        let mag_filter = map_xy_filter(w2 >> 20);
+        let mut min_filter = map_xy_filter(w2 >> 22);
+        let mip_raw = (w2 >> 26) & 3;
+        let mut mipmap_mode = if mip_raw == 2 {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            vk::SamplerMipmapMode::NEAREST
+        };
+        if mip_raw == 0 {
+            min_lod = 0.0;
+            max_lod = 0.25;
+        }
+
+        let border_color = match (w3 >> 30) & 3 {
+            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        };
+
+        let mut reduction_ci = if caps.sampler_filter_minmax && !unnormalized {
+            match filter_mode {
+                1 => Some(
+                    vk::SamplerReductionModeCreateInfo::default()
+                        .reduction_mode(vk::SamplerReductionMode::MIN),
+                ),
+                2 => Some(
+                    vk::SamplerReductionModeCreateInfo::default()
+                        .reduction_mode(vk::SamplerReductionMode::MAX),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut aniso_enable =
+            !unnormalized && reduction_ci.is_none() && max_aniso_u > 1 && caps.sampler_anisotropy;
+        let max_aniso = (max_aniso_u as f32).min(self.max_sampler_anisotropy);
+        let mut compare_enable = !unnormalized && reduction_ci.is_none() && cmp_raw != 0;
+
+        if unnormalized {
+            // VUID-VkSamplerCreateInfo-unnormalizedCoordinates-01072..01076.
+            let clamp_or_border = |m: vk::SamplerAddressMode| {
+                if m == vk::SamplerAddressMode::CLAMP_TO_BORDER {
+                    m
+                } else {
+                    vk::SamplerAddressMode::CLAMP_TO_EDGE
+                }
+            };
+            addr_u = clamp_or_border(addr_u);
+            addr_v = clamp_or_border(addr_v);
+            min_filter = mag_filter;
+            mipmap_mode = vk::SamplerMipmapMode::NEAREST;
+            lod_bias = 0.0;
+            min_lod = 0.0;
+            max_lod = 0.0;
+            aniso_enable = false;
+            compare_enable = false;
+        }
+
+        let mut ci = vk::SamplerCreateInfo::default()
+            .mag_filter(mag_filter)
+            .min_filter(min_filter)
+            .mipmap_mode(mipmap_mode)
+            .address_mode_u(addr_u)
+            .address_mode_v(addr_v)
+            .address_mode_w(addr_w)
+            .mip_lod_bias(lod_bias)
+            .anisotropy_enable(aniso_enable)
+            .max_anisotropy(max_aniso)
+            .compare_enable(compare_enable)
+            .compare_op(map_gfx10_cmp(cmp_raw))
+            .min_lod(min_lod)
+            .max_lod(max_lod)
+            .border_color(border_color)
+            .unnormalized_coordinates(unnormalized);
+        if let Some(ref mut red) = reduction_ci {
+            ci = ci.push_next(red);
+        }
+
+        // SAFETY: `ci` fields were sanitized against probed device capabilities and Vulkan VUIDs.
+        let sampler = match unsafe { self.device.raw().create_sampler(&ci, None) } {
+            Ok(s) => s,
+            Err(_) => {
+                let mut alloc = self.allocator.lock();
+                alloc.retire_sampler(handle, 0);
+                alloc.gc_retired(0);
+                return None;
+            }
+        };
+
+        if self.config.update_after_bind {
+            let img_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(self.set0)
+                .dst_binding(BINDING_SAMPLER)
+                .dst_array_element(slot)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&img_info)];
+            // SAFETY: `self.set0` supports `UPDATE_AFTER_BIND` and `slot < sampler_capacity`.
+            unsafe {
+                self.device.raw().update_descriptor_sets(&write, &[]);
+            }
+        }
+
+        cache.insert(cache_key, (slot, sampler));
+        self.write_desc_table_entry(sampler_key, slot, 0);
+        tracing::trace!(slot, words = ?words, "register_literal_sampler bound Set 0 literal S#");
+        Some(slot)
+    }
 }
 
 impl DescriptorHook for BridgeDescriptorManager {
@@ -616,11 +852,14 @@ impl DescriptorHook for BridgeDescriptorManager {
                 view_dimension,
                 is_buffer,
                 words,
+                placed_desc,
             } => {
                 if is_buffer {
                     None
                 } else if let Some(id) = resource_id {
                     self.bind_image_descriptor(id, dxgi_format, view_dimension, false, words)
+                } else if let Some(desc) = placed_desc {
+                    self.bind_placed_srv_descriptor(dest_va, &desc, dxgi_format, view_dimension, words)
                 } else {
                     self.resolve_tsharp_for_filter(dest_va, words, false)
                 }

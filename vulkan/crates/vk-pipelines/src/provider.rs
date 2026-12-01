@@ -410,7 +410,11 @@ impl OnlineRustSpirvProvider {
                 hdr.wave_size.lanes(),
                 hdr.user_sgprs,
                 u8::from(hdr.inline_vb_table_abi),
+                u8::from(hdr.spi_ps_input_addr.is_some()),
             ]);
+            if let Some(spi_addr) = hdr.spi_ps_input_addr {
+                h.update(&spi_addr.to_le_bytes());
+            }
             h.update(&hdr.lds_bytes.to_le_bytes());
             for t in hdr.num_threads {
                 h.update(&t.to_le_bytes());
@@ -491,6 +495,7 @@ impl OnlineRustSpirvProvider {
             exports_depth_or_stencil,
             uses_post_depth_coverage,
             early_fragment_tests,
+            literal_samplers: compiled.manifest.literal_samplers,
             spirv_path: None,
         };
 

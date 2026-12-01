@@ -785,6 +785,7 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
             view_dimension: 2,
             is_buffer: false,
             words: w_1d,
+            placed_desc: None,
         })
         .expect("1D SRV slot");
     let mut chk = w_1d;
@@ -815,6 +816,7 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
             view_dimension: 5,
             is_buffer: false,
             words: w_2da,
+            placed_desc: None,
         })
         .expect("2DArray sRGB subrange SRV slot");
     let mut chk = w_2da;
@@ -848,6 +850,7 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
             view_dimension: 9, // TEXTURECUBE
             is_buffer: false,
             words: w_cube,
+            placed_desc: None,
         })
         .expect("Cube SRV slot");
     let mut chk = w_cube;
@@ -880,6 +883,7 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
             view_dimension: 8,
             is_buffer: false,
             words: w_3d,
+            placed_desc: None,
         })
         .expect("3D SRV slot");
     let mut chk = w_3d;
@@ -946,6 +950,7 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
             view_dimension: 5, // TEXTURE2DARRAY descriptor request on 3D image -> safe Dim3d
             is_buffer: false,
             words: w_3d_as_2da_mip1,
+            placed_desc: None,
         })
         .expect("3D mip 1 SRV slot");
     let mut chk = w_3d_as_2da_mip1;
@@ -1177,4 +1182,41 @@ fn pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl() {
         host.instance(),
         "pass2b_bindless_index0_fallback_and_non2d_kind_bits_vvl",
     );
+}
+
+#[test]
+fn pass2b_literal_sampler_registration_vvl() {
+    let host = boot_vvl_host();
+    let dm = host.descriptor_manager();
+
+    // Linear clamp-to-edge literal GFX10 S#: CLAMP_X/Y/Z=2 (0x92), MAX_LOD=12.0 (0xC00<<12),
+    // MAG/MIN=LINEAR (1<<20 | 1<<22), MIP=POINT (1<<26).
+    let linear_clamp = [0x0000_0092u32, 0x00C0_0000, 0x0450_0000, 0x0000_0000];
+    // Point wrap literal GFX10 S#: CLAMP_X/Y/Z=0, MIP=NONE (0), BORDER=OPAQUE_WHITE (2<<30).
+    let point_wrap = [0x0000_0000u32, 0x0000_0000, 0x0000_0000, 0x8000_0000];
+    // Unnormalized literal GFX10 S#: FORCE_UNNORMALIZED (bit 15) + WRAP (must sanitize cleanly).
+    let unorm_samp = [0x0000_8000u32, 0x0000_0000, 0x0050_0000, 0x4000_0000];
+
+    let s0 = dm
+        .register_literal_sampler(linear_clamp)
+        .expect("register linear clamp literal S#");
+    let s0_dup = dm
+        .register_literal_sampler(linear_clamp)
+        .expect("cache hit for identical literal S#");
+    assert_ne!(s0, 0, "literal sampler must allocate non-fallback slot");
+    assert_eq!(s0, s0_dup, "identical literal S# must reuse cached slot");
+
+    let s1 = dm
+        .register_literal_sampler(point_wrap)
+        .expect("register point wrap literal S#");
+    let s2 = dm
+        .register_literal_sampler(unorm_samp)
+        .expect("register unnormalized literal S#");
+    assert_ne!(s0, s1);
+    assert_ne!(s1, s2);
+    assert_eq!(dm.lookup_sampler_slot(linear_clamp, [0.0; 4]), Some(s0));
+    assert_eq!(dm.lookup_sampler_slot(point_wrap, [0.0; 4]), Some(s1));
+    assert_eq!(dm.lookup_sampler_slot(unorm_samp, [0.0; 4]), Some(s2));
+
+    assert_zero_vvl(host.instance(), "pass2b_literal_sampler_registration_vvl");
 }

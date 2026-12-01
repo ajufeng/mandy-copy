@@ -894,3 +894,219 @@ fn vvl_overlapping_readbacks_preserve_concurrent_cpu_write_and_abort_never_stall
 
     assert_zero_vvl(&host, "overlapping_readbacks_and_abort_cleanup");
 }
+
+#[test]
+fn vvl_placed_srv_materializes_title_cpu_texture_reuses_and_retires_on_shape_change() {
+    let host = boot_vvl_host(None);
+
+    // Map a resident 64 KiB XMem page with non-zero RGBA8 pixel data — NO `CreateCommittedResource`
+    // or `CreatePlacedResource` is ever called for this address!
+    let aspace = host.address_space();
+    let placed_va = VA_XMEM_START + 0x20_0000;
+    let sec = SectionView::try_new_zeroed().expect("alloc placed texture SectionView");
+    let frame = aspace
+        .allocate_physical_frame(Some(Arc::clone(&sec)), true, WritePolicy::CpuPreferred)
+        .expect("alloc placed texture frame");
+    aspace.map_va(placed_va, frame, 1, 0).expect("map placed_va");
+
+    let mut tex_bytes = vec![0u8; 256 * 16]; // 16 rows x 256B linear pitch (16x16 RGBA8)
+    for row in 0..16usize {
+        for x in 0..16usize {
+            let off = row * 256 + x * 4;
+            tex_bytes[off..off + 4].copy_from_slice(&[0xAA, 0x55, 0xCC, 0xFF]);
+        }
+    }
+    sec.write_bytes(0, &tex_bytes).unwrap();
+
+    let dev = host.device_x().as_raw();
+    type CreateDescHeapFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        *const D3d12DescriptorHeapDesc,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32;
+    type GetCpuStartFn = unsafe extern "win64" fn(*mut HeapXObject) -> u64;
+    type CreatePlacedSrvXFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        *const D3d12ResourceDesc,
+        *const u32,
+        D3d12CpuDescriptorHandle,
+    );
+    // SAFETY: Validated `DeviceX` COM vtable slots.
+    let (create_desc_heap, create_placed_srv_x): (CreateDescHeapFn, CreatePlacedSrvXFn) = unsafe {
+        (
+            vtable_fn(dev, device_slots::CREATE_DESCRIPTOR_HEAP),
+            vtable_fn(dev, device_slots::CREATE_PLACED_SHADER_RESOURCE_VIEW_X),
+        )
+    };
+    let heap_desc = D3d12DescriptorHeapDesc {
+        heap_type: 0,
+        num_descriptors: 8,
+        flags: 1,
+        node_mask: 0,
+    };
+    let mut raw_heap: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Valid COM creation arguments.
+    let heap_hr =
+        unsafe { create_desc_heap(dev, &heap_desc, &IID_ID3D12_DESCRIPTOR_HEAP, &mut raw_heap) };
+    assert_eq!(heap_hr, S_OK);
+    // SAFETY: Ownership transferred from COM creation.
+    let desc_heap = unsafe { ComPtr::from_raw_owned(raw_heap.cast::<HeapXObject>()) }.unwrap();
+    // SAFETY: Valid `HeapX` vtable slot.
+    let get_cpu_start: GetCpuStartFn = unsafe {
+        vtable_fn(
+            desc_heap.as_raw(),
+            heap_slots::GET_CPU_DESCRIPTOR_HANDLE_FOR_HEAP_START,
+        )
+    };
+    // SAFETY: Valid `HeapX` COM pointer.
+    let heap_cpu_start = unsafe { get_cpu_start(desc_heap.as_raw()) };
+    assert_ne!(heap_cpu_start, 0);
+
+    // 1. Call `CreatePlacedShaderResourceViewX` (slot 70) over unbacked title memory.
+    let desc_a = D3d12ResourceDesc {
+        dimension: 3, // Texture2D
+        alignment: 0,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // R8G8B8A8_UNORM
+        sample_desc: vk_d3d12x::DxgiSampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0x100, // Linear
+        flags: 0,
+    };
+    let mut srv_words = [0u32; 12];
+    srv_words[0] = 28;
+    srv_words[1] = 4; // Texture2D
+    srv_words[2] = 0x1688;
+    srv_words[4] = 1;
+    srv_words[10] = placed_va as u32;
+    srv_words[11] = (placed_va >> 32) as u32;
+
+    let slot0 = D3d12CpuDescriptorHandle {
+        ptr: heap_cpu_start,
+    };
+    // SAFETY: Valid `dev`, `desc_a`, 12-dword `srv_words`, and live shader-visible descriptor slot.
+    unsafe { create_placed_srv_x(dev, &desc_a, srv_words.as_ptr(), slot0) };
+    // SAFETY: `heap_cpu_start` is a live shader-visible `HeapX` buffer.
+    let tsharp_a = unsafe { *(heap_cpu_start as *const [u32; 8]) };
+    assert_eq!(
+        tsharp_a[6] >> 28,
+        TSHARP_INDEX_TAG_NIBBLE,
+        "slot 70 must materialize unbacked title-placed texture and stamp Set 0 tag"
+    );
+    let id_a = host
+        .submitter()
+        .lookup_texture_id_by_va(placed_va, None)
+        .expect("materialized placed texture must be registered at placed_va");
+
+    // 2. Calling slot 70 again with identical shape reuses the exact same materialized ResourceId.
+    let slot1 = D3d12CpuDescriptorHandle {
+        ptr: heap_cpu_start + 32,
+    };
+    // SAFETY: Valid `dev`, `desc_a`, `srv_words`, and slot 1.
+    unsafe { create_placed_srv_x(dev, &desc_a, srv_words.as_ptr(), slot1) };
+    assert_eq!(
+        host.submitter().lookup_texture_id_by_va(placed_va, None),
+        Some(id_a),
+        "compatible slot-70 view must reuse materialized texture without duplicating VkImage"
+    );
+
+    // Submit a command list to exercise `CpuTextureSyncManager` upload of the materialized texture.
+    let mut rec1 = CommandRecorder::new(CommandListType::Direct);
+    let list1 = rec1.close().expect("close list1");
+    let receipts1 = host
+        .submitter()
+        .enqueue_recorded_list(QueueRole::Direct, list1, WaitSet::new(), &[], None)
+        .expect("enqueue list1");
+    for r in receipts1 {
+        let out = r.wait().expect("dispatch list1");
+        assert!(
+            host.scheduler_handle()
+                .wait_ticket(out.ticket, Duration::from_secs(3))
+                .unwrap()
+        );
+    }
+
+    // 3. Reusing `placed_va` with an incompatible shape cleanly retires `id_a` and creates `id_b`.
+    let desc_b = D3d12ResourceDesc {
+        width: 32,
+        height: 8,
+        ..desc_a
+    };
+    // SAFETY: Valid `dev`, `desc_b`, `srv_words`, and slot 0.
+    unsafe { create_placed_srv_x(dev, &desc_b, srv_words.as_ptr(), slot0) };
+    let id_b = host
+        .submitter()
+        .lookup_texture_id_by_va(placed_va, None)
+        .expect("replacement placed texture registered");
+    assert_ne!(
+        id_b, id_a,
+        "incompatible slot-70 shape at same VA must retire old image and allocate a fresh ResourceId"
+    );
+    let _ = host.submitter().reclaim_retired().expect("reclaim retired");
+
+    // 4. Live COM texture at `placed_va2` with same shape (32x8) but incompatible format (R8_UNORM
+    //    vs R8G8B8A8_UNORM) must NOT be aliased by `ensure_placed_texture` — slot 70 must
+    //    materialize a compatible placed texture instead!
+    type CreatePlacedAtAddrFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        u64,
+        *const D3d12ResourceDesc,
+        u32,
+        *const c_void,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> i32;
+    // SAFETY: Validated `DeviceX` slot 133 (`CreatePlacedResourceAtAddressX`).
+    let create_placed_at_addr: CreatePlacedAtAddrFn =
+        unsafe { vtable_fn(dev, device_slots::CREATE_PLACED_RESOURCE_AT_ADDRESS_X) };
+    let placed_va2 = VA_XMEM_START + 0x90_0000;
+    let r8_com_desc = D3d12ResourceDesc {
+        format: 61, // DXGI_FORMAT_R8_UNORM
+        ..desc_b
+    };
+    let mut raw_com_tex: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Valid COM creation arguments.
+    let com_hr = unsafe {
+        create_placed_at_addr(
+            dev,
+            placed_va2,
+            &r8_com_desc,
+            0,
+            std::ptr::null(),
+            &IID_ID3D12_RESOURCE,
+            &mut raw_com_tex,
+        )
+    };
+    assert_eq!(com_hr, S_OK);
+    // SAFETY: Ownership transferred from COM creation.
+    let _com_tex = unsafe { ComPtr::from_raw_owned(raw_com_tex.cast::<ResourceXObject>()) }.unwrap();
+    let com_id = host
+        .submitter()
+        .lookup_texture_id_by_va(placed_va2, None)
+        .expect("COM R8 texture registered");
+
+    let mut srv_words2 = srv_words;
+    srv_words2[10] = placed_va2 as u32;
+    srv_words2[11] = (placed_va2 >> 32) as u32;
+    // SAFETY: Valid `dev`, `desc_b` (R8G8B8A8_UNORM), `srv_words2`, and slot 1.
+    unsafe { create_placed_srv_x(dev, &desc_b, srv_words2.as_ptr(), slot1) };
+    let placed_id2 = host
+        .submitter()
+        .lookup_texture_id_by_va(placed_va2, None)
+        .expect("compatible placed RGBA8 texture materialized");
+    assert_ne!(
+        placed_id2, com_id,
+        "ensure_placed_texture must not alias a same-shape COM texture of incompatible format"
+    );
+
+    assert_zero_vvl(
+        &host,
+        "placed_srv_materializes_title_cpu_texture_reuses_and_retires",
+    );
+}

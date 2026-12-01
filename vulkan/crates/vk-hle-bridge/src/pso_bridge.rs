@@ -24,7 +24,8 @@ use vk_textures::FormatSupport;
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::pso_helpers::{
     decode_raw_spirv_stage, detect_native_graphics_stage, effective_code_base,
-    is_recognized_container, is_raw_spirv, map_decode_wave, native_vs_header_from_blob_b,
+    is_recognized_container, is_raw_spirv, map_decode_wave, native_ps_header_from_blob_a,
+    native_vs_header_from_blob_b,
 };
 use crate::submitter::LiveVulkanSubmitter;
 
@@ -546,6 +547,15 @@ impl BridgePipelineHook {
             }
         };
 
+        if !artifact.manifest.literal_samplers.is_empty()
+            && let Some(submitter) = self.submitter.upgrade()
+            && let Some(dm) = submitter.descriptor_mgr.read().as_ref().and_then(Weak::upgrade)
+        {
+            for &words in &artifact.manifest.literal_samplers {
+                let _ = dm.register_literal_sampler(words);
+            }
+        }
+
         let writes_buffer = artifact.manifest.writes_buffer;
         let input = ShaderStageInput::new(artifact.spirv, artifact.spec_digest, writes_buffer);
         Some((input, writes_buffer))
@@ -667,6 +677,7 @@ impl BridgePipelineHook {
             if let Some((vs_bytes, vs_va)) = vs_blob {
                 let mut inline_vb = false;
                 let synth_hdr = if !is_recognized_container(vs_bytes)
+                    && !is_raw_spirv(vs_bytes)
                     && let Some(ref bb) = blob_b
                     && !bb.elements.is_empty()
                 {
@@ -792,23 +803,38 @@ impl BridgePipelineHook {
         // Propagate PSO integer RTV attachment formats (`*_UINT` / `*_SINT`, e.g. `R32G32_UINT`)
         // into fragment-shader compilation so raw native PS blobs emit matching integer outputs.
         let mrt_int_masks = compute_mrt_int_masks(&desc.rendering.color_formats);
+        let ps_spi_addr = req
+            .blob_a_state
+            .as_ref()
+            .and_then(|ba| ba.spi_ps_input_addr);
         let (ps_input, ps_writes, ps_code_base) = match ps_blob {
-            Some((bytes, ps_va)) => match self.resolve_stage_input(
-                bytes,
-                ShaderStageKind::Fragment,
-                None,
-                req.id.0,
-                mrt_int_masks,
-            ) {
-                Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
-                None => {
-                    tracing::debug!(
-                        pso_id = req.id.0,
-                        "provided fragment shader blob failed to resolve; aborting graphics PSO registration"
-                    );
-                    return;
+            Some((bytes, ps_va)) => {
+                let synth_ps_hdr = if !is_recognized_container(bytes)
+                    && !is_raw_spirv(bytes)
+                    && let Some(spi_addr) = ps_spi_addr
+                {
+                    let (wave, _) = self.cached_native_probe(bytes);
+                    Some(native_ps_header_from_blob_a(bytes, wave, spi_addr))
+                } else {
+                    None
+                };
+                match self.resolve_stage_input(
+                    bytes,
+                    ShaderStageKind::Fragment,
+                    synth_ps_hdr.as_ref(),
+                    req.id.0,
+                    mrt_int_masks,
+                ) {
+                    Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
+                    None => {
+                        tracing::debug!(
+                            pso_id = req.id.0,
+                            "provided fragment shader blob failed to resolve; aborting graphics PSO registration"
+                        );
+                        return;
+                    }
                 }
-            },
+            }
             None => (None, false, 0),
         };
         let code_base = if primary_code_base != 0 {

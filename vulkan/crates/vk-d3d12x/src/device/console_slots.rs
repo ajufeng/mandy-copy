@@ -153,50 +153,48 @@ pub(crate) unsafe extern "win64" fn dev_create_placed_srv_x(
             encode_vsharp(placed_va.saturating_add(off), bytes, srv.param3)
         } else {
             let img_type = infer_placed_image_type(res_desc, srv.view_dimension);
-            let res_mips = u32::from(res_desc.mip_levels).max(1);
+            let res_mips = super::resource_layout::effective_mip_levels(res_desc);
             let res_layers = u32::from(res_desc.depth_or_array_size).max(1);
-            let (first_mip, mip_count, first_layer, layer_count) = match srv.view_dimension {
-                2 | 4 => {
-                    let m = if srv.param1 == 0 || srv.param1 == u32::MAX {
-                        res_mips
-                    } else {
-                        srv.param1
-                    };
-                    (srv.param0, m, 0, 1)
+            let rem_mips = |first_mip: u32, requested: u32| {
+                if requested == 0 || requested == u32::MAX {
+                    res_mips.saturating_sub(first_mip).max(1)
+                } else {
+                    requested
                 }
+            };
+            let (first_mip, mip_count, first_layer, layer_count) = match srv.view_dimension {
+                2 | 4 => (srv.param0, rem_mips(srv.param0, srv.param1), 0, 1),
                 3 | 5 => {
-                    let m = if srv.param1 == 0 || srv.param1 == u32::MAX {
-                        res_mips
+                    let l = if srv.param3 == 0 || srv.param3 == u32::MAX {
+                        res_layers.saturating_sub(srv.param2).max(1)
                     } else {
-                        srv.param1
+                        srv.param3
                     };
-                    (srv.param0, m, srv.param2, srv.param3.max(1))
+                    (srv.param0, rem_mips(srv.param0, srv.param1), srv.param2, l)
                 }
                 6 => (0, 1, 0, 1),
-                7 => (0, 1, srv.param0, srv.param1.max(1)),
-                8 => {
-                    let m = if srv.param1 == 0 || srv.param1 == u32::MAX {
-                        res_mips
+                7 => {
+                    let l = if srv.param1 == 0 || srv.param1 == u32::MAX {
+                        res_layers.saturating_sub(srv.param0).max(1)
                     } else {
                         srv.param1
                     };
-                    (srv.param0, m, 0, res_layers)
+                    (0, 1, srv.param0, l)
                 }
-                9 => {
-                    let m = if srv.param1 == 0 || srv.param1 == u32::MAX {
-                        res_mips
-                    } else {
-                        srv.param1
-                    };
-                    (srv.param0, m, 0, 6)
-                }
+                8 => (srv.param0, rem_mips(srv.param0, srv.param1), 0, res_layers),
+                9 => (srv.param0, rem_mips(srv.param0, srv.param1), 0, 6),
                 10 => {
-                    let m = if srv.param1 == 0 || srv.param1 == u32::MAX {
-                        res_mips
+                    let c = if srv.param3 == 0 || srv.param3 == u32::MAX {
+                        (res_layers.saturating_sub(srv.param2) / 6).max(1)
                     } else {
-                        srv.param1
+                        srv.param3
                     };
-                    (srv.param0, m, srv.param2, srv.param3.max(1).saturating_mul(6))
+                    (
+                        srv.param0,
+                        rem_mips(srv.param0, srv.param1),
+                        srv.param2,
+                        c.saturating_mul(6),
+                    )
                 }
                 _ => (0, res_mips, 0, res_layers),
             };
@@ -238,6 +236,7 @@ pub(crate) unsafe extern "win64" fn dev_create_placed_srv_x(
                 view_dimension: srv.view_dimension,
                 is_buffer,
                 words,
+                placed_desc: (!is_buffer && placed_va != 0).then_some(*res_desc),
             },
             6,
         );
@@ -298,7 +297,7 @@ pub(crate) unsafe extern "win64" fn dev_create_placed_uav_x(
             encode_vsharp(placed_va.saturating_add(off), bytes, uav.param3)
         } else {
             let img_type = infer_placed_image_type(res_desc, uav.view_dimension);
-            let res_mips = u32::from(res_desc.mip_levels).max(1);
+            let res_mips = super::resource_layout::effective_mip_levels(res_desc);
             let res_layers = u32::from(res_desc.depth_or_array_size).max(1);
             let (mip_slice, first_layer, layer_count) = match uav.view_dimension {
                 2 | 4 => (uav.param0, 0, 1),

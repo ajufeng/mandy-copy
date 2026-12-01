@@ -22,6 +22,23 @@ pub const COMPOSE_FLAG_OPAQUE: u32 = 1 << 4;
 pub const COMPOSE_FLAG_LINEAR_INPUT: u32 = 1 << 5;
 /// Push-constant flag: input SDR plane uses pure gamma 2.2 instead of piecewise sRGB.
 pub const COMPOSE_FLAG_GAMMA22_INPUT: u32 = 1 << 6;
+/// Bit 31 of [`ComposePushConstants::fps_overlay`] enabling the top-left GPU FPS counter HUD.
+pub const FPS_OVERLAY_ENABLE_BIT: u32 = 1 << 31;
+
+/// Packs an optional FPS value into [`ComposePushConstants::fps_overlay`]
+/// (`0` when disabled; `FPS_OVERLAY_ENABLE_BIT | fps_tenths.clamp(0, 9999)` when enabled).
+#[inline]
+pub fn encode_fps_overlay(fps: Option<f32>) -> u32 {
+    let Some(v) = fps else {
+        return 0;
+    };
+    let tenths = if v.is_finite() && v > 0.0 {
+        (v * 10.0).round().clamp(0.0, 9999.0) as u32
+    } else {
+        0
+    };
+    FPS_OVERLAY_ENABLE_BIT | tenths
+}
 
 /// Output transfer function applied by [`crate::PresentComposer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -140,6 +157,8 @@ pub struct ComposeParams {
     pub sdr_white_nits: f32,
     /// HDR10 content peak luminance in nits for HDR->SDR shoulder tone mapping (default `1000.0`).
     pub hdr_peak_nits: f32,
+    /// Optional live FPS value rendered as a crisp top-left in-frame GPU overlay (`None` = disabled).
+    pub fps_overlay: Option<f32>,
 }
 
 impl ComposeParams {
@@ -151,6 +170,7 @@ impl ComposeParams {
             output_transfer,
             sdr_white_nits: 203.0,
             hdr_peak_nits: 1000.0,
+            fps_overlay: None,
         }
     }
 
@@ -166,7 +186,15 @@ impl ComposeParams {
             output_transfer,
             sdr_white_nits: 203.0,
             hdr_peak_nits: 1000.0,
+            fps_overlay: None,
         }
+    }
+
+    /// Enables or disables the top-left in-frame GPU FPS overlay with `fps` (`None` disables).
+    #[inline]
+    pub const fn with_fps_overlay(mut self, fps: Option<f32>) -> Self {
+        self.fps_overlay = fps;
+        self
     }
 
     /// Applies the `_SRGB` swapchain double-gamma guard ([`effective_output_transfer`]) so a
@@ -209,8 +237,10 @@ pub struct ComposePushConstants {
     pub sdr_input_gamma22: u32,
     /// HDR10 peak luminance in nits.
     pub hdr_peak_nits: f32,
+    /// Packed top-left GPU FPS overlay word (`0` = disabled, bit 31 = enabled, bits 0..30 = tenths).
+    pub fps_overlay: u32,
     /// Alignment padding.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
 }
 
 const _: () = {
@@ -434,7 +464,8 @@ pub fn build_compose_push_constants(
         height: dst_extent.height,
         sdr_input_gamma22,
         hdr_peak_nits: params.hdr_peak_nits,
-        pad: [0; 3],
+        fps_overlay: encode_fps_overlay(params.fps_overlay),
+        pad: [0; 2],
     })
 }
 
@@ -496,5 +527,26 @@ mod tests {
         let pc = build_compose_push_constants(&params, SurfaceExtent::new(64, 64)).unwrap();
         assert_eq!(pc.flags0 & COMPOSE_FLAG_GAMMA22_INPUT, 0);
         assert_ne!(pc.flags1 & COMPOSE_FLAG_GAMMA22_INPUT, 0);
+    }
+
+    #[test]
+    fn encode_fps_overlay_packs_tenths_clamps_and_handles_disabled_or_non_finite() {
+        assert_eq!(encode_fps_overlay(None), 0);
+        assert_eq!(encode_fps_overlay(Some(0.0)), FPS_OVERLAY_ENABLE_BIT);
+        assert_eq!(encode_fps_overlay(Some(60.0)), FPS_OVERLAY_ENABLE_BIT | 600);
+        assert_eq!(
+            encode_fps_overlay(Some(59.96)),
+            FPS_OVERLAY_ENABLE_BIT | 600
+        );
+        assert_eq!(
+            encode_fps_overlay(Some(1234.5)),
+            FPS_OVERLAY_ENABLE_BIT | 9999
+        );
+        assert_eq!(encode_fps_overlay(Some(-5.0)), FPS_OVERLAY_ENABLE_BIT);
+        assert_eq!(encode_fps_overlay(Some(f32::NAN)), FPS_OVERLAY_ENABLE_BIT);
+        assert_eq!(
+            encode_fps_overlay(Some(f32::INFINITY)),
+            FPS_OVERLAY_ENABLE_BIT
+        );
     }
 }

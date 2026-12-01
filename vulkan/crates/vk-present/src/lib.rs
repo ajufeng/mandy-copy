@@ -21,9 +21,10 @@ pub use compose_spv::COMPOSE_SHADER_SPV;
 pub use composer::{
     COMPOSE_FLAG_GAMMA22_INPUT, COMPOSE_FLAG_HDR10_INPUT, COMPOSE_FLAG_LINEAR_INPUT,
     COMPOSE_FLAG_OPAQUE, COMPOSE_FLAG_POINT, COMPOSE_FLAG_SRGB_VIEW, COMPOSE_FLAG_STRAIGHT_ALPHA,
-    ComposeParams, ComposePushConstants, PlaneDesc, PresentComposer, ReadbackBuffer, ScalingMode,
-    TexelRect, TransferFunction, build_compose_push_constants, compute_dest_rect,
-    effective_output_transfer, is_srgb_format, nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
+    ComposeParams, ComposePushConstants, FPS_OVERLAY_ENABLE_BIT, PlaneDesc, PresentComposer,
+    ReadbackBuffer, ScalingMode, TexelRect, TransferFunction, build_compose_push_constants,
+    compute_dest_rect, effective_output_transfer, encode_fps_overlay, is_srgb_format,
+    nits_to_pq_f32, srgb_decode_f32, srgb_encode_f32,
 };
 pub use error::PresentError;
 pub use fps::{

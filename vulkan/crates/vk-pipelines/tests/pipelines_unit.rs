@@ -532,6 +532,7 @@ fn shader_providers_manifest_validation_online_compile_and_fallback() {
         exports_depth_or_stencil: false,
         uses_post_depth_coverage: false,
         early_fragment_tests: true,
+        literal_samplers: Vec::new(),
         spirv_path: Some("test_ps.spv".to_owned()),
     };
 
@@ -655,6 +656,10 @@ fn blob_a_effective_mask_stub_safety_dynamic_states_and_sample_mask_twin() {
     raw_blob[0x7C..0x80].copy_from_slice(&0x00CC_0010u32.to_le_bytes()); // MODE=1 (normal)
     raw_blob[0xCC..0xD0].copy_from_slice(&0x0000_005Fu32.to_le_bytes()); // CB_TARGET_MASK: MRT0=0xF, MRT1=0x5(RB)
     let blob_a = BlobAPsoState::from_raw_blob_a(&raw_blob).expect("decode blob A");
+    assert_eq!(blob_a.spi_ps_input_addr, None);
+    raw_blob[0x58..0x5C].copy_from_slice(&0x8002u32.to_le_bytes()); // PERSP_CENTER | POS_FIXED_PT
+    let blob_a_spi = BlobAPsoState::from_raw_blob_a(&raw_blob).expect("decode blob A with spi");
+    assert_eq!(blob_a_spi.spi_ps_input_addr, Some(0x8002));
     let mut gfx = GraphicsPsoDesc::default();
     gfx.rendering.color_formats.push(vk::Format::R8G8B8A8_UNORM);
     gfx.rendering.color_formats.push(vk::Format::R32_UINT); // integer target disables blend!
@@ -991,6 +996,7 @@ fn round2_regression_path_traversal_digests_phi_hoist_journal_vuid_priority_lto(
         exports_depth_or_stencil: false,
         uses_post_depth_coverage: false,
         early_fragment_tests: false,
+        literal_samplers: Vec::new(),
         spirv_path: Some(spirv_path.to_owned()),
     };
 

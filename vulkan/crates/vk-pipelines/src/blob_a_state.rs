@@ -4,6 +4,7 @@ use ash::vk;
 use smallvec::SmallVec;
 use vk_rdna_decode::blob_a::{
     BlendRegisters, DepthRasterRegisters, decode_blob_a_blend, decode_blob_a_depth_raster,
+    decode_blob_a_ps_input_addr,
 };
 use vk_rdna_decode::{BlobBState, ComponentType};
 
@@ -17,6 +18,10 @@ use crate::pso::{
 pub struct BlobAPsoState {
     pub blend: Option<BlendRegisters>,
     pub depth_raster: Option<DepthRasterRegisters>,
+    /// Pixel-shader `SPI_PS_INPUT_ADDR` register (`+0x58` VS / `+0xAC` MS) controlling VGPR
+    /// delivery order (`PERSP_*`, `LINEAR_*`, `POS_X/Y/Z/W`, `FRONT_FACE`, `ANCILLARY`,
+    /// `SAMPLE_COVERAGE`, `POS_FIXED_PT`).
+    pub spi_ps_input_addr: Option<u32>,
 }
 
 impl BlobAPsoState {
@@ -24,12 +29,14 @@ impl BlobAPsoState {
     pub fn from_raw_blob_a(blob: &[u8]) -> Option<Self> {
         let blend = decode_blob_a_blend(blob);
         let depth_raster = decode_blob_a_depth_raster(blob);
-        if blend.is_none() && depth_raster.is_none() {
+        let spi_ps_input_addr = decode_blob_a_ps_input_addr(blob);
+        if blend.is_none() && depth_raster.is_none() && spi_ps_input_addr.is_none() {
             return None;
         }
         Some(Self {
             blend,
             depth_raster,
+            spi_ps_input_addr,
         })
     }
 
@@ -41,6 +48,7 @@ impl BlobAPsoState {
         Self {
             blend,
             depth_raster,
+            spi_ps_input_addr: None,
         }
     }
 

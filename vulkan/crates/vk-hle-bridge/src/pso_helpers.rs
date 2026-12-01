@@ -160,3 +160,42 @@ pub(crate) fn native_vs_header_from_blob_b<'a>(
         code: Cow::Borrowed(strip_native_rdna2_prologue(code)),
     }
 }
+
+/// Synthesizes a minimal native [`ProgramHeader`] for a slot-57 Pixel Shader carrying its
+/// State Blob A `SPI_PS_INPUT_ADDR` register so the compiler populates VGPR inputs in exact
+/// hardware delivery order (including `POS_FIXED_PT`, `FRONT_FACE`, `ANCILLARY`, etc.).
+pub(crate) fn native_ps_header_from_blob_a<'a>(
+    code: &'a [u8],
+    wave_size: DecodeWaveSize,
+    spi_ps_input_addr: u32,
+) -> ProgramHeader<'a> {
+    ProgramHeader {
+        stage: DecodeStage::Ps,
+        wave_size,
+        lds_bytes: 0,
+        user_sgprs: 0,
+        vgpr_count: 0,
+        sgpr_count: 0,
+        db_shader_control: None,
+        spi_ps_input_addr: Some(spi_ps_input_addr),
+        compute_rsrc1: None,
+        compute_rsrc2: None,
+        num_threads: [0; 3],
+        max_vertices: 0,
+        max_primitives: 0,
+        mesh_topology: 0,
+        clip_cntl: 0,
+        ps_inputs: Vec::new(),
+        vs_inputs: Vec::new(),
+        producer_outputs: Vec::new(),
+        export_patches: Vec::new(),
+        isg1: Vec::new(),
+        osg1: Vec::new(),
+        psg1: Vec::new(),
+        psv0: None,
+        rdef: None,
+        sfi0: None,
+        inline_vb_table_abi: false,
+        code: Cow::Borrowed(strip_native_rdna2_prologue(code)),
+    }
+}
