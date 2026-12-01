@@ -2038,6 +2038,13 @@ class FunctionTranslator:
         a.movz(T0, kind, 0, sf=0)
         a.bl("rt_mkflags")
 
+    def _ensure_eflags(self, ins):
+        prod = self.arm_path.get(ins.addr)
+        if prod is None or prod.mnem in ("popf", "sahf") or prod.addr in self.mat:
+            return
+        kind = 2 if prod.mnem in LOGIC_KIND else (1 if prod.mnem in SUB_KIND else 0)
+        self._mkflags(kind)
+
     # -- condition emission ----------------------------------------------------
     # arm cond encodings for a cc given the producer mnemonic. Values:
     #   "eq"..  single arm cond, "al" always, None = never taken,
@@ -2222,7 +2229,7 @@ class FunctionTranslator:
                 a.bfi(T1, T0, 0, 8)                # low byte := ah flag bits
                 a.stur(T1, CTX_REG, CTX_EFLAGS, size=8)
             else:
-                self._mkflags(0)
+                self._ensure_eflags(ins)
                 a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
                 a.bfi(GMAP[0], T0, 8, 8)
             self.arm_path[ins.addr] = ins
@@ -2539,7 +2546,7 @@ class FunctionTranslator:
             else:
                 self._store(ins, op, T0)
         elif m == "pushf":
-            self._mkflags(0)
+            self._ensure_eflags(ins)
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
             a.orr_i(T0, T0, 2, sf=0)
             a.ldr(T1, CTX_REG, CTX_DF, size=4)

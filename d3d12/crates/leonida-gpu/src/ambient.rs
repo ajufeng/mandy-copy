@@ -600,6 +600,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     // Ported from cocainebunnylaboratories/cblvictoryvi 1bf62e1 (after Belobug/VIctory-Belobug-AMD 81ebb7bd, GPL-3.0).
     if (MAGENTA_DROP && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // The same for a neon green far above red and blue (`LEONIDA_AMBIENT_GREEN=1`) and a blue far above green
+    // and above red (`LEONIDA_AMBIENT_BLUE=1`). After lobomfz/VIctory-xmem 5a60834 (GPL-3.0), from coastingVI
+    // via dfmbrollins/victory-linux-nvidia.
+    if (GREEN_DROP && was.g > 1.8 * max(was.r, was.b) && was.g > 0.05) was = 0.0;
+    if (BLUE_DROP && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
@@ -654,19 +659,35 @@ fn near_found() -> bool {
     *ON.get_or_init(|| crate::switch::on("LEONIDA_AMBIENT_NEAR"))
 }
 
+/// Leonida: which other colours of garbage the light pass drops from what the title's probe resolve left, as
+/// it drops magenta (`LEONIDA_AMBIENT_MAGENTA`): neon green (`LEONIDA_AMBIENT_GREEN=1`) and blue
+/// (`LEONIDA_AMBIENT_BLUE=1`). Off by default: seen on Linux with RADV (lobomfz/VIctory-xmem 5a60834), not yet
+/// on a Windows driver, and a strongly green or blue light that is real would go too.
+fn colour_drops() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| (crate::switch::on("LEONIDA_AMBIENT_GREEN"), crate::switch::on("LEONIDA_AMBIENT_BLUE")))
+}
+
+/// The passes' source for the part `part`, with the magenta, green and blue drops and the near estimate on
+/// or off as `[magenta, green, blue, near]` says.
+fn source(part: &str, [magenta, green, blue, near]: [bool; 4]) -> String {
+    format!(
+        "#define {part}\n#define MAGENTA_DROP {}\n#define GREEN_DROP {}\n#define BLUE_DROP {}\n\
+         #define NEAR_FOUND {}\n{SOURCE}",
+        u32::from(magenta),
+        u32::from(green),
+        u32::from(blue),
+        u32::from(near),
+    )
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(
-            &format!(
-                "#define {part}\n#define MAGENTA_DROP {}\n#define NEAR_FOUND {}\n{SOURCE}",
-                u32::from(crate::toggled!("LEONIDA_AMBIENT_MAGENTA")),
-                u32::from(near_found()),
-            ),
-            entry,
-            s!("cs_5_1"),
-        )?;
+        let (green, blue) = colour_drops();
+        let options = [crate::toggled!("LEONIDA_AMBIENT_MAGENTA"), green, blue, near_found()];
+        let code = crate::host::compile(&source(part, options), entry, s!("cs_5_1"))?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
@@ -867,5 +888,15 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// The part that drops garbage colours compiles with every drop on and with every one off (no device
+    /// needed, unlike [`the_passes_build`]).
+    #[test]
+    fn the_colour_drops_compile() {
+        for options in [[true; 4], [false; 4]] {
+            let compiled = crate::host::compile(&source("RAISE", options), s!("raise"), s!("cs_5_1"));
+            assert!(compiled.as_ref().is_ok_and(|code| !code.is_empty()), "{options:?}: {compiled:?}");
+        }
     }
 }

@@ -93,7 +93,7 @@ class WaveRef(cf_ref.WaveMachine):
         if arg.get("abs") or arg.get("neg"):
             raise cf_ref.Unsupported(op, self.pc, "abs/neg modifiers are not modelled")
 
-    def _check_vgpr_dst(self, op, dst):
+    def _check_wave_vgpr_dst(self, op, dst):
         self._reject_mods(op, dst)
         if dst["k"] != "vgpr" or dst.get("n", 1) != 1:
             raise cf_ref.Unsupported(op, self.pc, "destination must be a single VGPR")
@@ -180,7 +180,7 @@ class WaveRef(cf_ref.WaveMachine):
             self._expect(ins, 3)
             if ins.get("mods"):
                 raise cf_ref.Unsupported(op, self.pc, "modifier is not modelled")
-            self._check_vgpr_dst(op, a[0])
+            self._check_wave_vgpr_dst(op, a[0])
             self._write_vgpr(a[0], self._lane_sel(op, a[2]), self._scalar_int_src(op, a[1]))
             return None
         if base == "ds_bpermute_b32":
@@ -198,7 +198,7 @@ class WaveRef(cf_ref.WaveMachine):
                     raise cf_ref.Unsupported(op, self.pc, f"invalid offset modifier {mods[0]!r}") from e
                 if not 0 <= off <= 0xFFFF:
                     raise cf_ref.Unsupported(op, self.pc, f"offset {off} outside 16-bit DS range")
-            self._check_vgpr_dst(op, a[0])
+            self._check_wave_vgpr_dst(op, a[0])
             addr, data = self._vsrc(ins, a[1]), self._vsrc(ins, a[2])
             out = {}
             for lane in self._active_lanes():
@@ -214,7 +214,7 @@ class WaveRef(cf_ref.WaveMachine):
             self._expect(ins, 4)
             if ins.get("mods"):
                 raise cf_ref.Unsupported(op, self.pc, "op_sel (FI/BOUND_CTRL) is not modelled")
-            self._check_vgpr_dst(op, a[0])
+            self._check_wave_vgpr_dst(op, a[0])
             s1, s2 = self._scalar_int_src(op, a[2]), self._scalar_int_src(op, a[3])
             data = self._vsrc(ins, a[1])
             out = {}

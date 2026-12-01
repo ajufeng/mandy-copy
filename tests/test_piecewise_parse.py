@@ -100,13 +100,23 @@ def outcome(parse, *args):
         return error_facts(parse, *args)
 
 
+def _const_fact(c):
+    if isinstance(c, types.CodeType):
+        return code_facts(c)
+    if isinstance(c, frozenset):
+        return ("frozenset", sorted(_const_fact(x) for x in c))
+    if isinstance(c, tuple):
+        return ("tuple", [_const_fact(x) for x in c])
+    return (type(c).__name__, repr(c))
+
+
 def code_facts(code):
     """Everything a code object holds as plain values, the code objects among its constants included."""
     return (code.co_name, code.co_qualname, code.co_filename, code.co_firstlineno, code.co_flags, code.co_argcount,
             code.co_posonlyargcount, code.co_kwonlyargcount, code.co_nlocals, code.co_stacksize, code.co_code,
             code.co_names, code.co_varnames, code.co_freevars, code.co_cellvars, code.co_linetable,
             code.co_exceptiontable, list(code.co_positions()),
-            [code_facts(c) if isinstance(c, types.CodeType) else (type(c).__name__, repr(c)) for c in code.co_consts])
+            [_const_fact(c) for c in code.co_consts])
 
 
 def python_files():
