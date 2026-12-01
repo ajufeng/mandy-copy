@@ -1469,7 +1469,11 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   d309 (other views of the idle camera). The launcher's 3 GB stays; with the card's memory free, more windows
   would go there under the same line. Over that run the card received 3.9 GB/s over PCIe at the median (10.3 at
   p90) and sent 5.1 GB/s (11.3 at p90; `nvidia-smi dmon -s t`, the samples at 80 % use or more), on a PCIe 4.0 x8
-  link.
+  link. With the line at 95 hundredths as well (`LEONIDA_WINDOWS_BAR_LINE=95`, run d320 against d319 right before
+  it on the same build) every window went there (1,091, 4,588 MB; none left in the PC's memory) and nothing moved:
+  the frame's median 70.9 ms against 70.5, the bus 4.3 GB/s received and 5.4 sent at the median against 4.2 and
+  5.5. The windows that lay in the PC's memory are not what the card reads each frame, and the bus's traffic is
+  something else. The line stays at 80.
 - **The paired form for the heaviest single compute passes is no clear gain** (2026-12-01, timing runs d312
   without and d316 with 16 of them added to `LEONIDA_PAIRED_FOR`, the second run of their pipelines). The
   screen probes' temporal resolve, the biggest at 2.0 ms, is the same either way, as are TAA and the shadow
