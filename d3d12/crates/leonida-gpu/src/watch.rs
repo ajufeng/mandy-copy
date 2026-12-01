@@ -5390,6 +5390,208 @@ mod tests {
         // as in the other two children, and the count was the point.
     }
 
+    /// Note 0016's R2, the correctness killer any V1-shaped edge-merge patch
+    /// must survive (rig of the falsifier pass 2): the split gap of R1 — TWO
+    /// adjacent one-block placeholder regions — with ONE of the two filled by
+    /// an ordinary commit and NO word of the runtime's. A patch that merges
+    /// adjacent absent runs and asks only at an edge hides that fill: the
+    /// filled block stops being reported written, so a copy never takes its
+    /// new bytes and a guard never re-opens it — ecox982745's wrong-merge
+    /// family in #2391. Today's code asks each region for itself, so it sees
+    /// the fill at once and keeps asking about the hole beside it forever.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_hole_beside_a_filled_hole_is_asked_about_apart() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_half_of_a_split_gap_the_heap_took_back",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the partial-fill child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("partial fill"), "the child compared nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("partial fill")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "a fill inside a run of holes was hidden:\n{log}\n{err}");
+    }
+
+    /// The child of [`a_hole_beside_a_filled_hole_is_asked_about_apart`]: the
+    /// R1 shape (views at blocks 0 and 3, blocks 1 and 2 as TWO adjacent
+    /// placeholder regions, quiet asks (0,2,2)), then block 1 alone taken
+    /// back by private committed memory with 0xA7 written into it, the
+    /// runtime saying nothing. The next refresh reports block 1 written (and
+    /// ONLY block 1), holds it foreign, leaves block 2 a hole that every
+    /// later refresh asks about once, guards neither (block 1 keeps
+    /// PAGE_READWRITE, block 2 stays PAGE_NOACCESS), and publishes nothing;
+    /// the bytes the heap wrote are still there afterwards.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore]
+    fn the_half_of_a_split_gap_the_heap_took_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): address space of our own, laid the R1 child's way.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for block in 1..3 {
+                assert_ne!(
+                    VirtualFree(
+                        (p + block * BLOCK) as *mut _,
+                        BLOCK,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0
+                );
+            }
+            for (from, to) in [(0usize, 1), (3, 4)] {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        let (first, last) = (p / BLOCK, p / BLOCK + 4);
+        // Whether Windows names the two placeholder regions at all decides who
+        // asks: named holes are `held` and the walker's job, unnamed ones are
+        // re-asked by every refresh. Today's Wine names nothing (count 0), so
+        // the numbers pinned below are the re-asked ones.
+        let named = u64::from(super::placeholder(first + 1) && super::placeholder(first + 2));
+        let refresh = || {
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            let written = guard(p, p + 4 * BLOCK);
+            (written, (asked(13) - range0, asked(9) - hole0, asked(14) - end0))
+        };
+        // Two regions, asked apart: (1,2,2) then (0,2,2), as R1 measured.
+        let (written, asks) = refresh();
+        assert_eq!(written, Some((first..last).collect::<Vec<_>>()), "the first report missed a block");
+        assert_eq!(asks, (1, 2, 2), "the split gap is not asked about by region");
+        for pass in 1..=2 {
+            let (written, asks) = refresh();
+            assert_eq!(written, Some(Vec::new()), "hole pass {pass} found work");
+            assert_eq!(
+                asks,
+                (0, 2 - 2 * named, 2 - 2 * named),
+                "hole pass {pass} not asked about by region"
+            );
+        }
+        // Block 1 becomes the heap's, with bytes, and the runtime says nothing.
+        // SAFETY: our own placeholder, replaced by committed private memory.
+        unsafe {
+            let got = VirtualAlloc2(
+                GetCurrentProcess(),
+                (p + BLOCK) as *const _,
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(got as usize, p + BLOCK, "the commit did not take block 1 back");
+            std::ptr::write_bytes((p + BLOCK) as *mut u8, 0xA7, BLOCK);
+        }
+        // Where Windows named the holes, the once-a-frame walker is what
+        // notices one filled; run it until it has. Where it did not (today's
+        // Wine rig), there is nothing for it to notice and the refresh itself
+        // re-asks — which is what the numbers below pin.
+        for _ in 0..10 {
+            if guards().held.range(first..last).count() == 0 {
+                break;
+            }
+            look_at_holes();
+        }
+        // The next refresh MUST see it: asked about block 1 (now committed, so
+        // the answer ends at once) and block 2 (still a region), reported
+        // written alone, and looked at as a possible view.
+        let (written, asks) = refresh();
+        assert_eq!(written, Some(vec![first + 1]), "the fill inside a run of holes was hidden");
+        // One look at the block that came, and one question each for the two
+        // regions — a named hole's question is the walker's, not ours.
+        assert_eq!(
+            asks,
+            (1, 2 - named, 2 - named),
+            "the fill was not asked about apart from its neighbour"
+        );
+        {
+            let g = guards();
+            assert!(!g.absent.contains(first + 1), "the filled hole still known absent");
+            assert!(!g.held.contains(first + 1), "the filled hole still known held");
+            assert!(
+                g.absent.contains(first + 2) || g.held.contains(first + 2),
+                "the hole beside the fill was forgotten"
+            );
+            assert!(g.foreign.contains(&(first + 1)), "the fill not held foreign");
+            assert!(!g.foreign.contains(&(first + 2)), "a live hole held foreign");
+        }
+        assert_eq!(protection(p + BLOCK), PAGE_READWRITE, "the heap's fill was guarded");
+        // The hole beside it is untouched: not made readable/writable, not
+        // guarded. (Wine answers a placeholder region with no protection bits
+        // at all, so the property is "not a protection we put there", not a
+        // particular value.)
+        let hole_protect = protection(p + 2 * BLOCK);
+        assert!(
+            hole_protect != PAGE_READWRITE && hole_protect != PAGE_READONLY,
+            "the hole beside it was guarded, protect {hole_protect:#x}"
+        );
+        assert!(!published(p + BLOCK, p + 3 * BLOCK), "a fill and a hole published without being written");
+        // The heap's bytes survive our watching: the point of reporting the
+        // fill is that a copy takes THEM, not whatever stood there before.
+        let bytes = unsafe { std::slice::from_raw_parts((p + BLOCK) as *const u8, 64) };
+        assert!(bytes.iter().all(|&b| b == 0xA7), "the fill's bytes were not the heap's");
+        // And apart forever: the fill costs nothing more, the hole one
+        // question every refresh — merging them away is what this pins out.
+        for pass in 1..=3 {
+            let (written, asks) = refresh();
+            assert_eq!(written, Some(vec![first + 1]), "after pass {pass} the fill stopped being reported");
+            assert_eq!(asks, (0, 1, 1), "after pass {pass} the neighbours were not asked apart");
+        }
+        println!(
+            "partial fill: of two adjacent holes the heap took one; the refresh reports it ALONE and still asks the other 1 a pass"
+        );
+        // (Reservations and mappings stay: the process is leaving, as in the
+        // other children, and the numbers were the point.)
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
