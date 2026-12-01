@@ -1401,18 +1401,67 @@ const PAGE: u64 = 64 << 10;
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
+/// The ranges of a batch, or `None` if the pointer cannot be used: a
+/// zero-length slice needs no pointer at all (a title that passes a null or
+/// misaligned one with `count == 0` is fine), and a non-null one must be
+/// aligned for `PageRange`.
+fn batch_ranges(b: &PageBatch) -> Option<&[PageRange]> {
+    if b.count == 0 {
+        return Some(&[]);
+    }
+    if b.ranges.is_null() || !(b.ranges as usize).is_multiple_of(align_of::<PageRange>()) {
+        return None;
+    }
+    // SAFETY: `count` aligned ranges at a non-null pointer, as the batch says.
+    Some(unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) })
+}
+
+/// Whether one range can be mapped and where the next one starts. `None` is
+/// arithmetic that wrapped; a range of an unknown kind is `Some(false)`.
+/// The source is only worked out for the kinds that use it: kinds 2 and 3
+/// carry an unused `start` that may be far outside the pool.
+fn map_range(
+    r: &PageRange,
+    pool: u64,
+    pool_pages: u32,
+    at: u64,
+    map: &mut impl FnMut(u64, u64, u64) -> bool,
+) -> Option<(bool, u64)> {
+    let len = u64::from(r.count) * PAGE;
+    let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+    let source = || pool.checked_add(u64::from(r.start) * PAGE);
+    let ok = match r.kind {
+        0 if inside(r.count) => map(at, source()?, len),
+        1 if inside(1) => {
+            let from = source()?;
+            let mut every = true;
+            for k in 0..u64::from(r.count) {
+                let to = at.checked_add(k.checked_mul(PAGE)?)?;
+                every &= map(to, from, PAGE);
+            }
+            every
+        }
+        2 => map(at, 0, len),
+        3 => true,
+        _ => false,
+    };
+    Some((ok, at.checked_add(len)?))
+}
+
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
-    if batches.is_null() && count > 0 {
+    // The console shim refuses flags it does not know and reports a mapping
+    // that failed instead of returning S_OK for it.
+    if flags != 0 || batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
@@ -1432,24 +1481,16 @@ extern "system" fn copy_page_mappings(
         _ => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let Some(ranges) = batch_ranges(b) else {
+            return E_INVALIDARG;
+        };
         let mut at = b.destination;
         for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
+            let Some((mapped, after)) = map_range(r, pool, pool_pages, at, &mut map) else {
+                return E_INVALIDARG;
             };
-            at += len;
+            ok &= mapped;
+            at = after;
         }
     }
     if let Some(later) = later {
@@ -1464,6 +1505,7 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        return E_INVALIDARG;
     }
     S_OK
 }
@@ -1545,6 +1587,56 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_zero_length_batch_needs_no_ranges_pointer() {
+        let b = PageBatch { destination: 0, count: 0, ranges: std::ptr::null() };
+        assert!(batch_ranges(&b).is_some_and(|r| r.is_empty()));
+        // A misaligned pointer is harmless when there is no range to read.
+        let b = PageBatch { destination: 0, count: 0, ranges: 1usize as *const PageRange };
+        assert!(batch_ranges(&b).is_some_and(|r| r.is_empty()));
+        let b = PageBatch { destination: 0, count: 1, ranges: std::ptr::null() };
+        assert!(batch_ranges(&b).is_none());
+        let b = PageBatch { destination: 0, count: 1, ranges: 1usize as *const PageRange };
+        assert!(batch_ranges(&b).is_none());
+    }
+
+    #[test]
+    fn an_unmapping_range_never_uses_its_unused_start() {
+        let r = PageRange { kind: 2, start: u32::MAX, count: 1 };
+        let mut calls = Vec::new();
+        let mut map = |to: u64, from: u64, len: u64| {
+            calls.push((to, from, len));
+            true
+        };
+        let (ok, after) = map_range(&r, u64::MAX - 1, u32::MAX, 0x1000, &mut map).unwrap();
+        assert!(ok);
+        assert_eq!(after, 0x1000 + PAGE);
+        assert_eq!(calls, [(0x1000, 0, PAGE)]);
+    }
+
+    #[test]
+    fn a_wrapping_source_or_next_range_is_refused() {
+        let mut map = |_, _, _| true;
+        let r = PageRange { kind: 0, start: 1, count: 1 };
+        assert_eq!(map_range(&r, u64::MAX - 1, u32::MAX, 0x1000, &mut map), None);
+        let r = PageRange { kind: 3, start: 0, count: 1 };
+        assert_eq!(map_range(&r, 0, 0, u64::MAX - 1, &mut map), None);
+    }
+
+    #[test]
+    fn kind_one_maps_every_page_from_the_same_source() {
+        let r = PageRange { kind: 1, start: 1, count: 2 };
+        let mut calls = Vec::new();
+        let mut map = |to: u64, from: u64, len: u64| {
+            calls.push((to, from, len));
+            true
+        };
+        let (ok, after) = map_range(&r, 0x1000, 2, 0x2000, &mut map).unwrap();
+        assert!(ok);
+        assert_eq!(after, 0x2000 + 2 * PAGE);
+        assert_eq!(calls, [(0x2000, 0x1000 + PAGE, PAGE), (0x2000 + PAGE, 0x1000 + PAGE, PAGE)]);
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's
