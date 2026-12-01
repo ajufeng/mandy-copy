@@ -23,6 +23,11 @@ impl Console {
     /// title it has that many times as much, both ranges, in whole 2 MiB
     /// pages (`title_memory_scale`). Keep it within what the PC has: at 2.5
     /// a Series X title is told 34 GB in all and 25 GB of video memory.
+    /// Nothing refuses or saturates on account of it: the value is clamped
+    /// to 1-2.5 before the title is told, the figure is only what it is told
+    /// (the runtime checks neither the PC's memory nor the card's against
+    /// it), and what the title then commits beyond what the PC has fails as
+    /// any commit over Windows' limit does.
     ///
     /// The title seems to size its own pools from the limit it reads at the start
     /// (`XMemGetWorkingSetStatistics`, the adapter's description). At
