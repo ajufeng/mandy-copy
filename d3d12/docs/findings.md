@@ -1477,6 +1477,107 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   +0.31 +-0.46 ms, means +0.12 +-0.58, p90 +0.47 +-0.96, the card -0.24 +-0.32, the submitting thread +1.56 +-0.25
   (the search and the writers' merges). On by default; whether the torn cars and people are gone is for a walk with
   traffic to tell (`LEONIDA_CROSS_COPY=0` turns it off).
+- **Our own lists take 7 to 8 ms of the card's 70 a frame** (run d263, `LEONIDA_OWN_STAMPS=1`, a timestamp at the
+  start and end of each, standing at 1080 to 1440 lines, no generated frames): the sends to copies in the card's
+  memory with their hash passes 3.1 to 3.9 ms in 12 to 14 lists (27 MB a frame over the bus, in 77,000 to 100,000
+  ranges), the compares behind submissions 3.4 to 4.7 ms in 17.5 (10,100 pieces of 64 KiB, 370 of them fetched),
+  the copies between copies of `LEONIDA_CROSS_COPY` 0.02 to 0.04 ms. The indirect batches' clamp passes (3.6 ms in
+  the timing run) are in the title's lists, not these.
+- **Only the changed dwords sent up do not pay** (`LEONIDA_SEND_CHANGED`, off since run tile1-0; nameable in
+  `LEONIDA_AB` now). Its sends take 1.2 to 1.7 ms of the card (5.5 MB a frame, 280,000 ranges; run d264). By turns of
+  4 s standing (run d266, 93 phases): the card -1.95 +-0.16 ms, the submitting thread +5.08 +-0.36, the frame's median
+  +0.77 +-0.33, means +0.87 +-0.32, p90 +0.99 +-0.72: the submitting thread holds the frame as much as the card does,
+  and the compare and the ranges cost it more than the card saves. A recorded tour with it on (run d265, 468 frames)
+  had no fault (rooms lit, no torn geometry; the flagged cells were reflections and edges in a fast turn). Off.
+- **What the card compares after submissions is nearly all one range** (run d272: the five-second lines count the
+  compares of copies in the card's memory now): 0x3d330000+0x9300000, the 147 MB of the title's heap that views of
+  the whole heap declare written (the skinning passes', `host/card_steps.rs`), 4 times a frame, 624 of some 660 MB a
+  frame; every other range 1 MB a frame or less. Comparing only the pieces found written lately would leave what
+  shaders wrote elsewhere out of title memory until a later compare, and other copies refreshed from title memory
+  after the flight has landed (when no crossing is seen any more) would take the older bytes: the torn geometry
+  again. Not done.
+- **Parts of submissions joined, measured again with thin lists on** (as the launcher has them since; the table
+  above has 8 against 1 with them off at nothing). 8 against 1 by turns of 4 s standing (run d273, 111 phases at
+  7,500 to 15,000 draws): the frame's median -8.93 +-0.39 ms, means -10.42 +-0.40, p90 -15.67 +-0.86, the card
+  busy -9.69 +-0.35, the submitting thread -12.61 +-0.38; 63 parts a frame, 43 of them joined to the one before.
+  A recorded tour with it (run d274, 507 frames) had no fault (the flagged cells were fast turns). 16 against 8 (run
+  d275, 108 phases): the frame's median +0.02 +-0.40 ms, means -0.18 +-0.40, the card -0.16 +-0.31, the submitting
+  thread -0.65 +-0.32: nothing more to join. The launcher's 8 stays; the code's default stays 1 for starts without
+  it.
+- **Mesh executions launched by an amplification stage, with no clamp pass** (`LEONIDA_MESH_AMPLIFY`,
+  `indirect/amplify.rs`). The title's mesh draws are indirect executions of one record each, written by its culling
+  passes: 8,600 a frame standing at the waterside, clamped by 955 batch passes (run d275, `LEONIDA_BATCH_WHY`: 802 of
+  them ended by programs whose stores are not all declared). A benchmark on the card (9,000 mesh draws of about a
+  microsecond each; not committed): records clamped every 9 draws 23.9 ms, read as they are 10.8 ms, through an
+  amplification stage that reads the record itself 10.7 to 11.5 ms. A wait for every earlier shader write every 9
+  draws costs nothing there (11.1 ms) unless the stage declares a writable view: with the list budget's view, 4.4 ms
+  against 1.1 for the lightest draws and 241 against 200 for heavy ones, the view merely declared and never written
+  as much. So the stage writes nothing: with the switch, mesh pipelines are made twice, the second time with a stage
+  that reads the record through a root view appended to the root signature and launches X groups, Y and Z as 1, none
+  past 65,535 (the batched clamp's rule for a mesh record), and the execution waits for earlier writes alone where a
+  batch would have opened; mesh shaders declare the stage's payload with the switch (D3D12 refuses the stage in front
+  of one that declares none: E_INVALIDARG; one that declares it runs without the stage too). The list's budget is not
+  charged for these records (the largest of the title's in 55 runs with batches asked for 2,828 groups). In the
+  world (run d276) 7,540 mesh executions a frame went through the stage with 18 waits a frame: the batches still
+  opened for the other indirect executions carry the waits the mesh ones need. A recorded tour with it (d276, 419
+  frames) drew the terrain, foliage, the house and the people as without it (the flagged cells were fast turns).
+  **By turns of 4 s standing it is slower** (run d279, 108 phases): the frame's median +4.42 +-0.40 ms, means +6.52
+  +-1.27, the card +7.64 +-0.68, the submitting thread -0.00 +-0.35. The passes did not go: 860 batches opened a
+  frame in that run against 871 without the stage (d275). They open for the indirect dispatches and vertex draws,
+  and the mesh executions only read from batches those had opened; what the stage adds, some 0.6 us of the card a
+  mesh draw (about 12,000 a frame through it in its phases), is all that changed. The benchmark's draws (one mesh
+  program of a few instructions) did not show that cost. Off; the switch stays, mesh pipelines are made only with
+  it, and translations are as before without it. (Its first runs also compiled some 570 of the stage's pipelines in
+  the game after a warm that had made them, not found why; with the switch off nothing of it is made.)
+- **The title told at its first signal, and three frames ahead, do nothing here** (after ImTaneax's
+  VIctory-RTX3050-4gb bd79bb1 and 5f0a1d5, measured there on a 4 GB laptop card where the title polled 32 to 81 ms
+  a frame for the card). Both by turns of 4 s in one run standing (d280, 112 phases): the relay landing up to the
+  title's first signal and telling it at once (`LEONIDA_RELAY_EACH`) the frame's median +0.73 +-0.46 ms, means +0.85
+  +-0.49, the card +0.32 +-0.28; three frames ahead against one (`LEONIDA_SUBMIT_FRAMES=3`) +0.60 +-0.46, means
+  -0.31 +-0.50, the card -0.06 +-0.28. Here the card is the wall (about 95 % busy): the title learning sooner, or
+  running further ahead, has nothing to win. Both off.
+- **Lists' scratch in the card's memory pays here, and its spare chunks are now kept to the card's budget**
+  (`LEONIDA_SCRATCH_CARD`, `LEONIDA_SPARE_CARD_GROW`). Main turned card scratch off by default (TheGeogeo's
+  f8ad7e245, #2819: on an RTX 3090 the card's pool of 256 MiB let go of every chunk given back past it, 1,158 were
+  made a second, 35 ms a frame of `MakeResident`, the frame 64.6 ms against 33.3 without). Here, by turns of 4 s
+  standing on that main (run d281, 103 phases, the old pool): on against off, the frame's median -1.15 +-0.36 ms,
+  means -0.84 +-0.38, the card -1.72 +-0.30, the submitting thread +0.45 +-0.34; 48 chunks a second made in the
+  card's memory (28,800 in 597 s) and 3.7 ms a frame waited for their residency (median of the five-second lines;
+  2.84 at p90 with it on all the time in d275). Some 500 MB of scratch stood in use or spare against the 256 MiB
+  kept. With the spare chunks kept up to a sixteenth of the card's budget (1 GiB at most), those kept longest let
+  go first, and a guard that sends new chunks to the PC's memory past 1,000 made in 10 s (run d282, the same A/B,
+  96 phases): on against off the frame's median -1.87 +-0.30 ms, means -1.61 +-0.40, the card -1.94 +-0.24, the
+  submitting thread +0.10 +-0.32; 19.5 chunks a second made in the card's memory (10,600 in 544 s), 1.0 ms a frame
+  waited for residency (2.96 at p90); the guard never tripped. So card scratch is on again by default where the
+  card's budget is 9 GiB or more. What the guard does on a card like TheGeogeo's is not measured here: past 100
+  chunks a second it puts new chunks in the PC's memory for the rest of the run, which was the default there.
+- **A full driver cache file made every start compile in the game, and the launcher stopped seeing it.** The
+  launcher's precompile makes the pipelines in eight processes, which NVIDIA's driver gives one cache file each; the
+  first of each series (`...cffeec2.nvph`, the runtime's) had reached the 4 GB "Shader Cache Size" cap, so the
+  pipelines its process made were never kept and some 600 compiled in the game at every start (run d276: 920 being
+  made as the world opened, 2,222 draws dropped in a frame, frames of up to 1.1 s). The 19 files were moved aside
+  (`G:\gta6port\DXCache-leonida-old-1201`, 29.3 GB). The start after that compiled all 4,875 in the game (d278):
+  the launcher's note of its cache files had been replaced by the one file a precompile with nothing to make had
+  touched (d277). The note now keeps what was noted before beside what a precompile wrote. The lasting fix stays the
+  driver setting: "Shader Cache Size" unlimited.
+- **Pages written since they were taken go up by the 4 KiB that changed: the frame 1.7 ms shorter**
+  (`LEONIDA_TAKE_BLOCKS`, on). A page of a copy in the card's memory that the copy held before and the title wrote
+  since is compared with the CPU's side 4 KiB at a time, as the pages a landing wrote were (`Shadow::take_landed`),
+  and only the blocks that differ go up: 10 MB a frame against 27 to 28, the sends with their hash passes 1.3 to
+  1.8 ms of the card against 2.8 to 3.7. By turns of 4 s standing (run d271, 106 phases): the frame's median -1.69
+  +-0.38 ms, means -1.87 +-0.39, p90 -2.48 +-0.68, the card -1.84 +-0.32, and the submitting thread -1.87 +-0.31 as
+  well (it writes the blocks that changed, not the page). The dwords alone (`LEONIDA_SEND_CHANGED`) saved the card as
+  much but made 280,000 ranges a frame; blocks are few.
+- **The submitting thread, sampled again** (run d267, `LEONIDA_PROFILE` on `leonida-submit` 300 to 360 s standing,
+  9,347 samples): 45 % waits (26 % in the kernel's waits, 20 % on condition variables for the wide threads and the
+  line), and the rest spread out: refreshes on the wide threads 15 % (`Batch::refresh_spans`), the merge under
+  flights' writes 6.4 %, the write watch's askings 7.3 % (`kernel_written`), the driver's calls 6.6 %, the planes'
+  presents 5.9 %, the crossings' search 1.2 %. No one place to take on.
+- **Copies at their place hand their buffers back to the common state** (after TaynanGT/Vice-Tay 6ca29bc1, from
+  upstream Belobug#425 by MamaLeVrai): `HostList::place_copy` left the host copy it wrote promoted to `COPY_DEST`
+  for the rest of the `ExecuteCommandLists` call, where a root view of it later in the list is not allowed (the
+  debug layer's message 538, 369,094 times in a run on an RTX 5070 there): what a shader read there may not have
+  been the copy's bytes.
 - **A driver shader cache moved aside was not told by the launcher** (2026-11-30). NVIDIA's cache files for
   `leonida.exe` were full again (two of 4 GB: every start's precompile made the same 4,873 pipelines, 9 minutes, and
   the driver kept none). Moved aside to `G:\gta6port\DXCache-leonida-old-1130`, the driver made files of the same

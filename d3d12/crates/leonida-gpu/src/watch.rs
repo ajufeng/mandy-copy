@@ -4288,12 +4288,26 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // (`LEONIDA_WC_NO_BACK`: write-combined regions in it are forgotten.)
-    crate::shadow::write_combined_freed(at, len);
+    let mut alloc_end = None;
+    let resolve_end = |cached: &mut Option<usize>| -> usize {
+        if at == 0 {
+            return 0;
+        }
+        *cached.get_or_insert_with(|| allocation_end(at, at))
+    };
+    // (`LEONIDA_WC_NO_BACK`: write-combined and GPU read-only regions in it are forgotten.)
+    let wc_len = if len != 0 {
+        len
+    } else if crate::shadow::has_memory_classes() {
+        resolve_end(&mut alloc_end).saturating_sub(at)
+    } else {
+        0
+    };
+    crate::shadow::write_combined_freed(at, wc_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        forget_views(at / BLOCK, resolve_end(&mut alloc_end).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
     let first = at / BLOCK;
