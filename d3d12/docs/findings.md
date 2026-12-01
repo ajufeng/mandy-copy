@@ -1443,6 +1443,28 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
 
 ### Where the card's time is not (2026-11-30)
 
+- **NVIDIA's own forms of max/min/med3 and the legacy product (`LEONIDA_HOST_FLOAT`, on) cost and gain nothing in
+  the standing scene** (2026-12-01; KyleS98/VIctory-Neo e23accf from readmet3xt-lab/foxhound 9b11fac5). Timing runs
+  at 1,080 lines, no generated frames: d294 before, 51.82 ms of the card's timed work a frame; d306 with them, the
+  second run of their pipelines, 51.81. (The first run, d303, right after compiling all 4,875 of them, gave 54.51,
+  and the clamp passes, which the change does not touch, were 0.55 ms slower in it too: the driver's background
+  compiles of new pipelines, as after every translation change; a timing run of a new translation is to be the
+  second.) Every form gives the console's bits on this card (`host_forms_give_what_the_spelled_out_ones_give`).
+  Left on: the code is shorter, and the source measured the title's pipelines 50.7 -> 40.3 ms in replays of the night
+  drive on an RTX 4070 SUPER where the old forms spilled.
+- **Near surfaces taking the light stand-in's estimate (`LEONIDA_AMBIENT_NEAR=1`, off) is not shown to be needed
+  here** (2026-12-01, runs d304 without and d305 with, the tour recorded, no generated frames). Its source
+  (DoubleGhosty/cool_fox b0906d4, NoLogicAlan's fix of its issue #151) saw stale 16x16 probe tiles kept on faces
+  and hair by the pass's larger-of-two; Leonida's pass caps what was there by the estimate already, and no such
+  mosaic was found in the frames without it. The two tours ended their moves in other places (the frames of a move
+  are not the same views from run to run), so the comparison is of the frames each has: faces and hair clean with
+  it, a corridor by a window very dark with it (the source's own caution: it may darken rooms that are right).
+  Left off; a standing comparison of one view is what would settle it.
+- **A clamp pass waiting only for its record buffers is no quicker than one waiting for every shader write**
+  (2026-12-01, run d302, `LEONIDA_AB=4,LEONIDA_EXP_BATCH_WAIT_SOURCES`, 109 phases standing, no generated frames):
+  with it the frame's median +0.07 +-0.39 ms, means +0.10 +-0.39, the card busy +0.26 +-0.37, the submitting thread
+  +0.01 +-0.23. A barrier on the record buffers costs the card what one on every resource does. Left as it was.
+
 - **Legacy multiplies as plain products where the zero rule cannot apply are worth about 1 %** (2026-12-01,
   `LEONIDA_LEGACY_PLAIN=1`, off). Timing runs standing at 1,080 lines, no generated frames, the same build, with
   every pipeline loaded from the library (d294 without, 81 reports; d297 with, 85): the card's timed work 51.82 ->

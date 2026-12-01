@@ -446,24 +446,33 @@ if ($RayTracing) {
 # Its dispatches were dropped for that. With the paired-lane form (emit/paired.rs, after Vice-Tay 5e588e8: a host
 # thread runs two console lanes, so the halves never exchange) it has 5 group barriers, none in a loop, and is no
 # longer among the 40 costliest commands of the timing run (under 0.3 ms a frame), so it runs again.
-# It is dropped again all the same, until its picture is right: within the hour it ran by default, a dark band
-# with a hard horizontal edge and blocky fringes covered the lower third of the screen near water (the user's
-# screenshot, 2026-11-27), as if everything under a water line were inside the volume. LEONIDA_WATER_TRANSMISSION=1
-# runs it.
-if ($env:LEONIDA_WATER_TRANSMISSION -ne '1') {
-    # The whole family (the water's CS_TransmissionVolumetrics, findings.md): another configuration binds another
-    # variant (1440p output with render scale 1.0: 5dc3b25986622949, whose paired form left a band of blocks over the
-    # lower fifth of the picture, 2026-11-27).
-    # Five, not the seven dropped from cef91163b on: 2889c21328c69e58 and 888af37a584acf98 were counted with the
-    # family because they trip on the same thing (findings.md), but by the entry points in their containers they are
-    # CS_GenerateShadowMasks_SampleHairScreenSpace and CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace: the
-    # sun's shadow mask where hair is sampled on screen. Dropped, what they would have written keeps an old mask
-    # (edsuuu/VI-BR-PORT b120167 saw that as blocky, lit hair with another program of that pass out). They run again;
-    # the reason for the drop was the water's blocks, nothing is noted against these two, and they ran until that
-    # commit. Not looked at in a run since:
-    # LEONIDA_HAIR_SHADOW_MASKS=0 in the window's environment drops them as before.
-    $skip = @('6f225b641c5b0708', '5dc3b25986622949', '926c46bab3b86bd6', '6871d6e4b3ac9a10', 'a10179ab7eda0dc3')
-    if ($env:LEONIDA_HAIR_SHADOW_MASKS -eq '0') { $skip += '2889c21328c69e58', '888af37a584acf98' }
+# It was then dropped again until its picture was right: a dark band with a hard horizontal edge and blocky fringes
+# near water (2026-11-27). Dropped, the water is a dark opaque sheet seen from above and, under it, the scene's
+# light is lost (black or white, particles only). The blocks were the water's tile list
+# (CS_TransmissionVolumetrics_GenerateTiles 1aa247ed3653b616) losing tiles on 32-lane hosts, which the translator's
+# loop convergence on such hosts (LEONIDA_LOOPS_WAVE, on by default) fixed. So the family runs by default again: the
+# water clear from above, the seagrass and the seabed seen under it, no blocks (RTX 5070, Series X at 1440 lines,
+# 2026-11-30). LEONIDA_WATER_TRANSMISSION=0 drops the family as before.
+# The whole family (findings.md): another configuration binds another variant (1440p output with render scale 1.0:
+# 5dc3b25986622949).
+$skip = @()
+# The two opt-outs are kept in $settings too: the window's LEONIDA_* go before the start (below), and the restart
+# from F1 runs this script again in that environment.
+if ($env:LEONIDA_WATER_TRANSMISSION -eq '0') {
+    $skip += '6f225b641c5b0708', '5dc3b25986622949', '926c46bab3b86bd6', '6871d6e4b3ac9a10', 'a10179ab7eda0dc3'
+    $settings.LEONIDA_WATER_TRANSMISSION = '0'
+}
+# 2889c21328c69e58 and 888af37a584acf98 were counted with that family from cef91163b on because they trip on the same
+# thing (findings.md), but by the entry points in their containers they are CS_GenerateShadowMasks_SampleHairScreenSpace
+# and CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace: the sun's shadow mask where hair is sampled on screen.
+# Dropped, what they would have written keeps an old mask (edsuuu/VI-BR-PORT b120167 saw that as blocky, lit hair
+# with another program of that pass out). They run; LEONIDA_HAIR_SHADOW_MASKS=0 in the window's environment drops
+# them as before.
+if ($env:LEONIDA_HAIR_SHADOW_MASKS -eq '0') {
+    $skip += '2889c21328c69e58', '888af37a584acf98'
+    $settings.LEONIDA_HAIR_SHADOW_MASKS = '0'
+}
+if ($skip) {
     if ($settings.LEONIDA_SKIP_PIPELINES) { $skip = @($settings.LEONIDA_SKIP_PIPELINES) + $skip }
     $settings.LEONIDA_SKIP_PIPELINES = $skip -join ','
 }
