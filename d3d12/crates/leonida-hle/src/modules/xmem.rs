@@ -864,6 +864,10 @@ impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        #[cfg(test)]
+        if tests::fail_scatter_map(slice.index) {
+            return None;
+        }
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
@@ -957,11 +961,9 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// whether or not they are mapped anywhere (DirectStorage destinations).
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
-/// False if a page is unknown or the host fails.
-pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
-        return false;
-    };
+/// On failure, returns the number of bytes already copied from `data`.
+pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> Result<(), usize> {
+    let runs = runs(pages, offset, data.len()).ok_or(0usize)?;
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
@@ -970,14 +972,12 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
         } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
+            let mut view = View::map(slice, *n).ok_or(done)?;
             view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         }
         (within, done) = (0, done + k);
     }
-    true
+    Ok(())
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
@@ -1082,6 +1082,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
+        #[cfg(test)]
+        tests::record_scatter_notice(at, bytes);
         if stream_notice() {
             leonida_gpu::kernel_will_write(at, bytes);
         } else {
@@ -2674,7 +2676,7 @@ mod tests {
             a.cast::<u8>().write(1);
         }
         // Writes into pages (DirectStorage's) show through their views.
-        assert!(write_physical(&pages[2..], 1, &[9]));
+        write_physical(&pages[2..], 1, &[9]).unwrap();
         // SAFETY: mapped read-write.
         assert_eq!(unsafe { at(b, 1).cast::<u8>().add(1).read() }, 9);
 
@@ -3102,7 +3104,7 @@ mod tests {
             let bytes = page_bytes(cut[page]);
             assert_eq!((bytes[0], bytes[PAGE - 1]), (10 + page as u8, 20 + page as u8), "page {page}");
         }
-        assert!(write_physical(&cut[1..], PAGE - 2, &[1, 2, 3, 4]));
+        write_physical(&cut[1..], PAGE - 2, &[1, 2, 3, 4]).unwrap();
         // SAFETY: mapped.
         let seen = unsafe { [at(1).add(PAGE - 2).read(), at(1).add(PAGE - 1).read(), at(2).read(), at(2).add(1).read()] };
         assert_eq!(seen, [1, 2, 3, 4]);
@@ -3155,18 +3157,106 @@ mod tests {
         let data: Vec<u8> = (0..2 * PAGE + 64).map(|i| (i * 7 % 251) as u8).collect();
         let offset = PAGE - 32;
         // Past the third page: the second run is too short.
-        assert!(!write_physical(&pages, offset, &data));
-        assert!(write_physical(&pages, offset, &data[..2 * PAGE]));
+        assert_eq!(write_physical(&pages, offset, &data), Err(0));
+        write_physical(&pages, offset, &data[..2 * PAGE]).unwrap();
         let seen: Vec<u8> = pages.iter().flat_map(|&p| page_bytes(p)).collect();
         assert!(seen[..offset].iter().all(|&b| b == 0), "before the offset");
         assert_eq!(seen[offset..offset + 2 * PAGE], data[..2 * PAGE]);
         assert!(seen[offset + 2 * PAGE..].iter().all(|&b| b == 0), "after");
-        assert!(
-            !write_physical(&[a[0], 0x10], 0, &data[..PAGE + 1]),
-            "unknown page"
-        );
+        assert_eq!(write_physical(&[a[0], 0x10], 0, &data[..PAGE + 1]), Err(0), "unknown page");
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    struct ScatterProbe {
+        fail_index: usize,
+        failures_left: usize,
+        notices_by_attempt: Vec<Vec<(usize, usize)>>,
+    }
+
+    thread_local! {
+        static SCATTER: std::cell::RefCell<Option<ScatterProbe>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fail_scatter_map(index: usize) -> bool {
+        SCATTER.with_borrow_mut(|probe| {
+            let Some(probe) = probe else { return false };
+            if index == 0 {
+                probe.notices_by_attempt.push(Vec::new());
+            }
+            if index == probe.fail_index && probe.failures_left > 0 {
+                probe.failures_left -= 1;
+                return true;
+            }
+            false
+        })
+    }
+
+    pub(super) fn record_scatter_notice(at: usize, bytes: usize) {
+        SCATTER.with_borrow_mut(|probe| {
+            if let Some(probe) = probe {
+                probe.notices_by_attempt.last_mut().unwrap().push((at, bytes));
+            }
+        });
+    }
+
+    fn scatter_notices(fail_index: usize, failures: usize, expected_lengths: &[usize]) {
+        use crate::modules::{dstorage::tests::scatter_request, xasync::E_INVALIDARG};
+        let pages = allocate(3);
+        // No kept window for this section: each attempt maps runs 0 and 2 separately.
+        page_table().pages[&pages[0]].section.window.set(0).unwrap();
+        let mut list = [pages[0], pages[2]];
+        let offset = PAGE - 32;
+        let data: [u8; 64] = std::array::from_fn(|i| i as u8 + 1);
+        let mut aliases: [usize; 2] = std::array::from_fn(|_| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            assert_eq!(XMemMapPhysicalPages(at, 2, list.as_ptr()), at);
+            at as usize
+        });
+        aliases.sort_unstable();
+        SCATTER.set(Some(ScatterProbe { fail_index, failures_left: failures, notices_by_attempt: Vec::new() }));
+        let result = scatter_request(&mut list, offset, &data);
+        let probe = SCATTER.take().unwrap();
+        let copied = *expected_lengths.last().unwrap();
+        assert_eq!(result, if copied == data.len() { Ok(()) } else { Err(E_INVALIDARG) });
+        assert_eq!(probe.failures_left, 0);
+        let mut expected_bytes = vec![0; 2 * PAGE];
+        expected_bytes[offset..offset + copied].copy_from_slice(&data[..copied]);
+        for alias in aliases {
+            for (i, expected) in expected_bytes.chunks_exact(PAGE).enumerate() {
+                // SAFETY: this view is one mapped page and the request has returned.
+                let bytes = unsafe { std::slice::from_raw_parts((alias + i * PAGE) as *const u8, PAGE) };
+                assert!(bytes == expected, "unexpected bytes on page {i} at alias {alias:#x}");
+            }
+            let at = alias as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+            // Unmapping left one placeholder per run. Release both.
+            for base in [alias, alias + PAGE] {
+                physical().holes.remove(&base);
+                assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
+            }
+        }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        let expected: Vec<_> = expected_lengths.iter().map(|&len| {
+            if len == 0 { vec![] } else { aliases.map(|at| (at + offset, len)).to_vec() }
+        }).collect();
+        assert_eq!(probe.notices_by_attempt, expected);
+    }
+
+    #[test]
+    fn scatter_exhaustion_notifies_each_copied_prefix() {
+        scatter_notices(2, 2, &[32, 32]);
+    }
+
+    #[test]
+    fn scatter_retry_notifies_the_prefix_then_the_full_write() {
+        scatter_notices(2, 1, &[32, 64]);
+    }
+
+    #[test]
+    fn scatter_first_run_failure_leaves_both_aliases_untouched() {
+        scatter_notices(0, 2, &[0, 0]);
     }
 
     /// Pages say where the title has them mapped, byte for byte (after

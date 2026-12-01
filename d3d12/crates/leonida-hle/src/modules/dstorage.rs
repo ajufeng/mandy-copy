@@ -1723,34 +1723,33 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("LEONIDA_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    #[cfg(test)]
+    let retries = tests::SCATTER_RETRIES.get().unwrap_or(retries);
     let mut tries = 0;
-    while !written && tries < retries {
+    while let Err(copied) = super::xmem::write_physical(pages, offset, &data[..n]) {
+        let error = std::io::Error::last_os_error();
+        super::xmem::pages_written(pages, offset, copied);
+        if tries == retries {
+            let known = super::xmem::pages_known(pages, offset, len);
+            tracing::warn!(known, last_error = error.raw_os_error(), "dstorage: retries used up");
+            // The title only polls for completion, so any unwritten bytes
+            // of the model or texture silently keep their previous contents.
+            tracing::warn!(
+                offset,
+                len,
+                pages = pages.len(),
+                "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
+            );
+            return Err(E_INVALIDARG);
+        }
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
-    if written {
-        super::xmem::pages_written(pages, offset, n);
-        if tries > 0 {
-            tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
-        }
-        Ok(())
-    } else {
-        let known = super::xmem::pages_known(pages, offset, len);
-        tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
-        // Said aloud: the title never reads a request's result
-        // (it only polls for completion), so a destination left unwritten
-        // is a model or texture that silently holds whatever its pages
-        // held before.
-        tracing::warn!(
-            offset,
-            len,
-            pages = pages.len(),
-            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
-        );
-        Err(E_INVALIDARG)
+    super::xmem::pages_written(pages, offset, n);
+    if tries > 0 {
+        tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
     }
+    Ok(())
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -1820,7 +1819,7 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
@@ -1902,6 +1901,26 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    thread_local! {
+        pub(super) static SCATTER_RETRIES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(in crate::modules) fn scatter_request(pages: &mut [usize; 2], offset: usize, data: &[u8]) -> Result<(), HRESULT> {
+        let mut r = request(
+            PAGE_DESTINATION | MEMORY_SOURCE,
+            pages.as_mut_ptr().cast(),
+            data.len(),
+            data.as_ptr().cast(),
+            0,
+            data.len(),
+        );
+        r.page_offset = offset as u64;
+        SCATTER_RETRIES.set(Some(1));
+        let result = execute(&r);
+        SCATTER_RETRIES.set(None);
+        result
     }
 
     fn enqueue(queue: *mut c_void, request: &Request) {
