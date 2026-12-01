@@ -126,8 +126,8 @@ card where the memory piles up if you have one (hypothesis, from a few runs on o
 500 s, which 300 s does not see). A run on an older head counts only if the new commit changes nothing that runs, and
 the comment says so and why.
 
-- For `d3d12/`, [game_gate.md](game_gate.md) does it with one command and gives PASS, FAIL or ERROR (`-WorldSeconds
-  300`, or `-WorldSeconds 900`). It does not run `gta6rt`: a run for `runtime/` is reported by hand in the comment.
+- For `d3d12/`, [game_gate.md](game_gate.md) does it with one command and gives PASS, FAIL or ERROR (`-WorldSeconds`
+  300 or 900). It does not run `gta6rt`: a run for `runtime/` is reported by hand in the comment.
 - Exempt: docs, tests, a mod shipped disabled, and tools that neither the game's build nor a run of it uses. A tool
   the build uses is not exempt.
 - A run that did not start is not a run. Check the log and the time in the world before you write "no device loss".
