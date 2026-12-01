@@ -36,6 +36,8 @@ use leonida_menu::model::Value;
 
 use crate::player::mem;
 
+mod effects;
+
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
 /// copied into the queue and how the copy is dropped (the pattern of `Site::Defer` fills them in that order).
 #[repr(C)]
@@ -84,6 +86,8 @@ pub enum Request {
     Native { hash: u64, args: Vec<u64> },
     /// What the runtime sees of the title, into the log.
     Info,
+    /// A trainer action done by natives ([`effects`]), by its index there.
+    Effect(usize),
 }
 
 /// The title's functions, each at the address its pattern gave.
@@ -269,8 +273,8 @@ pub const WEATHER_NAMES: [&str; 9] = [
     "WINDY",
 ];
 
-/// The menu's vehicle items, in the order of the title's nine vehicle cheats (7 to 15). Which vehicle each
-/// cheat holds is not known: the labels are the menu's, the order is the table's.
+/// The menu's vehicle items, as many as the title's nine vehicle cheats (7 to 15); each asks for a model of its own
+/// ([`SPAWN_MODELS`]) of the spawn those cheats call.
 const SPAWNS: [&str; 9] = [
     "spawn.sports",
     "spawn.super",
@@ -282,8 +286,14 @@ const SPAWNS: [&str; 9] = [
     "spawn.heli",
     "spawn.plane",
 ];
+/// The model each of the menu's vehicle items asks of the title's spawn ([`Request::Spawn`]), in [`SPAWNS`]' order:
+/// the cheats' own vehicles are not known (one of them is a motorbike), so the items name models. Names and keys
+/// from modpapi/scripthook-vi's `vehicles.tsv` for 1.0.2.1 (CC BY 4.0), whose key column is [`model_key`] of the
+/// name (checked in the tests).
+const SPAWN_MODELS: [&str; 9] = ["comet7", "emerus", "dominator", "baller8", "caracara4x4", "fcr", "squalo", "maverick", "dodo"];
 /// The title's cheat for health and armour, and the first of its vehicle cheats.
 const CHEAT_HEALTH: u32 = 2;
+#[cfg(test)]
 const CHEAT_VEHICLES: u32 = 7;
 
 /// Where an index is in a list of hashes.
@@ -714,6 +724,8 @@ impl Game {
             }
             // SAFETY: forwarded from this function's contract.
             Request::Info => Ok(unsafe { self.info(frame) }),
+            // SAFETY: forwarded from this function's contract.
+            Request::Effect(index) => unsafe { effects::run(self, index) },
         }
     }
 
@@ -879,6 +891,8 @@ impl Game {
                 log(&format!("update {frame}: god mode kept up: {why}"));
             }
         }
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::keep_up(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {
@@ -919,6 +933,7 @@ fn work_waits(frame: u64) -> bool {
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
+        || effects::waits(frame)
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -1040,7 +1055,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
             game.weather().map(|_| ()).ok_or_else(|| "Not yet: the title's weather types are not loaded.".to_owned())
         }),
-        _ => return None,
+        _ => return effects::available(game, id),
     })
 }
 
@@ -1068,7 +1083,7 @@ fn value(id: &str) -> Option<Value> {
             Value::Index(shown.unwrap_or(0))
         }
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
-        _ => return None,
+        _ => return effects::value(id).map(Value::Bool),
     })
 }
 
@@ -1084,11 +1099,8 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             "Asked the title for its own health cheat.".into(),
         ),
         (id, _) if SPAWNS.contains(&id) => {
-            let number = CHEAT_VEHICLES + SPAWNS.iter().position(|s| *s == id).unwrap_or(0) as u32;
-            asked(
-                Request::Cheat(number),
-                format!("Asked the title for its vehicle cheat {number}. Which vehicle each of the nine holds is not known yet."),
-            )
+            let model = SPAWN_MODELS[SPAWNS.iter().position(|s| *s == id).unwrap_or(0)];
+            asked(Request::Spawn(model_key(model)), format!("Asked the title's spawn for a {model}."))
         }
         ("player.wanted", Value::Number(level)) => {
             let level = level.round().clamp(0.0, 6.0) as i32;
@@ -1135,6 +1147,11 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             if on { Request::WeatherFreeze } else { Request::WeatherFree },
             if on { "Asked for the weather to stay as it is." } else { "Asked for the weather to run again." }.into(),
         ),
+        (id, Value::Bool(on)) if effects::value(id).is_some() => Ok(effects::set(id, on)),
+        (id, _) if effects::action_index(id).is_some() => {
+            let index = effects::action_index(id).unwrap_or_default();
+            asked(Request::Effect(index), format!("Asked the title: {id}."))
+        }
         _ => return None,
     })
 }
@@ -1276,6 +1293,21 @@ mod spawn_tests {
         assert_eq!(murmur3_x64_128_low(b"0123456789abcdefXYZ"), 0x99d3_7502_6c4a_901d);
         assert_eq!(model_key("The quick brown fox jumps over the lazy dog"), 0xbce4_e9fe_e2ad_86b3);
         assert_eq!(model_key("SANCHEZ"), model_key("sanchez"));
+        // The menu's models, against the keys modpapi/scripthook-vi's vehicles.tsv gives for 1.0.2.1.
+        let keys = [
+            0xF061_C096_18DF_81F2,
+            0x9132_B1FA_6B15_6C7C,
+            0x01A1_AE9A_B238_0F78,
+            0x4099_2EE4_E6B8_203D,
+            0x72FF_33CB_56CB_AFCB,
+            0xC7F6_46CD_87F9_A2F4,
+            0x1894_B0C6_83E7_E218,
+            0x7261_F9EA_A39B_720E,
+            0xAFBE_2516_20DA_F34D,
+        ];
+        for (name, key) in super::SPAWN_MODELS.iter().zip(keys) {
+            assert_eq!(model_key(name), key, "{name}");
+        }
     }
 
     #[test]
