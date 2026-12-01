@@ -358,14 +358,55 @@ mod tests {
     /// `LEONIDA_FRAME_GEN` and `LEONIDA_STREAMLINE_DIR`) after Streamline has started, as in the
     /// game with frame generation. Needs an NVIDIA card and `LEONIDA_DLSS_DIR`:
     /// `cargo test -p leonida-gpu --features dlss -- --ignored dlss_starts --nocapture`.
+    ///
+    /// **The NVIDIA card, not Windows' default one.** On a machine with an integrated
+    /// graphics chip, `D3D12CreateDevice(None, ..)` makes the device on that chip - it is
+    /// what this test used to do, and on a 7800X3D with an RTX 4090 it asked the Radeon
+    /// iGPU whether it can start DLSS, got `FeatureNotSupported` (correct for an AMD card),
+    /// and said nothing about the 4090 (measured 2026-12-01). The card's name and vendor
+    /// are printed so the next person can see which one answered.
     #[test]
     #[ignore = "needs an NVIDIA card and the SDK files"]
     fn dlss_starts_on_this_card() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
         let mut device: Option<ID3D12Device> = None;
-        // SAFETY: an out pointer for the default adapter's device.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a D3D12 device");
+        let card = {
+            // SAFETY: plain enumeration and creation; the out pointer is ours.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a DXGI factory");
+                let mut card = None;
+                let mut index = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(index) {
+                    index += 1;
+                    let Ok(desc) = adapter.GetDesc1() else { continue };
+                    // NVIDIA's vendor id: the cards DLSS runs on.
+                    if desc.VendorId != 0x10DE {
+                        continue;
+                    }
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    let name = name.trim_end_matches('\0').trim_end();
+                    if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok() {
+                        card = Some(format!("{name} ({:#06x})", desc.VendorId));
+                        break;
+                    }
+                }
+                card
+            }
+        };
+        match &card {
+            Some(card) => println!("the card: {card}"),
+            None => {
+                // No NVIDIA adapter, or none that makes a device: the default one, named,
+                // so that a `false` here is not read as a statement about a card it never saw.
+                println!("no NVIDIA card made a device: asking the default adapter instead");
+                // SAFETY: an out pointer for the default adapter's device.
+                unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+                    .expect("a D3D12 device");
+            }
+        }
         let device = device.expect("a device");
         if std::env::var_os("LEONIDA_PROBE_STREAMLINE").is_some() {
             println!("Streamline started first: {}", crate::fg::started_for_test(&device));
