@@ -861,14 +861,39 @@ fn batch_stale(mode: u8, wrote: bool, in_list: impl FnOnce() -> bool, since: imp
 /// an offset the program computes or past the first of a range; no until a thread of its own
 /// has looked). `builder`: it is the structure builder's, whose stores are not declared while it
 /// is quarantined.
+///
+/// With [`heap_reads_declared`] a stage that picks views from the heap is asked like any other:
+/// `stores_bound` already says no of every store through a view it did not find at a fixed place
+/// of a table or around a root view, a view picked from the heap among them, so what is left out
+/// of the rule is only a program that reads through such views (the 1,004 `CS_RaytracingResolve`
+/// hit programs, whose material data is bindless).
 fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    let heap_reads = heap_reads_declared();
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
             !t.stores
-                || (!(t.stores_past_views || t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES))
+                || (!(t.stores_past_views
+                    || (!heap_reads && t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES)))
                     && crate::pipeline::stores_bound(&stage.shader, t))
         })
+}
+
+/// Whether a program that picks buffer views from the heap by an index it computes keeps a batch of
+/// indirect records open past it when every store it makes goes through views its bind declares
+/// ([`stores_declared`], `LEONIDA_INDIRECT_BATCH=4`): on unless `LEONIDA_BATCH_HEAP_READS=0`
+/// (nameable in `LEONIDA_AB`). Off, any such program ends the batch, as it did before.
+///
+/// Standing at the waterside save, Series X, 1,080 to 1,440 lines, no generated frames, RTX 4060 Ti
+/// 16 GB (2026-12-01): 175 to 186 batch passes a frame with it against 928 without (run d311
+/// against d275, `LEONIDA_BATCH_WHY`): what ended them, 793 a frame "views picked from the heap"
+/// (the meshlet culling passes and the 934 `CS_RaytracingResolve` dispatches a frame), is 8; the
+/// culling passes, which store through views their binds declare, end a batch for the records
+/// they wrote (44 to 47 a frame, 27 before). By turns of 4 s (run d310, 53 phases): the frame's
+/// median -2.11 +-0.69 ms, means -1.86 +-0.86, the card busy -3.67 +-0.43, the submitting thread
+/// +0.48 +-0.73.
+fn heap_reads_declared() -> bool {
+    crate::toggled!("LEONIDA_BATCH_HEAP_READS")
 }
 
 /// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores.
@@ -888,11 +913,16 @@ fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
         if t.stores_past_views {
             return "scalar stores or code not known";
         }
-        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
+        let picks = t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES);
+        if picks && !heap_reads_declared() {
             return "views picked from the heap";
         }
         if !crate::pipeline::stores_bound(&stage.shader, t) {
-            return "a view not declared at its bind, or not looked at yet";
+            return if picks {
+                "views picked from the heap, stores not all through declared views or not looked at yet"
+            } else {
+                "a view not declared at its bind, or not looked at yet"
+            };
         }
     }
     "?"
@@ -948,7 +978,7 @@ pub(crate) fn batch_why_line(frames: f64) {
         "  shaders looked at since: {} store through bound views alone, {} not; ended for undeclared stores: {}",
         said[0],
         said[1],
-        undeclared.iter().take(8).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
+        undeclared.iter().take(16).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
     );
     let pairs = BATCH_PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut pairs: Vec<_> = pairs.into_iter().collect();

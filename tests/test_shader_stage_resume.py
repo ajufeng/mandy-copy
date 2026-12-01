@@ -129,6 +129,88 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.assertEqual(self.run_stage(), ["shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "translate"])
         self.assertEqual(self.run_stage(), [])
 
+    def test_a_same_size_index_that_names_another_shader_is_translated_again(self):
+        # The completeness check counts entries, so an index left by other inputs with as many entries as the carve
+        # passed for this folder's finished translation and no step ran.
+        self.run_stage()
+        index = os.path.join(self.spirv, "index.json")
+        with open(index, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"unrelated": {"stage": "vs"}}, f)
+        plan = os.path.join(self.spirv, make_game.SHARD_PLAN)
+        with open(plan, "w", encoding="utf-8", newline="\n") as f:
+            f.write("{}\n")
+        self.assertEqual(self.run_stage(), ["translate"])
+        with open(index, encoding="utf-8") as f:
+            self.assertEqual(list(json.load(f)), ["s0"])
+        self.assertFalse(os.path.exists(plan), "the stale index's shard plan must not be reused")
+        self.assertEqual(self.run_stage(), [])
+
+    def test_a_translation_that_names_another_shader_fails_the_stage(self):
+        plan = os.path.join(self.spirv, make_game.SHARD_PLAN)
+        # As many entries as the carve, and one more: the names are judged before the counts.
+        for names in ({"unrelated": {"stage": "vs"}}, {"s0": {"stage": "vs"}, "unrelated": {"stage": "vs"}}):
+            with self.subTest(names=sorted(names)):
+                def stranger(disasm, spirv, jobs, emulate=False, fallbacks=()):
+                    self.ran.append("translate")
+                    os.makedirs(spirv, exist_ok=True)
+                    with open(os.path.join(spirv, "index.json"), "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(names, f)
+                    with open(plan, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("{}\n")
+
+                err = io.StringIO()
+                with mock.patch.object(self, "fake_translate", stranger), mock.patch("sys.stderr", err), \
+                        self.assertRaises(SystemExit) as stop:
+                    self.run_stage()
+                self.assertEqual(stop.exception.code, 1)
+                self.assertIn("unrelated", err.getvalue())
+                self.assertIn("not carved here", err.getvalue())
+                # Neither the index nor the plan of its parts stays behind: a run of the pipelines stage alone must
+                # not take the index as finished, and the next run of this stage must not merge the same parts.
+                self.assertFalse(os.path.exists(os.path.join(self.spirv, "index.json")))
+                self.assertFalse(os.path.exists(plan))
+                self.assertEqual(self.run_stage(), ["translate"])
+                self.assertEqual(self.run_stage(), [])
+                os.remove(os.path.join(self.spirv, "index.json"))
+
+    def test_an_index_that_names_another_shader_is_not_counted_as_reusable(self):
+        # The disk-space check asks this before the stage runs: the stage will translate such a folder again.
+        self.run_stage()
+        self.assertTrue(make_game.shader_outputs_reusable(self.work, False, False))
+        with open(os.path.join(self.spirv, "index.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"unrelated": {"stage": "vs"}}, f)
+        self.assertFalse(make_game.shader_outputs_reusable(self.work, False, False))
+
+    def test_index_strangers_are_names_with_no_carved_shader(self):
+        self.touch(self.dxbc, "index.json")
+        carved = os.path.join(self.dxbc, "index.json")
+        index = os.path.join(self.spirv, "index.json")
+        os.makedirs(self.spirv, exist_ok=True)
+
+        def strangers(text):
+            with open(index, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            return make_game.translated_index_strangers(index, carved)
+
+        self.assertEqual(strangers('{"s0": {}}'), [])
+        self.assertEqual(strangers('{"s0": {}, "b": {}, "a": {}}'), ["a", "b"])
+        # What other checks own is not judged here: an empty, unreadable or non-mapping index.
+        self.assertEqual(strangers("{}"), [])
+        self.assertEqual(strangers("not json"), [])
+        self.assertEqual(strangers("[]"), [])
+        # A carve saved with a UTF-8 BOM is read as the other steps read it.
+        with open(carved, "w", encoding="utf-8-sig", newline="\n") as f:
+            f.write('[{"file": "s0.dxbc"}]')
+        self.assertEqual(strangers('{"s0": {}, "unrelated": {}}'), ["unrelated"])
+        with open(carved, "w", encoding="utf-8", newline="\n") as f:
+            f.write('{"not": "a list"}')
+        self.assertEqual(strangers('{"unrelated": {}}'), [])
+        with open(carved, "w", encoding="utf-8", newline="\n") as f:
+            f.write('[{"name": "no file field"}]')
+        self.assertEqual(strangers('{"unrelated": {}}'), [])
+        os.remove(carved)
+        self.assertEqual(strangers('{"unrelated": {}}'), [])
+
     def test_llvm_version_change_at_the_same_path_refreshes_only_the_dependent_steps(self):
         wrapper = os.path.join(self.work, "fake llvm-mc.py")
         with open(wrapper, "w", encoding="utf-8") as f:

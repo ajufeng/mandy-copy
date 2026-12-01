@@ -3475,9 +3475,10 @@ class Gen:
         dwords, low first) as one 32-bit atomic per dword, with no Int64 atomics. That leaves the same memory for a
         bitwise op, whose bits are independent, but not always for an exchange: two lanes swapping into one element at
         once can leave one's low dword with the other's high dword (A.lo, B.lo, B.hi, A.hi). The returned pair is two
-        reads, so another lane's 64-bit op on the same element between them could be seen half done. The other _x2
-        forms (add/sub/min/max carry or compare across the dwords, cmpswap_x2 compares all 64 bits) and inc/dec stay
-        Unsupported. fcmpswap compares as binary32 (float_cmpswap_loop)."""
+        reads, so another lane's 64-bit op on the same element between them could be seen half done. inc/dec wrap
+        against DATA through a CAS loop (atomic_inc_dec_cas), fmin/fmax through global_atomic_float. The other _x2
+        forms (add/sub/min/max/inc/dec carry or compare across the dwords, cmpswap_x2 compares all 64 bits)
+        stay Unsupported. fcmpswap compares as binary32 (float_cmpswap_loop)."""
         kind = op[len("global_atomic_"):]
         if kind in ("and_x2", "or_x2", "xor_x2", "swap_x2"):
             return self.global_atomic_x2(op, kind[:-3], a, mods)
@@ -3746,15 +3747,20 @@ class Gen:
         return self.block_label
 
     def image_get_lod(self, a, mods):
-        """image_get_lod vD, vaddr, T#, S#: (clamped lod, unclamped lod) like OpImageQueryLod (2D, 2D array). For
-        arrays the query takes only the 2D coordinate; the layer doesn't affect the LOD."""
+        """image_get_lod vD, vaddr, T#, S#: (clamped lod, unclamped lod) like OpImageQueryLod (2D, 2D array,
+        cube). For arrays the query takes only the 2D coordinate; the layer doesn't affect the LOD. A cube is the
+        same 6-layer 2D-array view image_sample uses (cube_coords): the projected s and t are the texture
+        coordinates, and the 8 * slice + face word takes no part in the LOD."""
         dim = next((m for m in mods if m.startswith("dim:")), "dim:SQ_RSRC_IMG_2D")
-        if dim not in ("dim:SQ_RSRC_IMG_2D", "dim:SQ_RSRC_IMG_2D_ARRAY") or self.stage != "ps":
+        cube = dim == "dim:SQ_RSRC_IMG_CUBE"
+        if dim not in ("dim:SQ_RSRC_IMG_2D", "dim:SQ_RSRC_IMG_2D_ARRAY", "dim:SQ_RSRC_IMG_CUBE") or self.stage != "ps":
             raise Unsupported("image_get_lod form")
         a16 = "a16" in mods
         if a16 and ("tfe" in mods or "lwe" in mods):
             raise Unsupported("image_get_lod form")
-        arr = dim.endswith("_ARRAY")
+        if a16 and cube:
+            raise Unsupported("image_get_lod a16 cube")    # a16 packs the cube's three coordinates differently
+        arr = dim.endswith("_ARRAY") or cube
         if arr:
             self.uses_tex_array = True
         dm = next((m for m in mods if m.startswith("dmask:")), "dmask:0x3")
@@ -3779,6 +3785,17 @@ class Gen:
             packed = self.load_reg("vgpr", addr[0])
             uv = self.tmp()
             self.emit(f"{uv} = OpExtInst %v2float %glsl UnpackHalf2x16 {packed}")
+        elif cube:
+            if len(addr) < 3:
+                raise Unsupported("image_get_lod cube coords")
+            # The hardware cube s and t are sc, tc / |cubema| + 1.5, i.e. the 2D-array view's u and v plus
+            # one; the third word (8 * slice + face) takes no part in the LOD, so it is not read.
+            f = [self.tof(self.load_reg("vgpr", r)) for r in addr[:2]]
+            s, t = self.tmp(), self.tmp()
+            self.emit(f"{s} = OpFSub %float {f[0]} %f1")
+            self.emit(f"{t} = OpFSub %float {f[1]} %f1")
+            uv = self.tmp()
+            self.emit(f"{uv} = OpCompositeConstruct %v2float {s} {t}")
         else:
             f = [self.tof(self.load_reg("vgpr", r)) for r in addr[:2]]
             uv = self.tmp()
@@ -7281,11 +7298,10 @@ class Gen:
     def quad_any(self, v):
         """This lane's value after whole-quad mode: all ones if any of the 4 lanes of its quad (4n .. 4n+3 of the
         wave) has `v` non-zero, else 0. A quad never crosses the 32/32 half of a wave64, so a 32-wide subgroup is
-        exact. Without emulation the subgroup's quad ops do it (the invocations of a quad are 4 consecutive subgroup
-        invocations; in a fragment shader the 2x2 quad, which on hardware is also 4 consecutive lanes; vertex,
-        geometry and mesh shaders shuffle, as quad operations are only guaranteed in fragment and compute stages);
-        emulated, the four lanes' values are read through the exchange buffer. Not handled: an absent invocation in
-        a partial quad (a compute group whose size is not a multiple of 4) gives an undefined value natively."""
+        exact. Without emulation the subgroup's ops do it: in a fragment shader the 2x2 quad, which on hardware is
+        also 4 consecutive lanes; every other stage ballots, so a partial quad (fewer than 4 of the quad's lanes
+        running, e.g. 2 active lanes of a 32-lane subgroup) is exact too, as a lane's bit is set only when it is
+        running with `v` non-zero. Emulated, the four lanes' values are read through the exchange buffer."""
         b = self.tmp()
         self.emit(f"{b} = OpSelect %uint {self.tmp_bool_nz(v)} {self.cu(1)} {self.cu(0)}")
         if self.emulate:
@@ -7314,10 +7330,11 @@ class Gen:
                 self.emit(f"{o} = OpBitwiseOr %uint {acc} {sw}")
                 acc = o
         else:
-            # Non-fragment stages (CS/VS/GS/MS) can have partial quads (subgroup size or thread count not a multiple
-            # of 4), where QuadSwap or unguarded shuffles from absent lanes are undefined in SPIR-V. Ballot sets bit l
-            # iff lane l is running with `v != 0`, so extracting this lane's 4-bit quad nibble is exact on any partial
-            # subgroup up to 128 lanes without needing GroupNonUniformQuad or any shuffle.
+            # Non-fragment stages (CS/VS/GS/MS) can have partial quads (fewer than 4 of the quad's lanes running: a
+            # subgroup or workgroup size not a multiple of 4, or a partial wave, e.g. 2 active lanes of a 32-lane
+            # subgroup), where QuadSwap or unguarded shuffles from absent lanes are undefined in SPIR-V. Ballot sets
+            # bit l iff lane l is running with `v != 0`, so extracting this lane's 4-bit quad nibble is exact on any
+            # partial subgroup up to 128 lanes without needing GroupNonUniformQuad or any shuffle.
             self.uses_subgroup = self.uses_ballot = True
             nz = self.tmp_bool_nz(v)
             bal, widx, word, qoff, shifted, acc = (self.tmp() for _ in range(6))
@@ -17126,6 +17143,13 @@ class Gen:
         e(f"{nm} = OpBitwiseAnd %ulong {node} {self.cl(0xFFFFFFFFFFFFFFF8)}")
         e(f"{off} = OpShiftLeftLogical %ulong {nm} {self.cl(3)}")
         e(f"{addr} = OpIAdd %ulong {base} {off}")
+        act = self.active_b()
+        L = {k: T() + "_" + k for k in ("act", "tri", "nt", "box", "oth", "end1", "end2", "act_end")}
+        # Inactive lanes (EXEC == 0) in a divergent traversal loop can hold stale or null node pointers;
+        # guard all PhysicalStorageBuffer loads so masked-off lanes never fault and leave vdst untouched.
+        e(f"OpSelectionMerge {L['act_end']} None")
+        e(f"OpBranchConditional {act} {L['act']} {L['act_end']}")
+        e(f"{L['act']} = OpLabel")
         ptr = T()
 
         def node_delta():
@@ -17170,13 +17194,31 @@ class Gen:
             e(f"{r} = OpSelect {ty} {c} {x} {y}")
             return r
 
+        def usel_k(c, k, x, invert=False):
+            """c ? k : x (or c ? x : k with invert) for a constant k whose bits are a float NaN. Built as
+            (x & ~m) | (k & m) with m a select of two constants, not as an OpSelect between x and k: KosmicKrisp
+            (Mesa 26.3.1) types an OpSelect by the first concrete type that reaches it, which is float when x
+            came from a bitcast float or shares a register with one, and then prints k as the literal (NAN),
+            which Metal reads as 0x7FC00000 (#6623). Its bitwise ops never take a float type, so they keep k
+            an integer whatever x is."""
+            kc, zc = self.cu(k), self.cu(0)
+            km = sel(c, zc, kc, "%uint") if invert else sel(c, kc, zc, "%uint")      # k where k is chosen, else 0
+            r = T()
+            if k == 0xFFFFFFFF:                         # x | km alone gives k where km is set
+                e(f"{r} = OpBitwiseOr %uint {x} {km}")
+                return r
+            ones = self.cu(0xFFFFFFFF)
+            xkeep, xm = (sel(c, ones, zc, "%uint") if invert else sel(c, zc, ones, "%uint")), T()
+            e(f"{xm} = OpBitwiseAnd %uint {x} {xkeep}")
+            e(f"{r} = OpBitwiseOr %uint {xm} {km}")
+            return r
+
         is_tri, is_b16, is_box = T(), T(), T()
         e(f"{is_tri} = OpULessThan %bool {ntype} {self.cu(4)}")
         e(f"{is_b16} = OpIEqual %bool {ntype} {self.cu(4)}")
         bx16 = T()
         e(f"{bx16} = OpIEqual %bool {ntype} {self.cu(5)}")
         e(f"{is_box} = OpLogicalOr %bool {is_b16} {bx16}")
-        L = {k: T() + "_" + k for k in ("tri", "nt", "box", "oth", "end1", "end2")}
         e(f"OpSelectionMerge {L['end1']} None")
         e(f"OpBranchConditional {is_tri} {L['tri']} {L['nt']}")
 
@@ -17301,7 +17343,7 @@ class Gen:
         def canon(x):
             u, nan = self.tou(x), T()
             e(f"{nan} = OpIsNan %bool {x}")
-            return sel(nan, self.cu(0xFFC00000), sel(eq0(x), self.cu(0), u, "%uint"), "%uint")
+            return usel_k(nan, 0xFFC00000, sel(eq0(x), self.cu(0), u, "%uint"))
         w = [canon(x) for x in [tk] + [fop("OpFMul", adz, x) for x in (det, pick(0), pick(2))]]
         sgn, minf = T(), T()
         e(f"{sgn} = OpBitwiseAnd %uint {w[1]} {self.cu(0x80000000)}")
@@ -17361,7 +17403,7 @@ class Gen:
             h2 = bop("OpFOrdLessThan", tmin, tmax)
             hb = andd(nonan, andd(h1, h2))
             dist.append(sel(hb, tnear, INF))
-            idx.append(sel(hb, child, self.cu(0xFFFFFFFF), "%uint"))
+            idx.append(usel_k(hb, 0xFFFFFFFF, child, invert=True))
         for p_, q_ in ((0, 2), (1, 3), (0, 1), (2, 3), (1, 2)):
             sw = andd(sort, bop("OpFOrdLessThan", dist[q_], dist[p_]))
             dist[p_], dist[q_] = sel(sw, dist[q_], dist[p_]), sel(sw, dist[p_], dist[q_])
@@ -17376,6 +17418,8 @@ class Gen:
         e(f"{L['end2']} = OpLabel")
         e(f"OpBranch {L['end1']}")
         e(f"{L['end1']} = OpLabel")
+        e(f"OpBranch {L['act_end']}")
+        e(f"{L['act_end']} = OpLabel")
 
     def export_misc_pos1(self, srcs, act, layer_var, viewport_var):
         """GFX9+ misc vector at pos1: z[10:0] = Layer, z[19:16] = ViewportIndex. Stages the lanes on in `act` into the
@@ -18977,8 +19021,12 @@ def assemble(gen):
                        f"%bcp{k} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", f"OpStore %bcp{k} %bcu{k}"]
                 continue
             if c == "front":
-                fn += ["%ff = OpLoad %bool %front_facing", "%ffm1 = OpFNegate %float %f1",
-                       "%ffv = OpSelect %float %ff %f1 %ffm1", "%ffu = OpBitcast %uint %ffv",
+                # The mask form, 0xffffffff front / 0 back (SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS = 1, #5123): every
+                # one of the corpus's 345 PS that reads FRONT_FACE tests it as an integer against 0 (344
+                # v_cmp_ne_u32, 1 v_cmp_eq_u32; SHADER-892), which the float form (+1.0 / -1.0, both non-zero)
+                # would call front for every face.
+                fn += ["%ff = OpLoad %bool %front_facing",
+                       f"%ffu = OpSelect %uint %ff {gen.cu(0xFFFFFFFF)} {gen.cu(0)}",
                        f"%ffp = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", "OpStore %ffp %ffu"]
                 continue
             fn += [f"%fc{c} = OpCompositeExtract %float %fc {c}", f"%fcu{c} = OpBitcast %uint %fc{c}",
@@ -22473,8 +22521,8 @@ def _translate(path):
         # lowers nir_intrinsic_load_frag_coord_w_rcp straight to frag_pos[3]. That's the same value as Vulkan's
         # FragCoord.w, so all four components map directly.
         # Hardware order (Mesa src/amd/vulkan/radv_shader_args.c): barycentric pairs, ..., POS_X/Y/Z/W, FRONT_FACE,
-        # ANCILLARY, SAMPLE_COVERAGE, POS_FIXED_PT. Only enabled inputs are packed. Front face is a float whose
-        # sign gives facing (Mesa: load_front_face = front_face > 0; load_front_face_fsign = the raw value).
+        # ANCILLARY, SAMPLE_COVERAGE, POS_FIXED_PT. Only enabled inputs are packed. Front face holds 0xffffffff
+        # (front) / 0 (back), the form the game's shaders test (SHADER-892; Mesa's float form is +1.0 / -1.0).
         layout = {}
         nxt = 2
         for c in range(4):
@@ -23942,6 +23990,35 @@ def _limit_arg(text):
     return value
 
 
+def shard_bucket(files, index, count):
+    """The `index`-th of `count` buckets of a size-balanced partition: largest first, each file to the lightest bucket.
+
+    `files[index::count]` balanced nothing. Shaders differ in size by two orders of magnitude, so a round-robin split
+    can hand one shard most of the work while every other process waits for it; on a synthetic corpus whose largest
+    shader is 11% of the total that cost 1.18x at 4 shards and 1.30x at 8. Every shard derives this partition from the
+    file sizes, so the buckets agree without the processes talking to each other, and each bucket is still handed out
+    in name order.
+    """
+    weight = {}
+    for path in files:
+        try:
+            weight[path] = os.path.getsize(path)
+        except OSError as error:
+            # Not a weight of 0: a shard that cannot size one file would place it by a number no other shard has, so
+            # the buckets would overlap and leave another shader out of the set, and the merge would publish a corpus
+            # with a hole in it (reported by @Zhenyettta on #7479). Every shard derives this partition on its own, so
+            # a size it cannot read has to stop the run and be retried, not be guessed at.
+            raise OSError(f"cannot read the size of {path} for the shard partition: {error}; "
+                          "fix or restore the file and run the shard again") from error
+    buckets = [[] for _ in range(count)]
+    loads = [0] * count
+    for path in sorted(files, key=lambda p: (-weight[p], p)):
+        target = min(range(count), key=lambda b: (loads[b], b))
+        buckets[target].append(path)
+        loads[target] += weight[path]
+    return sorted(buckets[index])
+
+
 def _shard_arg(text):
     """--shard i/n with n >= 1 and 0 <= i < n. n = 0 was a ValueError (slice step 0) and i >= n translated nothing."""
     try:
@@ -23985,8 +24062,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=_limit_arg)
     ap.add_argument("--shard", type=_shard_arg,
-                    help="i/n: translate every n-th shader starting at i (run n processes in parallel, "
-                         "then merge the index.part*.json files with --merge)")
+                    help="i/n: translate the i-th of n size-balanced buckets of shaders (run n processes in "
+                         "parallel, then merge the index.part*.json files with --merge)")
     ap.add_argument("--no-asm", action="store_true",
                     help="delete each .spvasm once its .spv is written (the text is ~2.7x the binary: 35 GB for the corpus)")
     ap.add_argument("--assembler", choices=("spirv-as", "python"), default="spirv-as",
@@ -24196,7 +24273,7 @@ def main():
     if a.limit is not None:
         files = files[:a.limit]
     if shard is not None:
-        files = files[shard::sn]
+        files = shard_bucket(files, shard, sn)
     why, ok, valid = Counter(), 0, 0
     meta = {}
     invalid = set()

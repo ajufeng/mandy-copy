@@ -1587,6 +1587,30 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   d275, 108 phases): the frame's median +0.02 +-0.40 ms, means -0.18 +-0.40, the card -0.16 +-0.31, the submitting
   thread -0.65 +-0.32: nothing more to join. The launcher's 8 stays; the code's default stays 1 for starts without
   it.
+- **Batches of indirect records stay open past programs that only read through views picked from the heap: 928
+  clamp passes a frame become 175 to 186, the card 3.7 ms a frame lighter** (`LEONIDA_BATCH_HEAP_READS`, on;
+  2026-12-01). With `LEONIDA_INDIRECT_BATCH=4` a batch ended at any storing program that picks buffer views from
+  the heap by an index it computes (`draw.rs` `stores_declared`: its use of the table of strides), 793 of the 928
+  batches a frame standing (run d275, `LEONIDA_BATCH_WHY`): the meshlet culling passes and, behind them, the 934
+  `CS_RaytracingResolve` dispatches a frame (265 programs, 1.4 ms of the card's timed work), each of which ended
+  the batch the next one read its record from. But `pipeline::stores_bound` already says no of every store that
+  goes through a view not found at a fixed place of a table or around a root view, a picked one among them: what
+  the extra rule left out was programs that only read through picked views (bindless material data). Without it
+  (run d311): 175 to 186 batches a frame, 8 of them ended for stores not declared (scalar stores, code not
+  known), 44 to 47 for a record declared written since the pass (the culling passes store their records through
+  views their binds declare: 27 before) and 50 to 53 for a full table or another source; 8,300 to 9,000
+  executions read from an open batch. By turns of 4 s standing (run d310, 53 phases): the frame's median -2.11
+  +-0.69 ms, means -1.86 +-0.86, the card busy -3.67 +-0.43, the submitting thread +0.48 +-0.73. A timing run
+  with it (d312) has the card's timed work 60.5 ms a frame against 63.2 (d306), the clamp passes 5.2 ms in 205
+  against 7.0 in 930 (each pass now clamps more records, and a timing run counts its wait for what came before
+  in it). The recorded tour (d313, 520 frames): 37 frames with one-frame cells, 67 cells, all in fast turns (the
+  camera through the player's head, palm trunks and the house's wall sweeping by), at the low end of the tours
+  before (29 to 62 frames, 91 to 176 cells); terrain, foliage, the house and the player drawn.
+  The batch pass also reads its job, the job count, the experiments' bits and the budget at once now (the job
+  waited for the count, and the budget took an atomic read of its own and a compare and exchange: four trips to
+  memory one behind the other), and a pass whose jobs fit in one group and all fit in what is left of the budget
+  adds them with one atomic it does not wait for; what it writes and charges is the same (the batched clamp's
+  WARP tests: budget charging, cut dispatches, the clamp of one execution against the batch).
 - **Mesh executions launched by an amplification stage, with no clamp pass** (`LEONIDA_MESH_AMPLIFY`,
   `indirect/amplify.rs`). The title's mesh draws are indirect executions of one record each, written by its culling
   passes: 8,600 a frame standing at the waterside, clamped by 955 batch passes (run d275, `LEONIDA_BATCH_WHY`: 802 of

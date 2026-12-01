@@ -766,10 +766,14 @@ PICK_UNSUPPORTED = ("That folder isn't a supported version of the game. Choose t
 
 def native_picker():
     """The desktop's own folder dialog on Linux and the BSDs, where Tk's is a bare one of its own: kdialog on
-    KDE, zenity elsewhere (GNOME and the rest), either one when only that one is installed. Returns
-    (tool, path) or None: on Windows and macOS Tk already opens the system dialog, and with no display there
-    is nothing to open."""
-    if os.name == "nt" or sys.platform == "darwin":
+    KDE, zenity elsewhere (GNOME and the rest), either one when only that one is installed. On macOS, osascript's
+    "choose folder", the system dialog with no Tk needed (Homebrew's Python ships without Tkinter). Returns
+    (tool, path) or None: on Windows Tk already opens the system dialog, and with no display there is nothing to
+    open."""
+    if sys.platform == "darwin":
+        exe = shutil.which("osascript")
+        return ("osascript", exe) if exe else None
+    if os.name == "nt":
         return None
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return None
@@ -785,6 +789,13 @@ def native_ask(tool: str, exe: str, start: str) -> str:
     """One folder dialog from `tool`: the chosen folder, or "" on cancel. OSError when the tool itself fails."""
     if tool == "kdialog":
         cmd = [exe, "--title", "Leonida", "--getexistingdirectory", start]
+    elif tool == "osascript":
+        # The prompt and folder go in as arguments, not into the script text, so nothing needs quoting. Cancel is
+        # error -128, which osascript exits 1 with, as kdialog and zenity do.
+        cmd = [exe, "-e", "on run argv",
+               "-e", "return POSIX path of (choose folder with prompt (item 1 of argv) "
+                     "default location (POSIX file (item 2 of argv)))",
+               "-e", "end run", PICK_TITLE, start]
     else:
         cmd = [exe, "--file-selection", "--directory", "--title=" + PICK_TITLE,
                "--filename=" + os.path.join(start, "")]
@@ -799,8 +810,14 @@ def native_ask(tool: str, exe: str, start: str) -> str:
 
 
 def native_warn(tool: str, exe: str, msg: str) -> None:
-    cmd = ([exe, "--title", "Leonida", "--sorry", msg] if tool == "kdialog"
-           else [exe, "--warning", "--title=Leonida", "--text=" + msg])
+    if tool == "osascript":
+        cmd = [exe, "-e", "on run argv",
+               "-e", 'display dialog (item 1 of argv) with title "Leonida" buttons {"OK"} default button 1 '
+                     "with icon caution",
+               "-e", "end run", msg]
+    else:
+        cmd = ([exe, "--title", "Leonida", "--sorry", msg] if tool == "kdialog"
+               else [exe, "--warning", "--title=Leonida", "--text=" + msg])
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1425,7 +1442,10 @@ def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool,
             or not disassembly_status(dxbc, llvm_mc_signature())[0]):
         return False
     try:
-        return bool(read_translation_index(os.path.join(spirv, "index.json")))  # An empty merge discards its plan.
+        index = os.path.join(spirv, "index.json")
+        # An empty merge discards its plan; an index that names a shader not carved here is translated again.
+        return (bool(read_translation_index(index))
+                and not translated_index_strangers(index, os.path.join(dxbc, "index.json")))
     except (FileNotFoundError, ValueError):
         # Rebuilding only the merged index needs no space for a second translation.
         plan = translation_plan(jobs, had == "on", fallbacks)
@@ -1453,6 +1473,21 @@ def read_translation_index(index: str) -> dict:
     if not isinstance(shaders, dict):
         raise ValueError("must contain a JSON object keyed by shader name")
     return shaders
+
+
+def translated_index_strangers(index: str, carved: str) -> list[str]:
+    """The names in a saved translated index that are no carved shader of this work folder, sorted; [] when
+    there are none or it cannot be judged here (a missing, unreadable or malformed file: other checks own those).
+
+    A shader keeps its carved file's stem through unpacking, disassembly and translation, so rdna2spirv.py can only
+    publish entries named after carved shaders. An entry with another name was left by other inputs: an index
+    with the right number of entries is not thereby this folder's translation."""
+    try:
+        names = read_translation_index(index)
+        stems = shader_stems(carved, "file", ".dxbc")     # the carved names as every other step reads them
+    except (OSError, ValueError):
+        return []
+    return sorted(name for name in names if name not in stems)
 
 
 def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulated: bool = False,
@@ -1557,6 +1592,14 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
                 # The merge produced no entries. Reusing the same parts would reproduce the empty index.
                 log("shaders: the saved translated index names no shaders: translating again")
                 drop(translated, shard_plan)
+    if os.path.isfile(translated):
+        # The same number of entries is not the same shaders. An index naming a shader this folder never carved was
+        # left by other inputs; its shard parts describe the same outputs, so the plan goes with it.
+        strangers = translated_index_strangers(translated, carved)
+        if strangers:
+            log(f"shaders: the saved translated index names {len(strangers)} shader(s) that were not carved here "
+                f"(first: {strangers[0]}): translating again")
+            drop(translated, shard_plan)
     if not os.path.isfile(translated):
         need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
         need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
@@ -1574,6 +1617,19 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
         translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
+    # Names before counts: an index with a stranger is another translation whatever its size, and it must not stay
+    # behind as a finished one for a later run of the pipelines stage alone.
+    strangers = translated_index_strangers(translated, carved)
+    if strangers:
+        left = drop_index(translated)
+        # A fresh translation can only name a stranger through shard parts kept under a matching plan: with the plan
+        # left in place the retry would merge the same parts and fail the same way.
+        try:
+            os.remove(shard_plan)
+        except OSError:
+            pass
+        fail(f"shaders: the translation index names {len(strangers)} shader(s) that were not carved here "
+             f"(first: {strangers[0]}), so it is not this folder's translation. Run the shaders stage again." + left)
     verify_translation_completeness(dxbc, spirv)
     native_pso_hashes(dxbc, spirv)
     fspx_shaders(game, work, signature, emulate=emulate, fallbacks=fallbacks)
