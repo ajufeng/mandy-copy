@@ -602,6 +602,45 @@ with 1,700 pipelines still loading, 5.4 s a frame (run d291). The notes are per 
 loads what the library has under the new name (61 s for 4,875 instead of a 10-minute compile); the next
 start (d293) came up with 505 loading, at 74 to 110 ms a frame, none left after two and a half minutes.
 
+## What driver 621.24 does with those places (2026-12-01)
+
+RTX 4090, driver 621.24 (32.0.16.2124), without the game, with the tests making their device on that
+card (`D3D12CreateDevice(None, ..)` takes the machine's Radeon iGPU otherwise, and then the NVIDIA
+branch of these tests never runs - see #2995):
+
+    cargo test -p leonida-gpu --features diagnostics --lib pipeline::places -- --ignored --nocapture
+
+**The places no longer follow the process.** `the_table_of_static_samplers` reads a sixteen-sampler
+root signature's places back, before and after three other static samplers have been made:
+
+    host:                places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    host;make=22,20,21:  places 0 to 15 hold [0, 1, 2, 3, …, 15]
+    on 616.64:           [22, 20, 21, 0, 1, …, 12]
+
+Three samplers made first take no place in this list's table, so a list's samplers are numbered within
+the list and another run's order cannot move them. Four of the eight `#[ignore]`d tests fail here for
+that reason, and each is asserting 616.64: `a_stored_pipeline_reads_through_the_places_of_the_run_that_stored_it`
+reads `[[6, 7], [43, 44], [1, 2, 3]]` (its own) where it expects `[[45, 46], [43, 44], [40, 41, 42]]`
+(another run's), and `the_check_looks_at_every_kind_of_sampler` gets `places: "same", wrong: 0,
+read: [1, 2]` from a run that made fifty samplers before the host, where it expects `"differ"`.
+
+**What it costs**, store run first and then the run held against it, the child process run with two
+lists (`LEONIDA_PLACES_RUN`):
+
+    samplers   the check   loaded   wrong   read    places
+      25        75.0 ms    made      0      1, 2    same
+     320       257.8 ms    loaded    0      1, 2    same
+
+Some 0.62 ms for each sampler past the first few and about 60 ms that does not move, which is what one
+probe pipeline per listed sampler costs. The 25 is the title's own count (the note above); the 320 is
+the list `the_check_looks_at_every_kind_of_sampler` builds, and its 266 ms is what that list costs, not
+what a start of the title does. If places cannot differ, the check confirms what cannot be otherwise;
+`LEONIDA_LIBRARY_STATIC_SAMPLERS=0` skips it - for about **75 ms** of a start on this driver, not 266.
+
+**Not settled**: whether it is per root signature, per pipeline or per device with another rule (the
+test reads one list at a time), and it is one card. `the_table_of_static_samplers` models the driver's
+table and a model of a driver that changed has to be measured again, not relaxed.
+
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
