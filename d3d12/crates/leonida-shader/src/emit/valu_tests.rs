@@ -2422,6 +2422,57 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// Leonida: with `LEONIDA_LEGACY_PLAIN` a legacy multiply gives what the spelled-out form gives on
+/// this host and on WARP, for factors that are zeros of either sign, ones, tiny and huge values,
+/// infinities and no number, but for the sign of a zero (the plain product's, where the spelled-out
+/// form says +0): of a value with itself, by a constant, of a saturated value (one factor known
+/// finite), and of two unknown ones; and the forms that can be shorter are.
+#[test]
+fn legacy_plain_forms_give_what_the_spelled_out_one_gives() {
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let bodies: [(&str, Vec<u32>, bool); 4] = [
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
+        // (Each source is its own read of the register, so `a == b` does not see one value.)
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), true),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), true),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    for (name, body, shorter) in bodies {
+        let mut got: Vec<Vec<(String, u32)>> = Vec::new();
+        let mut written = Vec::new();
+        for plain in [false, true] {
+            lower::TEST_LEGACY_PLAIN.set(Some(plain));
+            let shader = build_valu_cs(&body);
+            lower::TEST_LEGACY_PLAIN.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], |device, _, _, r| {
+                all.push((device.to_owned(), r))
+            });
+            got.push(all);
+        }
+        if shorter {
+            assert!(written[1].len() < written[0].len(), "{name}: not shorter");
+        }
+        assert_eq!(got[0].len(), got[1].len(), "{name}: not run alike");
+        for ((device, was), (_, is)) in got[0].iter().zip(&got[1]) {
+            let (x, y) = (f32::from_bits(*was), f32::from_bits(*is));
+            let same = was == is || x.is_nan() && y.is_nan() || x == 0.0 && y == 0.0;
+            assert!(same, "{name} on {device}: {x} ({was:#x}), now {y} ({is:#x})");
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

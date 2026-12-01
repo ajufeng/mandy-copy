@@ -937,15 +937,95 @@ mod tests {
         assert_eq!((undone, found), (true, 16));
     }
 
+    /// Stage 1 discovers a picked GPU write and protects it from a refresh
+    /// while its flight is outstanding. A CPU write beside the protected
+    /// view still reaches the GPU; nothing here depends on CPU landing.
+    #[test]
+    #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_PICKED_WRITES=1 LEONIDA_PICKED_MB=1 and a process of its own"]
+    fn writes_through_picked_views_survive_a_neighbor_refresh() {
+        let host = host().expect("a D3D12 host");
+        assert!(crate::picked::on() && !crate::picked::lands(), "set LEONIDA_PICKED_WRITES=1");
+        let (title, start, shadow) = title(0x6667, true);
+        const AT: usize = 1024;
+        const NEIGHBOR: usize = 4096;
+        const BYTES: usize = 64;
+        // The shader can reach this UAV range, while the CPU owns a nearby
+        // range in the same 64 KiB refresh piece.
+        crate::picked::shown(vec![(shadow.clone(), (start + AT) as u64, (start + AT + BYTES) as u64)], true);
+        let mut lists = Vec::new();
+        let mut discovered = false;
+        for _ in 0..8 {
+            crate::frame::test_advance();
+            let list = host.new_list().unwrap();
+            shadow.refresh(&list, start as u64, LEN as u64);
+            crate::picked::runs_in(&list);
+            write(host, &list, &shadow, AT, &[0x47; BYTES]);
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            lists.push(list);
+            let probe = host.new_list().unwrap();
+            crate::picked::runs_in(&probe);
+            discovered = crate::picked::declare(&[&probe]).written.iter().any(|(copy, at, len)| {
+                std::sync::Arc::ptr_eq(copy, &shadow) && *at <= start + AT && start + AT + BYTES <= *at + *len
+            });
+            if discovered {
+                break;
+            }
+        }
+        assert!(discovered, "the GPU compare must discover the picked write");
+        assert_eq!(title[AT..AT + BYTES], [0; BYTES], "stage 1 has no CPU landing");
+
+        // Keep the writer genuinely in flight while the next submission is
+        // refreshed. A bounded rescue releases the queue if submission ever
+        // tries to wait for the blocked writer, and makes that a test failure.
+        // SAFETY: a fence of our own; the rescue always signals the wait.
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        // SAFETY: the fence stays alive in the rescue thread until signalled.
+        unsafe { host.queue.Wait(&gate, 1) }.unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let rescue = std::thread::spawn(move || {
+            let timely = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            // SAFETY: this thread owns the fence and releases its queue wait.
+            unsafe { gate.Signal(1) }.unwrap();
+            timely
+        });
+        crate::frame::test_advance();
+        let writer = host.new_list().unwrap();
+        shadow.refresh(&writer, start as u64, LEN as u64);
+        crate::picked::runs_in(&writer);
+        write(host, &writer, &shadow, AT, &[0x79; BYTES]);
+        writer.close();
+        host.execute_own(&writer);
+        title[NEIGHBOR..NEIGHBOR + BYTES].fill(0x35);
+        let (out, data) = host.shared_buffer(1 << 16).unwrap();
+        let reader = host.new_list().unwrap();
+        read_out(&reader, &shadow, 0, 1 << 16, (&out, 0));
+        reader.close();
+        host.execute_own(&reader);
+        let _ = release.send(());
+        assert!(rescue.join().unwrap(), "refresh waited for the blocked writer");
+        // run() submits a GPU fence after the readback and waits, without
+        // asking the runtime to land the writer's bytes in title memory.
+        run(host, |_| {}).unwrap();
+        // SAFETY: the mapping is 64 KiB, and the readback has passed its fence.
+        let got = unsafe { std::slice::from_raw_parts(data, 1 << 16) };
+        assert_eq!(got[AT..AT + BYTES], [0x79; BYTES], "refresh preserved the picked GPU write");
+        assert_eq!(got[NEIGHBOR..NEIGHBOR + BYTES], [0x35; BYTES], "refresh uploaded the CPU neighbor write");
+        assert_eq!(title[AT..AT + BYTES], [0; BYTES], "preservation did not depend on CPU landing");
+        settle_now(WHY_SYNC);
+        lists.extend([writer, reader]);
+    }
+
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
-    #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_PICKED_WRITES=1 LEONIDA_PICKED_MB=1 and a process of its own"]
+    #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_PICKED_WRITES=2 LEONIDA_PICKED_MB=1 and a process of its own"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
         };
-        assert!(crate::picked::on(), "set LEONIDA_PICKED_WRITES=1");
+        assert!(crate::picked::lands(), "set LEONIDA_PICKED_WRITES=2");
         let (title, start, shadow) = title(0x6666, true);
         crate::picked::shown(vec![(shadow.clone(), start as u64, (start + LEN) as u64)], true);
         let at = (37 << 16) + 512;

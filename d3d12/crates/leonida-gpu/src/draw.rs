@@ -963,8 +963,10 @@ pub(crate) fn batch_why_line(frames: f64) {
 
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
-    table: crate::indirect::batch::Table,
-    scratch: ID3D12Resource,
+    /// Its table and scratch buffer; none for a wait alone, recorded for executions the
+    /// amplification stage launches (`crate::indirect::amplify`), which read their records
+    /// themselves: what a pass would have read, they read after that wait as well.
+    clamp: Option<(crate::indirect::batch::Table, ID3D12Resource)>,
     /// Dispatches since, which may have written arguments
     /// (`LEONIDA_INDIRECT_BATCH=2` and `3`).
     wrote: bool,
@@ -1130,6 +1132,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Leonida: the next bind of a mesh pipeline takes its form with the amplification stage
+    /// (`crate::indirect::amplify`).
+    amplified: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -3156,12 +3161,16 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso = match (&p.amplify, self.amplified) {
+            (Some((amplified, _)), true) => amplified,
+            _ => &p.pso,
+        };
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         let _written_cast_sources = self.begin_written_cast_sources(p, compute);
         for stage in &p.stages {
@@ -6375,13 +6384,13 @@ impl State {
                     *pair = (pair.0 + 1, pair.1.min(bytes), pair.2.max(bytes));
                 }
             }
-            if !stale {
-                if let Some(at) = b.table.place_packed(id, offset, kind, pack) {
+            if !stale && let Some((table, scratch)) = &mut b.clamp {
+                if let Some(at) = table.place_packed(id, offset, kind, pack) {
                     #[cfg(feature = "diagnostics")]
                     if batch_why() {
                         BATCH_WHY[6].fetch_add(1, Ordering::Relaxed);
                     }
-                    return Some((b.scratch.clone(), at));
+                    return Some((scratch.clone(), at));
                 }
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
@@ -6403,8 +6412,78 @@ impl State {
         if batch_why() {
             BATCH_WHY[0].fetch_add(1, Ordering::Relaxed);
         }
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false });
         Some((scratch, at))
+    }
+
+    /// Leonida: before an execution the amplification stage launches (`crate::indirect::amplify`):
+    /// a wait for every earlier shader write where [`State::batched`] would open a batch for its
+    /// record (a wait the pass would have begun with), so that the stage reads what the pass
+    /// would have clamped. An open batch, with a pass or without, that is not stale for the
+    /// record has had that wait already.
+    fn amplified_wait(&mut self, list: &HostList, arguments: u64, len: u64) {
+        const BATCH_USE: usize = usize::MAX - 0x78;
+        if list.first_use(BATCH_USE) {
+            self.batch = None;
+        }
+        self.synced();
+        if let Some(b) = &self.batch {
+            let stale =
+                batch_stale(batches(), b.wrote, || list.shaders_wrote(arguments, len), || list.shaders_wrote_since(arguments, len));
+            if !stale {
+                return;
+            }
+        }
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[crate::indirect::full_wait()]) };
+        crate::indirect::amplify::WAITS.fetch_add(1, Ordering::Relaxed);
+        self.waited = true;
+        if batch_spans() {
+            list.batch_opened();
+        }
+        self.batch = Some(Batch { clamp: None, wrote: false });
+    }
+
+    /// Leonida: a mesh execution of the record at `at` in `buffer` (title address and bytes in
+    /// `record`), launched by the amplification stage of `p` with the record's address in the
+    /// root view `root_at` (`crate::indirect::amplify`).
+    fn amplified_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (buffer, at): (&ID3D12Resource, u64),
+        root_at: u32,
+        (arguments, len): (u64, u64),
+        mode: u8,
+    ) -> bool {
+        self.window = None;
+        self.amplified_wait(list, arguments, len);
+        self.amplified = true;
+        let ran = self.prepare_for(list, false, true);
+        self.amplified = false;
+        if !ran {
+            crate::drops::note(Why::BindFailed);
+            return false;
+        }
+        let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind 10 max 1 at {arguments:#x}, amplified"), false));
+        #[cfg(feature = "diagnostics")]
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, 1, &self.user);
+        self.mesh_scissor(list, true, mode);
+        // SAFETY: an open list with everything set; the record's host copy is kept alive by the
+        // list as for a clamp ([`HostList::bind_pipeline`] keeps the pipeline).
+        unsafe {
+            list.list.SetGraphicsRootShaderResourceView(root_at, buffer.GetGPUVirtualAddress() + at);
+            l6.DispatchMesh(1, 1, 1);
+        }
+        self.mesh_scissor(list, false, mode);
+        crate::indirect::amplify::RUNS.fetch_add(1, Ordering::Relaxed);
+        self.drew(Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// What came between this indirect execution and the one before it on the list
@@ -6585,6 +6664,23 @@ impl State {
         if alone {
             self.batch = None;
             self.window = None;
+        }
+        // Leonida: a mesh execution of one record launched by the pipeline's amplification stage,
+        // which reads the record itself (`crate::indirect::amplify`): no clamp pass, a wait where
+        // a batch would have opened.
+        if kind == MESH
+            && !alone
+            && batches() > 0
+            && max == 1
+            && count.is_none()
+            && let Some((_, root_at)) = &p.amplify
+            && crate::indirect::amplify::now()
+        {
+            let at = args.offset(arguments);
+            if at % 4 == 0 {
+                args.refresh(list, arguments, len);
+                return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
+            }
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {

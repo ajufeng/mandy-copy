@@ -18,8 +18,17 @@ pub(crate) fn is_build_1_0_2_1(hash: &blake3::Hash) -> bool {
     hash.to_hex().starts_with(BUILD_1_0_2_1)
 }
 
-/// Environment variable that turns the watchdog hook on.
+/// Environment variable for the watchdog hook: on unless `0`.
 pub(crate) const NO_WATCHDOG_ENV: &str = "LEONIDA_NO_WATCHDOG";
+
+/// Whether the watchdog hook applies, given [`NO_WATCHDOG_ENV`]'s value: always but for `0`, which leaves the
+/// title's watchdog alone. Leonida: on by default, as trustno1-coder/VIctory-NVIDIA aee4c45a (through
+/// KyleS98/VIctory-Neo b686df1, GPL-3.0) quiets the title's watchdog by default: a stall of the title's main thread
+/// past 30 s (a long load, the driver compiling) is then not ended as a crash. Those ports set the watchdog's own
+/// quit flag twice a second; the patches here (checked against the build and their bytes) skip its fault instead.
+pub(crate) fn watchdog_disarmed(switch: Option<&str>) -> bool {
+    switch.is_none_or(|value| value.trim() != "0")
+}
 
 /// One code patch: `rva` must hold exactly `expect` before `new` is written.
 pub(crate) struct Patch<'a> {
@@ -538,6 +547,15 @@ pub(crate) unsafe fn apply(base: usize, p: &Patch<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watchdog_is_quieted_unless_told_not_to() {
+        assert!(watchdog_disarmed(None));
+        assert!(watchdog_disarmed(Some("1")));
+        assert!(watchdog_disarmed(Some("")));
+        assert!(!watchdog_disarmed(Some("0")));
+        assert!(!watchdog_disarmed(Some(" 0 ")));
+    }
 
     #[test]
     fn the_output_patches_change_the_mode_row_the_reservation_and_the_settings_viewport() {

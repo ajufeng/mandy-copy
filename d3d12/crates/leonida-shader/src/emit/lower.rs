@@ -1791,6 +1791,30 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Leonida: whether a legacy multiply (`v_mul_legacy_f32`: `0 × anything = 0`) is a plain product
+/// where the zero rule cannot apply, on any host (`LEONIDA_LEGACY_PLAIN=1`; off by default): of a
+/// value with itself, of two factors known to be finite, and with a finite constant that is not 0;
+/// and only the finite factor's zero is asked where one of two is known finite. Else a product,
+/// two compares, their or and a select each, the form every multiply of the title's took here:
+/// 5,968,915 of the 25,734 programs' multiplies are legacy ones (13.2 % with a constant against a
+/// vector register, 1.1 % against a scalar one), the forms the RDNA host already has
+/// (`super::rdna::LEGACY`). A product of a finite factor and a zero comes out with the sign the
+/// product gives instead of always +0, as on the RDNA host.
+fn legacy_plain() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_PLAIN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_LEGACY_PLAIN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`legacy_plain`], for its thread only.
+    pub(super) static TEST_LEGACY_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LEONIDA_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -5650,6 +5674,28 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        // Leonida: on any host with `LEONIDA_LEGACY_PLAIN` ([`legacy_plain`]), what of the RDNA
+        // host's forms below holds whatever the host's floats do: a plain product where the zero
+        // rule cannot apply, and one compare where only one factor is not known to be finite.
+        if host_rdna() & super::rdna::LEGACY == 0 && legacy_plain() {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let zero = self.s.m.f32(0);
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+                return m;
+            }
+            if fa || fb {
+                // The finite factor's zero alone makes the product 0 against an infinity or no
+                // number in the other.
+                let z = self.s.m.cmp(c, pred::OEQ, if fa { a } else { b }, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            return self.s.m.select(c, z, zero, m);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);

@@ -8,6 +8,7 @@
 //! | Xbox | the title's own (the read goes to the archive) | |
 //! | PlayStation | `ps_prompt_glyphs.gfx`, or `LEONIDA_PS_GLYPHS` | `tools/ps_prompt_glyphs.py` |
 //! | keyboard and mouse | `pc_prompt_glyphs.gfx`, or `LEONIDA_PC_GLYPHS` | `tools/pc_prompt_glyphs.py` |
+//! | PlayStation or keyboard, following a switch | `ps_live_prompt_glyphs.gfx`, or `LEONIDA_PS_LIVE_GLYPHS` | `tools/live_prompt_glyphs.py` |
 //!
 //! How the swap finds the stream without the archive's table of contents (encrypted, and not used by this port):
 //! the title asks DirectStorage for a zlib request on the archive's file at the stream's offset, with the inflated
@@ -16,12 +17,22 @@
 //! the archive is not touched.
 //!
 //! The title reads the movie once, about 3 s after it starts (measured: one read in a 15 minute session with the
-//! menus opened), so the family at that moment decides and a later switch of device shows on the next start. With
-//! no pad connected that is the keyboard and mouse, with a Sony pad PlayStation; `LEONIDA_PROMPTS` forces one.
+//! menus opened), so with one family's movie the family at that moment decides and a later switch of device shows
+//! on the next start (the live movie below follows it). With no pad connected that is the keyboard and mouse, with
+//! a Sony pad PlayStation; `LEONIDA_PROMPTS` forces one.
 //!
 //! Each variable names its movie file, or `off` (or `0`) to leave the title's own in place; without it the file is
 //! looked for beside the runtime and in the six folders above it. A family whose movie is missing or not usable
 //! gets the title's Xbox glyphs.
+//!
+//! Following a switch during play ([`live`], `LEONIDA_PROMPTS_LIVE`, on unless `0`): unless `LEONIDA_PROMPTS` forces
+//! a family, a PlayStation pad or the keyboard and mouse at the read is served `ps_live_prompt_glyphs.gfx` (or
+//! `LEONIDA_PS_LIVE_GLYPHS`, by `tools/live_prompt_glyphs.py`), which holds the PlayStation and the keyboard set and
+//! shows the one [`live`] writes into it. With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` keeps the
+//! keyboard movie instead (the pad half of the live movie is PlayStation). An Xbox pad keeps the title's own movie.
+//! When the live movie is missing or not usable, the family's own movie is served as before.
+pub mod live;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -60,6 +71,26 @@ pub static KEYBOARD: Set = Set {
     variable: "LEONIDA_PC_GLYPHS",
     tool: "tools/pc_prompt_glyphs.py",
 };
+
+pub static PLAYSTATION_LIVE: Set = Set {
+    label: "PlayStation and keyboard (live)",
+    file: "ps_live_prompt_glyphs.gfx",
+    variable: "LEONIDA_PS_LIVE_GLYPHS",
+    tool: "tools/live_prompt_glyphs.py",
+};
+
+/// The live set for the family at the read, when following a switch is on and no family is forced.
+/// `pad` is `LEONIDA_PROMPTS_PAD`: `xbox` keeps a keyboard start on the keyboard movie.
+pub fn live_set_for(family: Family, live: bool, forced: bool, pad: Option<&str>) -> Option<&'static Set> {
+    if !live || forced {
+        return None;
+    }
+    match family {
+        Family::PlayStation => Some(&PLAYSTATION_LIVE),
+        Family::KeyboardMouse if !pad.is_some_and(|p| p.trim().eq_ignore_ascii_case("xbox")) => Some(&PLAYSTATION_LIVE),
+        _ => None,
+    }
+}
 
 /// The set a family is shown; none for Xbox, whose glyphs are the title's own.
 pub fn set_for(family: Family) -> Option<&'static Set> {
@@ -162,8 +193,33 @@ fn load(set: &Set) -> Option<Vec<u8>> {
 fn movie(set: &'static Set) -> Option<&'static [u8]> {
     static PLAYSTATION_MOVIE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     static KEYBOARD_MOVIE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    let cell = if *set == PLAYSTATION { &PLAYSTATION_MOVIE } else { &KEYBOARD_MOVIE };
+    static LIVE_MOVIE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let cell = if *set == PLAYSTATION {
+        &PLAYSTATION_MOVIE
+    } else if *set == PLAYSTATION_LIVE {
+        &LIVE_MOVIE
+    } else {
+        &KEYBOARD_MOVIE
+    };
     cell.get_or_init(|| load(set)).as_deref()
+}
+
+/// The live movie with `family` as its starting family, made once for each family (the title reads the movie
+/// once; this keeps a second read from making another copy). `None` when the movie has no unset family to write.
+fn live_movie(family: Family) -> Option<&'static [u8]> {
+    static SERVED: [OnceLock<Option<Vec<u8>>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    SERVED[family as usize]
+        .get_or_init(|| {
+            let patched = live::with_family(movie(&PLAYSTATION_LIVE)?, family);
+            if patched.is_none() {
+                tracing::warn!(
+                    "prompt glyphs: the live movie has no family slot to start (build it with {})",
+                    PLAYSTATION_LIVE.tool
+                );
+            }
+            patched
+        })
+        .as_deref()
 }
 
 /// The movie to serve for a read of `file` at `offset` (inflating to `size` bytes) while `family` is in use:
@@ -179,7 +235,14 @@ pub fn replacement(file: &str, offset: u64, size: u32, family: impl FnOnce() -> 
         return None;
     }
     let family = family();
-    let served = set_for(family).and_then(|set| movie(set).map(|movie| (set, movie)));
+    let live = live::enabled_by(std::env::var("LEONIDA_PROMPTS_LIVE").ok().as_deref());
+    let pad = std::env::var("LEONIDA_PROMPTS_PAD").ok();
+    let live_served = live_set_for(family, live, super::gameinput::family_forced(), pad.as_deref())
+        .and_then(|set| live_movie(family).map(|movie| (set, movie)));
+    if live_served.is_some() {
+        live::start(family);
+    }
+    let served = live_served.or_else(|| set_for(family).and_then(|set| movie(set).map(|movie| (set, movie))));
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     if LOGGED.swap(family as u32, std::sync::atomic::Ordering::Relaxed) != family as u32 {
         tracing::info!(
@@ -243,6 +306,19 @@ mod tests {
         let pc = set_for(Family::KeyboardMouse).unwrap();
         assert_eq!((pc.file, pc.variable), ("pc_prompt_glyphs.gfx", "LEONIDA_PC_GLYPHS"));
         assert_ne!(ps, pc, "the two are told apart when their movies are kept");
+    }
+
+    #[test]
+    fn the_live_movie_serves_a_playstation_pad_and_the_keyboard_unless_forced_or_off() {
+        assert_eq!(live_set_for(Family::PlayStation, true, false, None), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, None), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("XBox")), None, "LEONIDA_PROMPTS_PAD=xbox");
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("playstation")), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::Xbox, true, false, None), None, "an Xbox pad keeps the title's movie");
+        assert_eq!(live_set_for(Family::PlayStation, false, false, None), None, "LEONIDA_PROMPTS_LIVE=0");
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, true, None), None, "LEONIDA_PROMPTS forces one family");
+        assert_ne!(PLAYSTATION_LIVE, PLAYSTATION);
+        assert_ne!(PLAYSTATION_LIVE, KEYBOARD);
     }
 
     #[test]

@@ -193,6 +193,18 @@ class RuntimeStagingTests(unittest.TestCase):
         install(self.game, self.out, self.artifacts)
         self.assertFalse(os.path.exists(stale))
 
+    def test_failed_retry_keeps_the_previous_recovery_folder(self):
+        # An IncompleteRollback leaves the old copies in its staging folder, which is then the only copy of the
+        # previous runtime. A retry that fails must not have deleted it before it started.
+        stale = os.path.join(self.out, ".runtime-staging-kept-by-a-blocked-rollback")
+        os.makedirs(stale)
+        with open(os.path.join(stale, "gta6rt.exe.old"), "wb") as f:
+            f.write(b"old")
+        with patch.object(make_game.shutil, "copy2", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                install(self.game, self.out, self.artifacts)
+        self.assertEqual(read(os.path.join(stale, "gta6rt.exe.old")), b"old")
+
     def test_bcpack_history_is_built_where_the_runtime_reads_it(self):
         # runtime/shims/dstorage.cpp reads <work>/shaders/bcpack/history.bcph (shaders.parent_path() / "bcpack")
         import ttpf_mips
