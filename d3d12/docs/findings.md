@@ -890,6 +890,25 @@ so card memory cannot be mapped at the title's own addresses there either.
 
 Picture faults found on the way:
 
+- **Palms gone for one frame: older than the batches kept open past heap reads, not frame generation's**
+  (2026-12-01, recorded tours d313 to d330 at the default start, Series X, 1,080 to 1,440 lines). Looking up at
+  the palms by the house (the tour's `look` and `run4` moves), a whole palm's fronds, and most of its trunk, are
+  missing in one rendered frame and back in the next. The recorder reads back the title's own picture before
+  frame generation (`host.rs`, the present's read-back), so these are rendered frames. Counted with a share of the
+  upper half that is not sky dipping under 0.6 of both neighbours' (the camera's motion changes it step by step):
+  with `LEONIDA_BATCH_HEAP_READS` on, 1, 0, 2, 0 and 0 such frames in five tours (2,724 frames); with it off, 0
+  and 3 in two (1,164 frames), the same palms. Not the list's indirect budget (no record ran empty for it) nor
+  pipelines being made (none dropped that was not meant). The draws of the fronds ran with nothing to draw or
+  not at all for that frame. Still open: what makes them so. One tour with the title memory windows out of card
+  memory the CPU maps (`LEONIDA_WINDOWS_BAR_MB=0`, d329) had none in 487 frames, too few to tell (voidopcode/
+  vilocity 5e4eef5 saw a one-frame lit dock with such windows on, in 2 of 12 walks against 0 of 11 without).
+- **The game ends with "a host command list did not close (0x8007000E)" when the PC's commit charge runs out**
+  (2026-12-01, runs d330 and d331, three and six minutes into the world). Both came at the end of an afternoon
+  of runs whose five-second lines said "commit left" 0.0 to 0.4 GB at their lowest (the PC's limit 95 GB: 31 GB
+  of RAM and the page file), with other programs holding much of it; the twenty-odd runs before on the same
+  build lasted. `Close` reports E_OUTOFMEMORY when the list's allocator cannot grow. What the layer holds counts:
+  a run with the title memory windows in the PC's memory instead of card memory the CPU maps
+  (`LEONIDA_WINDOWS_BAR_MB=0`, d330) adds their 3 GB to it.
 - **DLSS on Series X: the world black under the HUD** (2026-11-29, run d120: `-SeriesX -Dlss quality`, which makes
   the title upscale through FidelityFX, `LEONIDA_FSR_UPSCALER=1`, with DLSS in that call's place). Every recorded
   frame of the run is black but for the HUD. The DLSS feature is made (2,560x1,440 to 3,840x2,160, HDR, depth
@@ -1460,6 +1479,21 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   are not the same views from run to run), so the comparison is of the frames each has: faces and hair clean with
   it, a corridor by a window very dark with it (the source's own caution: it may darken rooms that are right).
   Left off; a standing comparison of one view is what would settle it.
+- **The card runs about 40 ms of a 66 ms frame; the rest of the frame waits on the CPU side** (2026-12-01, run
+  d324, `LEONIDA_TIMELINE=150+240,3,<file>`, standing at the default start, no generated frames, both captures in
+  the world among frames of 65 to 75 ms). The timeline's GPU timestamps around each submission: 26.6 and 28.3 ms
+  running and 17.2 and 17.7 ms idle between submissions per counted frame, where each capture's three frames
+  include one present of 0.1 ms, so per real frame about 40 ms running and 26 idle. The "card about 90 % busy"
+  of the five-second lines counts the time something of ours is queued, waits inside a submission included, and a
+  timing run's per-command sum (60.5 ms, d312) serializes every command, so both overstate it. The chain each
+  present came out of, per counted frame: the card running 15.4 ms, title threads outside our spans 12.6 (one of
+  them 8.5), threads woken and not running yet 2.3, the submitting thread's list steps 1.7, a landing's job 1.4,
+  title bytes under flights' writes 1.2, jobs for other threads 1.1, faults looked at 0.8. Over the 131 ms of the
+  second capture the six list threads ran 226 ms, the title's threads about 190, the submitting thread 53, the
+  timeline's own sampler and writer 45 (its cost), the rest about 100: five of the 7600X's six cores busy, and
+  faults looked at on title threads about 22 ms of it (about 10 ms a real frame, on the threads whose work the
+  present waits for). So what holds the frame now is as much the CPU's chain (the title's threads and their
+  faults, our steps, threads waiting for a core) as the card's work.
 - **Up to 6 GB of title memory windows in card memory the CPU maps instead of 3 moves almost nothing on this PC**
   (2026-12-01, run d314, `LEONIDA_WINDOWS_BAR_MB=6144`, standing, no generated frames). With 3 GB (run d309) 759
   windows lay there (3,156 MB) and 340 in the PC's memory alone (1,500 MB, read over the bus); with 6 GB, 798
