@@ -27,7 +27,7 @@ SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", "
 # docs/embedded_shaders.md tried on one module.
 FOREIGN = {"--search", "--state", "--index-url", "--help",
            "--strip-components", "--override-channels",
-           "--invert-paths", "--match-head-commit",
+           "--invert-paths", "--match-head-commit", "--merge", "--limit", "--detach", "--no-ff",
            "--test-threads", "--ignored", "--nocapture", "--all-targets",
            "--ssa-rewrite", "--eliminate-dead-code-aggressive", "--eliminate-dead-branches", "--merge-blocks",
            "--cfg-cleanup", "--merge-return", "--scalar-replacement"}
