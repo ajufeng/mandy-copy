@@ -5240,6 +5240,156 @@ mod tests {
         // the pin child above, and the point was made with no word given.
     }
 
+    /// Note 0016's V1 measurement (rig R1 of the falsifier pass): a refresh
+    /// asks Windows about a hole ONE question per REGION, not per block —
+    /// the killer fixture above shows two blocks of one run cost one question.
+    /// Whether the title's holes are runs or single blocks is therefore the
+    /// whole of what an edge-seated [`uncommitted_end`] could still cut: the
+    /// child lays the same four blocks twice, once with the hole split into
+    /// ONE run of two and once split into TWO placeholders of one each, and
+    /// counts the questions each shape costs a refresh. The numbers come from
+    /// a child run alone (`ASKS` is one set of counters for the process).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_questions_of_a_hole_follow_its_regions_not_its_blocks() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::how_a_hole_splits_into_the_regions_windows_sees",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the two-shape child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("hole shapes"), "the child compared nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("hole shapes")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the shape of a hole moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`the_questions_of_a_hole_follow_its_regions_not_its_blocks`]:
+    /// two identical view pairs with an identical TWO-block gap between them,
+    /// once split by ONE `VirtualFree` into a single run of two placeholder
+    /// blocks (the killer fixture's shape, whose numbers it re-pins) and once
+    /// by TWO into adjacent placeholders of one block each (the shape
+    /// [`placeholder`] makes and #2391's census says the title walks: each
+    /// unmapped slot its own region). If the second shape asks twice a
+    /// refresh, merging adjacent runs at the edges (note 0016's V1) has an
+    /// offline lever to pull; if Windows — or Wine — answers the two as one,
+    /// the offline rig cannot see V1 at all and only a counters census can.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore]
+    fn how_a_hole_splits_into_the_regions_windows_sees() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // Four blocks with views at 0 and 3 and the two blocks between them
+        // left placeholder: `splits` says how, as (block, blocks) releases,
+        // and `regions` is how many placeholder regions the gap becomes.
+        // SAFETY (all of it): address space of our own, made the pin child's way.
+        let shaped = |splits: &[(usize, usize)], regions: u64| -> usize {
+            let p = unsafe {
+                let p = VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    4 * BLOCK,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                ) as usize;
+                assert_ne!(p, 0);
+                for &(block, blocks) in splits {
+                    assert_ne!(
+                        VirtualFree(
+                            (p + block * BLOCK) as *mut _,
+                            blocks * BLOCK,
+                            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                        ),
+                        0
+                    );
+                }
+                for (from, to) in [(0usize, 1), (3, 4)] {
+                    let section = CreateFileMappingW(
+                        -1isize as _,
+                        std::ptr::null(),
+                        PAGE_READWRITE,
+                        0,
+                        ((to - from) * BLOCK) as u32,
+                        std::ptr::null(),
+                    );
+                    assert!(!section.is_null());
+                    let got = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (p + from * BLOCK) as *const _,
+                        0,
+                        (to - from) * BLOCK,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    assert_eq!(got.Value as usize, p + from * BLOCK);
+                }
+                p
+            };
+            // Nothing is known yet, so the first refresh reports the whole
+            // range and costs one look at the range and one question per
+            // placeholder region the gap holds.
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            let written = guard(p, p + 4 * BLOCK).expect("a view");
+            assert_eq!(
+                written,
+                ((p / BLOCK)..(p / BLOCK + 4)).collect::<Vec<_>>(),
+                "the first report missed a block"
+            );
+            assert_eq!(
+                (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+                (1, regions, regions)
+            );
+            p
+        };
+        // The one-shape range, whose numbers the killer fixture already pins.
+        let one = shaped(&[(1, 2)], 1);
+        // The two-shape range: the SAME gap cut in two, each block its own
+        // placeholder region, no `MEM_COALESCE_PLACEHOLDERS` anywhere.
+        let two = shaped(&[(1, 1), (2, 1)], 2);
+        let refresh = |p: usize, pass: &str| (
+            {
+                let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+                assert_eq!(guard(p, p + 4 * BLOCK), Some(Vec::new()), "{pass} found work");
+                (asked(13) - range0, asked(9) - hole0, asked(14) - end0)
+            }
+        );
+        let (a1, a2) = (refresh(one, "one run pass 1"), refresh(one, "one run pass 2"));
+        assert_eq!(a1, (0, 1, 1), "the pinned run of two is not asked about once");
+        assert_eq!(a2, (0, 1, 1), "the pinned run of two is not asked about again");
+        let (b1, b2) = (refresh(two, "two placeholders pass 1"), refresh(two, "two placeholders pass 2"));
+        assert_eq!(b1, (0, 2, 2), "the split of one gap into two regions is not asked about twice");
+        assert_eq!(b2, (0, 2, 2), "the split stops being asked about twice");
+        println!(
+            "hole shapes: one run of two asks {} a refresh; two placeholders of one ask {} a refresh ({})",
+            a1.1,
+            b2.1,
+            if b2.1 == a1.1 { "coalesced" } else { "separate" }
+        );
+        // The mappings and reservations stay: this process is leaving anyway,
+        // as in the other two children, and the count was the point.
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
