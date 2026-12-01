@@ -106,7 +106,10 @@ What it does:
   the run folder's `session/cache`, so it is cold; with a kept cache the caller's variables stay.
 - **Traces:** `gta6rt --run` with `--trace` and `--trace-d3d12`, a fresh `--overlay` and save folder in the run
   folder. Every other `LEONIDA_*` variable reaches the runtime unchanged, so `LEONIDA_INPUT_SCRIPT=a@210,a@240`
-  presses A as above. Arguments after `--` go to `gta6rt`.
+  presses A as above. Arguments after `--` go to `gta6rt`. The
+  [Linux, Wine, NVIDIA section of running.md](running.md#linux-wine-nvidia-geforce-rtx-3060-12-gb) reports runs
+  with a local change that leaves this trace off (`LEONIDA_NO_TRACE_D3D12=1`); `main`'s script always passes
+  `--trace-d3d12`.
 - **Summary:** `tools/game_run_summary.py` prints the run time, how it ended, exceptions by code, D3D12 calls by
   outcome, presents, the most frequent failing calls and the `[rt]` lines by category with numbers masked. It never
   prints a log line. `--screenshot-every S` captures the game window into the run folder (ImageMagick's `import` and

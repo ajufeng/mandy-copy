@@ -884,6 +884,25 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
+/// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
+/// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
+///
+/// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
+/// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
+/// tiles with the wrong class: a dark patch with blocky edges on a wall. After KyleS98/VIctory-Neo d533ce6, taken
+/// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
+/// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
 /// Whether a wait for every earlier shader write that the title asks for is
 /// recorded into its host list (`crate::draw::State::wait_for_writes`; always,
 /// unless `LEONIDA_BARRIER_MERGE=1`).
@@ -917,7 +936,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless
