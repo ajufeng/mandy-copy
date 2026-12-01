@@ -1515,6 +1515,14 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   filter (0.42 -> 0.63), the material masks (0.34 -> 0.69), the deep ocean texture (0.63 -> 0.89) and one final
   gather (1.03 -> 1.31) lose. The classified passes moved both ways with what the idle camera faced (the terrain
   and foliage of the two runs differed by 1.5 ms each). Not taken.
+- **The driver's background shader work off costs 7.5 ms a frame on this card, and removes no stall here**
+  (2026-12-01, `LEONIDA_D3D12_BACKGROUND=0`, standing at the default start, no generated frames, whole runs in
+  turns: d361 and d363 with the work on, d362 and d364 without). The frame's median 64.6 and 63.2 ms with it,
+  71.2 and 71.7 without; the longest frame of the world's first two minutes 272 and 196 ms with it, 284 and 264
+  without, none over a second in any. KyleS98/VIctory-Neo 9230ed4 turns it off on NVIDIA by default: there its
+  first task opened a 16 GB file of the driver's shader cache and held the world's load up for 1 to 38 s, at a
+  cost of 0.25 fps. Here the cache files are far smaller (the launcher's precompile and library) and nothing
+  waited for it; the shaders the work leaves behind are the faster ones. Left on.
 - **A clamp pass waiting only for its record buffers is no quicker than one waiting for every shader write**
   (2026-12-01, run d302, `LEONIDA_AB=4,LEONIDA_EXP_BATCH_WAIT_SOURCES`, 109 phases standing, no generated frames):
   with it the frame's median +0.07 +-0.39 ms, means +0.10 +-0.39, the card busy +0.26 +-0.37, the submitting thread
