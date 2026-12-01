@@ -5041,6 +5041,205 @@ mod tests {
         }
     }
 
+    /// Note 0016's killer fixture for any cache of `uncommitted_end`'s answers
+    /// (the ~15k `VirtualQuery` asks a frame, open PR #2391's boot hang in
+    /// Rust): an ordinary commit fills a known hole with no word of the
+    /// runtime's — no `title_memory_allocated`, nothing — and the guards must
+    /// still see into it: ask Windows about the run again, report the blocks
+    /// written so a copy takes them afresh, and hold them foreign, never
+    /// guarded. It pins today's numbers the way [`a_refresh_asks_about_a_hole_once_a_pass_and_about_a_clean_run_not_at_all`]
+    /// pins the ask budget, and like that pin the numbers come from a child
+    /// run alone (`ASKS` is one set of counters for the process). The hole
+    /// here is TWO blocks, one run, so the premise any region cache would
+    /// exploit — one question per region, repeated every refresh — is visible
+    /// in the numbers, and so is the clause that must survive: a re-ask where
+    /// the region's state turned out wrong.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_hole_that_ordinary_memory_fills_without_a_word_is_caught_and_asked_about() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_fill_of_a_hole_never_mentioned_by_the_runtime",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the no-word fill's child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("no-word fill"), "the child filled nothing:\n{log}\n{err}");
+        // The numbers, in this test's own output: the note cites them.
+        for line in log.lines().filter(|l| l.contains("no-word fill")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the fill of a hole moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`a_hole_that_ordinary_memory_fills_without_a_word_is_caught_and_asked_about`]:
+    /// a placeholder run of two blocks between two views — one region, one
+    /// question per refresh — then the gap reserved and committed privately,
+    /// the way the title's heap grows inside ntdll, with no word of the
+    /// runtime's. Windows naming the placeholder (`held`, and the once-a-frame
+    /// walker [`look_at_holes`] that notices it filled) or not (Wine, where
+    /// every refresh re-asks) both end the same way: the blocks foreign,
+    /// reported written, never guarded.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore]
+    fn the_fill_of_a_hole_never_mentioned_by_the_runtime() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+            MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // Four blocks: a view, two blocks of placeholder as ONE run, a view.
+        const BLOCKS: usize = 4;
+        const VIEWS: [(usize, usize); 2] = [(0, 1), (3, BLOCKS)];
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): address space of our own, made the pin child's
+        // way, but with the hole two blocks wide in one gap.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            assert_ne!(
+                VirtualFree(
+                    (p + BLOCK) as *mut _,
+                    2 * BLOCK,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                ),
+                0
+            );
+            for (from, to) in VIEWS {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        let (first, last) = (p / BLOCK, p / BLOCK + BLOCKS);
+        let named = u64::from(super::placeholder(first + 1) && super::placeholder(first + 2));
+        // The first refresh: one question about the range and ONE about the
+        // run of two holes, not one a block — the premise a region cache
+        // would keep. Nothing is known yet, so the whole range is reported.
+        let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        assert_eq!(written, (first..last).collect::<Vec<_>>(), "the first refresh reports the whole range");
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+            (1, 1, 1),
+            "the two blocks of hole are one region: one question"
+        );
+        // While it stays a hole, every refresh asks that ONE question again
+        // (or none, if Windows named it `held`: the walker's job instead).
+        for pass in 1..=2 {
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
+            assert_eq!(
+                (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+                (0, 1 - named, 1 - named),
+                "refresh {pass} over a {} run of two holes",
+                if named == 1 { "named" } else { "unnamed" }
+            );
+        }
+        // The heap's, now: the gap reserved and committed privately, exactly
+        // as a growing heap fills free space between the title's views, and
+        // bytes put in — with NO word of the runtime's anywhere near it.
+        // SAFETY: our own address space.
+        unsafe {
+            let got = VirtualAlloc2(
+                GetCurrentProcess(),
+                (p + BLOCK) as *const _,
+                2 * BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(got as usize, p + BLOCK, "the commit took the hole's address back");
+            std::ptr::write_bytes((p + BLOCK) as *mut u8, 0xA7, 2 * BLOCK);
+        }
+        // Where Windows named the hole, the once-a-frame walker is what
+        // notices it filled; run it until it has. Where it did not, there is
+        // nothing for it to notice, and the refresh itself re-asks (today).
+        for _ in 0..10 {
+            if guards().held.range(first..last).count() == 0 {
+                break;
+            }
+            look_at_holes();
+        }
+        assert_eq!(guards().held.range(first..last).count(), 0, "the walker never noticed the fill");
+        // The next refresh must SEE the fill: asked about the run again —
+        // every cache shape that hides this answer is #2391's boot hang —
+        // report both blocks written so a copy takes the new bytes, and hold
+        // them foreign so no refresh ever guards or hides them again.
+        let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        let (fills9, fills14) = (asked(9) - hole0, asked(14) - end0);
+        assert_eq!(written, [first + 1, first + 2], "the filled blocks were not reported written");
+        // Two questions about the run (one per block, which is no longer one
+        // uncommitted region) and a look at each block that came: is_view.
+        assert_eq!((asked(13) - range0, fills9, fills14), (2, 2, 2), "the run was not asked about again at the fill");
+        {
+            let g = guards();
+            assert!(!g.absent.contains(first + 1) && !g.absent.contains(first + 2), "a filled hole still known absent");
+            assert!(!g.held.contains(first + 1) && !g.held.contains(first + 2), "a filled hole still known held");
+            assert!(g.foreign.contains(&(first + 1)) && g.foreign.contains(&(first + 2)), "the filled run not foreign");
+        }
+        assert_eq!(protection(p + BLOCK), PAGE_READWRITE, "the heap's memory was guarded");
+        assert_eq!(protection(p + 3 * BLOCK), PAGE_READONLY, "the view beside it not guarded as it was");
+        assert!(!published(p + BLOCK, p + 3 * BLOCK), "the fill was never written and asked, but published anyway");
+        // Foreign and quiet: every refresh reports the blocks written and
+        // asks Windows NOTHING more. Seeing into a dead hole once, and
+        // holding it foreign, is what ends the storm — not caching its
+        // uncommitted answer.
+        for pass in 1..=2 {
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(vec![first + 1, first + 2]), "foreign pass {pass}");
+            assert_eq!((asked(13) - range0, asked(9) - hole0, asked(14) - end0), (0, 0, 0), "foreign asked about again");
+        }
+        println!(
+            "no-word fill: Windows {} the run of two; while a hole {} asks a refresh, at the fill {}, foreign 0",
+            if named == 1 { "names" } else { "does not name" },
+            1 - named,
+            fills9
+        );
+        // The views and the fill stay: this process is leaving anyway, as in
+        // the pin child above, and the point was made with no word given.
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
