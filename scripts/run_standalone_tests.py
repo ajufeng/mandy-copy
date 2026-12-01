@@ -6,6 +6,7 @@ pytest and standalone tests use the same predicate. Bounded parallelism keeps
 each file's output together and still reports every failure at the end.
 """
 import argparse
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import subprocess
 import sys
@@ -16,6 +17,14 @@ def positive_int(value):
     if jobs < 1:
         raise argparse.ArgumentTypeError("jobs must be positive")
     return jobs
+
+
+def shard(text):
+    """(I, N) of `I/N`: part I of N."""
+    m = re.fullmatch(r"([1-9]\d{0,2})/([1-9]\d{0,2})", text)
+    if not m or int(m.group(1)) > int(m.group(2)):
+        raise argparse.ArgumentTypeError("shard must be I/N with 1 <= I <= N")
+    return int(m.group(1)), int(m.group(2))
 
 
 def run_file(path):
@@ -55,8 +64,12 @@ def run_tests(paths, jobs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-j", "--jobs", type=positive_int, default=1, help="files at a time (default: 1)")
+    parser.add_argument("--shard", type=shard, default=(1, 1), metavar="I/N",
+                        help="run every Nth path from the Ith one (default: 1/1, all of them)")
     args = parser.parse_args(argv)
-    return run_tests([path for path in sys.stdin.read().splitlines() if path], args.jobs)
+    paths = [path for path in sys.stdin.read().splitlines() if path]
+    part, parts = args.shard
+    return run_tests(paths[part - 1::parts], args.jobs)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.paths.outputs.docs-only }}
+      translator: ${{ steps.paths.outputs.translator }}
+      rust-only: ${{ steps.paths.outputs.rust-only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,6 +65,25 @@ jobs:
             fi
           fi
           echo "docs-only=$docs_only" >> "$GITHUB_OUTPUT"
+          # The translator suite runs on a pull request only when something it can depend on changed; it always runs
+          # on main, in the merge queue and every day. Anything unclear runs it.
+          translator=true
+          if git rev-parse --verify -q "${base}^{commit}" >/dev/null 2>&1 &&
+              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- tools tests scripts runtime make_game.py \
+                .github/workflows/ci.yml; then
+            translator=false
+          fi
+          echo "translator=$translator" >> "$GITHUB_OUTPUT"
+          # Only Rust sources of the D3D12 runtime: the Windows Python jobs have nothing to say about them. The Linux
+          # job still runs the tests that read them, and the D3D12 runtime workflow builds and tests them.
+          rust_only=false
+          if git rev-parse --verify -q "${base}^{commit}" >/dev/null 2>&1 &&
+              ! git diff --quiet "$base" "$GITHUB_SHA" -- &&
+              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- . \
+                ':(exclude,top,glob)d3d12/crates/**/*.rs' ':(exclude,top,glob)d3d12/apps/**/*.rs'; then
+            rust_only=true
+          fi
+          echo "rust-only=$rust_only" >> "$GITHUB_OUTPUT"
       # A docs-only diff still needs the tests that read those documents, because `check` is skipped for it: every
       # tests/test_docs_*.py (links, the design.md contract rows, list items, the repository paths a document
       # names) and the i18n index, which checks docs/i18n/README.md. All are standard library only and read only
@@ -83,12 +104,44 @@ jobs:
             PreflightPrerequisiteTest.test_ensure_submodule_names_the_clone_command_the_readme_gives || exit 1
           python3 -I tests/test_progress_dashboard.py Github.test_default_repo_is_the_one_the_readme_clones || exit 1
 
-  check:
+  # The standard-library loop, over two runners: about 11 minutes on one (658 files, 1 December 2026). `check` below
+  # is the single result branch protection asks for.
+  check-tests:
+    name: check shard ${{ matrix.shard }}
     needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.rust-only != 'true' }}
     runs-on: windows-latest
-    # The standard-library loop takes about 20 minutes on this runner (486 files in 20 min 15 s, the whole job
-    # 21 min 20 s, on 24 November 2026). At 15 the job was cancelled on every run and reported nothing.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      SHARD: ${{ matrix.shard }}/2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Tests (standard library only, no game data)
+        shell: bash
+        run: |
+          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
+          # The runner reports every failure instead of stopping at the first one.
+          while IFS= read -r t; do
+            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
+              continue
+            fi
+            printf '%s\n' "$t"
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${SHARD:-1/1}"
+
+  check-build:
+    needs: change-scope
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.rust-only != 'true' }}
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,24 +160,13 @@ jobs:
         run: python -m compileall -q make_game.py tools tests
       - name: make_game.py help
         run: python -I make_game.py --help
-      - name: Tests (standard library only, no game data)
-        shell: bash
-        run: |
-          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
-          # The runner reports every failure instead of stopping at the first one.
-          while IFS= read -r t; do
-            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              continue
-            fi
-            printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
       - name: Build rpf9dump
         run: dotnet build tools/rpf9dump/rpf9dump.csproj -c Release
       - name: Test TTPF export retry
         env:
           RPF9DUMP_DLL: tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll
         run: python -I tests/test_ttpf_export_resume.py
-      # The standard-library loop above runs this file before rpf9dump is built, where it skips for lack of the DLL.
+      # The standard-library loop (check-tests) runs this file without rpf9dump, where it skips for lack of the DLL.
       - name: Test rpf9dump exit codes
         env:
           RPF9DUMP_DLL: tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll
@@ -141,6 +183,21 @@ jobs:
           python -I tests/test_ttpf_assets.py
       - name: Test rpf9dump diagnostics
         run: dotnet run --project tests/Rpf9DumpDiagnostics/Rpf9DumpDiagnostics.csproj -c Release
+
+  check:
+    needs: [change-scope, check-tests, check-build]
+    # always(): a cancelled part is a failed result, not a missing one.
+    if: ${{ always() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.rust-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        env:
+          TESTS: ${{ needs.check-tests.result }}
+          BUILD: ${{ needs.check-build.result }}
+        run: |
+          echo "tests: $TESTS, build: $BUILD"
+          [ "$TESTS" = success ] && [ "$BUILD" = success ]
 
   # Consolidated Linux job: viewer streaming tests, pytest translator/numpy tests, and the Linux standard-library
   # test loop (with SPIRV-Tools, LLVM 21, and numpy installed so spirv-val checks, numpy paths, and POSIX-only
@@ -206,7 +263,7 @@ jobs:
 
   semantic-tests:
     needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.translator != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

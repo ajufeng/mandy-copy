@@ -18,13 +18,16 @@ on:
       # leonida-lua's tests read mods/example_lua.
       - "mods/**"
       - ".github/workflows/d3d12.yml"
+  # No path filter on these two: a required check that never starts would block the merge. `scope` skips the builds when
+  # nothing they read changed, and a skipped check counts as passed.
   pull_request:
-    paths:
-      - "d3d12/**"
-      # leonida-lua's tests read mods/example_lua.
-      - "mods/**"
-      - ".github/workflows/d3d12.yml"
+  merge_group:
   workflow_dispatch:
+
+env:
+  # Line numbers in a failing test's backtrace, without the rest of the debug information: faster to build.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
 
 permissions:
   contents: read
@@ -35,8 +38,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.paths.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Does anything the builds read change
+        id: paths
+        shell: bash
+        env:
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          # A pull_request checkout is the test merge, its first parent the base. Anything unclear builds.
+          build=true
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="${GITHUB_SHA}^1" ;;
+            merge_group) base="$QUEUE_BASE"; git fetch -q --depth=1 origin "$base" || base="" ;;
+          esac
+          if [ -n "$base" ] && git rev-parse --verify -q "${base}^{commit}" >/dev/null 2>&1 &&
+              git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- d3d12 mods .github/workflows/d3d12.yml; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   d3d12:
     name: d3d12 (windows-latest)
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.build != 'false' }}
     # The crates are Windows-only today (leonida-gpu does not build on macOS); Linux follows #2577 if it lands.
     runs-on: windows-latest
     timeout-minutes: 70
@@ -66,21 +100,54 @@ jobs:
             d3d12-windows-cargo-
       - name: Build
         run: cargo build --workspace --all-targets --locked
-      # The features of the executable people run (d3d12/scripts/build-nvidia.ps1, without dlss); no other step builds them.
-      - name: Build as shipped (diagnostics, mimalloc)
-        run: cargo build -p leonida --features diagnostics,mimalloc --locked
       - name: Tests (no GPU, no game data)
         timeout-minutes: 30
         run: cargo test --workspace --exclude xtask --locked
-      # tests/replay.rs is compiled only with the diagnostics feature.
-      - name: Replay test (diagnostics)
-        timeout-minutes: 15
-        run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
       # Report only until host.rs and lower.rs are split under the limit; make it blocking then.
       - name: Asset policy (report)
         continue-on-error: true
+        if: github.event_name != 'pull_request'
         run: cargo test -p xtask --locked
       # Report only until the existing findings are fixed; make it blocking (-D warnings) then.
       - name: Clippy (report)
         continue-on-error: true
+        if: github.event_name != 'pull_request'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  shipped:
+    name: d3d12 shipped (windows-latest)
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.build != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 70
+    defaults:
+      run:
+        working-directory: d3d12
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's own rustup installs the toolchain pinned in d3d12/rust-toolchain.toml, no third-party action.
+      - name: Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          echo "RUSTC_HASH=$(rustc -vV | tr -d '\r' | awk '/^commit-hash: /{print $2}')" >> "$GITHUB_ENV"
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: d3d12-windows-cargo-${{ env.RUSTC_HASH }}-${{ hashFiles('d3d12/Cargo.lock') }}
+          restore-keys: |
+            d3d12-windows-cargo-${{ env.RUSTC_HASH }}-
+            d3d12-windows-cargo-
+      # The features of the executable people run (d3d12/scripts/build-nvidia.ps1, without dlss); no other step builds them.
+      - name: Build as shipped (diagnostics, mimalloc)
+        run: cargo build -p leonida --features diagnostics,mimalloc --locked
+      # tests/replay.rs is compiled only with the diagnostics feature.
+      - name: Replay test (diagnostics)
+        timeout-minutes: 15
+        run: cargo test -p leonida-gpu --features diagnostics --test replay --locked
