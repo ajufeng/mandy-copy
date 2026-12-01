@@ -121,6 +121,7 @@ jobs:
             -p vk-os-pal \
             -p vk-d3d12x \
             -p vk-linux-loader \
+            -p vk-win-loader \
             -p vk-linux-hle \
             -p vk-spv-cli
           cargo test --manifest-path vulkan/Cargo.toml --locked --lib \
@@ -161,7 +162,7 @@ jobs:
       - name: Ensure Rust Windows GNU target
         shell: bash
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-gnu
           rustup default stable
           rustc --version
       - name: Cache Cargo registry and Windows target
@@ -176,5 +177,69 @@ jobs:
           key: ${{ runner.os }}-vulkan-win-gnu-${{ hashFiles('vulkan/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-vulkan-win-gnu-
-      - name: Cross-check workspace for x86_64-pc-windows-gnu
-        run: cargo check --manifest-path vulkan/Cargo.toml --locked --target x86_64-pc-windows-gnu --workspace
+      - name: Cross-clippy workspace for x86_64-pc-windows-gnu
+        run: cargo clippy --manifest-path vulkan/Cargo.toml --locked --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
+
+  rust-vulkan-windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Rust MSVC toolchain and clippy
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Cache Cargo registry and Windows MSVC target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            vulkan/target/
+          key: ${{ runner.os }}-vulkan-win-msvc-${{ hashFiles('vulkan/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-vulkan-win-msvc-
+      - name: Clippy (all workspace targets, MSVC)
+        run: cargo clippy --manifest-path vulkan/Cargo.toml --locked --workspace --all-targets -- -D warnings
+      - name: CPU, PAL, and Windows PE loader tests (no GPU or LLVM tools required)
+        env:
+          VK_ICD_FILENAMES: C:\nonexistent
+          VK_DRIVER_FILES: C:\nonexistent
+        shell: bash
+        run: |
+          cargo test --manifest-path vulkan/Cargo.toml --locked \
+            -p vk-spv-ir \
+            -p vk-memory \
+            -p vk-cmd-ir \
+            -p vk-d3d12x \
+            -p vk-linux-loader
+          cargo test --manifest-path vulkan/Cargo.toml --locked \
+            -p vk-os-pal \
+            -p vk-win-loader -- --test-threads=1
+          cargo test --manifest-path vulkan/Cargo.toml --locked --lib \
+            -p vk-rdna-decode \
+            -p vk-spv-emit \
+            -p vk-spv-interp \
+            -p vk-shader-compiler \
+            -p vk-linux-hle \
+            -p vk-backend \
+            -p vk-scheduler \
+            -p vk-pipelines \
+            -p vk-textures \
+            -p vk-present \
+            -p vk-replay \
+            -p vk-diag
+          cargo test --manifest-path vulkan/Cargo.toml --locked --bins \
+            -p vk-spv-cli \
+            -p leonida-vk
+      - name: Build leonida-vk.exe (MSVC)
+        run: cargo build --manifest-path vulkan/Cargo.toml --locked -p leonida-vk

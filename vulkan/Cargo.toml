@@ -18,6 +18,7 @@ members = [
     "crates/vk-d3d12x",
     "crates/vk-diag",
     "crates/vk-linux-loader",
+    "crates/vk-win-loader",
     "crates/vk-linux-hle",
     "crates/vk-hle-bridge",
     "apps/vk-spv-cli",
@@ -51,6 +52,7 @@ vk-replay = { path = "crates/vk-replay" }
 vk-d3d12x = { path = "crates/vk-d3d12x" }
 vk-diag = { path = "crates/vk-diag" }
 vk-linux-loader = { path = "crates/vk-linux-loader" }
+vk-win-loader = { path = "crates/vk-win-loader" }
 vk-linux-hle = { path = "crates/vk-linux-hle" }
 vk-hle-bridge = { path = "crates/vk-hle-bridge" }
 

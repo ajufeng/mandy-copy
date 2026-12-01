@@ -321,6 +321,47 @@ impl EvdevGamepadManager {
         Ok(())
     }
 
+    /// Synchronizes an externally polled hardware gamepad snapshot (e.g., Windows `Win32InputSource`
+    /// XInput slot `0..4`) into `slot` so `GameInput` and `XInput` HLE shims observe live input.
+    pub fn sync_external_gamepad_slot(
+        &mut self,
+        slot: usize,
+        state: Option<GamepadState>,
+        name: &str,
+    ) {
+        let Some(s) = self.slots.get_mut(slot) else {
+            return;
+        };
+        match state {
+            Some(gp) if gp.connected => {
+                let changed = !s.connected
+                    || s.state.buttons != gp.buttons
+                    || (s.state.left_thumbstick_x - gp.left_thumbstick_x).abs() > 1e-4
+                    || (s.state.left_thumbstick_y - gp.left_thumbstick_y).abs() > 1e-4
+                    || (s.state.right_thumbstick_x - gp.right_thumbstick_x).abs() > 1e-4
+                    || (s.state.right_thumbstick_y - gp.right_thumbstick_y).abs() > 1e-4
+                    || (s.state.left_trigger - gp.left_trigger).abs() > 1e-4
+                    || (s.state.right_trigger - gp.right_trigger).abs() > 1e-4;
+                s.connected = true;
+                s.is_hardware = true;
+                if s.name.is_empty() {
+                    s.name = name.to_string();
+                }
+                s.state = gp;
+                if changed {
+                    s.packet_number = s.packet_number.wrapping_add(1).max(1);
+                    self.sequence_number = self.sequence_number.saturating_add(1);
+                }
+            }
+            _ => {
+                if s.connected && s.is_hardware {
+                    *s = GamepadSlot::default();
+                    self.sequence_number = self.sequence_number.saturating_add(1);
+                }
+            }
+        }
+    }
+
     /// Detaches the gamepad in `slot` (`0..4`), closing any open `evdev` file descriptor.
     pub fn detach_gamepad(&mut self, slot: usize) {
         if let Some(s) = self.slots.get_mut(slot) {

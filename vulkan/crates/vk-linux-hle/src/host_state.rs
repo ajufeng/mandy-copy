@@ -189,6 +189,20 @@ impl HleHostState {
         }
     }
 
+    /// Registers this host state as a process-wide weak fallback used ONLY on threads that do not
+    /// have an explicit thread-local [`ActiveHleGuard`] (e.g., native Win32 `CreateThread` worker
+    /// threads spawned by a guest PE under `vk-win-loader` on Windows/Wine).
+    ///
+    /// Thread-local guards from [`Self::activate`] always take strict precedence so concurrent
+    /// unit tests remain fully isolated.
+    pub fn activate_process_wide(self: &Arc<Self>) -> ProcessActiveHleGuard {
+        let guard_id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        PROCESS_ACTIVE_HOST_STACK
+            .lock()
+            .push((guard_id, Arc::downgrade(self)));
+        ProcessActiveHleGuard { guard_id }
+    }
+
     /// Registers a title-exported `__XMemAllocationHooks__` pointer for [`crate::xmem::XMemAlloc`]
     /// and [`crate::xmem::XMemFree`].
     ///
@@ -530,6 +544,29 @@ impl HleHostState {
         self.tls.lock().last_error(current_tid_u32())
     }
 
+    /// Returns `true` if `addr` falls within any virtual memory reservation or `XMem` virtual
+    /// region owned by this [`HleHostState`] (used by Windows hybrid `VirtualFree`/`VirtualProtect`
+    /// /`VirtualQuery` hooks to route console allocations to HLE and native allocations to Win32).
+    pub fn owns_virtual_address(&self, addr: usize) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        {
+            let vmem = self.vmem_regions.lock();
+            if vmem
+                .values()
+                .any(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
+            {
+                return true;
+            }
+        }
+        let xmem = self.xmem_virtual.lock();
+        xmem.values().any(|r| {
+            let len = r.page_count.saturating_mul(PAGE_GRANULARITY);
+            addr >= r.base_va && addr < r.base_va.saturating_add(len)
+        })
+    }
+
     /// Reserves or commits a 64 KiB-aligned `VirtualAlloc` region with strict flag & W^X checks.
     pub(crate) fn alloc_vmem(
         &self,
@@ -550,7 +587,8 @@ impl HleHostState {
         let Some(aligned_len) = align_up_64k(size) else {
             return Err(ERROR_INVALID_PARAMETER);
         };
-        let Some(pal_prot) = win32_prot_to_pal(protect) else {
+        let cpu_prot = protect & !crate::abi::PAGE_GRAPHICS_MASK;
+        let Some(pal_prot) = win32_prot_to_pal(cpu_prot) else {
             return Err(ERROR_INVALID_PARAMETER);
         };
         let granules = aligned_len / PAGE_GRANULARITY;
@@ -574,22 +612,53 @@ impl HleHostState {
             );
             Ok(va)
         } else {
-            let ph = self
-                .vmem
-                .reserve_placeholder(hint_va, aligned_len)
-                .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+            #[cfg(windows)]
+            let (base_va, byte_len, is_private_commit) = {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn VirtualAlloc(
+                        lp_address: *const std::ffi::c_void,
+                        dw_size: usize,
+                        fl_allocation_type: u32,
+                        fl_protect: u32,
+                    ) -> *mut std::ffi::c_void;
+                }
+                let hint_ptr = hint_va.unwrap_or(0) as *const std::ffi::c_void;
+                // SAFETY: Reserves a fresh private `MEM_RESERVE` VA band (not a placeholder) so
+                // subsequent `VirtualAlloc(va, size, MEM_COMMIT, prot)` commits pages natively on
+                // Windows/Wine without failing `VirtualProtect` on uncommitted placeholders.
+                let mut ptr = unsafe { VirtualAlloc(hint_ptr, aligned_len, MEM_RESERVE, PAGE_NOACCESS) };
+                if ptr.is_null() && !hint_ptr.is_null() {
+                    // SAFETY: Hint collided; retry letting the OS choose a free address.
+                    ptr = unsafe {
+                        VirtualAlloc(std::ptr::null(), aligned_len, MEM_RESERVE, PAGE_NOACCESS)
+                    };
+                }
+                if ptr.is_null() {
+                    return Err(ERROR_NOT_ENOUGH_MEMORY);
+                }
+                (ptr as usize, aligned_len, true)
+            };
+            #[cfg(not(windows))]
+            let (base_va, byte_len, is_private_commit) = {
+                let ph = self
+                    .vmem
+                    .reserve_placeholder(hint_va, aligned_len)
+                    .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+                (ph.base_va, ph.byte_len, false)
+            };
             self.vmem_regions.lock().insert(
-                ph.base_va,
+                base_va,
                 VmemRegion {
-                    base: ph.base_va,
-                    size: ph.byte_len,
+                    base: base_va,
+                    size: byte_len,
                     allocation_protect: protect,
                     granule_committed: vec![false; granules],
                     granule_protect: vec![PAGE_NOACCESS; granules],
-                    is_private_commit: false,
+                    is_private_commit,
                 },
             );
-            Ok(ph.base_va)
+            Ok(base_va)
         }
     }
 }
@@ -723,6 +792,23 @@ impl Drop for ActiveHleGuard {
     }
 }
 
+/// RAII guard registering a process-wide weak fallback [`HleHostState`] for native OS worker
+/// threads (such as Win32 `CreateThread` threads on Windows/Wine) that have no thread-local
+/// [`ActiveHleGuard`].
+pub struct ProcessActiveHleGuard {
+    guard_id: u64,
+}
+
+impl Drop for ProcessActiveHleGuard {
+    fn drop(&mut self) {
+        let target = self.guard_id;
+        let mut stack = PROCESS_ACTIVE_HOST_STACK.lock();
+        if let Some(pos) = stack.iter().rposition(|(id, _)| *id == target) {
+            stack.remove(pos);
+        }
+    }
+}
+
 enum ActiveHostRef {
     Strong(Arc<HleHostState>),
     Weak(Weak<HleHostState>),
@@ -742,6 +828,7 @@ thread_local! {
     static THREAD_ID_CACHE: u32 = alloc_thread_id();
 }
 
+static PROCESS_ACTIVE_HOST_STACK: Mutex<Vec<(u64, Weak<HleHostState>)>> = Mutex::new(Vec::new());
 static NEXT_GUARD_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -777,14 +864,19 @@ pub fn current_tid_u32() -> u32 {
         .unwrap_or_else(|_| alloc_thread_id())
 }
 
-/// Executes `f` against the active [`HleHostState`] for the calling thread, or returns `default`
-/// if no [`ActiveHleGuard`] is active (or during thread-local destruction).
+/// Executes `f` against the active [`HleHostState`] for the calling thread (or the process-wide
+/// weak fallback when the calling thread has no thread-local guard), or returns `default` if no
+/// host is active.
 #[inline]
 pub fn with_active_host<R>(default: R, f: impl FnOnce(&Arc<HleHostState>) -> R) -> R {
     let host = ACTIVE_HOST_STACK
         .try_with(|stack| stack.borrow().last().and_then(|(_, h)| h.upgrade()))
         .ok()
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            let stack = PROCESS_ACTIVE_HOST_STACK.lock();
+            stack.iter().rev().find_map(|(_, weak)| weak.upgrade())
+        });
     match host {
         Some(h) => f(&h),
         None => default,

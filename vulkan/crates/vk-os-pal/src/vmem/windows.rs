@@ -601,6 +601,16 @@ impl VirtualMemoryPal for HostVirtualMemory {
 
         let api = dynamic_memory_api();
         if let Some(map3) = api.map_view_of_file3 {
+            // Windows/Wine caps a `MapViewOfFile3` view's maximum future `VirtualProtect` access to
+            // the initial protection passed at map time. Map data views with `PAGE_READWRITE`
+            // ceiling (or `PAGE_EXECUTE_READWRITE` when execute access is requested) and apply the
+            // exact requested `prot` immediately via `VirtualProtect` so cold-armed `ReadOnly` /
+            // `NoAccess` pages can transparently upgrade to `PAGE_READWRITE` inside `WinVehGuard`.
+            let ceiling_prot = match prot {
+                PageProt::NoAccess | PageProt::ReadOnly | PageProt::ReadWrite => PAGE_READWRITE,
+                PageProt::ExecuteRead | PageProt::ExecuteReadWrite => PAGE_EXECUTE_READWRITE,
+            };
+            let target_prot = prot_to_win32(prot);
             // SAFETY: `section.as_raw_handle()` is live and caller owns placeholder `target_va`.
             let view3 = unsafe {
                 map3(
@@ -610,12 +620,31 @@ impl VirtualMemoryPal for HostVirtualMemory {
                     section_offset,
                     byte_len,
                     MEM_REPLACE_PLACEHOLDER,
-                    prot_to_win32(prot),
+                    ceiling_prot,
                     ptr::null_mut(),
                     0,
                 )
             };
             if !view3.Value.is_null() {
+                if target_prot != ceiling_prot {
+                    let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
+                    // SAFETY: `view3.Value` is a freshly mapped view owned by this function.
+                    let ok = unsafe {
+                        VirtualProtect(view3.Value, byte_len, target_prot, &mut old_prot)
+                    };
+                    if ok == 0 {
+                        let err = last_win32_err("VirtualProtect(MapViewOfFile3 init)");
+                        // SAFETY: Roll back the freshly mapped view (preserving placeholder if possible).
+                        unsafe {
+                            if let Some(unmap2) = api.unmap_view_of_file2 {
+                                let _ = unmap2(GetCurrentProcess(), view3, MEM_PRESERVE_PLACEHOLDER);
+                            } else {
+                                let _ = UnmapViewOfFile(view3);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
                 return Ok(MappedView {
                     base_va: view3.Value as usize,
                     byte_len,

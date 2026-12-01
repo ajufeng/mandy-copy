@@ -155,8 +155,89 @@ impl LinuxHleResolver {
     }
 }
 
-/// Resolves known HLE DLL exports by ordinal (shared by static IAT resolution and `GetProcAddress`).
-pub(crate) fn resolve_hle_ordinal_export(dll: &str, ordinal: u16) -> Option<usize> {
+/// Returns `true` if `dll` (case-insensitive, optional `.dll` suffix) is an Xbox / console-only
+/// DLL whose exports must be routed to our portable Rust `extern "win64"` shims on both Linux and
+/// Windows (`d3d12_xs`, `d3d12_x`, `d3d12`, `xmem`, `dstorage`, `dstorage_xs`, `xcrdapi`,
+/// `xg_xs`, `xgameruntime`, `gameplatformservices`, `xboxbvhbuilder`, `xapu`, `acphal`, `chad`,
+/// `xaudio2_9`, `xaudio2_9redist`, `gameinput`).
+pub fn is_xbox_only_dll(dll: &str) -> bool {
+    matches!(
+        normalize_dll_name(dll).as_str(),
+        "d3d12_xs"
+            | "d3d12_x"
+            | "d3d12"
+            | "xmem"
+            | "dstorage"
+            | "dstorage_xs"
+            | "xcrdapi"
+            | "xg_xs"
+            | "xgameruntime"
+            | "gameplatformservices"
+            | "xboxbvhbuilder"
+            | "xapu"
+            | "acphal"
+            | "chad"
+            | "xaudio2_9"
+            | "xaudio2_9redist"
+            | "gameinput"
+    )
+}
+
+/// Returns `true` if `dll` (case-insensitive, optional `.dll` suffix) is a Windows networking DLL
+/// intercepted by our strictly offline network guard stubs (`ws2_32`, `winhttp`, `wininet`).
+pub fn is_offline_net_dll(dll: &str) -> bool {
+    matches!(
+        normalize_dll_name(dll).as_str(),
+        "ws2_32" | "winhttp" | "wininet"
+    )
+}
+
+/// Resolves an offline-safe network guard export (`ws2_32`, `winhttp`, `wininet`) to a portable
+/// `extern "win64"` Rust stub that never performs host network I/O.
+pub fn resolve_offline_net_export(dll: &str, name: &str) -> Option<usize> {
+    let norm_dll = normalize_dll_name(dll);
+    match norm_dll.as_str() {
+        "ws2_32" => resolve_ws2_32(name),
+        "winhttp" | "wininet" => resolve_winhttp(name),
+        _ => None,
+    }
+}
+
+/// Resolves an offline-safe network guard export by ordinal (`ws2_32`).
+pub fn resolve_offline_net_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
+    if normalize_dll_name(dll) == "ws2_32" {
+        win32_net_offline::resolve_ws2_32_ordinal(ordinal)
+    } else {
+        None
+    }
+}
+
+/// Resolves an Xbox / console-only DLL export — plus strictly offline `ws2_32` / `winhttp` /
+/// `wininet` network guard stubs — to a portable `extern "win64"` Rust shim address.
+///
+/// Standard Win32 / NT / UCRT / VCRuntime / COM / bcrypt / shell DLLs return `None` so Windows
+/// hosts (`vk-win-loader::WindowsHybridResolver`) pass them directly through to native Windows/Wine
+/// DLLs via `LoadLibraryW` + `GetProcAddress`.
+pub fn resolve_xbox_only_export(dll: &str, name: &str) -> Option<usize> {
+    let norm_dll = normalize_dll_name(dll);
+    let primary = match norm_dll.as_str() {
+        "xmem" => resolve_xmem(name),
+        "d3d12_x" | "d3d12_xs" | "d3d12" => resolve_d3d12(name),
+        "dstorage" | "dstorage_xs" => resolve_dstorage(name),
+        "xgameruntime" | "gameplatformservices" => resolve_xgameruntime(name),
+        "xboxbvhbuilder" => resolve_bvh_builder(name),
+        "gameinput" => resolve_gameinput(name),
+        "xaudio2_9" | "xaudio2_9redist" => resolve_xaudio2(name),
+        "ws2_32" => resolve_ws2_32(name),
+        "winhttp" | "wininet" => resolve_winhttp(name),
+        _ => None,
+    };
+    primary.or_else(|| crate::xbox_shims_dispatch::resolve_xbox_ext(&norm_dll, name))
+}
+
+/// Resolves an Xbox / console-only or offline-network DLL export by ordinal (`ws2_32`,
+/// `gameinput`, `xaudio2_9`, `xaudio2_9redist`).
+pub fn resolve_xbox_only_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let norm_dll = normalize_dll_name(dll);
     match (norm_dll.as_str(), ordinal) {
         ("ws2_32", ord) => win32_net_offline::resolve_ws2_32_ordinal(ord),
@@ -164,6 +245,17 @@ pub(crate) fn resolve_hle_ordinal_export(dll: &str, ordinal: u16) -> Option<usiz
         ("xaudio2_9" | "xaudio2_9redist", 1) => {
             Some(xaudio2::XAudio2Create as *const () as usize)
         }
+        _ => None,
+    }
+}
+
+/// Resolves known HLE DLL exports by ordinal (shared by static IAT resolution and `GetProcAddress`).
+pub(crate) fn resolve_hle_ordinal_export(dll: &str, ordinal: u16) -> Option<usize> {
+    let norm_dll = normalize_dll_name(dll);
+    if let Some(addr) = resolve_xbox_only_ordinal(&norm_dll, ordinal) {
+        return Some(addr);
+    }
+    match (norm_dll.as_str(), ordinal) {
         ("xinput1_4" | "xinput9_1_0" | "xinput1_3", 2) => {
             Some(gameinput_evdev::XInputGetState as *const () as usize)
         }
@@ -633,5 +725,50 @@ mod tests {
             stub_r.unresolved_imports(),
             vec![("unknown.dll".to_string(), "MissingBringupFn".to_string())]
         );
+    }
+
+    #[test]
+    fn resolve_xbox_only_export_routes_console_and_offline_net_but_excludes_standard_win32() {
+        assert!(is_xbox_only_dll("d3d12_xs.dll"));
+        assert!(is_xbox_only_dll("XMEM"));
+        assert!(is_xbox_only_dll("xcrdapi.dll"));
+        assert!(is_xbox_only_dll("xg_xs.dll"));
+        assert!(is_xbox_only_dll("xapu.dll"));
+        assert!(is_xbox_only_dll("acphal.dll"));
+        assert!(is_xbox_only_dll("chad.dll"));
+        assert!(is_xbox_only_dll("xaudio2_9.dll"));
+        assert!(is_xbox_only_dll("gameinput.dll"));
+        assert!(!is_xbox_only_dll("kernel32.dll"));
+        assert!(!is_xbox_only_dll("ucrtbase.dll"));
+        assert!(is_offline_net_dll("WS2_32.DLL"));
+        assert!(is_offline_net_dll("winhttp.dll"));
+        assert!(!is_offline_net_dll("kernelbase.dll"));
+
+        assert!(resolve_xbox_only_export("d3d12_xs.dll", "D3D12XboxCreateDevice").is_some());
+        assert!(resolve_xbox_only_export("d3d12_xs.dll", "D3D12SerializeRootSignature").is_some());
+        assert!(resolve_xbox_only_export("xmem.dll", "XMemAlloc").is_some());
+        assert!(resolve_xbox_only_export("xmem.dll", "XMemAllocDefault").is_some());
+        assert!(resolve_xbox_only_export("dstorage_xs.dll", "DStorageGetFactory").is_some());
+        assert!(resolve_xbox_only_export("xcrdapi.dll", "DStorageGetFactory").is_some());
+        assert!(resolve_xbox_only_export("xgameruntime.dll", "XSystemGetDeviceType").is_some());
+        assert!(resolve_xbox_only_export("xapu.dll", "XApuConnect").is_some());
+        assert!(resolve_xbox_only_export("acphal.dll", "AcpHalCreate").is_some());
+        assert!(resolve_xbox_only_export("chad.dll", "XDspConnectWithMaximumStreamLimit").is_some());
+        assert!(resolve_xbox_only_export("xg_xs.dll", "XGCreateTextureComputer").is_some());
+        assert!(resolve_xbox_only_export("gameinput.dll", "GameInputCreate").is_some());
+        assert!(resolve_xbox_only_export("xaudio2_9.dll", "XAudio2Create").is_some());
+        assert!(resolve_xbox_only_export("xboxbvhbuilder.dll", "GetRaytracingAccelerationStructurePrebuildInfo").is_some());
+        assert!(resolve_xbox_only_export("ws2_32.dll", "WSAStartup").is_some());
+        assert!(resolve_xbox_only_export("winhttp.dll", "WinHttpOpen").is_some());
+        assert!(resolve_xbox_only_ordinal("ws2_32.dll", 115).is_some());
+        assert!(resolve_xbox_only_ordinal("gameinput.dll", 1).is_some());
+        assert!(resolve_xbox_only_ordinal("xaudio2_9.dll", 1).is_some());
+
+        // Standard Win32 / NT / CRT exports MUST NOT be intercepted by `resolve_xbox_only_export`.
+        assert!(resolve_xbox_only_export("kernel32.dll", "GetCurrentThreadId").is_none());
+        assert!(resolve_xbox_only_export("kernelbase.dll", "QueryPerformanceCounter").is_none());
+        assert!(resolve_xbox_only_export("ntdll.dll", "RtlVirtualUnwind").is_none());
+        assert!(resolve_xbox_only_export("ucrtbase.dll", "malloc").is_none());
+        assert!(resolve_xbox_only_export("user32.dll", "GetMessageW").is_none());
     }
 }

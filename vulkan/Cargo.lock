@@ -113,6 +113,7 @@ dependencies = [
  "vk-os-pal",
  "vk-pipelines",
  "vk-present",
+ "vk-win-loader",
 ]
 
 [[package]]
@@ -694,6 +695,22 @@ dependencies = [
  "vk-cmd-ir",
  "vk-memory",
  "vk-scheduler",
+]
+
+[[package]]
+name = "vk-win-loader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "parking_lot",
+ "rustc-hash",
+ "thiserror",
+ "tracing",
+ "vk-linux-hle",
+ "vk-linux-loader",
+ "vk-memory",
+ "vk-os-pal",
+ "windows-sys",
 ]
 
 [[package]]

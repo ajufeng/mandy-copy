@@ -21,7 +21,10 @@ use vk_linux_hle::xaudio2::{
     WAVE_FORMAT_PCM, WaveFormatEx, XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE,
     XAudio2Buffer, XAudio2Create,
 };
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(windows, target_arch = "x86_64")
+))]
 use vk_linux_hle::{FpsTitlePoller, HostMediaConfig, HostMediaRuntime, HostMediaStatsSnapshot};
 use vk_linux_hle::{
     ERROR_SUCCESS, EvdevInputEvent, HleHostState, PipeWireSinkMode, S_OK, WaylandWindow,
@@ -139,7 +142,10 @@ pub struct InteractiveSession {
     // Field order enforces strict zero-UAF teardown:
     // 1. `media_runtime` stops & joins background pump + XAudio2 threads first.
     // 2. `surface_host` drops strictly BEFORE `window` so native surface handles stay valid.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(windows, target_arch = "x86_64")
+    ))]
     media_runtime: Option<HostMediaRuntime>,
     #[cfg(any(target_os = "linux", windows))]
     surface_host: Option<Arc<dyn SurfaceHost>>,
@@ -151,7 +157,10 @@ pub struct InteractiveSession {
     initial_events: Vec<WindowEvent>,
     #[cfg(any(target_os = "linux", windows))]
     no_audio: bool,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(windows, target_arch = "x86_64")
+    ))]
     base_title: String,
     #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
     surface_extent: SurfaceExtent,
@@ -231,10 +240,14 @@ impl InteractiveSession {
         window.poll_events(&mut initial_events);
 
         Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            media_runtime: None,
             surface_host: Some(surface_host),
             window: Arc::new(PalMutex::new(window)),
             initial_events,
             no_audio: cfg.no_audio,
+            #[cfg(target_arch = "x86_64")]
+            base_title: cfg.title.clone(),
             surface_extent: SurfaceExtent::new(
                 surface_extent.width.max(1),
                 surface_extent.height.max(1),
@@ -297,6 +310,7 @@ impl InteractiveSession {
         let mut sink = PipeWireAudioSink::open(AudioFormat::stereo_48khz(), !self.no_audio);
         let audio_backend = match sink.mode() {
             PipeWireSinkMode::LivePipeWire => "pipewire",
+            PipeWireSinkMode::LiveWasapi => "wasapi",
             PipeWireSinkMode::SilentRingFallback => "silent",
         };
         let _ = sink.stop();
@@ -367,6 +381,7 @@ impl InteractiveSession {
         host_state.configure_audio_sink(AudioFormat::stereo_48khz(), !self.no_audio);
         let audio_backend = match host_state.audio_sink().lock().mode() {
             PipeWireSinkMode::LivePipeWire => "pipewire",
+            PipeWireSinkMode::LiveWasapi => "wasapi",
             PipeWireSinkMode::SilentRingFallback => "silent",
         };
 
@@ -410,7 +425,10 @@ impl InteractiveSession {
 
     /// Stops and joins the live [`HostMediaRuntime`] background threads immediately, returning
     /// their activity counters (idempotent).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(windows, target_arch = "x86_64")
+    ))]
     pub fn stop_media_runtime(&mut self) -> HostMediaStatsSnapshot {
         if let Some(mut runtime) = self.media_runtime.take() {
             runtime.stop();
@@ -418,6 +436,84 @@ impl InteractiveSession {
         } else {
             HostMediaStatsSnapshot::default()
         }
+    }
+
+    /// Attaches Windows `WasapiAudioSink` (or silent ring fallback when `--no-audio` or no audio
+    /// endpoint is reachable) and `Win32InputSource` (XInput + RawInput window events) onto
+    /// `host_state` for native Windows/Wine PE execution.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn attach_to_hle_host(&mut self, host_state: &HleHostState) -> InteractiveBackends {
+        host_state.configure_audio_sink(AudioFormat::stereo_48khz(), !self.no_audio);
+        let audio_backend = match host_state.audio_sink().lock().mode() {
+            PipeWireSinkMode::LiveWasapi => "wasapi",
+            PipeWireSinkMode::LivePipeWire => "pipewire",
+            PipeWireSinkMode::SilentRingFallback => "silent",
+        };
+
+        let mut win32_input = Win32InputSource::new();
+        for ev in &self.initial_events {
+            win32_input.apply_window_event(ev);
+        }
+        win32_input.poll();
+        let hw_count = win32_input.gamepad_count();
+        {
+            let mut mgr = host_state.input_manager().lock();
+            for ev in self.initial_events.drain(..) {
+                mgr.apply_window_event(&ev);
+            }
+            for slot in 0..vk_os_pal::MAX_XINPUT_CONTROLLERS {
+                mgr.sync_external_gamepad_slot(
+                    slot,
+                    win32_input.gamepad_state(slot),
+                    "XInput Controller",
+                );
+            }
+            mgr.poll();
+        }
+        let input_backend = if hw_count > 0 { "xinput" } else { "synthetic" };
+
+        InteractiveBackends {
+            presentation_mode: self.presentation_mode.to_owned(),
+            audio_backend: audio_backend.to_owned(),
+            input_backend: input_backend.to_owned(),
+        }
+    }
+
+    /// Starts live [`HostMediaRuntime`] background threads on Windows (Win32 message/FPS pump +
+    /// XInput polling + 48 kHz `XAudio2` -> `WasapiAudioSink` mixer).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn start_media_runtime_with_fps(
+        &mut self,
+        host_state: &Arc<HleHostState>,
+        fps_poller: Option<FpsTitlePoller>,
+    ) {
+        let _ = self.stop_media_runtime();
+        let runtime = HostMediaRuntime::start_with_win32_fps_title(
+            host_state,
+            Some(Arc::clone(&self.window)),
+            HostMediaConfig::default(),
+            self.base_title.clone(),
+            fps_poller,
+        );
+        self.media_runtime = Some(runtime);
+    }
+
+    /// Stops any live [`HostMediaRuntime`], pumps trailing post-execution Win32 window events into
+    /// `host_state`'s input manager, mixes remaining `IXAudio2` frames, and stops WASAPI cleanly.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn pump_and_stop(&mut self, host_state: &HleHostState) {
+        let _ = self.stop_media_runtime();
+        let mut events = Vec::new();
+        self.window.lock().poll_events(&mut events);
+        {
+            let mut mgr = host_state.input_manager().lock();
+            for ev in &events {
+                mgr.apply_window_event(ev);
+            }
+            mgr.poll();
+        }
+        let _ = host_state.mix_xaudio2_frames(256);
+        let _ = host_state.audio_sink().lock().stop();
     }
 
     /// Stops any live [`HostMediaRuntime`], pumps trailing post-execution Wayland window events

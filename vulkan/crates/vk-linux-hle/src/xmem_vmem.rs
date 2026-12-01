@@ -130,12 +130,36 @@ impl HleHostState {
                 };
                 let prot_base = reg.base + start_idx * PAGE_GRANULARITY;
                 let prot_len = (end_idx - start_idx) * PAGE_GRANULARITY;
-                // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned
-                // subrange of our exclusively tracked region under `self.vmem_regions` mutex.
-                unsafe {
-                    self.vmem
-                        .protect_range(prot_base, prot_len, pal_prot)
-                        .map_err(|_| ERROR_INVALID_ADDRESS)?;
+                #[cfg(windows)]
+                {
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn VirtualAlloc(
+                            lp_address: *const c_void,
+                            dw_size: usize,
+                            fl_allocation_type: u32,
+                            fl_protect: u32,
+                        ) -> *mut c_void;
+                    }
+                    let win_prot = crate::abi::pal_prot_to_win32(pal_prot);
+                    // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned
+                    // subrange of our exclusively tracked `MEM_RESERVE` region under `vmem_regions`.
+                    let committed = unsafe {
+                        VirtualAlloc(prot_base as *const c_void, prot_len, MEM_COMMIT, win_prot)
+                    };
+                    if committed.is_null() {
+                        return Err(ERROR_NOT_ENOUGH_MEMORY);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    // SAFETY: `[prot_base, prot_base + prot_len)` is a validated 64 KiB-aligned
+                    // subrange of our exclusively tracked region under `self.vmem_regions` mutex.
+                    unsafe {
+                        self.vmem
+                            .protect_range(prot_base, prot_len, pal_prot)
+                            .map_err(|_| ERROR_INVALID_ADDRESS)?;
+                    }
                 }
                 for i in start_idx..end_idx {
                     reg.granule_committed[i] = true;

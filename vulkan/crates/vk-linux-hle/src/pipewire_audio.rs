@@ -160,15 +160,26 @@ impl AudioRingBuffer {
 /// Active backend mode of [`PipeWireAudioSink`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PipeWireSinkMode {
-    /// Connected live `libpipewire-0.3.so.0` real-time playback stream.
+    /// Connected live `libpipewire-0.3.so.0` real-time playback stream (Linux).
     LivePipeWire,
+    /// Connected live shared-mode event-driven WASAPI playback stream (Windows).
+    LiveWasapi,
     /// Silent fallback (`SilentAudioSink` + in-memory SPSC ring buffer drain).
     SilentRingFallback,
 }
 
-/// Native Linux PipeWire audio sink implementing [`vk_os_pal::AudioSink`] over a lock-free
-/// SPSC [`AudioRingBuffer`], falling back cleanly to [`SilentAudioSink`] + ring buffer when
-/// `audio_enabled == false`, no PipeWire socket is present, or `libpipewire-0.3.so.0` is absent.
+impl PipeWireSinkMode {
+    /// Returns `true` when audio is streaming to a live OS backend (`LivePipeWire` or `LiveWasapi`).
+    #[inline]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::LivePipeWire | Self::LiveWasapi)
+    }
+}
+
+/// Host audio sink implementing [`vk_os_pal::AudioSink`] over a lock-free SPSC
+/// [`AudioRingBuffer`]: uses PipeWire on Linux and `vk_os_pal::WasapiAudioSink` on Windows,
+/// falling back cleanly to [`SilentAudioSink`] + ring buffer when `audio_enabled == false` or no
+/// live audio endpoint is reachable.
 pub struct PipeWireAudioSink {
     format: AudioFormat,
     mode: PipeWireSinkMode,
@@ -177,11 +188,14 @@ pub struct PipeWireAudioSink {
     running: bool,
     #[cfg(target_os = "linux")]
     live: Option<linux_pw::LivePipeWireStream>,
+    #[cfg(windows)]
+    wasapi: Option<vk_os_pal::WasapiAudioSink>,
 }
 
 impl PipeWireAudioSink {
-    /// Opens a PipeWire stream when `audio_enabled` is `true` and a local PipeWire daemon is
-    /// reachable, otherwise falls back cleanly to [`PipeWireSinkMode::SilentRingFallback`].
+    /// Opens a live host stream (PipeWire on Linux, WASAPI on Windows) when `audio_enabled` is
+    /// `true` and an endpoint is reachable, otherwise falls back cleanly to
+    /// [`PipeWireSinkMode::SilentRingFallback`].
     pub fn open(format: AudioFormat, audio_enabled: bool) -> Self {
         let ring = Arc::new(AudioRingBuffer::new(DEFAULT_AUDIO_RING_SAMPLES));
         #[cfg(target_os = "linux")]
@@ -198,6 +212,21 @@ impl PipeWireAudioSink {
                 live: Some(live),
             };
         }
+        #[cfg(windows)]
+        if audio_enabled {
+            let mut sink = vk_os_pal::WasapiAudioSink::open(format, true);
+            if sink.mode() == vk_os_pal::WasapiSinkMode::LiveWasapi {
+                let _ = sink.start();
+                return Self {
+                    format,
+                    mode: PipeWireSinkMode::LiveWasapi,
+                    ring,
+                    silent: SilentAudioSink::new(format),
+                    running: true,
+                    wasapi: Some(sink),
+                };
+            }
+        }
 
         let _ = audio_enabled;
         Self {
@@ -208,10 +237,12 @@ impl PipeWireAudioSink {
             running: false,
             #[cfg(target_os = "linux")]
             live: None,
+            #[cfg(windows)]
+            wasapi: None,
         }
     }
 
-    /// Creates a sink forced into silent/ring fallback mode (zero PipeWire calls).
+    /// Creates a sink forced into silent/ring fallback mode (zero OS audio calls).
     pub fn new_silent(format: AudioFormat) -> Self {
         Self::open(format, false)
     }
@@ -229,9 +260,9 @@ impl PipeWireAudioSink {
     }
 
     /// Drains interleaved `f32` PCM samples from the SPSC ring (intended for silent/CI fallback
-    /// verification when no live PipeWire RT consumer thread is active).
+    /// verification when no live RT consumer thread is active).
     pub fn drain_ring(&self, out: &mut [f32]) -> usize {
-        if self.mode == PipeWireSinkMode::LivePipeWire {
+        if self.mode.is_live() {
             return 0;
         }
         self.ring.pop_interleaved(out)
@@ -255,6 +286,10 @@ impl AudioSink for PipeWireAudioSink {
         if let Some(ref mut live) = self.live {
             live.set_active(true);
         }
+        #[cfg(windows)]
+        if let Some(ref mut wasapi) = self.wasapi {
+            let _ = wasapi.start();
+        }
         self.silent.start()
     }
 
@@ -266,12 +301,22 @@ impl AudioSink for PipeWireAudioSink {
         } else {
             self.ring.discard_all();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        if let Some(ref mut wasapi) = self.wasapi {
+            let _ = wasapi.stop();
+        } else {
+            self.ring.discard_all();
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         self.ring.discard_all();
         self.silent.stop()
     }
 
     fn write_interleaved_f32(&mut self, samples: &[f32]) -> Result<usize, PalError> {
+        #[cfg(windows)]
+        if let Some(ref mut wasapi) = self.wasapi {
+            return wasapi.write_interleaved_f32(samples);
+        }
         let ch = usize::from(self.format.channels.max(1));
         let slice = &samples[..(samples.len() / ch) * ch];
         let frames = self.ring.push_interleaved(slice) / ch;
@@ -282,6 +327,10 @@ impl AudioSink for PipeWireAudioSink {
     }
 
     fn buffered_frames(&self) -> u32 {
+        #[cfg(windows)]
+        if let Some(ref wasapi) = self.wasapi {
+            return wasapi.buffered_frames();
+        }
         self.ring.available_frames(self.format.channels)
     }
 

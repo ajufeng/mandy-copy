@@ -111,9 +111,12 @@ pub use d3d12_bridge::{
     d3d12_xbox_create_device, d3d12_xbox_create_device_addr,
 };
 pub use gameinput_evdev::{EvdevGamepadManager, EvdevInputEvent};
-pub use host_state::{ActiveHleGuard, HleHostState, normalize_dll_name};
+pub use host_state::{ActiveHleGuard, HleHostState, ProcessActiveHleGuard, normalize_dll_name};
 pub use pipewire_audio::{AudioRingBuffer, PipeWireAudioSink, PipeWireSinkMode};
-pub use resolver::LinuxHleResolver;
+pub use resolver::{
+    LinuxHleResolver, is_offline_net_dll, is_xbox_only_dll, resolve_offline_net_export,
+    resolve_offline_net_ordinal, resolve_xbox_only_export, resolve_xbox_only_ordinal,
+};
 pub use trap_bridge::{GuestTrapBridgeGuard, TrapBridgeStats};
 pub use vfs::SandboxedVfs;
 pub use wayland_pipewire::{

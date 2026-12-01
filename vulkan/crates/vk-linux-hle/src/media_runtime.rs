@@ -17,7 +17,6 @@ use vk_linux_loader::GuestThreadContext;
 use vk_os_pal::{AudioSink, InputSource, WindowHost};
 
 use crate::host_state::{HleHostState, current_tid_u32};
-use crate::pipewire_audio::PipeWireSinkMode;
 use crate::wayland_window::WaylandWindow;
 
 /// Lock-free polling callback returning `(generation, FpsSnapshot)` for dynamic window title updates.
@@ -172,6 +171,53 @@ impl HostMediaRuntime {
         }
     }
 
+    /// Starts background audio mixer and Win32 window + XInput pump threads attached weakly to
+    /// `host`, updating the Win32 window title dynamically with FPS/frame-time telemetry.
+    #[cfg(windows)]
+    pub fn start_with_win32_fps_title(
+        host: &Arc<HleHostState>,
+        window: Option<Arc<Mutex<vk_os_pal::Win32WindowHost>>>,
+        config: HostMediaConfig,
+        base_title: String,
+        fps_poller: Option<FpsTitlePoller>,
+    ) -> Self {
+        let shared = MediaShared::new();
+        let host_weak = Arc::downgrade(host);
+
+        let audio_thread = if config.enable_audio_thread {
+            let s = Arc::clone(&shared);
+            let hw = Weak::clone(&host_weak);
+            let quantum = config.audio_quantum_frames.max(1);
+            let interval = config.audio_tick_interval.max(Duration::from_millis(1));
+            thread::Builder::new()
+                .name("leonida-xaudio2-mixer".to_string())
+                .spawn(move || run_audio_mixer_loop(hw, s, quantum, interval))
+                .ok()
+        } else {
+            None
+        };
+
+        let input_thread = if config.enable_input_thread {
+            let s = Arc::clone(&shared);
+            let hw = host_weak;
+            let interval = config.input_poll_interval.max(Duration::from_millis(1));
+            thread::Builder::new()
+                .name("leonida-win32-media-pump".to_string())
+                .spawn(move || {
+                    run_win32_input_pump_loop(hw, window, s, interval, base_title, fps_poller)
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        Self {
+            shared,
+            audio_thread,
+            input_thread,
+        }
+    }
+
     /// Returns a consistent snapshot of audio/input tick & frame counters.
     pub fn stats(&self) -> HostMediaStatsSnapshot {
         HostMediaStatsSnapshot {
@@ -239,7 +285,7 @@ fn run_audio_mixer_loop(
         };
         let backpressure = {
             let sink = host.audio_sink().lock();
-            if sink.mode() == PipeWireSinkMode::LivePipeWire {
+            if sink.mode().is_live() {
                 let cap_frames =
                     ((u64::from(sink.format().sample_rate_hz.max(8_000)) * 110) / 1_000) as u32;
                 sink.buffered_frames() >= cap_frames
@@ -309,6 +355,73 @@ fn run_input_pump_loop(
             let mut mgr = host.input_manager().lock();
             for ev in &events {
                 mgr.apply_window_event(ev);
+            }
+            mgr.poll();
+        }
+        shared.input_ticks.fetch_add(1, Ordering::Release);
+        if pumped > 0 {
+            shared
+                .window_events_pumped
+                .fetch_add(pumped, Ordering::Release);
+        }
+        drop(host);
+        if shared.wait_interval_or_stop(interval) {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_win32_input_pump_loop(
+    host_weak: Weak<HleHostState>,
+    window: Option<Arc<Mutex<vk_os_pal::Win32WindowHost>>>,
+    shared: Arc<MediaShared>,
+    interval: Duration,
+    base_title: String,
+    fps_poller: Option<FpsTitlePoller>,
+) {
+    let mut events = Vec::new();
+    let mut title_buf = String::with_capacity(base_title.len() + 32);
+    let mut last_fps_gen = 0u64;
+    let mut win32_input = vk_os_pal::Win32InputSource::new();
+    loop {
+        let Some(host) = host_weak.upgrade() else {
+            break;
+        };
+        events.clear();
+        if let Some(ref win_arc) = window {
+            let mut win = win_arc.lock();
+            win.poll_events(&mut events);
+            if let Some(ref poll_fps) = fps_poller
+                && let Some((generation, snap)) = poll_fps()
+                && generation != last_fps_gen
+            {
+                last_fps_gen = generation;
+                let prefix = if base_title.is_empty() {
+                    "Leonida"
+                } else {
+                    base_title.as_str()
+                };
+                vk_present::format_window_title(prefix, snap, &mut title_buf);
+                win.set_title(&title_buf);
+            }
+        }
+        let pumped = events.len() as u64;
+        for ev in &events {
+            win32_input.apply_window_event(ev);
+        }
+        win32_input.poll();
+        {
+            let mut mgr = host.input_manager().lock();
+            for ev in &events {
+                mgr.apply_window_event(ev);
+            }
+            for slot in 0..vk_os_pal::MAX_XINPUT_CONTROLLERS {
+                mgr.sync_external_gamepad_slot(
+                    slot,
+                    win32_input.gamepad_state(slot),
+                    "XInput Controller",
+                );
             }
             mgr.poll();
         }

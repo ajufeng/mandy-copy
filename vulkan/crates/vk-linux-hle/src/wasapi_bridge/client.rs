@@ -16,7 +16,7 @@ use vk_os_pal::AudioSink;
 
 use crate::abi::{checked_ref, checked_write, hle_ffi_guard};
 use crate::host_state::with_active_host;
-use crate::pipewire_audio::{PipeWireAudioSink, PipeWireSinkMode};
+use crate::pipewire_audio::PipeWireAudioSink;
 use crate::xaudio2_abi::{
     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM, WaveFormatEx, WaveFormatExtensible,
@@ -78,7 +78,7 @@ impl AudioClientState {
     pub(super) fn current_padding(&mut self) -> u32 {
         let live_padding = {
             let sink = self.sink.lock();
-            if sink.mode() == PipeWireSinkMode::LivePipeWire {
+            if sink.mode().is_live() {
                 let fmt = sink.format();
                 let buffered = sink.buffered_frames();
                 let target_cushion =
