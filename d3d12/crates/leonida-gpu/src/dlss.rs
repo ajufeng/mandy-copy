@@ -140,6 +140,17 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 fn init(device: &ID3D12Device) -> Option<Dlss> {
+    // DLSS runs on NVIDIA's cards only, and asking the SDK on another one costs a call and
+    // says `FeatureNotSupported` - which reads like a driver problem. The card the layer
+    // took can be the machine's integrated chip when no card is named (`LEONIDA_ADAPTER`,
+    // `play-nvidia.ps1 -Adapter`), so say which it is instead.
+    if !crate::pipeline::places::nvidia(device) {
+        tracing::warn!(
+            "DLSS asked for and this device is not an NVIDIA card: the upscale stays a stretch \
+             (name the card: LEONIDA_ADAPTER, or the launcher's -Adapter)"
+        );
+        return None;
+    }
     let dir = std::env::var_os("LEONIDA_DLSS_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf()))?;
