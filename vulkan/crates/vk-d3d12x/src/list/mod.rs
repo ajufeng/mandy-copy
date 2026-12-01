@@ -363,7 +363,8 @@ impl ListXInner {
         let _ = rec.set_sample_mask_raw(u64::MAX);
         let _ = rec.set_predication(GpuVa::NULL, PredicationOp::EqualZero);
         let _ = rec.set_render_targets(&[], None);
-        let _ = rec.set_blend_factor([0.0; 4]);
+        // D3D12 spec (`ID3D12GraphicsCommandList::ClearState`): blend factor defaults to `[1.0; 4]`.
+        let _ = rec.set_blend_factor([1.0; 4]);
         let _ = rec.set_stencil_ref(0);
         let _ = rec.set_depth_bounds(0.0, 1.0);
         let _ = rec.set_graphics_root_signature(RootSignatureId(0));

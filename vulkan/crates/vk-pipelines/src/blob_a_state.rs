@@ -465,6 +465,7 @@ pub fn decode_blob_b_to_vk(
     let topology = match blob_b.topology_type {
         1 => PrimitiveTopologyKind::PointList,
         2 => PrimitiveTopologyKind::LineList,
+        19 => PrimitiveTopologyKind::RectList,
         _ => PrimitiveTopologyKind::TriangleList,
     };
     let samples = match blob_b.sample_count {

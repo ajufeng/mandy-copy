@@ -1750,3 +1750,75 @@ fn wave8a_console_extended_create_descriptor_heap_32b_and_pc_fallback() {
         assert_eq!(cpu_m(mapped_heap.as_raw()), mapped_va);
     }
 }
+
+/// D3D12 spec regression: both `ClearState` and `OMSetBlendFactor(NULL)` restore the blend factor
+/// to `[1.0, 1.0, 1.0, 1.0]` (never `[0.0; 4]`), while a misaligned non-null pointer is rejected
+/// without clobbering existing state.
+#[test]
+fn clear_state_and_om_set_blend_factor_null_restore_spec_ones() {
+    let dev_ptr = create_device_x(DeviceRuntimeConfig::default());
+    let dev = dev_ptr.as_raw();
+
+    type CreateListFn = unsafe extern "win64" fn(
+        *mut DeviceXObject,
+        u32,
+        u32,
+        *mut c_void,
+        *mut PsoXObject,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> HResult;
+    type SetBlendFactorFn = unsafe extern "win64" fn(*mut ListXObject, *const [f32; 4]);
+    type ClearStateFn = unsafe extern "win64" fn(*mut ListXObject, *mut PsoXObject);
+    type CloseFn = unsafe extern "win64" fn(*mut ListXObject) -> HResult;
+
+    // SAFETY: Exercising `OMSetBlendFactor` (valid, null, misaligned) and `ClearState`.
+    unsafe {
+        let create_l: CreateListFn = vtable_fn(dev, device_slots::CREATE_COMMAND_LIST);
+        let mut raw_l = std::ptr::null_mut();
+        assert_eq!(
+            create_l(
+                dev,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                &mut raw_l,
+            ),
+            S_OK
+        );
+        let list = ComPtr::from_raw_owned(raw_l.cast::<ListXObject>()).unwrap();
+
+        let set_blend: SetBlendFactorFn = vtable_fn(list.as_raw(), list_slots::OM_SET_BLEND_FACTOR);
+        let clear_state: ClearStateFn = vtable_fn(list.as_raw(), list_slots::CLEAR_STATE);
+        let close: CloseFn = vtable_fn(list.as_raw(), list_slots::CLOSE);
+
+        let custom_a = [0.25f32, 0.5, 0.75, 0.125];
+        let custom_b = [0.2f32, 0.4, 0.6, 0.8];
+        set_blend(list.as_raw(), &custom_a);
+        // NULL restores D3D12 default [1.0, 1.0, 1.0, 1.0].
+        set_blend(list.as_raw(), std::ptr::null());
+        set_blend(list.as_raw(), &custom_b);
+        // Misaligned non-null pointer must be rejected without mutating state.
+        set_blend(list.as_raw(), std::ptr::without_provenance::<[f32; 4]>(1));
+        // ClearState resets blend factor to D3D12 default [1.0, 1.0, 1.0, 1.0].
+        clear_state(list.as_raw(), std::ptr::null_mut());
+        assert_eq!(close(list.as_raw()), S_OK);
+
+        let snap = list.inner.closed_snapshot().unwrap();
+        let factors: Vec<[f32; 4]> = snap
+            .commands()
+            .iter()
+            .filter_map(|c| match *c {
+                Command::SetBlendFactor { rgba } => Some(rgba),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            factors,
+            vec![custom_a, [1.0, 1.0, 1.0, 1.0], custom_b, [1.0, 1.0, 1.0, 1.0]],
+            "OMSetBlendFactor(NULL) and ClearState must restore [1.0; 4] and reject misaligned ptr"
+        );
+    }
+}

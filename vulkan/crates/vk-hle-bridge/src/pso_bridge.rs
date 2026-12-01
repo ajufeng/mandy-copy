@@ -14,23 +14,26 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use vk_cmd_ir::{PipelineId, RecordedCommandList, Segment};
 use vk_d3d12x::{GuestComputePsoRequest, GuestGraphicsPsoRequest, PipelineCreationHook};
+use vk_pipelines::provider::stage_link_map_hash;
 use vk_pipelines::{
     ColorBlendAttachment, CompilePriority, ComputePsoDesc, DerivedPsoOverride, GraphicsPsoDesc,
     LargeModuleDemandGuard, LookupResult, OfflineSpirvProvider, OnlineRustSpirvProvider,
-    PipelineLibrary, PsoSideEffects, ShaderProvider, ShaderRequest, ShaderStageInput,
+    PipelineLibrary, PrimitiveTopologyKind, PsoSideEffects, ShaderProvider, ShaderRequest,
+    ShaderStageInput,
     ShaderStageKind, compute_mrt_int_masks,
 };
 use vk_rdna_decode::{
     ProgramHeader, ShaderStage as DecodeStage, WaveSize as DecodeWaveSize, decode_blob_b,
     inspect_native_shader, parse_fspx_compute_parts,
 };
+use vk_shader_compiler::StageLinkMap;
 use vk_textures::FormatSupport;
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::pso_helpers::{
-    decode_raw_spirv_stage, detect_native_graphics_stage, effective_code_base,
-    is_recognized_container, is_raw_spirv, map_decode_wave, native_ps_header_from_blob_a,
-    native_vs_header_from_blob_b,
+    compute_graphics_stage_link, decode_raw_spirv_stage, detect_native_graphics_stage,
+    effective_code_base, is_recognized_container, is_raw_spirv, map_decode_wave,
+    native_ps_header_from_blob_a, native_vs_header_from_blob_b, try_synthesize_rect_list_gs,
 };
 use crate::submitter::LiveVulkanSubmitter;
 
@@ -784,6 +787,9 @@ impl BridgePipelineInner {
         let Some(submitter) = self.submitter.upgrade() else {
             return;
         };
+        if meta.desc.rect_list_gs_variant {
+            submitter.mark_rect_list_gs_pipeline(id);
+        }
         let caps = submitter.device.caps();
         let dynamic_vertex_stride = !meta.is_mesh
             && !meta.desc.vertex_input.bindings.is_empty()
@@ -846,6 +852,7 @@ impl BridgePipelineInner {
         header: Option<&ProgramHeader<'_>>,
         pso_id: u64,
         mrt_int_masks: (u8, u8),
+        stage_link: Option<&StageLinkMap>,
     ) -> Option<(ShaderStageInput, bool)> {
         if bytes.is_empty() {
             return None;
@@ -862,6 +869,9 @@ impl BridgePipelineInner {
         if stage == ShaderStageKind::Fragment {
             spec_key.uint_mrt_mask = mrt_int_masks.0;
             spec_key.sint_mrt_mask = mrt_int_masks.1;
+        }
+        if let Some(lm) = stage_link {
+            spec_key.stage_link_hash = stage_link_map_hash(lm);
         }
 
         // Fast-path: raw little-endian SPIR-V module supplied directly by guest/harness.
@@ -891,7 +901,10 @@ impl BridgePipelineInner {
                 "BridgePipelineHook translating shader blob"
             );
             let t_tr = std::time::Instant::now();
-            match self.online_provider.resolve_with_header(&req, header) {
+            match self
+                .online_provider
+                .resolve_with_header_and_link_map(&req, header, stage_link)
+            {
                 Ok(art) => {
                     let tr_ms = t_tr.elapsed().as_millis();
                     if tr_ms >= 200 {
@@ -958,6 +971,7 @@ impl BridgePipelineInner {
             parsed_header.as_ref(),
             req.id.0,
             (0, 0),
+            None,
         ) else {
             return;
         };
@@ -1042,6 +1056,29 @@ impl BridgePipelineInner {
             ms_blob = None;
         }
 
+        // Compute cross-stage VS/MS/GS -> PS `StageLinkMap` when both producer and consumer are
+        // recognized containers (`DXBC`/`FSSM`/`FSPX`) with non-trivial semantic remapping.
+        let has_guest_gs = vs_blob.is_some()
+            && submitter.device.caps().geometry_shader
+            && req.gs.as_deref().is_some_and(|b| !b.is_empty());
+        let ps_producer = if has_guest_gs {
+            req.gs.as_deref().map(|b| (b, DecodeStage::Gs))
+        } else if let Some((b, _)) = vs_blob {
+            Some((b, DecodeStage::Vs))
+        } else {
+            ms_blob.map(|(b, _)| (b, DecodeStage::Ms))
+        };
+        let stage_link = match (ps_producer, ps_blob.map(|(b, _)| b)) {
+            (Some((prod_bytes, prod_stage)), Some(ps_bytes)) => compute_graphics_stage_link(
+                prod_bytes,
+                prod_stage,
+                ps_bytes,
+                self.online_provider.target_caps(),
+            ),
+            _ => None,
+        };
+        let vs_ms_link = if has_guest_gs { None } else { stage_link.as_ref() };
+
         let (vs_input, ms_input, pre_writes, inline_vb_table, primary_code_base) =
             if let Some((vs_bytes, vs_va)) = vs_blob {
                 let mut inline_vb = false;
@@ -1062,6 +1099,7 @@ impl BridgePipelineInner {
                     synth_hdr.as_ref(),
                     req.id.0,
                     (0, 0),
+                    vs_ms_link,
                 ) else {
                     return;
                 };
@@ -1076,9 +1114,14 @@ impl BridgePipelineInner {
                 if !self.online_provider.target_caps().mesh_shader {
                     return;
                 }
-                let Some((inp, writes)) =
-                    self.resolve_stage_input(ms_bytes, ShaderStageKind::Mesh, None, req.id.0, (0, 0))
-                else {
+                let Some((inp, writes)) = self.resolve_stage_input(
+                    ms_bytes,
+                    ShaderStageKind::Mesh,
+                    None,
+                    req.id.0,
+                    (0, 0),
+                    vs_ms_link,
+                ) else {
                     return;
                 };
                 (
@@ -1126,6 +1169,7 @@ impl BridgePipelineInner {
                 None,
                 req.id.0,
                 (0, 0),
+                stage_link.as_ref(),
             ) {
                 Some((inp, w)) => (Some(inp), w),
                 None => return,
@@ -1169,6 +1213,33 @@ impl BridgePipelineInner {
             desc.apply_blob_a(blob_a);
         }
 
+        // Synthesize a Vulkan Geometry Shader for Xbox `RECTLIST` PSOs (topology type 19) so
+        // 3-vertex rectangles expand post-VS in `vec4<f32>` space (handling packed `UNORM`
+        // attributes, VB0-less `SV_VertexID` rects, and indexed `RECTLIST` without compute copies).
+        if desc.topology == PrimitiveTopologyKind::RectList
+            && desc.geometry_shader.is_none()
+            && submitter.device.caps().geometry_shader
+            && let Some(ref vs) = desc.vertex_shader
+        {
+            match try_synthesize_rect_list_gs(
+                &vs.spirv,
+                self.online_provider.target_caps(),
+                stage_link.as_ref(),
+            ) {
+                Ok(gs_stage) => {
+                    desc.geometry_shader = Some(gs_stage);
+                    desc.rect_list_gs_variant = true;
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        pso_id = req.id.0,
+                        %reason,
+                        "RECTLIST GS synthesis declined; falling back to compute VB expander"
+                    );
+                }
+            }
+        }
+
         // Propagate PSO integer RTV attachment formats (`*_UINT` / `*_SINT`, e.g. `R32G32_UINT`)
         // into fragment-shader compilation so raw native PS blobs emit matching integer outputs.
         let mrt_int_masks = compute_mrt_int_masks(&desc.rendering.color_formats);
@@ -1193,6 +1264,7 @@ impl BridgePipelineInner {
                     synth_ps_hdr.as_ref(),
                     req.id.0,
                     mrt_int_masks,
+                    stage_link.as_ref(),
                 ) {
                     Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
                     None => {

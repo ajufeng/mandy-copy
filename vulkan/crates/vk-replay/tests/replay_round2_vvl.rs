@@ -157,6 +157,44 @@ fn unit_rect_list_gs_rejects_clip_distance_member_access_allows_unused_per_verte
             "unexpected error for op {access_op}: {err}"
         );
     }
+
+    // With `bary_fallback_loc = Some(29)`, synthesized GS must emit Output Location 29.
+    let gs_bary = vk_replay::synthesize_rect_list_geometry_spirv_with_bary(
+        TEST_FS_TRI_VS_SPIRV,
+        Some(29),
+    )
+    .expect("RECTLIST GS with bary_fallback_loc = Some(29)");
+    let mut found_loc29 = false;
+    let mut i = 5usize;
+    while i < gs_bary.len() {
+        let wc = (gs_bary[i] >> 16) as usize;
+        let opc = gs_bary[i] & 0xFFFF;
+        if opc == 71 && wc >= 4 && gs_bary[i + 2] == 30 && gs_bary[i + 3] == 29 {
+            found_loc29 = true;
+        }
+        i += wc;
+    }
+    assert!(found_loc29, "synthesized GS must decorate Location 29 when bary_fallback_loc = Some(29)");
+
+    // Colliding `bary_fallback_loc` with a VS output Location must return an error.
+    let mut vs_with_loc0 = vec![0x0723_0203u32, 0x0001_0500, 0, 20, 0];
+    let emit = |buf: &mut Vec<u32>, op: u32, args: &[u32]| {
+        buf.push((((args.len() as u32) + 1) << 16) | op);
+        buf.extend_from_slice(args);
+    };
+    emit(&mut vs_with_loc0, 22, &[1, 32]); // f32
+    emit(&mut vs_with_loc0, 23, &[2, 1, 4]); // vec4<f32>
+    emit(&mut vs_with_loc0, 32, &[3, 3, 2]); // ptr Output vec4<f32>
+    emit(&mut vs_with_loc0, 71, &[4, 11, 0]); // BuiltIn Position
+    emit(&mut vs_with_loc0, 71, &[5, 30, 0]); // Location 0
+    emit(&mut vs_with_loc0, 59, &[3, 4, 3]); // var Position
+    emit(&mut vs_with_loc0, 59, &[3, 5, 3]); // var Location 0
+    let collide_err = vk_replay::synthesize_rect_list_geometry_spirv_with_bary(&vs_with_loc0, Some(0))
+        .expect_err("colliding bary_fallback_loc must be rejected");
+    assert!(
+        collide_err.to_string().contains("collides"),
+        "unexpected collision error: {collide_err}"
+    );
 }
 
 #[test]

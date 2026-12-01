@@ -3,13 +3,15 @@
 
 use std::borrow::Cow;
 
+use vk_pipelines::provider::stage_link_map_is_non_trivial;
 use vk_pipelines::{ShaderStageInput, dxgi_format_component_type};
 use vk_rdna_decode::{
     BlobBState, DecodeOptions, Encoding, ExportTargetKind, Opcode, OperandKind, ProgramHeader,
     SendMsg, ShaderStage as DecodeStage, SignatureElement, WaveSize as DecodeWaveSize,
-    decode_reachable, strip_native_rdna2_prologue,
+    decode_reachable, parse_programs, strip_native_rdna2_prologue,
 };
-use vk_spv_ir::SpecKeyDigest;
+use vk_shader_compiler::{StageLinkMap, compute_stage_link_map};
+use vk_spv_ir::{ShaderStage as IrShaderStage, SpecKeyDigest, TargetCaps, WaveSize as IrWaveSize};
 
 pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;
 
@@ -198,4 +200,56 @@ pub(crate) fn native_ps_header_from_blob_a<'a>(
         inline_vb_table_abi: false,
         code: Cow::Borrowed(strip_native_rdna2_prologue(code)),
     }
+}
+
+/// Computes a non-trivial cross-stage [`StageLinkMap`] pairing a container producer (`VS`/`MS`/`GS`)
+/// with a container fragment shader (`PS`) via DXBC `OSG1`/`PSG1` -> `ISG1` semantic matching and
+/// FSSM `(usage, row)` fallback.
+///
+/// Returns `None` when either stage is not a recognized container (`DXBC`/`FSSM`/`FSPX`) or when
+/// the computed map is pure identity with no flat/fp16/per-primitive/fallback metadata (preserving
+/// existing `stage_link_hash == 0` cache keys for already-identity PSOs).
+pub(crate) fn compute_graphics_stage_link(
+    producer_bytes: &[u8],
+    producer_stage: DecodeStage,
+    ps_bytes: &[u8],
+    caps: &TargetCaps,
+) -> Option<StageLinkMap> {
+    if !is_recognized_container(producer_bytes) || !is_recognized_container(ps_bytes) {
+        return None;
+    }
+    let prod_progs = parse_programs(producer_bytes).ok()?;
+    let ps_progs = parse_programs(ps_bytes).ok()?;
+    let prod_hdr = prod_progs.iter().find(|h| h.stage == producer_stage)?;
+    let ps_hdr = ps_progs.iter().find(|h| h.stage == DecodeStage::Ps)?;
+    let map = compute_stage_link_map(
+        Some(prod_hdr),
+        Some(ps_hdr),
+        !caps.fragment_barycentric,
+        !caps.per_vertex_khr,
+    );
+    stage_link_map_is_non_trivial(&map).then_some(map)
+}
+
+/// Synthesizes a Vulkan 1.3 / SPIR-V 1.5 Geometry Shader expanding Xbox `RECTLIST` 3-vertex
+/// primitives into 2 triangles (6 vertices) directly from `vs_spirv`'s `Position` + `vec4`
+/// `Location` outputs, emitting smooth `vec3` barycentrics at `bary_fallback_loc` when the device
+/// lacks `VK_KHR_fragment_shader_barycentric`.
+pub(crate) fn try_synthesize_rect_list_gs(
+    vs_spirv: &[u32],
+    caps: &TargetCaps,
+    stage_link: Option<&StageLinkMap>,
+) -> Result<ShaderStageInput, String> {
+    let bary_fallback_loc = stage_link
+        .and_then(|m| m.bary_fallback_loc)
+        .or_else(|| (!caps.fragment_barycentric).then_some(vk_shader_compiler::F16_HALF_TOP));
+    let gs_words = vk_replay::synthesize_rect_list_geometry_spirv_with_bary(
+        vs_spirv,
+        bary_fallback_loc,
+    )
+    .map_err(|e| e.to_string())?;
+    let spec_digest = caps
+        .default_specialization_key(IrShaderStage::Geometry, IrWaveSize::Wave32)
+        .digest();
+    Ok(ShaderStageInput::new(gs_words, spec_digest, false))
 }

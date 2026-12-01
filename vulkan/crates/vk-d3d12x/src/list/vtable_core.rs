@@ -258,10 +258,20 @@ pub(crate) unsafe extern "win64" fn list_om_set_blend_factor(
 ) {
     ffi_guard((), || {
         // SAFETY: Validated for non-null and alignment.
-        let (Some(obj), Some(&rgba)) =
-            (unsafe { checked_ref(this) }, unsafe { checked_ref(blend) })
-        else {
+        let Some(obj) = (unsafe { checked_ref(this) }) else {
             return;
+        };
+        // D3D12 spec (`ID3D12GraphicsCommandList::OMSetBlendFactor`): `BlendFactor == NULL`
+        // restores the default `[1.0, 1.0, 1.0, 1.0]`. Reject non-null misaligned pointers without
+        // clobbering existing state.
+        let rgba = if blend.is_null() {
+            [1.0; 4]
+        } else {
+            // SAFETY: `checked_ref` validates `blend` for non-null and alignment before reading.
+            let Some(&vals) = (unsafe { checked_ref(blend) }) else {
+                return;
+            };
+            vals
         };
         let _ = obj.inner.recorder.lock().set_blend_factor(rgba);
     });

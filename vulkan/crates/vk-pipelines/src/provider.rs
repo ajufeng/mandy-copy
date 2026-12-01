@@ -14,10 +14,18 @@ use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use vk_backend::DeviceCapabilities;
-use vk_shader_compiler::compile_bytes;
+use vk_rdna_decode::{
+    DecodeOptions, Mcpu, ProgramHeader, ShaderStage as DecodeStage, WaveSize as DecodeWaveSize,
+    decode_reachable, parse_programs, strip_native_rdna2_prologue, unpatch_int_mrt_exports,
+};
+use vk_shader_compiler::{
+    CompiledShader, StageLinkMap, compile_bytes, compile_program_with_header_and_link_map,
+    compile_program_with_link_map,
+};
 use vk_spv_emit::verify_spirv_words;
 use vk_spv_ir::{
-    PushConstantTier, SpecKeyDigest, SpecializationKey, StageSubgroupGuarantee, TargetCaps,
+    PushConstantTier, ShaderStage, SpecKeyDigest, SpecializationKey, StageSubgroupGuarantee,
+    TargetCaps, WaveSize,
 };
 
 use crate::cache::encode_hex;
@@ -208,6 +216,12 @@ impl ShaderProvider for OfflineSpirvProvider {
                     actual: format!("stage={:?}", manifest.stage),
                 });
             }
+            if manifest.stage_link_hash != req.spec_key.stage_link_hash {
+                return Err(PipelineError::ManifestIncompatible {
+                    expected: format!("stage_link_hash={:#018x}", req.spec_key.stage_link_hash),
+                    actual: format!("stage_link_hash={:#018x}", manifest.stage_link_hash),
+                });
+            }
             verify_spirv_words(&spirv)
                 .map_err(|e| PipelineError::ShaderVerify(e.to_string()))?;
             let spirv_blake3 = hash_spirv_words(&spirv);
@@ -232,6 +246,12 @@ impl ShaderProvider for OfflineSpirvProvider {
             return Err(PipelineError::ManifestIncompatible {
                 expected: format!("stage={expected_stage:?}"),
                 actual: format!("stage={:?}", manifest.stage),
+            });
+        }
+        if manifest.stage_link_hash != req.spec_key.stage_link_hash {
+            return Err(PipelineError::ManifestIncompatible {
+                expected: format!("stage_link_hash={:#018x}", req.spec_key.stage_link_hash),
+                actual: format!("stage_link_hash={:#018x}", manifest.stage_link_hash),
             });
         }
 
@@ -389,11 +409,37 @@ impl OnlineRustSpirvProvider {
     pub fn resolve_with_header(
         &self,
         req: &ShaderRequest,
-        header: Option<&vk_rdna_decode::ProgramHeader<'_>>,
+        header: Option<&ProgramHeader<'_>>,
     ) -> Result<ShaderArtifact, PipelineError> {
+        self.resolve_with_header_and_link_map(req, header, None)
+    }
+
+    /// Compiles and verifies `req` with an optional pre-parsed [`ProgramHeader`] and an optional
+    /// cross-stage [`StageLinkMap`] (used to match producer `VS`/`MS`/`GS` `EXP PARAM` locations
+    /// to consumer `PS` `V_INTRP` `attr` locations).
+    ///
+    /// Both `header` and `link_map` are deterministically folded into the in-memory cache key so
+    /// two graphics PSOs sharing identical shader bytecode with distinct stage interfaces never
+    /// alias in the shader cache.
+    pub fn resolve_with_header_and_link_map(
+        &self,
+        req: &ShaderRequest,
+        header: Option<&ProgramHeader<'_>>,
+        link_map: Option<&StageLinkMap>,
+    ) -> Result<ShaderArtifact, PipelineError> {
+        let mut effective_key = req.spec_key.clone();
+        if let Some(lm) = link_map {
+            effective_key.stage_link_hash = stage_link_map_hash(lm);
+        }
+        let fallback_req = || ShaderRequest {
+            shader_id: req.shader_id.clone(),
+            raw_rdna_bytes: None,
+            spec_key: effective_key.clone(),
+        };
+
         let Some(raw_bytes) = req.raw_rdna_bytes.as_deref() else {
             return self.try_fallback(
-                req,
+                &fallback_req(),
                 PipelineError::ShaderNotFound(format!(
                     "no raw RDNA2 bytes supplied for online compilation of `{}`",
                     req.shader_id
@@ -402,45 +448,53 @@ impl OnlineRustSpirvProvider {
         };
 
         let src_digest = *blake3::hash(raw_bytes).as_bytes();
-        let cache_digest = if let Some(hdr) = header {
+        let cache_digest = if header.is_some() || link_map.is_some() {
             let mut h = blake3::Hasher::new();
             h.update(&src_digest);
-            h.update(&[
-                hdr.stage as u8,
-                hdr.wave_size.lanes(),
-                hdr.user_sgprs,
-                u8::from(hdr.inline_vb_table_abi),
-                u8::from(hdr.spi_ps_input_addr.is_some()),
-            ]);
-            if let Some(spi_addr) = hdr.spi_ps_input_addr {
-                h.update(&spi_addr.to_le_bytes());
+            if let Some(hdr) = header {
+                h.update(&[
+                    1u8,
+                    hdr.stage as u8,
+                    hdr.wave_size.lanes(),
+                    hdr.user_sgprs,
+                    u8::from(hdr.inline_vb_table_abi),
+                    u8::from(hdr.spi_ps_input_addr.is_some()),
+                ]);
+                if let Some(spi_addr) = hdr.spi_ps_input_addr {
+                    h.update(&spi_addr.to_le_bytes());
+                }
+                h.update(&hdr.lds_bytes.to_le_bytes());
+                for t in hdr.num_threads {
+                    h.update(&t.to_le_bytes());
+                }
+                for el in &hdr.isg1 {
+                    h.update(&el.register.to_le_bytes());
+                    let ct_tag: u8 = match el.component_type {
+                        vk_rdna_decode::ComponentType::Uint => 1,
+                        vk_rdna_decode::ComponentType::Sint => 2,
+                        vk_rdna_decode::ComponentType::Float => 3,
+                        vk_rdna_decode::ComponentType::Unknown(_) => 0,
+                    };
+                    h.update(&[ct_tag, el.mask]);
+                }
+            } else {
+                h.update(&[0u8]);
             }
-            h.update(&hdr.lds_bytes.to_le_bytes());
-            for t in hdr.num_threads {
-                h.update(&t.to_le_bytes());
-            }
-            for el in &hdr.isg1 {
-                h.update(&el.register.to_le_bytes());
-                let ct_tag: u8 = match el.component_type {
-                    vk_rdna_decode::ComponentType::Uint => 1,
-                    vk_rdna_decode::ComponentType::Sint => 2,
-                    vk_rdna_decode::ComponentType::Float => 3,
-                    vk_rdna_decode::ComponentType::Unknown(_) => 0,
-                };
-                h.update(&[ct_tag, el.mask]);
+            if let Some(lm) = link_map {
+                hash_stage_link_map_into(&mut h, lm);
             }
             *h.finalize().as_bytes()
         } else {
             src_digest
         };
-        let spec_digest = req.spec_key.digest();
+        let spec_digest = effective_key.digest();
         if let Some(hit) = self.cache.read().get(&(cache_digest, spec_digest)).cloned() {
             return Ok(hit);
         }
 
         if !self.digest_table.read().is_allowed(&src_digest) {
             return self.try_fallback(
-                req,
+                &fallback_req(),
                 PipelineError::ShaderCompile(format!(
                     "shader `{}` digest not present in ValidatedDigestTable",
                     req.shader_id
@@ -448,50 +502,53 @@ impl OnlineRustSpirvProvider {
             );
         }
 
-        let compiled =
-            match compile_bytes(raw_bytes, &self.target_caps, header, Some(&req.spec_key)) {
-                Ok(c) => c,
-                Err(err) => {
-                    return self.try_fallback(req, PipelineError::ShaderCompile(err.to_string()));
-                }
-            };
+        let compile_res = if let Some(lm) = link_map {
+            compile_bytes_with_link_map(raw_bytes, &self.target_caps, header, &effective_key, lm)
+        } else {
+            compile_bytes(raw_bytes, &self.target_caps, header, Some(&effective_key))
+                .map_err(|e| PipelineError::ShaderCompile(e.to_string()))
+        };
+        let compiled = match compile_res {
+            Ok(c) => c,
+            Err(err) => return self.try_fallback(&fallback_req(), err),
+        };
 
         if let Err(err) = verify_spirv_words(&compiled.spirv) {
-            return self.try_fallback(req, PipelineError::ShaderVerify(err.to_string()));
+            return self.try_fallback(&fallback_req(), PipelineError::ShaderVerify(err.to_string()));
         }
         if let Some(extra) = &self.extra_verifier
             && let Err(msg) = extra(&compiled.spirv)
         {
-            return self.try_fallback(req, PipelineError::ShaderVerify(msg));
+            return self.try_fallback(&fallback_req(), PipelineError::ShaderVerify(msg));
         }
 
         let (exports_depth_or_stencil, uses_post_depth_coverage, early_fragment_tests) =
             scan_fragment_exec_modes(&compiled.spirv);
-        let pc_tail_ubo = req.spec_key.pc_tier == PushConstantTier::TailUbo128;
+        let pc_tail_ubo = effective_key.pc_tier == PushConstantTier::TailUbo128;
         let manifest = ShaderArtifactManifest {
             manifest_version: CURRENT_MANIFEST_VERSION,
             src_sha256: encode_hex(&src_digest),
             fssm_sha256: None,
             translator_rev: "vk-shader-compiler-rust".to_owned(),
-            shader_abi_version: req.spec_key.compiler_abi_version,
+            shader_abi_version: effective_key.compiler_abi_version,
             stage: ShaderStageKind::from(compiled.manifest.stage),
             root_window: None,
-            push_constant_bytes: req.spec_key.pc_tier.push_constant_bytes(),
+            push_constant_bytes: effective_key.pc_tier.push_constant_bytes(),
             pc_tail_ubo,
-            mesh_compute: req.spec_key.mesh_compute,
-            bary_fallback: req.spec_key.bary_fallback,
-            wave_mode: WaveMode::from_spec_key(&req.spec_key),
+            mesh_compute: effective_key.mesh_compute,
+            bary_fallback: effective_key.bary_fallback,
+            wave_mode: WaveMode::from_spec_key(&effective_key),
             int64_addresses: !compiled.manifest.addr64_lowered,
             writes_buffer: compiled.manifest.writes_buffer,
-            integer_dot_fallback: req.spec_key.integer_dot_fallback,
-            f16_interp_fallback: req.spec_key.f16_interp_fallback,
-            texel_offset_fallback: req.spec_key.texel_offset_fallback,
-            address_guard: req.spec_key.address_guard,
-            descriptor_hash: format!("{:?}", req.spec_key.descriptor_hash),
-            descriptor_table: format!("{:?}", req.spec_key.descriptor_table),
+            integer_dot_fallback: effective_key.integer_dot_fallback,
+            f16_interp_fallback: effective_key.f16_interp_fallback,
+            texel_offset_fallback: effective_key.texel_offset_fallback,
+            address_guard: effective_key.address_guard,
+            descriptor_hash: format!("{:?}", effective_key.descriptor_hash),
+            descriptor_table: format!("{:?}", effective_key.descriptor_table),
             required_set0_bindings: Vec::new(),
             required_features: Vec::new(),
-            stage_link_hash: req.spec_key.stage_link_hash,
+            stage_link_hash: effective_key.stage_link_hash,
             exports_depth_or_stencil,
             uses_post_depth_coverage,
             early_fragment_tests,
@@ -602,4 +659,199 @@ pub fn hash_spirv_words(words: &[u32]) -> [u8; 32] {
         h.update(&w.to_le_bytes());
     }
     *h.finalize().as_bytes()
+}
+
+/// Returns `true` when `link_map` remaps any producer `param` or fragment `attr` away from
+/// identity or carries non-default interpolation/packing metadata (`flat`, `per_primitive`,
+/// `fp16`, `pack2`, `f16_half_locs`, or `bary_fallback_loc`).
+pub fn stage_link_map_is_non_trivial(link_map: &StageLinkMap) -> bool {
+    if link_map.bary_fallback_loc.is_some() || !link_map.f16_half_locs.is_empty() {
+        return true;
+    }
+    let ps_non_trivial = link_map.ps_attr_to_loc.iter().any(|(&attr, e)| {
+        e.location != u32::from(attr) || e.flat || e.per_primitive || e.fp16 || e.pack2
+    });
+    if ps_non_trivial {
+        return true;
+    }
+    link_map.producer_param_to_loc.iter().any(|(&param, e)| {
+        e.location != u32::from(param) || e.flat || e.per_primitive || e.fp16 || e.pack2
+    })
+}
+
+/// Deterministically hashes every entry of `link_map` into `h`.
+pub fn hash_stage_link_map_into(h: &mut blake3::Hasher, link_map: &StageLinkMap) {
+    h.update(b"vk-pipelines::StageLinkMap::v1\0");
+    match link_map.bary_fallback_loc {
+        Some(loc) => {
+            h.update(&[1u8]);
+            h.update(&loc.to_le_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+
+    let mut ps_entries: Vec<(u8, u32, u8)> = link_map
+        .ps_attr_to_loc
+        .iter()
+        .map(|(&attr, e)| {
+            let flags = u8::from(e.flat)
+                | (u8::from(e.per_primitive) << 1)
+                | (u8::from(e.fp16) << 2)
+                | (u8::from(e.pack2) << 3);
+            (attr, e.location, flags)
+        })
+        .collect();
+    ps_entries.sort_unstable();
+    h.update(&(ps_entries.len() as u32).to_le_bytes());
+    for (attr, loc, flags) in ps_entries {
+        h.update(&[attr, flags]);
+        h.update(&loc.to_le_bytes());
+    }
+
+    let mut prod_entries: Vec<(u8, u32, u8)> = link_map
+        .producer_param_to_loc
+        .iter()
+        .map(|(&param, e)| {
+            let flags = u8::from(e.flat)
+                | (u8::from(e.per_primitive) << 1)
+                | (u8::from(e.fp16) << 2)
+                | (u8::from(e.pack2) << 3);
+            (param, e.location, flags)
+        })
+        .collect();
+    prod_entries.sort_unstable();
+    h.update(&(prod_entries.len() as u32).to_le_bytes());
+    for (param, loc, flags) in prod_entries {
+        h.update(&[param, flags]);
+        h.update(&loc.to_le_bytes());
+    }
+
+    let mut f16_entries: Vec<(u8, u8, u32)> = link_map
+        .f16_half_locs
+        .iter()
+        .map(|(&(attr, half), &loc)| (attr, half, loc))
+        .collect();
+    f16_entries.sort_unstable();
+    h.update(&(f16_entries.len() as u32).to_le_bytes());
+    for (attr, half, loc) in f16_entries {
+        h.update(&[attr, half]);
+        h.update(&loc.to_le_bytes());
+    }
+}
+
+/// Computes a deterministic non-zero 64-bit hash for a non-trivial [`StageLinkMap`] (or `0` for
+/// an identity/empty map) suitable for [`SpecializationKey::stage_link_hash`].
+pub fn stage_link_map_hash(link_map: &StageLinkMap) -> u64 {
+    if !stage_link_map_is_non_trivial(link_map) {
+        return 0;
+    }
+    let mut h = blake3::Hasher::new();
+    hash_stage_link_map_into(&mut h, link_map);
+    let bytes = h.finalize();
+    let v = u64::from_le_bytes([
+        bytes.as_bytes()[0],
+        bytes.as_bytes()[1],
+        bytes.as_bytes()[2],
+        bytes.as_bytes()[3],
+        bytes.as_bytes()[4],
+        bytes.as_bytes()[5],
+        bytes.as_bytes()[6],
+        bytes.as_bytes()[7],
+    ]);
+    if v == 0 { 1 } else { v }
+}
+
+/// Decodes and compiles raw RDNA2 or DXBC/FSSM/FSPX container bytes with an explicit cross-stage
+/// [`StageLinkMap`], mirroring `vk_shader_compiler::compile_bytes` container & raw-code paths.
+fn compile_bytes_with_link_map(
+    bytes: &[u8],
+    caps: &TargetCaps,
+    header: Option<&ProgramHeader<'_>>,
+    key: &SpecializationKey,
+    link_map: &StageLinkMap,
+) -> Result<CompiledShader, PipelineError> {
+    caps.validate()
+        .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+    key.validate(caps)
+        .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+
+    let is_container =
+        bytes.len() >= 4 && matches!(&bytes[0..4], b"DXBC" | b"FSSM" | b"FSPX");
+    if is_container && header.is_none() {
+        let progs = parse_programs(bytes)
+            .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+        let target_stage = match key.stage {
+            ShaderStage::Vertex => DecodeStage::Vs,
+            ShaderStage::Fragment => DecodeStage::Ps,
+            ShaderStage::Compute => DecodeStage::Cs,
+            ShaderStage::Geometry => DecodeStage::Gs,
+            ShaderStage::Mesh => DecodeStage::Ms,
+        };
+        let hdr = progs
+            .iter()
+            .find(|h| h.stage == target_stage)
+            .or_else(|| progs.first())
+            .ok_or_else(|| PipelineError::ShaderCompile("empty shader container".into()))?;
+        if !matches!(
+            hdr.stage,
+            DecodeStage::Vs
+                | DecodeStage::Ps
+                | DecodeStage::Cs
+                | DecodeStage::Gs
+                | DecodeStage::Ms
+        ) {
+            return Err(PipelineError::ShaderCompile(format!(
+                "unsupported hardware shader stage {:?}",
+                hdr.stage
+            )));
+        }
+        let code_body = strip_native_rdna2_prologue(hdr.code());
+        let mut decoded = decode_reachable(
+            code_body,
+            DecodeOptions {
+                wave_size: hdr.wave_size,
+                mcpu: Mcpu::Gfx1013,
+                allow_partial_vopc_dpp: false,
+            },
+        )
+        .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+        if hdr.stage == DecodeStage::Ps && !hdr.osg1.is_empty() {
+            unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)
+                .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+        }
+        return compile_program_with_header_and_link_map(&decoded, hdr, key, link_map.clone())
+            .map_err(|e| PipelineError::ShaderCompile(e.to_string()));
+    }
+
+    let decode_wave = if let Some(hdr) = header {
+        hdr.wave_size
+    } else {
+        match key.program_wave {
+            WaveSize::Wave32 => DecodeWaveSize::Wave32,
+            WaveSize::Wave64 => DecodeWaveSize::Wave64,
+        }
+    };
+    let code_body = strip_native_rdna2_prologue(bytes);
+    let mut decoded = decode_reachable(
+        code_body,
+        DecodeOptions {
+            wave_size: decode_wave,
+            mcpu: Mcpu::Gfx1013,
+            allow_partial_vopc_dpp: false,
+        },
+    )
+    .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+    if let Some(hdr) = header {
+        if key.stage == ShaderStage::Fragment && !hdr.osg1.is_empty() {
+            unpatch_int_mrt_exports(&mut decoded, &hdr.osg1)
+                .map_err(|e| PipelineError::ShaderCompile(e.to_string()))?;
+        }
+        compile_program_with_header_and_link_map(&decoded, hdr, key, link_map.clone())
+            .map_err(|e| PipelineError::ShaderCompile(e.to_string()))
+    } else {
+        compile_program_with_link_map(&decoded, key, link_map.clone())
+            .map_err(|e| PipelineError::ShaderCompile(e.to_string()))
+    }
 }

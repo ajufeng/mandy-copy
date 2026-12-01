@@ -99,7 +99,7 @@ pub use sync::{
 pub use topology::{
     ExpandedQuadIndices, ExpandedRectVertices, PSO_TOPOLOGY_TYPE_RECT_LIST, QuadIndexExpander,
     RectListComputeExpander, TOPOLOGY_QUAD_LIST, TOPOLOGY_RECT_LIST,
-    synthesize_rect_list_geometry_spirv,
+    synthesize_rect_list_geometry_spirv, synthesize_rect_list_geometry_spirv_with_bary,
 };
 pub use xdxr::{
     XDXR_AS_ALIGNMENT, XDXR_BOX16_BYTES, XDXR_BOX32_BYTES, XDXR_HEADER_BYTES,

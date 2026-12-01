@@ -65,10 +65,17 @@ fn spirv_val_all_embedded_shaders_and_rect_list_gs() {
         validate_spirv_with_tool(name, words);
     }
 
-    // Validate dynamically synthesized RECTLIST Geometry Shader against Vulkan 1.3 SPIR-V 1.5.
+    // Validate dynamically synthesized RECTLIST Geometry Shader against Vulkan 1.3 SPIR-V 1.5
+    // (both standard and non-barycentric `bary_fallback_loc = Some(29)` variants).
     let rect_gs = synthesize_rect_list_geometry_spirv(TEST_FS_TRI_VS_SPIRV)
         .expect("synthesize RECTLIST GS");
     validate_spirv_with_tool("rect_list_synthesized.geom", &rect_gs);
+    let rect_gs_bary = vk_replay::synthesize_rect_list_geometry_spirv_with_bary(
+        TEST_FS_TRI_VS_SPIRV,
+        Some(29),
+    )
+    .expect("synthesize RECTLIST GS with bary_fallback_loc");
+    validate_spirv_with_tool("rect_list_synthesized_bary.geom", &rect_gs_bary);
 }
 
 #[test]

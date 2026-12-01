@@ -374,6 +374,16 @@ impl RectListComputeExpander {
 /// (i.e. `v2 + v3 - v1` when the corner is at `v1`), and emits 2 triangles (`MaxVertices = 6`)
 /// preserving winding and flat provoking vertex `v1`.
 pub fn synthesize_rect_list_geometry_spirv(vertex_words: &[u32]) -> Result<Vec<u32>, ReplayError> {
+    synthesize_rect_list_geometry_spirv_with_bary(vertex_words, None)
+}
+
+/// Variant of [`synthesize_rect_list_geometry_spirv`] that additionally emits per-triangle
+/// barycentric coordinates `(1,0,0), (0,1,0), (0,0,1)` as a `vec3<f32>` output at
+/// `bary_fallback_loc` when the target device lacks `VK_KHR_fragment_shader_barycentric`.
+pub fn synthesize_rect_list_geometry_spirv_with_bary(
+    vertex_words: &[u32],
+    bary_fallback_loc: Option<u32>,
+) -> Result<Vec<u32>, ReplayError> {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
     const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
     const OP_MEMORY_MODEL: u32 = 14;
@@ -389,6 +399,7 @@ pub fn synthesize_rect_list_geometry_spirv(vertex_words: &[u32]) -> Result<Vec<u
     const OP_TYPE_POINTER: u32 = 32;
     const OP_TYPE_FUNCTION: u32 = 33;
     const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
     const OP_FUNCTION: u32 = 54;
     const OP_FUNCTION_END: u32 = 56;
     const OP_VARIABLE: u32 = 59;
@@ -567,6 +578,13 @@ pub fn synthesize_rect_list_geometry_spirv(vertex_words: &[u32]) -> Result<Vec<u
     }
     params.sort_unstable();
     params.dedup();
+    if let Some(bary_loc) = bary_fallback_loc
+        && params.contains(&bary_loc)
+    {
+        return Err(ReplayError::Shader(format!(
+            "RECTLIST GS bary_fallback_loc {bary_loc} collides with VS output Location"
+        )));
+    }
 
     let mut next_id = 1u32;
     let mut fresh = || {
@@ -628,13 +646,35 @@ pub fn synthesize_rect_list_geometry_spirv(vertex_words: &[u32]) -> Result<Vec<u
         emit(&mut annotations, OP_DECORATE, &[vars[idx + 1].1, DECO_LOCATION, loc]);
     }
 
-    let mut io_vars = Vec::with_capacity(vars.len() * 2);
+    let mut io_vars = Vec::with_capacity(vars.len() * 2 + usize::from(bary_fallback_loc.is_some()));
     for &(vin, vout) in &vars {
         emit(&mut globals, OP_VARIABLE, &[t_pin_arr, vin, STORAGE_INPUT]);
         emit(&mut globals, OP_VARIABLE, &[t_pout_v4, vout, STORAGE_OUTPUT]);
         io_vars.push(vin);
         io_vars.push(vout);
     }
+
+    let bary_out = bary_fallback_loc.map(|bary_loc| {
+        let t_v3 = fresh();
+        let t_pout_v3 = fresh();
+        let cf0 = fresh();
+        let cf1 = fresh();
+        let b0 = fresh();
+        let b1 = fresh();
+        let b2 = fresh();
+        let vout_bary = fresh();
+        emit(&mut globals, OP_TYPE_VECTOR, &[t_v3, t_float, 3]);
+        emit(&mut globals, OP_TYPE_POINTER, &[t_pout_v3, STORAGE_OUTPUT, t_v3]);
+        emit(&mut globals, OP_CONSTANT, &[t_float, cf0, 0.0f32.to_bits()]);
+        emit(&mut globals, OP_CONSTANT, &[t_float, cf1, 1.0f32.to_bits()]);
+        emit(&mut globals, OP_CONSTANT_COMPOSITE, &[t_v3, b0, cf1, cf0, cf0]);
+        emit(&mut globals, OP_CONSTANT_COMPOSITE, &[t_v3, b1, cf0, cf1, cf0]);
+        emit(&mut globals, OP_CONSTANT_COMPOSITE, &[t_v3, b2, cf0, cf0, cf1]);
+        emit(&mut annotations, OP_DECORATE, &[vout_bary, DECO_LOCATION, bary_loc]);
+        emit(&mut globals, OP_VARIABLE, &[t_pout_v3, vout_bary, STORAGE_OUTPUT]);
+        io_vars.push(vout_bary);
+        (vout_bary, [b0, b1, b2])
+    });
 
     let main_fn = fresh();
     let entry_lbl = fresh();
@@ -721,6 +761,9 @@ pub fn synthesize_rect_list_geometry_spirv(vertex_words: &[u32]) -> Result<Vec<u
         for k in 0..3 {
             for (vi, &(_, vout)) in vars.iter().enumerate() {
                 emit(&mut body, OP_STORE, &[vout, emitted[vi][tri * 3 + k]]);
+            }
+            if let Some((vout_bary, bary_consts)) = bary_out {
+                emit(&mut body, OP_STORE, &[vout_bary, bary_consts[k]]);
             }
             emit(&mut body, OP_EMIT_VERTEX, &[]);
         }

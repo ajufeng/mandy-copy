@@ -1890,3 +1890,441 @@ fn compiler_pool_promotes_queued_prewarm_reserves_foreground_worker_and_yields_o
     }
     pool4.shutdown();
 }
+
+#[test]
+fn decode_blob_b_maps_xbox_rect_list_topology_19() {
+    use vk_pipelines::{PrimitiveTopologyKind, decode_blob_b_to_vk};
+    use vk_rdna_decode::BlobBState;
+
+    // Xbox D3D12X `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` = 19.
+    let blob_b = BlobBState {
+        topology_type: 19,
+        ..BlobBState::default()
+    };
+    let (_formats, topo, _samples, _vi) = decode_blob_b_to_vk(&blob_b);
+    assert_eq!(
+        topo,
+        PrimitiveTopologyKind::RectList,
+        "Blob B topology_type == 19 must decode to PrimitiveTopologyKind::RectList"
+    );
+}
+
+#[test]
+fn stage_link_map_triviality_and_hash_discriminate_remaps_and_flags() {
+    use vk_pipelines::provider::{stage_link_map_hash, stage_link_map_is_non_trivial};
+    use vk_shader_compiler::{StageLinkEntry, StageLinkMap};
+
+    let smooth = |location: u32| StageLinkEntry {
+        location,
+        flat: false,
+        per_primitive: false,
+        fp16: false,
+        pack2: false,
+    };
+
+    let empty = StageLinkMap::default();
+    assert!(!stage_link_map_is_non_trivial(&empty));
+    assert_eq!(stage_link_map_hash(&empty), 0);
+
+    let mut identity = StageLinkMap::default();
+    identity.ps_attr_to_loc.insert(0, smooth(0));
+    identity.producer_param_to_loc.insert(0, smooth(0));
+    assert!(
+        !stage_link_map_is_non_trivial(&identity),
+        "identity smooth mapping must stay trivial so warm stage_link_hash == 0 caches are preserved"
+    );
+    assert_eq!(stage_link_map_hash(&identity), 0);
+
+    let mut remapped_a = StageLinkMap::default();
+    remapped_a.ps_attr_to_loc.insert(0, smooth(1));
+    assert!(stage_link_map_is_non_trivial(&remapped_a));
+    let h_a = stage_link_map_hash(&remapped_a);
+    assert_ne!(h_a, 0);
+
+    let mut remapped_b = StageLinkMap::default();
+    remapped_b.ps_attr_to_loc.insert(0, smooth(2));
+    let h_b = stage_link_map_hash(&remapped_b);
+    assert_ne!(h_b, 0);
+    assert_ne!(h_a, h_b, "distinct location remaps must produce distinct hashes");
+
+    let mut flat_id = StageLinkMap::default();
+    let mut flat_entry = smooth(0);
+    flat_entry.flat = true;
+    flat_id.ps_attr_to_loc.insert(0, flat_entry);
+    assert!(
+        stage_link_map_is_non_trivial(&flat_id),
+        "flat flag on identity location must be treated as non-trivial"
+    );
+    assert_ne!(stage_link_map_hash(&flat_id), 0);
+    assert_ne!(stage_link_map_hash(&flat_id), h_a);
+
+    let with_bary = StageLinkMap {
+        bary_fallback_loc: Some(3),
+        ..StageLinkMap::default()
+    };
+    assert!(stage_link_map_is_non_trivial(&with_bary));
+    assert_ne!(stage_link_map_hash(&with_bary), 0);
+
+    let mut with_f16 = StageLinkMap::default();
+    with_f16.f16_half_locs.insert((0, 1), 4);
+    assert!(stage_link_map_is_non_trivial(&with_f16));
+    assert_ne!(stage_link_map_hash(&with_f16), 0);
+}
+
+#[test]
+fn online_rust_provider_isolates_cache_and_remaps_locations_across_stage_link_maps() {
+    use vk_pipelines::provider::stage_link_map_hash;
+    use vk_shader_compiler::{StageLinkEntry, StageLinkMap};
+
+    /// Collects every `OpDecorate <id> Location <loc>` literal whose `<id>` is an `Input` global.
+    fn collect_input_locations(words: &[u32]) -> Vec<u32> {
+        let mut input_vars = std::collections::HashSet::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xFFFF) as u16;
+            // OpVariable (59): [res_ty, res_id, storage_class]
+            if opc == op::VARIABLE && wc >= 4 && words[i + 3] == StorageClass::Input as u32 {
+                input_vars.insert(words[i + 2]);
+            }
+            i += wc;
+        }
+        let mut locs = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xFFFF) as u16;
+            // OpDecorate (71): [target_id, decoration (30 = Location), literal]
+            if opc == op::DECORATE
+                && wc >= 4
+                && words[i + 2] == 30
+                && input_vars.contains(&words[i + 1])
+            {
+                locs.push(words[i + 3]);
+            }
+            i += wc;
+        }
+        locs.sort_unstable();
+        locs.dedup();
+        locs
+    }
+
+    // Minimal clean-room RDNA2 fragment shader interpolating `attr0.x` into `mrt0`:
+    //   v_interp_p1_f32 v2, v0, attr0.x
+    //   v_interp_p2_f32 v2, v1, attr0.x
+    //   exp mrt0 v2, v2, v2, v2 done vm
+    //   s_endpgm
+    let ps_words: [u32; 5] = [
+        (0x32u32 << 26) | (2 << 18),                 // v_interp_p1_f32 v2, v0, attr0.x
+        (0x32u32 << 26) | (2 << 18) | (1 << 16) | 1, // v_interp_p2_f32 v2, v1, attr0.x
+        0xF800_180F,                                 // exp mrt0 en=0xF done vm
+        (2 << 24) | (2 << 16) | (2 << 8) | 2,        // v2, v2, v2, v2
+        0xBF81_0000,                                 // s_endpgm
+    ];
+    let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let caps = TargetCaps::default();
+    let provider = OnlineRustSpirvProvider::new(caps, ValidatedDigestTable::allow_all(), None)
+        .expect("create online provider");
+
+    let base_key = caps.default_specialization_key(ShaderStage::Fragment, WaveSize::Wave32);
+    let req = ShaderRequest {
+        shader_id: "synthetic-ps-link-cache-test".to_owned(),
+        raw_rdna_bytes: Some(ps_bytes),
+        spec_key: base_key,
+    };
+
+    // 1. Identity compile (no link map) -> reads Location 0, stage_link_hash == 0.
+    let art_loc0 = provider
+        .resolve_with_header_and_link_map(&req, None, None)
+        .expect("compile identity PS");
+    assert_eq!(art_loc0.manifest.stage_link_hash, 0);
+    assert_eq!(
+        collect_input_locations(&art_loc0.spirv),
+        vec![0],
+        "identity PS must bind attr0 to Location 0"
+    );
+
+    // 2. Remapped compile (attr0 -> Location 1) with caller leaving req.spec_key.stage_link_hash == 0:
+    //    provider MUST derive stage_link_hash, bypass the Location-0 cache entry, and emit Location 1.
+    let mut link_loc1 = StageLinkMap::default();
+    link_loc1.ps_attr_to_loc.insert(
+        0,
+        StageLinkEntry {
+            location: 1,
+            flat: false,
+            per_primitive: false,
+            fp16: false,
+            pack2: false,
+        },
+    );
+    let expected_hash = stage_link_map_hash(&link_loc1);
+    assert_ne!(expected_hash, 0);
+
+    let art_loc1 = provider
+        .resolve_with_header_and_link_map(&req, None, Some(&link_loc1))
+        .expect("compile remapped PS");
+    assert_eq!(art_loc1.manifest.stage_link_hash, expected_hash);
+    assert_ne!(
+        art_loc1.spec_digest, art_loc0.spec_digest,
+        "remapped stage link must produce a distinct spec_digest"
+    );
+    assert_ne!(
+        art_loc1.spirv_blake3, art_loc0.spirv_blake3,
+        "remapped stage link must produce distinct SPIR-V"
+    );
+    assert_eq!(
+        collect_input_locations(&art_loc1.spirv),
+        vec![1],
+        "remapped PS must bind attr0 to Location 1 (not Location 0)"
+    );
+
+    // 3. Re-querying identity compile still hits Location 0 cleanly (zero reverse cache aliasing).
+    let art_loc0_again = provider
+        .resolve_with_header_and_link_map(&req, None, None)
+        .expect("re-resolve identity PS");
+    assert_eq!(art_loc0_again.spirv_blake3, art_loc0.spirv_blake3);
+    assert_eq!(collect_input_locations(&art_loc0_again.spirv), vec![0]);
+
+    // 4. Reusing a request carrying a stale non-zero `spec_key.stage_link_hash` with a DIFFERENT
+    //    `StageLinkMap` (attr0 -> Location 2) or a trivial `StageLinkMap::default()` MUST overwrite
+    //    `stage_link_hash` from the passed `link_map` rather than tagging the artifact with stale metadata.
+    let mut stale_req = req.clone();
+    stale_req.spec_key.stage_link_hash = expected_hash;
+    let mut link_loc2 = StageLinkMap::default();
+    link_loc2.ps_attr_to_loc.insert(
+        0,
+        StageLinkEntry {
+            location: 2,
+            flat: false,
+            per_primitive: false,
+            fp16: false,
+            pack2: false,
+        },
+    );
+    let expected_hash_loc2 = stage_link_map_hash(&link_loc2);
+    assert_ne!(expected_hash_loc2, expected_hash);
+
+    let art_loc2 = provider
+        .resolve_with_header_and_link_map(&stale_req, None, Some(&link_loc2))
+        .expect("compile remapped PS with stale request hash");
+    assert_eq!(art_loc2.manifest.stage_link_hash, expected_hash_loc2);
+    assert_ne!(art_loc2.spec_digest, art_loc1.spec_digest);
+    assert_eq!(
+        collect_input_locations(&art_loc2.spirv),
+        vec![2],
+        "stale request hash must not alias Location 1 cache or corrupt Location 2 emit"
+    );
+
+    let trivial_map = StageLinkMap::default();
+    let art_trivial = provider
+        .resolve_with_header_and_link_map(&stale_req, None, Some(&trivial_map))
+        .expect("compile trivial link_map with stale request hash");
+    assert_eq!(
+        art_trivial.manifest.stage_link_hash, 0,
+        "trivial StageLinkMap must reset stale non-zero stage_link_hash back to 0"
+    );
+    assert_eq!(collect_input_locations(&art_trivial.spirv), vec![0]);
+}
+
+#[test]
+fn offline_spirv_provider_enforces_stage_link_hash_on_memory_disk_and_fallback() {
+    use vk_pipelines::provider::stage_link_map_hash;
+    use vk_shader_compiler::{StageLinkEntry, StageLinkMap};
+
+    let dir = unique_temp_dir("offline_stage_link_hash");
+    let frag_spv = make_fragment_spv(false, false);
+    let frag_bytes: Vec<u8> = frag_spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    fs::write(dir.join("ps_unlinked.spv"), &frag_bytes).expect("write ps_unlinked.spv");
+    fs::write(dir.join("ps_linked.spv"), &frag_bytes).expect("write ps_linked.spv");
+
+    let mut link_loc1 = StageLinkMap::default();
+    link_loc1.ps_attr_to_loc.insert(
+        0,
+        StageLinkEntry {
+            location: 1,
+            flat: false,
+            per_primitive: false,
+            fp16: false,
+            pack2: false,
+        },
+    );
+    let linked_hash = stage_link_map_hash(&link_loc1);
+    assert_ne!(linked_hash, 0);
+
+    let base_manifest = ShaderArtifactManifest {
+        manifest_version: CURRENT_MANIFEST_VERSION,
+        src_sha256: "00".repeat(32),
+        fssm_sha256: None,
+        translator_rev: "vk-shader-compiler-rust".to_owned(),
+        shader_abi_version: COMPILER_ABI_VERSION,
+        stage: ShaderStageKind::Fragment,
+        root_window: None,
+        push_constant_bytes: 152,
+        pc_tail_ubo: false,
+        mesh_compute: false,
+        bary_fallback: false,
+        wave_mode: WaveMode::NativeWave32,
+        int64_addresses: false,
+        writes_buffer: false,
+        integer_dot_fallback: false,
+        f16_interp_fallback: false,
+        texel_offset_fallback: false,
+        address_guard: false,
+        descriptor_hash: "Fnv1a".to_owned(),
+        descriptor_table: "Tagged".to_owned(),
+        required_set0_bindings: Vec::new(),
+        required_features: Vec::new(),
+        stage_link_hash: 0,
+        exports_depth_or_stencil: false,
+        uses_post_depth_coverage: false,
+        early_fragment_tests: false,
+        literal_samplers: Vec::new(),
+        spirv_path: Some("ps_unlinked.spv".to_owned()),
+    };
+    let linked_manifest = ShaderArtifactManifest {
+        stage_link_hash: linked_hash,
+        spirv_path: Some("ps_linked.spv".to_owned()),
+        ..base_manifest.clone()
+    };
+
+    let mut entries = rustc_hash::FxHashMap::default();
+    entries.insert("disk_unlinked".to_owned(), base_manifest.clone());
+    entries.insert("disk_linked".to_owned(), linked_manifest.clone());
+    let index = OfflineShaderIndex {
+        manifest_version: CURRENT_MANIFEST_VERSION,
+        entries,
+    };
+    fs::write(
+        dir.join("index.json"),
+        serde_json::to_string_pretty(&index).expect("serialize index"),
+    )
+    .expect("write index.json");
+
+    let compat = ManifestCompatibility {
+        expected_abi_version: COMPILER_ABI_VERSION,
+        expected_pc_tail_ubo: false,
+        max_push_constant_bytes: 160,
+        allow_int64_addresses: false,
+        require_mesh_compute: false,
+        require_bary_fallback: false,
+        pinned_translator_rev: None,
+    };
+    let offline = Arc::new(OfflineSpirvProvider::from_dir(&dir, compat).expect("load offline dir"));
+    offline.register_memory("mem_unlinked", base_manifest.clone(), frag_spv.clone());
+    offline.register_memory("mem_linked", linked_manifest, frag_spv);
+
+    let caps = TargetCaps::default();
+    let key_unlinked = caps.default_specialization_key(ShaderStage::Fragment, WaveSize::Wave32);
+    let mut key_linked = key_unlinked.clone();
+    key_linked.stage_link_hash = linked_hash;
+    let mut key_other_linked = key_unlinked.clone();
+    key_other_linked.stage_link_hash = linked_hash ^ 0x5A5A;
+
+    // 1. Both in-memory and disk-index offline entries with stage_link_hash == 0 accept 0
+    //    and MUST reject non-zero stage_link_hash requests.
+    for id in ["mem_unlinked", "disk_unlinked"] {
+        assert!(
+            offline
+                .resolve(&ShaderRequest {
+                    shader_id: id.into(),
+                    raw_rdna_bytes: None,
+                    spec_key: key_unlinked.clone(),
+                })
+                .is_ok(),
+            "{id}: exact stage_link_hash == 0 must succeed"
+        );
+        let err = offline
+            .resolve(&ShaderRequest {
+                shader_id: id.into(),
+                raw_rdna_bytes: None,
+                spec_key: key_linked.clone(),
+            })
+            .expect_err("unlinked offline entry must be rejected for linked request");
+        assert!(
+            matches!(err, PipelineError::ManifestIncompatible { .. }),
+            "{id}: expected ManifestIncompatible, got {err:?}"
+        );
+    }
+
+    // 2. Linked offline entries accept exact match and reject both 0 and mismatched non-zero hashes.
+    for id in ["mem_linked", "disk_linked"] {
+        assert!(
+            offline
+                .resolve(&ShaderRequest {
+                    shader_id: id.into(),
+                    raw_rdna_bytes: None,
+                    spec_key: key_linked.clone(),
+                })
+                .is_ok(),
+            "{id}: exact non-zero stage_link_hash must succeed"
+        );
+        for wrong_key in [&key_unlinked, &key_other_linked] {
+            let err = offline
+                .resolve(&ShaderRequest {
+                    shader_id: id.into(),
+                    raw_rdna_bytes: None,
+                    spec_key: wrong_key.clone(),
+                })
+                .expect_err("mismatched stage_link_hash must be rejected");
+            assert!(matches!(err, PipelineError::ManifestIncompatible { .. }));
+        }
+    }
+
+    // 3. `OnlineRustSpirvProvider::resolve_with_header_and_link_map` fallback MUST pass
+    //    `effective_key` (with derived `stage_link_hash`) to offline fallback so an unlinked
+    //    `stage_link_hash == 0` offline entry is never silently returned for a linked request.
+    let ps_words: [u32; 5] = [
+        (0x32u32 << 26) | (2 << 18),
+        (0x32u32 << 26) | (2 << 18) | (1 << 16) | 1,
+        0xF800_180F,
+        (2 << 24) | (2 << 16) | (2 << 8) | 2,
+        0xBF81_0000,
+    ];
+    let ps_bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let online_strict = OnlineRustSpirvProvider::new(
+        caps,
+        ValidatedDigestTable::require_validated(std::iter::empty()),
+        Some(Arc::clone(&offline)),
+    )
+    .expect("create strict online provider");
+    let req_zero_hash = ShaderRequest {
+        shader_id: "mem_unlinked".into(),
+        raw_rdna_bytes: Some(ps_bytes),
+        spec_key: key_unlinked.clone(),
+    };
+    let fb_err = online_strict
+        .resolve_with_header_and_link_map(&req_zero_hash, None, Some(&link_loc1))
+        .expect_err("fallback must reject unlinked offline shader when link_map is non-trivial");
+    assert!(
+        matches!(fb_err, PipelineError::ManifestIncompatible { .. }),
+        "fallback must reject unlinked offline shader with ManifestIncompatible, got {fb_err:?}"
+    );
+
+    // 4. Early `raw_rdna_bytes: None` fallback path must ALSO enforce derived `stage_link_hash`.
+    let req_no_bytes = ShaderRequest {
+        shader_id: "mem_unlinked".into(),
+        raw_rdna_bytes: None,
+        spec_key: key_unlinked.clone(),
+    };
+    let fb_none_err = online_strict
+        .resolve_with_header_and_link_map(&req_no_bytes, None, Some(&link_loc1))
+        .expect_err("raw_rdna_bytes: None fallback must reject unlinked offline shader");
+    assert!(
+        matches!(fb_none_err, PipelineError::ManifestIncompatible { .. }),
+        "raw_rdna_bytes: None fallback must return ManifestIncompatible, got {fb_none_err:?}"
+    );
+    let req_no_bytes_linked = ShaderRequest {
+        shader_id: "mem_linked".into(),
+        raw_rdna_bytes: None,
+        spec_key: key_unlinked,
+    };
+    assert!(
+        online_strict
+            .resolve_with_header_and_link_map(&req_no_bytes_linked, None, Some(&link_loc1))
+            .is_ok(),
+        "raw_rdna_bytes: None fallback must accept offline shader matching derived stage_link_hash"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

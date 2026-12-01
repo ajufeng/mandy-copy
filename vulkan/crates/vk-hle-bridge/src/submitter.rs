@@ -64,6 +64,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) owned_buffers: RwLock<FxHashMap<ResourceId, OwnedBdaBuffer>>,
     pub(crate) owned_textures: Arc<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
     pub(crate) owned_pipelines: RwLock<FxHashMap<PipelineId, Arc<CompiledPipeline>>>,
+    pub(crate) rect_list_gs_pipelines: RwLock<FxHashSet<PipelineId>>,
     pub(crate) texture_va_to_id: RwLock<FxHashMap<u64, ResourceId>>,
     pub(crate) placed_textures: RwLock<FxHashMap<u64, PlacedTextureRecord>>,
     pub(crate) placed_tex_lock: Mutex<()>,
@@ -150,6 +151,7 @@ impl LiveVulkanSubmitter {
             owned_buffers: RwLock::new(FxHashMap::default()),
             owned_textures,
             owned_pipelines: RwLock::new(FxHashMap::default()),
+            rect_list_gs_pipelines: RwLock::new(FxHashSet::default()),
             texture_va_to_id: RwLock::new(FxHashMap::default()),
             placed_textures: RwLock::new(FxHashMap::default()),
             placed_tex_lock: Mutex::new(()),
@@ -456,6 +458,13 @@ impl LiveVulkanSubmitter {
         )
     }
 
+    /// Records that `id` was compiled with a synthesized `RECTLIST` Geometry Shader baked into its
+    /// primary `VkPipeline` so [`ReplayRecorder`] routes `RECTLIST` draws straight to the GS
+    /// instead of falling back to the compute vertex-buffer expander.
+    pub(crate) fn mark_rect_list_gs_pipeline(&self, id: PipelineId) {
+        self.rect_list_gs_pipelines.write().insert(id);
+    }
+
     /// Registers a compiled pipeline with an explicit per-PSO guest `code_base` virtual address
     /// for PC-relative `s_getpc_b64` constant loads.
     pub fn register_compiled_pipeline_with_code_base(
@@ -467,8 +476,19 @@ impl LiveVulkanSubmitter {
         inline_vb_table: bool,
         code_base: u64,
     ) -> ReplayPipelineEntry {
-        let mut entry =
-            ReplayPipelineEntry::from_compiled(&pso, None, None, false, is_mesh, &self.layout);
+        let rect_list_gs = self
+            .rect_list_gs_pipelines
+            .read()
+            .contains(&id)
+            .then_some(pso.as_ref());
+        let mut entry = ReplayPipelineEntry::from_compiled(
+            &pso,
+            None,
+            rect_list_gs,
+            false,
+            is_mesh,
+            &self.layout,
+        );
         entry.dynamic_vertex_stride = dynamic_vertex_stride || pso.uses_dynamic_vertex_stride();
         entry.inline_vb_table = inline_vb_table;
         entry.code_base = code_base;
@@ -531,6 +551,17 @@ impl LiveVulkanSubmitter {
             let mut resources = self.resources.write();
             self.submit_gate
                 .install_and_mark_ready(&resolved_psos, &mut resources, &self.layout);
+            let rect_ids = self.rect_list_gs_pipelines.read();
+            if !rect_ids.is_empty() {
+                for item in &resolved_psos {
+                    if rect_ids.contains(&item.id)
+                        && let Some(mut entry) = resources.pipeline(item.id)
+                    {
+                        entry.rect_list_gs = Some(entry.base);
+                        resources.insert_pipeline(item.id, entry);
+                    }
+                }
+            }
         }
 
         // 1.4 Collect writable ranges & ensure mixed-page baselines BEFORE snapshot capture so
@@ -788,6 +819,7 @@ impl LiveVulkanSubmitter {
         self.owned_textures.write().clear();
         self.owned_buffers.write().clear();
         self.owned_pipelines.write().clear();
+        self.rect_list_gs_pipelines.write().clear();
         self.texture_va_to_id.write().clear();
         self.placed_textures.write().clear();
         self.cpu_tex_sync.clear();
