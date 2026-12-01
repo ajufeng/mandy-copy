@@ -1319,11 +1319,12 @@ impl Module {
         let n = self.insts.len();
         let mut born: Vec<(usize, usize)> = vec![(usize::MAX, 0); n];
         for (rank, &b) in tree.order.iter().enumerate() {
-            for &p in &self.blocks[b].phis {
-                born[p as usize] = (rank, 0);
+            let phis = self.blocks[b].phis.len();
+            for (k, &p) in self.blocks[b].phis.iter().enumerate() {
+                born[p as usize] = (rank, k);
             }
             for (k, &i) in self.blocks[b].body.iter().enumerate() {
-                born[i as usize] = (rank, k + 1);
+                born[i as usize] = (rank, phis + k);
             }
         }
         // What one root is, as terms in order; None: leave it.
@@ -2018,6 +2019,52 @@ mod tests {
         m.terminate(b, Term::Ret);
         assert!(m.chains(), "`c2 & a` then `& c1` is not `(a & c1) & c2`");
         assert!(!m.chains(), "and the rewrite is in order");
+        m.write();
+    }
+
+    /// Three `i1` phis defined in the same block must have a total birth order so
+    /// a chain over them settles in a single pass instead of reversing and
+    /// rewriting again on the next round.
+    #[test]
+    fn a_chain_of_three_phis_in_the_same_block_settles_in_one_pass() {
+        let Kit {
+            mut m,
+            b: entry,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let i1 = m.int(1);
+        let left = m.new_block();
+        let right = m.new_block();
+        let join = m.new_block();
+        let v = m.call(entry, reads, vec![zero, zero]);
+        let br = m.cmp(entry, pred::NE, v, zero);
+        m.terminate(entry, Term::CondBr(br, left, right));
+        let cond = |m: &mut Module, blk, k: u32| {
+            let arg = m.i32(k);
+            let x = m.call(blk, reads, vec![arg, zero]);
+            m.cmp(blk, pred::NE, x, zero)
+        };
+        let (l0, l1, l2) = (cond(&mut m, left, 1), cond(&mut m, left, 2), cond(&mut m, left, 3));
+        m.terminate(left, Term::Br(join));
+        let (r0, r1, r2) = (cond(&mut m, right, 4), cond(&mut m, right, 5), cond(&mut m, right, 6));
+        m.terminate(right, Term::Br(join));
+        let p0 = m.phi(join, i1);
+        let p1 = m.phi(join, i1);
+        let p2 = m.phi(join, i1);
+        m.set_phi(p0, vec![(l0, left), (r0, right)]);
+        m.set_phi(p1, vec![(l1, left), (r1, right)]);
+        m.set_phi(p2, vec![(l2, left), (r2, right)]);
+        // Out of phi order: `(p2 & p0) & p1`.
+        let low = m.bin(join, Bin::And, p2, p0);
+        let chain = m.bin(join, Bin::And, low, p1);
+        let value = m.select(join, chain, one, zero);
+        m.call(join, writes, vec![value, zero]);
+        m.terminate(join, Term::Ret);
+        assert!(m.chains(), "out-of-order phi chain is rewritten once");
+        assert!(!m.chains(), "rebuilt same-block phi chain is canonical and settles");
         m.write();
     }
 
