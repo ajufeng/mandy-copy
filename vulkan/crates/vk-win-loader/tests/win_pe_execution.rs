@@ -675,4 +675,451 @@ mod win_live_tests {
         let _ = std::fs::remove_dir_all(&cache_dir);
         let _ = std::fs::remove_dir_all(&vfs_dir);
     }
+
+    #[test]
+    fn win_single_window_ntuser_hook_creates_zero_native_os_windows_and_blocks_getprocaddress_bypass()
+    {
+        use std::ffi::c_void;
+        use vk_linux_hle::win32_ntuser_mf::{Win32Rect, ntuser_window_title};
+        use vk_win_loader::{HybridResolution, ImportProvenance};
+
+        let host = HleHostState::new();
+        host.set_display_extent(1280, 720);
+        let _hle_guard = host.activate();
+        let _proc_guard = host.activate_process_wide();
+
+        let resolver = WindowsHybridResolver::new();
+        let HybridResolution::Found {
+            address: create_addr,
+            provenance: ImportProvenance::KernelHook,
+        } = resolver.resolve_named("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA")
+        else {
+            panic!("CreateWindowExA must resolve to KernelHook");
+        };
+        let HybridResolution::Found {
+            address: show_addr,
+            provenance: ImportProvenance::KernelHook,
+        } = resolver.resolve_named("user32.dll", "ShowWindow")
+        else {
+            panic!("ShowWindow must resolve to KernelHook");
+        };
+        let HybridResolution::Found {
+            address: rect_addr,
+            provenance: ImportProvenance::KernelHook,
+        } = resolver.resolve_named("user32.dll", "GetClientRect")
+        else {
+            panic!("GetClientRect must resolve to KernelHook");
+        };
+        let HybridResolution::Found {
+            address: destroy_addr,
+            provenance: ImportProvenance::KernelHook,
+        } = resolver.resolve_named("user32.dll", "DestroyWindow")
+        else {
+            panic!("DestroyWindow must resolve to KernelHook");
+        };
+
+        // Also verify dynamic `GetProcAddress(GetModuleHandleW("user32.dll"), "CreateWindowExA")`
+        // through our hooked `kernel32!GetProcAddress` returns the same single-window hook!
+        let HybridResolution::Found {
+            address: gpa_addr, ..
+        } = resolver.resolve_named("kernel32.dll", "GetProcAddress")
+        else {
+            panic!("GetProcAddress must resolve");
+        };
+        let HybridResolution::Found {
+            address: llw_addr, ..
+        } = resolver.resolve_named("kernel32.dll", "LoadLibraryW")
+        else {
+            panic!("LoadLibraryW must resolve");
+        };
+        type LoadLibWFn = unsafe extern "win64" fn(*const u16) -> *mut c_void;
+        type GetProcAddrFn = unsafe extern "win64" fn(*mut c_void, *const i8) -> *mut c_void;
+        // SAFETY: Valid `extern "win64"` hook addresses from `WindowsHybridResolver`.
+        let (llw, gpa): (LoadLibWFn, GetProcAddrFn) = unsafe {
+            (
+                std::mem::transmute::<usize, LoadLibWFn>(llw_addr),
+                std::mem::transmute::<usize, GetProcAddrFn>(gpa_addr),
+            )
+        };
+        let user32_w: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        // SAFETY: Calling hooked `LoadLibraryW` + `GetProcAddress` with valid NUL-terminated strings.
+        let user32_hmod = unsafe { llw(user32_w.as_ptr()) };
+        assert!(!user32_hmod.is_null());
+        // SAFETY: Valid `user32.dll` HMODULE and ASCII symbol name.
+        let dyn_create = unsafe { gpa(user32_hmod, c"CreateWindowExA".as_ptr()) } as usize;
+        assert_eq!(
+            dyn_create, create_addr,
+            "dynamic GetProcAddress(user32, CreateWindowExA) must not bypass single-window hook"
+        );
+
+        type CreateWinAFn = unsafe extern "win64" fn(
+            u32,
+            *const u8,
+            *const u8,
+            u32,
+            i32,
+            i32,
+            i32,
+            i32,
+            usize,
+            usize,
+            usize,
+            *mut c_void,
+        ) -> usize;
+        type ShowWinFn = extern "win64" fn(usize, i32) -> i32;
+        type GetClientRectFn = unsafe extern "win64" fn(usize, *mut Win32Rect) -> i32;
+        type DestroyWinFn = extern "win64" fn(usize) -> i32;
+        // SAFETY: Exact Win64 signatures for resolved NTUser hook functions.
+        let (create_win, show_win, get_rect, destroy_win): (
+            CreateWinAFn,
+            ShowWinFn,
+            GetClientRectFn,
+            DestroyWinFn,
+        ) = unsafe {
+            (
+                std::mem::transmute::<usize, CreateWinAFn>(create_addr),
+                std::mem::transmute::<usize, ShowWinFn>(show_addr),
+                std::mem::transmute::<usize, GetClientRectFn>(rect_addr),
+                std::mem::transmute::<usize, DestroyWinFn>(destroy_addr),
+            )
+        };
+
+        // SAFETY: Valid NUL-terminated class and title strings.
+        let hwnd = unsafe {
+            create_win(
+                0,
+                c"GuestCls".as_ptr().cast::<u8>(),
+                c"GuestWindow".as_ptr().cast::<u8>(),
+                0,
+                0,
+                0,
+                3840,
+                2160,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        assert_eq!(show_win(hwnd, 5), 0);
+        assert_eq!(ntuser_window_title(hwnd).as_deref(), Some("GuestWindow"));
+
+        // Verify native `user32!IsWindow` does NOT see a real native Win32 HWND (single window!).
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindow(hwnd: *mut c_void) -> i32;
+        }
+        // SAFETY: Querying native `user32!IsWindow` with our synthetic handle token is safe.
+        let native_is_win = unsafe { IsWindow(hwnd as *mut c_void) };
+        assert_eq!(
+            native_is_win,
+            0,
+            "synthetic guest HWND must never open a second native OS window"
+        );
+
+        let mut rect = Win32Rect::default();
+        // SAFETY: Valid stack `Win32Rect`.
+        assert_eq!(unsafe { get_rect(hwnd, &mut rect) }, 1);
+        assert_eq!(
+            rect,
+            Win32Rect {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            }
+        );
+        assert_eq!(destroy_win(hwnd), 1);
+    }
+
+    #[test]
+    fn win_readfile_into_cold_armed_xmem_page_pins_and_succeeds_without_fault() {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use vk_win_loader::{HybridResolution, ImportProvenance};
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+        };
+
+        let host = HleHostState::new();
+        let _hle_guard = host.activate();
+        let _proc_guard = host.activate_process_wide();
+
+        let space = Arc::new(
+            AddressSpace::try_new(
+                AddressSpaceConfig {
+                    max_frames: 64,
+                    ..AddressSpaceConfig::default()
+                },
+                Arc::new(HostPageProtectOps::new()),
+            )
+            .expect("AddressSpace::try_new"),
+        );
+        space.set_initial_guard_enabled(true);
+        host.attach_address_space(Arc::clone(&space));
+
+        // Allocate and map one 64 KiB XMem page (initially armed `PAGE_READONLY` + `IS_GUARDED`!).
+        // SAFETY: Calling portable XMem shims with valid arguments under active HLE host.
+        let va = unsafe {
+            vk_linux_hle::xmem::XMemVirtualAllocXbox(
+                std::ptr::null_mut(),
+                64 * 1024,
+                vk_linux_hle::MEM_RESERVE | vk_linux_hle::MEM_GRAPHICS,
+                0,
+                vk_linux_hle::PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(va, 0);
+        let mut page_count: usize = 1;
+        let mut page_id: u64 = 0;
+        // SAFETY: Valid stack out-pointers.
+        let alloc_ok = unsafe {
+            vk_linux_hle::xmem::XMemAllocatePhysicalPagesXbox(0, &mut page_count, &mut page_id)
+        };
+        assert_ne!(alloc_ok, 0);
+        // SAFETY: Valid reserved VA and physical page ID.
+        let mapped = unsafe {
+            vk_linux_hle::xmem::XMemMapPhysicalPagesXbox(va as *mut c_void, 1, &page_id)
+        };
+        assert!(!mapped.is_null());
+        assert!(
+            space.is_va_guarded(va),
+            "fresh XMem page must be armed PAGE_READONLY before ReadFile"
+        );
+
+        let tmp_dir = unique_cache_dir("readfile_pin");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let file_path = tmp_dir.join("payload.bin");
+        let payload = b"LEONIDA_KERNEL_WRITE_PIN_TEST_PAYLOAD_2026!";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let wide: Vec<u16> = file_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Valid NUL-terminated UTF-16 path to temp file owned by this test.
+        let h_file = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_file, INVALID_HANDLE_VALUE);
+
+        let resolver = WindowsHybridResolver::new();
+        let HybridResolution::Found {
+            address: rf_addr,
+            provenance: ImportProvenance::KernelHook,
+        } = resolver.resolve_named("kernel32.dll", "ReadFile")
+        else {
+            panic!("kernel32!ReadFile must resolve to KernelHook");
+        };
+        type ReadFileFn =
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+        // SAFETY: Resolved `hybrid_read_file` matches Win64 `ReadFile` signature.
+        let read_file: ReadFileFn = unsafe { std::mem::transmute::<usize, ReadFileFn>(rf_addr) };
+
+        let mut bytes_read = 0u32;
+        // NOTE: Intentionally NO `WinVehGuard` installed — `hybrid_read_file` MUST pin and
+        // unprotect the `PAGE_READONLY` XMem page via `AddressSpace::begin_kernel_write` BEFORE
+        // calling OS `ReadFile`, otherwise OS `ReadFile` fails with `ERROR_NOACCESS`!
+        // SAFETY: `h_file` is open and `va` points to a mapped 64 KiB XMem page.
+        let ok = unsafe {
+            read_file(
+                h_file,
+                va as *mut c_void,
+                payload.len() as u32,
+                &mut bytes_read,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: Always close the test file handle.
+        unsafe {
+            let _ = CloseHandle(h_file);
+        }
+        assert_ne!(ok, 0, "hooked ReadFile into cold-armed PAGE_READONLY XMem page must succeed");
+        assert_eq!(bytes_read as usize, payload.len());
+        assert!(
+            !space.is_va_guarded(va),
+            "pinned ReadFile must disarm PAGE_READONLY guard on written XMem page"
+        );
+        // SAFETY: `va` is mapped and now readable/writable.
+        let observed = unsafe { std::slice::from_raw_parts(va as *const u8, payload.len()) };
+        assert_eq!(observed, payload);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn win_vfs_overlay_denies_readonly_g_and_verbatim_traversal_and_isolates_t_drive() {
+        use std::ffi::c_void;
+        use vk_win_loader::{HybridResolution, ImportProvenance, ScopedWinGuestContext};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, GENERIC_WRITE, GetLastError,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "leonida-vk-win-vfs-overlay-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vfs_root = base.join("pkg");
+        let overlay = base.join("overlay");
+        let outside = base.join("outside.txt");
+        std::fs::create_dir_all(&vfs_root).unwrap();
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(vfs_root.join("pkg.txt"), b"readonly-package-bytes").unwrap();
+        std::fs::write(&outside, b"outside-secret").unwrap();
+
+        let _ctx_guard = ScopedWinGuestContext::install_with_overlay(
+            0,
+            None,
+            Default::default(),
+            Some(vfs_root.clone()),
+            Some(overlay.clone()),
+        );
+        let resolver = WindowsHybridResolver::new().with_vfs_hooks(true);
+
+        let resolve_hook = |sym: &str| -> usize {
+            match resolver.resolve_named("kernelbase.dll", sym) {
+                HybridResolution::Found {
+                    address,
+                    provenance: ImportProvenance::KernelHook,
+                } => address,
+                other => panic!("kernelbase!{sym} must resolve to KernelHook, got {other:?}"),
+            }
+        };
+
+        type DeleteFileWFn = unsafe extern "win64" fn(*const u16) -> i32;
+        type CreateDirWFn = unsafe extern "win64" fn(*const u16, *const c_void) -> i32;
+        type CreateFileWFn = unsafe extern "win64" fn(
+            *const u16,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+            *mut c_void,
+        ) -> *mut c_void;
+        type GetFileAttrsWFn = unsafe extern "win64" fn(*const u16) -> u32;
+
+        // SAFETY: Resolved `hybrid_delete_file_w` matches Win64 `DeleteFileW` signature.
+        let delete_w: DeleteFileWFn =
+            unsafe { std::mem::transmute::<usize, DeleteFileWFn>(resolve_hook("DeleteFileW")) };
+        // SAFETY: Resolved `hybrid_create_directory_w` matches Win64 `CreateDirectoryW` signature.
+        let mkdir_w: CreateDirWFn =
+            unsafe { std::mem::transmute::<usize, CreateDirWFn>(resolve_hook("CreateDirectoryW")) };
+        // SAFETY: Resolved `hybrid_create_file_w` matches Win64 `CreateFileW` signature.
+        let create_w: CreateFileWFn =
+            unsafe { std::mem::transmute::<usize, CreateFileWFn>(resolve_hook("CreateFileW")) };
+        // SAFETY: Resolved `hybrid_get_file_attributes_w` matches Win64 `GetFileAttributesW`.
+        let attrs_w: GetFileAttrsWFn = unsafe {
+            std::mem::transmute::<usize, GetFileAttrsWFn>(resolve_hook("GetFileAttributesW"))
+        };
+
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+        // 1. Mutating `G:\pkg.txt` via DeleteFileW or CreateFileW(GENERIC_WRITE) must be denied.
+        let g_pkg = to_wide(r"G:\pkg.txt");
+        // SAFETY: NUL-terminated UTF-16 path.
+        assert_eq!(unsafe { delete_w(g_pkg.as_ptr()) }, 0);
+        // SAFETY: `GetLastError` reads thread-local Win32 error set by the hook.
+        assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+        assert!(vfs_root.join("pkg.txt").exists(), "read-only G: file must remain untouched");
+
+        // SAFETY: NUL-terminated UTF-16 path.
+        let h_denied = unsafe {
+            create_w(
+                g_pkg.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(h_denied, -1isize as *mut c_void);
+        // SAFETY: `GetLastError` reads thread-local Win32 error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+
+        // 1b. `MAXIMUM_ALLOWED` (`0x0200_0000`) on `G:\pkg.txt` must ALSO be denied so a guest
+        // cannot obtain write/delete access on read-only package files via `OPEN_EXISTING`.
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        const OPEN_EXISTING_DISP: u32 = 3;
+        // SAFETY: NUL-terminated UTF-16 path.
+        let h_max_denied = unsafe {
+            create_w(
+                g_pkg.as_ptr(),
+                MAXIMUM_ALLOWED,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING_DISP,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(h_max_denied, -1isize as *mut c_void);
+        // SAFETY: `GetLastError` reads thread-local Win32 error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+
+        // 2. Verbatim traversal `\\?\G:\..\outside.txt`, embedded drive prefix `T:\Z:\outside.txt`,
+        // and NTFS ADS `T:\file.txt:stream` must ALL be rejected and NEVER escape the jail.
+        for bad in [
+            r"\\?\G:\..\outside.txt",
+            r"T:\Z:\outside.txt",
+            r"G:\C:\secret.txt",
+            r"T:\file.txt:stream",
+        ] {
+            let wide_bad = to_wide(bad);
+            // SAFETY: NUL-terminated UTF-16 path.
+            assert_eq!(unsafe { delete_w(wide_bad.as_ptr()) }, 0, "{bad} must fail");
+            // SAFETY: `GetLastError` reads thread-local Win32 error.
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED, "{bad} must set ERROR_ACCESS_DENIED");
+        }
+        assert!(outside.exists(), "traversal/prefix escape must not delete files outside vfs_root");
+
+        // 3. `T:\sub\scratch.bin` creates, queries, and deletes cleanly inside `overlay/drive_t`.
+        let t_sub = to_wide(r"T:\sub");
+        let t_file = to_wide(r"T:\sub\scratch.bin");
+        // SAFETY: NUL-terminated UTF-16 paths.
+        assert_ne!(unsafe { mkdir_w(t_sub.as_ptr(), std::ptr::null()) }, 0);
+        // SAFETY: NUL-terminated UTF-16 path.
+        let h_t = unsafe {
+            create_w(
+                t_file.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(h_t, -1isize as *mut c_void);
+        // SAFETY: Closing handle opened by `CreateFileW` above.
+        unsafe {
+            let _ = CloseHandle(h_t);
+        }
+        assert!(overlay.join("drive_t").join("sub").join("scratch.bin").exists());
+        assert!(!vfs_root.join("sub").exists(), "T: writes must never touch vfs_root");
+        // SAFETY: NUL-terminated UTF-16 path.
+        assert_ne!(unsafe { attrs_w(t_file.as_ptr()) }, u32::MAX);
+        // SAFETY: NUL-terminated UTF-16 path.
+        assert_ne!(unsafe { delete_w(t_file.as_ptr()) }, 0);
+        assert!(!overlay.join("drive_t").join("sub").join("scratch.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

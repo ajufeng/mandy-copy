@@ -19,8 +19,9 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use vk_linux_hle::{
-    is_offline_net_dll, is_xbox_only_dll, normalize_dll_name, resolve_offline_net_export,
-    resolve_offline_net_ordinal, resolve_xbox_only_export, resolve_xbox_only_ordinal,
+    is_ntuser_dll, is_offline_net_dll, is_xbox_only_dll, normalize_dll_name, resolve_ntuser_export,
+    resolve_offline_net_export, resolve_offline_net_ordinal, resolve_xbox_only_export,
+    resolve_xbox_only_ordinal,
 };
 use vk_linux_loader::{ImportResolver, ImportSymbol, UnresolvedImportPolicy, unresolved_import_stub_thunk};
 
@@ -65,6 +66,7 @@ struct GuestRuntimeContext {
     main_module_path: Option<PathBuf>,
     sidecars: FxHashMap<String, usize>,
     vfs_root: Option<PathBuf>,
+    vfs_overlay_root: Option<PathBuf>,
     #[cfg(windows)]
     synthetic_dlls: Vec<String>,
 }
@@ -74,6 +76,7 @@ static GUEST_CONTEXT: RwLock<GuestRuntimeContext> = RwLock::new(GuestRuntimeCont
     main_module_path: None,
     sidecars: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
     vfs_root: None,
+    vfs_overlay_root: None,
     #[cfg(windows)]
     synthetic_dlls: Vec::new(),
 });
@@ -86,33 +89,55 @@ const SYNTHETIC_HMODULE_STRIDE: usize = 0x1_0000;
 const MAX_SYNTHETIC_HMODULES: usize = 64;
 
 /// RAII guard registering the active guest main module handle, logical executable path, loaded
-/// sidecars, and optional VFS root for the thin Windows `kernelbase` hooks, restoring previous
-/// state on drop.
+/// sidecars, and optional VFS root + writable overlay root for the thin Windows `kernelbase`
+/// hooks, restoring previous state on drop.
 pub struct ScopedWinGuestContext {
     prev_main: usize,
     prev_main_path: Option<PathBuf>,
     prev_sidecars: FxHashMap<String, usize>,
     prev_vfs: Option<PathBuf>,
+    prev_overlay: Option<PathBuf>,
 }
 
 impl ScopedWinGuestContext {
-    /// Installs guest module & VFS metadata until the returned guard is dropped.
+    /// Installs guest module & VFS metadata (without a writable overlay) until dropped.
     pub fn install(
         main_module_handle: usize,
         main_module_path: Option<PathBuf>,
         sidecars: FxHashMap<String, usize>,
         vfs_root: Option<PathBuf>,
     ) -> Self {
+        Self::install_with_overlay(
+            main_module_handle,
+            main_module_path,
+            sidecars,
+            vfs_root,
+            None,
+        )
+    }
+
+    /// Installs guest module, read-only `--vfs-root`, and scoped writable overlay root until
+    /// dropped. Mutating guest file operations (`T:`, `S:`, or writable relative paths) are
+    /// jailed inside `vfs_overlay_root` and never mutate `vfs_root`.
+    pub fn install_with_overlay(
+        main_module_handle: usize,
+        main_module_path: Option<PathBuf>,
+        sidecars: FxHashMap<String, usize>,
+        vfs_root: Option<PathBuf>,
+        vfs_overlay_root: Option<PathBuf>,
+    ) -> Self {
         let mut ctx = GUEST_CONTEXT.write();
         let prev_main = std::mem::replace(&mut ctx.main_module_handle, main_module_handle);
         let prev_main_path = std::mem::replace(&mut ctx.main_module_path, main_module_path);
         let prev_sidecars = std::mem::replace(&mut ctx.sidecars, sidecars);
         let prev_vfs = std::mem::replace(&mut ctx.vfs_root, vfs_root);
+        let prev_overlay = std::mem::replace(&mut ctx.vfs_overlay_root, vfs_overlay_root);
         Self {
             prev_main,
             prev_main_path,
             prev_sidecars,
             prev_vfs,
+            prev_overlay,
         }
     }
 }
@@ -124,59 +149,181 @@ impl Drop for ScopedWinGuestContext {
         ctx.main_module_path = self.prev_main_path.take();
         ctx.sidecars = std::mem::take(&mut self.prev_sidecars);
         ctx.vfs_root = self.prev_vfs.take();
+        ctx.vfs_overlay_root = self.prev_overlay.take();
     }
 }
 
-/// Result of translating a guest path against `--vfs-root`.
+/// Access intent for a guest VFS path resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsAccessMode {
+    /// Read-only open, attribute query, directory enumeration, or disk-space query.
+    ReadOnly,
+    /// Mutating operation (`CreateFile*` with write/create/truncate/delete, `CreateDirectoryW`,
+    /// `DeleteFileW`, `RemoveDirectoryW`, `SetFileAttributesW`, `MoveFileExW`).
+    Mutate,
+}
+
+/// Result of translating a guest path against `--vfs-root` and its optional writable overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VfsPathResolution {
-    /// Guest console (`G:`/`D:`/`T:`) or relative path mapped safely inside `vfs_root`.
+    /// Guest console (`G:`/`D:`/`T:`/`S:`) or relative path mapped safely inside the package root
+    /// or writable overlay.
     Mapped(PathBuf),
     /// Legitimate host path (`C:\...`, `Z:\...`, `\\.\...`) that should pass through to Win32.
     PassThrough,
-    /// Path attempted `..` traversal and MUST be rejected with `ERROR_ACCESS_DENIED` (never
-    /// passed through to native Win32).
+    /// Path attempted `..` traversal, verbatim/UNC escape, or mutation of read-only `G:` / root
+    /// directory and MUST be rejected with `ERROR_ACCESS_DENIED` (never passed to native Win32).
     RejectedTraversal,
 }
 
-/// Translates a guest Xbox console path (`G:\...`, `G:...`, `D:\...`, `T:\...`, or relative path)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleDriveKind {
+    /// `G:` — strictly read-only Xbox package drive.
+    ReadOnlyPackage,
+    /// `T:` — writable console scratch/temp drive jailed in `overlay/drive_t`.
+    WritableTemp,
+    /// `S:` — writable console save/storage drive jailed in `overlay/drive_s`.
+    WritableSave,
+    /// `D:` or relative path — read checks overlay first then `vfs_root`; writes go to overlay.
+    PackageOrOverlay,
+}
+
+/// Translates a read-only guest Xbox console path (`G:\...`, `G:...`, `D:\...`, or relative path)
 /// into a real host path inside `vfs_root`, distinguishing legitimate host passthrough from
-/// rejected `..` path traversal.
+/// rejected traversal or verbatim-prefix escapes.
 pub fn translate_guest_vfs_path(vfs_root: &Path, raw: &str) -> VfsPathResolution {
+    translate_guest_vfs_path_with_overlay(vfs_root, None, raw, VfsAccessMode::ReadOnly)
+}
+
+/// Translates a guest Xbox console path against read-only `vfs_root` and optional scoped writable
+/// `overlay_root`, enforcing:
+/// - `\\?\` / `\??\` verbatim local-drive prefix stripping before drive & `..` validation (and
+///   denial of non-drive verbatim/UNC namespaces such as `\\?\UNC\...`);
+/// - read-only enforcement on `G:` (all `Mutate` operations rejected with `ERROR_ACCESS_DENIED`);
+/// - root-directory protection (mutating `G:\`, `T:\`, `S:\`, `D:\`, or `.` directly is denied);
+/// - writable isolation of `T:` (`overlay/drive_t`), `S:` (`overlay/drive_s`), and writable `D:` /
+///   relative paths inside `overlay_root` so `--vfs-root` is never modified.
+pub fn translate_guest_vfs_path_with_overlay(
+    vfs_root: &Path,
+    overlay_root: Option<&Path>,
+    raw: &str,
+    mode: VfsAccessMode,
+) -> VfsPathResolution {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with(r"\\") {
+    if trimmed.is_empty() {
         return VfsPathResolution::PassThrough;
     }
-    let rel_part = if let Some(rest) = strip_console_drive(trimmed) {
-        rest
-    } else if has_any_windows_drive(trimmed) || trimmed.starts_with('/') {
-        // Explicit host path (e.g., `C:\Windows\...` or `Z:\...`): leave native.
+
+    // Strip Win32/NT verbatim prefixes (`\\?\` / `\??\`) ONLY when followed by a local drive
+    // (`X:\` or `X:/`), matching `vk_linux_hle::vfs::strip_verbatim_local_prefix`.
+    let effective = if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+    {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+        {
+            rest
+        } else {
+            return VfsPathResolution::RejectedTraversal;
+        }
+    } else if let Some(dev_rest) = trimmed.strip_prefix(r"\\.\") {
+        // Legitimate Win32 device namespace (`\\.\NUL`, `\\.\PIPE\foo`); reject `..` components.
+        if dev_rest.split(['\\', '/']).any(|c| c == "..") {
+            return VfsPathResolution::RejectedTraversal;
+        }
         return VfsPathResolution::PassThrough;
+    } else if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        // Block UNC / network share escapes.
+        return VfsPathResolution::RejectedTraversal;
     } else {
         trimmed
     };
 
-    let mut out = vfs_root.to_path_buf();
+    let (drive_kind, rel_part) = if let Some((kind, rest)) = classify_console_drive(effective) {
+        (kind, rest)
+    } else if has_any_windows_drive(effective) || effective.starts_with(['/', '\\']) {
+        // Explicit host drive path (e.g., `C:\Windows\...` or `Z:\...`): leave native.
+        return VfsPathResolution::PassThrough;
+    } else {
+        (ConsoleDriveKind::PackageOrOverlay, effective)
+    };
+
+    let mut rel_buf = PathBuf::new();
+    let mut depth: usize = 0;
     for comp in rel_part.split(['\\', '/']) {
         if comp.is_empty() || comp == "." {
             continue;
         }
-        if comp == ".." {
+        // Reject parent traversal (`..`), embedded Windows drive prefixes (`T:\Z:\...` which would
+        // replace `base` in `PathBuf::join`), and NTFS alternate data streams (`file.txt:stream`).
+        if comp == ".." || comp.contains(':') {
             return VfsPathResolution::RejectedTraversal;
         }
-        out.push(comp);
+        rel_buf.push(comp);
+        depth += 1;
     }
-    VfsPathResolution::Mapped(out)
+
+    // Never allow mutating the drive/VFS root directory itself (e.g., `DeleteFileW("G:\\")`).
+    if mode == VfsAccessMode::Mutate && depth == 0 {
+        return VfsPathResolution::RejectedTraversal;
+    }
+
+    match (drive_kind, mode) {
+        (ConsoleDriveKind::ReadOnlyPackage, VfsAccessMode::Mutate) => {
+            VfsPathResolution::RejectedTraversal
+        }
+        (ConsoleDriveKind::ReadOnlyPackage, VfsAccessMode::ReadOnly) => {
+            VfsPathResolution::Mapped(vfs_root.join(&rel_buf))
+        }
+        (ConsoleDriveKind::WritableTemp, _) => {
+            let Some(ov) = overlay_root else {
+                return VfsPathResolution::RejectedTraversal;
+            };
+            let base = ov.join("drive_t");
+            let _ = std::fs::create_dir_all(&base);
+            VfsPathResolution::Mapped(base.join(&rel_buf))
+        }
+        (ConsoleDriveKind::WritableSave, _) => {
+            let Some(ov) = overlay_root else {
+                return VfsPathResolution::RejectedTraversal;
+            };
+            let base = ov.join("drive_s");
+            let _ = std::fs::create_dir_all(&base);
+            VfsPathResolution::Mapped(base.join(&rel_buf))
+        }
+        (ConsoleDriveKind::PackageOrOverlay, VfsAccessMode::Mutate) => {
+            let Some(ov) = overlay_root else {
+                return VfsPathResolution::RejectedTraversal;
+            };
+            VfsPathResolution::Mapped(ov.join(&rel_buf))
+        }
+        (ConsoleDriveKind::PackageOrOverlay, VfsAccessMode::ReadOnly) => {
+            if let Some(ov) = overlay_root
+                && depth > 0
+            {
+                let candidate = ov.join(&rel_buf);
+                if candidate.exists() {
+                    return VfsPathResolution::Mapped(candidate);
+                }
+            }
+            VfsPathResolution::Mapped(vfs_root.join(&rel_buf))
+        }
+    }
 }
 
-fn strip_console_drive(path: &str) -> Option<&str> {
+fn classify_console_drive(path: &str) -> Option<(ConsoleDriveKind, &str)> {
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' {
-        let drive = bytes[0].to_ascii_uppercase();
-        if matches!(drive, b'G' | b'D' | b'T') {
-            let rest = &path[2..];
-            return Some(rest.trim_start_matches(['\\', '/']));
-        }
+        let kind = match bytes[0].to_ascii_uppercase() {
+            b'G' => ConsoleDriveKind::ReadOnlyPackage,
+            b'T' => ConsoleDriveKind::WritableTemp,
+            b'S' => ConsoleDriveKind::WritableSave,
+            b'D' => ConsoleDriveKind::PackageOrOverlay,
+            _ => return None,
+        };
+        let rest = path[2..].trim_start_matches(['\\', '/']);
+        return Some((kind, rest));
     }
     None
 }
@@ -305,6 +452,18 @@ impl WindowsHybridResolver {
                 };
             }
             return self.handle_unresolved(dll, name);
+        }
+
+        // 2b. Single-window NTUser (`user32` / `ext-ms-win-rtcore-ntuser-*`) interception so
+        // guest `CreateWindowEx*` / `ShowWindow` calls target our host-backed synthetic window
+        // instead of opening a duplicate blank native Win32 window alongside `Win32WindowHost`.
+        if is_ntuser_dll(&norm_dll)
+            && let Some(address) = resolve_ntuser_export(name)
+        {
+            return HybridResolution::Found {
+                address,
+                provenance: ImportProvenance::KernelHook,
+            };
         }
 
         // 3. Selective console kernelbase/kernel32 hooks on Windows.
@@ -500,20 +659,32 @@ mod win_hooks {
     use vk_linux_hle::abi::{
         MEM_4MB_PAGES, MEM_GRAPHICS, MEM_PHYSICAL, MemoryBasicInformation, hle_ffi_guard,
     };
-    use vk_linux_hle::host_state::with_active_host;
+    use vk_linux_hle::host_state::{with_active_host, with_active_kernel_write_pin};
     use vk_linux_hle::{
-        is_offline_net_dll, is_xbox_only_dll, normalize_dll_name, resolve_xbox_only_export,
-        resolve_xbox_only_ordinal,
+        is_offline_net_dll, is_xbox_only_dll, normalize_dll_name, resolve_ntuser_export,
+        resolve_xbox_only_export, resolve_xbox_only_ordinal,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, HANDLE, HMODULE,
-        INVALID_HANDLE_VALUE, SetLastError,
+        ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
+        FreeLibrary, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE, SetLastError,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileA, CreateFileW, FindFirstFileA, FindFirstFileExW, FindFirstFileW,
-        GetFileAttributesA, GetFileAttributesExW, GetFileAttributesW, WIN32_FIND_DATAA,
+        CreateDirectoryW, CreateFileA, CreateFileW, DeleteFileW, FindFirstFileA, FindFirstFileExW,
+        FindFirstFileW, GetDiskFreeSpaceExW, GetFileAttributesA, GetFileAttributesExW,
+        GetFileAttributesW, MoveFileExW, RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAA,
         WIN32_FIND_DATAW,
     };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReadFile(
+            h_file: HANDLE,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExA,
         GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExA,
@@ -526,7 +697,7 @@ mod win_hooks {
 
     use super::{
         GUEST_CONTEXT, MAX_SYNTHETIC_HMODULES, SYNTHETIC_HMODULE_STRIDE, VfsPathResolution,
-        translate_guest_vfs_path,
+        VfsAccessMode, translate_guest_vfs_path_with_overlay,
     };
 
     const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
@@ -570,6 +741,17 @@ mod win_hooks {
         raw == k32 || raw == kb
     }
 
+    fn is_native_user32_hmodule(hmod: HMODULE) -> bool {
+        let raw = hmod as usize;
+        if raw == 0 {
+            return false;
+        }
+        let u32_w = to_wide_nul(OsStr::new("user32.dll"));
+        // SAFETY: Valid NUL-terminated UTF-16 DLL name passed to `GetModuleHandleW`.
+        let u32_mod = unsafe { GetModuleHandleW(u32_w.as_ptr()) } as usize;
+        u32_mod != 0 && raw == u32_mod
+    }
+
     fn propagate_hle_last_error() {
         let err = with_active_host(0, |host| host.last_error());
         if err != 0 {
@@ -596,8 +778,19 @@ mod win_hooks {
             "GetModuleFileNameW" => hybrid_get_module_file_name_w as *const () as usize,
             "GetModuleFileNameA" => hybrid_get_module_file_name_a as *const () as usize,
             "GetProcAddress" => hybrid_get_proc_address as *const () as usize,
+            "ReadFile" => hybrid_read_file as *const () as usize,
             "CreateFileW" if vfs_enabled => hybrid_create_file_w as *const () as usize,
             "CreateFileA" if vfs_enabled => hybrid_create_file_a as *const () as usize,
+            "CreateDirectoryW" if vfs_enabled => hybrid_create_directory_w as *const () as usize,
+            "DeleteFileW" if vfs_enabled => hybrid_delete_file_w as *const () as usize,
+            "MoveFileExW" if vfs_enabled => hybrid_move_file_ex_w as *const () as usize,
+            "RemoveDirectoryW" if vfs_enabled => hybrid_remove_directory_w as *const () as usize,
+            "SetFileAttributesW" if vfs_enabled => {
+                hybrid_set_file_attributes_w as *const () as usize
+            }
+            "GetDiskFreeSpaceExW" if vfs_enabled => {
+                hybrid_get_disk_free_space_ex_w as *const () as usize
+            }
             "GetFileAttributesW" if vfs_enabled => hybrid_get_file_attributes_w as *const () as usize,
             "GetFileAttributesA" if vfs_enabled => hybrid_get_file_attributes_a as *const () as usize,
             "GetFileAttributesExW" if vfs_enabled => {
@@ -725,32 +918,66 @@ mod win_hooks {
         RejectedTraversal,
     }
 
-    fn resolve_wide_vfs(raw: *const u16) -> WideVfsAction {
+    fn is_create_file_mutating(dw_desired_access: u32, dw_creation_disposition: u32) -> bool {
+        // Strict allow-list of non-mutating read/execute/query/synchronize access bits (matching
+        // `vk_linux_hle::abi::READ_ONLY_ACCESS_MASK` plus `GENERIC_EXECUTE` / `FILE_EXECUTE`).
+        // Any other bit — including `GENERIC_WRITE`, `GENERIC_ALL`, `MAXIMUM_ALLOWED` (`0x0200_0000`),
+        // `ACCESS_SYSTEM_SECURITY`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, `FILE_WRITE_*`,
+        // `FILE_APPEND_DATA`, `FILE_DELETE_CHILD` — classifies as `VfsAccessMode::Mutate`.
+        const READ_ONLY_ACCESS_ALLOWLIST: u32 = 0x8000_0000 // GENERIC_READ
+            | 0x2000_0000 // GENERIC_EXECUTE
+            | 0x0010_0000 // SYNCHRONIZE
+            | 0x0002_0000 // READ_CONTROL
+            | 0x0000_0001 // FILE_READ_DATA
+            | 0x0000_0008 // FILE_READ_EA
+            | 0x0000_0020 // FILE_EXECUTE
+            | 0x0000_0080; // FILE_READ_ATTRIBUTES
+        // Only `OPEN_EXISTING` (3) is strictly non-mutating.
+        (dw_desired_access & !READ_ONLY_ACCESS_ALLOWLIST) != 0 || dw_creation_disposition != 3
+    }
+
+    fn resolve_wide_vfs_mode(raw: *const u16, mode: VfsAccessMode) -> WideVfsAction {
         let Some(s) = read_wide_string(raw) else {
             return WideVfsAction::PassThrough;
         };
-        let Some(root) = GUEST_CONTEXT.read().vfs_root.clone() else {
-            return WideVfsAction::PassThrough;
+        let (root, overlay) = {
+            let ctx = GUEST_CONTEXT.read();
+            let Some(root) = ctx.vfs_root.clone() else {
+                return WideVfsAction::PassThrough;
+            };
+            (root, ctx.vfs_overlay_root.clone())
         };
-        match translate_guest_vfs_path(&root, &s) {
+        match translate_guest_vfs_path_with_overlay(&root, overlay.as_deref(), &s, mode) {
             VfsPathResolution::Mapped(p) => WideVfsAction::Mapped(to_wide_nul(p.as_os_str())),
             VfsPathResolution::PassThrough => WideVfsAction::PassThrough,
             VfsPathResolution::RejectedTraversal => WideVfsAction::RejectedTraversal,
         }
     }
 
-    fn resolve_ansi_vfs_wide(raw: *const c_char) -> WideVfsAction {
+    fn resolve_ansi_vfs_wide_mode(raw: *const c_char, mode: VfsAccessMode) -> WideVfsAction {
         let Some(s) = read_ansi_string(raw) else {
             return WideVfsAction::PassThrough;
         };
-        let Some(root) = GUEST_CONTEXT.read().vfs_root.clone() else {
-            return WideVfsAction::PassThrough;
+        let (root, overlay) = {
+            let ctx = GUEST_CONTEXT.read();
+            let Some(root) = ctx.vfs_root.clone() else {
+                return WideVfsAction::PassThrough;
+            };
+            (root, ctx.vfs_overlay_root.clone())
         };
-        match translate_guest_vfs_path(&root, &s) {
+        match translate_guest_vfs_path_with_overlay(&root, overlay.as_deref(), &s, mode) {
             VfsPathResolution::Mapped(p) => WideVfsAction::Mapped(to_wide_nul(p.as_os_str())),
             VfsPathResolution::PassThrough => WideVfsAction::PassThrough,
             VfsPathResolution::RejectedTraversal => WideVfsAction::RejectedTraversal,
         }
+    }
+
+    fn resolve_wide_vfs(raw: *const u16) -> WideVfsAction {
+        resolve_wide_vfs_mode(raw, VfsAccessMode::ReadOnly)
+    }
+
+    fn resolve_ansi_vfs_wide(raw: *const c_char) -> WideVfsAction {
+        resolve_ansi_vfs_wide_mode(raw, VfsAccessMode::ReadOnly)
     }
 
     fn reject_traversal_error() {
@@ -1189,9 +1416,89 @@ mod win_hooks {
                     return hooked as *mut c_void;
                 }
             }
+            // Keep dynamic `GetProcAddress(GetModuleHandleW("user32"), "CreateWindowExW")` on
+            // the single-window synthetic NTUser hook instead of spawning a second blank OS window.
+            if is_native_user32_hmodule(h_module)
+                && (lp_proc_name as usize) > 0xFFFF
+                && let Some(sym) = read_ansi_string(lp_proc_name)
+                && let Some(hooked) = resolve_ntuser_export(&sym)
+            {
+                return hooked as *mut c_void;
+            }
             // SAFETY: Standard Win32 `GetProcAddress` passthrough.
             unsafe { GetProcAddress(h_module, lp_proc_name.cast::<u8>()) }
                 .map_or(ptr::null_mut(), |f| f as *mut c_void)
+        })
+    }
+
+    /// `kernelbase!ReadFile` (`extern "win64"`): pins any cold-armed `PAGE_READONLY` `AddressSpace`
+    /// pages in `[lp_buffer, lp_buffer + n_number_of_bytes_to_read)` (plus optional out-params)
+    /// via `AddressSpace::begin_kernel_write` before invoking native Win32 `ReadFile`, preventing
+    /// OS kernel `EFAULT` / `ERROR_NOACCESS` failures that bypass user-mode VEH.
+    unsafe extern "win64" fn hybrid_read_file(
+        h_file: HANDLE,
+        lp_buffer: *mut c_void,
+        n_number_of_bytes_to_read: u32,
+        lp_number_of_bytes_read: *mut u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32 {
+        hle_ffi_guard(0, || {
+            let buf_va = lp_buffer as usize as u64;
+            let buf_len = if lp_buffer.is_null() {
+                0
+            } else {
+                u64::from(n_number_of_bytes_to_read)
+            };
+            let bytes_read_va = lp_number_of_bytes_read as usize as u64;
+            let bytes_read_len = if lp_number_of_bytes_read.is_null() {
+                0
+            } else {
+                4
+            };
+            let ov_va = lp_overlapped as usize as u64;
+            let ov_len = if lp_overlapped.is_null() { 0 } else { 32 };
+
+            let (ok, saved_err) = with_active_kernel_write_pin(buf_va, buf_len, || {
+                let (pair, written) =
+                    with_active_kernel_write_pin(bytes_read_va, bytes_read_len, || {
+                        let (pair, written) = with_active_kernel_write_pin(ov_va, ov_len, || {
+                            // SAFETY: All pointers are forwarded unchanged to Win32 `ReadFile` while
+                            // any tracked XMem pages in the destination range are pinned writable.
+                            let res = unsafe {
+                                ReadFile(
+                                    h_file,
+                                    lp_buffer,
+                                    n_number_of_bytes_to_read,
+                                    lp_number_of_bytes_read,
+                                    lp_overlapped,
+                                )
+                            };
+                            let err = if res == 0 {
+                                // SAFETY: `GetLastError` is always safe immediately after a Win32 call.
+                                unsafe { GetLastError() }
+                            } else {
+                                0
+                            };
+                            let written = res != 0 || err == ERROR_IO_PENDING;
+                            (((res, err), written), written)
+                        });
+                        ((pair, written), written)
+                    });
+                (pair, written)
+            });
+            if ok == 0 {
+                if saved_err != ERROR_IO_PENDING && saved_err != ERROR_HANDLE_EOF {
+                    tracing::debug!(
+                        bytes = n_number_of_bytes_to_read,
+                        buf = format_args!("{buf_va:#x}"),
+                        win32_err = saved_err,
+                        "hybrid_read_file: native ReadFile returned FALSE"
+                    );
+                }
+                // SAFETY: Restore the exact Win32 error code from `ReadFile`.
+                unsafe { SetLastError(saved_err) };
+            }
+            ok
         })
     }
 
@@ -1204,37 +1511,44 @@ mod win_hooks {
         dw_flags_and_attributes: u32,
         h_template_file: HANDLE,
     ) -> HANDLE {
-        hle_ffi_guard(INVALID_HANDLE_VALUE, || match resolve_wide_vfs(lp_file_name) {
-            WideVfsAction::RejectedTraversal => {
-                reject_traversal_error();
-                INVALID_HANDLE_VALUE
-            }
-            WideVfsAction::Mapped(wide) => {
-                // SAFETY: Passing translated VFS UTF-16 path to native `CreateFileW`.
-                unsafe {
-                    CreateFileW(
-                        wide.as_ptr(),
-                        dw_desired_access,
-                        dw_share_mode,
-                        lp_security_attributes.cast(),
-                        dw_creation_disposition,
-                        dw_flags_and_attributes,
-                        h_template_file,
-                    )
+        hle_ffi_guard(INVALID_HANDLE_VALUE, || {
+            let mode = if is_create_file_mutating(dw_desired_access, dw_creation_disposition) {
+                VfsAccessMode::Mutate
+            } else {
+                VfsAccessMode::ReadOnly
+            };
+            match resolve_wide_vfs_mode(lp_file_name, mode) {
+                WideVfsAction::RejectedTraversal => {
+                    reject_traversal_error();
+                    INVALID_HANDLE_VALUE
                 }
-            }
-            WideVfsAction::PassThrough => {
-                // SAFETY: Standard Win32 `CreateFileW` passthrough.
-                unsafe {
-                    CreateFileW(
-                        lp_file_name,
-                        dw_desired_access,
-                        dw_share_mode,
-                        lp_security_attributes.cast(),
-                        dw_creation_disposition,
-                        dw_flags_and_attributes,
-                        h_template_file,
-                    )
+                WideVfsAction::Mapped(wide) => {
+                    // SAFETY: Passing translated VFS UTF-16 path to native `CreateFileW`.
+                    unsafe {
+                        CreateFileW(
+                            wide.as_ptr(),
+                            dw_desired_access,
+                            dw_share_mode,
+                            lp_security_attributes.cast(),
+                            dw_creation_disposition,
+                            dw_flags_and_attributes,
+                            h_template_file,
+                        )
+                    }
+                }
+                WideVfsAction::PassThrough => {
+                    // SAFETY: Standard Win32 `CreateFileW` passthrough.
+                    unsafe {
+                        CreateFileW(
+                            lp_file_name,
+                            dw_desired_access,
+                            dw_share_mode,
+                            lp_security_attributes.cast(),
+                            dw_creation_disposition,
+                            dw_flags_and_attributes,
+                            h_template_file,
+                        )
+                    }
                 }
             }
         })
@@ -1249,9 +1563,13 @@ mod win_hooks {
         dw_flags_and_attributes: u32,
         h_template_file: HANDLE,
     ) -> HANDLE {
-        hle_ffi_guard(
-            INVALID_HANDLE_VALUE,
-            || match resolve_ansi_vfs_wide(lp_file_name) {
+        hle_ffi_guard(INVALID_HANDLE_VALUE, || {
+            let mode = if is_create_file_mutating(dw_desired_access, dw_creation_disposition) {
+                VfsAccessMode::Mutate
+            } else {
+                VfsAccessMode::ReadOnly
+            };
+            match resolve_ansi_vfs_wide_mode(lp_file_name, mode) {
                 WideVfsAction::RejectedTraversal => {
                     reject_traversal_error();
                     INVALID_HANDLE_VALUE
@@ -1284,8 +1602,8 @@ mod win_hooks {
                         )
                     }
                 }
-            },
-        )
+            }
+        })
     }
 
     unsafe extern "win64" fn hybrid_get_file_attributes_w(lp_file_name: *const u16) -> u32 {
@@ -1373,26 +1691,36 @@ mod win_hooks {
         lp_find_file_data: *mut WIN32_FIND_DATAA,
     ) -> HANDLE {
         hle_ffi_guard(INVALID_HANDLE_VALUE, || {
-            if let Some(s) = read_ansi_string(lp_file_name)
-                && let Some(root) = GUEST_CONTEXT.read().vfs_root.clone()
-            {
-                match translate_guest_vfs_path(&root, &s) {
-                    VfsPathResolution::RejectedTraversal => {
-                        reject_traversal_error();
-                        return INVALID_HANDLE_VALUE;
-                    }
-                    VfsPathResolution::Mapped(mapped) => {
-                        if let Ok(cstr) = std::ffi::CString::new(mapped.to_string_lossy().as_bytes())
-                        {
-                            // SAFETY: Passing translated VFS ANSI path to native `FindFirstFileA`.
-                            return unsafe {
-                                FindFirstFileA(cstr.as_ptr().cast::<u8>(), lp_find_file_data)
-                            };
+            if let Some(s) = read_ansi_string(lp_file_name) {
+                let (root_opt, overlay_opt) = {
+                    let ctx = GUEST_CONTEXT.read();
+                    (ctx.vfs_root.clone(), ctx.vfs_overlay_root.clone())
+                };
+                if let Some(root) = root_opt {
+                    match translate_guest_vfs_path_with_overlay(
+                        &root,
+                        overlay_opt.as_deref(),
+                        &s,
+                        VfsAccessMode::ReadOnly,
+                    ) {
+                        VfsPathResolution::RejectedTraversal => {
+                            reject_traversal_error();
+                            return INVALID_HANDLE_VALUE;
                         }
-                        reject_traversal_error();
-                        return INVALID_HANDLE_VALUE;
+                        VfsPathResolution::Mapped(mapped) => {
+                            if let Ok(cstr) =
+                                std::ffi::CString::new(mapped.to_string_lossy().as_bytes())
+                            {
+                                // SAFETY: Passing translated VFS ANSI path to native `FindFirstFileA`.
+                                return unsafe {
+                                    FindFirstFileA(cstr.as_ptr().cast::<u8>(), lp_find_file_data)
+                                };
+                            }
+                            reject_traversal_error();
+                            return INVALID_HANDLE_VALUE;
+                        }
+                        VfsPathResolution::PassThrough => {}
                     }
-                    VfsPathResolution::PassThrough => {}
                 }
             }
             // SAFETY: Standard Win32 `FindFirstFileA` passthrough.
@@ -1443,6 +1771,156 @@ mod win_hooks {
                 }
             },
         )
+    }
+
+    unsafe extern "win64" fn hybrid_create_directory_w(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const c_void,
+    ) -> i32 {
+        hle_ffi_guard(
+            0,
+            || match resolve_wide_vfs_mode(lp_path_name, VfsAccessMode::Mutate) {
+                WideVfsAction::RejectedTraversal => {
+                    reject_traversal_error();
+                    0
+                }
+                WideVfsAction::Mapped(wide) => {
+                    // SAFETY: Passing translated overlay UTF-16 path to native `CreateDirectoryW`.
+                    unsafe { CreateDirectoryW(wide.as_ptr(), lp_security_attributes.cast()) }
+                }
+                WideVfsAction::PassThrough => {
+                    // SAFETY: Standard Win32 `CreateDirectoryW` passthrough.
+                    unsafe { CreateDirectoryW(lp_path_name, lp_security_attributes.cast()) }
+                }
+            },
+        )
+    }
+
+    unsafe extern "win64" fn hybrid_delete_file_w(lp_file_name: *const u16) -> i32 {
+        hle_ffi_guard(
+            0,
+            || match resolve_wide_vfs_mode(lp_file_name, VfsAccessMode::Mutate) {
+                WideVfsAction::RejectedTraversal => {
+                    reject_traversal_error();
+                    0
+                }
+                WideVfsAction::Mapped(wide) => {
+                    // SAFETY: Passing translated overlay UTF-16 path to native `DeleteFileW`.
+                    unsafe { DeleteFileW(wide.as_ptr()) }
+                }
+                WideVfsAction::PassThrough => {
+                    // SAFETY: Standard Win32 `DeleteFileW` passthrough.
+                    unsafe { DeleteFileW(lp_file_name) }
+                }
+            },
+        )
+    }
+
+    unsafe extern "win64" fn hybrid_remove_directory_w(lp_path_name: *const u16) -> i32 {
+        hle_ffi_guard(
+            0,
+            || match resolve_wide_vfs_mode(lp_path_name, VfsAccessMode::Mutate) {
+                WideVfsAction::RejectedTraversal => {
+                    reject_traversal_error();
+                    0
+                }
+                WideVfsAction::Mapped(wide) => {
+                    // SAFETY: Passing translated overlay UTF-16 path to native `RemoveDirectoryW`.
+                    unsafe { RemoveDirectoryW(wide.as_ptr()) }
+                }
+                WideVfsAction::PassThrough => {
+                    // SAFETY: Standard Win32 `RemoveDirectoryW` passthrough.
+                    unsafe { RemoveDirectoryW(lp_path_name) }
+                }
+            },
+        )
+    }
+
+    unsafe extern "win64" fn hybrid_set_file_attributes_w(
+        lp_file_name: *const u16,
+        dw_file_attributes: u32,
+    ) -> i32 {
+        hle_ffi_guard(
+            0,
+            || match resolve_wide_vfs_mode(lp_file_name, VfsAccessMode::Mutate) {
+                WideVfsAction::RejectedTraversal => {
+                    reject_traversal_error();
+                    0
+                }
+                WideVfsAction::Mapped(wide) => {
+                    // SAFETY: Passing translated overlay UTF-16 path to native `SetFileAttributesW`.
+                    unsafe { SetFileAttributesW(wide.as_ptr(), dw_file_attributes) }
+                }
+                WideVfsAction::PassThrough => {
+                    // SAFETY: Standard Win32 `SetFileAttributesW` passthrough.
+                    unsafe { SetFileAttributesW(lp_file_name, dw_file_attributes) }
+                }
+            },
+        )
+    }
+
+    unsafe extern "win64" fn hybrid_move_file_ex_w(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32 {
+        hle_ffi_guard(0, || {
+            let src = resolve_wide_vfs_mode(lp_existing_file_name, VfsAccessMode::Mutate);
+            let dst = resolve_wide_vfs_mode(lp_new_file_name, VfsAccessMode::Mutate);
+            if matches!(src, WideVfsAction::RejectedTraversal)
+                || matches!(dst, WideVfsAction::RejectedTraversal)
+            {
+                reject_traversal_error();
+                return 0;
+            }
+            let src_ptr = match &src {
+                WideVfsAction::Mapped(w) => w.as_ptr(),
+                _ => lp_existing_file_name,
+            };
+            let dst_ptr = match &dst {
+                WideVfsAction::Mapped(w) => w.as_ptr(),
+                _ => lp_new_file_name,
+            };
+            // SAFETY: Both pointers are either NUL-terminated mapped UTF-16 buffers kept alive
+            // in `src`/`dst` or caller-provided Win32 pointers.
+            unsafe { MoveFileExW(src_ptr, dst_ptr, dw_flags) }
+        })
+    }
+
+    unsafe extern "win64" fn hybrid_get_disk_free_space_ex_w(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> i32 {
+        hle_ffi_guard(0, || match resolve_wide_vfs(lp_directory_name) {
+            WideVfsAction::RejectedTraversal => {
+                reject_traversal_error();
+                0
+            }
+            WideVfsAction::Mapped(wide) => {
+                // SAFETY: Passing translated VFS UTF-16 path to native `GetDiskFreeSpaceExW`.
+                unsafe {
+                    GetDiskFreeSpaceExW(
+                        wide.as_ptr(),
+                        lp_free_bytes_available_to_caller,
+                        lp_total_number_of_bytes,
+                        lp_total_number_of_free_bytes,
+                    )
+                }
+            }
+            WideVfsAction::PassThrough => {
+                // SAFETY: Standard Win32 `GetDiskFreeSpaceExW` passthrough.
+                unsafe {
+                    GetDiskFreeSpaceExW(
+                        lp_directory_name,
+                        lp_free_bytes_available_to_caller,
+                        lp_total_number_of_bytes,
+                        lp_total_number_of_free_bytes,
+                    )
+                }
+            }
+        })
     }
 }
 
@@ -1544,5 +2022,191 @@ mod tests {
             translate_guest_vfs_path(root, r"\\.\PIPE\foo"),
             VfsPathResolution::PassThrough
         );
+        // Verbatim local-drive prefixes (`\\?\` / `\??\`) must be stripped before drive & `..`
+        // checks; non-drive verbatim/UNC prefixes must be rejected.
+        assert_eq!(
+            translate_guest_vfs_path(root, r"\\?\G:\data\test.bin"),
+            VfsPathResolution::Mapped(root.join("data").join("test.bin"))
+        );
+        assert_eq!(
+            translate_guest_vfs_path(root, r"\\?\G:\..\outside.txt"),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path(root, r"\??\G:\..\outside.txt"),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path(root, r"\\?\UNC\server\share\file"),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path(root, r"\\server\share\file"),
+            VfsPathResolution::RejectedTraversal
+        );
+    }
+
+    #[test]
+    fn vfs_overlay_isolates_writable_drives_and_protects_readonly_g_drive() {
+        let base = std::env::temp_dir().join(format!(
+            "leonida-vk-vfs-overlay-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vfs_root = base.join("pkg");
+        let overlay = base.join("overlay");
+        std::fs::create_dir_all(&vfs_root).unwrap();
+        std::fs::create_dir_all(&overlay).unwrap();
+
+        // Read-only `G:` and root directories must NEVER allow mutating operations.
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"G:\asset.bin",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"\\?\G:\asset.bin",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"G:\",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"T:\",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+
+        // Embedded drive prefixes (`T:\Z:\...`, `G:\C:\...`) and NTFS ADS (`:stream`) must be rejected.
+        for bad in [r"T:\Z:\outside.txt", r"G:\C:\secret.txt", r"T:\file.txt:stream"] {
+            assert_eq!(
+                translate_guest_vfs_path_with_overlay(
+                    &vfs_root,
+                    Some(&overlay),
+                    bad,
+                    VfsAccessMode::Mutate,
+                ),
+                VfsPathResolution::RejectedTraversal,
+                "{bad} must be rejected in Mutate mode"
+            );
+            assert_eq!(
+                translate_guest_vfs_path_with_overlay(
+                    &vfs_root,
+                    Some(&overlay),
+                    bad,
+                    VfsAccessMode::ReadOnly,
+                ),
+                VfsPathResolution::RejectedTraversal,
+                "{bad} must be rejected in ReadOnly mode"
+            );
+        }
+
+        // `T:` and `S:` isolate writes and reads inside `overlay/drive_t` and `overlay/drive_s`.
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"T:\cache\shader.bin",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::Mapped(overlay.join("drive_t").join("cache").join("shader.bin"))
+        );
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"S:\profile\slot0.sav",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::Mapped(overlay.join("drive_s").join("profile").join("slot0.sav"))
+        );
+        // Without an overlay, mutating `T:` or relative paths is denied rather than mutating `vfs_root`.
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                None,
+                r"T:\cache\shader.bin",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                None,
+                r"relative\out.dat",
+                VfsAccessMode::Mutate,
+            ),
+            VfsPathResolution::RejectedTraversal
+        );
+
+        // Relative writes go to overlay; once created there, ReadOnly finds the overlay copy first.
+        let rel_write = translate_guest_vfs_path_with_overlay(
+            &vfs_root,
+            Some(&overlay),
+            r"settings.cfg",
+            VfsAccessMode::Mutate,
+        );
+        assert_eq!(rel_write, VfsPathResolution::Mapped(overlay.join("settings.cfg")));
+        std::fs::write(overlay.join("settings.cfg"), b"overlay-data").unwrap();
+        assert_eq!(
+            translate_guest_vfs_path_with_overlay(
+                &vfs_root,
+                Some(&overlay),
+                r"settings.cfg",
+                VfsAccessMode::ReadOnly,
+            ),
+            VfsPathResolution::Mapped(overlay.join("settings.cfg"))
+        );
+        assert!(!vfs_root.join("settings.cfg").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hybrid_resolver_routes_ntuser_to_single_window_hooks() {
+        let r = WindowsHybridResolver::new();
+        for (dll, sym) in [
+            ("user32.dll", "CreateWindowExW"),
+            ("user32.dll", "ShowWindow"),
+            ("user32.dll", "GetClientRect"),
+            ("user32.dll", "DestroyWindow"),
+            ("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA"),
+            ("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "RegisterClassExA"),
+            ("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow"),
+            ("ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll", "PeekMessageA"),
+            ("ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll", "DispatchMessageA"),
+            ("ext-ms-win-rtcore-ntuser-message-l1-1-0.dll", "TranslateMessage"),
+        ] {
+            assert!(
+                matches!(
+                    r.resolve_named(dll, sym),
+                    HybridResolution::Found {
+                        provenance: ImportProvenance::KernelHook,
+                        ..
+                    }
+                ),
+                "{dll}!{sym} must route to single-window KernelHook"
+            );
+        }
     }
 }

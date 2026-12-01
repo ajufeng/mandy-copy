@@ -218,11 +218,18 @@ impl QueueShared {
             st.error_record.first_command_type = cmd_type;
         }
         drop(st);
-        if self.error_event_handle != 0
-            && let Some(host) = self.host.upgrade()
-            && let Some(ev) = host.handles.lock().get_event(self.error_event_handle)
-        {
-            let _ = ev.set_event();
+        if self.error_event_handle != 0 {
+            let signaled_hle = self.host.upgrade().is_some_and(|host| {
+                if let Some(ev) = host.handles.lock().get_event(self.error_event_handle) {
+                    let _ = ev.set_event();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !signaled_hle {
+                let _ = vk_os_pal::signal_native_event_handle(self.error_event_handle);
+            }
         }
     }
 
@@ -245,11 +252,15 @@ impl QueueShared {
                 }
             }
             QueuedCommand::Event { event_handle } => {
-                if let Some(host) = self.host.upgrade()
-                    && let Some(ev) = host.handles.lock().get_event(event_handle)
-                {
-                    let _ = ev.set_event();
-                } else {
+                let signaled_hle = self.host.upgrade().is_some_and(|host| {
+                    if let Some(ev) = host.handles.lock().get_event(event_handle) {
+                        let _ = ev.set_event();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !signaled_hle && !vk_os_pal::signal_native_event_handle(event_handle) {
                     self.record_failure(E_INVALIDARG, DSTORAGE_COMMAND_TYPE_EVENT);
                 }
             }
@@ -308,12 +319,14 @@ impl QueueShared {
                         };
                         execute_extended_request(host.as_ref(), &ext, self.desc.source_type)
                     } else {
+                        let host = self.host.upgrade();
                         let gpu_hook = if req.options.bcpack_mode() != DSTORAGE_BCPACK_MODE_NONE {
                             lookup_gpu_bcpack_hook(&self.host)
                         } else {
                             None
                         };
                         execute_request(
+                            host.as_deref(),
                             &req,
                             self.desc.source_type,
                             &mut scratch,

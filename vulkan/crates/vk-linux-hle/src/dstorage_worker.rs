@@ -137,6 +137,7 @@ fn decode_bcpack_with_optional_gpu_hook(
 }
 
 pub(crate) fn execute_request(
+    host: Option<&crate::host_state::HleHostState>,
     req: &CapturedRequest,
     queue_source_type: u64,
     scratch: &mut WorkerScratch,
@@ -240,60 +241,66 @@ pub(crate) fn execute_request(
         }
     }
 
-    // SAFETY: Caller supplied writable guest destination buffer `[dest_addr, dest_addr + dest_size)`.
-    let dst = unsafe { std::slice::from_raw_parts_mut(req.dest_addr as *mut u8, req.dest_size) };
     let use_zlib = req.options.zlib();
     let use_bc = bc_mode != DSTORAGE_BCPACK_MODE_NONE;
 
-    match (use_zlib, use_bc) {
-        (false, false) => {
-            if req.source_size > req.dest_size {
-                return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+    // Pin any cold-armed `AddressSpace` pages in `[dest_addr, dest_addr + dest_size)` via the
+    // queue's explicit `HleHostState` (worker threads do not hold a thread-local `ActiveHleGuard`)
+    // so host writes never stall on VEH faults or miss dirty bits on Linux, Windows, or tests.
+    crate::host_state::with_host_kernel_write_pin(host, req.dest_addr as u64, req.dest_size as u64, || {
+        // SAFETY: Caller supplied writable guest destination buffer `[dest_addr, dest_addr + dest_size)`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(req.dest_addr as *mut u8, req.dest_size) };
+        let hr = match (use_zlib, use_bc) {
+            (false, false) => {
+                if req.source_size > req.dest_size {
+                    E_DSTORAGE_INVALID_DESTINATION_SIZE
+                } else {
+                    dst[..req.source_size].copy_from_slice(&scratch.src_buf);
+                    S_OK
+                }
             }
-            dst[..req.source_size].copy_from_slice(&scratch.src_buf);
-            S_OK
-        }
-        (true, false) => match zlib_inflate::zlib_decompress(&scratch.src_buf, dst) {
-            Ok(_) => S_OK,
-            Err(ZlibError::BadHeader) => E_DSTORAGE_ZLIB_BAD_HEADER,
-            Err(ZlibError::BadData) => E_DSTORAGE_ZLIB_BAD_DATA,
-            Err(ZlibError::ParityFail) => E_DSTORAGE_ZLIB_PARITY_FAIL,
-            Err(ZlibError::OutputTooSmall) => E_DSTORAGE_INVALID_DESTINATION_SIZE,
-        },
-        (false, true) => decode_bcpack_with_optional_gpu_hook(
-            bc_mode as u8,
-            &scratch.src_buf,
-            dst,
-            &mut scratch.bc_scratch,
-            gpu_bcpack_hook,
-        ),
-        (true, true) => {
-            let inter_len = if req.intermediate_size != 0 {
-                req.intermediate_size
-            } else {
-                req.dest_size
-            };
-            if inter_len == 0 || (inter_len as u64) > DSTORAGE_MAX_REQUEST_SIZE {
-                return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
-            }
-            WorkerScratch::prepare(&mut scratch.inter_buf, inter_len);
-            let inflated =
-                match zlib_inflate::zlib_decompress(&scratch.src_buf, &mut scratch.inter_buf) {
-                    Ok(n) => n,
-                    Err(ZlibError::BadHeader) => return E_DSTORAGE_ZLIB_BAD_HEADER,
-                    Err(ZlibError::BadData) => return E_DSTORAGE_ZLIB_BAD_DATA,
-                    Err(ZlibError::ParityFail) => return E_DSTORAGE_ZLIB_PARITY_FAIL,
-                    Err(ZlibError::OutputTooSmall) => return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE,
-                };
-            decode_bcpack_with_optional_gpu_hook(
+            (true, false) => match zlib_inflate::zlib_decompress(&scratch.src_buf, dst) {
+                Ok(_) => S_OK,
+                Err(ZlibError::BadHeader) => E_DSTORAGE_ZLIB_BAD_HEADER,
+                Err(ZlibError::BadData) => E_DSTORAGE_ZLIB_BAD_DATA,
+                Err(ZlibError::ParityFail) => E_DSTORAGE_ZLIB_PARITY_FAIL,
+                Err(ZlibError::OutputTooSmall) => E_DSTORAGE_INVALID_DESTINATION_SIZE,
+            },
+            (false, true) => decode_bcpack_with_optional_gpu_hook(
                 bc_mode as u8,
-                &scratch.inter_buf[..inflated],
+                &scratch.src_buf,
                 dst,
                 &mut scratch.bc_scratch,
                 gpu_bcpack_hook,
-            )
-        }
-    }
+            ),
+            (true, true) => {
+                let inter_len = if req.intermediate_size != 0 {
+                    req.intermediate_size
+                } else {
+                    req.dest_size
+                };
+                if inter_len == 0 || (inter_len as u64) > DSTORAGE_MAX_REQUEST_SIZE {
+                    E_DSTORAGE_INVALID_INTERMEDIATE_SIZE
+                } else {
+                    WorkerScratch::prepare(&mut scratch.inter_buf, inter_len);
+                    match zlib_inflate::zlib_decompress(&scratch.src_buf, &mut scratch.inter_buf) {
+                        Ok(inflated) => decode_bcpack_with_optional_gpu_hook(
+                            bc_mode as u8,
+                            &scratch.inter_buf[..inflated],
+                            dst,
+                            &mut scratch.bc_scratch,
+                            gpu_bcpack_hook,
+                        ),
+                        Err(ZlibError::BadHeader) => E_DSTORAGE_ZLIB_BAD_HEADER,
+                        Err(ZlibError::BadData) => E_DSTORAGE_ZLIB_BAD_DATA,
+                        Err(ZlibError::ParityFail) => E_DSTORAGE_ZLIB_PARITY_FAIL,
+                        Err(ZlibError::OutputTooSmall) => E_DSTORAGE_INVALID_INTERMEDIATE_SIZE,
+                    }
+                }
+            }
+        };
+        (hr, hr == S_OK)
+    })
 }
 
 #[cfg(test)]
@@ -396,5 +403,87 @@ mod tests {
         assert!(lookup_gpu_bcpack_hook(&weak_t).is_some());
         drop(transient);
         assert!(lookup_gpu_bcpack_hook(&weak_t).is_none());
+    }
+
+    #[test]
+    fn execute_request_pins_cold_armed_destination_via_explicit_host_without_tls_guard() {
+        use std::sync::atomic::Ordering;
+        use vk_memory::{
+            AddressSpace, AddressSpaceConfig, FrameState, PAGE_SIZE, SectionView,
+            VirtualPageProtectOps, WritePolicy,
+        };
+
+        let host = HleHostState::new();
+        let prot = Arc::new(VirtualPageProtectOps::new());
+        let mut backing = vec![0u8; (PAGE_SIZE as usize) * 2];
+        let raw_ptr = backing.as_mut_ptr() as usize;
+        let aligned_va = (raw_ptr + (PAGE_SIZE as usize - 1)) & !(PAGE_SIZE as usize - 1);
+        let aligned_va_u64 = aligned_va as u64;
+        prot.register_page(aligned_va_u64, 1, false);
+        let space = Arc::new(
+            AddressSpace::try_new(AddressSpaceConfig::default(), prot).expect("space"),
+        );
+        let sec = SectionView::try_new_zeroed().expect("section view");
+        sec.write_bytes(0, &[0xAA; 64]).expect("seed bytes");
+        let frame = space
+            .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+            .expect("frame");
+        space
+            .map_va(aligned_va_u64, frame, 1, AddressSpace::mapped_flags(false))
+            .expect("map page");
+
+        // Arm the cold frame so `IS_GUARDED` is set and state is `SharedClean`.
+        let credit = space.submit_credits().acquire().expect("submit credit");
+        let _snap = space
+            .capture_submission_snapshot(credit)
+            .expect("capture_submission_snapshot");
+        assert!(space.is_va_guarded(aligned_va_u64));
+        assert_eq!(
+            space.watch_entry(frame.id).unwrap().load_state(Ordering::Acquire),
+            FrameState::SharedClean
+        );
+
+        host.attach_address_space(Arc::clone(&space));
+        let src = [0x42u8; 64];
+        let req = CapturedRequest {
+            options: DStorageRequestOptions {
+                as_u64: DSTORAGE_OPT_SOURCE_MEMORY,
+            },
+            file: None,
+            file_offset: 0,
+            source_addr: src.as_ptr() as usize,
+            source_size: src.len(),
+            dest_addr: aligned_va,
+            dest_size: src.len(),
+            intermediate_size: 0,
+            cancellation_tag: 0,
+        };
+
+        // Run on a brand-new thread with NO thread-local `ActiveHleGuard` and NO process-wide host.
+        let host_for_thread = Arc::clone(&host);
+        let hr = std::thread::spawn(move || {
+            let mut scratch = WorkerScratch::default();
+            execute_request(
+                Some(host_for_thread.as_ref()),
+                &req,
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+                &mut scratch,
+                None,
+            )
+        })
+        .join()
+        .expect("worker thread join");
+        assert_eq!(hr, S_OK);
+        assert!(
+            !space.is_va_guarded(aligned_va_u64),
+            "explicit host pin must clear IS_GUARDED on worker thread without ActiveHleGuard"
+        );
+        assert_eq!(
+            space.watch_entry(frame.id).unwrap().load_state(Ordering::Acquire),
+            FrameState::CpuDirty
+        );
+        // SAFETY: `aligned_va` lies inside `backing` and was written by `execute_request`.
+        let written = unsafe { std::slice::from_raw_parts(aligned_va as *const u8, src.len()) };
+        assert_eq!(written, &src);
     }
 }

@@ -192,6 +192,22 @@ pub fn is_offline_net_dll(dll: &str) -> bool {
     )
 }
 
+/// Returns `true` if `dll` belongs to the Win32 `user32` / `ext-ms-win-rtcore-ntuser-*` /
+/// `api-ms-win-rtcore-ntuser-*` family intercepted for single-window guest hosting.
+pub fn is_ntuser_dll(dll: &str) -> bool {
+    let norm = normalize_dll_name(dll);
+    norm == "user32"
+        || norm.starts_with("ext-ms-win-rtcore-ntuser-")
+        || norm.starts_with("api-ms-win-rtcore-ntuser-")
+}
+
+/// Resolves a single-window synthetic NTUser (`user32` / `ext-ms-win-rtcore-ntuser-*`) export to
+/// its portable `extern "win64"` Rust implementation so guest `CreateWindowEx*` / `ShowWindow`
+/// calls never open a duplicate blank OS window alongside the host presentation window.
+pub fn resolve_ntuser_export(name: &str) -> Option<usize> {
+    win32_resolve_tables::resolve_ntuser(name)
+}
+
 /// Resolves an offline-safe network guard export (`ws2_32`, `winhttp`, `wininet`) to a portable
 /// `extern "win64"` Rust stub that never performs host network I/O.
 pub fn resolve_offline_net_export(dll: &str, name: &str) -> Option<usize> {
@@ -687,6 +703,26 @@ fn resolve_bvh_builder(name: &str) -> Option<usize> {
         "BuildRaytracingAccelerationStructureBatched2X" => {
             d3d12_bridge::bvh_build_as_batched_2x as *const () as usize
         }
+        // Standard Xbox GDK MSVC C++ member exports of `XboxBvhBuilder.dll`.
+        "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z" => {
+            d3d12_bridge::bvh_cpp_ctor as *const () as usize
+        }
+        "??1XboxBvhBuilder@@QEAA@XZ" => d3d12_bridge::bvh_cpp_dtor as *const () as usize,
+        "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z" => {
+            d3d12_bridge::bvh_cpp_set_64bit_morton_codes as *const () as usize
+        }
+        "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z" => {
+            d3d12_bridge::bvh_cpp_get_prebuild_info as *const () as usize
+        }
+        "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z" => {
+            d3d12_bridge::bvh_cpp_build_as_batched_2x as *const () as usize
+        }
+        "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z" => {
+            d3d12_bridge::bvh_cpp_copy_as as *const () as usize
+        }
+        "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z" => {
+            d3d12_bridge::bvh_cpp_rehydrate_as_batched_2x as *const () as usize
+        }
         _ => return None,
     };
     Some(addr)
@@ -770,5 +806,249 @@ mod tests {
         assert!(resolve_xbox_only_export("ntdll.dll", "RtlVirtualUnwind").is_none());
         assert!(resolve_xbox_only_export("ucrtbase.dll", "malloc").is_none());
         assert!(resolve_xbox_only_export("user32.dll", "GetMessageW").is_none());
+    }
+
+    #[test]
+    fn xbox_bvh_builder_msvc_member_exports_resolve_and_return_nonzero_prebuild_info() {
+        let syms = [
+            "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
+            "??1XboxBvhBuilder@@QEAA@XZ",
+            "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z",
+            "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+        ];
+        for sym in syms {
+            assert!(
+                resolve_xbox_only_export("XboxBvhBuilder.dll", sym).is_some(),
+                "missing XboxBvhBuilder export {sym}"
+            );
+        }
+
+        let mut dummy_this = 0u64;
+        let this_ptr = (&mut dummy_this as *mut u64).cast::<std::ffi::c_void>();
+        assert_eq!(d3d12_bridge::bvh_cpp_ctor(this_ptr, std::ptr::null_mut(), 1), this_ptr);
+        d3d12_bridge::bvh_cpp_set_64bit_morton_codes(this_ptr, 1);
+
+        let inputs = vk_d3d12x::D3d12BuildRaytracingAsInputs {
+            as_type: 0, // TopLevel
+            flags: 0,
+            num_descs: 16,
+            descs_layout: 0,
+            descs: 0,
+        };
+        let mut out = vk_d3d12x::D3d12RaytracingAsPrebuildInfo::default();
+        // SAFETY: Valid stack-allocated `inputs` and `out` structs.
+        unsafe {
+            d3d12_bridge::bvh_cpp_get_prebuild_info(
+                this_ptr,
+                &inputs,
+                std::ptr::null(),
+                &mut out,
+            );
+        }
+        assert!(
+            out.result_data_max_size_in_bytes >= 256,
+            "BVH prebuild must write non-zero aligned result size, got {}",
+            out.result_data_max_size_in_bytes
+        );
+        assert_eq!(out.result_data_max_size_in_bytes % 256, 0);
+        assert_eq!(
+            d3d12_bridge::bvh_cpp_rehydrate_as_batched_2x(
+                this_ptr,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            d3d12_bridge::S_OK
+        );
+        d3d12_bridge::bvh_cpp_dtor(this_ptr);
+    }
+
+    #[test]
+    fn single_window_ntuser_exports_cover_lifecycle_and_unaligned_rects() {
+        use crate::host_state::HleHostState;
+        use crate::win32_ntuser_mf::{
+            CreateWindowExA, DestroyWindow, GetClientRect, GetForegroundWindow, GetWindowRect,
+            IsWindow, IsWindowVisible, PostMessageW, PeekMessageA, SetWindowPos, SetWindowTextA,
+            ShowWindow, UpdateWindow, Win32Rect,
+        };
+
+        assert!(is_ntuser_dll("user32.dll"));
+        assert!(is_ntuser_dll("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll"));
+        assert!(is_ntuser_dll("ext-ms-win-rtcore-ntuser-message-l1-1-0.dll"));
+        assert!(!is_ntuser_dll("kernel32.dll"));
+        assert!(resolve_ntuser_export("CreateWindowExA").is_some());
+        assert!(resolve_ntuser_export("GetClientRect").is_some());
+        assert!(resolve_ntuser_export("DestroyWindow").is_some());
+
+        let host = HleHostState::new();
+        host.set_display_extent(1280, 720);
+        let _guard = host.activate();
+
+        // SAFETY: Valid NUL-terminated ASCII strings.
+        let hwnd = unsafe {
+            CreateWindowExA(
+                0,
+                c"TestCls".as_ptr().cast::<u8>(),
+                c"TestWin".as_ptr().cast::<u8>(),
+                0,
+                0,
+                0,
+                1920,
+                1080,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        assert_eq!(IsWindow(hwnd), 1);
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        assert_eq!(ShowWindow(hwnd, 5), 0);
+        assert_eq!(IsWindowVisible(hwnd), 1);
+        assert_eq!(UpdateWindow(hwnd), 1);
+        assert_eq!(GetForegroundWindow(), hwnd);
+
+        // Verify unaligned `RECT*` writes succeed with zero UB.
+        let mut raw_buf = [0u8; 24];
+        let unaligned_rect = raw_buf.as_mut_ptr().wrapping_add(1).cast::<Win32Rect>();
+        // SAFETY: 16 writable bytes at byte offset 1 inside 24-byte stack buffer.
+        assert_eq!(unsafe { GetClientRect(hwnd, unaligned_rect) }, 1);
+        // SAFETY: Reading back unaligned `Win32Rect` written above.
+        let rect = unsafe { std::ptr::read_unaligned(unaligned_rect) };
+        assert_eq!(rect, Win32Rect { left: 0, top: 0, right: 1280, bottom: 720 });
+
+        assert_eq!(SetWindowPos(hwnd, 0, 10, 20, 640, 360, 0), 1);
+        // SAFETY: 16 writable bytes at byte offset 1 inside 24-byte stack buffer.
+        assert_eq!(unsafe { GetWindowRect(hwnd, unaligned_rect) }, 1);
+        // SAFETY: Reading back unaligned `Win32Rect` written above.
+        let wrect = unsafe { std::ptr::read_unaligned(unaligned_rect) };
+        assert_eq!(wrect, Win32Rect { left: 10, top: 20, right: 650, bottom: 380 });
+
+        // SAFETY: Valid NUL-terminated ASCII string.
+        assert_eq!(unsafe { SetWindowTextA(hwnd, c"Updated".as_ptr().cast::<u8>()) }, 1);
+        assert_eq!(crate::win32_ntuser_mf::ntuser_window_title(hwnd).as_deref(), Some("Updated"));
+
+        assert_eq!(PostMessageW(hwnd, 0x0401, 7, 9), 1);
+        let mut msg = crate::win32_ext_state::Win32Msg {
+            hwnd: 0,
+            message: 0,
+            _pad0: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _pad1: 0,
+        };
+        // SAFETY: Valid stack `Win32Msg`.
+        assert_eq!(unsafe { PeekMessageA(&mut msg, hwnd, 0, 0, 1) }, 1);
+        assert_eq!(msg.message, 0x0401);
+        assert_eq!(msg.wparam, 7);
+        assert_eq!(msg.lparam, 9);
+
+        assert_eq!(DestroyWindow(hwnd), 1);
+        assert_eq!(IsWindow(hwnd), 0);
+        assert_eq!(DestroyWindow(hwnd), 0);
+        assert_eq!(host.last_error(), 1400);
+    }
+
+    #[test]
+    fn ntuser_register_class_accepts_atoms_and_unaligned_utf16_strings() {
+        use crate::win32_ntuser_mf::{
+            CreateWindowExW, DestroyWindow, RegisterClassExA, RegisterClassExW, SetWindowTextW,
+            WndClassExA, WndClassExW, ntuser_window_title,
+        };
+
+        let host = crate::host_state::HleHostState::new();
+        let _guard = host.activate();
+
+        // Class atom (`< 0x10000`) passed in `lpsz_class_name` must NOT dereference low memory.
+        let wc_a = WndClassExA {
+            cb_size: std::mem::size_of::<WndClassExA>() as u32,
+            style: 0,
+            lpfn_wnd_proc: std::ptr::null(),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: 0,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: 0xC001usize as *const u8,
+            h_icon_sm: 0,
+        };
+        // SAFETY: Valid stack `WndClassExA` whose class name is a Win32 atom (`< 0x10000`).
+        assert_ne!(unsafe { RegisterClassExA(&wc_a) }, 0);
+
+        let wc_w_atom = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: std::ptr::null(),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: 0,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: 0xC002usize as *const u16,
+            h_icon_sm: 0,
+        };
+        // SAFETY: Valid stack `WndClassExW` whose class name is a Win32 atom (`< 0x10000`).
+        assert_ne!(unsafe { RegisterClassExW(&wc_w_atom) }, 0);
+
+        // Odd-aligned (byte offset 1) UTF-16LE strings must be read cleanly without dropping.
+        let encode_odd = |s: &str| -> Vec<u8> {
+            let mut bytes = vec![0xEEu8]; // force odd address alignment
+            for unit in s.encode_utf16().chain(std::iter::once(0u16)) {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes
+        };
+        let cls_bytes = encode_odd("OddClassW");
+        let title1_bytes = encode_odd("OddTitle1");
+        let title2_bytes = encode_odd("OddTitle2");
+        let cls_ptr = cls_bytes.as_ptr().wrapping_add(1).cast::<u16>();
+        let title1_ptr = title1_bytes.as_ptr().wrapping_add(1).cast::<u16>();
+        let title2_ptr = title2_bytes.as_ptr().wrapping_add(1).cast::<u16>();
+        assert_eq!((cls_ptr as usize) % 2, 1);
+
+        let wc_w = WndClassExW {
+            lpsz_class_name: cls_ptr,
+            ..wc_w_atom
+        };
+        // SAFETY: Unaligned NUL-terminated UTF-16LE class string is handled via `read_unaligned`.
+        let atom = unsafe { RegisterClassExW(&wc_w) };
+        assert_ne!(atom, 0);
+
+        // SAFETY: Both UTF-16LE strings are NUL-terminated at odd byte alignment.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls_ptr,
+                title1_ptr,
+                0,
+                0,
+                0,
+                800,
+                600,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        assert_eq!(ntuser_window_title(hwnd).as_deref(), Some("OddTitle1"));
+
+        // SAFETY: Unaligned NUL-terminated UTF-16LE title string.
+        assert_eq!(unsafe { SetWindowTextW(hwnd, title2_ptr) }, 1);
+        assert_eq!(ntuser_window_title(hwnd).as_deref(), Some("OddTitle2"));
+        assert_eq!(DestroyWindow(hwnd), 1);
     }
 }

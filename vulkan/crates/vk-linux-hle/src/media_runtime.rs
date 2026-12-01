@@ -409,6 +409,23 @@ fn run_win32_input_pump_loop(
         let pumped = events.len() as u64;
         for ev in &events {
             win32_input.apply_window_event(ev);
+            match *ev {
+                vk_os_pal::WindowEvent::CloseRequested => {
+                    for win in host.ext.lock().ntuser_windows.values_mut() {
+                        win.closed = true;
+                    }
+                }
+                vk_os_pal::WindowEvent::Resized(ext) if ext.width > 0 && ext.height > 0 => {
+                    let (w, h) = (ext.width as i32, ext.height as i32);
+                    let mut st = host.ext.lock();
+                    st.ntuser_display_extent = Some((w, h));
+                    for win in st.ntuser_windows.values_mut() {
+                        win.width = w;
+                        win.height = h;
+                    }
+                }
+                _ => {}
+            }
         }
         win32_input.poll();
         {

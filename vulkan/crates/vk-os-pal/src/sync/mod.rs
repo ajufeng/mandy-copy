@@ -13,6 +13,33 @@ pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
+/// Signals a native OS Win32 event `HANDLE` (`SetEvent` on Windows; always `false` elsewhere).
+#[inline]
+pub fn signal_native_event_handle(handle: usize) -> bool {
+    #[cfg(windows)]
+    {
+        windows::signal_native_event_handle(handle)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+/// Sets the calling thread's native Win32 last-error code (`SetLastError` on Windows; no-op elsewhere).
+#[inline]
+pub fn set_native_last_error(code: u32) {
+    #[cfg(windows)]
+    {
+        windows::set_native_last_error(code);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = code;
+    }
+}
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};

@@ -649,6 +649,16 @@ pub(crate) fn execute_native_pe(
     }
     let ntsync_backend = format!("{:?}", host_state.ntsync_backend());
     let backends = interactive.attach_to_hle_host(&host_state);
+    let win_ext = interactive.surface_extent();
+    host_state.set_display_extent(win_ext.width, win_ext.height);
+    tracing::info!(
+        presentation = backends.presentation_mode.as_str(),
+        audio = backends.audio_backend.as_str(),
+        input = backends.input_backend.as_str(),
+        width = win_ext.width,
+        height = win_ext.height,
+        "attached Windows interactive host backends"
+    );
     // Activate both thread-local and process-wide weak host bindings so native Win32
     // `CreateThread` workers spawned by the guest also reach `host_state` in Xbox shims.
     let _hle_guard = host_state.activate();
@@ -678,13 +688,14 @@ pub(crate) fn execute_native_pe(
     }
 
     let cache_dir = default_cache_dir();
-    let mut image_set = WinPeImageSet::load_executable(
+    let mut image_set = WinPeImageSet::load_executable_with_overlay(
         main_mod_name,
         params.bytes,
         &search_dirs,
         &cache_dir,
         &resolver,
         params.vfs_root.map(Path::to_path_buf),
+        _overlay_guard.as_ref().map(|g| g.path.clone()),
         !params.no_sidecars,
     )
     .map_err(|e| format!("failed to map Windows PE32+ image set: {e}"))?;

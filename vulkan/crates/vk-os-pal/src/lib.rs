@@ -33,7 +33,8 @@ pub use host_io::{
 };
 pub use sync::{
     MAX_WAIT_OBJECTS, NtSyncBackendKind, NtSyncDriver, NtSyncObject, NtWaitResult, WaitResult,
-    wait_on_address_u64, wake_by_address_all, wake_by_address_single,
+    set_native_last_error, signal_native_event_handle, wait_on_address_u64, wake_by_address_all,
+    wake_by_address_single,
 };
 pub use teb::{
     GsBaseMechanism, GuestClientId, GuestPeb, GuestTeb, TEB_INLINE_TLS_SLOTS,

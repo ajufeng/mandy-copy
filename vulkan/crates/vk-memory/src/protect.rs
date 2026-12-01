@@ -8,6 +8,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::error::MemoryError;
 use crate::va_map::{PAGE_SIZE, align_down_page};
 
+/// Outcome returned by [`PageProtectOps::protect_read_only_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectRoOutcome {
+    /// OS page protection was updated to read-only (`PAGE_READONLY` / `PAGE_EXECUTE_READ`).
+    Protected,
+    /// Target VA is not CPU-committed (`MEM_RESERVE` / `MEM_FREE`, e.g., a GPU-only sparse tile
+    /// alias); CPU writes already fault in hardware, so callers clear `IS_GUARDED` without
+    /// marking the underlying frame dirty or emitting a warning.
+    NotCpuCommitted,
+}
+
 /// OS page-protection and `MEM_PRIVATE` write-watch interface.
 ///
 /// Production Windows builds use `Win32PageProtectOps`; Linux and Layer 1 tests use
@@ -16,6 +27,19 @@ pub trait PageProtectOps: Send + Sync {
     /// Protects `[va, va + byte_len)` as read-only (`PAGE_READONLY` or `PAGE_EXECUTE_READ`).
     fn protect_read_only(&self, va: u64, byte_len: u64, orig_exec: bool)
         -> Result<(), MemoryError>;
+
+    /// Protects `[va, va + byte_len)` as read-only, distinguishing genuine protection failures
+    /// from uncommitted (`MEM_RESERVE` / `MEM_FREE`) GPU-only VA aliases on Windows.
+    #[inline]
+    fn protect_read_only_checked(
+        &self,
+        va: u64,
+        byte_len: u64,
+        orig_exec: bool,
+    ) -> Result<ProtectRoOutcome, MemoryError> {
+        self.protect_read_only(va, byte_len, orig_exec)
+            .map(|()| ProtectRoOutcome::Protected)
+    }
 
     /// Restores write permissions (`PAGE_READWRITE` or `PAGE_EXECUTE_READWRITE`).
     fn protect_read_write(
@@ -36,6 +60,17 @@ pub trait PageProtectOps: Send + Sync {
         byte_len: u64,
         out_pages: &mut Vec<u64>,
     ) -> Result<(), MemoryError>;
+
+    /// Maximum byte length of a single coalesced `protect_read_only` call.
+    ///
+    /// Linux `mprotect` coalesces across adjacent 64 KiB mappings freely (`u64::MAX`), whereas
+    /// Win32 `VirtualProtect` rejects (`ERROR_INVALID_ADDRESS`) any call that crosses distinct
+    /// 64 KiB `MapViewOfFile3` allocation bases; `Win32PageProtectOps` overrides this to
+    /// [`PAGE_SIZE`].
+    #[inline]
+    fn max_protect_run_bytes(&self) -> u64 {
+        u64::MAX
+    }
 }
 
 /// Real Win32 `VirtualProtect` + `GetWriteWatch` implementation.
@@ -80,6 +115,58 @@ impl PageProtectOps for Win32PageProtectOps {
                 len: byte_len,
                 detail: format!("Win32 VirtualProtect(RO) failed with error {err}"),
             })
+        }
+    }
+
+    fn protect_read_only_checked(
+        &self,
+        va: u64,
+        byte_len: u64,
+        orig_exec: bool,
+    ) -> Result<ProtectRoOutcome, MemoryError> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        match self.protect_read_only(va, byte_len, orig_exec) {
+            Ok(()) => Ok(ProtectRoOutcome::Protected),
+            Err(err) => {
+                if byte_len == PAGE_SIZE {
+                    // Verify EVERY OS sub-region across the full 64 KiB guest page `[va, va + PAGE_SIZE)`
+                    // is non-committed (`State != MEM_COMMIT`). A partially committed 64 KiB page
+                    // (e.g., first 4 KiB reserved, remainder committed RW) must still return `Err`
+                    // so `arm_cold_mapped_frames` keeps the frame dirty instead of dropping tracking.
+                    let mut cursor = va as usize;
+                    let end = cursor.saturating_add(PAGE_SIZE as usize);
+                    let mut all_uncommitted = end > cursor;
+                    while cursor < end {
+                        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct safe to zero-init.
+                        let mut mbi: MEMORY_BASIC_INFORMATION =
+                            unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+                        // SAFETY: `VirtualQuery` inspects virtual memory metadata without dereferencing.
+                        let queried = unsafe {
+                            VirtualQuery(
+                                cursor as *const core::ffi::c_void,
+                                &mut mbi,
+                                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                            )
+                        };
+                        if queried == 0 || mbi.State == MEM_COMMIT || mbi.RegionSize == 0 {
+                            all_uncommitted = false;
+                            break;
+                        }
+                        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+                        if region_end <= cursor {
+                            all_uncommitted = false;
+                            break;
+                        }
+                        cursor = region_end;
+                    }
+                    if all_uncommitted {
+                        return Ok(ProtectRoOutcome::NotCpuCommitted);
+                    }
+                }
+                Err(err)
+            }
         }
     }
 
@@ -177,6 +264,11 @@ impl PageProtectOps for Win32PageProtectOps {
         }
         Ok(())
     }
+
+    #[inline]
+    fn max_protect_run_bytes(&self) -> u64 {
+        PAGE_SIZE
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,7 +279,6 @@ struct VirtualPageState {
     write_watch_dirty: bool,
 }
 
-#[derive(Default)]
 struct VirtualProtectInner {
     pages: FxHashMap<u64, VirtualPageState>,
     fail_protect_vas: FxHashSet<u64>,
@@ -195,21 +286,46 @@ struct VirtualProtectInner {
     rw_calls: u64,
     max_ro_batch_pages: u64,
     ro_batches: Vec<(u64, u64)>,
+    max_protect_run_bytes: u64,
 }
 
 /// Deterministic in-memory [`PageProtectOps`] simulator for portable Layer 1 & stress tests.
 ///
 /// Enforces Win32 reservation-boundary rules: any `VirtualProtect` spanning distinct
 /// `reservation_id`s or unmapped pages fails with [`MemoryError::ProtectFailed`].
-#[derive(Default)]
 pub struct VirtualPageProtectOps {
     inner: Mutex<VirtualProtectInner>,
 }
 
+impl Default for VirtualPageProtectOps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VirtualPageProtectOps {
-    /// Creates a fresh empty virtual protection tracker.
+    /// Creates a fresh empty virtual protection tracker with unbounded coalescing (`u64::MAX`).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(VirtualProtectInner {
+                pages: FxHashMap::default(),
+                fail_protect_vas: FxHashSet::default(),
+                ro_calls: 0,
+                rw_calls: 0,
+                max_ro_batch_pages: 0,
+                ro_batches: Vec::new(),
+                max_protect_run_bytes: u64::MAX,
+            }),
+        }
+    }
+
+    /// Creates a virtual protection tracker enforcing Win32 per-view (`64 KiB`) `VirtualProtect`
+    /// boundaries: `max_protect_run_bytes()` returns [`PAGE_SIZE`], and any `protect_read_only`
+    /// call spanning more than one 64 KiB view fails with [`MemoryError::ProtectFailed`].
+    pub fn new_per_view_64k() -> Self {
+        let ops = Self::new();
+        ops.inner.lock().max_protect_run_bytes = PAGE_SIZE;
+        ops
     }
 
     /// Registers a live 64 KiB page belonging to `reservation_id`.
@@ -284,6 +400,16 @@ impl PageProtectOps for VirtualPageProtectOps {
         }
         let num_pages = byte_len / PAGE_SIZE;
         let mut g = self.inner.lock();
+        if byte_len > g.max_protect_run_bytes {
+            return Err(MemoryError::ProtectFailed {
+                va,
+                len: byte_len,
+                detail: format!(
+                    "cross-view VirtualProtect ({byte_len} bytes exceeds max_protect_run_bytes {})",
+                    g.max_protect_run_bytes
+                ),
+            });
+        }
         let mut expected_res: Option<u32> = None;
 
         for i in 0..num_pages {
@@ -400,5 +526,9 @@ impl PageProtectOps for VirtualPageProtectOps {
             }
         }
         Ok(())
+    }
+
+    fn max_protect_run_bytes(&self) -> u64 {
+        self.inner.lock().max_protect_run_bytes
     }
 }

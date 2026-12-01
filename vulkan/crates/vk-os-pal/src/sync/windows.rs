@@ -234,3 +234,23 @@ impl NtSyncDriver {
         self.table.wait_all(&ids[..objs.len()], owner, timeout)
     }
 }
+
+/// Signals a native Win32 `HANDLE` event (`kernel32!SetEvent`), returning `true` on success.
+///
+/// Used by portable Xbox shims (`dstorage_xs`, `xapu`) when a guest running under Windows/Wine
+/// passes a native Win32 event handle created via `kernel32!CreateEventW`.
+pub fn signal_native_event_handle(handle: usize) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    // SAFETY: Caller passes an opaque Win32 event `HANDLE`; `SetEvent` validates the handle table
+    // entry safely and returns `0` (`ERROR_INVALID_HANDLE`) if invalid.
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(handle as *mut core::ffi::c_void) != 0 }
+}
+
+/// Sets the calling thread's native Win32 last-error code (`kernel32!SetLastError`).
+#[inline]
+pub fn set_native_last_error(code: u32) {
+    // SAFETY: `SetLastError` is always safe to call on any Win32 thread.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(code) };
+}

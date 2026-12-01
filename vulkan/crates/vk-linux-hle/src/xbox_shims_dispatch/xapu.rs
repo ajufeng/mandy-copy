@@ -669,11 +669,17 @@ pub unsafe extern "win64" fn XApuEnqueueCommand(
             }
         }
         if (cmd_options & XAPU_OPT_SIGNAL_WHEN_DONE) != 0 && event_handle != 0 {
-            with_active_host((), |host| {
+            let signaled_hle = with_active_host(false, |host| {
                 if let Some(ev) = host.handles.lock().get_event(event_handle) {
                     let _ = ev.set_event();
+                    true
+                } else {
+                    false
                 }
             });
+            if !signaled_hle {
+                let _ = vk_os_pal::signal_native_event_handle(event_handle);
+            }
         }
         S_OK
     })

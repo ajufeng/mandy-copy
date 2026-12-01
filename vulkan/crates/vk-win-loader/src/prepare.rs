@@ -397,13 +397,33 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                // On Windows, `PathBuf::push("\\")` after a `Prefix("Z:")` replaces the prefix
+                // with a drive-relative root `\`. Append the separator directly so `Z:\` stays
+                // rooted on its original drive.
+                if out.as_os_str().is_empty() {
+                    out.push(comp.as_os_str());
+                } else {
+                    let mut raw = out.into_os_string();
+                    raw.push(comp.as_os_str());
+                    out = PathBuf::from(raw);
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
                     out.push(comp.as_os_str());
                 }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(seg) => out.push(seg),
         }
     }
     out
@@ -692,10 +712,20 @@ mod tests {
     #[test]
     fn ensure_outside_repo_rejects_dotdot_and_symlink_into_repo() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let dotdot = manifest_dir.join("..").join("vk-win-loader").join("nonexistent-cache");
+        // Cross-compiled Windows binaries running under Wine receive a Linux `CARGO_MANIFEST_DIR`
+        // that does not exist in the Win32 namespace; fall back to `current_dir()` when it lies
+        // inside the repo so the test exercises real filesystem canonicalization under Wine too.
+        let repo_dir = if manifest_dir.is_absolute() && manifest_dir.exists() {
+            manifest_dir
+        } else {
+            std::env::current_dir().expect("current_dir")
+        };
+        let leaf = repo_dir.file_name().expect("repo_dir leaf");
+        let dotdot = repo_dir.join("..").join(leaf).join("nonexistent-cache");
+        let res = ensure_outside_repo(&dotdot);
         assert!(
-            matches!(ensure_outside_repo(&dotdot), Err(WinLoaderError::CacheDirInsideRepo(_))),
-            "non-existent path with `..` inside repo must be rejected"
+            matches!(res, Err(WinLoaderError::CacheDirInsideRepo(_))),
+            "non-existent path with `..` inside repo must be rejected (dotdot={dotdot:?}, res={res:?})"
         );
 
         #[cfg(unix)]
@@ -707,7 +737,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&link_parent);
             std::fs::create_dir_all(&link_parent).unwrap();
             let link = link_parent.join("repo-link");
-            std::os::unix::fs::symlink(&manifest_dir, &link).unwrap();
+            std::os::unix::fs::symlink(&repo_dir, &link).unwrap();
             let through_link = link.join("nested-nonexistent");
             assert!(
                 matches!(

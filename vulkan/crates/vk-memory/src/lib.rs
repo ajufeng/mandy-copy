@@ -57,7 +57,7 @@ pub use lock::{
 pub use piece_hash::{
     DEFAULT_PIECE_HASH_LRU_CAP_BYTES, HASH_TABLE_BYTES_PER_FRAME, PieceHashStore,
 };
-pub use protect::{PageProtectOps, VirtualPageProtectOps};
+pub use protect::{PageProtectOps, ProtectRoOutcome, VirtualPageProtectOps};
 #[cfg(windows)]
 pub use protect::Win32PageProtectOps;
 pub use radix::{

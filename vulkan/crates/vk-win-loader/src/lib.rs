@@ -27,8 +27,9 @@ pub mod tls_redirect;
 
 pub use error::WinLoaderError;
 pub use hybrid_resolver::{
-    HybridResolution, ImportProvenance, ScopedWinGuestContext, VfsPathResolution,
+    HybridResolution, ImportProvenance, ScopedWinGuestContext, VfsAccessMode, VfsPathResolution,
     WindowsHybridResolver, is_kernel_dll, translate_guest_vfs_path,
+    translate_guest_vfs_path_with_overlay,
 };
 pub use loader::BindReport;
 #[cfg(windows)]

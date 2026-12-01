@@ -321,6 +321,7 @@ impl AddressSpace {
                 watch.inc_kernel_pin();
                 watch.bump_write_seq();
 
+                let mut unprotected = false;
                 if leaf.is_guarded() {
                     if let Err(err) = self.os_protect.protect_read_write(
                         page_va,
@@ -342,11 +343,13 @@ impl AddressSpace {
                         leaf,
                         leaf.with_guarded(false).with_veh_unprotected(true),
                     );
+                    unprotected = true;
                 }
 
                 pinned.push(PinnedPage {
                     va: page_va,
                     frame_id: PhysFrameId(leaf.frame_id),
+                    unprotected,
                 });
             }
 
@@ -386,6 +389,11 @@ impl AddressSpace {
 struct PinnedPage {
     va: u64,
     frame_id: PhysFrameId,
+    /// True if `begin_kernel_write` cleared `MAP_FLAG_IS_GUARDED` and restored RW protection.
+    /// Even if the caller finishes with `written == false` (e.g., EOF/failed `ReadFile` or
+    /// partial DirectStorage error), the page is now RW and unguarded so it must stay `CpuDirty`
+    /// in `dirty` to prevent silent permanent loss of subsequent guest CPU writes.
+    unprotected: bool,
 }
 
 /// RAII guard for host kernel writes (`ReadFile` / DirectStorage) into tracked guest pages.
@@ -420,7 +428,7 @@ impl<'a> KernelWritePin<'a> {
             if let Some(watch) = self.space.watch.get(entry.frame_id.index()) {
                 watch.dec_kernel_pin();
                 watch.bump_write_seq();
-                if written {
+                if written || entry.unprotected {
                     watch.set_state(FrameState::CpuDirty);
                     self.space.dirty.set(entry.frame_id);
                 }
@@ -469,6 +477,64 @@ mod tests {
         assert!(!space.read_mapped_page_slice(base_va + PAGE_SIZE - 4, &mut dst));
         // Unmapped VA returns false.
         assert!(!space.read_mapped_page_slice(base_va + PAGE_SIZE, &mut dst));
+    }
+
+    #[test]
+    fn kernel_write_pin_finish_false_keeps_unprotected_cold_page_dirty_for_rearm() {
+        let prot = Arc::new(VirtualPageProtectOps::new());
+        let base_va = 0x0000_000E_0020_0000u64;
+        prot.register_page(base_va, 1, false);
+        let space = AddressSpace::try_new(AddressSpaceConfig::default(), prot).expect("space");
+        let sec = SectionView::try_new_zeroed().expect("section view");
+        sec.write_bytes(0, &[0xAB; 64]).expect("seed bytes");
+        let frame = space
+            .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+            .expect("frame");
+        space
+            .map_va(base_va, frame, 1, AddressSpace::mapped_flags(false))
+            .expect("map page");
+
+        // Snapshot transitions the cold page to `SharedClean` and arms `IS_GUARDED` (RO).
+        let credit1 = space.submit_credits().acquire().expect("submit credit 1");
+        let snap1 = space
+            .capture_submission_snapshot(credit1)
+            .expect("capture snapshot 1");
+        assert_eq!(snap1.delta.spans.len(), 1);
+        assert!(space.is_va_guarded(base_va), "cold page should be guarded after first submit");
+        assert_eq!(
+            space.watch_entry(frame.id).unwrap().load_state(Ordering::Acquire),
+            FrameState::SharedClean
+        );
+
+        // Pinning for a kernel write clears `IS_GUARDED` and unprotects to RW.
+        let pin = space
+            .begin_kernel_write(base_va, 64)
+            .expect("begin_kernel_write");
+        assert_eq!(pin.pinned_page_count(), 1);
+        assert!(!space.is_va_guarded(base_va), "pin must unprotect guarded page");
+
+        // Even when the host syscall fails / hits EOF (`written = false`), the page is now RW
+        // and unguarded, so it must remain `CpuDirty` in `dirty` and be re-armed on next submit.
+        pin.finish(false);
+        assert_eq!(
+            space.watch_entry(frame.id).unwrap().load_state(Ordering::Acquire),
+            FrameState::CpuDirty
+        );
+
+        let credit2 = space.submit_credits().acquire().expect("submit credit 2");
+        let snap2 = space
+            .capture_submission_snapshot(credit2)
+            .expect("capture snapshot 2");
+        assert!(
+            space.is_va_guarded(base_va),
+            "unprotected page finished with written=false must be re-armed on next submit"
+        );
+        assert_eq!(
+            space.watch_entry(frame.id).unwrap().load_state(Ordering::Acquire),
+            FrameState::SharedClean
+        );
+        drop(snap2);
+        drop(snap1);
     }
 }
 

@@ -523,6 +523,32 @@ mod win_impl {
             vfs_root: Option<PathBuf>,
             load_sidecars: bool,
         ) -> Result<Self, WinLoaderError> {
+            Self::load_executable_with_overlay(
+                pe_name,
+                pe_bytes,
+                search_dirs,
+                cache_dir,
+                resolver,
+                vfs_root,
+                None,
+                load_sidecars,
+            )
+        }
+
+        /// Loads a main PE32+ executable with both a read-only `--vfs-root` and a scoped writable
+        /// `vfs_overlay_root` so guest mutations (`T:`, `S:`, or writable relative paths) are
+        /// isolated inside `vfs_overlay_root` and never modify `vfs_root`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn load_executable_with_overlay(
+            pe_name: &str,
+            pe_bytes: &[u8],
+            search_dirs: &[PathBuf],
+            cache_dir: &Path,
+            resolver: &WindowsHybridResolver,
+            vfs_root: Option<PathBuf>,
+            vfs_overlay_root: Option<PathBuf>,
+            load_sidecars: bool,
+        ) -> Result<Self, WinLoaderError> {
             let prepared_main = prepare_pe(pe_bytes)?;
             let main = WinLoadedModule::load(pe_name, &prepared_main, cache_dir)?;
 
@@ -548,11 +574,12 @@ mod win_impl {
                 .as_ref()
                 .map(|root| root.join(pe_name))
                 .or_else(|| search_dirs.first().map(|dir| dir.join(pe_name)));
-            let guest_ctx = ScopedWinGuestContext::install(
+            let guest_ctx = ScopedWinGuestContext::install_with_overlay(
                 main.mapped_base(),
                 logical_main_path,
                 resolver.sidecar_map(),
                 vfs_root,
+                vfs_overlay_root,
             );
 
             let mut total_report = BindReport::default();

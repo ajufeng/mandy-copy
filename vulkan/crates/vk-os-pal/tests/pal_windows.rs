@@ -663,3 +663,184 @@ fn windows_win32_input_source_xinput_and_window_events() {
     assert!(src.pressed_keys().is_empty());
     assert_eq!(src.mouse_state().buttons, 0);
 }
+
+#[test]
+fn windows_per_view_arm_cold_across_adjacent_mapviewoffile3_and_uncommitted_tile_recovers_via_veh()
+{
+    use vk_memory::radix::FrameState;
+    use vk_os_pal::HostPageProtectOps;
+
+    let vmem = HostVirtualMemory::new();
+    const NUM_VIEWS: usize = 4;
+    let total_bytes = (NUM_VIEWS + 1) * PAGE_GRANULARITY;
+    let section = vmem
+        .create_section(NUM_VIEWS * PAGE_GRANULARITY)
+        .expect("create section for adjacent views");
+
+    // Reserve 5 contiguous 64 KiB placeholders below `MAX_GUEST_VA`:
+    // slots 0..4 hold 4 separate `MapViewOfFile3` views in the SAME reservation_id (1);
+    // slot 4 stays an uncommitted `MEM_RESERVE` placeholder simulating a GPU-only sparse tile VA.
+    let ph = vmem
+        .reserve_placeholder(Some(0x0000_0002_2000_0000usize), total_bytes)
+        .or_else(|_| vmem.reserve_placeholder(None, total_bytes))
+        .expect("reserve 5-page placeholder");
+    if (ph.base_va as u64).saturating_add(total_bytes as u64) > MAX_GUEST_VA {
+        // SAFETY: Releasing placeholder outside `MAX_GUEST_VA`.
+        unsafe {
+            vmem.release_placeholder(ph.base_va, ph.byte_len).unwrap();
+        }
+        return;
+    }
+
+    let mut cur_va = ph.base_va;
+    let mut rem = ph.byte_len;
+    let mut slots = Vec::with_capacity(NUM_VIEWS + 1);
+    while rem > PAGE_GRANULARITY {
+        // SAFETY: Splitting owned contiguous placeholder into 64 KiB granules.
+        let (head, tail) = unsafe { vmem.split_placeholder(cur_va, PAGE_GRANULARITY, rem) }
+            .expect("split placeholder");
+        slots.push(head);
+        cur_va = tail.base_va;
+        rem = tail.byte_len;
+    }
+    slots.push(vk_os_pal::PlaceholderHandle {
+        base_va: cur_va,
+        byte_len: rem,
+    });
+
+    let os_protect = Arc::new(HostPageProtectOps::new());
+    assert_eq!(os_protect.max_protect_run_bytes(), PAGE_SIZE);
+    let space = Arc::new(
+        AddressSpace::try_new(
+            AddressSpaceConfig {
+                max_frames: 64,
+                piece_hash_lru_cap_bytes: 1024 * 1024,
+                snapshot_ring_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+            Arc::clone(&os_protect) as Arc<dyn PageProtectOps>,
+        )
+        .expect("create AddressSpace"),
+    );
+
+    let mut views = Vec::with_capacity(NUM_VIEWS);
+    let mut frames = Vec::with_capacity(NUM_VIEWS);
+    let mut shadows = Vec::with_capacity(NUM_VIEWS);
+    for (i, slot) in slots.iter().take(NUM_VIEWS).enumerate() {
+        let off = (i * PAGE_GRANULARITY) as u64;
+        // SAFETY: `slot` is an exclusively owned 64 KiB placeholder.
+        let view = unsafe {
+            vmem.map_section_view(&section, off, slot.base_va, PAGE_GRANULARITY, PageProt::ReadWrite)
+        }
+        .expect("map adjacent 64 KiB view");
+        let shadow = map_section_shadow_view(&section, off, PAGE_GRANULARITY).expect("shadow");
+        shadow
+            .write_bytes(0, &((i as u32) + 0x100).to_le_bytes())
+            .unwrap();
+        let frame = space
+            .allocate_physical_frame(Some(Arc::clone(&shadow)), true, WritePolicy::CpuPreferred)
+            .expect("allocate physical frame");
+        space
+            .map_va(view.base_va as u64, frame, 1, MAP_FLAG_IS_MEM_MAPPED)
+            .expect("map_va");
+        views.push(view);
+        frames.push(frame);
+        shadows.push(shadow);
+    }
+
+    // Also alias `frames[0]` at slot 4 (uncommitted `MEM_RESERVE` placeholder, reservation_id=0).
+    let uncommitted_va = slots[NUM_VIEWS].base_va as u64;
+    space
+        .map_va(uncommitted_va, frames[0], 0, MAP_FLAG_IS_MEM_MAPPED)
+        .expect("map GPU-only uncommitted alias");
+
+    // Capture snapshot -> runs `arm_cold_mapped_frames` across all 4 adjacent `MapViewOfFile3`
+    // views in the SAME reservation plus the uncommitted GPU-only tile alias.
+    let credit = space.submit_credits().acquire().expect("submit credit");
+    let snap = space
+        .capture_submission_snapshot(credit)
+        .expect("capture_submission_snapshot");
+    assert_eq!(snap.delta.spans.len(), NUM_VIEWS);
+
+    for (i, view) in views.iter().enumerate() {
+        assert!(
+            space.is_va_guarded(view.base_va as u64),
+            "adjacent MapViewOfFile3 view {i} must be armed RO with zero cross-view errors"
+        );
+        assert_eq!(
+            space
+                .watch_entry(frames[i].id)
+                .unwrap()
+                .load_state(Ordering::Acquire),
+            FrameState::SharedClean,
+            "frame {i} must transition cleanly to SharedClean"
+        );
+    }
+    assert!(
+        !space.is_va_guarded(uncommitted_va),
+        "uncommitted GPU-only placeholder alias must clear IS_GUARDED without failing frame 0"
+    );
+
+    // Install live VEH and verify writes to EVERY adjacent view recover transparently.
+    let veh = WinVehGuard::install_for_address_space(Arc::clone(&space)).expect("install VEH");
+    for (i, view) in views.iter().enumerate() {
+        let marker = 0x5A00_0000u32 | (i as u32);
+        // SAFETY: `view.base_va` is a mapped 64 KiB section view guarded by `space` + `veh`.
+        unsafe {
+            ptr::write_volatile(view.base_va as *mut u32, marker);
+            assert_eq!(ptr::read_volatile(view.base_va as *const u32), marker);
+        }
+        assert!(!space.is_va_guarded(view.base_va as u64));
+        let mut read_back = [0u8; 4];
+        shadows[i].read_bytes(0, &mut read_back).unwrap();
+        assert_eq!(u32::from_le_bytes(read_back), marker);
+    }
+
+    drop(veh);
+    let _ = space.unmap_va(uncommitted_va);
+    for view in &views {
+        let _ = space.unmap_va(view.base_va as u64);
+    }
+    // SAFETY: Releasing all views and placeholder owned by this test.
+    unsafe {
+        for view in views {
+            vmem.unmap_view(view.base_va, view.byte_len, false).unwrap();
+        }
+        vmem.release_placeholder(slots[NUM_VIEWS].base_va, PAGE_GRANULARITY)
+            .unwrap();
+    }
+
+    // Verify a PARTIALLY committed 64 KiB page (first 4 KiB reserved, second 4 KiB committed RW)
+    // is NEVER misclassified as `ProtectRoOutcome::NotCpuCommitted` — `protect_read_only_checked`
+    // must return `Err` so `arm_cold_mapped_frames` keeps the frame dirty.
+    {
+        use vk_memory::PageProtectOps;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        // SAFETY: Reserving an isolated 64 KiB test region owned by this test.
+        let base = unsafe { VirtualAlloc(ptr::null(), PAGE_GRANULARITY, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null());
+        // SAFETY: Committing only the second 4 KiB OS page inside our 64 KiB reservation.
+        let committed = unsafe {
+            VirtualAlloc(
+                base.cast::<u8>().add(4096).cast(),
+                4096,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!committed.is_null());
+        let prot_ops = HostPageProtectOps::new();
+        let res = prot_ops.protect_read_only_checked(base as usize as u64, PAGE_GRANULARITY as u64, false);
+        assert!(
+            res.is_err(),
+            "partially committed 64 KiB page must return Err (not NotCpuCommitted), got {res:?}"
+        );
+        // SAFETY: Releasing the test reservation.
+        unsafe {
+            let _ = VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+}

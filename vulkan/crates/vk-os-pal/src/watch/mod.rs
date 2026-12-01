@@ -297,6 +297,15 @@ impl PageProtectOps for HostPageProtectOps {
         vk_memory::Win32PageProtectOps.protect_read_only(va, byte_len, orig_exec)
     }
 
+    fn protect_read_only_checked(
+        &self,
+        va: u64,
+        byte_len: u64,
+        orig_exec: bool,
+    ) -> Result<vk_memory::ProtectRoOutcome, MemoryError> {
+        vk_memory::Win32PageProtectOps.protect_read_only_checked(va, byte_len, orig_exec)
+    }
+
     fn protect_read_write(
         &self,
         va: u64,
@@ -318,6 +327,11 @@ impl PageProtectOps for HostPageProtectOps {
         out_pages: &mut Vec<u64>,
     ) -> Result<(), MemoryError> {
         vk_memory::Win32PageProtectOps.get_write_watch_reset(base_va, byte_len, out_pages)
+    }
+
+    #[inline]
+    fn max_protect_run_bytes(&self) -> u64 {
+        vk_memory::Win32PageProtectOps.max_protect_run_bytes()
     }
 }
 

@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use crate::address_space::AddressSpace;
 use crate::lock::ProtectStripeGuard;
+use crate::protect::ProtectRoOutcome;
 use crate::radix::{FrameState, VaLeaf};
 use crate::va_map::{PAGE_SIZE, va_stripe_index};
 
@@ -68,13 +69,17 @@ impl AddressSpace {
         let mut arm_failures = 0u64;
         let mut failed_logs = SmallVec::<[(u64, u64); 8]>::new();
 
+        let max_run_pages = usize::try_from(self.os_protect.max_protect_run_bytes() / PAGE_SIZE)
+            .unwrap_or(MAX_ARM_RUN_PAGES)
+            .clamp(1, MAX_ARM_RUN_PAGES);
+
         let mut i = 0usize;
         while i < alias_items.len() {
             let run_start = i;
             let res_id = alias_items[i].reservation_id;
             let orig_exec = alias_items[i].orig_exec;
             i += 1;
-            while i < alias_items.len() && (i - run_start) < MAX_ARM_RUN_PAGES {
+            while i < alias_items.len() && (i - run_start) < max_run_pages {
                 let prev = alias_items[i - 1];
                 let cur = alias_items[i];
                 if cur.reservation_id == res_id
@@ -170,23 +175,35 @@ impl AddressSpace {
                 }
 
                 protect_calls += 1;
-                if self
+                match self
                     .os_protect
-                    .protect_read_only(first_va, sub_bytes, orig_exec)
-                    .is_err()
+                    .protect_read_only_checked(first_va, sub_bytes, orig_exec)
                 {
-                    arm_failures += 1;
-                    // Roll back to exact pre-arm leaf strictly while still holding the Level 6 stripe lock.
-                    for &(pos, orig_leaf, guarded) in &armed_leaves {
-                        let item = run[pos];
-                        let _ = self
-                            .radix
-                            .compare_exchange_leaf(item.va, guarded, orig_leaf);
-                        frame_arm_failed[item.frame_idx_in_batch] = true;
+                    Ok(ProtectRoOutcome::Protected) => {}
+                    Ok(ProtectRoOutcome::NotCpuCommitted) => {
+                        // GPU-only uncommitted (`MEM_RESERVE`/`MEM_FREE`) alias: clear `IS_GUARDED`
+                        // under the L6 stripe lock without marking the physical frame dirty/failed.
+                        for &(pos, orig_leaf, guarded) in &armed_leaves {
+                            let item = run[pos];
+                            let _ = self
+                                .radix
+                                .compare_exchange_leaf(item.va, guarded, orig_leaf);
+                        }
                     }
-                    // Record for deferred logging strictly AFTER releasing L6 stripes!
-                    if failed_logs.len() < 8 {
-                        failed_logs.push((first_va, sub_bytes));
+                    Err(_) => {
+                        arm_failures += 1;
+                        // Roll back to exact pre-arm leaf strictly while still holding the Level 6 stripe lock.
+                        for &(pos, orig_leaf, guarded) in &armed_leaves {
+                            let item = run[pos];
+                            let _ = self
+                                .radix
+                                .compare_exchange_leaf(item.va, guarded, orig_leaf);
+                            frame_arm_failed[item.frame_idx_in_batch] = true;
+                        }
+                        // Record for deferred logging strictly AFTER releasing L6 stripes!
+                        if failed_logs.len() < 8 {
+                            failed_logs.push((first_va, sub_bytes));
+                        }
                     }
                 }
             }
@@ -318,5 +335,56 @@ mod tests {
             assert!(!is_hot);
             assert_eq!(cold_hist, 1);
         }
+    }
+
+    #[test]
+    fn arm_cold_mapped_frames_respects_per_view_64k_cap_without_cross_view_calls() {
+        let os = Arc::new(VirtualPageProtectOps::new_per_view_64k());
+        let space = AddressSpace::try_new(
+            AddressSpaceConfig {
+                max_frames: 64,
+                piece_hash_lru_cap_bytes: 1024 * 1024,
+                snapshot_ring_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+            Arc::clone(&os) as Arc<dyn PageProtectOps>,
+        )
+        .unwrap();
+
+        let base_va = 0x3_0000_0000u64;
+        let mut handles = Vec::new();
+        for i in 0..12u64 {
+            let va = base_va + i * PAGE_SIZE;
+            os.register_page(va, 1, false);
+            let sec = SectionView::try_new_zeroed().unwrap();
+            sec.write_bytes(0, &((i as u32) + 100).to_le_bytes()).unwrap();
+            let h = space
+                .allocate_physical_frame(Some(sec), true, WritePolicy::CpuPreferred)
+                .unwrap();
+            space.map_va(va, h, 1, MAP_FLAG_IS_MEM_MAPPED).unwrap();
+            handles.push(h);
+        }
+
+        let credit = space.submit_credits().acquire().unwrap();
+        let snap = space.capture_submission_snapshot(credit).unwrap();
+        assert_eq!(snap.delta.spans.len(), 12);
+
+        let batches = os.take_ro_batches();
+        assert_eq!(batches.len(), 12, "per-view 64 KiB cap must emit one RO call per view");
+        for (i, &(va, pages)) in batches.iter().enumerate() {
+            assert_eq!(va, base_va + (i as u64) * PAGE_SIZE);
+            assert_eq!(pages, 1, "no VirtualProtect call may cross a 64 KiB view boundary");
+            assert!(space.is_va_guarded(va));
+            assert_eq!(
+                space
+                    .watch_entry(handles[i].id)
+                    .unwrap()
+                    .load_state(Ordering::Acquire),
+                FrameState::SharedClean
+            );
+        }
+        let (ro_calls, _, max_batch_pages) = os.stats();
+        assert_eq!(ro_calls, 12);
+        assert_eq!(max_batch_pages, 1);
     }
 }

@@ -433,19 +433,20 @@ pub unsafe fn checked_slice_mut<'a, T>(ptr: *mut T, count: usize) -> Option<&'a 
     Some(unsafe { std::slice::from_raw_parts_mut(ptr, count) })
 }
 
-/// Reads a bounded NUL-terminated UTF-16LE string from guest memory.
+/// Reads a bounded NUL-terminated UTF-16LE string from guest memory (unaligned-safe).
 ///
 /// # Safety
 /// When non-null, `ptr` must point to readable UTF-16 code units up to the NUL terminator
 /// (or `max_units`).
 pub unsafe fn read_utf16_z(ptr: *const u16, max_units: usize) -> Option<String> {
-    if ptr.is_null() || !ptr.is_aligned() {
+    if ptr.is_null() {
         return None;
     }
     let mut units = Vec::new();
     for i in 0..max_units {
-        // SAFETY: Caller guarantees readable NUL-terminated UTF-16LE sequence.
-        let ch = unsafe { *ptr.add(i) };
+        // SAFETY: Caller guarantees readable NUL-terminated UTF-16LE sequence; `read_unaligned`
+        // prevents UB and silent drops on unaligned guest pointers.
+        let ch = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
         if ch == 0 {
             return String::from_utf16(&units).ok();
         }

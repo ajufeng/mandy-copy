@@ -491,14 +491,10 @@ fn handle_raw_input(lparam: LPARAM, shared: &Win32WindowShared) {
             }
             // SAFETY: `dwType == RIM_TYPEKEYBOARD` and `read_bytes` covers `RAWINPUTHEADER + RAWKEYBOARD`.
             let kb = unsafe { raw.data.keyboard };
-            let mut scancode = u32::from(kb.MakeCode);
-            if (kb.Flags & RI_KEY_E0) != 0 {
-                scancode |= 0xE000;
-            } else if (kb.Flags & RI_KEY_E1) != 0 {
-                scancode |= 0xE100;
+            if let Some(scancode) = raw_keyboard_to_evdev_scancode(kb.MakeCode, kb.Flags, kb.VKey) {
+                let pressed = (kb.Flags & RI_KEY_BREAK) == 0;
+                shared.push_event(WindowEvent::Key { scancode, pressed });
             }
-            let pressed = (kb.Flags & RI_KEY_BREAK) == 0;
-            shared.push_event(WindowEvent::Key { scancode, pressed });
         }
         _ => {}
     }
@@ -1063,5 +1059,174 @@ impl WindowHost for Win32WindowHost {
             live.post_if_alive(WM_LEONIDA_SET_IDLE);
         }
         Ok(())
+    }
+}
+
+/// Translates a Win32 `WM_INPUT` [`RAWKEYBOARD`] `(make_code, flags, vkey)` triple into a
+/// canonical Linux `evdev` keycode matching `WindowEvent::Key { scancode, pressed }` across both
+/// Wayland and Win32 hosts.
+///
+/// Returns `None` for synthetic PS/2 shift-prefix sequences (`VKey == 0xFF` or `E0 0x2A`).
+pub const fn raw_keyboard_to_evdev_scancode(
+    make_code: u16,
+    flags: u16,
+    vkey: u16,
+) -> Option<u32> {
+    // Discard synthetic PS/2 fake-shift overrun packets (`0xFF` / `E0 2A` / `E0 36`).
+    if vkey == 0xFF {
+        return None;
+    }
+    let is_e0 = (flags & RI_KEY_E0) != 0;
+    let is_e1 = (flags & RI_KEY_E1) != 0;
+    let code = make_code & 0x7F;
+
+    if is_e0 {
+        return match code {
+            0x1C => Some(96),  // KEY_KPENTER
+            0x1D => Some(97),  // KEY_RIGHTCTRL
+            0x2A | 0x36 => None, // PS/2 fake shift around nav/PrintScreen
+            0x35 => Some(98),  // KEY_KPSLASH
+            0x37 => Some(99),  // KEY_SYSRQ (PrintScreen)
+            0x38 => Some(100), // KEY_RIGHTALT
+            0x47 => Some(102), // KEY_HOME
+            0x48 => Some(103), // KEY_UP
+            0x49 => Some(104), // KEY_PAGEUP
+            0x4B => Some(105), // KEY_LEFT
+            0x4D => Some(106), // KEY_RIGHT
+            0x4F => Some(107), // KEY_END
+            0x50 => Some(108), // KEY_DOWN
+            0x51 => Some(109), // KEY_PAGEDOWN
+            0x52 => Some(110), // KEY_INSERT
+            0x53 => Some(111), // KEY_DELETE
+            0x5B => Some(125), // KEY_LEFTMETA
+            0x5C => Some(126), // KEY_RIGHTMETA
+            0x5D => Some(127), // KEY_COMPOSE (Apps)
+            _ => vkey_to_evdev_fallback(vkey),
+        };
+    }
+
+    if is_e1 {
+        return Some(119); // KEY_PAUSE
+    }
+
+    // Dedicated navigation `VKey`s (covers Wine/RDP virtual keyboards or NumLock-off keypad arrows
+    // where `RI_KEY_E0` may be omitted while `VKey` is still `VK_UP`/`VK_DOWN`/`VK_LEFT`/`VK_RIGHT`).
+    match vkey {
+        0x21 => return Some(104), // VK_PRIOR -> KEY_PAGEUP
+        0x22 => return Some(109), // VK_NEXT -> KEY_PAGEDOWN
+        0x23 => return Some(107), // VK_END -> KEY_END
+        0x24 => return Some(102), // VK_HOME -> KEY_HOME
+        0x25 => return Some(105), // VK_LEFT -> KEY_LEFT
+        0x26 => return Some(103), // VK_UP -> KEY_UP
+        0x27 => return Some(106), // VK_RIGHT -> KEY_RIGHT
+        0x28 => return Some(108), // VK_DOWN -> KEY_DOWN
+        0x2D => return Some(110), // VK_INSERT -> KEY_INSERT
+        0x2E => return Some(111), // VK_DELETE -> KEY_DELETE
+        _ => {}
+    }
+
+    if code != 0 {
+        // Non-extended IBM PC Set 1 make codes `0x01..=0x58` match Linux `evdev` 1:1.
+        Some(code as u32)
+    } else {
+        vkey_to_evdev_fallback(vkey)
+    }
+}
+
+const fn vkey_to_evdev_fallback(vkey: u16) -> Option<u32> {
+    match vkey {
+        0x08 => Some(14),  // VK_BACK
+        0x09 => Some(15),  // VK_TAB
+        0x0D => Some(28),  // VK_RETURN
+        0x10 => Some(42),  // VK_SHIFT
+        0x11 => Some(29),  // VK_CONTROL
+        0x12 => Some(56),  // VK_MENU (Alt)
+        0x1B => Some(1),   // VK_ESCAPE
+        0x20 => Some(57),  // VK_SPACE
+        0x21 => Some(104), // VK_PRIOR
+        0x22 => Some(109), // VK_NEXT
+        0x23 => Some(107), // VK_END
+        0x24 => Some(102), // VK_HOME
+        0x25 => Some(105), // VK_LEFT
+        0x26 => Some(103), // VK_UP
+        0x27 => Some(106), // VK_RIGHT
+        0x28 => Some(108), // VK_DOWN
+        0x2D => Some(110), // VK_INSERT
+        0x2E => Some(111), // VK_DELETE
+        0x30 => Some(11),  // '0'
+        0x31 => Some(2),   // '1'
+        0x32 => Some(3),   // '2'
+        0x33 => Some(4),   // '3'
+        0x34 => Some(5),   // '4'
+        0x35 => Some(6),   // '5'
+        0x36 => Some(7),   // '6'
+        0x37 => Some(8),   // '7'
+        0x38 => Some(9),   // '8'
+        0x39 => Some(10),  // '9'
+        0x41 => Some(30),  // 'A'
+        0x42 => Some(48),  // 'B'
+        0x43 => Some(46),  // 'C'
+        0x44 => Some(32),  // 'D'
+        0x45 => Some(18),  // 'E'
+        0x46 => Some(33),  // 'F'
+        0x47 => Some(34),  // 'G'
+        0x48 => Some(35),  // 'H'
+        0x49 => Some(23),  // 'I'
+        0x4A => Some(36),  // 'J'
+        0x4B => Some(37),  // 'K'
+        0x4C => Some(38),  // 'L'
+        0x4D => Some(50),  // 'M'
+        0x4E => Some(49),  // 'N'
+        0x4F => Some(24),  // 'O'
+        0x50 => Some(25),  // 'P'
+        0x51 => Some(16),  // 'Q'
+        0x52 => Some(19),  // 'R'
+        0x53 => Some(31),  // 'S'
+        0x54 => Some(20),  // 'T'
+        0x55 => Some(22),  // 'U'
+        0x56 => Some(47),  // 'V'
+        0x57 => Some(17),  // 'W'
+        0x58 => Some(45),  // 'X'
+        0x59 => Some(21),  // 'Y'
+        0x5A => Some(44),  // 'Z'
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_keyboard_maps_e0_arrows_nav_and_vkey_fallback_to_evdev() {
+        // Extended E0 hardware scancodes (standard Windows & Wine RawInput).
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x48, RI_KEY_E0, 0x26), Some(103)); // KEY_UP
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x50, RI_KEY_E0, 0x28), Some(108)); // KEY_DOWN
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x4B, RI_KEY_E0, 0x25), Some(105)); // KEY_LEFT
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x4D, RI_KEY_E0, 0x27), Some(106)); // KEY_RIGHT
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x47, RI_KEY_E0, 0x24), Some(102)); // KEY_HOME
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x49, RI_KEY_E0, 0x21), Some(104)); // KEY_PAGEUP
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x4F, RI_KEY_E0, 0x23), Some(107)); // KEY_END
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x51, RI_KEY_E0, 0x22), Some(109)); // KEY_PAGEDOWN
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x52, RI_KEY_E0, 0x2D), Some(110)); // KEY_INSERT
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x53, RI_KEY_E0, 0x2E), Some(111)); // KEY_DELETE
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x1C, RI_KEY_E0, 0x0D), Some(96));  // KEY_KPENTER
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x1D, RI_KEY_E0, 0x11), Some(97));  // KEY_RIGHTCTRL
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x38, RI_KEY_E0, 0x12), Some(100)); // KEY_RIGHTALT
+
+        // Wine / virtual keyboard without `RI_KEY_E0` or with `MakeCode == 0` must still map via `VKey`.
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x48, 0, 0x26), Some(103));
+        assert_eq!(raw_keyboard_to_evdev_scancode(0, 0, 0x28), Some(108));
+        assert_eq!(raw_keyboard_to_evdev_scancode(0, 0, 0x25), Some(105));
+        assert_eq!(raw_keyboard_to_evdev_scancode(0, 0, 0x27), Some(106));
+
+        // Non-extended keys stay 1:1 with Linux evdev (`Esc=1`, `Enter=28`, `W=17`).
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x01, 0, 0x1B), Some(1));
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x1C, 0, 0x0D), Some(28));
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x11, 0, 0x57), Some(17));
+
+        // Synthetic PS/2 fake-shift packets must be discarded.
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x2A, RI_KEY_E0, 0x10), None);
+        assert_eq!(raw_keyboard_to_evdev_scancode(0x00, 0, 0xFF), None);
     }
 }

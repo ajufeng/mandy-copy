@@ -322,12 +322,16 @@ pub const fn evdev_keycode_to_win32_vk(scancode: u32) -> (u8, u32) {
         50 => (b'M', b'm' as u32), // KEY_M
         56 | 100 => (0x12, 0),     // KEY_LEFTALT / KEY_RIGHTALT -> VK_MENU
         57 => (0x20, b' ' as u32), // KEY_SPACE -> VK_SPACE
+        102 => (0x24, 0),          // KEY_HOME -> VK_HOME
         103 => (0x26, 0),          // KEY_UP -> VK_UP
         104 => (0x21, 0),          // KEY_PAGEUP -> VK_PRIOR
         105 => (0x25, 0),          // KEY_LEFT -> VK_LEFT
         106 => (0x27, 0),          // KEY_RIGHT -> VK_RIGHT
+        107 => (0x23, 0),          // KEY_END -> VK_END
         108 => (0x28, 0),          // KEY_DOWN -> VK_DOWN
         109 => (0x22, 0),          // KEY_PAGEDOWN -> VK_NEXT
+        110 => (0x2D, 0),          // KEY_INSERT -> VK_INSERT
+        111 => (0x2E, 0),          // KEY_DELETE -> VK_DELETE
         other => ((other & 0xFF) as u8, 0),
     }
 }

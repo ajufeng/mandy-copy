@@ -883,6 +883,65 @@ pub fn with_active_host<R>(default: R, f: impl FnOnce(&Arc<HleHostState>) -> R) 
     }
 }
 
+/// Executes `op` while pinning any mapped [`AddressSpace`] pages in `[va, va + byte_len)` on
+/// `host` for a host kernel write (`DirectStorage`, etc.) so `PAGE_READONLY` write-watch guards
+/// never cause `EFAULT` / `ERROR_NOACCESS` and dirty bits are never dropped on background threads
+/// without a thread-local [`ActiveHleGuard`].
+///
+/// The closure returns `(result, written)` so [`vk_memory::KernelWritePin::finish`] marks pinned
+/// frames dirty strictly after `op` completes.
+pub fn with_host_kernel_write_pin<R, F>(
+    host: Option<&HleHostState>,
+    va: u64,
+    byte_len: u64,
+    op: F,
+) -> R
+where
+    F: FnOnce() -> (R, bool),
+{
+    let space_opt =
+        if byte_len > 0 && va.checked_add(byte_len).is_some_and(|end| end <= MAX_GUEST_VA) {
+            host.and_then(|h| h.address_space.lock().clone())
+        } else {
+            None
+        };
+    let pin = space_opt
+        .as_ref()
+        .and_then(|space| space.begin_kernel_write(va, byte_len).ok());
+    let (res, written) = op();
+    if let Some(p) = pin {
+        p.finish(written);
+    }
+    res
+}
+
+/// Executes `op` while pinning any mapped [`AddressSpace`] pages in `[va, va + byte_len)` on the
+/// currently active host (`ReadFile`, etc.) so `PAGE_READONLY` write-watch guards never cause
+/// `EFAULT` / `ERROR_NOACCESS` inside OS syscalls.
+///
+/// The closure returns `(result, written)` so [`vk_memory::KernelWritePin::finish`] marks pinned
+/// frames dirty strictly after `op` completes.
+pub fn with_active_kernel_write_pin<R, F>(va: u64, byte_len: u64, op: F) -> R
+where
+    F: FnOnce() -> (R, bool),
+{
+    let host_opt = with_active_host(None, |host| {
+        if byte_len > 0 && va.checked_add(byte_len).is_some_and(|end| end <= MAX_GUEST_VA) {
+            host.address_space.lock().clone()
+        } else {
+            None
+        }
+    });
+    let pin = host_opt
+        .as_ref()
+        .and_then(|space| space.begin_kernel_write(va, byte_len).ok());
+    let (res, written) = op();
+    if let Some(p) = pin {
+        p.finish(written);
+    }
+    res
+}
+
 /// Rounds `size` up to a non-zero 64 KiB multiple.
 #[inline]
 pub fn align_up_64k(size: usize) -> Option<usize> {
