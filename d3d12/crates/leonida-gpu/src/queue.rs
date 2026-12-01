@@ -1395,12 +1395,6 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
-/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
-/// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. The title streams textures into pool pages
-/// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
 /// The ranges of a batch, or `None` if the pointer cannot be used: a
 /// zero-length slice needs no pointer at all (a title that passes a null or
 /// misaligned one with `count == 0` is fine), and a non-null one must be
@@ -1448,6 +1442,13 @@ fn map_range(
     Some((ok, at.checked_add(len)?))
 }
 
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
+/// pages of a pool (memory the title mapped physical pages into) at the
+/// batches' addresses. The title streams textures into pool pages
+/// and maps them into its tiled heap this way (title+0xf2c470, ranges of
+/// one constant page or of unmapped pages). Done at once: every earlier
+/// submission has run. A batch that cannot be read, or a range whose
+/// addresses wrap, is left out and the call fails; the others are mapped.
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
@@ -1462,6 +1463,8 @@ extern "system" fn copy_page_mappings(
     // The console shim refuses flags it does not know and reports a mapping
     // that failed instead of returning S_OK for it.
     if flags != 0 || batches.is_null() && count > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(flags, count, "CopyPageMappings refused: flags that are not known, or no batches"));
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
@@ -1469,7 +1472,7 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
-    let mut ok = true;
+    let (mut ok, mut left_out) = (true, false);
     let many = crate::resource::many_page_mapper();
     let later = crate::resource::later_page_mapper().filter(|_| alias_behind());
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
@@ -1482,12 +1485,14 @@ extern "system" fn copy_page_mappings(
     };
     for b in batches.into_iter().flatten() {
         let Some(ranges) = batch_ranges(b) else {
-            return E_INVALIDARG;
+            left_out = true;
+            continue;
         };
         let mut at = b.destination;
         for r in ranges {
             let Some((mapped, after)) = map_range(r, pool, pool_pages, at, &mut map) else {
-                return E_INVALIDARG;
+                left_out = true;
+                break;
             };
             ok &= mapped;
             at = after;
@@ -1502,9 +1507,9 @@ extern "system" fn copy_page_mappings(
     } else if let Some(many) = many {
         ok &= many(&gathered);
     }
-    if !ok {
+    if !ok || left_out {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| tracing::warn!(left_out, pool = format_args!("{pool:#x}"), "a page mapping failed"));
         return E_INVALIDARG;
     }
     S_OK
