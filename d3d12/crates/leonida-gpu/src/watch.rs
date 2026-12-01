@@ -4883,6 +4883,164 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// Note 0016's ask budget: how many questions to Windows one refresh of
+    /// view memory may cost, pinned at today's numbers so that a cut shows up
+    /// offline, in the test suite, and not in a play window — and so that
+    /// nothing can quietly make it worse. `ASKS` is one set of counters for
+    /// the process, and most other tests here ask Windows about memory of
+    /// their own at the same time, so the numbers are taken by a child run
+    /// alone (`xgamesave`'s idiom of a test that re-executes itself).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_refresh_asks_about_a_hole_once_a_pass_and_about_a_clean_run_not_at_all() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_ask_budget_of_a_refresh",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the ask budget's child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("ask budget"), "the child asked about nothing:\n{log}\n{err}");
+        // The numbers, in this test's own output: the note cites them.
+        for line in log.lines().filter(|l| l.contains("ask budget")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the ask budget moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`a_refresh_asks_about_a_hole_once_a_pass_and_about_a_clean_run_not_at_all`],
+    /// alone in its process so that `ASKS` counts only its own asking. Eight
+    /// blocks under one placeholder of the kind the runtime streams with, and
+    /// a view mapped in place of every block but two, which stay holes: the
+    /// shape of note 0016's `uncommitted_end` storm, ~15k asks a frame.
+    ///
+    /// The kernel answers these address-space calls the same under Wine 11.23
+    /// as on Windows; only the placeholder's *bit* that [`placeholder`] asks
+    /// for is one Wine has no answer to (why
+    /// `holes_are_known_until_the_runtime_tells` fails on this machine), and
+    /// it decides whether a hole is `held` — known, and never asked about
+    /// again. So the pin is written for both answers, and the number this
+    /// campaign works on is the unknown one: a hole that Windows will not
+    /// name costs one `VirtualQuery` every single refresh, forever.
+    #[cfg(feature = "diagnostics")]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_a_refresh"]
+    #[test]
+    fn the_ask_budget_of_a_refresh() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 8;
+        // Blocks 2 and 6 stay holes: two runs of them, not eight blocks.
+        const VIEWS: [(usize, usize); 3] = [(0, 2), (3, 6), (7, BLOCKS)];
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): address space of our own, made the way
+        // `crate::modules::xmem` makes it: a placeholder, split at the holes,
+        // with a section of our own mapped in place of each run.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for hole in [2, 6] {
+                assert_ne!(
+                    VirtualFree(
+                        (p + hole * BLOCK) as *mut _,
+                        BLOCK,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0
+                );
+            }
+            for (from, to) in VIEWS {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        // Two runs of holes, whether Windows names them as the title's
+        // placeholders (`held`: never asked about again) or not.
+        let named = u64::from(super::placeholder(p / BLOCK + 2) && super::placeholder(p / BLOCK + 6));
+        let again = (1 - named) * 2;
+        println!("ask budget: Windows {} the two holes, so a refresh asks about them {again} times", if named == 1 { "names" } else { "does not name" });
+        // The first refresh: Windows is asked what the range is made of
+        // (tally 13), and about each hole once as its blocks fail to be made
+        // read-only — one question for a run of them, not one a block.
+        let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        println!("ask budget: first refresh reported {} written: {written:?}", written.len());
+        assert_eq!(
+            written,
+            (p / BLOCK..p / BLOCK + BLOCKS).collect::<Vec<_>>(),
+            "today the first refresh reports the whole range to its caller, holes and all: \
+             what a copy is told to take"
+        );
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
+            (1, 2, 2, 0),
+            "the first refresh: one question about the range, one about each hole"
+        );
+        // Nothing was written and asked again, so the next refreshes find the
+        // six blocks of the views clean by their bits and ask Windows nothing
+        // about them; the holes are not clean, and are asked about again —
+        // never if Windows named them, once each every refresh if it did not.
+        for pass in 1..=3 {
+            let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
+            assert_eq!(
+                (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
+                (0, again, again, 0),
+                "refresh {pass} over {} holes",
+                if named == 1 { "named" } else { "unnamed" }
+            );
+        }
+        // The runtime's word before memory goes (the guards forget it). The
+        // views and the placeholder stay, as they do in the tests above: this
+        // process is leaving anyway.
+        title_memory_unmapping(p, BLOCKS * BLOCK);
+        // SAFETY: views of our own.
+        unsafe {
+            for (from, _) in VIEWS {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: (p + from * BLOCK) as *mut _ });
+            }
+        }
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
