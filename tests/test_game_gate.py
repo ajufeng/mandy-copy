@@ -310,6 +310,11 @@ class Command(unittest.TestCase):
 
 
 class Script(unittest.TestCase):
+    def test_it_needs_powershell_7(self):
+        # Under Windows PowerShell 5.1 it failed in about 2 s without saying why: it now says so before running.
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            self.assertEqual(f.readline().strip(), "#Requires -Version 7.0")
+
     def test_no_variable_takes_a_parameters_name_in_another_case(self):
         # PowerShell names ignore case: a `$game` process held in the `[string]$Game` parameter became its name,
         # and the stop could not wait for it.

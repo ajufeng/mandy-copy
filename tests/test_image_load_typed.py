@@ -531,8 +531,9 @@ class TypedGatherShaders(unittest.TestCase):
                                 ((sat, clamp),) = uses("OpExtInst", signed)
                                 self.assertEqual(clamp[2], "SClamp")
                                 ((bits, _),) = uses("OpBitcast", sat)
-                                ((half, mask),) = uses("OpBitwiseAnd", bits)
-                                self.assertEqual(m.value(mask[2], 0, 0), 0xffff)
+                                ((half, extract),) = uses("OpBitFieldUExtract", bits)
+                                self.assertEqual(m.value(extract[2], 0, 0), 0)
+                                self.assertEqual(m.value(extract[3], 0, 0), 16)
                             else:
                                 ((half, clamp),) = uses("OpExtInst", taps[tap])
                                 self.assertEqual(clamp[2], "UMin")

@@ -848,21 +848,15 @@ pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
-    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions (nothing of ours was running on the card)",
-        1 => "preparing a submission (nothing of ours was running on the card)",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote (nothing of ours was running on the card)",
-    };
+    let (started, finished) = (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed));
+    let phase = submitting_phase(SUBMITTING[0].load(Ordering::Relaxed), started.saturating_sub(finished));
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {started} finished {finished}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
@@ -870,6 +864,26 @@ pub(crate) fn removal_context() -> String {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
     }
     text
+}
+
+/// What the submitting thread was doing ([`SUBMITTING`]), and how many submissions of ours were started
+/// and not yet seen finished (`in_air`: [`STARTED`] less [`FINISHED`]). With submissions sent ahead the
+/// submitting thread can be preparing the next one while earlier ones may still run, so a device lost
+/// then is told as idle only when that number is 0. (`STARTED` counts a submission from the start of
+/// its preparation, so the one being prepared is among them; and one not yet seen finished may have
+/// finished already: the count is of what was not observed complete.)
+fn submitting_phase(phase: u64, in_air: u64) -> String {
+    let doing = match phase {
+        0 => "between submissions",
+        1 => "preparing a submission",
+        2 => return "waiting for the card to run a submission".to_owned(),
+        _ => "copying back what a submission wrote",
+    };
+    match in_air {
+        0 => format!("{doing} (nothing of ours was running on the card)"),
+        1 => format!("{doing} (1 submission of ours started and not yet seen finished)"),
+        n => format!("{doing} ({n} submissions of ours started and not yet seen finished)"),
+    }
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
@@ -4003,7 +4017,7 @@ struct Flight {
 
 /// One thing in the line of what waits for the card, in order.
 enum Late {
-    Run(Flight),
+    Run(Box<Flight>),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
@@ -5536,6 +5550,7 @@ mod card_steps;
 mod cross;
 // Leonida: what our own lists take of the card (`LEONIDA_OWN_STAMPS=1`).
 mod ownstamps;
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
@@ -6881,7 +6896,7 @@ impl Host {
             let flights: Vec<&Flight> = items
                 .iter()
                 .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
+                    Late::Run(flight) => Some(flight.as_ref()),
                     _ => None,
                 })
                 .collect();
@@ -7245,7 +7260,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
-            items.push(Late::Run(Flight {
+            items.push(Late::Run(Box::new(Flight {
                 number: sent.number,
                 fence: *target,
                 lists,
@@ -7254,7 +7269,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
-            }));
+            })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
         };
@@ -7404,7 +7419,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
-            items.push(Late::Run(Flight {
+            items.push(Late::Run(Box::new(Flight {
                 number,
                 fence: *target,
                 lists: Vec::new(),
@@ -7413,7 +7428,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
-            }));
+            })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -10944,7 +10959,9 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+            #[cfg(test)]
+            Touch::Title => {}
+            Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -11337,6 +11354,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[cfg(test)]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -11362,6 +11380,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
                     span.2 = true;
                 }
             }
+            #[cfg(test)]
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
@@ -13379,8 +13398,7 @@ impl Host {
                         list,
                         [(texture, base_fmt), (over, over_fmt)],
                         &back,
-                        (placed.left, placed.top),
-                        (width, height),
+                        ((placed.left, placed.top), (width, height)),
                     ) {
                         copy.close();
                         drop(back);
@@ -14282,6 +14300,19 @@ mod trail {
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
     }
+
+    /// A device lost while the submitting thread is between submissions or preparing the next one is
+    /// told as idle only when none of ours was started and not yet seen finished: with submissions sent
+    /// ahead some can still be on the card then.
+    #[test]
+    fn the_removal_phase_names_submissions_not_yet_seen_finished() {
+        use super::submitting_phase;
+        assert_eq!(submitting_phase(1, 0), "preparing a submission (nothing of ours was running on the card)");
+        assert_eq!(submitting_phase(1, 1), "preparing a submission (1 submission of ours started and not yet seen finished)");
+        assert_eq!(submitting_phase(0, 3), "between submissions (3 submissions of ours started and not yet seen finished)");
+        assert_eq!(submitting_phase(2, 5), "waiting for the card to run a submission");
+        assert_eq!(submitting_phase(3, 0), "copying back what a submission wrote (nothing of ours was running on the card)");
+    }
 }
 
 #[cfg(test)]
@@ -14500,8 +14531,7 @@ mod refresh_tests {
         let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
         let (a, b, c) = (copy(0), copy(1), copy(2));
         let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
-        let mut batch = Batch::default();
-        batch.front = true;
+        let mut batch = Batch { front: true, ..Default::default() };
         for s in [&a, &b, &c] {
             let start = s.span().0 as usize;
             batch.ahead.insert(key(s), (start, start + PAGE));

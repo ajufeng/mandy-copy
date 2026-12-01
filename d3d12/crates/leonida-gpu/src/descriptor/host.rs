@@ -504,17 +504,26 @@ pub(crate) fn view_cast_serial(view: &View) -> Option<u64> {
     crate::resource::cast_alias_serial(*resource as crate::object::This)
 }
 
-/// Collects `(k, View)` for every placed `R9G9B9E5` shader view in the `n`
-/// validated 32-byte descriptor slots starting at `table`, taking `views_read`
-/// at most once for the whole table (zero times when every slot is null or an
-/// inline constant buffer).
+/// Collects the placed R9G9B9E5 shader views in a validated table, in slot
+/// order. Until one has been registered there is nothing to read. The
+/// negative control takes one registry guard for the whole scan.
 pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)>) {
     out.clear();
+    let fast = super::list_lock_fast();
+    if fast && !super::any_r9_views() {
+        return;
+    }
     let mut views = None;
     for k in 0..n {
         // SAFETY: caller verified `[table, table + n * 32)` lies in a bound view heap.
         let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
         if words[0] != super::VIEW_TAG {
+            continue;
+        }
+        if fast {
+            if let Some(view) = super::r9_view_at(words[1], words[2]) {
+                out.push((k, view));
+            }
             continue;
         }
         match words[2] >> super::KIND_SHIFT {
@@ -543,6 +552,167 @@ pub(crate) fn table_r9g9b9e5_views(table: u64, n: u32, out: &mut Vec<(u32, View)
                 }
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_contention_tests {
+    use super::{placed_texture, table_r9g9b9e5_views};
+    use crate::descriptor::{self, VIEW_TAG, View};
+    use crate::resource;
+
+    type Slot = [u32; 8];
+
+    fn slot([i, generation]: [u32; 2]) -> Slot {
+        [VIEW_TAG, i, generation, 0, 0, 0, 0, 0]
+    }
+
+    fn placed(format: u32, address: u64) -> View {
+        let resource = [3, 0, 0, 0, 32, 0, 32, 0x1_0001, format, 1, 0, 0, 0, 0];
+        let mut desc = [format, 4, 5768, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(false, resource, desc)
+    }
+
+    // Force inline and entry records independently of LEONIDA_VIEW_INLINE.
+    fn placed_slot(view: &View, inline: bool) -> Slot {
+        let View::Placed(uav, resource, desc) = view else { unreachable!() };
+        let mut views = descriptor::views_write();
+        if inline {
+            let (shape, address) = descriptor::shape_of(*uav, resource, desc);
+            let number = views.shape(shape).unwrap();
+            slot(descriptor::placed_words(number, address))
+        } else {
+            slot(views.entry(view.clone()))
+        }
+    }
+
+    #[test]
+    fn r9_scan_filters_both_record_kinds_and_checks_generation() {
+        let plain = placed(28, 0x10000);
+        let mut table = [placed_slot(&plain, true); 32];
+        let mut found = vec![(99, plain)];
+        let scan = |table: &[Slot; 32], out: &mut Vec<_>| {
+            table_r9g9b9e5_views(table.as_ptr() as u64, 32, out);
+        };
+        scan(&table, &mut found);
+        assert!(found.is_empty());
+
+        let a = placed(67, 0x20000);
+        let b = placed(67, 0x30000);
+        table[4] = placed_slot(&a, true);
+        // Placed views have no owning resource; an old, resource-owned
+        // record must not resolve to an R9 view installed after release.
+        let owner = std::ptr::from_ref(&table) as usize;
+        table[6] = slot(descriptor::words_for(View::Shader(owner, None)));
+        descriptor::forget(owner);
+        table[18] = placed_slot(&b, false);
+        table[7] = table[18];
+        table[7][2] ^= 1; // Right entry, wrong generation.
+        let View::Placed(_, resource, desc) = &b else { unreachable!() };
+        table[30] = placed_slot(&View::Placed(true, *resource, *desc), true);
+        let mut buffer = *resource;
+        buffer[0] = 1;
+        table[31] = placed_slot(&View::Placed(false, buffer, *desc), false);
+        scan(&table, &mut found);
+        assert_eq!(found, [(4, a), (18, b)]);
+    }
+
+    /// One op is a synthetic draw: two indexed views 8,192 entries apart,
+    /// an inline placed view, a 32-slot scan, placed lookup/mip demand and
+    /// an owning host-copy lookup. Run each switch value in a fresh process.
+    #[test]
+    #[ignore = "six list threads; release-mode benchmark on a D3D12 adapter"]
+    fn list_threads_descriptor_and_resource_contention_bench() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+        use std::time::Instant;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        const WORKERS: usize = 6;
+        const ENTRIES: usize = 32_768;
+        const DRAWS: usize = 65_536;
+        assert!(crate::host::host().is_some(), "benchmark requires D3D12");
+        assert!(!descriptor::any_r9_views(), "run this benchmark alone, in a fresh process");
+
+        // Placed resources live until process exit; their backing memory
+        // must outlive every call, including any later idle sweep.
+        const TEXTURES: usize = 16;
+        let View::Placed(_, desc, _) = placed(28, 0) else { unreachable!() };
+        let stride = (resource::placed_bytes(&desc).unwrap() as usize).next_multiple_of(65_536);
+        // SAFETY: reserve and commit private zeroed memory; keep it for the run.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), stride * TEXTURES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!memory.is_null(), "benchmark texture allocation failed");
+        let textures: Vec<_> = (0..TEXTURES).map(|i| {
+            let v = placed(28, (memory as usize + i * stride) as u64);
+            let Some(View::Shader(r, _)) = placed_texture(&v) else { panic!("placed texture unavailable") };
+            assert!(resource::host_copy(r as crate::object::This).is_some());
+            (v, r)
+        }).collect();
+        let entries: Vec<_> = {
+            let mut registry = descriptor::views_write();
+            (0..ENTRIES).map(|i| {
+                let mut desc = [0; 10];
+                desc[0] = i as u32;
+                slot(registry.entry(View::Shader(textures[i % TEXTURES].1, Some(desc))))
+            }).collect()
+        };
+        let inline = placed_slot(&placed(28, 0x40000), true);
+        let mut common = [inline; 32];
+        for k in (1..32).step_by(2) { common[k] = entries[k]; }
+        let mut rare = common;
+        let mut elapsed = [0.0; 2];
+        for (phase, seconds) in elapsed.iter_mut().enumerate() {
+            if phase == 1 {
+                let r9 = placed(67, 0x50000);
+                rare[5] = placed_slot(&r9, true);
+                rare[29] = placed_slot(&r9, false);
+            }
+            let gate = Barrier::new(WORKERS);
+            *seconds = std::thread::scope(|scope| {
+                let mut workers = Vec::with_capacity(WORKERS);
+                for worker in 0..WORKERS {
+                    let (textures, entries, common, rare, gate) = (&textures, &entries, &common, &rare, &gate);
+                    workers.push(scope.spawn(move || {
+                        let mut found = Vec::with_capacity(2);
+                        let mut draw = |step: usize| {
+                            let i = (step * 17 + worker * 131) & (ENTRIES - 1);
+                            for s in [&entries[i], &entries[i ^ 8192], &inline] {
+                                black_box(descriptor::view(s.as_ptr() as u64).unwrap());
+                            }
+                            let hit = phase == 1 && step & 7 == 0;
+                            let table = if hit { rare } else { common };
+                            table_r9g9b9e5_views(table.as_ptr() as u64, 32, &mut found);
+                            assert_eq!(found.len(), if hit { 2 } else { 0 });
+                            black_box(&found);
+                            let index = if step & 1 == 0 { 0 } else { i % TEXTURES };
+                            let Some(View::Shader(r, _)) = placed_texture(&textures[index].0) else { panic!("placed lookup failed") };
+                            black_box(resource::host_copy(r as crate::object::This).unwrap());
+                        };
+                        gate.wait();
+                        for step in 0..1024 { draw(step); }
+                        let start = Instant::now();
+                        for step in 0..DRAWS { draw(step); }
+                        (start, Instant::now())
+                    }));
+                }
+                // Wall time from the first measured draw to the last;
+                // a failed worker can't strand the others at a finish barrier.
+                let (first, last) = workers.into_iter().map(|w| w.join().unwrap())
+                    .reduce(|(a, b), (c, d)| (a.min(c), b.max(d))).unwrap();
+                (last - first).as_secs_f64()
+            });
+        }
+        let ops = (DRAWS * WORKERS) as f64;
+        for (label, seconds, draws) in [
+            ("no-r9", elapsed[0], ops),
+            ("mixed", elapsed[1], ops),
+            ("combined", elapsed[0] + elapsed[1], 2.0 * ops),
+        ] {
+            eprintln!("list-lock fast={} {label}: {:.2} ns/draw, {:.0} draws/s ({draws} draws)",
+                descriptor::list_lock_fast(), seconds * 1e9 / draws, draws / seconds);
         }
     }
 }
@@ -2532,6 +2702,7 @@ static STALE_RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// Runs of dynamic slots a release refused since the last call
 /// (`LEONIDA_HEAP_ID_GUARD`), logged with the recording line.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn stale_releases() -> u64 {
     STALE_RELEASES.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
@@ -6399,6 +6570,22 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if step == 32 && last.len() == records.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is verified above; `last` and `records` have equal length.
+        unsafe { changed_records_avx2_32(last, records, first, out) };
+        return;
+    }
+    changed_records_scalar(last, records, step, first, out);
+}
+
+fn changed_records_scalar(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    out: &mut Vec<u32>,
+) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -6414,19 +6601,106 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_records_avx2_32(
+    last: &mut [u8],
+    records: &[u8],
+    first: u32,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_storeu_si256,
+    };
+
+    let count = last.len() / 32;
+    let dst = last.as_mut_ptr();
+    let src = records.as_ptr();
+    let mut i = 0usize;
+
+    // Four 32-byte descriptor records (128 bytes) per iteration: one combined
+    // equality check on the fast path, and direct stores of the already-loaded
+    // vectors when any record differs.
+    while i + 4 <= count {
+        let base = i * 32;
+        // SAFETY: `i + 4 <= count`, so `base + 128 <= last.len() == records.len()`.
+        unsafe {
+            let o0 = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n0 = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            let o1 = _mm256_loadu_si256(dst.add(base + 32) as *const __m256i);
+            let n1 = _mm256_loadu_si256(src.add(base + 32) as *const __m256i);
+            let o2 = _mm256_loadu_si256(dst.add(base + 64) as *const __m256i);
+            let n2 = _mm256_loadu_si256(src.add(base + 64) as *const __m256i);
+            let o3 = _mm256_loadu_si256(dst.add(base + 96) as *const __m256i);
+            let n3 = _mm256_loadu_si256(src.add(base + 96) as *const __m256i);
+
+            let e0 = _mm256_cmpeq_epi8(o0, n0);
+            let e1 = _mm256_cmpeq_epi8(o1, n1);
+            let e2 = _mm256_cmpeq_epi8(o2, n2);
+            let e3 = _mm256_cmpeq_epi8(o3, n3);
+            let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+            if _mm256_movemask_epi8(all) != -1 {
+                if _mm256_movemask_epi8(e0) != -1 {
+                    _mm256_storeu_si256(dst.add(base) as *mut __m256i, n0);
+                    out.push(first + i as u32);
+                }
+                if _mm256_movemask_epi8(e1) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 32) as *mut __m256i, n1);
+                    out.push(first + (i + 1) as u32);
+                }
+                if _mm256_movemask_epi8(e2) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 64) as *mut __m256i, n2);
+                    out.push(first + (i + 2) as u32);
+                }
+                if _mm256_movemask_epi8(e3) != -1 {
+                    _mm256_storeu_si256(dst.add(base + 96) as *mut __m256i, n3);
+                    out.push(first + (i + 3) as u32);
+                }
+            }
+        }
+        i += 4;
+    }
+
+    while i < count {
+        let base = i * 32;
+        // SAFETY: `i < count`, so `base + 32 <= last.len() == records.len()`.
+        unsafe {
+            let o = _mm256_loadu_si256(dst.add(base) as *const __m256i);
+            let n = _mm256_loadu_si256(src.add(base) as *const __m256i);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(o, n)) != -1 {
+                _mm256_storeu_si256(dst.add(base) as *mut __m256i, n);
+                out.push(first + i as u32);
+            }
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_scalar};
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {
-        for (step, count) in [(32usize, 128usize), (32, 2048), (16, 77), (32, 5), (32, 17)] {
+        for (step, count) in [
+            (32usize, 0usize),
+            (32, 1),
+            (32, 3),
+            (32, 4),
+            (32, 5),
+            (32, 17),
+            (32, 128),
+            (32, 2048),
+            (16, 77),
+        ] {
             let mut seed = 7u64;
             let mut random = move || {
                 seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
                 (seed >> 33) as usize
             };
             let mut last: Vec<u8> = (0..step * count).map(|_| random() as u8).collect();
+            let mut last_scalar = last.clone();
             let mut now = last.clone();
             let mut differ = Vec::new();
             for slot in 0..count {
@@ -6436,12 +6710,58 @@ mod changed_records_tests {
                 }
             }
             let mut out = Vec::new();
+            let mut out_scalar = Vec::new();
             changed_records(&mut last, &now, step, 1000, &mut out);
+            changed_records_scalar(&mut last_scalar, &now, step, 1000, &mut out_scalar);
             assert_eq!(out, differ);
+            assert_eq!(out, out_scalar);
             assert_eq!(last, now);
+            assert_eq!(last, last_scalar);
             out.clear();
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: cargo test --release -p leonida-gpu --lib changed_records_bench -- --ignored --nocapture"]
+    fn changed_records_bench() {
+        const SLOTS: usize = 400_000;
+        const STEP: usize = 32;
+        const ROUNDS: usize = 50;
+        let base: Vec<u8> = (0..SLOTS * STEP).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        for (label, dirty_every) in [("0% dirty", 0usize), ("10% dirty (40k/frame)", 10), ("100% dirty", 1)] {
+            let mut now = base.clone();
+            if dirty_every > 0 {
+                for s in (0..SLOTS).step_by(dirty_every) {
+                    now[s * STEP + (s % STEP)] ^= 0x5A;
+                }
+            }
+            let mut out_s = Vec::with_capacity(SLOTS);
+            let mut out_v = Vec::with_capacity(SLOTS);
+            let mut t_scalar = std::time::Duration::ZERO;
+            let mut t_avx2 = std::time::Duration::ZERO;
+            for _ in 0..ROUNDS {
+                let mut last_s = base.clone();
+                out_s.clear();
+                let t0 = std::time::Instant::now();
+                changed_records_scalar(&mut last_s, &now, STEP, 0, &mut out_s);
+                t_scalar += t0.elapsed();
+
+                let mut last_v = base.clone();
+                out_v.clear();
+                let t1 = std::time::Instant::now();
+                changed_records(&mut last_v, &now, STEP, 0, &mut out_v);
+                t_avx2 += t1.elapsed();
+
+                assert_eq!(out_s, out_v);
+            }
+            let s_us = t_scalar.as_secs_f64() * 1e6 / ROUNDS as f64;
+            let v_us = t_avx2.as_secs_f64() * 1e6 / ROUNDS as f64;
+            eprintln!(
+                "changed_records ({label}, 400k x 32B): scalar={s_us:.1} us/frame, avx2={v_us:.1} us/frame, speedup={:.2}x",
+                s_us / v_us
+            );
         }
     }
 }
@@ -7092,7 +7412,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         compact(&mut ranges, 8);
         assert!(ranges.len() <= 4);
         for i in 0..10u64 {
-            assert!(ranges.iter().any(|r| r.0 <= i * 10 && i * 10 + 1 <= r.1), "change {i} lost");
+            assert!(ranges.iter().any(|r| r.0 <= i * 10 && i * 10 < r.1), "change {i} lost");
         }
         let mut touching = vec![(0, 5), (5, 9), (20, 30)];
         compact(&mut touching, 4);
