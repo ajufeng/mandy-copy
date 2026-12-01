@@ -1,11 +1,11 @@
 //! The panel on the presenting thread: one atomic load while it is hidden
-//! (the mode); shown, a new picture (twice a second at most) is copied from
-//! the upload the panel's thread painted into the texture, and every frame
-//! the texture is laid over the swap chain's buffer in one blended quad
-//! (premultiplied alpha, the trainer menu's pipeline). Nothing is made or
-//! waited for here: what the card needs comes ready from the panel's thread
-//! (`super::made`), and the newest picture is taken with a `try_lock` (busy:
-//! next frame).
+//! (the mode); shown, a new picture (twice a second at most, and once more
+//! for a new mode) is copied from the upload the panel's thread painted into
+//! the texture, and every frame the texture is laid over the swap chain's
+//! buffer in one blended quad (premultiplied alpha, the trainer menu's
+//! pipeline). Nothing is made or waited for here: what the card needs comes
+//! ready from the panel's thread (`super::made`), and the newest picture is
+//! taken with a `try_lock` (busy: next frame).
 //!
 //! An upload taken is marked so until the submission that copies it is sent
 //! ([`Draw::sent`]), then with that submission's number: the panel's thread

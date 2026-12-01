@@ -3,7 +3,9 @@
 //! panel is shown it gathers the figures ([`super::watch`]) and makes the
 //! rows; when they, the dots or the buffer's format changed it paints them
 //! on the CPU straight into the next free upload buffer ([`super::made`])
-//! and says so ([`READY`], [`VERSION`]). Hidden, it sleeps until shown.
+//! and says so ([`READY`], [`VERSION`]). A new mode is painted as soon as
+//! the thread is woken for it ([`wake`]) if an upload buffer is free (else
+//! at the next look). Hidden, it sleeps until shown.
 //!
 //! If it panics, the panel is hidden for good (`super::died`): what it last
 //! painted is forgotten, so no figure stays frozen on the screen.
@@ -27,7 +29,9 @@ use super::text::{self, Cost, Row};
 use super::watch::Watch;
 use super::{Mode, Size, layout, state};
 
-/// How often the figures are looked at, and the shortest time between two paints.
+/// How often the figures are looked at, and the shortest time between two
+/// paints of one mode while it stays (a new mode is painted when its thread
+/// is woken).
 pub(super) const EVERY: Duration = Duration::from_millis(500);
 /// After what could not be made for a dot size and format, the next try.
 const RETRY: Duration = Duration::from_secs(10);
@@ -125,14 +129,26 @@ pub(super) enum Wait {
     Now,
 }
 
-/// The wait before the next look, the panel `shown` or not, `since` the last
-/// paint (none yet).
-pub(super) fn wait(shown: bool, since: Option<Duration>) -> Wait {
-    match (shown, since) {
-        (false, _) => Wait::Woken,
-        (_, Some(since)) if since < EVERY => Wait::For(EVERY - since),
+/// The wait before the next look in `mode`, given the mode of the last paint
+/// and how long ago it was (none yet): a picture of another mode is painted
+/// over at once, not at the next look.
+pub(super) fn wait(mode: Mode, last: Option<(Mode, Duration)>) -> Wait {
+    if mode == Mode::Hidden {
+        return Wait::Woken;
+    }
+    match last {
+        Some((painted, since)) if painted == mode && since < EVERY => Wait::For(EVERY - since),
         _ => Wait::Now,
     }
+}
+
+/// [`wait`] at `now`, from what was painted last (its mode) and when (none:
+/// nothing painted yet, or forgotten).
+fn wait_after(mode: Mode, painted: Option<&Painted>, at: Option<Instant>, now: Instant) -> Wait {
+    let last = painted
+        .zip(at)
+        .map(|(p, t)| (p.mode, now.saturating_duration_since(t)));
+    wait(mode, last)
 }
 
 /// Whether to try making what a `key` (dots, format) needs again, given the
@@ -231,7 +247,12 @@ fn run() {
     };
     loop {
         let mode = super::mode();
-        match wait(mode != Mode::Hidden, looks.last_paint.map(|t| t.elapsed())) {
+        match wait_after(
+            mode,
+            looks.painted.as_ref(),
+            looks.last_paint,
+            Instant::now(),
+        ) {
             Wait::Woken => {
                 looks.painted = None;
                 looks.last_paint = None;
@@ -246,6 +267,9 @@ fn run() {
             Wait::Now => {}
         }
         look(&mut looks, mode);
+        // (A wake cuts this short, and `park_timeout` may also return early
+        // for no reason: a new mode that could not be painted is looked at
+        // again once this wait is over or cut short, never in a spin.)
         std::thread::park_timeout(EVERY);
     }
 }

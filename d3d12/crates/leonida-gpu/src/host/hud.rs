@@ -15,9 +15,11 @@
 //! - the panel's own thread ([`paint`]) gathers the figures twice a second
 //!   ([`watch`], from [`state`]), makes the rows and, only when they changed,
 //!   paints them ([`layout`], with the trainer menu's painter and dot font)
-//!   into an upload buffer whose last copy has run ([`made`]);
+//!   into an upload buffer whose last copy has run ([`made`]); a new mode is
+//!   painted at once if such a buffer is free (else at the next look);
 //! - the presenting thread ([`gpu`]) copies a new picture into a texture (at
-//!   most twice a second) and draws it in one blended quad;
+//!   most twice a second, and once more for a new mode) and draws it in one
+//!   blended quad;
 //! - hidden, the panel's thread sleeps, and a present loads the mode once
 //!   ([`gpu`]), once more while the frame-rate line is on and the F1 menu
 //!   closed ([`corner_taken`]) and once more while the trainer menu is open

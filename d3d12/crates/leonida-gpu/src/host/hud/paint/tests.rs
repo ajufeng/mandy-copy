@@ -1,16 +1,59 @@
 use super::*;
 
 /// Hidden, the thread sleeps until woken; shown, it looks at once the first
-/// time, then at most twice a second.
+/// time, then, while the mode stays, at most twice a second.
 #[test]
 fn the_thread_looks_twice_a_second_while_shown() {
     for since in [None, Some(Duration::ZERO), Some(EVERY * 4)] {
-        assert_eq!(wait(false, since), Wait::Woken);
+        let last = since.map(|s| (Mode::Simple, s));
+        assert_eq!(wait(Mode::Hidden, last), Wait::Woken);
     }
-    assert_eq!(wait(true, None), Wait::Now);
+    assert_eq!(wait(Mode::Simple, None), Wait::Now);
     let tenth = Duration::from_millis(100);
-    assert_eq!(wait(true, Some(tenth)), Wait::For(EVERY - tenth));
-    assert_eq!(wait(true, Some(EVERY)), Wait::Now);
+    assert_eq!(
+        wait(Mode::Simple, Some((Mode::Simple, tenth))),
+        Wait::For(EVERY - tenth)
+    );
+    assert_eq!(wait(Mode::Simple, Some((Mode::Simple, EVERY))), Wait::Now);
+}
+
+/// A picture of another mode is painted over as soon as the thread is woken,
+/// not at the next look: F3 from the frame rate alone to simple, and back.
+#[test]
+fn a_new_mode_is_painted_at_once() {
+    let just = Duration::from_millis(1);
+    assert_eq!(wait(Mode::Simple, Some((Mode::Fps, just))), Wait::Now);
+    assert_eq!(wait(Mode::Fps, Some((Mode::Simple, just))), Wait::Now);
+}
+
+/// The thread's wait is taken from the mode it painted last, not the mode
+/// now: the same mode painted lately keeps its pace, another is painted at
+/// once, and hidden it sleeps until woken.
+#[test]
+fn the_wait_is_taken_from_the_mode_painted_last() {
+    let painted = |mode| Painted {
+        rows: Vec::new(),
+        dots: (2, 3),
+        format: DXGI_FORMAT(28),
+        mode,
+        columns: 8,
+    };
+    let at = Instant::now();
+    let now = at + Duration::from_millis(100);
+    let fps = painted(Mode::Fps);
+    assert_eq!(
+        wait_after(Mode::Fps, Some(&fps), Some(at), now),
+        Wait::For(EVERY - Duration::from_millis(100))
+    );
+    assert_eq!(
+        wait_after(Mode::Simple, Some(&fps), Some(at), now),
+        Wait::Now
+    );
+    assert_eq!(
+        wait_after(Mode::Hidden, Some(&fps), Some(at), now),
+        Wait::Woken
+    );
+    assert_eq!(wait_after(Mode::Simple, None, None, now), Wait::Now);
 }
 
 /// What could not be made is tried again after a while, or at once for

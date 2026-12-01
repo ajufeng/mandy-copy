@@ -505,9 +505,10 @@ the panel is started.
 What it costs: hidden, a present loads the mode (one atomic) once for the panel's draw, once more while the `FPS:`
 line is on and the F1 menu closed, and once more while the F4 menu is open; an upscale call and a stage of the
 ray-tracing builder load it once. Shown, the panel's own thread gathers the figures twice a second and paints the
-box on the CPU only when a row changed; the presenting thread copies a new box into a texture at most twice a
-second and draws it in one blended quad with the trainer menu's pipeline. Each frame it allocates nothing and takes
-no lock but a `try_lock`; when the box's size or format changes, the old texture goes to the host's retirement (one
+box on the CPU only when a row changed, and at once when F3 or the F4 menu's switch shows another mode (if an
+upload buffer is free; else at its next look); the presenting thread copies a new box into a texture at most twice a
+second and once more for each such change, and draws it in one blended quad with the trainer menu's pipeline. Each
+frame it allocates nothing and takes no lock but a `try_lock`; when the box's size or format changes, the old texture goes to the host's retirement (one
 allocation, its lock). The text's dots follow the swap chain buffer's height. If the panel's thread panics or
 cannot be started, the panel is hidden for good and F3 goes between hidden and the numbers panel.
 
