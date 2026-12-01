@@ -325,26 +325,11 @@ impl LoadedImage {
         Ok(report)
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
+    /// Protects and restores each page once: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
-        for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
-        }
-        Ok(())
+        // SAFETY: the parser only yields slots inside the image.
+        unsafe { write_slots_os(self.base(), slots) }
     }
 
     /// Calls the image's TLS callbacks with `reason` (e.g. `DLL_PROCESS_ATTACH`).
@@ -469,5 +454,175 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+/// # Safety
+/// Every `(rva, _)` must refer to an in-bounds 8-byte IAT slot inside `base`.
+unsafe fn write_slots_os(base: usize, slots: &[(u32, usize)]) -> Result<()> {
+    let mut protect = |addr: *const c_void, len: usize, new_prot: u32| -> Result<u32> {
+        let mut old = 0;
+        // SAFETY: `addr..addr+len` lies inside the mapped image.
+        if unsafe { VirtualProtect(addr, len, new_prot, &mut old) } == 0 {
+            bail!(
+                "VirtualProtect(IAT {addr:p}, {len}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(old)
+    };
+    // SAFETY: forwarded from caller.
+    unsafe { write_slots_with(base, slots, &mut protect) }
+}
+
+/// Writes `slots` (`(rva, address)` pairs) into `base`, batching `protect`
+/// calls per 4 KiB page while preserving each page's original protection.
+/// Adjacent pages can sit in sections with different protections (e.g. `.didat`).
+///
+/// # Safety
+/// Every `(rva, _)` must refer to an in-bounds 8-byte slot inside `base`.
+unsafe fn write_slots_with(
+    base: usize,
+    slots: &[(u32, usize)],
+    mut protect: impl FnMut(*const c_void, usize, u32) -> Result<u32>,
+) -> Result<()> {
+    const PAGE: usize = 4096;
+    let mut ordered = slots.to_vec();
+    ordered.sort_by_key(|&(rva, _)| rva);
+    let mut start = 0;
+    while start < ordered.len() {
+        let first = base + ordered[start].0 as usize;
+        // An unaligned slot straddling a page boundary cannot be covered by one 4 KiB call.
+        if (first & (PAGE - 1)) > PAGE - 8 {
+            let old = protect(first as *const c_void, 8, PAGE_READWRITE)?;
+            // SAFETY: caller guarantees the slot lies inside the mapped image, now writable.
+            unsafe { (first as *mut u64).write_unaligned(ordered[start].1 as u64) };
+            let _ = protect(first as *const c_void, 8, old);
+            start += 1;
+            continue;
+        }
+        let page = first & !(PAGE - 1);
+        let mut end = start + 1;
+        while end < ordered.len() {
+            let addr = base + ordered[end].0 as usize;
+            if (addr & !(PAGE - 1)) != page || (addr & (PAGE - 1)) > PAGE - 8 {
+                break;
+            }
+            end += 1;
+        }
+        let old = protect(page as *const c_void, PAGE, PAGE_READWRITE)?;
+        for &(rva, address) in &ordered[start..end] {
+            let slot = (base + rva as usize) as *mut u64;
+            // SAFETY: every slot in `start..end` lies completely inside `[page, page + PAGE)`.
+            unsafe { slot.write_volatile(address as u64) };
+        }
+        let _ = protect(page as *const c_void, PAGE, old);
+        start = end;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    #[test]
+    fn write_slots_batches_virtual_protect_per_page() {
+        // Ensure we have a 4 KiB-aligned 2-page slice inside a larger allocation.
+        let mut raw = vec![0u8; 4096 * 3];
+        let misalign = (raw.as_ptr() as usize) & 4095;
+        let offset = (4096 - misalign) & 4095;
+        let base = raw.as_mut_ptr() as usize + offset;
+
+        // 20 unsorted slots across 2 pages (10 on page 0, 10 on page 1, including last aligned slot 0xFF8).
+        let mut slots = Vec::new();
+        for i in 0..10u32 {
+            let rva1 = 0x1000 + (9 - i) * 16;
+            let rva0 = if i == 0 { 0xFF8 } else { i * 16 };
+            slots.push((rva1, 0x2000_0000 + i as usize));
+            slots.push((rva0, 0x1000_0000 + i as usize));
+        }
+        // Duplicate RVA: later entry must still win (stable sort).
+        slots.push((0x10, 0xDEAD_BEEF));
+
+        let mut calls = Vec::new();
+        // SAFETY: all RVAs are in-bounds inside our 2-page aligned buffer at `base`.
+        unsafe {
+            write_slots_with(base, &slots, |addr, len, prot| {
+                let page_idx = (addr as usize - base) / 4096;
+                calls.push((addr as usize - base, len, prot));
+                Ok(if page_idx == 0 { PAGE_READONLY } else { 0x10 + page_idx as u32 })
+            })
+            .unwrap();
+        }
+
+        // Expect exactly 4 protect calls: (RW + restore) for page 0, then (RW + restore) for page 1.
+        assert_eq!(
+            calls,
+            vec![
+                (0x0000, 4096, PAGE_READWRITE),
+                (0x0000, 4096, PAGE_READONLY),
+                (0x1000, 4096, PAGE_READWRITE),
+                (0x1000, 4096, 0x11),
+            ]
+        );
+        // Verify all written values, including duplicate RVA overwrite.
+        let read_u64 = |rva: u32| unsafe { ((base + rva as usize) as *const u64).read_volatile() };
+        assert_eq!(read_u64(0xFF8), 0x1000_0000);
+        assert_eq!(read_u64(0x10), 0xDEAD_BEEF);
+        for i in 2..10u32 {
+            assert_eq!(read_u64(i * 16), (0x1000_0000 + i as usize) as u64);
+        }
+        for i in 0..10u32 {
+            assert_eq!(read_u64(0x1000 + (9 - i) * 16), (0x2000_0000 + i as usize) as u64);
+        }
+    }
+
+    #[test]
+    fn write_slots_os_updates_readonly_pages_and_restores_protection() {
+        // SAFETY: reserving and committing 2 pages of private memory for this test.
+        let ptr = unsafe {
+            VirtualAlloc(std::ptr::null(), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!ptr.is_null(), "VirtualAlloc failed");
+        let base = ptr as usize;
+        let mut old = 0;
+        // SAFETY: `ptr..ptr+8192` is our committed allocation.
+        assert_ne!(unsafe { VirtualProtect(ptr, 8192, PAGE_READONLY, &mut old) }, 0);
+
+        let slots = [
+            (0x1008u32, 0x2222_3333_4444_5555usize),
+            (0x0000u32, 0x1111_2222_3333_4444usize),
+            (0x0FF8u32, 0xAAAA_BBBB_CCCC_DDDDusize),
+            // Unaligned slot straddling page 0 -> page 1 boundary.
+            (0x0FFCu32, 0x5566_7788_99AA_BBCCusize),
+        ];
+        // SAFETY: all slots lie within our 8192-byte committed allocation.
+        unsafe { write_slots_os(base, &slots) }.unwrap();
+
+        let read_unaligned =
+            |rva: u32| unsafe { ((base + rva as usize) as *const u64).read_unaligned() };
+        assert_eq!(read_unaligned(0x0000), 0x1111_2222_3333_4444);
+        assert_eq!(read_unaligned(0x0FFC), 0x5566_7788_99AA_BBCC);
+        assert_eq!(read_unaligned(0x1008), 0x2222_3333_4444_5555);
+
+        for page_offset in [0usize, 4096] {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let got = unsafe {
+                VirtualQuery(
+                    (base + page_offset) as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert!(got > 0);
+            assert_eq!(mbi.Protect, PAGE_READONLY, "page {page_offset:#x} protection not restored");
+        }
+        // SAFETY: releasing our VirtualAlloc region.
+        assert_ne!(unsafe { VirtualFree(ptr, 0, MEM_RELEASE) }, 0);
     }
 }
