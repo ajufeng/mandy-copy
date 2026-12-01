@@ -36,6 +36,11 @@ problems testers have hit; the steps below link to them.
    fails there, build from a "Developer PowerShell for VS 2022" instead:
    `cmake -S runtime -B runtime\build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLEONIDA_REQUIRE_VULKAN=ON`, then
    `cmake --build runtime\build`.
+
+   **Those two commands need a Visual Studio developer environment**: `build_runtime.ps1` sets it up
+   itself, typing them into a plain PowerShell does not. There the build stops at
+   `LNK1181: cannot open input file 'kernel32.lib'`; loading it first is one line -
+   `& "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64`.
 3. Run the suite twice, once as your GPU runs it and once with wave64 emulation (this matters on NVIDIA and Intel,
    whose subgroups are 32 wide, see [GPUs with 32-wide subgroups](#gpus-with-32-wide-subgroups-nvidia-intel-apple)):
 
