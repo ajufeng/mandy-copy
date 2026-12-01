@@ -6374,12 +6374,14 @@ impl Host {
         // what a CI runner without a card gets, and the same frame reads back 255 instead of 0).
         // The query is right about the API surface and wrong about the driver, so the answer is
         // no for a software adapter.
-        if crate::indirect::adapter_of(&self.device)
-            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
-        {
-            return false;
-        }
+        // Asked once: every `OMSetDepthBounds` and every replayed list comes here.
         *BOUNDS.get_or_init(|| {
+            if crate::indirect::adapter_of(&self.device)
+                .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+            {
+                tracing::info!(supported = false, "host depth bounds support (a software adapter)");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {
