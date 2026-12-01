@@ -96,6 +96,29 @@ fn listed(text: &str) -> Vec<Sampler> {
         .collect()
 }
 
+/// The compute probes of the check keep the library names that runs before
+/// the drawn probes stored them under, so the first run after the change
+/// still holds the places against them; the drawn ones have names of their
+/// own. (The code before the drawn probes: the entry written out.)
+#[test]
+fn the_compute_probes_keep_their_names() {
+    let upto = b"a list up to a sampler";
+    for (compares, source) in [(false, PLAIN), (true, COMPARING)] {
+        let before = source.replace("ENTRY {", "[numthreads(1, 1, 1)]\nvoid main() {");
+        let before = crate::host::compile(
+            &format!("#define NUMBER 0.0\n{before}"),
+            s!("main"),
+            s!("cs_5_1"),
+        )
+        .expect("compiled");
+        let before = library::name("static sampler place", upto, &[&before[..]], "");
+        let compute = Stage::new(compares, false).expect("compiled");
+        assert_eq!(compute.name(upto), before, "compares: {compares}");
+        let drawn = Stage::new(compares, true).expect("compiled");
+        assert_ne!(drawn.name(upto), before, "compares: {compares}");
+    }
+}
+
 #[test]
 fn a_line_is_a_sampler_only_when_whole() {
     let s = Sampler::of(&sampler("5p", 2, true));

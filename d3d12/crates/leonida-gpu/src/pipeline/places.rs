@@ -593,16 +593,7 @@ impl Places {
                     *stage = Some(Stage::new(kind == 1, drawn)?);
                 }
                 let stage = stage.as_ref().ok_or_else(windows::core::Error::empty)?;
-                let name = super::library::name(
-                    if drawn {
-                        "static sampler place, drawn"
-                    } else {
-                        "static sampler place"
-                    },
-                    upto.as_bytes(),
-                    &[&stage.vertex[..], &stage.stored[..]],
-                    "",
-                );
+                let name = stage.name(upto.as_bytes());
                 // Slots: per place, the compute pair then the drawn one,
                 // each the pipeline made now then the loaded one.
                 let slot = 4 * n + 2 * usize::from(drawn);
@@ -781,6 +772,23 @@ impl Stage {
             stored: code(0)?,
             now: code(1)?,
         })
+    }
+
+    /// The library name of the stored pipeline for the place named by
+    /// `upto`. A compute probe keeps the name runs before the drawn probes
+    /// stored it under (its code alone: an empty vertex part would change
+    /// the hash); a drawn one's holds both its programs.
+    fn name(&self, upto: &[u8]) -> String {
+        if self.drawn {
+            super::library::name(
+                "static sampler place, drawn",
+                upto,
+                &[&self.vertex[..], &self.stored[..]],
+                "",
+            )
+        } else {
+            super::library::name("static sampler place", upto, &[&self.stored[..]], "")
+        }
     }
 
     /// The pipeline of `code` (`stored` or `now`) and `root`, made by the
