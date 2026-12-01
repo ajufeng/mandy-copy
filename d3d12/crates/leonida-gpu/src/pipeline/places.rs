@@ -1085,7 +1085,7 @@ fn off() -> bool {
 }
 
 /// Whether `device` is an NVIDIA card's.
-fn nvidia(device: &ID3D12Device) -> bool {
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
     };

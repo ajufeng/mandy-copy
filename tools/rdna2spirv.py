@@ -111,6 +111,14 @@ FMA_EXACT = False        # --fma exact: fused multiply-adds are emulated from si
 # maintenance8 outside gather. Implicit-LOD samples become Grad samples with the derivatives of the original
 # coordinate, so a per-pixel offset doesn't change the LOD. Gathers keep their Offset (shaderImageGatherExtended).
 TEXEL_OFFSET_FALLBACK = False
+# --explicit-lod-bias: MoltenVK 1.4.2 on an Apple M3 drops VkSamplerCreateInfo::mipLodBias (ps_ssharp: neither
+# image_sample_lz with a +1 S# LOD_BIAS nor the derivative-LOD image_sample with -1 moves a level); on an Apple M5 Pro
+# the same MoltenVK applies it, so tools/lod_bias_probe.py measures it per device. With this flag the shader applies the
+# S#'s signed 5.8 LOD_BIAS (word 2 [13:0]) itself: added to the Lod of explicit-LOD samples and to the bias of
+# _b / _c_b, as a Bias operand on implicit samples, and as a 2^bias scale of Grad derivatives (lambda = log2 of
+# their length). The sampler still clamps the result to MIN_LOD..MAX_LOD. Only for a driver that drops the
+# sampler's bias: elsewhere it would count twice.
+EXPLICIT_LOD_BIAS = False
 FLOAT_CONTROLS = True    # False (--no-float-controls): no SignedZeroInfNanPreserve, for drivers without the property
 FTZ32 = True             # False (--no-ftz32): keep software flush_f32() instead of DenormFlushToZero 32
 LDS_BOUNDS = True        # False (--no-lds-bounds): restore wrapped power-of-two LDS array when constant offsets stay in range
@@ -454,6 +462,23 @@ SOPC_SRC32_SPECIALS = frozenset({
 })
 SOPC_SRC64_SPECIALS = frozenset({"vcc", "exec", "null"})
 
+# Ops that read a lane-mask operand as a plain number even though the destination is not a VGPR
+# (the scalar ALU set; the v_* entries already qualify through their VGPR destinations). Ported from
+# PR #1043's lane_masks.NUMBER_READERS so scalar readers (s_add_u32 s20, s10, K after v_cmp wrote s10)
+# see the wave's mask word, not this lane's 0 / ~0 bit. Mask-preserving ops (s_mov_b32, the MASK_SOP2
+# logic ops, saveexec/wrexec) are deliberately absent: a mask moving or combining as a mask keeps the
+# per-lane bit mask_src readers rely on. _sdwa / _dpp / _dpp8 forms are excluded at the check site.
+MASK_NUMBER_READERS = frozenset((
+    "s_add_u32", "s_add_i32", "s_sub_u32", "s_sub_i32", "s_addc_u32", "s_subb_u32", "s_mul_i32",
+    "s_mul_hi_u32", "s_mul_hi_i32", "s_lshl_b32", "s_lshr_b32", "s_ashr_i32", "s_bfe_u32", "s_bfe_i32",
+    "s_min_u32", "s_min_i32", "s_max_u32", "s_max_i32", "s_brev_b32",
+    "s_lshl1_add_u32", "s_lshl2_add_u32", "s_lshl3_add_u32", "s_lshl4_add_u32",
+    "v_add_nc_u32", "v_sub_nc_u32", "v_subrev_nc_u32", "v_lshlrev_b32", "v_lshrrev_b32",
+    "v_ashrrev_i32", "v_mul_lo_u32", "v_mul_hi_u32", "v_min_u32", "v_max_u32", "v_min_i32",
+    "v_max_i32", "v_bfe_u32", "v_bfe_i32", "v_add3_u32", "v_lshl_add_u32", "v_add_lshl_u32",
+    "v_bcnt_u32_b32",
+))
+
 # Runs of lane-local VALU instructions share one `if (active)` instead of an OpSelect per VGPR write (Gen.insns).
 # VALU ops that are not lane-local: they read other lanes, write a lane mask, SCC or EXEC, or write a carry or
 # other scalar result in every lane (v_add_co_u32's mask goes to inactive lanes too).
@@ -747,7 +772,21 @@ class Gen:
 
     def src_u(self, a):
         k = a["k"]
-        if k in ("vgpr", "sgpr"):
+        if ((k == "sgpr" and a.get("n", 1) == 1) or
+                (k == "special" and a.get("t") in ("exec_lo", "exec_hi", "vcc", "vcc_lo", "vcc_hi"))) \
+                and self.holds_lane_mask(a) and self.mask_read_is_data():
+            # The operand holds this lane's 0 / ~0 bit of a lane mask; a data read wants the whole wave's
+            # mask word (the same in every lane), as the SOP ops that read a mask as a number already do
+            # (lane_mask_word). Until now a VALU read (v_mov_b32 v6, s16 after v_cmp wrote s16) gave each
+            # lane its own bit where hardware gives the mask itself (found by tools/crosslane_fuzz.py).
+            # Only when the destination is a VGPR: a mask moving into an SGPR, EXEC or VCC keeps this
+            # lane's bit, which mask_src readers rely on. A VGPR that stays a mask keeps the word too —
+            # mask_src extracts this lane's bit back out when a mask consumer reads one.
+            # The gather itself is eager (wave_mask): EXEC narrowing is a per-lane value in this
+            # model, not SPIR-V control flow, and mask-data readers are kept out of lane-local
+            # `if (active)` runs, so lanes off in EXEC still contribute their mask bits.
+            v = self.lane_mask_word(a)
+        elif k in ("vgpr", "sgpr"):
             if a.get("n", 1) != 1:
                 raise Unsupported("64-bit operand")
             v = self.load_reg(k, a["r"])
@@ -787,6 +826,33 @@ class Gen:
         if "sdwa_sel" in a:
             v = self.sdwa_src(v, a)
         return self.modify(v, a)
+
+    def mask_read_is_data(self, ins=None):
+        """Whether the instruction being translated (self.cur_ins, or `ins`) consumes a lane mask as plain data.
+        A VGPR destination means the mask operand is read as a 32-bit value — the whole wave's mask word,
+        which is what hardware holds and what the VGPR then stores (a mask that stays in a VGPR keeps the
+        word too; mask_src extracts this lane's bit back out for mask consumers). Anything else — an SGPR,
+        EXEC or VCC destination — keeps this lane's 0 / ~0 bit, which mask_src readers rely on."""
+        ins = self.cur_ins if ins is None else ins
+        if ins is None:
+            return False
+        a = ins["args"]
+        if not a:
+            return False
+        if base_op(ins["op"]) in MASK_NUMBER_READERS and not ins["op"].endswith(("_sdwa", "_dpp", "_dpp8")):
+            # A scalar (or plain vector) number op reads the mask operand as data even with an SGPR
+            # destination: s_add_u32 s20, s10, K wants the wave's mask word in s20 (#1043's
+            # NUMBER_READERS). Mask moves and mask logic ops are not listed, so they keep the bit.
+            return True
+        if a[0]["k"] != "vgpr":
+            return False
+        if base_op(ins["op"]) == "v_writelane_b32":
+            # A mask parked in one lane of a VGPR comes back through v_readlane as this lane's bit: the
+            # parked SGPR slot keeps the per-lane value.
+            slot = lane_masks.lane_slot(a[0], a[2], wave64=self.wave64)
+            if slot and slot[1:] in self.parked:
+                return False
+        return True
 
     def src_u_sign_mods(self, a):
         """A 32-bit source with its VOP3 abs/neg applied as sign-bit moves on the raw bits (abs clears bit 31, neg
@@ -2073,13 +2139,43 @@ class Gen:
         """True when ins only reads and writes this invocation's own registers, and its VGPR writes are the only
         ones EXEC gates. Each invocation is one lane, so skipping it where the lane is inactive is the same as
         keeping the old value of everything it writes: what dst()'s per-write OpSelect does. A lane mask read as
-        data is this lane's bit (only s_bcnt1, s_ff1 and v_mbcnt gather the whole wave's); a mask on its way
+        data gathers the whole wave's mask word (mask_data_src keeps such instructions out of
+        the run, since the subgroup op can't sit inside `if (active)`); a mask on its way
         through a VGPR (mask_writes) is written in every lane, so it stays out."""
         op = base_op(ins["op"])
         a = ins["args"]
         return (op.startswith("v_") and op not in NOOPS and not op.startswith(NOT_LANE_LOCAL) and "_co_" not in op
                 and not ins["op"].endswith("_dpp") and not any(m.startswith(DPP_MODS) for m in ins["mods"])
-                and bool(a) and a[0]["k"] == "vgpr" and id(ins) not in self.mask_writes)
+                and bool(a) and a[0]["k"] == "vgpr" and id(ins) not in self.mask_writes
+                and not self.mask_data_src(ins))
+
+    def mask_data_src(self, ins):
+        """Whether ins reads a lane mask as data through src_u (a mask-holding SGPR, or EXEC/VCC), which
+        materializes the whole wave's mask word with a subgroup op. That can't happen inside an active run
+        (RUN_FORBIDDEN bars OpGroup there, and inactive lanes wouldn't vote), so lane_local keeps the
+        instruction out; dst()'s per-write EXEC select gates the VGPR write instead. A mask-holding VGPR is
+        not listed: it already stores the wave's mask word, so reading it is a plain register load. The mask
+        state is the one lane_masks.py precomputed for this instruction (self.lane_masks), since lane_local
+        runs before the instruction is translated."""
+        masks = self.lane_masks.get(id(ins)) or {}
+        return any(self._mask_data_operand(x, masks, ins) for x in ins["args"][1:])
+
+    def _mask_data_operand(self, x, masks, ins):
+        """Whether src_u will materialize operand `x`'s lane mask as the wave's mask word for `ins`
+        (a subgroup op or, under --wave64-emulate, an exchange round): `masks` is the lane_masks state
+        for ins — self.lane_masks[id(ins)], the same dict self.cur_masks holds while translating."""
+        if x["k"] == "sgpr":
+            if x.get("n", 1) != 1 or x["r"] not in masks:
+                return False
+        elif x["k"] == "special":
+            t = x.get("t", "")
+            if not (t in ("exec_lo", "exec_hi") or
+                    (t in ("vcc", "vcc_lo") and "vcc" in masks) or
+                    (t == "vcc_hi" and ("vcc" if self.wave64 else "vcc_hi") in masks)):
+                return False
+        else:
+            return False
+        return self.mask_read_is_data(ins)
 
     def insns(self, seq):
         """Translate seq, a straight run of instructions (no branch among them). A run of at least MIN_ACTIVE_RUN
@@ -7032,6 +7128,16 @@ class Gen:
         )
         all_slots = sorted(set(slots) | self.scalar_spills | set(spill_read_slots))
         self.parked = {slot: self.SGPRS + i for i, slot in enumerate(all_slots)}
+        # Instructions whose lane-mask data read will gather the wave's mask word (src_u's
+        # lane_mask_word path) are cross-lane exchanges for the
+        # wave64-emulation planner: it must not fold them into a lane-local region or schedule
+        # a barrier beside them (wave64_emulate_opt checks ins["mask_words"]).
+        for blk in blocks[0]:
+            for ins in blk:
+                words = tuple(i for i, x in enumerate(ins["args"])
+                              if i and self._mask_data_operand(x, self.lane_masks.get(id(ins), {}), ins))
+                if words:
+                    ins["mask_words"] = words
 
     def mask_half(self, a):
         """For a 32-bit lane-mask operand in wave64, return 'lo' (lanes 0-31), 'hi' (lanes 32-63), or None."""
@@ -7046,6 +7152,12 @@ class Gen:
             return None
         if a["k"] == "sgpr" and a.get("n", 1) == 1:
             k = self.cur_masks.get(a["r"])
+            if k == lane_masks.MASK_LO:
+                return "lo"
+            if k == lane_masks.MASK_HI:
+                return "hi"
+        if a["k"] == "vgpr" and a.get("n", 1) == 1:
+            k = self.cur_masks.get(("v", a["r"]))
             if k == lane_masks.MASK_LO:
                 return "lo"
             if k == lane_masks.MASK_HI:
@@ -7380,6 +7492,23 @@ class Gen:
         self.emit(f"{r} = OpSelect %uint {self.tmp_bool_nz(bit)} {self.cu(0xFFFFFFFF)} {self.cu(0)}")
         return r
 
+    def _vgpr_mask_lane_bit(self, word, a):
+        """This lane's 0 / ~0 bit of the lane-mask word `word` held by mask VGPR operand `a`: its own position
+        of the word — and only when the lane is in the half the register covers (a MASK_LO/MASK_HI word means
+        nothing to the other half)."""
+        half = self.mask_half(a)
+        if half is None:
+            return self._scalar_word_lane_bit(word)
+        lane = self.wave_lane()
+        in_half = self.tmp()
+        self.emit(f"{in_half} = OpULessThan %bool {lane} {self.cu(32)}"
+                  if half == "lo" else
+                  f"{in_half} = OpUGreaterThanEqual %bool {lane} {self.cu(32)}")
+        bit = self._scalar_word_lane_bit(word, lane)
+        r = self.tmp()
+        self.emit(f"{r} = OpSelect %uint {in_half} {bit} {self.cu(0)}")
+        return r
+
     def mask_src(self, a, wide=True):
         """A lane mask operand (sgpr pair, vcc, exec, imm) as one uint for this lane. A constant is a mask with one
         bit per lane, so lane L takes its bit L: of the 64-bit value (`wide`, the default: a 64-bit SALU operand or
@@ -7410,6 +7539,8 @@ class Gen:
             return self._scalar_word_lane_bit(word, lane)
         if a["k"] == "special" and a["t"] == "null":
             return self.cu(0)
+        if a["k"] == "vgpr" and a.get("n", 1) == 1 and ("v", a["r"]) in self.cur_masks:
+            return self._vgpr_mask_lane_bit(self.load_reg("vgpr", a["r"]), a)
         if a["k"] == "special" and a["t"] == "vcc_hi" and not self.wave64:
             v = self.tmp()
             self.emit(f"{v} = OpLoad %uint %vcc_hi")
@@ -8800,11 +8931,15 @@ class Gen:
             # lane took its own value. That is the same thing only when all lanes hold the value, and after a
             # kill the dead lanes don't: where the result is an address (a loop that picks a descriptor per group
             # of lanes), they loaded from wherever their stale register pointed.
-            if a[1]["k"] == "vgpr" and ("v", a[1]["r"]) in self.cur_masks:
-                # A lane mask that went through the vector unit (three SGPRs ORed with v_or3_b32, say). The
-                # hardware reads the first lane's copy of the whole mask; here the lane's own copy is its bit.
-                self.dst(a[0], self.src_u(a[1]))
-                return
+            # A VGPR that holds a lane mask keeps the whole wave's mask word, but only in the lanes a write
+            # reached: an EXEC-gated v_mov_b32 leaves the other lanes' old word behind (SHADER-21 part 2), so
+            # this lane's own copy can be a stale half's word. Hardware reads the first active lane's copy —
+            # the broadcast below. A VGPR destination is never mask-tracked (lane_masks.put ignores VGPR
+            # writes), so it gets the broadcast word itself, as hardware leaves it; a mask-tracked SGPR or
+            # special destination gets this lane's bit of that word (_vgpr_mask_lane_bit, half-aware in
+            # wave64), the per-lane value mask_src readers rely on.
+            mask_vgpr = (a[1]["k"] == "vgpr" and a[1].get("n", 1) == 1
+                         and ("v", a[1]["r"]) in self.cur_masks)
             if self.x_one_lane:
                 # A fold that at most one lane runs and that leaves EXEC alone: this lane is the first in EXEC.
                 self.dst(a[0], self.src_u(a[1]))
@@ -8819,7 +8954,8 @@ class Gen:
                 self.emit(f"{lsb} = OpExtInst %uint %glsl FindILsb {word}")
                 self.emit(f"{first} = OpSelect %uint {any_} {lsb} {self.wave32_first_running_lane()}")
                 self.g_shuffle(r, v, first)
-                self.dst(a[0], r)
+                res = r if a[0]["k"] == "vgpr" or not mask_vgpr else self._vgpr_mask_lane_bit(r, a[1])
+                self.dst(a[0], res)
                 return
             if self.emulate:
                 # The wave's active lanes as two mask words and every lane's value, in one round.
@@ -8834,7 +8970,9 @@ class Gen:
                 self.emit(f"{h32} = OpIAdd %uint {h} {self.cu(32)}")
                 self.emit(f"{fh} = OpSelect %uint {hz} {h32} {self.cu(0)}")
                 self.emit(f"{first} = OpSelect %uint {lz} {l} {fh}")
-                self.dst(a[0], read(first))
+                w = read(first)
+                res = w if a[0]["k"] == "vgpr" or not mask_vgpr else self._vgpr_mask_lane_bit(w, a[1])
+                self.dst(a[0], res)
                 return
             self.uses_subgroup = self.uses_ballot = True
             v, act = self.src_u(a[1]), self.active_b()
@@ -8850,7 +8988,8 @@ class Gen:
             fallback = self.subgroup_first_running_lane()
             self.emit(f"{first} = OpSelect %uint {any_} {lsb} {fallback}")
             self.emit(f"{r} = OpGroupNonUniformShuffle %uint {self.cu(3)} {v} {first}")
-            self.dst(a[0], r)
+            res = r if a[0]["k"] == "vgpr" or not mask_vgpr else self._vgpr_mask_lane_bit(r, a[1])
+            self.dst(a[0], res)
         elif op in ("image_gather4_c_lz", "image_gather4_c_lz_o"):
             self.image_op(op, a, mods)
         elif op in ("image_sample_o", "image_sample_lz_o", "image_sample_l_o", "image_sample_b_o",
@@ -10404,7 +10543,12 @@ class Gen:
                     self.emit(f"{sat} = OpSelect %uint {ov} {self.cu(0 if 'sub' in op else 0xFFFF)} {r}")
                     r = sat
             lo = self.tmp()
-            self.emit(f"{lo} = OpBitwiseAnd %uint {r} {self.cu(0xFFFF)}")
+            # BitFieldUExtract, not OpBitwiseAnd & 0xFFFF: on NVIDIA's shader compiler an And of a value that
+            # passed through %int ops (the signed i16 add/sub/min/max and ashr paths below) feeding the
+            # preserve-high-half merge miscompiles the KEPT high half (measured on an RTX 4070 SUPER, wave32:
+            # v_add_nc_i16 ... op_sel:[1,1,0] clamp wrote 0x1113AAA8 for 0x0002AAA8). Extract reads the same
+            # low 16 bits and dodges that peephole; AMD and the interpreter are unaffected.
+            self.emit(f"{lo} = OpBitFieldUExtract %uint {r} {self.cu(0)} {self.cu(16)}")
             if e64 and sb[2]:
                 # op_sel destination bit: the result goes to the high half, the low half is kept.
                 if a[0]["k"] != "vgpr":
@@ -10446,7 +10590,7 @@ class Gen:
                     self.emit(f"{sat} = OpBitcast %uint {hi_c}")
                 r = sat
             lo = self.tmp()
-            self.emit(f"{lo} = OpBitwiseAnd %uint {r} {self.cu(0xFFFF)}")
+            self.emit(f"{lo} = OpBitFieldUExtract %uint {r} {self.cu(0)} {self.cu(16)}")   # see the nc_i16 note above: And & 0xFFFF miscompiles on NVIDIA
             if dhi:
                 old, keep, sh16, v = (self.tmp() for _ in range(4))
                 self.emit(f"{old} = OpCopyObject %uint {self.load_reg('vgpr', a[0]['r'])}")
@@ -10486,7 +10630,7 @@ class Gen:
             else:
                 r = m
             lo = self.tmp()
-            self.emit(f"{lo} = OpBitwiseAnd %uint {r} {self.cu(0xFFFF)}")
+            self.emit(f"{lo} = OpBitFieldUExtract %uint {r} {self.cu(0)} {self.cu(16)}")   # same NVIDIA And-&-0xFFFF workaround as above
             self.write_half16(a[0], lo, dhi)
         elif op == "v_bcnt_u32_b32":
             self._check_int32_valu(op, ins["op"], a, mods)
@@ -11981,7 +12125,10 @@ class Gen:
                     self.emit(f"{conv} = OpBitcast %uint {ci}")
                 else:
                     self.emit(f"{conv} = OpConvertFToU %uint {cl}")
-                self.emit(f"{lo} = OpBitwiseAnd %uint {conv} {self.cu(0xFFFF)}")
+                # BitFieldUExtract, not And & 0xFFFF: the signed form's conv is a Bitcast of an %int
+                # ConvertFToS, and NVIDIA's shader compiler miscompiles that And feeding the
+                # preserve-high-half merge (same workaround as the VOP3 16-bit integer ops).
+                self.emit(f"{lo} = OpBitFieldUExtract %uint {conv} {self.cu(0)} {self.cu(16)}")
                 if not dhi:
                     self.write_lo16(a[0], lo)
                 else:
@@ -12041,7 +12188,8 @@ class Gen:
                 self.emit(f"{conv} = OpBitcast %uint {ci}")
             else:
                 self.emit(f"{conv} = OpConvertFToU %uint {rn}")
-            self.emit(f"{lo} = OpBitwiseAnd %uint {conv} {self.cu(0xFFFF)}")
+            # Same NVIDIA And-&-0xFFFF workaround as v_cvt_i16_f16 above.
+            self.emit(f"{lo} = OpBitFieldUExtract %uint {conv} {self.cu(0)} {self.cu(16)}")
             if not dhi:
                 self.write_lo16(a[0], lo)
             else:
@@ -14467,6 +14615,47 @@ class Gen:
         self.emit(f"{one} = OpLogicalOr %bool {white} {black}")
         return one
 
+    def ssharp_lod_bias(self, word_reg: int):
+        """--explicit-lod-bias: the S#'s LOD_BIAS (word 2 [13:0], signed 5.8 fixed point, -32..31 in steps of 1/256)
+        as a float id, or None when a literal S# has a zero bias."""
+        literal = self.sgpr_imm.get(word_reg)
+        if literal is not None:
+            bias = ((literal & 0x3fff) ^ 0x2000) - 0x2000
+            return self.fconst(bias / 256.0) if bias else None
+        word = self.load_reg("sgpr", word_reg)
+        raw, signed, value, scaled = (self.tmp() for _ in range(4))
+        self.emit(f"{raw} = OpBitFieldSExtract %uint {word} {self.cu(0)} {self.cu(14)}")
+        self.emit(f"{signed} = OpBitcast %int {raw}")
+        self.emit(f"{value} = OpConvertSToF %float {signed}")
+        self.emit(f"{scaled} = OpFMul %float {value} {self.fconst(1.0 / 256.0)}")
+        return scaled
+
+    def add_ssharp_lod_bias(self, lod: str, word_reg: int) -> str:
+        """--explicit-lod-bias: lod + the S#'s LOD_BIAS."""
+        b = self.ssharp_lod_bias(word_reg)
+        if b is None:
+            return lod
+        out = self.tmp()
+        self.emit(f"{out} = OpFAdd %float {lod} {b}")
+        return out
+
+    def scale_grads_by_ssharp_bias(self, grads, width: int, word_reg: int):
+        """--explicit-lod-bias: (dx, dy) * 2^LOD_BIAS, which adds the bias to the LOD the derivatives give."""
+        b = self.ssharp_lod_bias(word_reg)
+        if b is None:
+            return grads
+        k = self.tmp()
+        self.emit(f"{k} = OpExtInst %float %glsl Exp2 {b}")
+        out = []
+        for g in grads:
+            t = self.tmp()
+            if width == 1:
+                self.emit(f"{t} = OpFMul %float {g} {k}")
+            else:
+                self.emit(f"{t} = OpVectorTimesScalar %v{width}float {g} {k}")
+            out.append(t)
+        return tuple(out)
+
     def clamp_gather_lod(self, lod: str, word_reg: int) -> str:
         """Clamp to S# word 1's unsigned 4.8 MIN_LOD and MAX_LOD before choosing the fetch mip.
 
@@ -15449,6 +15638,8 @@ class Gen:
             bias = None
             if kind in ("_b", "_c_b"):
                 bias, f = f[0], f[1:]
+                if EXPLICIT_LOD_BIAS:
+                    bias = self.add_ssharp_lod_bias(bias, a[3]["r"] + 2)
             ref = None
             if kind.startswith("_c"):
                 ref, f = f[0], f[1:]
@@ -15464,6 +15655,8 @@ class Gen:
                     self.emit(f"{gx} = OpCompositeConstruct %v{grad_width}float {' '.join(f[:grad_width])}")
                     self.emit(f"{gy} = OpCompositeConstruct %v{grad_width}float {' '.join(f[grad_width:2 * grad_width])}")
                     grads = (gx, gy)
+                if EXPLICIT_LOD_BIAS:
+                    grads = self.scale_grads_by_ssharp_bias(grads, grad_width, a[3]["r"] + 2)
                 f = f[2 * grad_width:]
             if clamp:
                 # The clamp is the component right after the coordinates. Under a16 an f16 pad may follow it, so
@@ -15485,12 +15678,15 @@ class Gen:
                 uv = self.tmp()
                 self.emit(f"{uv} = OpCompositeConstruct %v2float {f[0]} {f[1]}")
             lod = f[ncoord] if kind == "_l" and len(f) > ncoord else "%f0"
+            if EXPLICIT_LOD_BIAS and kind in ("_lz", "_l"):
+                lod = self.add_ssharp_lod_bias(lod, a[3]["r"] + 2)
             if typed_sample:
                 float_only = self._is_float_only_image_op(op, a, mods)
                 # The aliases image_read_typed declares are indexed by the dimension it reads: a cube samples its
                 # 6-layer 2D-array view, which is what `img` was loaded from above.
                 di = self.STORE_DIMS[view_dim][0]
-                if typed_implicit and float_only:
+                if typed_implicit and float_only and not EXPLICIT_LOD_BIAS:
+                    # With --explicit-lod-bias the Grad path below scales the derivatives by the S# bias.
                     def sample(image, cls, ty):
                         sampled = sampled_image(image, cls, di)
                         result = self.tmp()
@@ -15503,6 +15699,8 @@ class Gen:
                         dx, dy = self.tmp(), self.tmp()
                         self.emit(f"{dx} = OpDPdx %v2float {uv}")
                         self.emit(f"{dy} = OpDPdy %v2float {uv}")
+                        if EXPLICIT_LOD_BIAS:
+                            dx, dy = self.scale_grads_by_ssharp_bias((dx, dy), 2, a[3]["r"] + 2)
                         operands = f"Grad {dx} {dy}"
 
                     def sample(image, cls, ty):
@@ -15525,19 +15723,31 @@ class Gen:
             # PS) the base LOD is 0 (or bias for _b / _c_b) and the clamp raises it, so the explicit LOD is
             # max(base, clamp) and no MinLod operand.
             lod_zero = "%f0"
+            if EXPLICIT_LOD_BIAS and not implicit and kind in ("", "_c_lz", "_c"):
+                # Outside the PS these forms are explicit-LOD samples at lod_zero (_b / _c_b carry it in their bias).
+                # The bias goes in before the _cl clamp below: Vulkan clamps the biased LOD, max(bias, minlod).
+                lod_zero = self.add_ssharp_lod_bias(lod_zero, a[3]["r"] + 2)
             if minlod is not None and not implicit and kind not in ("_d", "_b", "_c_b"):
+                base = lod_zero
                 lod_zero = self.tmp()
-                self.emit(f"{lod_zero} = OpExtInst %float %glsl FMax %f0 {minlod}")
+                self.emit(f"{lod_zero} = OpExtInst %float %glsl FMax {base} {minlod}")
             bias_lod = bias
             if kind in ("_b", "_c_b") and not implicit and minlod is not None:
                 bias_lod = self.tmp()
                 self.emit(f"{bias_lod} = OpExtInst %float %glsl FMax {bias} {minlod}")
+            # Implicit samples without a bias of their own take the S# bias as a Bias operand.
+            sbias = (self.ssharp_lod_bias(a[3]["r"] + 2)
+                     if EXPLICIT_LOD_BIAS and implicit and kind in ("", "_c") else None)
             grads_fb = None
             if off is not None and TEXEL_OFFSET_FALLBACK:
                 fb_lod = bias_lod if (not implicit and kind in ("_b", "_c_b")) else lod
                 uv, grads_fb = self.texel_offset_fold(img, si, uv, off, n_off, ncoord, kind, implicit, fb_lod, bias,
                                                        a[3])
                 off = None
+                if grads_fb is not None and sbias is not None:
+                    # Grad, not Bias, carries these samples now: scale the derivatives instead.
+                    grads_fb = self.scale_grads_by_ssharp_bias(grads_fb, 3 if is3d else ncoord, a[3]["r"] + 2)
+                    sbias = None
 
             def opnd(mask, args):
                 """Image operands in SPIR-V mask order: Bias / Lod, Offset (0x10), MinLod (0x80, implicit forms)."""
@@ -15558,7 +15768,7 @@ class Gen:
                 self.emit(f"{res} = OpImageSampleExplicitLod %v4float {si} {uv} Grad{'|MinLod' if minlod else ''} "
                           f"{grads_fb[0]} {grads_fb[1]}{' ' + minlod if minlod else ''}")
             elif kind == "":
-                self.emit(f"{res} = OpImageSampleImplicitLod %v4float {si} {uv}{opnd('', '')}" if self.stage == "ps" else
+                self.emit(f"{res} = OpImageSampleImplicitLod %v4float {si} {uv}{opnd('Bias', sbias) if sbias else opnd('', '')}" if self.stage == "ps" else
                           f"{res} = OpImageSampleExplicitLod %v4float {si} {uv}{opnd('Lod', lod_zero)}")
             elif kind in ("_lz", "_l"):
                 self.emit(f"{res} = OpImageSampleExplicitLod %v4float {si} {uv}{opnd('Lod', lod)}")
@@ -15570,6 +15780,8 @@ class Gen:
                 if kind in ("_c_lz", "_c_l") or (self.stage != "ps" and kind in ("_c", "_c_b")):
                     # _c / _c_b outside the PS have no derivatives (base LOD 0, or bias / max(bias, minlod) for _c_b)
                     d_lod = f[ncoord] if kind == "_c_l" else (bias_lod if kind == "_c_b" else lod_zero)
+                    if EXPLICIT_LOD_BIAS and kind == "_c_l":
+                        d_lod = self.add_ssharp_lod_bias(d_lod, a[3]["r"] + 2)
                     self.emit(f"{d} = OpImageSampleDrefExplicitLod %float {si} {uv} {ref}{opnd('Lod', d_lod)}")
                 elif grads_fb is not None:
                     self.emit(f"{d} = OpImageSampleDrefExplicitLod %float {si} {uv} {ref} Grad{'|MinLod' if minlod else ''} "
@@ -15577,7 +15789,7 @@ class Gen:
                 elif kind == "_c_b":
                     self.emit(f"{d} = OpImageSampleDrefImplicitLod %float {si} {uv} {ref}{opnd('Bias', bias)}")
                 else:
-                    self.emit(f"{d} = OpImageSampleDrefImplicitLod %float {si} {uv} {ref}{opnd('', '')}")
+                    self.emit(f"{d} = OpImageSampleDrefImplicitLod %float {si} {uv} {ref}{opnd('Bias', sbias) if sbias else opnd('', '')}")
                 if d16:
                     # d16: the compare result is an f16 in the low half, as in the other d16 paths below. Until
                     # 2026-11-21 it was written as f32 bits, whose low half is 0 for every result (1.0 = 0x3f800000).
@@ -15700,7 +15912,9 @@ class Gen:
             self.emit(f"{clamped} = OpExtInst %int %glsl SClamp {value} {self.as_int(self.cu(0xFFFF8000))} "
                       f"{self.as_int(self.cu(0x7FFF))}")
             self.emit(f"{raw} = OpBitcast %uint {clamped}")
-            self.emit(f"{half} = OpBitwiseAnd %uint {raw} {self.cu(0xFFFF)}")
+            # BitFieldUExtract, not And & 0xFFFF: raw is a Bitcast of an %int SClamp and the result
+            # reaches preserve-high-half merges (d16 image/buffer stores); NVIDIA miscompiles the And.
+            self.emit(f"{half} = OpBitFieldUExtract %uint {raw} {self.cu(0)} {self.cu(16)}")
         else:
             self.emit(f"{half} = OpExtInst %uint %glsl UMin {bits} {self.cu(0xFFFF)}")
         return half
@@ -23817,6 +24031,9 @@ def main():
     ap.add_argument("--texel-offset-fallback", action="store_true",
                     help="image_sample*_o without VK_KHR_maintenance8 (e.g. NVIDIA Pascal): fold the texel offset into "
                          "the coordinate instead of the Offset operand")
+    ap.add_argument("--explicit-lod-bias", action="store_true",
+                    help="apply the S# LOD_BIAS in the shader, for a driver whose sampler drops mipLodBias (measured by "
+                         "tools/lod_bias_probe.py); elsewhere the bias would count twice")
     ap.add_argument("--mesh-compute", action="store_true",
                     help="mesh shaders become compute shaders that write their vertices and primitives to a buffer "
                          "(metadata: mesh_compute), drawn by tools/mesh_compute_vs.py, for devices without "
@@ -23898,7 +24115,7 @@ def main():
     LOOP_LIMIT = a.loop_limit
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global INTEGER_DOT_FALLBACK
-    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
+    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, EXPLICIT_LOD_BIAS, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global MESH_SERIAL_WAVES
     global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
@@ -23919,6 +24136,7 @@ def main():
     INTEGER_DOT_FALLBACK = a.integer_dot_fallback
     ADDR_PAIR = not a.int64_addresses
     TEXEL_OFFSET_FALLBACK = a.texel_offset_fallback
+    EXPLICIT_LOD_BIAS = a.explicit_lod_bias
     MESH_COMPUTE = a.mesh_compute
     MESH_SERIAL_WAVES = a.mesh_serial_waves
     F16_HALVES = a.f16_interp_fallback

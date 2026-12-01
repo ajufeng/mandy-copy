@@ -609,7 +609,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    light[p] = pack(max(was, found));
+    // Leonida (`LEONIDA_AMBIENT_NEAR`): without ray tracing the title's probe resolve leaves stale tiles
+    // of 16x16 where its probes found nothing, and `max` kept them as a mosaic on faces and hair; near
+    // surfaces take the estimate, and past 100 m what was there comes back, fully by 250 m, for the sky's
+    // light. After DoubleGhosty/cool_fox b0906d4 (NoLogicAlan's fix of its issue #151, GPL-3.0).
+    float far_off = NEAR_FOUND ? saturate((c.z - 100.0) / 150.0) : 1.0;
+    light[p] = pack(lerp(found, max(was, found), far_off));
 }
 #endif
 "#;
@@ -638,11 +643,30 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// Leonida: whether near surfaces take the light pass's estimate instead of the larger of it and what the
+/// title's probe resolve left there (`LEONIDA_AMBIENT_NEAR=1`; off by default until a tour has shown faces
+/// and hair with and without it). Without ray tracing the resolve leaves stale tiles of 16x16 where its
+/// probes found nothing, and the larger of the two kept them as a mosaic on faces and hair. After
+/// DoubleGhosty/cool_fox b0906d4 (NoLogicAlan's fix of its issue #151, GPL-3.0), without that commit's other
+/// clamps: Leonida's passes cap what was there by the estimate already.
+fn near_found() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AMBIENT_NEAR"))
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define MAGENTA_DROP {}\n{SOURCE}", u32::from(crate::toggled!("LEONIDA_AMBIENT_MAGENTA"))), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!(
+                "#define {part}\n#define MAGENTA_DROP {}\n#define NEAR_FOUND {}\n{SOURCE}",
+                u32::from(crate::toggled!("LEONIDA_AMBIENT_MAGENTA")),
+                u32::from(near_found()),
+            ),
+            entry,
+            s!("cs_5_1"),
+        )?;
         let root = if matches!(part, "PLACE" | "GATHER" | "RAISE") { &mut resolve_root } else { &mut root };
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {

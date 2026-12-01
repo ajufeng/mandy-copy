@@ -2018,7 +2018,7 @@ FALLBACK_FLAGS = (("--no-float-controls", "no_float_controls"), ("--no-ftz32", "
                   ("--texel-offset-fallback", "texel_offset_fallback"), ("--mesh-compute", "mesh_compute"),
                   ("--f16-interp-fallback", "f16_interp_fallback"), ("--pc-tail-ubo", "pc_tail_ubo"),
                   ("--compact-spirv", "compact_spirv"), ("--integer-dot-fallback", "integer_dot_fallback"),
-                  ("--mesh-serial-waves", "mesh_serial_waves"))
+                  ("--mesh-serial-waves", "mesh_serial_waves"), ("--explicit-lod-bias", "explicit_lod_bias"))
 
 
 def fallback_flags(a) -> tuple[str, ...]:
@@ -2167,6 +2167,19 @@ def runtime_gpu_info() -> dict:
         return info if isinstance(info, dict) and "error" not in info else {}
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return {}
+
+
+def runtime_gpu_explicit_lod_bias():
+    """explicit_lod_bias as tools/vk_subgroup_info.py --lod-bias measures it on the GPU the runtime would use (one
+    compute dispatch): True where the sampler drops mipLodBias (MoltenVK on an Apple M3, not on an M5 Pro), False
+    where it applies it, None when it can't tell."""
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "vk_subgroup_info.py"), "--lod-bias"],
+                           capture_output=True, text=True, timeout=60)
+        v = json.loads(r.stdout.strip().splitlines()[-1]).get("explicit_lod_bias")
+        return None if v is None else bool(v)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
 
 
 def runtime_gpu_per_vertex():
@@ -2780,7 +2793,9 @@ def assets(game: str, work: str, wav: bool, jobs: int, dump_jobs: int | None = N
     if need_ogg:
         # Lossless: the banks' Opus packets repackaged as standard Ogg Opus files (PCM streams as .wav)
         log("assets: audio streams -> Ogg Opus")
-        py("awc_opus.py", os.path.join(out, "audio", "awc"), ogg, "--jobs", str(jobs))
+        # A stopped run leaves most of the Ogg files written but no marker, so a restarted stage would repack every
+        # bank from the beginning; --skip-existing makes that restart pick up where it stopped.
+        py("awc_opus.py", os.path.join(out, "audio", "awc"), ogg, "--jobs", str(jobs), "--skip-existing")
         mark(ogg_done, "awc_opus.py")
         progress.tick(force=True)
     if need_wav:
@@ -3657,6 +3672,9 @@ def main() -> int:
     ap.add_argument("--texel-offset-fallback", action="store_true",
                     help="fold the run-time texel offset of image_sample*_o into the coordinate, for devices "
                          "without VK_KHR_maintenance8")
+    ap.add_argument("--explicit-lod-bias", action="store_true",
+                    help="apply the S# LOD bias in the shaders, for a driver whose sampler drops it; on by itself "
+                         "where tools/vk_subgroup_info.py --lod-bias measures that (MoltenVK on an Apple M3, not an M5 Pro)")
     ap.add_argument("--f16-interp-fallback", action="store_true",
                     help="16-bit interpolation from decoded halves the vertex/mesh shader exports instead of "
                          "PerVertexKHR inputs; on by itself when the runtime's GPU can't use them (MoltenVK)")
@@ -3768,6 +3786,14 @@ def main() -> int:
             a.f16_interp_fallback = True
         elif per_vertex is None:
             a.f16_interp_fallback = keep_recorded_fallback("--f16-interp-fallback", work)
+    if "shaders" in stages and not a.explicit_lod_bias:
+        drops_bias = runtime_gpu_explicit_lod_bias()
+        if drops_bias is True:
+            log("shaders: tools/vk_subgroup_info.py --lod-bias measures that the GPU the runtime would use drops the "
+                "sampler's LOD bias: translating with --explicit-lod-bias")
+            a.explicit_lod_bias = True
+        elif drops_bias is None:
+            a.explicit_lod_bias = keep_recorded_fallback("--explicit-lod-bias", work)
     if "shaders" in stages:
         if a.bary_fallback:
             # Command-line precedence: --bary-fallback wins over LEONIDA_BARY_FALLBACK=0.
