@@ -90,6 +90,14 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
   `python -I scripts/red_green.py <PR | ref>` automates this). Say which you did.
 - Check the instrument before trusting the number: rebuild before `ctest` after switching branches, compare the
   **change** between two branches rather than the file, and read the test's own header before describing what it proves.
+- **Say which GPU answered.** `D3D12CreateDevice(None, ..)` - what the layer and most of the Rust tests use when
+  no card is named - takes **Windows' default adapter**, and on a PC whose monitor hangs off the motherboard that
+  is the **integrated chip**. A device test can then pass, or fail, against a card the claim was never about.
+  Measured on a 7800X3D with an RTX 4090 in the same box: the `pipeline::places` tests printed `vendor=1002`
+  (AMD's) and `not an NVIDIA card`, and `dlss_starts_on_this_card` answered `FeatureNotSupported` for DLSS on a
+  machine that runs it. **Print the adapter's vendor id in the test's output, or name the card**
+  (`LEONIDA_ADAPTER`, `play-nvidia.ps1 -Adapter`); a number that does not say which card produced it is not a
+  measurement of a card.
 
 ## Test without the game first
 
