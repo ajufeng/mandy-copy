@@ -18,6 +18,22 @@ void main() {
 }
 "#;
 
+/// Whether a list's own twins are moved ([`list_twin_move`]), on a test's thread until it is
+/// dropped.
+struct TwinMove(Option<bool>);
+
+impl TwinMove {
+    fn set(on: bool) -> Self {
+        Self(TEST_LIST_TWIN_MOVE.replace(Some(on)))
+    }
+}
+
+impl Drop for TwinMove {
+    fn drop(&mut self) {
+        TEST_LIST_TWIN_MOVE.set(self.0);
+    }
+}
+
 /// A per-list view at 4, 8 and 12 bytes past a multiple of 16: its raw twin is made from the
 /// multiple of 16 before it with the bias in its slot's stride word (`twin_bias`), and a program
 /// that adds the bias reads the view's own dwords through it, and zeros past its end. Public
@@ -25,6 +41,24 @@ void main() {
 #[test]
 #[ignore = "offscreen descriptor probe requiring a host with raw view twins"]
 fn listed_off_alignment_raw_twin_readback() {
+    listed_readback(false);
+}
+
+/// The same with the twins a list keeps moved to their views (`LEONIDA_LIST_TWIN_MOVE=1`), for
+/// a card whose descriptors `move_raw` moves (not run on one: there was none here): the slots'
+/// stride words then hold no bias, and a program reads the view's own dwords through the twin
+/// with a bias of 0, and zeros past its end. On a card it does not move, the twins keep their
+/// bias, as above.
+#[test]
+#[ignore = "offscreen descriptor probe requiring a host with raw view twins"]
+fn listed_twins_moved_readback() {
+    listed_readback(true);
+}
+
+/// [`listed_off_alignment_raw_twin_readback`], with a list's own twins moved where they can be
+/// if `move_twins`.
+fn listed_readback(move_twins: bool) {
+    let _moved = TwinMove::set(move_twins);
     const SIZE: u64 = 4096;
     const POISON: u32 = 0xfeed_face;
     let host = host().expect("an active D3D12 device");
@@ -181,11 +215,14 @@ fn listed_off_alignment_raw_twin_readback() {
             heap.copy_from(slot + 1, cpu.slot(1));
         }
         let expected = [values[start as usize], values[start as usize + 1]];
-        // The words: R32_UINT (4 bytes, integer) and the twin's bias, made and copied alike.
+        // The words: R32_UINT (4 bytes, integer) and the twin's bias, made and copied alike; no
+        // bias where the twin was moved to its view.
+        let moved = word(first) & leonida_shader::emit::VIEW_BIAS_MASK == 0;
+        let kept = if moved { 0 } else { bias };
         for slot in [first, first + 1] {
             assert_eq!(
                 word(slot),
-                4 | leonida_shader::emit::VIEW_INTEGER | bias << leonida_shader::emit::VIEW_BIAS_SHIFT,
+                4 | leonida_shader::emit::VIEW_INTEGER | kept << leonida_shader::emit::VIEW_BIAS_SHIFT,
                 "stride word of slot {slot}"
             );
         }
@@ -195,8 +232,10 @@ fn listed_off_alignment_raw_twin_readback() {
             // The view's own two dwords, then nothing past its end.
             run(heap.raw + slot, first + 3, slot, [0, target_bias], expected);
             run(heap.raw + slot, first + 3, slot, [8, target_bias], [0; 2]);
-            // Without the bias: the 16 bytes before the view's place, where the twin begins.
-            run(heap.raw + slot, first + 3, first + 2, [0, target_bias], [values[4], values[5]]);
+            // Without the bias: where the twin begins, at its view if it was moved, else the 16
+            // bytes before the view's place.
+            let begins = if moved { expected } else { [values[4], values[5]] };
+            run(heap.raw + slot, first + 3, first + 2, [0, target_bias], begins);
         }
         for slot in [first + 2, first + 4] {
             run(slot, slot + 1, first + 2, [bias, target_bias], expected);
@@ -209,8 +248,10 @@ fn listed_off_alignment_raw_twin_readback() {
             target_bias + 8,
             target_bias,
         );
+        // A list's twin is moved exactly where that is asked for and the card's descriptors can be.
+        assert_eq!(moved, move_twins && srv_guard, "bias {bias}: move asked {move_twins}, layout guard {srv_guard}");
         println!(
-            "source bias {bias}, target bias {target_bias}: listed twins read right with their bias, public transfer correct, existing layout guard SRV={srv_guard} UAV={uav_guard}"
+            "source bias {bias}, target bias {target_bias}: listed twins read right (moved to their views: {moved}), public transfer correct, existing layout guard SRV={srv_guard} UAV={uav_guard}"
         );
     }
 }
@@ -453,4 +494,57 @@ fn sub_dword_views_null_twins_and_recycled_raw_cbv_clears_bias() {
         recycled_bias, 0,
         "constant_raw_at must clear stale twin bias when recycling a dynamic slot"
     );
+}
+
+/// With `LEONIDA_LIST_TWIN_MOVE=1` a raw twin in a slot a list keeps its views in is moved to
+/// where its view begins, as one in the slot beside the heaps is: the programs add no bias, and
+/// one off its dwords is no null view. Without it, and in a slot that is not the thread's own,
+/// it stays where it was made, with its bias.
+#[test]
+fn a_twin_in_a_lists_own_slot_is_moved_to_its_view() {
+    if !twin_bias() {
+        return;
+    }
+    // What a card whose descriptors can be moved holds for a raw buffer view (`move_raw`): its
+    // address, its bytes, then words that are not looked at. Made up, in memory that stands
+    // for the slots: no card is asked.
+    const START: u64 = 0x12_3456_7000;
+    const BYTES: u32 = 400;
+    let made = [START as u32, (START >> 32) as u32, BYTES, 0x1234_abcd, 5, 6, 7, 8];
+    let mut slots = [made; 2];
+    let first = slots.as_mut_ptr();
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.wrapping_add(i) as usize };
+    // SAFETY: a slot of `slots`, which lives to the end of the test and is read through `first` alone.
+    let read = |i: usize| unsafe { first.add(i).read() };
+    // SAFETY: as above.
+    let reset = |i: usize| unsafe { first.add(i).write(made) };
+    let moved = |by: u32| {
+        let to = START + u64::from(by);
+        [to as u32, (to >> 32) as u32, BYTES - by, 0x1234_abcd, 5, 6, 7, 8]
+    };
+    let _ = take_twin_bias();
+    // The first of the two is a list's; the second is no slot of the thread's.
+    let was = LIST_SLOTS.replace((at(0).ptr, at(1).ptr));
+    {
+        let _on = TwinMove::set(true);
+        for by in [8u32, 2, 15] {
+            reset(0);
+            settle_twin(at(0), START, BYTES, by);
+            assert_eq!(take_twin_bias(), 0, "moved by {by}: nothing for the programs to add");
+            assert_eq!(read(0), moved(by), "moved by {by}");
+        }
+        // Not the descriptor it is taken for (another size): not moved, kept with its bias.
+        reset(0);
+        settle_twin(at(0), START, BYTES + 4, 8);
+        assert_eq!((take_twin_bias(), read(0)), (8, made));
+        // No slot of the thread's own.
+        settle_twin(at(1), START, BYTES, 8);
+        assert_eq!((take_twin_bias(), read(1)), (8, made));
+    }
+    {
+        let _off = TwinMove::set(false);
+        settle_twin(at(0), START, BYTES, 8);
+        assert_eq!((take_twin_bias(), read(0)), (8, made), "without LEONIDA_LIST_TWIN_MOVE=1: as before");
+    }
+    LIST_SLOTS.set(was);
 }

@@ -3886,7 +3886,10 @@ impl HostHeap {
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                let made = ListViews::new()?;
+                // (Its slots are this thread's own, as the one beside the heaps: `own_slot`.)
+                LIST_SLOTS.set((made.start, made.start + ListViews::SLOTS as usize * made.step));
+                *views = Some(made);
             }
             let views = views.as_mut()?;
             if views.recording != recording {
@@ -5190,8 +5193,9 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
 /// do not begin on 16 bytes, as a raw view must ([`move_raw`]), and those of
 /// these that could not be moved there (null), and those of these kept from
-/// the 16 bytes before them with a bias instead ([`twin_bias`]).
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// the 16 bytes before them with a bias instead ([`twin_bias`]), and those
+/// moved in a slot a list keeps its views in ([`list_twin_move`]).
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Whether the raw twin of a buffer view that does not begin on 16 bytes is
 /// kept, made from the multiple of 16 before the view, with the bytes it
@@ -5227,13 +5231,71 @@ fn with_twin_bias(word: u32, bias: u32) -> u32 {
     (word & !VIEW_BIAS_MASK) | ((bias << VIEW_BIAS_SHIFT) & VIEW_BIAS_MASK)
 }
 
+thread_local! {
+    /// Where the slots this thread keeps a recording's views in lie ([`ListViews`]: their
+    /// first byte and the one past their last; none before it has any), for [`own_slot`].
+    /// (Plain data: no destructor.)
+    static LIST_SLOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`list_twin_move`], for its thread only.
+    pub(crate) static TEST_LIST_TWIN_MOVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the raw twin of a view a list keeps is moved to where its view begins, as the one
+/// made beside the heaps is (`LEONIDA_LIST_TWIN_MOVE=1`; off by default: left where it was
+/// made, with a bias or null). Only where the card's descriptors can be moved ([`move_raw`]);
+/// a list's slot ([`ListViews`]) is this thread's own in a heap the card does not see, as
+/// [`staged`]'s. By turns with `LEONIDA_AB`.
+///
+/// Such a twin is left where it was made, at the multiple of 16 before its view: with a bias
+/// ([`twin_bias`]), or null where the view begins off its dwords (16-bit values at an odd
+/// one). So a card whose descriptors [`move_raw`] moves has moved twins in the title's slots
+/// and biased or null ones in the tables its lists make, and a card it does not move (an
+/// RX 6800: [`twin_bias`]) biased ones everywhere. Which of the two an RX 7800 XT or an
+/// RX 9070 XT is was not measured here (no such card). What cards have shown: on an
+/// RX 7900 XT the picture broke when twins were first kept with a bias (#2702, where the
+/// reporter asked for the bias only where `move_raw` cannot apply), and monte-alt/vesper
+/// 7b7e556 (GPL-3.0, as this), which moves both kinds (its `TwinSlot::private`) and has no
+/// bias, draws on an RX 9070 XT the ground this tree leaves black in patches (#2770).
+/// Whether those patches come from here is not known until it is tried on such a card:
+/// `listed_twins_moved_readback` (ignored: it needs one) reads through moved twins there.
+fn list_twin_move() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIST_TWIN_MOVE.get() {
+        return on;
+    }
+    crate::asked!("LEONIDA_LIST_TWIN_MOVE")
+}
+
+/// Which slot of this thread's own, in a heap the card does not see, `twin` is, if it is one
+/// [`move_raw`] may write: the one views are made in beside the heaps ([`staged`]; false), or
+/// one of those it keeps a recording's views in ([`list_twin_move`]; true).
+fn own_slot(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<bool> {
+    if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) {
+        return Some(false);
+    }
+    let (from, to) = LIST_SLOTS.get();
+    ((from..to).contains(&twin.ptr) && list_twin_move()).then_some(true)
+}
+
 /// For a raw twin at `twin` showing from `start` (GPU address) `bytes`,
 /// `by` bytes before its view ([`twin_window`]): moved to the view
 /// ([`move_raw`]) where it can be, else kept with a dword-aligned bias
 /// ([`twin_bias`]), else made null.
 fn settle_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if by == 0 || (staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, bytes, by)) {
+    if by == 0 {
+        return;
+    }
+    if let Some(listed) = own_slot(twin)
+        && move_raw(twin, start, bytes, by)
+    {
+        if listed {
+            TWINS[4].fetch_add(1, Relaxed);
+        }
         return;
     }
     if twin_bias() && by < 16 && by.is_multiple_of(4) && by < bytes {
