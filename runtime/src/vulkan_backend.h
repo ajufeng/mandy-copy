@@ -1358,6 +1358,10 @@ public:
         stop_profile_resolver();  // drain/join profile resolver before destroying idle query pools
         gpu_profile_.stop();      // after the fence callbacks and profile resolver that hold its recordings
         deletion_queue_.drain(UINT64_MAX, device_, vk);
+        if (readback_sem_) vk.vkDestroySemaphore(device_, readback_sem_, nullptr);
+        for (const auto& [fam, ch] : readback_channels_)
+            if (ch.pool) vk.vkDestroyCommandPool(device_, ch.pool, nullptr);
+        readback_channels_.clear();
         for (const auto& [key, framebuffer] : resolve_framebuffers_)
             vk.vkDestroyFramebuffer(device_, framebuffer, nullptr);
         for (const auto& [key, pass] : resolve_passes_) vk.vkDestroyRenderPass(device_, pass, nullptr);
@@ -2185,6 +2189,153 @@ public:
         prelude_commit_ = std::move(commit);
     }
 
+    // Staged DEVICE_LOCAL arena uploads (src/arena_staging.h): runs on every queue kind (including transfer-only
+    // queues) right before the prelude and command-list replay, under tracker_mutex_. Cross-queue timeline waits
+    // guarantee no other queue reads arena.buffer before a prior submission's dirty ranges finish copying.
+    void set_arena_upload(std::function<bool(VkCommandBuffer)> record, std::function<void(bool)> commit) {
+        arena_upload_record_ = std::move(record);
+        arena_upload_commit_ = std::move(commit);
+    }
+
+    // Synchronous GPU->host buffer copy for staged DEVICE_LOCAL arena readbacks (write-back, readback Map, diagnostics).
+    // Uses a dedicated reusable command buffer + timeline semaphore guarded by readback_mutex_, holding submit_mutex_
+    // ONLY around vkQueueSubmit so waiting on the copy never blocks another queue's submission.
+    struct BufferCopyBatch {
+        VkBuffer src = VK_NULL_HANDLE;
+        VkBuffer dst = VK_NULL_HANDLE;
+        std::span<const VkBufferCopy> copies;
+    };
+
+    bool copy_buffers_sync(std::span<const BufferCopyBatch> batches, VkQueue queue, std::uint32_t queue_family,
+                           std::uint64_t timeout_ns = 5'000'000'000ULL) {
+        bool any = false;
+        for (const auto& b : batches) {
+            if (!b.copies.empty()) {
+                if (!b.src || !b.dst) return false;
+                any = true;
+            }
+        }
+        if (!any) return true;
+        if (!loaded_ || is_device_lost() || !queue) return false;
+        std::lock_guard rb_lock(readback_mutex_);
+        if (readback_busy_) {
+            VkSemaphoreWaitInfo prev_wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            prev_wait.semaphoreCount = 1;
+            prev_wait.pSemaphores = &readback_sem_;
+            prev_wait.pValues = &readback_ticket_;
+            const VkResult pwr = observe_result(vk.vkWaitSemaphores(device_, &prev_wait, timeout_ns),
+                                                "vkWaitSemaphores (arena readback drain)");
+            if (pwr == VK_ERROR_DEVICE_LOST) mark_device_lost();
+            if (pwr != VK_SUCCESS) return false;
+            readback_busy_ = false;
+        }
+        if (!readback_sem_) {
+            VkSemaphoreTypeCreateInfo type_info{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            type_info.initialValue = 0;
+            VkSemaphoreCreateInfo sem_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type_info};
+            if (vk.vkCreateSemaphore(device_, &sem_info, nullptr, &readback_sem_) != VK_SUCCESS) {
+                readback_sem_ = VK_NULL_HANDLE;
+                return false;
+            }
+        }
+        auto& ch = readback_channels_[queue_family];
+        if (!ch.pool) {
+            VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+            pool_info.queueFamilyIndex = queue_family;
+            if (vk.vkCreateCommandPool(device_, &pool_info, nullptr, &ch.pool) != VK_SUCCESS) {
+                ch.pool = VK_NULL_HANDLE;
+                return false;
+            }
+            VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            alloc.commandPool = ch.pool;
+            alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            alloc.commandBufferCount = 1;
+            if (vk.vkAllocateCommandBuffers(device_, &alloc, &ch.cmd) != VK_SUCCESS) {
+                vk.vkDestroyCommandPool(device_, ch.pool, nullptr);
+                ch.pool = VK_NULL_HANDLE;
+                ch.cmd = VK_NULL_HANDLE;
+                return false;
+            }
+        }
+        if (vk.vkResetCommandBuffer(ch.cmd, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vk.vkBeginCommandBuffer(ch.cmd, &begin) != VK_SUCCESS) return false;
+        VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        pre.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vk.vkCmdPipelineBarrier(ch.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                1, &pre, 0, nullptr, 0, nullptr);
+        for (const auto& b : batches) {
+            if (!b.copies.empty())
+                vk.vkCmdCopyBuffer(ch.cmd, b.src, b.dst, std::uint32_t(b.copies.size()), b.copies.data());
+        }
+        VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk.vkCmdPipelineBarrier(ch.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &post,
+                                0, nullptr, 0, nullptr);
+        if (vk.vkEndCommandBuffer(ch.cmd) != VK_SUCCESS) return false;
+
+        VkSemaphore upload_wait_sem = VK_NULL_HANDLE;
+        std::uint64_t upload_wait_val = 0;
+        {
+            std::lock_guard lock(storage_mutex_);
+            if (arena_upload_semaphore_ && arena_upload_value_) {
+                upload_wait_sem = arena_upload_semaphore_;
+                upload_wait_val = arena_upload_value_;
+            }
+        }
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const std::uint64_t target = readback_ticket_ + 1;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        if (upload_wait_sem) {
+            ts.waitSemaphoreValueCount = 1;
+            ts.pWaitSemaphoreValues = &upload_wait_val;
+        }
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &target;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+        if (upload_wait_sem) {
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &upload_wait_sem;
+            submit.pWaitDstStageMask = &wait_stage;
+        }
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &ch.cmd;
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &readback_sem_;
+        VkResult sr = VK_SUCCESS;
+        {
+            std::lock_guard qlock(submit_mutex_);
+            sr = observe_result(vk.vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE),
+                                "vkQueueSubmit (arena readback)");
+        }
+        if (sr == VK_ERROR_DEVICE_LOST) mark_device_lost();
+        if (sr != VK_SUCCESS) return false;
+        readback_ticket_ = target;
+        readback_busy_ = true;
+
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &readback_sem_;
+        wait.pValues = &target;
+        const VkResult wr = observe_result(vk.vkWaitSemaphores(device_, &wait, timeout_ns),
+                                           "vkWaitSemaphores (arena readback)");
+        if (wr == VK_ERROR_DEVICE_LOST) mark_device_lost();
+        if (wr == VK_SUCCESS) readback_busy_ = false;
+        return wr == VK_SUCCESS;
+    }
+
+    bool copy_buffer_sync(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies, VkQueue queue,
+                          std::uint32_t queue_family, std::uint64_t timeout_ns = 5'000'000'000ULL) {
+        if (copies.empty()) return true;
+        const BufferCopyBatch batch{src, dst, copies};
+        return copy_buffers_sync(std::span<const BufferCopyBatch>(&batch, 1), queue, queue_family, timeout_ns);
+    }
+
     void set_bindless_prepare(std::function<bool(VkCommandBuffer)> prepare) {
         std::unique_lock lock(resource_mutex_);
         bindless_prepare_ = std::move(prepare);
@@ -2743,6 +2894,20 @@ private:
     VkSemaphore prelude_semaphore_ = VK_NULL_HANDLE;  // the queue whose submission recorded the last prelude
     std::uint64_t prelude_value_ = 0;
     std::uint64_t prelude_version_ = 0;
+    std::function<bool(VkCommandBuffer)> arena_upload_record_;
+    std::function<void(bool)> arena_upload_commit_;
+    VkSemaphore arena_upload_semaphore_ = VK_NULL_HANDLE;
+    std::uint64_t arena_upload_value_ = 0;
+    std::uint64_t arena_upload_version_ = 0;
+    std::mutex readback_mutex_;
+    struct ReadbackChannel {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+    };
+    std::unordered_map<std::uint32_t, ReadbackChannel> readback_channels_;
+    VkSemaphore readback_sem_ = VK_NULL_HANDLE;
+    std::uint64_t readback_ticket_ = 0;
+    bool readback_busy_ = false;
     std::unique_ptr<Depth24Converter> depth24_;
     std::unique_ptr<ScratchBuffers> scratch_;  // copies staged through a buffer (depth <-> colour)
     std::function<void(bool)> bindless_commit_;
@@ -4162,6 +4327,16 @@ private:
                                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &filled, 0, nullptr, 0,
                                                  nullptr);
             }
+            const bool arena_uploaded = context_.arena_upload_record_ && context_.arena_upload_record_(command_buffer);
+            {
+                std::lock_guard lock(context_.storage_mutex_);
+                if (context_.arena_upload_semaphore_ && context_.arena_upload_semaphore_ != progress_ &&
+                    context_.arena_upload_version_ != arena_upload_seen_) {
+                    exec_waits_.push_back(context_.arena_upload_semaphore_);
+                    exec_wait_values_.push_back(context_.arena_upload_value_);
+                }
+                arena_upload_seen_ = context_.arena_upload_version_;
+            }
             const bool prelude = !skip_shader_prep && context_.prelude_record_ && context_.prelude_record_(command_buffer);
             static const bool cross_wait_empty = [] {
                 const char* v = std::getenv("LEONIDA_PRELUDE_QUEUE_WAIT");
@@ -4203,6 +4378,16 @@ private:
                 context_.bindless_upload_value_ = submitted_;
                 ++context_.bindless_upload_version_;
                 bindless_upload_seen_ = context_.bindless_upload_version_;
+            }
+            if (arena_uploaded) {
+                if (submitted) {
+                    std::lock_guard lock(context_.storage_mutex_);
+                    context_.arena_upload_semaphore_ = progress_;
+                    context_.arena_upload_value_ = submitted_;
+                    ++context_.arena_upload_version_;
+                    arena_upload_seen_ = context_.arena_upload_version_;
+                }
+                if (context_.arena_upload_commit_) context_.arena_upload_commit_(submitted);
             }
             if (prelude) {
                 if (submitted) {
@@ -4601,6 +4786,16 @@ private:
             auto pieces = detail::current(&next_tracker, id, range, VK_IMAGE_LAYOUT_UNDEFINED);
             detail::initialize(replay, command_buffer, *image, id, pieces, VK_IMAGE_LAYOUT_GENERAL, &next_tracker);
         }
+        const bool arena_uploaded = context_.arena_upload_record_ && context_.arena_upload_record_(command_buffer);
+        {
+            std::lock_guard lock(context_.storage_mutex_);
+            if (context_.arena_upload_semaphore_ && context_.arena_upload_semaphore_ != progress_ &&
+                context_.arena_upload_version_ != arena_upload_seen_) {
+                exec_waits_.push_back(context_.arena_upload_semaphore_);
+                exec_wait_values_.push_back(context_.arena_upload_value_);
+            }
+            arena_upload_seen_ = context_.arena_upload_version_;
+        }
         // The prelude (set_prelude): recorded here, after the set's upload and before the lists, and in either case
         // after the last submission of another queue that recorded one (its pass writes what these lists read, and
         // a pass here must not overtake it).
@@ -4749,6 +4944,16 @@ private:
             context_.bindless_upload_value_ = submitted_;
             ++context_.bindless_upload_version_;
             bindless_upload_seen_ = context_.bindless_upload_version_;
+        }
+        if (arena_uploaded) {
+            if (submitted) {
+                std::lock_guard lock(context_.storage_mutex_);
+                context_.arena_upload_semaphore_ = progress_;
+                context_.arena_upload_value_ = submitted_;
+                ++context_.arena_upload_version_;
+                arena_upload_seen_ = context_.arena_upload_version_;
+            }
+            if (context_.arena_upload_commit_) context_.arena_upload_commit_(submitted);
         }
         if (prelude) {
             if (submitted) {
@@ -6292,6 +6497,7 @@ private:
     VkSemaphore title_upload_sem_seen_ = VK_NULL_HANDLE;
     std::uint64_t title_upload_seen_ = 0;     // the staged title-upload timeline value this queue has waited for
     std::uint64_t pending_wait_vis_seq_ = 0;  // CPU Fence::Signal visibility epoch carried from signal-only wait
+    std::uint64_t arena_upload_seen_ = 0;  // the arena_upload_version_ this queue has waited for
     std::uint64_t prelude_seen_ = 0;  // the prelude_version_ this queue has waited for (or recorded)
     ReplayFunctions cached_replay_{};
     std::uint64_t cached_replay_version_ = 0;

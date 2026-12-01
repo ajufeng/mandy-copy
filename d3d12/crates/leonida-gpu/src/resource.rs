@@ -101,7 +101,7 @@ pub(crate) struct ResourceDesc {
 #[cfg(windows)]
 impl ResourceDesc {
     /// The texture of this one's levels from `base` on.
-    fn from_level(&self, base: u32) -> ResourceDesc {
+    fn at_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
         if base > 0 {
             d.width = (d.width >> base).max(1);
@@ -1303,9 +1303,12 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 /// copy is the card's.
 #[cfg(windows)]
 struct Hosted {
-    /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    /// The host copy (and twin) once made. Taken out again by
+    /// [`let_go_idle`], by [`want_level`] for one with more levels, and
+    /// when the title releases the resource. Changed only under its lock
+    /// held alone, through [`Hosted::put`] and [`Hosted::take`], which say
+    /// so in `made_base`.
+    made: std::sync::RwLock<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1328,8 +1331,64 @@ struct Hosted {
     /// The lowest level a view asked for since it had no host copy
     /// ([`want_level`]; `u32::MAX`: none said).
     wanted: std::sync::atomic::AtomicU32,
+    /// Leonida: what `made` holds, for the list threads to read without
+    /// its lock (`LEONIDA_LIST_LOCK_FAST`,
+    /// `crate::descriptor::list_lock_fast`): the first level of the host
+    /// copy ([`HostTexture::base`]), [`NO_COPY`] while there is none.
+    /// Written with `made` whatever the switch says: it may be turned
+    /// while the title runs.
+    made_base: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+}
+
+/// [`Hosted::made_base`] of a texture without a host copy.
+#[cfg(windows)]
+const NO_COPY: u32 = u32::MAX;
+
+#[cfg(windows)]
+impl Hosted {
+    /// `made` held alone: to change it, and wherever the list threads took
+    /// its lock that way before (`crate::descriptor::list_lock_fast` off).
+    fn alone(&self) -> std::sync::RwLockWriteGuard<'_, Option<Made>> {
+        self.made.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `made` held with the other threads that only look at it.
+    fn shared(&self) -> std::sync::RwLockReadGuard<'_, Option<Made>> {
+        self.made.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Gives the texture its host copy; `made` is its lock held alone
+    /// ([`Hosted::alone`]). The word is written after `made`, under that
+    /// lock.
+    fn put(&self, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>, copy: Made) {
+        let base = copy.0.base;
+        **made = Some(copy);
+        self.made_base.store(base, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Takes the host copy out, if there is one; `made` is its lock held
+    /// alone ([`Hosted::alone`]). The word is written after `made`, under
+    /// that lock.
+    fn take(&self, made: &mut std::sync::RwLockWriteGuard<'_, Option<Made>>) -> Option<Made> {
+        let copy = made.take();
+        self.made_base.store(NO_COPY, std::sync::atomic::Ordering::Release);
+        copy
+    }
+
+    /// Whether a texture without a host copy gets none now: nobody asks
+    /// for one to be made (`make`), the host refused it, or the card had
+    /// no room for it a moment ago (not asked again on every use:
+    /// [`NO_ROOM_AGAIN_MS`]).
+    fn none_now(&self, make: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !make || self.refused.load(Relaxed) {
+            return true;
+        }
+        let no_room = self.no_room.load(Relaxed);
+        no_room != 0 && !crate::host::long_ago(no_room, NO_ROOM_AGAIN_MS, 0)
+    }
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1444,7 +1503,7 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// one go on showing it until that is done).
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if this.is_null() || !held_only() {
         return;
     }
@@ -1452,7 +1511,23 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // Leonida: a host copy that has the level, read without the lock
+    // (`crate::descriptor::list_lock_fast`): the answer of nearly every
+    // call. Every placed view a draw reads asks, on six list threads, and
+    // each took the texture's lock alone for it (of their samples 1.6 %
+    // here and 3.5 % in the lookup before it, [`texture_at`]: issue 2707's
+    // profile). The word is written under that lock, after `made`: what is
+    // read here is what the lock would have shown a call that came a moment
+    // sooner. Anything else is looked at again under the lock, as before:
+    // no copy (the level is noted for whoever makes one, who reads it under
+    // the same lock) or a copy without the level (replaced).
+    if crate::descriptor::list_lock_fast() {
+        let base = r.host.made_base.load(Acquire);
+        if base != NO_COPY && (base == 0 || base <= base_level(&r.desc, first)) {
+            return;
+        }
+    }
+    let mut made = r.host.alone();
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -1465,7 +1540,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
+    if let Some(old) = r.host.take(&mut made) {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1826,9 +1901,15 @@ pub(crate) fn host_waits(this: This) -> bool {
         return false;
     }
     let r = resource(this);
-    r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    if r.desc.dimension == BUFFER || r.host.refused.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    // Leonida: from the word that says it, with no lock
+    // (`crate::descriptor::list_lock_fast`); off, under the lock as before.
+    if crate::descriptor::list_lock_fast() {
+        return r.host.made_base.load(std::sync::atomic::Ordering::Acquire) == NO_COPY;
+    }
+    r.host.alone().is_none()
 }
 
 /// Whether texture `this` has no host copy because the card had no room for
@@ -1850,20 +1931,45 @@ pub(crate) fn waits_for_room(this: This) -> bool {
 /// for one the card had no room for a moment ago.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
-            return None;
+    // Leonida: the two answers nearly every call ends with, without the
+    // texture's lock held alone (`crate::descriptor::list_lock_fast`): the
+    // host copy that is there, under the lock held with the other threads
+    // that ask for it, and none where none is made now, from the word that
+    // says so. Every texture of every draw is asked for here, and what many
+    // draws share (shadow maps, the sky's textures, atlases) by several of
+    // the six list threads at once, which then waited for one another: of
+    // their samples 4.2 % were taking this lock and giving it back (issue
+    // 2707's profile). Off: alone at every call, as before.
+    if crate::descriptor::list_lock_fast() {
+        if r.host.made_base.load(Acquire) == NO_COPY {
+            if r.host.none_now(make) {
+                return None;
+            }
+        } else {
+            let made = r.host.shared();
+            if let Some(found) = made.as_ref() {
+                // Noted and handed out under the lock, as below: the sweep
+                // takes a copy out with the lock held alone
+                // ([`let_go_of`]), so it sees every asking that came before
+                // it and the copy each one holds. (Several note their
+                // moment at once here: never an earlier over a later one.)
+                let now = crate::host::moment();
+                if r.host.used.load(Relaxed) < now {
+                    r.host.used.fetch_max(now, Relaxed);
+                }
+                return Some(found.clone());
+            }
+            // (Taken out since the word was read: as before, below.)
         }
-        // The card had no room for it a moment ago: not asked again on
-        // every use (`NO_ROOM_AGAIN_MS`).
-        let no_room = r.host.no_room.load(Relaxed);
-        if no_room != 0 && !crate::host::long_ago(no_room, NO_ROOM_AGAIN_MS, 0) {
+    }
+    let mut made = r.host.alone();
+    if made.is_none() {
+        if r.host.none_now(make) {
             return None;
         }
         let clear = r
@@ -1928,7 +2034,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let made_texture = match texture {
             Some(texture) => Ok((texture, false, None)),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.at_level(base), r.host.state, clear),
         };
         let (texture, castable_r9g9b9e5, initial_state) = match made_texture {
             Ok(made) => made,
@@ -1987,7 +2093,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.remade.fetch_add(1, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
-        *made = Some((std::sync::Arc::new(host), twin));
+        r.host.put(&mut made, (std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2102,6 +2208,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+///
+/// With `LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` set (0, the default: kept
+/// for the run, as before; 20,000 is the value measured), nothing is kept
+/// once the world's targets are made (half of the reserve or more) and have
+/// not grown by 64 MiB for that many ms: at 1440p the targets level off at
+/// 2.1-2.9 GB, and the rest of the 3,072 MB (990 MB at the first world
+/// frame, 160-640 MB in play) stayed reserved for targets that never came
+/// while thousands of textures waited for room (VIctory-NVIDIA's
+/// 2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept for
+/// targets against a line of 9,527 MB). The reserve comes back when the
+/// targets grow by 64 MiB again (a new scene's), for as long again.
+/// Ported from trustno1-coder/VIctory-NVIDIA 21b040da (readmet3xt-lab),
+/// GPL-3.0; there the setting is on at 20,000, here it is off.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2112,9 +2231,109 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
     // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let targets_now = || HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    if settle == 0 {
+        return targets_kept(most, targets_now(), 0, 0);
+    }
+    // The targets' bytes at their last change of 64 MiB or more, when they
+    // last grew by that much, and whether the reserve is given up: one lock
+    // over reading, computing and storing them, so a caller delayed between
+    // its read and its store cannot put back an older record (merzleckeier,
+    // #2589: a stale store kept 0 MiB where 709 were due). The bytes and the
+    // time are read under the lock for the same reason. Only this opt-in
+    // branch takes it; the default (0) above stays lock-free.
+    static STATE: std::sync::Mutex<(u64, u64, bool)> = std::sync::Mutex::new((0, 0, false));
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = targets_now();
+    let now = crate::host::now_ms();
+    let (last, since) = targets_seen(state.0, state.1, targets, now);
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    // One line each time the reserve is given up or taken back, for a run to
+    // show when and how much (none with the setting at 0).
+    let turn = targets_turn(state.2, most, targets, kept);
+    *state = (last, since, turn.unwrap_or(state.2));
+    drop(state);
+    if let Some(given_up) = turn {
+        tracing::info!("{}", targets_line(given_up, most, targets, now));
+    }
+    kept
+}
+
+/// Whether the reserve for render targets turns, and which way: `Some(true)`
+/// when it is given up (nothing kept while the targets leave room under
+/// `most`), `Some(false)` when it is taken back, which needs something kept
+/// again (`kept > 0`): targets that grow from settled straight to `most`
+/// keep nothing either, and a "taken back ... 0 MB kept" line would read as
+/// textures losing room they keep. `None` when it does not turn.
+#[cfg(any(windows, test))]
+fn targets_turn(was_given_up: bool, most: u64, targets: u64, kept: u64) -> Option<bool> {
+    if !was_given_up && kept == 0 && targets < most {
+        Some(true)
+    } else if was_given_up && kept > 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The line [`targets_room_kept`] writes when the reserve for render
+/// targets is given up (`given_up`) or taken back: the targets' bytes and
+/// what is freed or kept, in MB, and the time of the run in seconds.
+#[cfg(any(windows, test))]
+fn targets_line(given_up: bool, most: u64, targets: u64, now_ms: u64) -> String {
+    let mb = |b: u64| b >> 20;
+    let rest = mb(most.saturating_sub(targets));
+    if given_up {
+        format!(
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): given up at {:.1} s, targets {} MB, {} MB freed for textures",
+            now_ms as f64 / 1000.0,
+            mb(targets),
+            rest
+        )
+    } else {
+        format!(
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): taken back at {:.1} s, targets {} MB, {} MB kept",
+            now_ms as f64 / 1000.0,
+            mb(targets),
+            rest
+        )
+    }
+}
+
+/// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
+/// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
+/// of 64 MiB lowers the record (so that growing back counts as growth), a
+/// growth of 64 MiB raises it and restarts the clock.
+#[cfg(any(windows, test))]
+fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if targets >= last.saturating_add(STEP) {
+        (targets, now)
+    } else if targets.saturating_add(STEP) <= last {
+        (targets, since)
+    } else {
+        (last, since)
+    }
+}
+
+/// What [`targets_room_kept`] keeps of `most`: what the targets do not
+/// hold yet, or nothing once they hold half of it or more and have not
+/// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2182,7 +2401,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
         return None;
     }
     let memory = r.data() as u64;
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.host.shared();
     Some(match made.as_ref() {
         Some((host, _)) => (2, host.bytes, memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
@@ -2237,7 +2456,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             if !fills(&r.desc) {
                 continue;
             }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.shared();
             match made.as_ref() {
                 Some((host, _)) => copies.push(match &host.tiled {
                     Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
@@ -2483,40 +2702,11 @@ pub(crate) fn let_go_idle() {
     let began = std::time::Instant::now();
     // Lets go of the host copy of the texture at `at` if it has been out of
     // use for `ms` and `frames` and only its title texture holds it: its
-    // bytes, if it went.
+    // bytes, if it went ([`let_go_of`]).
     let let_go = |at: usize, ms: u64, frames: u64| -> Option<u64> {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, ms, frames) || crate::texture::host_wrote(at) {
-            return None;
-        }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), ms, frames)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        let (host, _) = gone?;
-        r.host.gone.store(true, Relaxed);
-        KINDS[2].fetch_add(1, Relaxed);
-        KINDS[3].fetch_add(host.bytes, Relaxed);
-        let bytes = host.bytes;
-        crate::host::retire(host);
-        Some(bytes)
+        let_go_of(unsafe { &*(at as *const Resource) }, ms, frames)
     };
     for at in sweep_batch(&all, from, part, crate::toggled!("LEONIDA_SWEEP_WRAP")).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -2564,6 +2754,51 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// [`let_go_idle`] for one title texture: lets go of its host copy if it has
+/// been out of use for `ms` and `frames` and only the texture holds it; its
+/// bytes, if it went.
+#[cfg(windows)]
+fn let_go_of(r: &Resource, ms: u64, frames: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = std::ptr::from_ref(r) as usize;
+    // (Without its lock first: most were used lately or have none.)
+    let used = r.host.used.load(Relaxed);
+    if used == 0
+        || !fills(&r.desc)
+        || !crate::host::long_ago(used, ms, frames)
+        || crate::texture::host_wrote(at)
+    {
+        return None;
+    }
+    let gone = {
+        // Alone, however the draws take the lock ([`hosted`]): none of them
+        // notes its asking or is handed the copy between this look and the
+        // taking.
+        let mut made = r.host.alone();
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), ms, frames)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            r.host.take(&mut made)
+        } else {
+            None
+        }
+    };
+    let (host, _) = gone?;
+    r.host.gone.store(true, Relaxed);
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(host.bytes, Relaxed);
+    let bytes = host.bytes;
+    crate::host::retire(host);
+    Some(bytes)
+}
+
 /// Sweeps made with little left to commit ([`commit_floor`]), and the host
 /// copies they let go beyond what the card's rule lets go, and their bytes,
 /// since the start.
@@ -2595,13 +2830,15 @@ const FLOOR_IDLE_FRAMES: u64 = 60;
 /// and a scene went dark.)
 #[cfg(windows)]
 fn commit_floor() -> bool {
+    fn env_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMIT_FLOOR").is_some_and(|v| v == "1"))
+    }
     #[cfg(feature = "diagnostics")]
-    let picked = crate::ab::pick("LEONIDA_COMMIT_FLOOR");
+    let on = crate::ab::pick("LEONIDA_COMMIT_FLOOR").unwrap_or_else(env_on);
     #[cfg(not(feature = "diagnostics"))]
-    let picked = None;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = env_on();
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let on = picked.unwrap_or_else(|| *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMIT_FLOOR").is_some_and(|v| v == "1")));
     on && crate::residency::available_commit()
         < *FLOOR.get_or_init(|| {
             std::env::var("LEONIDA_COMMIT_FLOOR_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
@@ -2687,7 +2924,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.shared();
         let Some((host, twin)) = made.as_ref() else {
             continue;
         };
@@ -2748,7 +2985,7 @@ pub(crate) fn census() -> [u64; 10] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.shared();
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
@@ -3276,7 +3513,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: std::sync::RwLock::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3288,6 +3525,7 @@ fn hand_out_resource(
             remade: std::sync::atomic::AtomicU32::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
+            made_base: std::sync::atomic::AtomicU32::new(NO_COPY),
             grown: std::sync::atomic::AtomicBool::new(false),
         },
     });
@@ -3343,6 +3581,7 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        *self.host.made_base.get_mut() = NO_COPY;
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3552,7 +3791,17 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 /// What a table holds is never taken out: [`PLACED_TEXTURES`] keeps its resources for the run.
 #[cfg(windows)]
 fn placed_shards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLACED_SHARDS_TEST.get() {
+        return on;
+    }
     crate::toggled!("LEONIDA_PLACED_SHARDS")
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's own setting of [`placed_shards`] on its thread.
+    static PLACED_SHARDS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The tables in front of [`PLACED_TEXTURES`] ([`placed_shards`]).
@@ -3572,6 +3821,77 @@ fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<Pla
     // The address and the width, height and format words, mixed; the top bits pick the table.
     let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
+/// Leonida: with `LEONIDA_LIST_LOCK_FAST` (`crate::descriptor::list_lock_fast`) a placed texture a thread found
+/// before ([`texture_at`]) is found again in a table of the thread's own, with no lock, in front of the tables
+/// of [`placed_shards`]. A lookup there takes and gives back a shared lock: two writes to a word the other list
+/// threads write for their own lookups (six threads, 64 tables), for every placed view of every draw; of the
+/// list threads' samples 3.5 % were under `placed_texture` (issue 2707's profile). Only in front of those
+/// tables: with `LEONIDA_PLACED_SHARDS=0` every lookup takes the one lock, and the diagnostics' count of filler
+/// twins sees it, as before.
+///
+/// The table has [`PLACED_NEAR_SETS`] places of two textures each (a third of a megabyte, made at the thread's
+/// first lookup), by address and format. A texture whose place holds two others is looked up under the lock,
+/// as before, and takes the place of one of them once that one was not found again between two such lookups.
+/// What a place holds stays true: [`PLACED_TEXTURES`] keeps its resources for the run, and an address and
+/// description never come to name another.
+#[cfg(windows)]
+const PLACED_NEAR_SETS: usize = 1 << PLACED_NEAR_BITS;
+
+/// The bits of a place's number in [`PLACED_NEAR`].
+#[cfg(windows)]
+const PLACED_NEAR_BITS: u32 = 11;
+
+/// A place of [`PLACED_NEAR`]: two placed textures, each with its address and description, its resource (0:
+/// none yet) and whether it was found here again since a texture last found both places taken.
+#[cfg(windows)]
+type PlacedNear = [((u64, [u32; 14]), usize, bool); 2];
+
+#[cfg(windows)]
+thread_local! {
+    /// The placed textures this thread found ([`PLACED_NEAR_SETS`] places; none until it finds one).
+    static PLACED_NEAR: std::cell::RefCell<Vec<PlacedNear>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The place in [`PLACED_NEAR`] of the placed texture at `address` with the description `key`.
+#[cfg(windows)]
+fn placed_near_set(address: u64, key: &[u32; 14]) -> usize {
+    // The address and, above its bits, the format, mixed; the top bits pick the place.
+    let mixed = (address ^ (u64::from(key[8]) << 48)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> (64 - PLACED_NEAR_BITS)) as usize
+}
+
+/// The resource of the placed texture at `address` with the description `key`, if this thread found it before
+/// and has it still ([`PLACED_NEAR`]).
+#[cfg(windows)]
+fn placed_near(address: u64, key: &[u32; 14]) -> Option<usize> {
+    PLACED_NEAR.with_borrow_mut(|sets| {
+        let set = sets.get_mut(placed_near_set(address, key))?;
+        let found = set
+            .iter_mut()
+            .find(|(known, texture, _)| *texture != 0 && known.0 == address && known.1 == *key)?;
+        found.2 = true;
+        Some(found.1)
+    })
+}
+
+/// This thread found `texture`, under a lock, for the placed texture at `address` with the description `key`:
+/// it takes a place in [`PLACED_NEAR`], unless both textures there were found again since the last that did
+/// not.
+#[cfg(windows)]
+fn placed_near_note(address: u64, key: &[u32; 14], texture: usize) {
+    PLACED_NEAR.with_borrow_mut(|sets| {
+        if sets.is_empty() {
+            sets.resize(PLACED_NEAR_SETS, [((0, [0; 14]), 0, false); 2]);
+        }
+        let set = &mut sets[placed_near_set(address, key)];
+        match set.iter().position(|(_, _, again)| !*again) {
+            Some(way) => set[way] = ((address, *key), texture, true),
+            // Both stay this time: the one not found again before the next such lookup goes then.
+            None => set.iter_mut().for_each(|(_, _, again)| *again = false),
+        }
+    });
 }
 
 /// Whether the filler twins are counted with [`placed_shards`] on (`LEONIDA_PLACED_TWINS=1`).
@@ -3691,12 +4011,26 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    // Leonida: found before, found again under a shared lock (`placed_shards`).
+    // Leonida: found before, found again under a shared lock (`placed_shards`); by this thread, with no
+    // lock ([`PLACED_NEAR`]).
     let shards = placed_shards();
-    if shards
-        && let Some(&r) = placed_shard(address, desc).read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
-    {
+    let near = shards && crate::descriptor::list_lock_fast();
+    if near && let Some(r) = placed_near(address, desc) {
         return Some(r as This);
+    }
+    if shards {
+        // (The tables' lock is given back before the thread's own table is written.)
+        let known = placed_shard(address, desc)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+            .copied();
+        if let Some(r) = known {
+            if near {
+                placed_near_note(address, desc, r);
+            }
+            return Some(r as This);
+        }
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -3724,6 +4058,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let found = |r: usize| {
         if shards {
             placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+        if near {
+            placed_near_note(address, desc, r);
         }
     };
     if let Some(&r) = map.get(&(address, *desc)) {
@@ -4328,24 +4665,37 @@ mod tests {
             S_OK
         );
         let r = resource(image);
+        // Each answer with the texture's lock taken alone, as before, and
+        // without it where it need not be (`LEONIDA_LIST_LOCK_FAST`).
+        let either = |answers: &dyn Fn()| {
+            for fast in [true, false] {
+                crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(fast));
+                answers();
+            }
+            crate::descriptor::LIST_LOCK_FAST_TEST.set(None);
+        };
         // As `hosted` leaves a texture the card had no room for just now:
         // not asked again yet, but still waited for (not refused).
-        *r.host.made.lock().unwrap() = None;
+        r.host.take(&mut r.host.alone());
         r.host.no_room.store(crate::host::moment().max(1), Relaxed);
-        assert!(hosted(image, true).is_none(), "asked again only after NO_ROOM_AGAIN_MS");
-        assert!(host_waits(image), "a texture without room still waits for its host copy");
-        assert!(waits_for_room(image), "and whoever looks at it is told to look again");
+        either(&|| {
+            assert!(hosted(image, true).is_none(), "asked again only after NO_ROOM_AGAIN_MS");
+            assert!(host_waits(image), "a texture without room still waits for its host copy");
+            assert!(waits_for_room(image), "and whoever looks at it is told to look again");
+        });
         // After the wait, the next use makes it.
         std::thread::sleep(std::time::Duration::from_millis(NO_ROOM_AGAIN_MS + 200));
-        assert!(hosted(image, true).is_some(), "made on a later use");
+        either(&|| assert!(hosted(image, true).is_some(), "made on a later use"));
         assert_eq!(r.host.no_room.load(Relaxed), 0);
         assert!(!waits_for_room(image));
         // Refused: never again.
-        *r.host.made.lock().unwrap() = None;
+        r.host.take(&mut r.host.alone());
         r.host.no_room.store(0, Relaxed);
         r.host.refused.store(true, Relaxed);
-        assert!(hosted(image, true).is_none());
-        assert!(!host_waits(image));
+        either(&|| {
+            assert!(hosted(image, true).is_none());
+            assert!(!host_waits(image));
+        });
         assert!(!waits_for_room(image));
         crate::object::release_boxed::<Resource>(image);
     }
@@ -5557,7 +5907,7 @@ float4 lit() : SV_Target { return 1.0; }
         // A rule that lets all go sooner than the floor would: the floor adds nothing.
         assert_eq!(commit_floor_times(true, 1_000, u64::MAX, 4), None);
         assert_eq!(commit_floor_times(true, FLOOR_IDLE_MS, u64::MAX, 4), None);
-        assert!(FLOOR_IDLE_MS >= 2_500 && FLOOR_IDLE_FRAMES >= 60);
+        const { assert!(FLOOR_IDLE_MS >= 2_500 && FLOOR_IDLE_FRAMES >= 60) };
     }
 
     #[test]
@@ -5570,6 +5920,54 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// The room kept for render targets goes once the world's targets are
+    /// made and have stopped growing, and comes back when they grow again.
+    /// Ported from trustno1-coder/VIctory-NVIDIA 21b040da (readmet3xt-lab).
+    #[test]
+    fn room_for_targets_is_given_up_once_they_settle() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Before the world: kept, however long.
+        assert_eq!(targets_kept(most, 652 * MIB, 60_000, 20_000), 2420 * MIB);
+        // The world's first frames: still growing.
+        assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
+        // Settled: nothing kept.
+        assert_eq!(targets_kept(most, 2432 * MIB, 20_000, 20_000), 0);
+        // Setting 0 (the default): kept as before, however long.
+        assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
+
+        // Growth of 64 MiB restarts the clock; less does not.
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
+        // A fall lowers the record without restarting it, so growing back
+        // counts as growth.
+        let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
+        assert_eq!((last, since), (1000 * MIB, 1_000));
+        assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+
+        // The run's line says when, and how much is freed or kept again.
+        assert_eq!(
+            targets_line(true, most, 2432 * MIB, 41_300),
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): given up at 41.3 s, targets 2432 MB, 640 MB freed for textures"
+        );
+        assert_eq!(
+            targets_line(false, most, 2496 * MIB, 95_000),
+            "render-target reserve (LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS): taken back at 95.0 s, targets 2496 MB, 576 MB kept"
+        );
+
+        // The reserve turns once each way. Settled at 2432 MiB under a cap
+        // of 3072: given up. Then grown straight to the cap: nothing is
+        // kept, so it is not taken back (no "0 MB kept" line). Grown again
+        // by 64 MiB from below the cap, 576 MiB kept: taken back.
+        assert_eq!(targets_turn(false, most, 2432 * MIB, 0), Some(true));
+        assert_eq!(targets_turn(true, most, 2432 * MIB, 0), None);
+        assert_eq!(targets_turn(true, most, 3072 * MIB, 0), None);
+        assert_eq!(targets_turn(true, most, 2496 * MIB, 576 * MIB), Some(false));
+        assert_eq!(targets_turn(false, most, 2496 * MIB, 576 * MIB), None);
+        // At the cap with nothing kept, the reserve was never given up.
+        assert_eq!(targets_turn(false, most, 3072 * MIB, 0), None);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
@@ -5603,5 +6001,427 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// How a test's lookups take a texture's lock from one call to the next (`LEONIDA_LIST_LOCK_FAST`):
+    /// alone every time, as before; without it where they can; and by turns, as `LEONIDA_AB` switches it
+    /// while the title runs.
+    #[cfg(windows)]
+    const TURNS: [[bool; 2]; 3] = [[false, false], [true, true], [false, true]];
+
+    /// Sets that switch for this thread's call number `call` as `turns` has it.
+    #[cfg(windows)]
+    fn turn(turns: [bool; 2], call: usize) {
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(turns[call % 2]));
+    }
+
+    /// What a thread of its own, with `LEONIDA_LIST_LOCK_FAST` on, answers `ask` of the texture at `at`
+    /// while this thread holds `held`, that texture's lock: `None` if it had not answered after 20 seconds,
+    /// for then it waited for the lock.
+    #[cfg(windows)]
+    fn asked_while<G, T: Send + 'static>(held: G, at: usize, ask: fn(This) -> T) -> Option<T> {
+        let (said, heard) = std::sync::mpsc::channel();
+        let asking = std::thread::spawn(move || {
+            crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(true));
+            let _ = said.send(ask(at as This));
+        });
+        let answer = heard.recv_timeout(std::time::Duration::from_secs(20)).ok();
+        drop(held);
+        asking.join().unwrap();
+        answer
+    }
+
+    /// A 4x4 texture the title fills, made as the title makes one.
+    #[cfg(windows)]
+    fn filled_texture() -> This {
+        let null = std::ptr::null();
+        let mut image = null;
+        let rgba = texture(4, 4, 28, 1);
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &rgba, 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        image
+    }
+
+    /// A view from an earlier level than a placed texture's host copy has gets it another with that level,
+    /// and one from a level it has leaves it be, with the texture's lock taken alone at every call, without
+    /// it, and by turns ([`TURNS`]); the word read without the lock says what there is each time.
+    #[cfg(windows)]
+    #[test]
+    fn a_view_from_an_earlier_level_gets_a_copy_with_it_however_the_lock_is_taken() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() || !lazy() {
+            return;
+        }
+        // 256x256 BC7, nine levels, 4 KiB blocks.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        for turns in TURNS {
+            let mut call = 0;
+            let mut next = || {
+                call += 1;
+                turn(turns, call);
+            };
+            // SAFETY: memory of our own that stays.
+            let at = unsafe {
+                VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            };
+            next();
+            let texture = texture_at(at as u64, &desc).unwrap();
+            let r = resource(texture);
+            let said = || r.host.made_base.load(Relaxed);
+            // No host copy yet: the lowest level asked for is noted for the one to be made.
+            for first in [5, 2, 4] {
+                next();
+                want_level(texture, first);
+            }
+            assert_eq!((r.host.wanted.load(Relaxed), said()), (2, NO_COPY));
+            next();
+            assert!(host_waits(texture) && made_copy(texture).is_none());
+            next();
+            let copy = host_copy(texture).unwrap();
+            assert_eq!((copy.base, said()), (2, 2));
+            // Levels it has: the same copy.
+            for first in [2, 5, 3] {
+                next();
+                want_level(texture, first);
+                next();
+                assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+            }
+            // An earlier one: the copy is taken out, and one with that level made at the next use.
+            let earlier = base_level(&r.desc, 1);
+            assert!(earlier < 2);
+            next();
+            want_level(texture, 1);
+            assert_eq!((r.host.wanted.load(Relaxed), said()), (1, NO_COPY));
+            next();
+            assert!(host_waits(texture) && made_copy(texture).is_none());
+            next();
+            let more = host_copy(texture).unwrap();
+            assert_eq!((more.base, said()), (earlier, earlier));
+            assert!(more.serial != copy.serial && more.grown.load(Relaxed));
+            // The whole of it, after which nothing asks for more.
+            for _ in 0..2 {
+                next();
+                want_level(texture, 0);
+            }
+            next();
+            let all = host_copy(texture).unwrap();
+            assert_eq!((all.base, said()), (0, 0));
+            next();
+            want_level(texture, 0);
+            assert_eq!(made_copy(texture).map(|copy| copy.serial), Some(all.serial));
+        }
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(None);
+    }
+
+    /// The sweep lets a host copy go only while its title texture alone holds it, however the draws before
+    /// asked for it ([`TURNS`]): what they were handed is all that is held besides, and their asking is
+    /// noted. A copy let go is seen gone at once, and made again at the next use.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_goes_when_its_texture_alone_holds_it_and_not_before() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() || !lazy() {
+            return; // no host GPU here
+        }
+        // (A use is told from none by its moment, which is 0 in a run's first tenth of a second.)
+        while crate::host::moment() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for turns in TURNS {
+            let mut call = 0;
+            let mut next = || {
+                call += 1;
+                turn(turns, call);
+            };
+            let image = filled_texture();
+            let r = resource(image);
+            next();
+            assert!(host_waits(image) && made_copy(image).is_none());
+            assert_eq!(let_go_of(r, 0, 0), None, "never used");
+            next();
+            let held = host_copy(image).unwrap();
+            let used = r.host.used.load(Relaxed);
+            assert!(used != 0 && r.host.made_base.load(Relaxed) == 0);
+            // Asked every way, many times: nothing keeps a copy but who was handed one.
+            for _ in 0..64 {
+                next();
+                assert!(!host_waits(image) && host_resource(image).is_some());
+                assert_eq!(made_copy(image).map(|copy| copy.serial), Some(held.serial));
+            }
+            assert_eq!(std::sync::Arc::strong_count(&held), 2, "the texture's and the one handed out");
+            assert!(r.host.used.load(Relaxed) >= used);
+            assert_eq!(let_go_of(r, 0, 0), None, "held by who asked for it");
+            next();
+            assert_eq!(made_copy(image).map(|copy| copy.serial), Some(held.serial));
+            let (serial, bytes) = (held.serial, held.bytes);
+            drop(held);
+            assert_eq!(let_go_of(r, 0, 0), Some(bytes), "only its texture held it");
+            assert_eq!(r.host.made_base.load(Relaxed), NO_COPY);
+            next();
+            assert!(host_waits(image) && made_copy(image).is_none());
+            next();
+            let again = host_copy(image).unwrap();
+            assert!(again.serial != serial && r.host.made_base.load(Relaxed) == 0);
+            drop(again);
+            crate::object::release_boxed::<Resource>(image);
+        }
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(None);
+    }
+
+    /// A thread's own table of placed textures (`LEONIDA_LIST_LOCK_FAST`): two that share a place are both
+    /// kept; a third is looked up under the lock as before while those two are found again, and takes the
+    /// place of the one that no longer is.
+    #[cfg(windows)]
+    #[test]
+    fn a_place_keeps_the_two_textures_found_again() {
+        let key = [3u32, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        // Three addresses of one place (numbers only: nothing is made or read at them).
+        let a = 0x5eed_0000_0000u64;
+        let place = placed_near_set(a, &key);
+        let mut others =
+            (1..).map(|i: u64| a + (i << 16)).filter(|&at| placed_near_set(at, &key) == place);
+        let (b, c) = (others.next().unwrap(), others.next().unwrap());
+        assert_eq!(placed_near(a, &key), None, "nothing before the thread found one");
+        placed_near_note(a, &key, 0xa0);
+        placed_near_note(b, &key, 0xb0);
+        assert_eq!((placed_near(a, &key), placed_near(b, &key)), (Some(0xa0), Some(0xb0)));
+        // Another description at an address is another texture.
+        let mut wider = key;
+        wider[4] = 32;
+        assert_eq!(placed_near_set(a, &wider), place);
+        assert_eq!(placed_near(a, &wider), None);
+        // A third: the two found again since stay, and it is looked up under the lock each time.
+        placed_near_note(c, &key, 0xc0);
+        assert_eq!(placed_near(c, &key), None);
+        assert_eq!((placed_near(a, &key), placed_near(b, &key)), (Some(0xa0), Some(0xb0)));
+        placed_near_note(c, &key, 0xc0);
+        assert_eq!(placed_near(c, &key), None);
+        // One of the two is no longer asked for: the third takes its place.
+        assert_eq!(placed_near(b, &key), Some(0xb0));
+        placed_near_note(c, &key, 0xc0);
+        assert_eq!(placed_near(a, &key), None);
+        assert_eq!((placed_near(b, &key), placed_near(c, &key)), (Some(0xb0), Some(0xc0)));
+    }
+
+    /// [`texture_at`] finds a placed texture again as its switches say: under the tables' lock every time
+    /// with `LEONIDA_LIST_LOCK_FAST=0`, as before; in the thread's own table with it on, whatever filler its
+    /// description comes with; and never there with `LEONIDA_PLACED_SHARDS=0`, where every lookup takes the
+    /// one lock and the count of filler twins sees it.
+    #[cfg(windows)]
+    #[test]
+    fn placed_lookups_keep_to_their_switches() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        // Addresses no other texture has: reserved, and never read (no host copy is asked for).
+        // SAFETY: a reservation of our own that stays.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 << 16, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert!(base != 0);
+        let at = |i: u64| base + (i << 16);
+        let key = [3u32, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let filled = |filler: u32| {
+            let mut desc = key;
+            (desc[1], desc[13]) = (filler, !filler);
+            desc
+        };
+        // (`LEONIDA_PLACED_FILLER=1` keeps the filler in what a texture is.)
+        let twins = std::env::var_os("LEONIDA_PLACED_FILLER").is_none_or(|v| v != "1");
+        let near = |i: u64| placed_near(at(i), &key).map(|r| r as This);
+        PLACED_SHARDS_TEST.set(Some(true));
+        // Off: the thread keeps nothing.
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(false));
+        let one = texture_at(at(0), &key).unwrap();
+        assert_eq!(texture_at(at(0), &key), Some(one));
+        assert_eq!(near(0), None);
+        // On: kept once it was found under the lock, and found there after.
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(true));
+        assert_eq!(texture_at(at(0), &key), Some(one));
+        assert_eq!(near(0), Some(one));
+        assert_eq!(texture_at(at(0), &key), Some(one));
+        if twins {
+            assert_eq!(texture_at(at(0), &filled(7)), Some(one), "the filler is no part of a texture");
+        }
+        // One made with it on is kept at once; another description there is another texture.
+        let two = texture_at(at(1), &key).unwrap();
+        assert!(two != one);
+        assert_eq!((near(1), texture_at(at(1), &key)), (Some(two), Some(two)));
+        let mut wider = key;
+        wider[4] = 32;
+        let three = texture_at(at(1), &wider).unwrap();
+        assert!(three != two);
+        assert_eq!((texture_at(at(1), &key), texture_at(at(1), &wider)), (Some(two), Some(three)));
+        // Another thread has a table of its own, and finds the same textures.
+        let (address, known) = (at(1), two as usize);
+        std::thread::spawn(move || {
+            PLACED_SHARDS_TEST.set(Some(true));
+            crate::descriptor::LIST_LOCK_FAST_TEST.set(Some(true));
+            assert_eq!(placed_near(address, &key), None);
+            assert_eq!(texture_at(address, &key).map(|r| r as usize), Some(known));
+            assert_eq!(placed_near(address, &key), Some(known));
+        })
+        .join()
+        .unwrap();
+        // Without the tables in front, the one lock every time: the thread's table is neither asked nor
+        // written, and a second filler at one texture is counted.
+        PLACED_SHARDS_TEST.set(Some(false));
+        #[cfg(feature = "diagnostics")]
+        let counted = placed_filler_twins();
+        let four = texture_at(at(2), &key).unwrap();
+        assert_eq!(texture_at(at(2), &key), Some(four));
+        if twins {
+            assert_eq!(texture_at(at(2), &filled(7)), Some(four));
+            assert_eq!(texture_at(at(2), &filled(8)), Some(four));
+            #[cfg(feature = "diagnostics")]
+            assert!(placed_filler_twins() > counted, "a second filler is counted");
+        }
+        assert_eq!(near(2), None);
+        PLACED_SHARDS_TEST.set(None);
+        crate::descriptor::LIST_LOCK_FAST_TEST.set(None);
+    }
+
+    /// That a texture has no host copy, and that none is made for one the host refused, is read without the
+    /// texture's lock (`LEONIDA_LIST_LOCK_FAST`): answered while another thread holds that lock alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_without_a_copy_is_answered_for_without_its_lock() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let image = filled_texture();
+        let (r, at) = (resource(image), image as usize);
+        // (It has one already with `LEONIDA_LAZY_TEXTURES=0`.)
+        r.host.take(&mut r.host.alone());
+        let told = asked_while(r.host.alone(), at, |image| (host_waits(image), made_copy(image).is_some()));
+        assert_eq!(told, Some((lazy(), false)));
+        r.host.refused.store(true, Relaxed);
+        let told = asked_while(r.host.alone(), at, |image| (host_waits(image), host_copy(image).is_some()));
+        assert_eq!(told, Some((false, false)));
+        crate::object::release_boxed::<Resource>(image);
+    }
+
+    /// A host copy that is there is handed out while another thread holds the texture's lock with it
+    /// (`LEONIDA_LIST_LOCK_FAST`: shared among those that ask, where each took it alone), and that it has
+    /// the level a view starts at is known while another holds the lock alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_is_there_is_handed_out_under_a_shared_lock() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() || !lazy() {
+            return;
+        }
+        // 256x256 BC7, nine levels, 4 KiB blocks.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        let texture = texture_at(memory as u64, &desc).unwrap();
+        want_level(texture, 2);
+        let copy = host_copy(texture).unwrap();
+        assert_eq!(copy.base, 2);
+        let (r, at) = (resource(texture), texture as usize);
+        let handed = asked_while(r.host.shared(), at, |texture| host_copy(texture).map(|copy| copy.serial));
+        assert_eq!(handed, Some(Some(copy.serial)));
+        let told = asked_while(r.host.alone(), at, |texture| {
+            want_level(texture, 5);
+            host_waits(texture)
+        });
+        assert_eq!(told, Some(false));
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+    }
+
+    /// Six threads view placed textures from levels of their own choosing, at once ([`TURNS`]): each is
+    /// handed a host copy with the level it asked for, whatever the others did between its asking and its
+    /// use.
+    #[cfg(windows)]
+    #[test]
+    fn no_thread_is_handed_a_copy_without_the_level_it_asked_for() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const TEXTURES: usize = 12;
+        if crate::host::host().is_none() || !held_only() || !lazy() {
+            return;
+        }
+        // 256x256 BC7, nine levels, 4 KiB blocks.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap() as usize;
+        for turns in TURNS {
+            // SAFETY: memory of our own that stays.
+            let memory = unsafe {
+                VirtualAlloc(std::ptr::null(), whole * TEXTURES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            } as usize;
+            assert!(memory != 0);
+            // (Made before the threads start: a resource can be found a moment before it is marked as
+            // placed, and a level asked for in that moment is not noted.)
+            let textures: Vec<usize> = (0..TEXTURES)
+                .map(|i| texture_at((memory + i * whole) as u64, &desc).unwrap() as usize)
+                .collect();
+            std::thread::scope(|scope| {
+                for thread in 0..6u32 {
+                    let textures = &textures;
+                    scope.spawn(move || {
+                        let mut random = 0x9E37_79B9u32.wrapping_mul(thread + 1);
+                        for call in 0..600 {
+                            turn(turns, call);
+                            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            let (which, first) = ((random >> 8) as usize % TEXTURES, (random >> 24) % 9);
+                            let texture = texture_at((memory + which * whole) as u64, &desc).unwrap();
+                            assert_eq!(texture as usize, textures[which]);
+                            want_level(texture, first);
+                            let copy = host_copy(texture).expect("a host copy");
+                            let from = base_level(&resource(texture).desc, first);
+                            assert!(
+                                copy.base <= from,
+                                "asked from level {first} (a copy from {from} has it), handed one from {}",
+                                copy.base
+                            );
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Threads ask for a texture's host copy and hold it a moment while another lets it go whenever its
+    /// texture alone holds it ([`TURNS`]): a copy someone holds is never the one let go, and every asking
+    /// is handed one.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_someone_holds_is_not_let_go_under_them() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        for turns in TURNS {
+            let image = filled_texture();
+            let (at, done) = (image as usize, AtomicBool::new(false));
+            let asked = std::thread::scope(|scope| {
+                let asking: Vec<_> = (0..3)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            for call in 0..300 {
+                                turn(turns, call);
+                                let held = host_copy(at as This).expect("made at each use");
+                                let found = made_copy(at as This).expect("a held copy stays");
+                                assert_eq!(found.serial, held.serial);
+                                assert!(!host_waits(at as This));
+                            }
+                        })
+                    })
+                    .collect();
+                scope.spawn(|| {
+                    while !done.load(Relaxed) {
+                        let_go_of(resource(at as This), 0, 0);
+                        std::thread::yield_now();
+                    }
+                });
+                // (The sweep is stopped whether they all came through or not.)
+                let asked: Vec<_> = asking.into_iter().map(|thread| thread.join()).collect();
+                done.store(true, Relaxed);
+                asked
+            });
+            assert!(asked.iter().all(Result::is_ok));
+            crate::object::release_boxed::<Resource>(image);
+        }
     }
 }

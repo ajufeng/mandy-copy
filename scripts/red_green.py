@@ -20,7 +20,8 @@ It runs `cargo test --no-fail-fast` for the D3D12 crates the pull request touche
 toolchain applies) and the changed `tests/**/test*.py` files with unittest, on both sides, in one worktree and one
 cargo target dir under --work-dir (default `<git common dir>/red-green`), red first. It keeps both between runs: the
 second run on the same crates builds only what changed. C++ `runtime/` tests are not run here (docs/testing.md has
-the fork-CI way).
+the fork-CI way). A side whose compiler crashed (a Windows crash status of rustc or a build script, an internal
+compiler error, a failed allocation) builds again once; a second crash is the verdict `compiler crashed`.
 
 Exit 0: at least one test went from red to green and no test that passes on red fails on green. 1: any other
 verdict. 2: a usage or git error.
@@ -272,7 +273,16 @@ def crates_of(tree: Path, paths: list[str]) -> list[str]:
     return names
 
 
-def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path) -> dict:
+# A crashed compiler, not an error in the code: rustc or a build script ending with a Windows crash status
+# (0xC0000005 access violation, 0xC00000FD stack overflow, 0xC0000409 abort, ...), an internal compiler error, or a
+# failed allocation. Such a side runs again once (a crash of a test binary stays a test result).
+COMPILER_CRASH = re.compile(
+    r"process didn't exit successfully: `[^`]*(?:rustc|build-script-\w+)[^`]*` \(exit (?:code|status): "
+    r"(0x[cC][0-9a-fA-F]{7}(?:, \w+)?)\)"
+    r"|(internal compiler error)|(the compiler unexpectedly panicked)|(memory allocation of \d+ bytes failed)")
+
+
+def cargo_once(tree: Path, crates: list[str], cargo: str, target: Path) -> dict:
     cmd = [sys.executable, cargo] if cargo.endswith(".py") else [cargo]
     cmd += ["test", "--locked", "--no-fail-fast"] + [a for c in crates for a in ("-p", c)]
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
@@ -290,7 +300,21 @@ def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path) -> dict
         elif error is None and CARGO_ERROR.match(line):
             error = line.strip()
     no_build = r.returncode != 0 and not tests
-    return {"tests": tests, "no_build": (error or f"cargo exit {r.returncode}") if no_build else None}
+    crash = COMPILER_CRASH.search(out) if no_build else None
+    return {"tests": tests, "no_build": (error or f"cargo exit {r.returncode}") if no_build and not crash else None,
+            "crash": next(g for g in crash.groups() if g) if crash else None}
+
+
+def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path) -> dict:
+    first = cargo_once(tree, crates, cargo, target)
+    if not first["crash"]:
+        return {"tests": first["tests"], "no_build": first["no_build"]}
+    print(f"red_green: the compiler crashed ({first['crash']}), running again", file=sys.stderr)
+    again = cargo_once(tree, crates, cargo, target)
+    result = {"tests": again["tests"], "no_build": again["no_build"], "rerun_after": first["crash"]}
+    if again["crash"]:
+        result["compiler_crashed"] = again["crash"]
+    return result
 
 
 PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
@@ -318,12 +342,14 @@ def python_tests(tree: Path, files: list[str]) -> dict:
 
 
 def side(tree: Path, crates: list[str], py_files: list[str], cargo: str, target: Path) -> dict:
-    result = {"tests": {}, "no_build": []}
+    result = {"tests": {}, "no_build": [], "compiler_crashed": None, "rerun_after": None}
     for part in ([cargo_tests(tree, crates, cargo, target)] if crates else []) + \
                 ([python_tests(tree, py_files)] if py_files else []):
         result["tests"].update(part["tests"])
         if part["no_build"]:
             result["no_build"].append(part["no_build"])
+        for key in ("compiler_crashed", "rerun_after"):
+            result[key] = result[key] or part.get(key)
     return result
 
 
@@ -355,6 +381,9 @@ def compare(red: dict | None, green: dict | None) -> dict:
 def verdict(red_why: str | None, green_why: str | None, red: dict | None, green: dict | None, rows: dict) -> str:
     if green_why:
         return "green not constructible"
+    # Twice in a row on a side: the build cannot tell anything; not a code error, run it again later.
+    if any(s and s.get("compiler_crashed") for s in (red, green)):
+        return "compiler crashed"
     green_failed = rows["regressions"] or any(r.endswith("(failed)") for r in rows["only_on_green"])
     if green and green["no_build"] or green_failed:
         return "green fails"
@@ -379,6 +408,10 @@ def report(r: dict) -> str:
         s = r[name]
         if s and s["no_build"]:
             out.append(f"{name} does not build: " + "; ".join(s["no_build"]))
+        if s and s.get("compiler_crashed"):
+            out.append(f"{name}: the compiler crashed twice ({s['compiler_crashed']})")
+        elif s and s.get("rerun_after"):
+            out.append(f"{name}: the compiler crashed once ({s['rerun_after']}), the second build is the one shown")
     rows = r["rows"]
     labels = {"red_to_green": "red then green", "regressions": "pass on red, FAIL on green",
               "fail_on_both": "fail on both (failing on the base too?)", "only_on_green": "only on green",

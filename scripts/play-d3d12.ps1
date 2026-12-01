@@ -112,4 +112,9 @@ if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
 if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
+# The switches typed here, by play-nvidia.ps1's names: those win over the F1 menu's saved values, while the Series X
+# default and its -Lowest 1080 above, which nobody typed, leave the menu's choice standing.
+$launch.Typed = @($PSBoundParameters.Keys | ForEach-Object {
+    switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
+})
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
