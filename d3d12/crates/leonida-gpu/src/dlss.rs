@@ -169,6 +169,16 @@ fn init(device: &ID3D12Device) -> Option<Dlss> {
     };
     if r != SUCCESS {
         tracing::warn!(result = format_args!("{r:#x}"), dir = %dir.display(), "DLSS: the SDK did not start; the upscale stays a stretch");
+        // A test has no tracing sink, so the branch below is the only one that
+        // says anything today: without this, `dlss_starts_on_this_card` prints
+        // `false` and nothing about why, which is what it did on an RTX 4090
+        // with driver 621.24 (see #2762).
+        #[cfg(test)]
+        println!(
+            "DLSS did not start: result {:#x}, dir {}",
+            r as u32,
+            dir.display()
+        );
         return None;
     }
     let mut params = std::ptr::null_mut();
