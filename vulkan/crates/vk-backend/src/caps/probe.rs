@@ -54,6 +54,9 @@ impl DeviceCapabilities {
         let mut ext_host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut maint7_props = PhysicalDeviceMaintenance7PropertiesKHR::default();
+        let mut custom_border_props = vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
+        let mut vad_props_khr = vk::PhysicalDeviceVertexAttributeDivisorPropertiesKHR::default();
+        let mut vad_props_ext = vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
 
         let mut props2 = vk::PhysicalDeviceProperties2::default();
         if chain_plan.vulkan11_struct {
@@ -73,6 +76,14 @@ impl DeviceCapabilities {
         }
         if chain_plan.khr_maintenance7 {
             props2 = props2.push_next(&mut maint7_props);
+        }
+        if chain_plan.ext_custom_border_color {
+            props2 = props2.push_next(&mut custom_border_props);
+        }
+        if chain_plan.khr_vertex_attribute_divisor || chain_plan.is_vulkan14 {
+            props2 = props2.push_next(&mut vad_props_khr);
+        } else if chain_plan.ext_vertex_attribute_divisor {
+            props2 = props2.push_next(&mut vad_props_ext);
         }
         if effective_api >= vk::API_VERSION_1_1 {
             // SAFETY: Every chained pNext struct is gated on `effective_api` or advertised extensions.
@@ -107,8 +118,15 @@ impl DeviceCapabilities {
         let mut maint7_feat = PhysicalDeviceMaintenance7FeaturesKHR::default();
         let mut unused_att_feat =
             vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+        let mut custom_border_feat = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+        let mut vad_feat = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
+        let mut interlock_feat = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+        let mut sliced_3d_feat = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
+        let mut maint5_feat = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
 
-        // Never chain both `PhysicalDeviceVulkan14Features` and `PhysicalDeviceHostImageCopyFeaturesEXT`.
+        // Never chain both `PhysicalDeviceVulkan14Features` and any promoted-to-1.4 extension
+        // feature struct (`HostImageCopyFeaturesEXT`, `Maintenance5FeaturesKHR`,
+        // `VertexAttributeDivisorFeaturesKHR`).
         let query_v14_features = chain_plan.is_vulkan14 && !chain_plan.ext_host_image_copy;
 
         let mut feat2 = vk::PhysicalDeviceFeatures2::default();
@@ -183,6 +201,23 @@ impl DeviceCapabilities {
         }
         if chain_plan.ext_dynamic_rendering_unused_attachments {
             feat2 = feat2.push_next(&mut unused_att_feat);
+        }
+        if chain_plan.ext_custom_border_color {
+            feat2 = feat2.push_next(&mut custom_border_feat);
+        }
+        if !query_v14_features
+            && (chain_plan.khr_vertex_attribute_divisor || chain_plan.ext_vertex_attribute_divisor)
+        {
+            feat2 = feat2.push_next(&mut vad_feat);
+        }
+        if chain_plan.ext_fragment_shader_interlock {
+            feat2 = feat2.push_next(&mut interlock_feat);
+        }
+        if chain_plan.ext_image_sliced_view_of_3d {
+            feat2 = feat2.push_next(&mut sliced_3d_feat);
+        }
+        if !query_v14_features && chain_plan.khr_maintenance5 {
+            feat2 = feat2.push_next(&mut maint5_feat);
         }
         let f10 = if effective_api >= vk::API_VERSION_1_1 {
             // SAFETY: Every chained pNext struct is strictly validated against `chain_plan`.
@@ -391,6 +426,63 @@ impl DeviceCapabilities {
         let maintenance7 = chain_plan.khr_maintenance7 && maint7_feat.maintenance7 == vk::TRUE;
         let separate_depth_stencil_attachment_access =
             maintenance7 && maint7_props.separate_depth_stencil_attachment_access == vk::TRUE;
+        let custom_border_color =
+            chain_plan.ext_custom_border_color && custom_border_feat.custom_border_colors == vk::TRUE;
+        let custom_border_color_without_format = custom_border_color
+            && custom_border_feat.custom_border_color_without_format == vk::TRUE;
+        let max_custom_border_color_samplers = if custom_border_color {
+            custom_border_props.max_custom_border_color_samplers
+        } else {
+            0
+        };
+        let vertex_attribute_divisor_via_vulkan14 =
+            query_v14_features && feat14.vertex_attribute_instance_rate_divisor == vk::TRUE;
+        let vertex_attribute_divisor = (!query_v14_features
+            && (chain_plan.khr_vertex_attribute_divisor || chain_plan.ext_vertex_attribute_divisor)
+            && vad_feat.vertex_attribute_instance_rate_divisor == vk::TRUE)
+            || vertex_attribute_divisor_via_vulkan14;
+        let vertex_attribute_zero_divisor = vertex_attribute_divisor
+            && if vertex_attribute_divisor_via_vulkan14 {
+                feat14.vertex_attribute_instance_rate_zero_divisor == vk::TRUE
+            } else {
+                vad_feat.vertex_attribute_instance_rate_zero_divisor == vk::TRUE
+            };
+        let vertex_attribute_divisor_khr = vertex_attribute_divisor
+            && !vertex_attribute_divisor_via_vulkan14
+            && chain_plan.khr_vertex_attribute_divisor;
+        let max_vertex_attrib_divisor = if !vertex_attribute_divisor {
+            1
+        } else if chain_plan.khr_vertex_attribute_divisor || chain_plan.is_vulkan14 {
+            vad_props_khr.max_vertex_attrib_divisor.max(1)
+        } else if chain_plan.ext_vertex_attribute_divisor {
+            vad_props_ext.max_vertex_attrib_divisor.max(1)
+        } else {
+            1
+        };
+        let fragment_shader_pixel_interlock = chain_plan.ext_fragment_shader_interlock
+            && interlock_feat.fragment_shader_pixel_interlock == vk::TRUE;
+        let conservative_rasterization = chain_plan.ext_conservative_rasterization;
+        // Vulkan spec: `VK_EXT_image_sliced_view_of_3d` requires `robustImageAccess`.
+        let image_sliced_view_of_3d = chain_plan.ext_image_sliced_view_of_3d
+            && sliced_3d_feat.image_sliced_view_of3_d == vk::TRUE
+            && feat13.robust_image_access == vk::TRUE;
+        let maintenance5_via_vulkan14 = query_v14_features && feat14.maintenance5 == vk::TRUE;
+        let maintenance5 = (!query_v14_features
+            && chain_plan.khr_maintenance5
+            && maint5_feat.maintenance5 == vk::TRUE)
+            || maintenance5_via_vulkan14;
+        let a8_unorm_supported = if maintenance5 {
+            // SAFETY: `physical_device` is valid and `maintenance5` is supported.
+            let a8_fmt = unsafe {
+                instance
+                    .get_physical_device_format_properties(physical_device, vk::Format::A8_UNORM_KHR)
+            };
+            a8_fmt.optimal_tiling_features.contains(
+                vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+            )
+        } else {
+            false
+        };
 
         let mut caps = Self {
             identity,
@@ -529,6 +621,20 @@ impl DeviceCapabilities {
             host_image_copy_via_vulkan14,
             maintenance7,
             separate_depth_stencil_attachment_access,
+            custom_border_color,
+            custom_border_color_without_format,
+            max_custom_border_color_samplers,
+            vertex_attribute_divisor,
+            vertex_attribute_zero_divisor,
+            vertex_attribute_divisor_khr,
+            vertex_attribute_divisor_via_vulkan14,
+            max_vertex_attrib_divisor,
+            fragment_shader_pixel_interlock,
+            conservative_rasterization,
+            image_sliced_view_of_3d,
+            maintenance5,
+            maintenance5_via_vulkan14,
+            a8_unorm_supported,
             swapchain: chain_plan.khr_swapchain,
             d16_unorm_s8_uint_supported,
             ms_fallback_samples,

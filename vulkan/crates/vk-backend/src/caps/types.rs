@@ -81,6 +81,20 @@ pub struct PNextChainPlan {
     pub khr_maintenance7: bool,
     /// `VK_EXT_dynamic_rendering_unused_attachments` advertised.
     pub ext_dynamic_rendering_unused_attachments: bool,
+    /// `VK_EXT_custom_border_color` advertised.
+    pub ext_custom_border_color: bool,
+    /// `VK_KHR_vertex_attribute_divisor` advertised (preferred over EXT).
+    pub khr_vertex_attribute_divisor: bool,
+    /// `VK_EXT_vertex_attribute_divisor` advertised (strictly mutually exclusive with KHR).
+    pub ext_vertex_attribute_divisor: bool,
+    /// `VK_EXT_fragment_shader_interlock` advertised.
+    pub ext_fragment_shader_interlock: bool,
+    /// `VK_EXT_conservative_rasterization` advertised.
+    pub ext_conservative_rasterization: bool,
+    /// `VK_EXT_image_sliced_view_of_3d` advertised.
+    pub ext_image_sliced_view_of_3d: bool,
+    /// `VK_KHR_maintenance5` advertised.
+    pub khr_maintenance5: bool,
     /// `VK_KHR_swapchain` advertised.
     pub khr_swapchain: bool,
 }
@@ -99,6 +113,7 @@ impl PNextChainPlan {
         let v12 = api_version >= vk::API_VERSION_1_2;
         let v13 = api_version >= vk::API_VERSION_1_3;
         let v14 = api_version >= vk::make_api_version(0, 1, 4, 0);
+        let khr_vad = has(vk::KHR_VERTEX_ATTRIBUTE_DIVISOR_NAME);
 
         Self {
             // PhysicalDeviceVulkan11Features/Properties were introduced in Vulkan 1.2!
@@ -133,6 +148,13 @@ impl PNextChainPlan {
             ext_dynamic_rendering_unused_attachments: has(
                 vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME,
             ),
+            ext_custom_border_color: has(vk::EXT_CUSTOM_BORDER_COLOR_NAME),
+            khr_vertex_attribute_divisor: khr_vad,
+            ext_vertex_attribute_divisor: !khr_vad && has(vk::EXT_VERTEX_ATTRIBUTE_DIVISOR_NAME),
+            ext_fragment_shader_interlock: has(vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME),
+            ext_conservative_rasterization: has(vk::EXT_CONSERVATIVE_RASTERIZATION_NAME),
+            ext_image_sliced_view_of_3d: has(vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME),
+            khr_maintenance5: has(vk::KHR_MAINTENANCE5_NAME),
             khr_swapchain: has(ash::khr::swapchain::NAME),
         }
     }

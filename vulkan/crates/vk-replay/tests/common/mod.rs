@@ -650,6 +650,8 @@ impl TestGraphicsBundle {
             dynamic_vertex_stride: self.dynamic_vertex_stride,
             primitive_restart_enable: false,
             inline_vb_table: false,
+            vertex_binding_mask: 0,
+            code_base: 0,
             layout: self.unified_layout.pipeline_layout(),
             push_constant_stages: self.unified_layout.push_constant_stages(),
             push_constant_bytes: self.unified_layout.push_constant_bytes(),

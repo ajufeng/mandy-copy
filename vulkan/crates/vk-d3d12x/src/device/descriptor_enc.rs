@@ -197,6 +197,17 @@ pub(crate) fn encode_ssharp(desc: &D3d12SamplerDesc) -> [u32; 4] {
     let min_linear = u32::from((desc.filter & 0x10) != 0);
     let mip_linear = u32::from((desc.filter & 0x01) != 0);
     let w2 = bias | (mag_linear << 20) | (min_linear << 22) | (mip_linear << 24);
-    let w3 = desc.filter & 0xFF;
+    let uses_border = desc.address_u == 4 || desc.address_v == 4 || desc.address_w == 4;
+    let border_tag = if uses_border {
+        let mut h = 2_166_136_261u32;
+        for c in desc.border_color {
+            let bits = if c.is_nan() || c == 0.0 { 0 } else { c.to_bits() };
+            h = (h ^ bits).wrapping_mul(16_777_619);
+        }
+        (h ^ (h >> 16)) & 0x7F_FFFF
+    } else {
+        0
+    };
+    let w3 = (desc.filter & 0x1FF) | (border_tag << 9);
     [w0, w1, w2, w3]
 }

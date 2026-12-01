@@ -98,6 +98,11 @@ pub enum Command {
     SetStencilRef {
         reference: u32,
     },
+    /// Independent front/back stencil reference (`ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef`).
+    SetFrontAndBackStencilRef {
+        front: u32,
+        back: u32,
+    },
     SetViewports {
         viewports: SliceRef<Viewport>,
     },
@@ -249,6 +254,7 @@ impl Command {
                 | Self::SetSampleMask { .. }
                 | Self::SetBlendFactor { .. }
                 | Self::SetStencilRef { .. }
+                | Self::SetFrontAndBackStencilRef { .. }
                 | Self::SetPrimitiveTopology { .. }
                 | Self::SetIndexBuffer { .. }
                 | Self::SetVertexBuffers { .. }

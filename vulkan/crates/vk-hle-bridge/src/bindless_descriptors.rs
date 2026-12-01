@@ -6,7 +6,7 @@
 //! updates Set 0 descriptors via `vkUpdateDescriptorSets`, and returns `tsharp_index_word`
 //! values stamped directly into guest `T#` dword 6.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use ash::vk;
@@ -54,6 +54,8 @@ struct DescTableState {
     keys: Vec<[u32; 8]>,
 }
 
+type SamplerCacheKey = ([u32; 4], [u32; 4]);
+
 /// Live Bindless Set 0 descriptor manager wired into `DeviceX` via [`DescriptorHook`].
 pub struct BridgeDescriptorManager {
     device: Arc<VulkanDevice>,
@@ -64,7 +66,8 @@ pub struct BridgeDescriptorManager {
     table_buffer: Mutex<DescTableState>,
     allocator: Mutex<BindlessAllocator>,
     resource_views: Mutex<FxHashMap<ResourceId, Vec<ViewKey>>>,
-    samplers: Mutex<FxHashMap<[u32; 4], (u32, vk::Sampler)>>,
+    samplers: Mutex<FxHashMap<SamplerCacheKey, (u32, vk::Sampler)>>,
+    custom_border_samplers: AtomicU32,
     fallbacks: Mutex<Option<BindlessFallbacks>>,
     submitter: Weak<LiveVulkanSubmitter>,
     updates_written: AtomicU64,
@@ -140,6 +143,7 @@ impl BridgeDescriptorManager {
             allocator: Mutex::new(allocator),
             resource_views: Mutex::new(FxHashMap::default()),
             samplers: Mutex::new(FxHashMap::default()),
+            custom_border_samplers: AtomicU32::new(0),
             fallbacks: Mutex::new(Some(fallbacks)),
             submitter,
             updates_written: AtomicU64::new(0),
@@ -151,6 +155,18 @@ impl BridgeDescriptorManager {
     #[inline]
     pub fn updates_written(&self) -> u64 {
         self.updates_written.load(Ordering::Relaxed)
+    }
+
+    /// Returns total samplers created using `VK_EXT_custom_border_color`.
+    #[inline]
+    pub fn custom_border_samplers_allocated(&self) -> u32 {
+        self.custom_border_samplers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the bindless Set 0 sampler slot allocated for `(words, border_color)`, if cached.
+    pub fn lookup_sampler_slot(&self, words: [u32; 4], border_color: [f32; 4]) -> Option<u32> {
+        let key = (words, border_color.map(f32::to_bits));
+        self.samplers.lock().get(&key).map(|&(slot, _)| slot)
     }
 
     /// Destroys all cached `VkSampler`s and releases the descriptor table SSBO cleanly before
@@ -166,6 +182,7 @@ impl BridgeDescriptorManager {
                 unsafe { self.device.raw().destroy_sampler(sampler, None) };
             }
         }
+        self.custom_border_samplers.store(0, Ordering::Release);
         drop(samplers);
         if let Some(mut fb) = self.fallbacks.lock().take() {
             fb.destroy();
@@ -387,8 +404,22 @@ impl BridgeDescriptorManager {
             u32::MAX,
             u32::MAX,
         ];
+        let sanitize_bc = |c: f32| if c.is_finite() { c } else { 0.0 };
+        let bc = [
+            sanitize_bc(spec.border_color[0]),
+            sanitize_bc(spec.border_color[1]),
+            sanitize_bc(spec.border_color[2]),
+            sanitize_bc(spec.border_color[3]),
+        ];
+        let uses_border = spec.address_u == 4 || spec.address_v == 4 || spec.address_w == 4;
+        let bc_key = if uses_border {
+            bc.map(|c| if c == 0.0 { 0u32 } else { c.to_bits() })
+        } else {
+            [0u32; 4]
+        };
+        let cache_key = (spec.words, bc_key);
         let mut cache = self.samplers.lock();
-        if let Some(&(slot, _)) = cache.get(&spec.words) {
+        if let Some(&(slot, _)) = cache.get(&cache_key) {
             self.write_desc_table_entry(sampler_key, slot, 0);
             return None;
         }
@@ -409,9 +440,10 @@ impl BridgeDescriptorManager {
             return None;
         }
 
+        let caps = self.device.caps();
         // Use native `MIRROR_CLAMP_TO_EDGE` for D3D12 `MIRROR_ONCE` (5) when enabled on the
         // device; fall back safely to `CLAMP_TO_EDGE` otherwise (`VUID-VkSamplerCreateInfo-addressModeU-01079`).
-        let mirror_once = if self.device.caps().sampler_mirror_clamp_to_edge {
+        let mirror_once = if caps.sampler_mirror_clamp_to_edge {
             vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
         } else {
             vk::SamplerAddressMode::CLAMP_TO_EDGE
@@ -433,9 +465,21 @@ impl BridgeDescriptorManager {
             8 => vk::CompareOp::ALWAYS,
             _ => vk::CompareOp::NEVER,
         };
-        let aniso_enable = spec.max_anisotropy > 1 && self.device.caps().sampler_anisotropy;
+        let aniso_enable = spec.max_anisotropy > 1 && caps.sampler_anisotropy;
         let max_aniso = (spec.max_anisotropy.max(1) as f32).min(self.max_sampler_anisotropy);
-        let compare_enable = (spec.filter & 0x80) != 0;
+        let reduction = (spec.filter >> 7) & 3;
+        let compare_enable = reduction == 1;
+        let mut reduction_ci = if caps.sampler_filter_minmax && (reduction == 2 || reduction == 3) {
+            Some(vk::SamplerReductionModeCreateInfo::default().reduction_mode(
+                if reduction == 2 {
+                    vk::SamplerReductionMode::MIN
+                } else {
+                    vk::SamplerReductionMode::MAX
+                },
+            ))
+        } else {
+            None
+        };
         let mag_filter = if (spec.filter & 0x04) != 0 {
             vk::Filter::LINEAR
         } else {
@@ -469,7 +513,34 @@ impl BridgeDescriptorManager {
             0.0
         };
 
-        let ci = vk::SamplerCreateInfo::default()
+        let (border_color, mut custom_border_ci) = if !uses_border || bc == [0.0, 0.0, 0.0, 0.0] {
+            (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None)
+        } else if bc == [0.0, 0.0, 0.0, 1.0] {
+            (vk::BorderColor::FLOAT_OPAQUE_BLACK, None)
+        } else if bc == [1.0, 1.0, 1.0, 1.0] {
+            (vk::BorderColor::FLOAT_OPAQUE_WHITE, None)
+        } else if caps.custom_border_color
+            && caps.custom_border_color_without_format
+            && self.custom_border_samplers.load(Ordering::Relaxed)
+                < caps.max_custom_border_color_samplers
+        {
+            (
+                vk::BorderColor::FLOAT_CUSTOM_EXT,
+                Some(
+                    vk::SamplerCustomBorderColorCreateInfoEXT::default()
+                        .custom_border_color(vk::ClearColorValue { float32: bc })
+                        .format(vk::Format::UNDEFINED),
+                ),
+            )
+        } else if bc[0] >= 0.5 && bc[1] >= 0.5 && bc[2] >= 0.5 && bc[3] >= 0.5 {
+            (vk::BorderColor::FLOAT_OPAQUE_WHITE, None)
+        } else if bc[3] >= 0.5 {
+            (vk::BorderColor::FLOAT_OPAQUE_BLACK, None)
+        } else {
+            (vk::BorderColor::FLOAT_TRANSPARENT_BLACK, None)
+        };
+
+        let mut ci = vk::SamplerCreateInfo::default()
             .mag_filter(mag_filter)
             .min_filter(min_filter)
             .mipmap_mode(mipmap_mode)
@@ -483,10 +554,21 @@ impl BridgeDescriptorManager {
             .compare_op(map_cmp(spec.comparison_func))
             .min_lod(clamped_min)
             .max_lod(clamped_max)
-            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+            .border_color(border_color);
+        if let Some(ref mut cb) = custom_border_ci {
+            ci = ci.push_next(cb);
+        }
+        if let Some(ref mut red) = reduction_ci {
+            ci = ci.push_next(red);
+        }
         // SAFETY: `ci` fields were sanitized against probed device capabilities.
         let sampler = match unsafe { self.device.raw().create_sampler(&ci, None) } {
-            Ok(s) => s,
+            Ok(s) => {
+                if custom_border_ci.is_some() {
+                    self.custom_border_samplers.fetch_add(1, Ordering::Relaxed);
+                }
+                s
+            }
             Err(_) => {
                 // Free the pre-allocated bindless sampler slot on `vkCreateSampler` failure.
                 let mut alloc = self.allocator.lock();
@@ -510,7 +592,7 @@ impl BridgeDescriptorManager {
             }
         }
 
-        cache.insert(spec.words, (slot, sampler));
+        cache.insert(cache_key, (slot, sampler));
         self.write_desc_table_entry(sampler_key, slot, 0);
         tracing::trace!(slot, words = ?spec.words, "bind_sampler_descriptor bound Set 0 sampler");
         // Never overwrite S# word 3 in guest memory: shaders resolve samplers via `%desc_lookup_fn`
@@ -568,6 +650,7 @@ impl DescriptorHook for BridgeDescriptorManager {
                 mip_lod_bias,
                 max_anisotropy,
                 comparison_func,
+                border_color,
                 min_lod,
                 max_lod,
                 words,
@@ -579,6 +662,7 @@ impl DescriptorHook for BridgeDescriptorManager {
                 mip_lod_bias,
                 max_anisotropy,
                 comparison_func,
+                border_color,
                 min_lod,
                 max_lod,
                 words,
@@ -615,6 +699,7 @@ struct SamplerSpec {
     mip_lod_bias: f32,
     max_anisotropy: u32,
     comparison_func: u32,
+    border_color: [f32; 4],
     min_lod: f32,
     max_lod: f32,
     words: [u32; 4],

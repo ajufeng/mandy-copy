@@ -112,11 +112,33 @@ pub struct PagePoolRegistration {
     pub page_count: u32,
 }
 
+/// Per-plane composition metadata decoded from `D3D12XBOX_PRESENT_PLANE_PARAMETERS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentPlaneInfo {
+    /// Primary resource ID for this plane (`pp_resources[0]`).
+    pub resource: Option<ResourceId>,
+    /// Optional texel source sub-rectangle `[left, top, right, bottom]` (`p_src_view_rects[0]`).
+    pub source_rect: Option<[i32; 4]>,
+    /// Optional normalized destination placement `[left, top, right, bottom]` in `0.0..=1.0`
+    /// (`p_dest_placement_base`).
+    pub dest_rect: Option<[f32; 4]>,
+    /// Raw `DXGI_COLOR_SPACE_TYPE` (`0` = SDR G22/P709, `10` = Linear G10, `12` = HDR10 ST.2084).
+    pub color_space: i32,
+    /// Raw scale filter (`0` = default/bilinear, `1` = point, `2` = linear).
+    pub scale_filter: i32,
+    /// Raw plane flags (`bit 0` = overlay, `bit 1` = straight alpha).
+    pub flags: u32,
+}
+
 /// Record emitted whenever `QueueX::PresentX` runs (for compositor hooks and integration tests).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PresentEvent {
     pub plane_count: u32,
     pub primary_resource: Option<ResourceId>,
+    /// Decoded plane 0 (primary scene backbuffer) metadata, when `plane_count >= 1`.
+    pub primary_plane: Option<PresentPlaneInfo>,
+    /// Decoded plane 1 (optional UI/HUD overlay) metadata, when `plane_count >= 2`.
+    pub overlay_plane: Option<PresentPlaneInfo>,
     pub frame_token: u64,
     pub sync: PresentSync,
 }

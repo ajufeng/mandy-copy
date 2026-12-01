@@ -15,6 +15,7 @@ pub mod blob_a_state;
 pub mod cache;
 pub mod clock;
 pub mod compile_gate;
+pub mod d3d12_state;
 pub mod error;
 pub mod gpl;
 mod gpl_digest;
@@ -40,6 +41,14 @@ pub use compile_gate::{
     DEFAULT_PROBE_SPAN_MS, DEFAULT_QUICK_PROBES_REQUIRED, DEFAULT_WINDOW_BUDGET_MS,
     DEFAULT_WINDOW_MS, FakeClock, GateVerdict, InDriverSnapshot, MonotonicClock,
     PIPELINE_KIND_COUNT, PipelineKind, SubmitGuard,
+};
+pub use d3d12_state::{
+    BlendStateSpec, DepthStencilOverride, DerivedPsoOverride, GraphicsFixedState,
+    RawD3d12InputElement, build_d3d12_blend_attachment, build_d3d12_rasterizer_state,
+    build_d3d12_rendering_formats, build_d3d12_stencil_face, build_d3d12_vertex_input,
+    map_d3d12_blend_factor, map_d3d12_blend_op, map_d3d12_compare_op, map_d3d12_cull_mode,
+    map_d3d12_dsv_format, map_d3d12_fill_mode, map_d3d12_logic_op, map_d3d12_sample_count,
+    map_d3d12_stencil_op, map_d3d12_topology_type,
 };
 pub use error::PipelineError;
 pub use gpl::{
@@ -74,3 +83,4 @@ pub use sample_mask::{
     FULL_QUAD_PIXEL_MASK, SampleMaskSource, SampleMaskTwinCache, patch_fragment_sample_mask,
     quad_pixels,
 };
+pub use vk_spv_ir::SpecKeyDigest;

@@ -62,6 +62,13 @@ pub use com::{
 pub use device::console_slots::D3d12ResourceAllocationInfo1;
 pub use device::descriptors::decode_console_sampler_desc;
 pub use device::descriptor_heap::XMEM_DESCRIPTOR_HEAP_ATTRIBUTES;
+pub use device::pso_state::{
+    D3d12BlendDesc, D3d12CachedPipelineState, D3d12DepthStencilDesc, D3d12DepthStencilDesc1,
+    D3d12DepthStencilDesc2, D3d12DepthStencilOpDesc, D3d12DepthStencilOpDesc1,
+    D3d12GraphicsPipelineStateDesc, D3d12InputElementDesc, D3d12InputLayoutDesc,
+    D3d12RasterizerDesc, D3d12RasterizerDesc1, D3d12RasterizerDesc2, D3d12RenderTargetBlendDesc,
+    D3d12RtFormatArray, D3d12StreamOutputDesc, pc_stream_type,
+};
 pub use device::resources::XMEM_COMMITTED_RESOURCE_ATTRIBUTES;
 pub use device::{
     ActiveDeviceRuntimeGuard, D3D12XboxCreateDevice, DEVICE_VTABLE, DEVICE_VTABLE_NEWER,
@@ -96,7 +103,8 @@ pub use queue::{
 };
 pub use state::{
     DEFAULT_TIMESTAMP_FREQUENCY_HZ, DeviceRuntimeConfig, DeviceState, FramePacerBridge,
-    PagePoolRegistration, PresentEvent, ViewDescriptorTable, XMemAllocationHooksTable,
+    PagePoolRegistration, PresentEvent, PresentPlaneInfo, ViewDescriptorTable,
+    XMemAllocationHooksTable,
     pacer_status_to_hresult,
 };
 pub use types::*;

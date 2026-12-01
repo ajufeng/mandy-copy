@@ -62,6 +62,7 @@ pub struct CompiledPipeline {
     sample_mask_twin: bool,
     uses_dynamic_vertex_stride: bool,
     primitive_restart_enable: bool,
+    vertex_binding_mask: u32,
 }
 
 impl CompiledPipeline {
@@ -91,6 +92,7 @@ impl CompiledPipeline {
             sample_mask_twin,
             uses_dynamic_vertex_stride: false,
             primitive_restart_enable: false,
+            vertex_binding_mask: 0,
         }
     }
 
@@ -104,6 +106,13 @@ impl CompiledPipeline {
     ) -> Self {
         self.uses_dynamic_vertex_stride = uses_dynamic_vertex_stride;
         self.primitive_restart_enable = primitive_restart_enable;
+        self
+    }
+
+    /// Records the bitmask of vertex input binding slots (`0..32`) declared by this graphics PSO.
+    #[inline]
+    pub fn with_vertex_binding_mask(mut self, mask: u32) -> Self {
+        self.vertex_binding_mask = mask;
         self
     }
 
@@ -155,6 +164,12 @@ impl CompiledPipeline {
     #[inline]
     pub const fn primitive_restart_enable(&self) -> bool {
         self.primitive_restart_enable
+    }
+
+    /// Returns the bitmask of vertex input binding slots (`0..32`) declared by this graphics PSO.
+    #[inline]
+    pub const fn vertex_binding_mask(&self) -> u32 {
+        self.vertex_binding_mask
     }
 }
 

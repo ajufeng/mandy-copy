@@ -66,6 +66,10 @@ pub enum CapturedCommand {
     SetStencilRef {
         reference: u32,
     },
+    SetFrontAndBackStencilRef {
+        front: u32,
+        back: u32,
+    },
     SetViewports {
         viewports: Vec<CapturedViewport>,
     },

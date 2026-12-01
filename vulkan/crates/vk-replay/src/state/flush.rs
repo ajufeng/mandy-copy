@@ -36,6 +36,7 @@ impl ReplayStateCache {
         override_topology: Option<vk::PrimitiveTopology>,
         skip_index_bind: bool,
         skip_vb0_bind: bool,
+        fallback_zero_vb: Option<vk::Buffer>,
     ) -> Result<ReplayPipelineEntry, ReplayError> {
         let pso_id = self
             .graphics_pso_id
@@ -78,9 +79,14 @@ impl ReplayStateCache {
         }
 
         // 3. Push constants + Set 1 dynamic tail UBO (`Full160` offset 152 vs `TailUbo128` offset 24).
+        let code_base = if entry.code_base != 0 {
+            entry.code_base
+        } else {
+            resources.code_base
+        };
         let tail = TailUboData {
             heap_base: resources.heap_base,
-            code_base: resources.code_base,
+            code_base,
             mesh_out_va: self.mesh_out_va,
             user_pixel_mask: u32::from(self.quad_mask),
             flags: self.runtime_flags,
@@ -218,10 +224,19 @@ impl ReplayStateCache {
             self.emitted_blend_dirty = false;
         }
         if self.emitted_stencil_dirty {
-            let reference = self.stencil_ref.unwrap_or(0);
+            let (front, back) = self.stencil_ref.unwrap_or((0, 0));
             // SAFETY: `cmd` is recording.
             unsafe {
-                raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, reference);
+                if front == back {
+                    raw.cmd_set_stencil_reference(
+                        cmd,
+                        vk::StencilFaceFlags::FRONT_AND_BACK,
+                        front,
+                    );
+                } else {
+                    raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT, front);
+                    raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::BACK, back);
+                }
             }
             self.emitted_stencil_dirty = false;
         }
@@ -270,71 +285,117 @@ impl ReplayStateCache {
             && let Some(ib) = self.index_buffer
             && !ib.va.is_null()
         {
-            let (buf, offset, _, _) = resources
+            let (buf, offset, _, avail) = resources
                 .resolve_va(ib.va)
                 .ok_or(ReplayError::UnresolvableVa(ib.va))?;
-            let idx_ty = match ib.format {
-                IndexFormat::U16 => vk::IndexType::UINT16,
-                IndexFormat::U32 => vk::IndexType::UINT32,
+            let (idx_ty, elem_size) = match ib.format {
+                IndexFormat::U16 => (vk::IndexType::UINT16, 2u64),
+                IndexFormat::U32 => (vk::IndexType::UINT32, 4u64),
             };
-            if self.emitted_index_buffer != Some((buf, offset, idx_ty)) {
-                // SAFETY: `buf` is a live index buffer and `offset` is aligned to `idx_ty`.
-                unsafe { raw.cmd_bind_index_buffer(cmd, buf, offset, idx_ty) };
-                self.emitted_index_buffer = Some((buf, offset, idx_ty));
+            let bound_size = if ib.size_bytes > 0 {
+                u64::from(ib.size_bytes).min(avail) & !(elem_size - 1)
+            } else {
+                vk::WHOLE_SIZE
+            };
+            if self.emitted_index_buffer != Some((buf, offset, bound_size, idx_ty)) {
+                if let Some(ref m5) = device.extensions().maintenance5
+                    && bound_size != 0
+                {
+                    // SAFETY: `VK_KHR_maintenance5` is enabled on `device`; `bound_size` is either
+                    // `VK_WHOLE_SIZE` or a non-zero multiple of `elem_size` within buffer bounds.
+                    unsafe { m5.cmd_bind_index_buffer2(cmd, buf, offset, bound_size, idx_ty) };
+                } else {
+                    // SAFETY: `buf` is a live index buffer and `offset` is aligned to `idx_ty`.
+                    unsafe { raw.cmd_bind_index_buffer(cmd, buf, offset, idx_ty) };
+                }
+                self.emitted_index_buffer = Some((buf, offset, bound_size, idx_ty));
             }
         }
 
-        // 9. Vertex buffers (dirty slots or dynamic-stride mode transition, zero heap allocs).
+        // 9. Vertex buffers (dirty slots, dynamic-stride transitions, and zero-page binding for
+        //    PSO-declared unbound/null VB slots per `VUID-vkCmdDraw-None-04007`).
         if !entry.is_mesh {
+            let zero_vb = resources.zero_page_buffer().or(fallback_zero_vb);
             for (slot, maybe_vb) in self.vertex_buffers.iter().enumerate() {
-                if maybe_vb.is_some()
-                    && self.emitted_vb_dynamic_stride[slot] != Some(entry.dynamic_vertex_stride)
-                {
-                    self.emitted_vb_dirty_mask |= 1u32 << slot;
-                }
-            }
-        }
-        if !entry.is_mesh && self.emitted_vb_dirty_mask != 0 {
-            let mut mask = self.emitted_vb_dirty_mask;
-            if skip_vb0_bind {
-                mask &= !1u32;
-            }
-            for (slot, maybe_vb) in self.vertex_buffers.iter().enumerate() {
-                if (mask & (1u32 << slot)) == 0 {
+                if skip_vb0_bind && slot == 0 {
                     continue;
                 }
+                let slot_bit = 1u32 << slot;
                 if let Some(vb) = *maybe_vb
                     && !vb.va.is_null()
                 {
-                    let (buf, offset, _, _) = resources
-                        .resolve_va(vb.va)
-                        .ok_or(ReplayError::UnresolvableVa(vb.va))?;
-                    let stride = u64::from(vb.stride_bytes);
-                    let size = u64::from(vb.size_bytes);
-                    // SAFETY: `buf` is live; pass `pStrides` whenever the bound PSO declared
-                    // `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` (including `stride == 0` for
-                    // constant/instanced attributes per `VUID-vkCmdDraw-None-08608`).
-                    unsafe {
-                        if caps.extended_dynamic_state && entry.dynamic_vertex_stride {
-                            let sizes_arr = [size];
-                            let strides_arr = [stride];
-                            let sizes_opt = if size > 0 { Some(&sizes_arr[..]) } else { None };
-                            raw.cmd_bind_vertex_buffers2(
-                                cmd,
-                                slot as u32,
-                                &[buf],
-                                &[offset],
-                                sizes_opt,
-                                Some(&strides_arr[..]),
-                            );
-                        } else {
-                            raw.cmd_bind_vertex_buffers(cmd, slot as u32, &[buf], &[offset]);
+                    let needs_bind = (self.emitted_vb_dirty_mask & slot_bit) != 0
+                        || (self.emitted_vb_zero_mask & slot_bit) != 0
+                        || self.emitted_vb_dynamic_stride[slot]
+                            != Some(entry.dynamic_vertex_stride);
+                    if needs_bind {
+                        let (buf, offset, _, avail) = resources
+                            .resolve_va(vb.va)
+                            .ok_or(ReplayError::UnresolvableVa(vb.va))?;
+                        let stride = u64::from(vb.stride_bytes);
+                        let size = u64::from(vb.size_bytes).min(avail);
+                        // SAFETY: `buf` is live; pass `pStrides` whenever the bound PSO declared
+                        // `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` (including `stride == 0`
+                        // for constant/instanced attributes per `VUID-vkCmdDraw-None-08608`).
+                        unsafe {
+                            if caps.extended_dynamic_state && entry.dynamic_vertex_stride {
+                                let sizes_arr = [size];
+                                let strides_arr = [stride];
+                                let sizes_opt = if size > 0 { Some(&sizes_arr[..]) } else { None };
+                                raw.cmd_bind_vertex_buffers2(
+                                    cmd,
+                                    slot as u32,
+                                    &[buf],
+                                    &[offset],
+                                    sizes_opt,
+                                    Some(&strides_arr[..]),
+                                );
+                            } else {
+                                raw.cmd_bind_vertex_buffers(cmd, slot as u32, &[buf], &[offset]);
+                            }
+                        }
+                        self.emitted_vb_dynamic_stride[slot] = Some(entry.dynamic_vertex_stride);
+                        self.emitted_vb_zero_mask &= !slot_bit;
+                    }
+                    self.emitted_vb_dirty_mask &= !slot_bit;
+                } else if (entry.vertex_binding_mask & slot_bit) != 0 {
+                    if let Some(zero_buf) = zero_vb {
+                        let needs_zero_bind = (self.emitted_vb_zero_mask & slot_bit) == 0
+                            || self.emitted_vb_dynamic_stride[slot]
+                                != Some(entry.dynamic_vertex_stride);
+                        if needs_zero_bind {
+                            // SAFETY: `zero_buf` is a live zero-initialized `VERTEX_BUFFER`;
+                            // binding with offset 0 and stride 0 satisfies `VUID-04007`.
+                            unsafe {
+                                if caps.extended_dynamic_state && entry.dynamic_vertex_stride {
+                                    let strides_arr = [0u64];
+                                    raw.cmd_bind_vertex_buffers2(
+                                        cmd,
+                                        slot as u32,
+                                        &[zero_buf],
+                                        &[0],
+                                        None,
+                                        Some(&strides_arr[..]),
+                                    );
+                                } else {
+                                    raw.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        slot as u32,
+                                        &[zero_buf],
+                                        &[0],
+                                    );
+                                }
+                            }
+                            self.emitted_vb_zero_mask |= slot_bit;
+                            self.emitted_vb_dynamic_stride[slot] =
+                                Some(entry.dynamic_vertex_stride);
                         }
                     }
-                    self.emitted_vb_dynamic_stride[slot] = Some(entry.dynamic_vertex_stride);
+                    self.emitted_vb_dirty_mask &= !slot_bit;
+                } else {
+                    self.emitted_vb_dirty_mask &= !slot_bit;
                 }
             }
-            self.emitted_vb_dirty_mask &= if skip_vb0_bind { 1u32 } else { 0u32 };
         }
 
         Ok(entry)
@@ -388,9 +449,14 @@ impl ReplayStateCache {
             self.emitted_cmp_set0 = Some((entry.layout, set0));
         }
 
+        let code_base = if entry.code_base != 0 {
+            entry.code_base
+        } else {
+            resources.code_base
+        };
         let tail = TailUboData {
             heap_base: resources.heap_base,
-            code_base: resources.code_base,
+            code_base,
             mesh_out_va: self.mesh_out_va,
             user_pixel_mask: u32::from(self.quad_mask),
             flags: self.runtime_flags,
@@ -472,8 +538,17 @@ impl ReplayStateCache {
                     );
                 }
                 self.stats.push_constant_updates += 1;
-            }
-            if is_gfx {
+                // Push-constant storage is shared across `VERTEX | FRAGMENT | COMPUTE` on
+                // `UnifiedPipelineLayout`, so writing for one bind point clobbers the opposite
+                // bind point's `code_base` and root dwords on interleaved Draw/Dispatch.
+                if is_gfx {
+                    self.emitted_gfx_pc_key = Some(pc_key);
+                    self.emitted_cmp_pc_key = None;
+                } else {
+                    self.emitted_cmp_pc_key = Some(pc_key);
+                    self.emitted_gfx_pc_key = None;
+                }
+            } else if is_gfx {
                 self.emitted_gfx_pc_key = Some(pc_key);
             } else {
                 self.emitted_cmp_pc_key = Some(pc_key);

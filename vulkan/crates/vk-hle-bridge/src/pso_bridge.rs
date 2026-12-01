@@ -2,7 +2,6 @@
 //! (`Create*PipelineState*`, `Deserialize*PipelineStateX`) -> `OfflineSpirvProvider` /
 //! `OnlineRustSpirvProvider` -> [`vk_pipelines::PipelineLibrary`] -> [`crate::LiveVulkanSubmitter`].
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -12,148 +11,38 @@ use rustc_hash::FxHashMap;
 use vk_cmd_ir::{PipelineId, RecordedCommandList, Segment};
 use vk_d3d12x::{GuestComputePsoRequest, GuestGraphicsPsoRequest, PipelineCreationHook};
 use vk_pipelines::{
-    ColorBlendAttachment, CompilePriority, ComputePsoDesc, GraphicsPsoDesc, LookupResult,
-    OfflineSpirvProvider, OnlineRustSpirvProvider, PipelineLibrary, PsoSideEffects,
-    ShaderProvider, ShaderRequest, ShaderStageInput, ShaderStageKind, dxgi_format_component_type,
+    ColorBlendAttachment, CompilePriority, ComputePsoDesc, DerivedPsoOverride, GraphicsPsoDesc,
+    LookupResult, OfflineSpirvProvider, OnlineRustSpirvProvider, PipelineLibrary, PsoSideEffects,
+    ShaderProvider, ShaderRequest, ShaderStageInput, ShaderStageKind,
 };
 use vk_rdna_decode::{
-    BlobBState, DecodeOptions, Encoding, ExportTargetKind, Opcode, OperandKind, ProgramHeader,
-    SendMsg, ShaderStage as DecodeStage, SignatureElement, WaveSize as DecodeWaveSize,
-    decode_blob_b, decode_reachable, inspect_native_shader, parse_fspx_compute_parts,
-    strip_native_rdna2_prologue,
+    ProgramHeader, ShaderStage as DecodeStage, WaveSize as DecodeWaveSize, decode_blob_b,
+    inspect_native_shader, parse_fspx_compute_parts,
 };
 use vk_textures::FormatSupport;
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
+use crate::pso_helpers::{
+    decode_raw_spirv_stage, detect_native_graphics_stage, effective_code_base,
+    is_recognized_container, is_raw_spirv, map_decode_wave, native_vs_header_from_blob_b,
+};
 use crate::submitter::LiveVulkanSubmitter;
 
-const SPIRV_MAGIC: u32 = 0x0723_0203;
-
-fn is_recognized_container(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && matches!(&bytes[0..4], b"DXBC" | b"FSSM" | b"FSPX")
-}
-
-fn is_raw_spirv(bytes: &[u8]) -> bool {
-    bytes.len() >= 20
-        && bytes.len().is_multiple_of(4)
-        && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == SPIRV_MAGIC
-}
-
-/// Classifies a bare native RDNA2 graphics shader blob (`Vs`, `Ms`, or `Ps`) directly from its
-/// `EXP` targets, `Vintrp` instructions, and `MSG_GS_ALLOC_REQ` messages so Xbox slot-57 PSOs
-/// with single-stage depth-only shaders or non-standard slot ordering bind to the exact stage.
-fn detect_native_graphics_stage(bytes: &[u8]) -> Option<DecodeStage> {
-    if bytes.is_empty() || is_recognized_container(bytes) || is_raw_spirv(bytes) {
-        return None;
-    }
-    let code = strip_native_rdna2_prologue(bytes);
-    let prog = decode_reachable(code, DecodeOptions::default()).ok()?;
-    let mut saw_ms = false;
-    let mut saw_vs = false;
-    let mut saw_ps = false;
-    for inst in &prog.insts {
-        if inst.encoding == Encoding::Vintrp {
-            saw_ps = true;
-        }
-        if matches!(inst.opcode, Opcode::SSendmsg | Opcode::SSendmsghalt)
-            && let OperandKind::Imm16 { val, .. } = inst.src[0].kind()
-            && SendMsg::decode(val).msg_id == SendMsg::MSG_GS_ALLOC_REQ
-        {
-            saw_ms = true;
-        }
-        if let OperandKind::ExportTarget { target, .. } = inst.dst2.kind() {
-            match ExportTargetKind::from_raw(target) {
-                ExportTargetKind::Prim => saw_ms = true,
-                ExportTargetKind::Pos(_) | ExportTargetKind::Param(_) => saw_vs = true,
-                ExportTargetKind::Mrt(_) | ExportTargetKind::Mrtz | ExportTargetKind::Null => {
-                    saw_ps = true;
-                }
-                ExportTargetKind::Unknown(_) => {}
-            }
-        }
-    }
-    if saw_ms {
-        Some(DecodeStage::Ms)
-    } else if saw_vs {
-        Some(DecodeStage::Vs)
-    } else if saw_ps {
-        Some(DecodeStage::Ps)
-    } else {
-        None
-    }
-}
-
-fn map_decode_wave(w: DecodeWaveSize) -> vk_spv_ir::WaveSize {
-    match w {
-        DecodeWaveSize::Wave32 => vk_spv_ir::WaveSize::Wave32,
-        DecodeWaveSize::Wave64 => vk_spv_ir::WaveSize::Wave64,
-    }
-}
-
-/// Synthesizes a minimal native [`ProgramHeader`] for a slot-57 Vertex Shader whose input
-/// signature is carried in State Blob B (`pipeline_blob`) so `s_swappc_b64` fetches every
-/// declared vertex attribute (`Location(0..N)` -> `v(4 + 4*r + c)`), or uses the inline `V#`
-/// table ABI (`s[0:1]`) when no fetch shader is invoked.
-fn native_vs_header_from_blob_b<'a>(
-    code: &'a [u8],
-    wave_size: DecodeWaveSize,
-    blob_b: &BlobBState,
-    inline_vb_table_abi: bool,
-) -> ProgramHeader<'a> {
-    let isg1: Vec<SignatureElement> = if inline_vb_table_abi {
-        Vec::new()
-    } else {
-        blob_b
-            .elements
-            .iter()
-            .enumerate()
-            .map(|(idx, el)| SignatureElement {
-                semantic: el.name.clone(),
-                semantic_index: el.semantic_index,
-                system_value: 0,
-                component_type: dxgi_format_component_type(el.dxgi_format),
-                register: idx as u32,
-                mask: 0x0F,
-                rw_mask: 0x0F,
-                stream: 0,
-            })
-            .collect()
-    };
-    ProgramHeader {
-        stage: DecodeStage::Vs,
-        wave_size,
-        lds_bytes: 0,
-        user_sgprs: 0,
-        vgpr_count: 0,
-        sgpr_count: 0,
-        db_shader_control: None,
-        spi_ps_input_addr: None,
-        compute_rsrc1: None,
-        compute_rsrc2: None,
-        num_threads: [0; 3],
-        max_vertices: 0,
-        max_primitives: 0,
-        mesh_topology: 0,
-        clip_cntl: 0,
-        ps_inputs: Vec::new(),
-        vs_inputs: Vec::new(),
-        producer_outputs: Vec::new(),
-        export_patches: Vec::new(),
-        isg1,
-        osg1: Vec::new(),
-        psg1: Vec::new(),
-        psv0: None,
-        rdef: None,
-        sfi0: None,
-        inline_vb_table_abi,
-        code: Cow::Borrowed(strip_native_rdna2_prologue(code)),
-    }
+#[derive(Clone)]
+struct CompiledGraphicsMeta {
+    desc: GraphicsPsoDesc,
+    is_mesh: bool,
+    inline_vb_table: bool,
+    code_base: u64,
 }
 
 enum DeferredPso {
     Compute(GuestComputePsoRequest),
     Graphics(Box<GuestGraphicsPsoRequest>),
-    Alias(PipelineId),
+    Derived {
+        base_id: PipelineId,
+        overrides: Vec<DerivedPsoOverride>,
+    },
 }
 
 /// Live [`PipelineCreationHook`] implementation bridging `DeviceX` PSO creation into
@@ -166,7 +55,7 @@ pub struct BridgePipelineHook {
     submitter: Weak<LiveVulkanSubmitter>,
     default_wave_probe: vk_shader_compiler::ShaderManifest,
     native_probe_cache: RwLock<FxHashMap<[u8; 32], (DecodeWaveSize, bool)>>,
-    /// Serializes deferred PSO materialization and derived-PSO aliasing so no concurrent queue
+    /// Serializes deferred PSO materialization and derived-PSO patching so no concurrent queue
     /// can observe a TOCTOU gap between removing `id` from `deferred_psos` and registering it in
     /// `submitter` / `submit_gate`.
     materialize_lock: Mutex<()>,
@@ -174,6 +63,9 @@ pub struct BridgePipelineHook {
     /// actively compiling under `materialize_lock`) until registration finishes so fast-path
     /// `contains_key` checks never return early while compilation is still in flight.
     deferred_psos: RwLock<FxHashMap<PipelineId, Option<DeferredPso>>>,
+    /// Retained graphics PSO descriptors keyed by `PipelineId` so `CreateDerivedPipelineState`
+    /// (slot 55) clones and patches base state rather than silently aliasing.
+    compiled_graphics_descs: RwLock<FxHashMap<PipelineId, CompiledGraphicsMeta>>,
     compiled_psos: AtomicU64,
     enqueued_psos: AtomicU64,
 }
@@ -197,6 +89,7 @@ impl BridgePipelineHook {
             native_probe_cache: RwLock::new(FxHashMap::default()),
             materialize_lock: Mutex::new(()),
             deferred_psos: RwLock::new(FxHashMap::default()),
+            compiled_graphics_descs: RwLock::new(FxHashMap::default()),
             compiled_psos: AtomicU64::new(0),
             enqueued_psos: AtomicU64::new(0),
         }
@@ -233,18 +126,96 @@ impl BridgePipelineHook {
         match entry {
             DeferredPso::Compute(req) => self.compile_compute_pso(req),
             DeferredPso::Graphics(req) => self.compile_graphics_pso(*req),
-            DeferredPso::Alias(base_id) => {
+            DeferredPso::Derived { base_id, overrides } => {
                 self.materialize_pipeline_locked(base_id, depth + 1);
-                if let Some(submitter) = self.submitter.upgrade() {
-                    if submitter.alias_compiled_pipeline(base_id, id) {
-                        self.compiled_psos.fetch_add(1, Ordering::Relaxed);
-                    } else if self.submit_gate.alias_pending(base_id, id) {
-                        self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                self.compile_derived_from_base(base_id, id, &overrides);
             }
         }
         self.deferred_psos.write().remove(&id);
+    }
+
+    fn compile_derived_from_base(
+        &self,
+        base_id: PipelineId,
+        derived_id: PipelineId,
+        overrides: &[DerivedPsoOverride],
+    ) {
+        let base_meta = self.compiled_graphics_descs.read().get(&base_id).cloned();
+        if let Some(mut meta) = base_meta {
+            for ov in overrides {
+                meta.desc.apply_derived_override(ov);
+            }
+            if meta.desc.rendering.depth_format == vk::Format::UNDEFINED
+                && meta.desc.rendering.stencil_format == vk::Format::UNDEFINED
+            {
+                meta.desc.depth_stencil.depth_test_enable = false;
+                meta.desc.depth_stencil.depth_write_enable = false;
+                meta.desc.depth_stencil.stencil_test_enable = false;
+            }
+            meta.desc.recompute_side_effects();
+            self.compiled_graphics_descs
+                .write()
+                .insert(derived_id, meta.clone());
+            self.submit_graphics_desc(derived_id, meta);
+            return;
+        }
+        // Only alias when no graphics descriptor exists (e.g. non-graphics/uncompiled base) and
+        // no state override records were supplied.
+        if overrides.is_empty()
+            && let Some(submitter) = self.submitter.upgrade()
+        {
+            if submitter.alias_compiled_pipeline(base_id, derived_id) {
+                self.compiled_psos.fetch_add(1, Ordering::Relaxed);
+            } else if self.submit_gate.alias_pending(base_id, derived_id) {
+                self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn submit_graphics_desc(&self, id: PipelineId, meta: CompiledGraphicsMeta) {
+        let Some(submitter) = self.submitter.upgrade() else {
+            return;
+        };
+        let caps = submitter.device.caps();
+        let dynamic_vertex_stride = !meta.is_mesh
+            && !meta.desc.vertex_input.bindings.is_empty()
+            && caps.extended_dynamic_state
+            && !(meta.desc.vertex_input.use_dynamic_vertex_input && caps.vertex_input_dynamic_state);
+        match self
+            .pipeline_library
+            .get_or_enqueue_graphics(meta.desc.clone(), CompilePriority::Foreground)
+        {
+            LookupResult::Ready(pso) => {
+                submitter.register_compiled_pipeline_with_code_base(
+                    id,
+                    pso,
+                    meta.is_mesh,
+                    dynamic_vertex_stride,
+                    meta.inline_vb_table,
+                    meta.code_base,
+                );
+                self.compiled_psos.fetch_add(1, Ordering::Relaxed);
+            }
+            LookupResult::Pending(ticket) => {
+                self.submit_gate.register_pending_graphics_with_code_base(
+                    id,
+                    ticket,
+                    meta.is_mesh,
+                    dynamic_vertex_stride,
+                    meta.inline_vb_table,
+                    meta.code_base,
+                    Some(meta.desc),
+                );
+                self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
+            }
+            LookupResult::Failed(err) => {
+                tracing::warn!(
+                    pso_id = id.0,
+                    error = %err,
+                    "BridgePipelineHook graphics PSO compilation failed"
+                );
+            }
+        }
     }
 
     fn cached_native_probe(&self, bytes: &[u8]) -> (DecodeWaveSize, bool) {
@@ -282,11 +253,7 @@ impl BridgePipelineHook {
         let target_caps = *self.online_provider.target_caps();
         let wave = if let Some(hdr) = header {
             map_decode_wave(hdr.wave_size)
-        } else if !is_recognized_container(bytes)
-            && !(bytes.len() >= 20
-                && bytes.len().is_multiple_of(4)
-                && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == SPIRV_MAGIC)
-        {
+        } else if !is_recognized_container(bytes) && !is_raw_spirv(bytes) {
             map_decode_wave(self.cached_native_probe(bytes).0)
         } else {
             self.default_wave_probe.program_wave
@@ -294,17 +261,8 @@ impl BridgePipelineHook {
         let spec_key = target_caps.default_specialization_key(stage.into(), wave);
 
         // Fast-path: raw little-endian SPIR-V module supplied directly by guest/harness.
-        if bytes.len() >= 20 && bytes.len().is_multiple_of(4) {
-            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if magic == SPIRV_MAGIC {
-                let mut words = Vec::with_capacity(bytes.len() / 4);
-                let (chunks, _) = bytes.as_chunks::<4>();
-                for c in chunks {
-                    words.push(u32::from_le_bytes(*c));
-                }
-                let input = ShaderStageInput::new(words, spec_key.digest(), true);
-                return Some((input, true));
-            }
+        if let Some(input) = decode_raw_spirv_stage(bytes, spec_key.digest()) {
+            return Some((input, true));
         }
 
         let digest_hex = blake3::hash(bytes).to_hex().to_string();
@@ -369,6 +327,7 @@ impl BridgePipelineHook {
             return;
         };
 
+        let code_base = effective_code_base(req.code_base, bytes);
         let desc = ComputePsoDesc {
             shader,
             spec_params: None,
@@ -382,12 +341,18 @@ impl BridgePipelineHook {
             .get_or_enqueue_compute(desc.clone(), CompilePriority::Foreground)
         {
             LookupResult::Ready(pso) => {
-                submitter.register_compiled_pipeline(req.id, pso, false, false, false);
+                submitter.register_compiled_pipeline_with_code_base(
+                    req.id, pso, false, false, false, code_base,
+                );
                 self.compiled_psos.fetch_add(1, Ordering::Relaxed);
             }
             LookupResult::Pending(ticket) => {
-                self.submit_gate
-                    .register_pending_compute(req.id, ticket, Some(desc));
+                self.submit_gate.register_pending_compute_with_code_base(
+                    req.id,
+                    ticket,
+                    code_base,
+                    Some(desc),
+                );
                 self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
             }
             LookupResult::Failed(err) => {
@@ -409,36 +374,35 @@ impl BridgePipelineHook {
             .as_deref()
             .and_then(decode_blob_b);
 
-        // Standard D3D12 populates `req.vs`/`req.ps`; Xbox slot 57 (`DeserializeGraphicsPipelineStateX`)
-        // carries up to 3 native stage blobs (`prog_a`, `prog_b`, `prog_ms`). Normally `prog_a` is
-        // PS, `prog_b` is VS, and `prog_ms` is MS, but single-stage depth-only PSOs or reordered
-        // slots can place VS/MS in `prog_a`. Classify native blobs from ISA first, then fall back
-        // to positional assignment for containers/SPIR-V/ambiguous blobs.
-        let mut vs_blob: Option<&[u8]> = req.vs.as_deref();
-        let mut ms_blob: Option<&[u8]> = None;
-        let mut ps_blob: Option<&[u8]> = req.ps.as_deref();
+        // Standard D3D12 populates `req.vs`/`req.ps`/`req.gs`; stream PSOs may populate
+        // `req.as_shader`/`req.ms_shader`; Xbox slot 57 (`DeserializeGraphicsPipelineStateX`)
+        // carries up to 3 native stage blobs (`prog_a`, `prog_b`, `prog_ms`).
+        let mut vs_blob: Option<(&[u8], u64)> = req.vs.as_deref().map(|b| (b, req.code_base));
+        let mut ms_blob: Option<(&[u8], u64)> =
+            req.ms_shader.as_deref().map(|b| (b, req.code_base));
+        let mut ps_blob: Option<(&[u8], u64)> = req.ps.as_deref().map(|b| (b, req.code_base));
 
-        if vs_blob.is_none() || ps_blob.is_none() {
+        if (vs_blob.is_none() && ms_blob.is_none()) || ps_blob.is_none() {
             let slot_blobs = [
-                (req.prog_a.as_deref(), DecodeStage::Ps),
-                (req.prog_b.as_deref(), DecodeStage::Vs),
-                (req.prog_ms.as_deref(), DecodeStage::Ms),
+                (req.prog_a.as_deref(), req.prog_vas[0], DecodeStage::Ps),
+                (req.prog_b.as_deref(), req.prog_vas[1], DecodeStage::Vs),
+                (req.prog_ms.as_deref(), req.prog_vas[2], DecodeStage::Ms),
             ];
-            let mut deferred_positional: Vec<(&[u8], DecodeStage)> = Vec::new();
-            for (blob_opt, default_stage) in slot_blobs {
+            let mut deferred_positional: Vec<(&[u8], u64, DecodeStage)> = Vec::new();
+            for (blob_opt, va, default_stage) in slot_blobs {
                 let Some(blob) = blob_opt else { continue };
                 match detect_native_graphics_stage(blob) {
-                    Some(DecodeStage::Vs) if vs_blob.is_none() => vs_blob = Some(blob),
-                    Some(DecodeStage::Ms) if ms_blob.is_none() => ms_blob = Some(blob),
-                    Some(DecodeStage::Ps) if ps_blob.is_none() => ps_blob = Some(blob),
-                    _ => deferred_positional.push((blob, default_stage)),
+                    Some(DecodeStage::Vs) if vs_blob.is_none() => vs_blob = Some((blob, va)),
+                    Some(DecodeStage::Ms) if ms_blob.is_none() => ms_blob = Some((blob, va)),
+                    Some(DecodeStage::Ps) if ps_blob.is_none() => ps_blob = Some((blob, va)),
+                    _ => deferred_positional.push((blob, va, default_stage)),
                 }
             }
-            for (blob, default_stage) in deferred_positional {
+            for (blob, va, default_stage) in deferred_positional {
                 match default_stage {
-                    DecodeStage::Vs if vs_blob.is_none() => vs_blob = Some(blob),
-                    DecodeStage::Ms if ms_blob.is_none() => ms_blob = Some(blob),
-                    DecodeStage::Ps if ps_blob.is_none() => ps_blob = Some(blob),
+                    DecodeStage::Vs if vs_blob.is_none() => vs_blob = Some((blob, va)),
+                    DecodeStage::Ms if ms_blob.is_none() => ms_blob = Some((blob, va)),
+                    DecodeStage::Ps if ps_blob.is_none() => ps_blob = Some((blob, va)),
                     _ => {}
                 }
             }
@@ -447,49 +411,98 @@ impl BridgePipelineHook {
             ms_blob = None;
         }
 
-        let (vs_input, ms_input, pre_writes, inline_vb_table) = if let Some(vs_bytes) = vs_blob {
-            let mut inline_vb = false;
-            let synth_hdr = if !is_recognized_container(vs_bytes)
-                && let Some(ref bb) = blob_b
-                && !bb.elements.is_empty()
-            {
-                let (wave, uses_fetch) = self.cached_native_probe(vs_bytes);
-                inline_vb = !uses_fetch;
-                Some(native_vs_header_from_blob_b(vs_bytes, wave, bb, inline_vb))
+        let (vs_input, ms_input, pre_writes, inline_vb_table, primary_code_base) =
+            if let Some((vs_bytes, vs_va)) = vs_blob {
+                let mut inline_vb = false;
+                let synth_hdr = if !is_recognized_container(vs_bytes)
+                    && let Some(ref bb) = blob_b
+                    && !bb.elements.is_empty()
+                {
+                    let (wave, uses_fetch) = self.cached_native_probe(vs_bytes);
+                    inline_vb = !uses_fetch;
+                    Some(native_vs_header_from_blob_b(vs_bytes, wave, bb, inline_vb))
+                } else {
+                    None
+                };
+                let Some((inp, writes)) = self.resolve_stage_input(
+                    vs_bytes,
+                    ShaderStageKind::Vertex,
+                    synth_hdr.as_ref(),
+                    req.id.0,
+                ) else {
+                    return;
+                };
+                (
+                    Some(inp),
+                    None,
+                    writes,
+                    inline_vb,
+                    effective_code_base(vs_va, vs_bytes),
+                )
+            } else if let Some((ms_bytes, ms_va)) = ms_blob {
+                if !self.online_provider.target_caps().mesh_shader {
+                    return;
+                }
+                let Some((inp, writes)) =
+                    self.resolve_stage_input(ms_bytes, ShaderStageKind::Mesh, None, req.id.0)
+                else {
+                    return;
+                };
+                (
+                    None,
+                    Some(inp),
+                    writes,
+                    false,
+                    effective_code_base(ms_va, ms_bytes),
+                )
             } else {
-                None
-            };
-            let Some((inp, writes)) = self.resolve_stage_input(
-                vs_bytes,
-                ShaderStageKind::Vertex,
-                synth_hdr.as_ref(),
-                req.id.0,
-            ) else {
                 return;
             };
-            (Some(inp), None, writes, inline_vb)
-        } else if let Some(ms_bytes) = ms_blob {
-            if !self.online_provider.target_caps().mesh_shader {
+
+        let (ts_input, ts_writes) = if ms_input.is_some()
+            && submitter.device.caps().task_shader
+            && let Some(as_bytes) = req.as_shader.as_deref()
+        {
+            let target_caps = *self.online_provider.target_caps();
+            let spec_digest = target_caps
+                .default_specialization_key(
+                    ShaderStageKind::Mesh.into(),
+                    self.default_wave_probe.program_wave,
+                )
+                .digest();
+            if let Some(inp) = decode_raw_spirv_stage(as_bytes, spec_digest) {
+                (Some(inp), true)
+            } else {
+                tracing::debug!(
+                    pso_id = req.id.0,
+                    "non-SPIR-V amplification shader blob cannot be lowered yet; aborting PSO"
+                );
                 return;
             }
-            let Some((inp, writes)) =
-                self.resolve_stage_input(ms_bytes, ShaderStageKind::Mesh, None, req.id.0)
-            else {
-                return;
-            };
-            (None, Some(inp), writes, false)
         } else {
-            return;
+            (None, false)
         };
 
-        let (ps_input, ps_writes) = match ps_blob {
-            Some(bytes) => match self.resolve_stage_input(
+        let (gs_input, gs_writes) = if vs_input.is_some()
+            && submitter.device.caps().geometry_shader
+            && let Some(gs_bytes) = req.gs.as_deref()
+        {
+            match self.resolve_stage_input(gs_bytes, ShaderStageKind::Geometry, None, req.id.0) {
+                Some((inp, w)) => (Some(inp), w),
+                None => return,
+            }
+        } else {
+            (None, false)
+        };
+
+        let (ps_input, ps_writes, ps_code_base) = match ps_blob {
+            Some((bytes, ps_va)) => match self.resolve_stage_input(
                 bytes,
                 ShaderStageKind::Fragment,
                 None,
                 req.id.0,
             ) {
-                Some((inp, w)) => (Some(inp), w),
+                Some((inp, w)) => (Some(inp), w, effective_code_base(ps_va, bytes)),
                 None => {
                     tracing::debug!(
                         pso_id = req.id.0,
@@ -498,16 +511,23 @@ impl BridgePipelineHook {
                     return;
                 }
             },
-            None => (None, false),
+            None => (None, false, 0),
+        };
+        let code_base = if primary_code_base != 0 {
+            primary_code_base
+        } else {
+            ps_code_base
         };
 
         let is_mesh = ms_input.is_some();
         let mut desc = GraphicsPsoDesc {
             vertex_shader: vs_input,
+            task_shader: ts_input,
             mesh_shader: ms_input,
+            geometry_shader: gs_input,
             fragment_shader: ps_input,
             side_effects: PsoSideEffects {
-                writes_uav_or_bda: pre_writes || ps_writes,
+                writes_uav_or_bda: pre_writes || ts_writes || gs_writes || ps_writes,
                 ..PsoSideEffects::default()
             },
             ..GraphicsPsoDesc::default()
@@ -519,6 +539,17 @@ impl BridgePipelineHook {
                 // not fixed-function Vulkan `OpVariable Input` locations.
                 desc.vertex_input.bindings.clear();
                 desc.vertex_input.attributes.clear();
+                desc.vertex_input.binding_divisors.clear();
+            }
+        } else if let Some(ref fs) = req.fixed_state {
+            desc.apply_fixed_state(fs);
+            if !fs.has_explicit_formats
+                && desc.rendering.color_formats.is_empty()
+                && desc.rendering.depth_format == vk::Format::UNDEFINED
+                && desc.rendering.stencil_format == vk::Format::UNDEFINED
+            {
+                desc.rendering.color_formats.push(vk::Format::R8G8B8A8_UNORM);
+                desc.apply_blend_spec(&fs.blend);
             }
         } else if desc.rendering.color_formats.is_empty() {
             desc.rendering.color_formats.push(vk::Format::R8G8B8A8_UNORM);
@@ -526,8 +557,8 @@ impl BridgePipelineHook {
         if let Some(ref blob_a) = req.blob_a_state {
             desc.apply_blob_a(blob_a);
         }
-        // Normalize DSV attachment formats against live device format support so PSOs match the
-        // fallback Vulkan format selected by `OwnedGpuImage::from_d3d12_desc` (e.g. `D24S8 -> D32S8`).
+        // Normalize DSV and `A8_UNORM` attachment formats against live device format support so
+        // PSOs match the fallback Vulkan format selected by `OwnedGpuImage::from_d3d12_desc`.
         // SAFETY: `physical_device` belongs to `instance`.
         let fmt_support = unsafe {
             FormatSupport::probe(
@@ -536,6 +567,13 @@ impl BridgePipelineHook {
                 submitter.device.caps(),
             )
         };
+        if !fmt_support.a8_unorm {
+            for cf in &mut desc.rendering.color_formats {
+                if *cf == vk::Format::A8_UNORM_KHR {
+                    *cf = vk::Format::R8_UNORM;
+                }
+            }
+        }
         let remap_ds = |fmt: vk::Format| -> vk::Format {
             match fmt {
                 vk::Format::D16_UNORM_S8_UINT if !fmt_support.d16_unorm_s8_uint => {
@@ -567,45 +605,16 @@ impl BridgePipelineHook {
         }
         desc.recompute_side_effects();
 
-        let caps = submitter.device.caps();
-        let dynamic_vertex_stride = !is_mesh
-            && !desc.vertex_input.bindings.is_empty()
-            && caps.extended_dynamic_state
-            && !(desc.vertex_input.use_dynamic_vertex_input && caps.vertex_input_dynamic_state);
-
-        match self
-            .pipeline_library
-            .get_or_enqueue_graphics(desc.clone(), CompilePriority::Foreground)
-        {
-            LookupResult::Ready(pso) => {
-                submitter.register_compiled_pipeline(
-                    req.id,
-                    pso,
-                    is_mesh,
-                    dynamic_vertex_stride,
-                    inline_vb_table,
-                );
-                self.compiled_psos.fetch_add(1, Ordering::Relaxed);
-            }
-            LookupResult::Pending(ticket) => {
-                self.submit_gate.register_pending_graphics(
-                    req.id,
-                    ticket,
-                    is_mesh,
-                    dynamic_vertex_stride,
-                    inline_vb_table,
-                    Some(desc),
-                );
-                self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
-            }
-            LookupResult::Failed(err) => {
-                tracing::warn!(
-                    pso_id = req.id.0,
-                    error = %err,
-                    "BridgePipelineHook graphics PSO compilation failed"
-                );
-            }
-        }
+        let meta = CompiledGraphicsMeta {
+            desc,
+            is_mesh,
+            inline_vb_table,
+            code_base,
+        };
+        self.compiled_graphics_descs
+            .write()
+            .insert(req.id, meta.clone());
+        self.submit_graphics_desc(req.id, meta);
     }
 
 }
@@ -624,6 +633,7 @@ impl PipelineCreationHook for BridgePipelineHook {
 
     fn on_create_graphics_pso(&self, req: GuestGraphicsPsoRequest) {
         if req.vs.is_none()
+            && req.ms_shader.is_none()
             && (req.prog_a.is_some() || req.prog_b.is_some() || req.prog_ms.is_some())
         {
             // Defer Xbox slot-57 pipeline-library deserializations until first draw use so loading
@@ -636,23 +646,25 @@ impl PipelineCreationHook for BridgePipelineHook {
         self.compile_graphics_pso(req);
     }
 
-    fn on_create_derived_pso(&self, base_id: PipelineId, derived_id: PipelineId) {
+    fn on_create_derived_pso(
+        &self,
+        base_id: PipelineId,
+        derived_id: PipelineId,
+        overrides: &[DerivedPsoOverride],
+    ) {
         if self.deferred_psos.read().contains_key(&base_id) {
             let _guard = self.materialize_lock.lock();
             if self.deferred_psos.read().contains_key(&base_id) {
-                self.deferred_psos
-                    .write()
-                    .insert(derived_id, Some(DeferredPso::Alias(base_id)));
+                self.deferred_psos.write().insert(
+                    derived_id,
+                    Some(DeferredPso::Derived {
+                        base_id,
+                        overrides: overrides.to_vec(),
+                    }),
+                );
                 return;
             }
         }
-        let Some(submitter) = self.submitter.upgrade() else {
-            return;
-        };
-        if submitter.alias_compiled_pipeline(base_id, derived_id) {
-            self.compiled_psos.fetch_add(1, Ordering::Relaxed);
-        } else if self.submit_gate.alias_pending(base_id, derived_id) {
-            self.enqueued_psos.fetch_add(1, Ordering::Relaxed);
-        }
+        self.compile_derived_from_base(base_id, derived_id, overrides);
     }
 }

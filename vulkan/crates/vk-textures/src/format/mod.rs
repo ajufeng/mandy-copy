@@ -125,7 +125,7 @@ pub const DXGI_FORMAT_R16_UNORM_X8_TYPELESS: u32 = 119;
 /// Console `X16_TYPELESS_G8_UINT` stencil plane of `D16_UNORM_S8_UINT`.
 pub const DXGI_FORMAT_X16_TYPELESS_G8_UINT: u32 = 120;
 
-/// Format support flags used to choose depth/stencil fallbacks without vendor branching.
+/// Format support flags used to choose depth/stencil and maintenance5 fallbacks without vendor branching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatSupport {
     /// Device natively supports `VK_FORMAT_D16_UNORM_S8_UINT` depth/stencil attachment.
@@ -134,6 +134,9 @@ pub struct FormatSupport {
     pub d24_unorm_s8_uint: bool,
     /// Device supports `VK_FORMAT_R64_UINT` storage image atomics (Binding 29).
     pub r64_uint_atomic: bool,
+    /// Device supports native `VK_FORMAT_A8_UNORM_KHR` render targets & sampled images
+    /// (enabled via `VK_KHR_maintenance5` / Vulkan 1.4).
+    pub a8_unorm: bool,
 }
 
 impl FormatSupport {
@@ -144,6 +147,7 @@ impl FormatSupport {
             d16_unorm_s8_uint: caps.d16_unorm_s8_uint_supported,
             d24_unorm_s8_uint,
             r64_uint_atomic: caps.shader_image_atomic_int64,
+            a8_unorm: caps.a8_unorm_supported,
         }
     }
 
@@ -348,7 +352,13 @@ pub fn dxgi_to_vk(dxgi: u32, support: FormatSupport) -> Result<DxgiFormatInfo, T
         DXGI_FORMAT_R8_UINT => info(F::R8_UINT, 1, 1, A::COLOR, Uint, false, false, false),
         DXGI_FORMAT_R8_SNORM => info(F::R8_SNORM, 1, 1, A::COLOR, Float, false, false, false),
         DXGI_FORMAT_R8_SINT => info(F::R8_SINT, 1, 1, A::COLOR, Sint, false, false, false),
-        DXGI_FORMAT_A8_UNORM => info(F::R8_UNORM, 1, 1, A::COLOR, Float, false, false, false),
+        DXGI_FORMAT_A8_UNORM => {
+            if support.a8_unorm {
+                info(F::A8_UNORM_KHR, 1, 1, A::COLOR, Float, false, false, false)
+            } else {
+                info(F::R8_UNORM, 1, 1, A::COLOR, Float, false, false, true)
+            }
+        }
 
         DXGI_FORMAT_R9G9B9E5_SHAREDEXP => info(F::E5B9G9R9_UFLOAT_PACK32, 4, 1, A::COLOR, Float, false, false, false),
         DXGI_FORMAT_B5G6R5_UNORM => info(F::R5G6B5_UNORM_PACK16, 2, 1, A::COLOR, Float, false, false, false),
@@ -403,7 +413,13 @@ pub fn dxgi_to_vk(dxgi: u32, support: FormatSupport) -> Result<DxgiFormatInfo, T
 pub const fn vk_format_element(format: vk::Format) -> Option<(u32, u32)> {
     use vk::Format as F;
     Some(match format {
-        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R8_SRGB | F::S8_UINT => (1, 1),
+        F::R8_UNORM
+        | F::R8_SNORM
+        | F::R8_UINT
+        | F::R8_SINT
+        | F::R8_SRGB
+        | F::S8_UINT
+        | F::A8_UNORM_KHR => (1, 1),
         F::R16_UNORM
         | F::R16_SNORM
         | F::R16_UINT
@@ -625,6 +641,7 @@ mod tests {
                 d16_unorm_s8_uint: true,
                 d24_unorm_s8_uint: true,
                 r64_uint_atomic: true,
+                a8_unorm: true,
             },
         )
         .unwrap();
@@ -637,6 +654,7 @@ mod tests {
                 d16_unorm_s8_uint: false,
                 d24_unorm_s8_uint: true,
                 r64_uint_atomic: false,
+                a8_unorm: false,
             },
         )
         .unwrap();
@@ -649,6 +667,7 @@ mod tests {
                 d16_unorm_s8_uint: false,
                 d24_unorm_s8_uint: false,
                 r64_uint_atomic: false,
+                a8_unorm: false,
             },
         )
         .unwrap();
@@ -662,6 +681,7 @@ mod tests {
             d16_unorm_s8_uint: true,
             d24_unorm_s8_uint: true,
             r64_uint_atomic: true,
+            a8_unorm: true,
         };
         let bc1 = dxgi_to_vk(DXGI_FORMAT_BC1_UNORM, s).unwrap();
         assert_eq!((bc1.element_bytes, bc1.block_dim), (8, 4));

@@ -87,6 +87,7 @@ impl LiveVulkanSubmitter {
         let owned_textures = Arc::new(RwLock::new(FxHashMap::default()));
         let mut resources = ReplayResourceTable::new(separate_ds);
         resources.set0_descriptor_set = set0_descriptor_set;
+        resources.set_zero_page_buffer(replay_pipelines.zero_page_vertex_buffer());
         resources.set_attachment_view_provider(Arc::new(SubmitterAttachmentViewProvider::new(
             Arc::downgrade(&owned_textures),
         )));
@@ -425,10 +426,32 @@ impl LiveVulkanSubmitter {
         dynamic_vertex_stride: bool,
         inline_vb_table: bool,
     ) -> ReplayPipelineEntry {
+        self.register_compiled_pipeline_with_code_base(
+            id,
+            pso,
+            is_mesh,
+            dynamic_vertex_stride,
+            inline_vb_table,
+            0,
+        )
+    }
+
+    /// Registers a compiled pipeline with an explicit per-PSO guest `code_base` virtual address
+    /// for PC-relative `s_getpc_b64` constant loads.
+    pub fn register_compiled_pipeline_with_code_base(
+        &self,
+        id: PipelineId,
+        pso: Arc<CompiledPipeline>,
+        is_mesh: bool,
+        dynamic_vertex_stride: bool,
+        inline_vb_table: bool,
+        code_base: u64,
+    ) -> ReplayPipelineEntry {
         let mut entry =
             ReplayPipelineEntry::from_compiled(&pso, None, None, false, is_mesh, &self.layout);
         entry.dynamic_vertex_stride = dynamic_vertex_stride || pso.uses_dynamic_vertex_stride();
         entry.inline_vb_table = inline_vb_table;
+        entry.code_base = code_base;
         {
             let mut owned = self.owned_pipelines.write();
             if self.destroyed.load(Ordering::Acquire) {

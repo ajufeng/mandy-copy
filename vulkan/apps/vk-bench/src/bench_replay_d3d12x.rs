@@ -467,6 +467,7 @@ impl BenchGraphicsPso {
         ReplayPipelineEntry {
             base: self.base, masked_twin: None, rect_list_gs: None,
             sample_mask_failed: false, is_mesh: false, dynamic_vertex_stride: false, primitive_restart_enable: false, inline_vb_table: false,
+            vertex_binding_mask: 0, code_base: 0,
             layout: self.unified_layout.pipeline_layout(),
             push_constant_stages: self.unified_layout.push_constant_stages(),
             push_constant_bytes: self.unified_layout.push_constant_bytes(),

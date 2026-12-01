@@ -171,6 +171,15 @@ pub(super) fn select_surface_format(
     }) {
         return Ok((fmt, SurfaceColorSpace::SdrSrgb));
     }
+    if let Some(&fmt) = formats.iter().find(|f| {
+        f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            && matches!(
+                f.format,
+                vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+            )
+    }) {
+        return Ok((fmt, SurfaceColorSpace::SdrSrgb));
+    }
     Ok((formats[0], SurfaceColorSpace::SdrSrgb))
 }
 

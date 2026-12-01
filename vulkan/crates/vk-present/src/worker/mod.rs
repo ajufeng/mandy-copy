@@ -44,7 +44,7 @@ impl PresentWorker {
         let cmd_resources = PresentCommandPool::new(device.clone(), present_queue.family_index)?;
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let shared = Arc::new(SharedWorkerState::new());
+        let shared = Arc::new(SharedWorkerState::new(swapchain.format()));
         let worker_shared = shared.clone();
 
         let join = thread::Builder::new()
@@ -348,7 +348,11 @@ impl<C: Clock + 'static> WorkerRunner<C> {
 
         // 1. Ensure swapchain / surface is ready for current extent & color space.
         match self.swapchain.ensure_ready(self.vsync) {
-            Ok(true) => {}
+            Ok(true) => {
+                self.shared
+                    .target_format
+                    .store(self.swapchain.format().as_raw(), Ordering::Release);
+            }
             Ok(false) => {
                 // Minimized (0x0): drain compose slot cleanly and keep pacer alive.
                 self.pacer.tick_minimized(true);

@@ -200,6 +200,9 @@ pub(crate) fn encode_command(
             rgba: rgba.map(F32Bits::from_f32),
         },
         Command::SetStencilRef { reference } => CapturedCommand::SetStencilRef { reference },
+        Command::SetFrontAndBackStencilRef { front, back } => {
+            CapturedCommand::SetFrontAndBackStencilRef { front, back }
+        }
         Command::SetViewports { viewports } => CapturedCommand::SetViewports {
             viewports: arena
                 .get(viewports)

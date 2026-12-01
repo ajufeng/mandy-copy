@@ -28,7 +28,10 @@ use crate::pso::{
     CompiledPipeline, GraphicsPsoDesc, OwnedShaderModule, PipelineBuildMode, ShaderStageInput,
     SpecDataStorage, validated_required_subgroup_size,
 };
-use crate::pso_build::{destroy_partial_pipelines, validate_graphics_pso_desc};
+use crate::pso_build::{
+    build_rasterization_ci, conservative_raster_ci, destroy_partial_pipelines,
+    validate_graphics_pso_desc, validated_binding_divisors,
+};
 
 /// One of the four `VK_EXT_graphics_pipeline_library` interface subsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -359,9 +362,15 @@ pub fn build_vertex_input_library(
     let caps = device.caps();
     let mut gpl_ci = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(GplPartKind::VertexInput.to_vk_flags());
-    let vi_ci = vk::PipelineVertexInputStateCreateInfo::default()
+    let valid_divisors = validated_binding_divisors(caps, desc);
+    let mut divisor_ci = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+        .vertex_binding_divisors(&valid_divisors);
+    let mut vi_ci = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&desc.vertex_input.bindings)
         .vertex_attribute_descriptions(&desc.vertex_input.attributes);
+    if !valid_divisors.is_empty() {
+        vi_ci = vi_ci.push_next(&mut divisor_ci);
+    }
     let ia_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(desc.topology.to_vk())
         .primitive_restart_enable(desc.primitive_restart_enable);
@@ -472,25 +481,11 @@ pub fn build_pre_rasterization_library(
             .viewport_count(1)
             .scissor_count(1)
     };
-    let rast_ci = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(caps.depth_clamp && desc.rasterizer.depth_clamp_enable)
-        .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
-        .polygon_mode(if caps.fill_mode_non_solid {
-            desc.rasterizer.polygon_mode
-        } else {
-            vk::PolygonMode::FILL
-        })
-        .cull_mode(desc.rasterizer.cull_mode)
-        .front_face(desc.rasterizer.front_face)
-        .depth_bias_enable(desc.rasterizer.depth_bias_enable)
-        .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
-        .depth_bias_clamp(if caps.depth_bias_clamp {
-            desc.rasterizer.depth_bias_clamp
-        } else {
-            0.0
-        })
-        .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
-        .line_width(1.0);
+    let mut conservative_ci = conservative_raster_ci(caps, desc);
+    let mut rast_ci = build_rasterization_ci(caps, desc);
+    if let Some(ref mut cons) = conservative_ci {
+        rast_ci = rast_ci.push_next(cons);
+    }
     let dyn_states = pre_raster_dynamic_states(caps);
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
@@ -645,14 +640,16 @@ pub fn build_fragment_output_library(
         .depth_attachment_format(desc.rendering.depth_format)
         .stencil_attachment_format(desc.rendering.stencil_format);
     let sample_mask_arr = [desc.sample_mask];
-    let mut msaa_ci =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+    let mut msaa_ci = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(desc.sample_count)
+        .alpha_to_coverage_enable(desc.alpha_to_coverage_enable);
     if desc.sample_mask != u32::MAX {
         msaa_ci = msaa_ci.sample_mask(&sample_mask_arr);
     }
     let vk_blend = desc.normalized_vk_blend_attachments();
     let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
-        .logic_op_enable(false)
+        .logic_op_enable(caps.logic_op && desc.logic_op_enable)
+        .logic_op(desc.logic_op)
         .attachments(&vk_blend);
     let dyn_states = fragment_output_dynamic_states(caps);
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -766,6 +763,15 @@ pub fn link_gpl_libraries(
         && !(desc.vertex_input.use_dynamic_vertex_input
             && device.caps().vertex_input_dynamic_state);
 
+    let vertex_binding_mask = if is_mesh {
+        0
+    } else {
+        desc.vertex_input
+            .bindings
+            .iter()
+            .fold(0u32, |m, b| if b.binding < 32 { m | (1u32 << b.binding) } else { m })
+    };
+
     // SAFETY: `pipelines[0]` was created from `device` and ownership transfers to `CompiledPipeline`.
     Ok(unsafe {
         CompiledPipeline::from_raw(
@@ -779,5 +785,6 @@ pub fn link_gpl_libraries(
             desc.sample_mask_twin,
         )
     }
-    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable))
+    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable)
+    .with_vertex_binding_mask(vertex_binding_mask))
 }

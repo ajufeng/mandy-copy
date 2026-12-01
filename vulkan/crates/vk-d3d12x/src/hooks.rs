@@ -11,7 +11,7 @@ use std::sync::Arc;
 use vk_backend::QueueRole;
 use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
 use vk_memory::SubmissionSnapshot;
-use vk_pipelines::BlobAPsoState;
+use vk_pipelines::{BlobAPsoState, DerivedPsoOverride, GraphicsFixedState};
 use vk_scheduler::{SchedulerError, SubmissionReceipt};
 
 use crate::types::{D3d12HeapDesc, D3d12HeapProperties, D3d12ResourceDesc};
@@ -70,7 +70,8 @@ pub trait ResourceCreationHook: Send + Sync {
     }
 }
 
-/// Extracted guest graphics PSO shader bytecode / FSSM blobs passed to [`PipelineCreationHook`].
+/// Extracted guest graphics PSO shader bytecode / FSSM blobs and fixed-function state
+/// passed to [`PipelineCreationHook`].
 #[derive(Clone, Debug)]
 pub struct GuestGraphicsPsoRequest {
     pub id: PipelineId,
@@ -79,6 +80,10 @@ pub struct GuestGraphicsPsoRequest {
     pub ds: Option<Vec<u8>>,
     pub hs: Option<Vec<u8>>,
     pub gs: Option<Vec<u8>>,
+    /// Amplification (Task) shader bytecode from `CreatePipelineState` subobject tag 24.
+    pub as_shader: Option<Vec<u8>>,
+    /// Mesh shader bytecode from `CreatePipelineState` subobject tag 25.
+    pub ms_shader: Option<Vec<u8>>,
     pub state_blob: Option<Vec<u8>>,
     pub pipeline_blob: Option<Vec<u8>>,
     pub prog_a: Option<Vec<u8>>,
@@ -90,6 +95,12 @@ pub struct GuestGraphicsPsoRequest {
     /// Slot 2 native stage records blob.
     pub stage_ms: Option<Vec<u8>>,
     pub blob_a_state: Option<BlobAPsoState>,
+    /// Decoded fixed-function state from `CreateGraphicsPipelineState` or `CreatePipelineState` stream.
+    pub fixed_state: Option<GraphicsFixedState>,
+    /// Guest virtual address of the primary shader code blob for per-PSO `s_getpc_b64` resolution.
+    pub code_base: u64,
+    /// Slot-57 guest code VAs for `(prog_a, prog_b, prog_ms)`.
+    pub prog_vas: [u64; 3],
 }
 
 impl GuestGraphicsPsoRequest {
@@ -102,6 +113,8 @@ impl GuestGraphicsPsoRequest {
             ds: None,
             hs: None,
             gs: None,
+            as_shader: None,
+            ms_shader: None,
             state_blob: None,
             pipeline_blob: None,
             prog_a: None,
@@ -111,6 +124,9 @@ impl GuestGraphicsPsoRequest {
             prog_ms: None,
             stage_ms: None,
             blob_a_state: None,
+            fixed_state: None,
+            code_base: 0,
+            prog_vas: [0; 3],
         }
     }
 }
@@ -124,6 +140,8 @@ pub struct GuestComputePsoRequest {
     pub kind1: Option<Vec<u8>>,
     pub kind6: Option<Vec<u8>>,
     pub kind7: Option<Vec<u8>>,
+    /// Guest virtual address of the compute shader code blob for per-PSO `s_getpc_b64` resolution.
+    pub code_base: u64,
 }
 
 impl GuestComputePsoRequest {
@@ -136,6 +154,7 @@ impl GuestComputePsoRequest {
             kind1: None,
             kind6: None,
             kind7: None,
+            code_base: 0,
         }
     }
 }
@@ -149,9 +168,14 @@ pub trait PipelineCreationHook: Send + Sync {
     fn on_create_compute_pso(&self, req: GuestComputePsoRequest);
 
     /// Notifies the hook that `derived_id` was created from `base_id` via Xbox
-    /// `CreateDerivedPipelineState` (slot 55), allowing the live submitter to alias or clone the
-    /// base compiled/pending Vulkan pipeline under `derived_id`.
-    fn on_create_derived_pso(&self, _base_id: PipelineId, _derived_id: PipelineId) {}
+    /// `CreateDerivedPipelineState` (slot 55) with decoded fixed-function state `overrides`.
+    fn on_create_derived_pso(
+        &self,
+        _base_id: PipelineId,
+        _derived_id: PipelineId,
+        _overrides: &[DerivedPsoOverride],
+    ) {
+    }
 }
 
 /// Shader-visible descriptor update emitted by `CreateConstantBufferView`,
@@ -193,6 +217,7 @@ pub enum DescriptorUpdate {
         mip_lod_bias: f32,
         max_anisotropy: u32,
         comparison_func: u32,
+        border_color: [f32; 4],
         min_lod: f32,
         max_lod: f32,
         words: [u32; 4],

@@ -413,7 +413,12 @@ fn device_slots_55_69_70_71_and_allocator_slot_9() {
     impl PipelineCreationHook for DerivedTracker {
         fn on_create_graphics_pso(&self, _req: GuestGraphicsPsoRequest) {}
         fn on_create_compute_pso(&self, _req: GuestComputePsoRequest) {}
-        fn on_create_derived_pso(&self, base_id: PipelineId, derived_id: PipelineId) {
+        fn on_create_derived_pso(
+            &self,
+            base_id: PipelineId,
+            derived_id: PipelineId,
+            _overrides: &[vk_pipelines::DerivedPsoOverride],
+        ) {
             self.pairs.lock().unwrap().push((base_id, derived_id));
         }
     }

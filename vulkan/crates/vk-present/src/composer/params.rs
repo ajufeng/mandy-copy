@@ -168,6 +168,15 @@ impl ComposeParams {
             hdr_peak_nits: 1000.0,
         }
     }
+
+    /// Applies the `_SRGB` swapchain double-gamma guard ([`effective_output_transfer`]) so a
+    /// downstream hardware `vkCmdBlitImage` into an `_SRGB` swapchain image performs the single
+    /// linear-to-sRGB encode cleanly.
+    #[inline]
+    pub const fn with_target_format(mut self, target_format: vk::Format) -> Self {
+        self.output_transfer = effective_output_transfer(self.output_transfer, target_format);
+        self
+    }
 }
 
 /// 112-byte push constant block matching `compose_spv.rs`.
@@ -280,6 +289,30 @@ pub const fn is_srgb_format(format: vk::Format) -> bool {
             | vk::Format::B8G8R8A8_SRGB
             | vk::Format::A8B8G8R8_SRGB_PACK32
     )
+}
+
+/// Resolves the effective [`TransferFunction`] that [`crate::PresentComposer`] should write into
+/// its linear `RGBA16F` compose target before `vkCmdBlitImage` copies to `target_format`.
+///
+/// When a WSI swapchain (or headless target) uses an `_SRGB` format (such as `B8G8R8A8_SRGB` or
+/// `R8G8B8A8_SRGB`), hardware `vkCmdBlitImage` automatically applies the linear-to-sRGB OETF.
+/// Switching SDR software encoding to [`TransferFunction::LinearPassThrough`] prevents double-gamma
+/// distortion while leaving `_UNORM` and HDR10 ST.2084 targets unchanged.
+#[inline]
+pub const fn effective_output_transfer(
+    requested: TransferFunction,
+    target_format: vk::Format,
+) -> TransferFunction {
+    if is_srgb_format(target_format)
+        && matches!(
+            requested,
+            TransferFunction::SdrSrgb | TransferFunction::SdrGamma22
+        )
+    {
+        TransferFunction::LinearPassThrough
+    } else {
+        requested
+    }
 }
 
 /// CPU reference piecewise sRGB encode (for Layer 1 & GPU readback verification).

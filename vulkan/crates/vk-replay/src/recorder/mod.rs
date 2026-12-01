@@ -18,8 +18,8 @@ use crate::clears_queries::ClearQueryEngine;
 use crate::copies::copy_clip_enabled;
 use crate::error::ReplayError;
 use crate::gpu_alloc::{
-    DEFAULT_SCRATCH_CHUNK_BYTES, DEFAULT_TAIL_UBO_SLOTS, DeviceScratchPool, ScratchBatch,
-    ScratchSlice, TailUboRing,
+    DEFAULT_SCRATCH_CHUNK_BYTES, DEFAULT_TAIL_UBO_SLOTS, DeviceScratchPool, OwnedBdaBuffer,
+    ScratchBatch, ScratchSlice, TailUboRing,
 };
 use crate::indirect::IndirectClampEngine;
 use crate::predication::{ActivePredication, PredicateEngine};
@@ -99,6 +99,7 @@ pub struct ReplayPipelines {
     pub clears_queries: ClearQueryEngine,
     pub write_value: WriteValueEngine,
     pub breadcrumbs: BreadcrumbTracker,
+    zero_page_vb: OwnedBdaBuffer,
     pub(super) copy_clip: AtomicBool,
 }
 
@@ -120,6 +121,15 @@ impl ReplayPipelines {
         let clears_queries = ClearQueryEngine::new(Arc::clone(&device))?;
         let write_value = WriteValueEngine::new(Arc::clone(&device))?;
         let breadcrumbs = BreadcrumbTracker::new(Arc::clone(&device))?;
+        let mut zero_page_vb = OwnedBdaBuffer::new(
+            Arc::clone(&device),
+            4096,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        )?;
+        zero_page_vb.write_bytes(0, &[0u8; 4096])?;
 
         Ok(Self {
             device,
@@ -133,6 +143,7 @@ impl ReplayPipelines {
             clears_queries,
             write_value,
             breadcrumbs,
+            zero_page_vb,
             copy_clip: AtomicBool::new(copy_clip_enabled()),
         })
     }
@@ -176,6 +187,12 @@ impl ReplayPipelines {
     #[inline]
     pub fn scratch_pool(&self) -> &Arc<DeviceScratchPool> {
         &self.scratch_pool
+    }
+
+    /// Returns the 4 KiB zero-initialized `VERTEX_BUFFER` used for PSO-declared unbound VB slots.
+    #[inline]
+    pub fn zero_page_vertex_buffer(&self) -> vk::Buffer {
+        self.zero_page_vb.raw()
     }
 
     #[inline]
@@ -595,6 +612,9 @@ impl ReplayRecorder {
             RestoreOp::SetDepthBounds { min, max } => self.state.set_depth_bounds(min, max),
             RestoreOp::SetBlendFactor(rgba) => self.state.set_blend_factor(rgba),
             RestoreOp::SetStencilRef(r) => self.state.set_stencil_ref(r),
+            RestoreOp::SetFrontAndBackStencilRef { front, back } => {
+                self.state.set_front_and_back_stencil_ref(front, back);
+            }
             RestoreOp::SetPrimitiveTopology(t) => self.state.set_topology(t),
             RestoreOp::SetIndexBuffer(ib) => self.state.set_index_buffer(ib),
             RestoreOp::SetVertexBuffer { slot, view } => {

@@ -510,6 +510,7 @@ fn vvl_indirect_clamp_quadlist_rectlist_64bit_predication_and_stats_sum() {
             format: vk::Format::R32G32B32A32_SFLOAT,
             offset: 0,
         }],
+        binding_divisors: smallvec::SmallVec::new(),
         use_dynamic_vertex_input: false,
     };
     let tri_bundle = TestGraphicsBundle::build(

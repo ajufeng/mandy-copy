@@ -5,7 +5,10 @@
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 
-use crate::types::{D3d12Rect, Guid};
+use crate::ffi::{checked_ref, checked_slice};
+use crate::objects::ResourceXObject;
+use crate::state::PresentPlaneInfo;
+use crate::types::{D3d12Rect, E_INVALIDARG, Guid, HResult};
 
 /// `ID3D12StateObject` (`47016943-fca8-4594-93ea-af258b55346d`).
 pub const IID_ID3D12_STATE_OBJECT: Guid = Guid::new(
@@ -105,6 +108,57 @@ impl Default for D3d12XboxPresentPlaneParameters {
             flags: 0,
             _pad2: 0,
         }
+    }
+}
+
+impl D3d12XboxPresentPlaneParameters {
+    /// Decodes one `D3D12XBOX_PRESENT_PLANE_PARAMETERS` struct into [`PresentPlaneInfo`],
+    /// validating all guest pointers and bounding optional source/destination rectangles.
+    pub(crate) fn decode(&self) -> Result<PresentPlaneInfo, HResult> {
+        let resource = if self.resource_count > 0 {
+            // SAFETY: Validated for non-null, alignment, and bounds.
+            let Some(res_ptrs) =
+                (unsafe { checked_slice(self.pp_resources, self.resource_count as usize) })
+            else {
+                return Err(E_INVALIDARG);
+            };
+            // SAFETY: Validated for non-null and alignment.
+            unsafe { checked_ref(res_ptrs[0].cast::<ResourceXObject>()) }.map(|r| r.inner.id)
+        } else {
+            None
+        };
+        let source_rect = if !self.p_src_view_rects.is_null() {
+            // SAFETY: Validated for non-null and alignment.
+            unsafe { checked_ref(self.p_src_view_rects) }.and_then(|r| {
+                (r.left >= 0 && r.top >= 0 && r.left < r.right && r.top < r.bottom)
+                    .then_some([r.left, r.top, r.right, r.bottom])
+            })
+        } else {
+            None
+        };
+        let dest_rect = if !self.p_dest_placement_base.is_null() {
+            // SAFETY: Validated for non-null and alignment.
+            unsafe { checked_ref(self.p_dest_placement_base) }.and_then(|r| {
+                let valid = r[0] >= 0.0
+                    && r[0] < r[2]
+                    && r[2] <= 1.0
+                    && r[1] >= 0.0
+                    && r[1] < r[3]
+                    && r[3] <= 1.0;
+                let full = r[0] == 0.0 && r[1] == 0.0 && r[2] == 1.0 && r[3] == 1.0;
+                (valid && !full).then_some(*r)
+            })
+        } else {
+            None
+        };
+        Ok(PresentPlaneInfo {
+            resource,
+            source_rect,
+            dest_rect,
+            color_space: self.color_space,
+            scale_filter: self.scale_filter,
+            flags: self.flags,
+        })
     }
 }
 

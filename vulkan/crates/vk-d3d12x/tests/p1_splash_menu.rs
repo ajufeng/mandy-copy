@@ -1543,7 +1543,7 @@ fn multi_frame_splash_draw_and_present_x_loop_succeeds() {
     ) -> HResult;
     type CreateGfxPsoFn = unsafe extern "win64" fn(
         *mut DeviceXObject,
-        *const D3d12GraphicsPipelineStateDescHead,
+        *const D3d12GraphicsPipelineStateDesc,
         *const Guid,
         *mut *mut c_void,
     ) -> HResult;
@@ -1618,18 +1618,7 @@ fn multi_frame_splash_draw_and_present_x_loop_succeeds() {
             vtable_fn(alloc.as_raw(), allocator_slots::SET_ALLOCATOR_CALLBACK_X);
         assert_eq!(set_cb(alloc.as_raw(), 0x1000, 0x2000), S_OK);
 
-        let empty_bc = D3d12ShaderBytecode {
-            p_shader_bytecode: std::ptr::null(),
-            byte_length: 0,
-        };
-        let pso_desc = D3d12GraphicsPipelineStateDescHead {
-            p_root_signature: std::ptr::null_mut(),
-            vs: empty_bc,
-            ps: empty_bc,
-            ds: empty_bc,
-            hs: empty_bc,
-            gs: empty_bc,
-        };
+        let pso_desc = D3d12GraphicsPipelineStateDesc::default();
         let mut raw_pso = std::ptr::null_mut();
         assert_eq!(
             create_pso(d, &pso_desc, &IID_ID3D12_PIPELINE_STATE, &mut raw_pso),

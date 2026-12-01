@@ -159,6 +159,7 @@ impl ReplayRecorder {
                         },
                         quad_expanded.is_some(),
                         rect_expanded.is_some(),
+                        Some(ctx.zero_page_vertex_buffer()),
                     )?
                 };
 
@@ -362,6 +363,7 @@ impl ReplayRecorder {
                         },
                         quad_expanded.is_some(),
                         false,
+                        Some(ctx.zero_page_vertex_buffer()),
                     )?
                 };
 
@@ -534,6 +536,7 @@ impl ReplayRecorder {
                     None,
                     is_mesh,
                     is_mesh,
+                    Some(ctx.zero_page_vertex_buffer()),
                 )?
             };
             // SAFETY: Dynamic rendering is active and graphics/mesh PSO is bound.

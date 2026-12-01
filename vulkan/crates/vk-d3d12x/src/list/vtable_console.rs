@@ -296,6 +296,24 @@ unsafe extern "win64" fn list_barrier(
     });
 }
 
+/// Slot 147 (Newer-only): `OMSetFrontAndBackStencilRef(front_stencil_ref, back_stencil_ref)`.
+unsafe extern "win64" fn list_om_set_front_and_back_stencil_ref(
+    this: *mut ListXObject,
+    front_stencil_ref: u32,
+    back_stencil_ref: u32,
+) {
+    ffi_guard((), || {
+        // SAFETY: Validated for non-null and alignment.
+        if let Some(obj) = unsafe { checked_ref(this) } {
+            let _ = obj
+                .inner
+                .recorder
+                .lock()
+                .set_front_and_back_stencil_ref(front_stencil_ref, back_stencil_ref);
+        }
+    });
+}
+
 /// Console state/hint no-op slot (`SOSetTargets`, `EndEvent`, `PsDepthOrder`, `DriverHintX`,
 /// `RSSetShadingRate`) returning `()`.
 unsafe extern "win64" fn list_noop_void(
@@ -403,6 +421,10 @@ const fn build_list_vtable(era: ConsoleAbiEra) -> ListVtable {
         b = b
             .with_slot(list_slots::NEWER_OM_SET_SAMPLE_MASK_X, list_om_set_sample_mask_x as VtableSlot)
             .with_slot(list_slots::NEWER_BARRIER, list_barrier as VtableSlot)
+            .with_slot(
+                list_slots::NEWER_OM_SET_FRONT_AND_BACK_STENCIL_REF,
+                list_om_set_front_and_back_stencil_ref as VtableSlot,
+            )
             .with_slot(list_slots::NEWER_ALLOCATE_UPLOAD_MEMORY, list_allocate_upload_memory as VtableSlot);
     }
     b.build()

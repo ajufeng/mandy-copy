@@ -94,6 +94,11 @@ pub(crate) fn vertex_input_part_digest(desc: &GraphicsPsoDesc, retain_lto: bool)
         h.update(&a.format.as_raw().to_le_bytes());
         h.update(&a.offset.to_le_bytes());
     }
+    h.update(&(desc.vertex_input.binding_divisors.len() as u32).to_le_bytes());
+    for d in &desc.vertex_input.binding_divisors {
+        h.update(&d.binding.to_le_bytes());
+        h.update(&d.divisor.to_le_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -130,6 +135,7 @@ pub(crate) fn pre_raster_part_digest(desc: &GraphicsPsoDesc, retain_lto: bool) -
         u8::from(desc.rasterizer.depth_clamp_enable),
         u8::from(desc.rasterizer.rasterizer_discard_enable),
         u8::from(desc.rasterizer.depth_bias_enable),
+        u8::from(desc.rasterizer.conservative_raster_enable),
     ]);
     h.update(&desc.rasterizer.polygon_mode.as_raw().to_le_bytes());
     h.update(&desc.rasterizer.cull_mode.as_raw().to_le_bytes());
@@ -186,7 +192,8 @@ pub(crate) fn fragment_shader_part_digest(desc: &GraphicsPsoDesc, retain_lto: bo
 pub(crate) fn fragment_output_part_digest(desc: &GraphicsPsoDesc, retain_lto: bool) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"gpl-fo-v2\0");
-    h.update(&[u8::from(retain_lto)]);
+    h.update(&[u8::from(retain_lto), u8::from(desc.alpha_to_coverage_enable), u8::from(desc.logic_op_enable)]);
+    h.update(&desc.logic_op.as_raw().to_le_bytes());
     h.update(&desc.sample_count.as_raw().to_le_bytes());
     h.update(&desc.sample_mask.to_le_bytes());
     h.update(&desc.rendering.view_mask.to_le_bytes());

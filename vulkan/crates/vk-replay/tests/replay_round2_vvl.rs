@@ -363,6 +363,7 @@ fn vvl_dynamic_vertex_stride_switching_zero_stride_and_rectlist() {
             format: vk::Format::R32G32B32A32_SFLOAT,
             offset: 0,
         }],
+        binding_divisors: smallvec::SmallVec::new(),
         use_dynamic_vertex_input: false,
     };
     let static_pso = TestGraphicsBundle::build_with_options(

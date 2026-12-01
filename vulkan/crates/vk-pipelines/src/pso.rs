@@ -157,6 +157,9 @@ impl PrimitiveTopologyKind {
 pub struct VertexInputDesc {
     pub bindings: SmallVec<[vk::VertexInputBindingDescription; 8]>,
     pub attributes: SmallVec<[vk::VertexInputAttributeDescription; 16]>,
+    /// Per-instance vertex binding divisors (`InstanceDataStepRate != 1`), chained via
+    /// `VkPipelineVertexInputDivisorStateCreateInfoKHR` when `caps.vertex_attribute_divisor` is enabled.
+    pub binding_divisors: SmallVec<[vk::VertexInputBindingDivisorDescriptionKHR; 8]>,
     pub use_dynamic_vertex_input: bool,
 }
 
@@ -172,6 +175,9 @@ pub struct RasterizerState {
     pub depth_bias_constant_factor: f32,
     pub depth_bias_clamp: f32,
     pub depth_bias_slope_factor: f32,
+    /// Enables `VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT` when
+    /// `VK_EXT_conservative_rasterization` is enabled on the device.
+    pub conservative_raster_enable: bool,
 }
 
 impl Default for RasterizerState {
@@ -186,6 +192,7 @@ impl Default for RasterizerState {
             depth_bias_constant_factor: 0.0,
             depth_bias_clamp: 0.0,
             depth_bias_slope_factor: 0.0,
+            conservative_raster_enable: false,
         }
     }
 }
@@ -338,6 +345,12 @@ pub struct GraphicsPsoDesc {
     pub rasterizer: RasterizerState,
     pub depth_stencil: DepthStencilState,
     pub blend_attachments: SmallVec<[ColorBlendAttachment; 8]>,
+    /// `D3D12_BLEND_DESC::AlphaToCoverageEnable`.
+    pub alpha_to_coverage_enable: bool,
+    /// `D3D12_RENDER_TARGET_BLEND_DESC::LogicOpEnable` (gated on `caps.logic_op`).
+    pub logic_op_enable: bool,
+    /// `D3D12_RENDER_TARGET_BLEND_DESC::LogicOp`.
+    pub logic_op: vk::LogicOp,
     pub rendering: RenderingFormats,
     pub sample_count: vk::SampleCountFlags,
     /// Static multisample coverage mask (`D3D12_GRAPHICS_PIPELINE_STATE_DESC::SampleMask`;
@@ -363,6 +376,9 @@ impl Default for GraphicsPsoDesc {
             rasterizer: RasterizerState::default(),
             depth_stencil: DepthStencilState::default(),
             blend_attachments: SmallVec::new(),
+            alpha_to_coverage_enable: false,
+            logic_op_enable: false,
+            logic_op: vk::LogicOp::COPY,
             rendering: RenderingFormats::default(),
             sample_count: vk::SampleCountFlags::TYPE_1,
             sample_mask: u32::MAX,
@@ -515,11 +531,20 @@ impl GraphicsPsoDesc {
             h.update(&a.format.as_raw().to_le_bytes());
             h.update(&a.offset.to_le_bytes());
         }
+        h.update(&(self.vertex_input.binding_divisors.len() as u32).to_le_bytes());
+        for d in &self.vertex_input.binding_divisors {
+            h.update(&d.binding.to_le_bytes());
+            h.update(&d.divisor.to_le_bytes());
+        }
         h.update(&[
             u8::from(self.rasterizer.depth_clamp_enable),
             u8::from(self.rasterizer.rasterizer_discard_enable),
             u8::from(self.rasterizer.depth_bias_enable),
+            u8::from(self.rasterizer.conservative_raster_enable),
+            u8::from(self.alpha_to_coverage_enable),
+            u8::from(self.logic_op_enable),
         ]);
+        h.update(&self.logic_op.as_raw().to_le_bytes());
         h.update(&self.rasterizer.polygon_mode.as_raw().to_le_bytes());
         h.update(&self.rasterizer.cull_mode.as_raw().to_le_bytes());
         h.update(&self.rasterizer.front_face.as_raw().to_le_bytes());

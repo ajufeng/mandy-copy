@@ -20,6 +20,7 @@ pub mod error;
 mod present_bridge;
 pub mod probe;
 pub mod pso_bridge;
+mod pso_helpers;
 pub mod runtime_config;
 pub mod runtime_host;
 pub mod sparse_bridge;

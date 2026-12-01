@@ -40,6 +40,7 @@ struct PendingWait {
     is_mesh: bool,
     dynamic_vertex_stride: bool,
     inline_vb_table: bool,
+    code_base: u64,
 }
 
 struct PendingPsoEntry {
@@ -48,6 +49,7 @@ struct PendingPsoEntry {
     is_mesh: bool,
     dynamic_vertex_stride: bool,
     inline_vb_table: bool,
+    code_base: u64,
     promoted: bool,
     promote_spec: Option<PromoteSpec>,
 }
@@ -61,6 +63,7 @@ pub struct ResolvedPipeline {
     pub is_mesh: bool,
     pub dynamic_vertex_stride: bool,
     pub inline_vb_table: bool,
+    pub code_base: u64,
 }
 
 /// Telemetry counters exported by [`PipelineSubmitGate::stats`].
@@ -150,6 +153,17 @@ impl PipelineSubmitGate {
         ticket: CompileTicket<Arc<CompiledPipeline>>,
         desc: Option<ComputePsoDesc>,
     ) {
+        self.register_pending_compute_with_code_base(id, ticket, 0, desc);
+    }
+
+    /// Registers an in-flight asynchronous compute PSO ticket under `id` with guest `code_base`.
+    pub fn register_pending_compute_with_code_base(
+        &self,
+        id: PipelineId,
+        ticket: CompileTicket<Arc<CompiledPipeline>>,
+        code_base: u64,
+        desc: Option<ComputePsoDesc>,
+    ) {
         self.pending_psos.write().insert(
             id,
             PendingPsoEntry {
@@ -158,6 +172,7 @@ impl PipelineSubmitGate {
                 is_mesh: false,
                 dynamic_vertex_stride: false,
                 inline_vb_table: false,
+                code_base,
                 promoted: false,
                 promote_spec: desc.map(|d| PromoteSpec::Compute(Box::new(d))),
             },
@@ -175,6 +190,29 @@ impl PipelineSubmitGate {
         inline_vb_table: bool,
         desc: Option<GraphicsPsoDesc>,
     ) {
+        self.register_pending_graphics_with_code_base(
+            id,
+            ticket,
+            is_mesh,
+            dynamic_vertex_stride,
+            inline_vb_table,
+            0,
+            desc,
+        );
+    }
+
+    /// Registers an in-flight asynchronous graphics/mesh PSO ticket under `id` with guest `code_base`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_pending_graphics_with_code_base(
+        &self,
+        id: PipelineId,
+        ticket: CompileTicket<Arc<CompiledPipeline>>,
+        is_mesh: bool,
+        dynamic_vertex_stride: bool,
+        inline_vb_table: bool,
+        code_base: u64,
+        desc: Option<GraphicsPsoDesc>,
+    ) {
         self.pending_psos.write().insert(
             id,
             PendingPsoEntry {
@@ -183,6 +221,7 @@ impl PipelineSubmitGate {
                 is_mesh,
                 dynamic_vertex_stride,
                 inline_vb_table,
+                code_base,
                 promoted: false,
                 promote_spec: desc.map(|d| PromoteSpec::Graphics(Box::new(d))),
             },
@@ -209,6 +248,7 @@ impl PipelineSubmitGate {
                 is_mesh,
                 dynamic_vertex_stride,
                 inline_vb_table: false,
+                code_base: 0,
                 promoted: false,
                 promote_spec: Some(PromoteSpec::Custom(Box::new(promote_fn))),
             },
@@ -229,6 +269,7 @@ impl PipelineSubmitGate {
             is_mesh: base.is_mesh,
             dynamic_vertex_stride: base.dynamic_vertex_stride,
             inline_vb_table: base.inline_vb_table,
+            code_base: base.code_base,
             promoted: base.promoted,
             promote_spec: None,
         };
@@ -388,6 +429,7 @@ impl PipelineSubmitGate {
                         is_mesh: entry.is_mesh,
                         dynamic_vertex_stride: entry.dynamic_vertex_stride,
                         inline_vb_table: entry.inline_vb_table,
+                        code_base: entry.code_base,
                     });
                 }
             }
@@ -405,6 +447,7 @@ impl PipelineSubmitGate {
             is_mesh,
             dynamic_vertex_stride,
             inline_vb_table,
+            code_base,
         } in to_wait
         {
             self.pso_waits.fetch_add(1, Ordering::Relaxed);
@@ -428,6 +471,7 @@ impl PipelineSubmitGate {
                 is_mesh,
                 dynamic_vertex_stride,
                 inline_vb_table,
+                code_base,
             });
         }
 
@@ -469,6 +513,7 @@ impl PipelineSubmitGate {
             entry.dynamic_vertex_stride =
                 item.dynamic_vertex_stride || item.compiled.uses_dynamic_vertex_stride();
             entry.inline_vb_table = item.inline_vb_table;
+            entry.code_base = item.code_base;
             resources.insert_pipeline(item.id, entry);
         }
     }

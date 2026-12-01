@@ -172,6 +172,24 @@ impl PhysicalDeviceVulkan14Features<'_> {
         self.host_image_copy = if value { vk::TRUE } else { vk::FALSE };
         self
     }
+
+    #[inline]
+    pub fn maintenance5(mut self, value: bool) -> Self {
+        self.maintenance5 = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+
+    #[inline]
+    pub fn vertex_attribute_instance_rate_divisor(mut self, value: bool) -> Self {
+        self.vertex_attribute_instance_rate_divisor = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
+
+    #[inline]
+    pub fn vertex_attribute_instance_rate_zero_divisor(mut self, value: bool) -> Self {
+        self.vertex_attribute_instance_rate_zero_divisor = if value { vk::TRUE } else { vk::FALSE };
+        self
+    }
 }
 
 // SAFETY: `#[repr(C)]` struct begins with `(s_type, p_next)` matching Khronos `vulkan_core.h`.

@@ -279,6 +279,8 @@ pub fn run_maintenance7_dsv_shadow_and_device_lost() {
         on_present(vk_d3d12x::PresentEvent {
             plane_count: 1,
             primary_resource: Some(rtv_id),
+            primary_plane: None,
+            overlay_plane: None,
             frame_token: token,
             sync: PresentSync::Immediate,
         });

@@ -322,6 +322,16 @@ impl CommandRecorder {
         self.push_command(Command::SetStencilRef { reference })
     }
 
+    /// Sets independent front- and back-face stencil reference values
+    /// (`OMSetFrontAndBackStencilRef`).
+    pub fn set_front_and_back_stencil_ref(
+        &mut self,
+        front: u32,
+        back: u32,
+    ) -> Result<(), IrError> {
+        self.push_command(Command::SetFrontAndBackStencilRef { front, back })
+    }
+
     pub fn set_viewports(&mut self, viewports: &[Viewport]) -> Result<(), IrError> {
         self.reject_in_bundle()?;
         let handle = self.active_mut()?.arena.push_slice(viewports);

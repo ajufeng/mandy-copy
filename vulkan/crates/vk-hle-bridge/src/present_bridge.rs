@@ -2,22 +2,98 @@
 //! 3-slot `ComposeRing`, and `PresentWorker` with timeline-synchronized per-slot command buffers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use ash::vk;
 use parking_lot::Mutex;
 use vk_backend::VulkanDevice;
-use vk_d3d12x::PresentEvent;
+use vk_d3d12x::{PresentEvent, PresentPlaneInfo};
 use vk_present::{
     COMPOSE_SLOT_COUNT, ComposeParams, ComposeRing, PlaneDesc, PresentComposer, PresentHandle,
-    PresentSync, ScalingMode, SurfaceHost, TransferFunction,
+    PresentSync, ScalingMode, SurfaceHost, TexelRect, TransferFunction, effective_output_transfer,
 };
 use vk_scheduler::SubmitGate;
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::error::BridgeError;
-use crate::submitter::LiveVulkanSubmitter;
+use crate::submitter::{LiveVulkanSubmitter, PresentSourceInfo};
+
+const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: i32 = 10;
+const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: i32 = 12;
+const XBOX_SCALE_FILTER_POINT: i32 = 1;
+const XBOX_PLANE_FLAG_OVERLAY: u32 = 1 << 0;
+const XBOX_PLANE_FLAG_STRAIGHT_ALPHA: u32 = 1 << 1;
+
+fn compose_plane1_by_default() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEONIDA_PRESENT_PLANE1")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+fn default_sdr_input_transfer() -> TransferFunction {
+    static TF: OnceLock<TransferFunction> = OnceLock::new();
+    *TF.get_or_init(|| match std::env::var("LEONIDA_SDR_EOTF") {
+        Ok(v) if v.eq_ignore_ascii_case("gamma22") || v.trim() == "2.2" => {
+            TransferFunction::SdrGamma22
+        }
+        _ => TransferFunction::SdrSrgb,
+    })
+}
+
+fn build_plane_desc(src: PresentSourceInfo, info: PresentPlaneInfo) -> PlaneDesc {
+    let source_rect = info.source_rect.and_then(|[l, t, r, b]| {
+        if l >= 0
+            && t >= 0
+            && l < r
+            && t < b
+            && (r as u32) <= src.extent.width
+            && (b as u32) <= src.extent.height
+        {
+            Some(TexelRect {
+                left: l as u32,
+                top: t as u32,
+                right: r as u32,
+                bottom: b as u32,
+            })
+        } else {
+            None
+        }
+    });
+    let scaling = match info.dest_rect {
+        Some(r)
+            if r[0] >= 0.0
+                && r[0] < r[2]
+                && r[2] <= 1.0
+                && r[1] >= 0.0
+                && r[1] < r[3]
+                && r[3] <= 1.0 =>
+        {
+            ScalingMode::NormalizedRect(r)
+        }
+        _ => ScalingMode::Stretch,
+    };
+    let input_transfer = match info.color_space {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => TransferFunction::Hdr10St2084,
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => TransferFunction::LinearPassThrough,
+        _ => default_sdr_input_transfer(),
+    };
+    PlaneDesc {
+        image: src.image,
+        view: src.view,
+        format: src.format,
+        extent: src.extent,
+        layout: src.layout,
+        source_rect,
+        scaling,
+        point_filter: info.scale_filter == XBOX_SCALE_FILTER_POINT,
+        input_transfer,
+        straight_alpha: (info.flags & XBOX_PLANE_FLAG_STRAIGHT_ALPHA) != 0,
+    }
+}
 
 fn map_vk_err(op: &str, r: vk::Result) -> BridgeError {
     if r == vk::Result::ERROR_DEVICE_LOST {
@@ -98,7 +174,11 @@ pub(crate) struct PresentBridge {
 
 impl PresentBridge {
     pub(crate) fn compose_and_present(&self, event: PresentEvent) -> Result<bool, BridgeError> {
-        let Some(res_id) = event.primary_resource else {
+        let p0_info = event.primary_plane.unwrap_or(PresentPlaneInfo {
+            resource: event.primary_resource,
+            ..Default::default()
+        });
+        let Some(res_id) = p0_info.resource.or(event.primary_resource) else {
             return Ok(false);
         };
         let Some(submitter) = self.submitter.upgrade() else {
@@ -120,33 +200,52 @@ impl PresentBridge {
             tracing::debug!(res_id = res_id.0, "PresentBridge primary resource not registered");
             return Ok(false);
         };
+        let overlay_src = event.overlay_plane.and_then(|p1_info| {
+            let compose_p1 =
+                compose_plane1_by_default() || (p1_info.flags & XBOX_PLANE_FLAG_OVERLAY) != 0;
+            if !compose_p1 {
+                return None;
+            }
+            let p1_id = p1_info.resource?;
+            let src1 = submitter.lookup_present_source(p1_id)?;
+            Some((p1_id, p1_info, src1))
+        });
         tracing::debug!(
             res_id = res_id.0,
             extent = ?src.extent,
             format = ?src.format,
             layout = ?src.layout,
+            overlay = overlay_src.map(|(id, _, _)| id.0),
             target_extent = ?target_extent,
-            "PresentBridge composing primary surface"
+            "PresentBridge composing surface"
         );
         let Some(slot) = self.compose_ring.try_acquire_compose_slot(target_extent)? else {
             return Ok(false);
         };
 
         let output_cs = self.surface_host.color_space();
-        let output_transfer = TransferFunction::from_surface_color_space(output_cs);
-        let plane0 = PlaneDesc {
-            image: src.image,
-            view: src.view,
-            format: src.format,
-            extent: src.extent,
-            layout: src.layout,
-            source_rect: None,
-            scaling: ScalingMode::Stretch,
-            point_filter: true,
-            input_transfer: TransferFunction::SdrSrgb,
-            straight_alpha: false,
+        let target_format = self.present_handle.target_format();
+        let output_transfer = effective_output_transfer(
+            TransferFunction::from_surface_color_space(output_cs),
+            target_format,
+        );
+        let plane0 = build_plane_desc(src, p0_info);
+        let params = match overlay_src {
+            Some((_, p1_info, src1)) => {
+                let plane1 = build_plane_desc(src1, p1_info);
+                ComposeParams::two_plane(plane0, plane1, output_transfer)
+            }
+            None => ComposeParams::single_plane(plane0, output_transfer),
         };
-        let params = ComposeParams::single_plane(plane0, output_transfer);
+        let needs_mem_barrier = matches!(
+            src.layout,
+            vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        ) || overlay_src.is_some_and(|(_, _, src1)| {
+            matches!(
+                src1.layout,
+                vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            )
+        });
 
         let record_and_submit: Result<(), BridgeError> = (|| {
             let mut pool = self.compose_pool.lock();
@@ -187,10 +286,7 @@ impl PresentBridge {
             // `PresentComposer::record_compose` skips the layout-transition barrier; emit an
             // explicit Sync2 memory barrier so preceding UAV/transfer writes are visible to the
             // compose compute shader with 0 SyncVal RAW hazards.
-            if matches!(
-                src.layout,
-                vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            ) {
+            if needs_mem_barrier {
                 let mem_barrier = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -269,6 +365,15 @@ impl PresentBridge {
             _ => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         };
         submitter.update_image_layout(res_id, post_layout);
+        if let Some((p1_id, _, src1)) = overlay_src
+            && p1_id != res_id
+        {
+            let post_layout1 = match src1.layout {
+                vk::ImageLayout::GENERAL => vk::ImageLayout::GENERAL,
+                _ => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            };
+            submitter.update_image_layout(p1_id, post_layout1);
+        }
 
         let tear = event.sync == PresentSync::Immediate;
         let hdr10 = output_cs.is_hdr10();

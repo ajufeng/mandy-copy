@@ -59,6 +59,7 @@ pub struct TrackedState {
     depth_bounds: Option<(f32, f32)>,
     blend_factor: Option<[f32; 4]>,
     stencil_ref: Option<u32>,
+    back_stencil_ref: Option<u32>,
     primitive_topology: Option<PrimitiveTopology>,
     index_buffer: Option<IndexBufferView>,
     vertex_buffers: [Option<VertexBufferView>; MAX_VERTEX_BUFFERS],
@@ -125,6 +126,7 @@ impl TrackedState {
             depth_bounds: None,
             blend_factor: None,
             stencil_ref: None,
+            back_stencil_ref: None,
             primitive_topology: None,
             index_buffer: None,
             vertex_buffers: [None; MAX_VERTEX_BUFFERS],
@@ -160,6 +162,7 @@ impl TrackedState {
         self.depth_bounds = None;
         self.blend_factor = None;
         self.stencil_ref = None;
+        self.back_stencil_ref = None;
         self.primitive_topology = None;
         self.index_buffer = None;
         self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
@@ -259,6 +262,11 @@ impl TrackedState {
             }
             Command::SetStencilRef { reference } => {
                 self.stencil_ref = Some(reference);
+                self.back_stencil_ref = Some(reference);
+            }
+            Command::SetFrontAndBackStencilRef { front, back } => {
+                self.stencil_ref = Some(front);
+                self.back_stencil_ref = Some(back);
             }
             Command::SetPrimitiveTopology { topology } => {
                 self.primitive_topology = Some(topology);
@@ -410,6 +418,7 @@ impl TrackedState {
             depth_bounds: self.depth_bounds,
             blend_factor: self.blend_factor,
             stencil_ref: self.stencil_ref,
+            back_stencil_ref: self.back_stencil_ref,
             primitive_topology: self.primitive_topology,
             index_buffer: self.index_buffer,
             vertex_buffers,
@@ -472,6 +481,10 @@ pub enum RestoreOp<'a> {
     },
     SetBlendFactor([f32; 4]),
     SetStencilRef(u32),
+    SetFrontAndBackStencilRef {
+        front: u32,
+        back: u32,
+    },
     SetPrimitiveTopology(PrimitiveTopology),
     SetIndexBuffer(IndexBufferView),
     SetVertexBuffer {
@@ -497,6 +510,7 @@ pub struct StateSnapshot {
     pub depth_bounds: Option<(f32, f32)>,
     pub blend_factor: Option<[f32; 4]>,
     pub stencil_ref: Option<u32>,
+    pub back_stencil_ref: Option<u32>,
     pub primitive_topology: Option<PrimitiveTopology>,
     pub index_buffer: Option<IndexBufferView>,
     pub vertex_buffers: SliceRef<BoundVertexBuffer>,
@@ -627,8 +641,13 @@ impl StateSnapshot {
         if let Some(rgba) = self.blend_factor {
             emit(RestoreOp::SetBlendFactor(rgba));
         }
-        if let Some(reference) = self.stencil_ref {
-            emit(RestoreOp::SetStencilRef(reference));
+        if let Some(front) = self.stencil_ref {
+            let back = self.back_stencil_ref.unwrap_or(front);
+            if front == back {
+                emit(RestoreOp::SetStencilRef(front));
+            } else {
+                emit(RestoreOp::SetFrontAndBackStencilRef { front, back });
+            }
         }
         if let Some(topology) = self.primitive_topology {
             emit(RestoreOp::SetPrimitiveTopology(topology));
@@ -676,110 +695,5 @@ fn emit_root_runs<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn graphics_vs_compute_pso_sample_mask_lifecycle() {
-        let mut arena = CommandArena::new();
-        let mut state = TrackedState::new();
-
-        // Starts at full quad mask 0x0F.
-        assert_eq!(state.sample_mask(), 0x0F);
-        assert!(!state.sample_mask_after_graphics_pso());
-
-        // Graphics PSO -> SetSampleMask(0x5) activates masked state.
-        state.apply(
-            &Command::SetGraphicsPipeline { pso: PipelineId(1) },
-            &arena,
-        );
-        assert_eq!(state.sample_mask(), 0x0F);
-
-        state.apply(&Command::SetSampleMask { quad_mask: 0x5 }, &arena);
-        assert_eq!(state.sample_mask(), 0x5);
-        assert!(state.sample_mask_after_graphics_pso());
-
-        // Compute PSO MUST preserve active sample mask.
-        state.apply(
-            &Command::SetComputePipeline {
-                pso: PipelineId(100),
-            },
-            &arena,
-        );
-        assert_eq!(state.sample_mask(), 0x5);
-        assert!(state.sample_mask_after_graphics_pso());
-
-        let snap_after_cs = state.snapshot(&mut arena);
-        let mut ops = Vec::new();
-        snap_after_cs.emit_restore_ops(&arena, |op| ops.push(op));
-        let gfx_pos = ops
-            .iter()
-            .position(|op| matches!(op, RestoreOp::SetGraphicsPipeline(PipelineId(1))))
-            .expect("graphics PSO restored");
-        let mask_pos = ops
-            .iter()
-            .position(|op| matches!(op, RestoreOp::SetSampleMask(0x5)))
-            .expect("sample mask restored");
-        assert!(
-            gfx_pos < mask_pos,
-            "SetGraphicsPipeline must be emitted strictly before SetSampleMask"
-        );
-
-        // Next Graphics PSO MUST reset sample mask back to 0x0F.
-        state.apply(
-            &Command::SetGraphicsPipeline { pso: PipelineId(2) },
-            &arena,
-        );
-        assert_eq!(state.sample_mask(), 0x0F);
-        assert!(!state.sample_mask_after_graphics_pso());
-
-        let snap_after_gfx2 = state.snapshot(&mut arena);
-        let mut ops2 = Vec::new();
-        snap_after_gfx2.emit_restore_ops(&arena, |op| ops2.push(op));
-        assert!(
-            ops2.iter()
-                .any(|op| matches!(op, RestoreOp::SetGraphicsPipeline(PipelineId(2))))
-        );
-        assert!(
-            !ops2
-                .iter()
-                .any(|op| matches!(op, RestoreOp::SetSampleMask(_))),
-            "reset graphics PSO should not emit stale SetSampleMask override"
-        );
-    }
-
-    #[test]
-    fn reset_zeroes_stale_root_dwords_in_snapshot_gaps() {
-        let mut arena = CommandArena::new();
-        let mut state = TrackedState::new();
-
-        let vals = arena.push_slice(&[0xDEAD_BEEF, 0xCAFE_BABE]);
-        state.apply(
-            &Command::SetRootData {
-                bind_point: PipelineBindPoint::Graphics,
-                offset_dwords: 0,
-                values: vals,
-            },
-            &arena,
-        );
-
-        state.reset();
-        let vals2 = arena.push_slice(&[0x1234_5678]);
-        state.apply(
-            &Command::SetRootData {
-                bind_point: PipelineBindPoint::Graphics,
-                offset_dwords: 3,
-                values: vals2,
-            },
-            &arena,
-        );
-
-        let snap = state.snapshot(&mut arena);
-        assert_eq!(
-            arena.get(snap.graphics_root_dwords),
-            &[0, 0, 0, 0x1234_5678]
-        );
-        assert_eq!(snap.graphics_root_dword(&arena, 0), None);
-        assert_eq!(snap.graphics_root_dword(&arena, 3), Some(0x1234_5678));
-    }
-}
+#[path = "state_tests.rs"]
+mod tests;

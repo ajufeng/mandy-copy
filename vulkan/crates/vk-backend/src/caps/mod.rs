@@ -283,6 +283,35 @@ pub struct DeviceCapabilities {
     /// `VkPhysicalDeviceMaintenance7PropertiesKHR::separateDepthStencilAttachmentAccess`
     /// (plan §3.4 / §3.5 read-only DSV + concurrent bindless SRV safety).
     pub separate_depth_stencil_attachment_access: bool,
+    /// `VK_EXT_custom_border_color::customBorderColors`.
+    pub custom_border_color: bool,
+    /// `VK_EXT_custom_border_color::customBorderColorWithoutFormat`.
+    pub custom_border_color_without_format: bool,
+    /// `VkPhysicalDeviceCustomBorderColorPropertiesEXT::maxCustomBorderColorSamplers`.
+    pub max_custom_border_color_samplers: u32,
+    /// `VK_KHR_vertex_attribute_divisor` / `VK_EXT_vertex_attribute_divisor` (or 1.4 core)
+    /// `vertexAttributeInstanceRateDivisor`.
+    pub vertex_attribute_divisor: bool,
+    /// `vertexAttributeInstanceRateZeroDivisor` (allows `divisor == 0`).
+    pub vertex_attribute_zero_divisor: bool,
+    /// `true` when `VK_KHR_vertex_attribute_divisor` was selected (vs EXT fallback or 1.4 core).
+    pub vertex_attribute_divisor_khr: bool,
+    /// `true` when `vertex_attribute_divisor` comes from Vulkan 1.4 core rather than extension.
+    pub vertex_attribute_divisor_via_vulkan14: bool,
+    /// Maximum supported vertex attribute instance-rate divisor (`>= 1`).
+    pub max_vertex_attrib_divisor: u32,
+    /// `VK_EXT_fragment_shader_interlock::fragmentShaderPixelInterlock`.
+    pub fragment_shader_pixel_interlock: bool,
+    /// `VK_EXT_conservative_rasterization` supported.
+    pub conservative_rasterization: bool,
+    /// `VK_EXT_image_sliced_view_of_3d::imageSlicedViewOf3D` (strictly gated on `robustImageAccess`).
+    pub image_sliced_view_of_3d: bool,
+    /// `VK_KHR_maintenance5::maintenance5` (or Vulkan 1.4 core `maintenance5`).
+    pub maintenance5: bool,
+    /// `true` when `maintenance5` comes from Vulkan 1.4 core rather than `VK_KHR_maintenance5`.
+    pub maintenance5_via_vulkan14: bool,
+    /// Native `VK_FORMAT_A8_UNORM_KHR` render-target + sampled-image support (requires `maintenance5`).
+    pub a8_unorm_supported: bool,
     /// `VK_KHR_swapchain` available / enabled.
     pub swapchain: bool,
 
@@ -546,6 +575,15 @@ impl DeviceCapabilities {
             self.sampler_mirror_clamp_to_edge,
             self.sampler_filter_minmax,
             self.robust_image_access,
+            self.custom_border_color,
+            self.custom_border_color_without_format,
+            self.vertex_attribute_divisor,
+            self.vertex_attribute_zero_divisor,
+            self.fragment_shader_pixel_interlock,
+            self.conservative_rasterization,
+            self.image_sliced_view_of_3d,
+            self.maintenance5,
+            self.a8_unorm_supported,
         ];
         debug_assert!(flags.len() <= 128);
         let mut mask = 0u128;

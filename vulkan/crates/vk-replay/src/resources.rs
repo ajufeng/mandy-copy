@@ -401,6 +401,8 @@ pub struct ReplayResourceTable {
     pub heap_base: u64,
     /// `code_base` GPU BDA pushed at push-constant offset 136 (or Tail UBO offset 8).
     pub code_base: u64,
+    /// Optional 4 KiB zero-initialized `VERTEX_BUFFER` bound to declared-but-unbound VB slots.
+    zero_page_buffer: Option<vk::Buffer>,
     /// Per-subresource layout tracker.
     pub layouts: ImageLayoutTracker,
 }
@@ -419,6 +421,18 @@ impl ReplayResourceTable {
         self.heap_base = binding.device_address;
         self.sparse_arena = Some(binding);
         self.sparse_arena_chunks.clear();
+    }
+
+    /// Registers a zero-initialized `VERTEX_BUFFER` used for PSO-declared unbound VB slots.
+    #[inline]
+    pub fn set_zero_page_buffer(&mut self, buffer: vk::Buffer) {
+        self.zero_page_buffer = (buffer != vk::Buffer::null()).then_some(buffer);
+    }
+
+    /// Returns the registered zero-page `VERTEX_BUFFER`, if any.
+    #[inline]
+    pub fn zero_page_buffer(&self) -> Option<vk::Buffer> {
+        self.zero_page_buffer
     }
 
     /// Registers a multi-chunk sparse BDA arena with contiguous `heap_base`.

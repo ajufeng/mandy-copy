@@ -1,7 +1,7 @@
 //! Cloneable [`PresentHandle`], worker configuration/statistics, and per-slot command pool.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use ash::vk;
@@ -76,14 +76,16 @@ pub(super) enum WorkerMsg {
 pub(super) struct SharedWorkerState {
     pub(super) device_lost: AtomicBool,
     pub(super) shutdown: AtomicBool,
+    pub(super) target_format: AtomicI32,
     loss_reason: Mutex<Option<String>>,
 }
 
 impl SharedWorkerState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(initial_format: vk::Format) -> Self {
         Self {
             device_lost: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            target_format: AtomicI32::new(initial_format.as_raw()),
             loss_reason: Mutex::new(None),
         }
     }
@@ -207,6 +209,13 @@ impl PresentHandle {
     #[inline]
     pub fn is_device_lost(&self) -> bool {
         self.shared.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Returns the active swapchain or headless offscreen target [`vk::Format`] negotiated by the
+    /// presentation worker (used to avoid double-gamma when WSI selects an `_SRGB` format).
+    #[inline]
+    pub fn target_format(&self) -> vk::Format {
+        vk::Format::from_raw(self.shared.target_format.load(Ordering::Acquire))
     }
 }
 

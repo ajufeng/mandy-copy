@@ -7,6 +7,8 @@ pub(crate) mod descriptor_heap;
 pub(crate) mod descriptors;
 pub(crate) mod features;
 pub(crate) mod pipelines;
+pub mod pso_state;
+pub mod pso_types;
 pub(crate) mod resource_layout;
 pub(crate) mod resources;
 

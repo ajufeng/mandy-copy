@@ -506,6 +506,7 @@ fn write_sampler_desc(state: &DeviceState, dest_va: u64, sampler_desc: &D3d12Sam
             mip_lod_bias: sampler_desc.mip_lod_bias,
             max_anisotropy: sampler_desc.max_anisotropy,
             comparison_func: sampler_desc.comparison_func,
+            border_color: sampler_desc.border_color,
             min_lod: sampler_desc.min_lod,
             max_lod: sampler_desc.max_lod,
             words,

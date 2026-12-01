@@ -44,6 +44,7 @@ fn vvl_viewport_y_flip_renders_d3d_yup_triangle_right_side_up_and_zero_viewport_
             offset: 0,
         }]
         .into(),
+        binding_divisors: Default::default(),
         use_dynamic_vertex_input: false,
     };
     let bundle = TestGraphicsBundle::build(

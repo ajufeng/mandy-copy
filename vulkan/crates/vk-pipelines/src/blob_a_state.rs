@@ -368,6 +368,7 @@ pub fn dxgi_format_to_vk(dxgi: u32) -> vk::Format {
         62 => vk::Format::R8_UINT,
         63 => vk::Format::R8_SNORM,
         64 => vk::Format::R8_SINT,
+        65 => vk::Format::A8_UNORM_KHR,
         85 => vk::Format::R5G6B5_UNORM_PACK16,
         86 => vk::Format::A1R5G5B5_UNORM_PACK16,
         87 | 88 => vk::Format::B8G8R8A8_UNORM,
@@ -461,15 +462,24 @@ pub fn decode_blob_b_to_vk(
         slot_offsets[slot] = offset.saturating_add(byte_size);
         if !seen_slots[slot] {
             seen_slots[slot] = true;
+            let is_instance = el.classification == 1;
             vertex_input.bindings.push(vk::VertexInputBindingDescription {
                 binding: el.input_slot,
                 stride: 0, // Runtime stride supplied via `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`
-                input_rate: if el.classification == 1 {
+                input_rate: if is_instance {
                     vk::VertexInputRate::INSTANCE
                 } else {
                     vk::VertexInputRate::VERTEX
                 },
             });
+            if is_instance && el.step_rate != 1 {
+                vertex_input.binding_divisors.push(
+                    vk::VertexInputBindingDivisorDescriptionKHR {
+                        binding: el.input_slot,
+                        divisor: el.step_rate,
+                    },
+                );
+            }
         }
         vertex_input.attributes.push(vk::VertexInputAttributeDescription {
             location: idx as u32,

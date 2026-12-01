@@ -107,6 +107,7 @@ pub(crate) fn remap_bundle_command(
         | Command::SetSampleMask { .. }
         | Command::SetBlendFactor { .. }
         | Command::SetStencilRef { .. }
+        | Command::SetFrontAndBackStencilRef { .. }
         | Command::SetPrimitiveTopology { .. }
         | Command::SetIndexBuffer { .. } => cmd,
 

@@ -115,7 +115,8 @@ pub struct AttachmentViewKey {
     pub format: vk::Format,
 }
 
-/// Resolved pipeline entry supporting `OMSetSampleMaskX` masked twin switching and `RECTLIST` GS.
+/// Resolved pipeline entry supporting `OMSetSampleMaskX` masked twin switching, `RECTLIST` GS,
+/// unbound vertex-binding zero-page fallback, and per-pipeline `code_base`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayPipelineEntry {
     pub base: vk::Pipeline,
@@ -126,6 +127,10 @@ pub struct ReplayPipelineEntry {
     pub dynamic_vertex_stride: bool,
     pub primitive_restart_enable: bool,
     pub inline_vb_table: bool,
+    /// Bitmask of vertex input binding slots (`0..32`) declared by this graphics PSO.
+    pub vertex_binding_mask: u32,
+    /// Per-PSO guest shader code virtual address for `s_getpc_b64` PC-relative loads (`0` = fallback to global).
+    pub code_base: u64,
     pub layout: vk::PipelineLayout,
     pub push_constant_stages: vk::ShaderStageFlags,
     pub push_constant_bytes: u32,
@@ -151,6 +156,8 @@ impl ReplayPipelineEntry {
             dynamic_vertex_stride: base.uses_dynamic_vertex_stride(),
             primitive_restart_enable: base.primitive_restart_enable(),
             inline_vb_table: false,
+            vertex_binding_mask: base.vertex_binding_mask(),
+            code_base: 0,
             layout: layout.pipeline_layout(),
             push_constant_stages: layout.push_constant_stages(),
             push_constant_bytes: layout.push_constant_bytes(),

@@ -214,6 +214,9 @@ pub(crate) fn decode_command(
         }
         CapturedCommand::SetBlendFactor { rgba } => rec.set_blend_factor(rgba.map(F32Bits::to_f32))?,
         CapturedCommand::SetStencilRef { reference } => rec.set_stencil_ref(*reference)?,
+        CapturedCommand::SetFrontAndBackStencilRef { front, back } => {
+            rec.set_front_and_back_stencil_ref(*front, *back)?;
+        }
         CapturedCommand::SetViewports { viewports } => {
             let vps: Vec<Viewport> = viewports
                 .iter()

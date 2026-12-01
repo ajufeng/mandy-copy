@@ -149,6 +149,81 @@ pub fn validate_graphics_pso_desc(
     Ok(())
 }
 
+pub(crate) fn validated_binding_divisors(
+    caps: &DeviceCapabilities,
+    desc: &GraphicsPsoDesc,
+) -> SmallVec<[vk::VertexInputBindingDivisorDescriptionKHR; 8]> {
+    let mut out = SmallVec::new();
+    if !caps.vertex_attribute_divisor || desc.vertex_input.binding_divisors.is_empty() {
+        return out;
+    }
+    for &d in &desc.vertex_input.binding_divisors {
+        // VUID-VkPipelineVertexInputDivisorStateCreateInfoKHR-pVertexBindingDivisors-01872:
+        // binding MUST exist in `bindings` with `input_rate == INSTANCE`.
+        let is_instance_binding = desc
+            .vertex_input
+            .bindings
+            .iter()
+            .any(|b| b.binding == d.binding && b.input_rate == vk::VertexInputRate::INSTANCE);
+        if !is_instance_binding {
+            continue;
+        }
+        if d.divisor == 0 && !caps.vertex_attribute_zero_divisor {
+            continue;
+        }
+        let clamped = if d.divisor == 0 {
+            0
+        } else {
+            d.divisor.min(caps.max_vertex_attrib_divisor.max(1))
+        };
+        if out.iter().all(|existing: &vk::VertexInputBindingDivisorDescriptionKHR| {
+            existing.binding != d.binding
+        }) {
+            out.push(vk::VertexInputBindingDivisorDescriptionKHR {
+                binding: d.binding,
+                divisor: clamped,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn build_rasterization_ci(
+    caps: &DeviceCapabilities,
+    desc: &GraphicsPsoDesc,
+) -> vk::PipelineRasterizationStateCreateInfo<'static> {
+    vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(caps.depth_clamp && desc.rasterizer.depth_clamp_enable)
+        .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
+        .polygon_mode(if caps.fill_mode_non_solid {
+            desc.rasterizer.polygon_mode
+        } else {
+            vk::PolygonMode::FILL
+        })
+        .cull_mode(desc.rasterizer.cull_mode)
+        .front_face(desc.rasterizer.front_face)
+        .depth_bias_enable(desc.rasterizer.depth_bias_enable)
+        .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
+        .depth_bias_clamp(if caps.depth_bias_clamp {
+            desc.rasterizer.depth_bias_clamp
+        } else {
+            0.0
+        })
+        .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
+        .line_width(1.0)
+}
+
+pub(crate) fn conservative_raster_ci(
+    caps: &DeviceCapabilities,
+    desc: &GraphicsPsoDesc,
+) -> Option<vk::PipelineRasterizationConservativeStateCreateInfoEXT<'static>> {
+    (caps.conservative_rasterization && desc.rasterizer.conservative_raster_enable).then(|| {
+        vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+            .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE)
+            .extra_primitive_overestimation_size(0.0)
+    })
+}
+
 pub(crate) fn destroy_partial_pipelines(device: &VulkanDevice, partial: &[vk::Pipeline]) {
     for &p in partial {
         if p != vk::Pipeline::null() {
@@ -325,9 +400,15 @@ pub fn build_monolithic_graphics_pipeline(
         stage_cis.push(st);
     }
 
-    let vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
+    let valid_divisors = validated_binding_divisors(caps, desc);
+    let mut divisor_ci = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+        .vertex_binding_divisors(&valid_divisors);
+    let mut vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&desc.vertex_input.bindings)
         .vertex_attribute_descriptions(&desc.vertex_input.attributes);
+    if !valid_divisors.is_empty() {
+        vertex_input_ci = vertex_input_ci.push_next(&mut divisor_ci);
+    }
     let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(desc.topology.to_vk())
         .primitive_restart_enable(desc.primitive_restart_enable);
@@ -340,28 +421,15 @@ pub fn build_monolithic_graphics_pipeline(
             .viewport_count(1)
             .scissor_count(1)
     };
-    let raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(caps.depth_clamp && desc.rasterizer.depth_clamp_enable)
-        .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
-        .polygon_mode(if caps.fill_mode_non_solid {
-            desc.rasterizer.polygon_mode
-        } else {
-            vk::PolygonMode::FILL
-        })
-        .cull_mode(desc.rasterizer.cull_mode)
-        .front_face(desc.rasterizer.front_face)
-        .depth_bias_enable(desc.rasterizer.depth_bias_enable)
-        .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
-        .depth_bias_clamp(if caps.depth_bias_clamp {
-            desc.rasterizer.depth_bias_clamp
-        } else {
-            0.0
-        })
-        .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
-        .line_width(1.0);
+    let mut conservative_ci = conservative_raster_ci(caps, desc);
+    let mut raster_ci = build_rasterization_ci(caps, desc);
+    if let Some(ref mut cons) = conservative_ci {
+        raster_ci = raster_ci.push_next(cons);
+    }
     let sample_mask_arr = [desc.sample_mask];
-    let mut msaa_ci =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+    let mut msaa_ci = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(desc.sample_count)
+        .alpha_to_coverage_enable(desc.alpha_to_coverage_enable);
     if desc.sample_mask != u32::MAX {
         msaa_ci = msaa_ci.sample_mask(&sample_mask_arr);
     }
@@ -378,7 +446,8 @@ pub fn build_monolithic_graphics_pipeline(
 
     let vk_blend_attachments = desc.normalized_vk_blend_attachments();
     let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
-        .logic_op_enable(false)
+        .logic_op_enable(caps.logic_op && desc.logic_op_enable)
+        .logic_op(desc.logic_op)
         .attachments(&vk_blend_attachments);
 
     let mut dyn_states =
@@ -441,6 +510,15 @@ pub fn build_monolithic_graphics_pipeline(
         let _ = store.persist_vk_cache(key, &owned_cache);
     }
 
+    let vertex_binding_mask = if is_mesh {
+        0
+    } else {
+        desc.vertex_input
+            .bindings
+            .iter()
+            .fold(0u32, |m, b| if b.binding < 32 { m | (1u32 << b.binding) } else { m })
+    };
+
     // SAFETY: `pipelines[0]` was created from `device` and ownership transfers to `CompiledPipeline`.
     Ok(unsafe {
         CompiledPipeline::from_raw(
@@ -454,5 +532,6 @@ pub fn build_monolithic_graphics_pipeline(
             desc.sample_mask_twin,
         )
     }
-    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable))
+    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable)
+    .with_vertex_binding_mask(vertex_binding_mask))
 }

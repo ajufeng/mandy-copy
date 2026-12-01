@@ -100,13 +100,17 @@ fn extract_kind0_workgroup_size(kind0: &[u8]) -> Option<[u32; 3]> {
 
 use crate::com::{ComObject, hand_out_com};
 use crate::device::DeviceXObject;
+use crate::device::pso_state::{
+    DERIVED_PSO_MAX_RECORDS, DERIVED_PSO_RECORD_SIZE, D3d12GraphicsPipelineStateDesc,
+    decode_derived_pso_records, decode_graphics_pso_desc, parse_pso_subobject_stream,
+};
 use crate::ffi::{checked_mut, checked_ref, checked_slice, ffi_guard};
 use crate::hooks::{GuestComputePsoRequest, GuestGraphicsPsoRequest};
 use crate::objects::{PSO_VTABLE, PsoXInner, PsoXObject};
 use crate::types::{
-    D3d12ComputePipelineStateDescHead, D3d12GraphicsPipelineStateDescHead,
-    D3d12PipelineStateStreamDesc, D3d12ShaderBytecode, DXGI_ERROR_MORE_DATA, E_FAIL, E_INVALIDARG,
-    Guid, HResult, S_OK, XboxNativeComputePipelineStateDesc, XboxNativeGraphicsPipelineStateDesc,
+    D3d12ComputePipelineStateDescHead, D3d12PipelineStateStreamDesc, D3d12ShaderBytecode,
+    DXGI_ERROR_MORE_DATA, E_FAIL, E_INVALIDARG, Guid, HResult, S_OK,
+    XboxNativeComputePipelineStateDesc, XboxNativeGraphicsPipelineStateDesc,
 };
 
 /// Validates a `(ptr, size)` native pipeline blob pair and returns its byte slice.
@@ -137,7 +141,7 @@ unsafe fn extract_shader_bytecode(bc: D3d12ShaderBytecode) -> Option<Vec<u8>> {
 /// Slot 10 & 60: `CreateGraphicsPipelineState` / `CreateGraphicsPipelineStateX`.
 pub(crate) unsafe extern "win64" fn dev_create_graphics_pso(
     this: *mut DeviceXObject,
-    p_desc: *const D3d12GraphicsPipelineStateDescHead,
+    p_desc: *const D3d12GraphicsPipelineStateDesc,
     riid: *const Guid,
     ppv_out: *mut *mut c_void,
 ) -> HResult {
@@ -152,14 +156,22 @@ pub(crate) unsafe extern "win64" fn dev_create_graphics_pso(
         let id = state.alloc_pipeline_id();
         if let Some(ref hook) = state.pipeline_hook {
             let mut req = GuestGraphicsPsoRequest::new(id);
-            // SAFETY: Guest descriptor carries valid bytecode pointers when lengths are non-zero.
+            // SAFETY: Guest descriptor carries valid bytecode and input-layout pointers when non-empty.
             unsafe {
                 req.vs = extract_shader_bytecode(desc.vs);
                 req.ps = extract_shader_bytecode(desc.ps);
                 req.ds = extract_shader_bytecode(desc.ds);
                 req.hs = extract_shader_bytecode(desc.hs);
                 req.gs = extract_shader_bytecode(desc.gs);
+                req.fixed_state = Some(decode_graphics_pso_desc(desc));
             }
+            req.code_base = if !desc.vs.p_shader_bytecode.is_null() && desc.vs.byte_length > 0 {
+                desc.vs.p_shader_bytecode as usize as u64
+            } else if !desc.ps.p_shader_bytecode.is_null() && desc.ps.byte_length > 0 {
+                desc.ps.p_shader_bytecode as usize as u64
+            } else {
+                0
+            };
             if req.vs.is_some()
                 || req.ps.is_some()
                 || req.ds.is_some()
@@ -212,6 +224,11 @@ pub(crate) unsafe extern "win64" fn dev_create_compute_pso(
         {
             let mut req = GuestComputePsoRequest::new(id);
             req.cs = cs;
+            req.code_base = if !desc.cs.p_shader_bytecode.is_null() && desc.cs.byte_length > 0 {
+                desc.cs.p_shader_bytecode as usize as u64
+            } else {
+                0
+            };
             hook.on_create_compute_pso(req);
         }
         let inner = PsoXInner {
@@ -243,111 +260,7 @@ pub(crate) unsafe extern "win64" fn dev_create_compute_pso_x(
     unsafe { dev_create_compute_pso(this, p_desc, riid, ppv_out) }
 }
 
-/// Parses 8-byte aligned D3D12 pipeline-state subobject stream tags (`VS`/`PS`/`DS`/`HS`/`GS`/`CS`).
-///
-/// # Safety
-/// Shader bytecode pointers embedded inside subobjects must be valid readable pointers when non-null.
-unsafe fn parse_pso_subobject_stream(
-    bytes: &[u8],
-    id: vk_cmd_ir::PipelineId,
-) -> (
-    PipelineBindPoint,
-    Option<GuestComputePsoRequest>,
-    Option<GuestGraphicsPsoRequest>,
-) {
-    let mut bind_point = PipelineBindPoint::Graphics;
-    let mut cs_req = GuestComputePsoRequest::new(id);
-    let mut gfx_req = GuestGraphicsPsoRequest::new(id);
-    let mut has_gfx = false;
-
-    let mut off = 0usize;
-    while off + 4 <= bytes.len() {
-        let tag = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        if tag == 6 {
-            bind_point = PipelineBindPoint::Compute;
-        }
-        match tag {
-            // `ROOT_SIGNATURE` (0): 8-byte aligned tag + 8-byte pointer = 16 bytes
-            0 => off = off.saturating_add(16),
-            // Shader bytecode subobjects (`VS`=1, `PS`=2, `DS`=3, `HS`=4, `GS`=5, `CS`=6,
-            // `AS`=24, `MS`=25): 8-byte aligned tag + 16-byte `D3D12_SHADER_BYTECODE` = 24 bytes.
-            1..=6 | 24 | 25 => {
-                if off + 24 > bytes.len() {
-                    break;
-                }
-                let ptr_raw = usize::from_le_bytes(
-                    bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]),
-                );
-                let len_raw = usize::from_le_bytes(
-                    bytes[off + 16..off + 24].try_into().unwrap_or([0; 8]),
-                );
-                let bc = D3d12ShaderBytecode {
-                    p_shader_bytecode: ptr_raw as *const u8,
-                    byte_length: len_raw,
-                };
-                // SAFETY: Caller guarantees embedded bytecode pointers are valid when non-null.
-                let extracted = unsafe { extract_shader_bytecode(bc) };
-                match tag {
-                    1 => {
-                        has_gfx |= extracted.is_some();
-                        gfx_req.vs = extracted;
-                    }
-                    2 => {
-                        has_gfx |= extracted.is_some();
-                        gfx_req.ps = extracted;
-                    }
-                    3 => {
-                        has_gfx |= extracted.is_some();
-                        gfx_req.ds = extracted;
-                    }
-                    4 => {
-                        has_gfx |= extracted.is_some();
-                        gfx_req.hs = extracted;
-                    }
-                    5 => {
-                        has_gfx |= extracted.is_some();
-                        gfx_req.gs = extracted;
-                    }
-                    6 => {
-                        bind_point = PipelineBindPoint::Compute;
-                        cs_req.cs = extracted;
-                    }
-                    _ => {}
-                }
-                off = off.saturating_add(24);
-            }
-            // Exact Win64 x86-64 8-byte-aligned `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE` strides:
-            // `STREAM_OUTPUT` (7): tag(4)+pad(4)+32 = 40
-            7 => off = off.saturating_add(40),
-            // `BLEND` (8): tag(4)+328 = 332 -> 336
-            8 => off = off.saturating_add(336),
-            // 4-byte scalar subobjects (`SAMPLE_MASK`=9, `IB_STRIP_CUT`=13, `PRIMITIVE_TOPOLOGY`=14,
-            // `DEPTH_STENCIL_FORMAT`=16, `NODE_MASK`=18, `FLAGS`=20): tag(4)+4 = 8
-            9 | 13 | 14 | 16 | 18 | 20 => off = off.saturating_add(8),
-            // `RASTERIZER` (10), `RASTERIZER1` (27), `RASTERIZER2` (28): tag(4)+40 = 44 -> 48
-            10 | 27 | 28 => off = off.saturating_add(48),
-            // `DEPTH_STENCIL` (11): tag(4)+52 = 56
-            11 => off = off.saturating_add(56),
-            // `INPUT_LAYOUT` (12), `CACHED_PSO` (19): tag(4)+pad(4)+16 = 24
-            12 | 19 => off = off.saturating_add(24),
-            // `RENDER_TARGET_FORMATS` (15): tag(4)+36 = 40
-            15 => off = off.saturating_add(40),
-            // `SAMPLE_DESC` (17): tag(4)+8 = 12 -> 16
-            17 => off = off.saturating_add(16),
-            // `DEPTH_STENCIL1` (21), `DEPTH_STENCIL2` (26): tag(4)+56/60 -> 64
-            21 | 26 => off = off.saturating_add(64),
-            // `VIEW_INSTANCING` (22): tag(4)+pad(4)+24 = 32
-            22 => off = off.saturating_add(32),
-            _ => break,
-        }
-    }
-
-    let cs_out = cs_req.cs.is_some().then_some(cs_req);
-    let gfx_out = has_gfx.then_some(gfx_req);
-    (bind_point, cs_out, gfx_out)
-}
-
-/// Slot 86: `CreatePipelineState` (pipeline state subobject stream).
+/// Slot 86: `CreatePipelineState` (pipeline state subobject stream, PC + Xbox console enum).
 pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
     this: *mut DeviceXObject,
     p_desc: *const D3d12PipelineStateStreamDesc,
@@ -369,8 +282,11 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
         };
         let state = Arc::clone(&dev.inner.state);
         let id = state.alloc_pipeline_id();
-        // SAFETY: `bytes` was validated above; embedded shader pointers follow D3D12 stream ABI.
-        let (bind_point, cs_req, gfx_req) = unsafe { parse_pso_subobject_stream(bytes, id) };
+        // SAFETY: `bytes` was validated above; embedded shader/layout pointers follow D3D12 stream ABI.
+        let Some((bind_point, cs_req, gfx_req)) = (unsafe { parse_pso_subobject_stream(bytes, id) })
+        else {
+            return E_INVALIDARG;
+        };
         let compute_workgroup_size = cs_req
             .as_ref()
             .and_then(|req| req.cs.as_deref())
@@ -399,17 +315,11 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state_stream(
     })
 }
 
-/// Xbox `CreateDerivedPipelineState` (device slot 55) record byte size (`0x14c` = 4-byte tag +
-/// 328-byte payload).
-const DERIVED_PSO_RECORD_SIZE: usize = 0x14c;
-/// Maximum number of derived state override records accepted by Xbox slot 55.
-const DERIVED_PSO_MAX_RECORDS: u32 = 4;
-
 /// Slot 55: `CreateDerivedPipelineState(p_base_pso, count, p_records, riid, ppv_out)`.
 ///
-/// Validates `count in 1..=4`, each `0x14c`-byte record header tag (`0` DepthStencil, `1`
-/// Rasterizer, `2` Blend, `3` SampleMask, `5` StencilReadWriteMask), and clones the base PSO's
-/// metadata into a fresh `PsoXObject` registered with `pipeline_hook`.
+/// Validates `count in 1..=4`, decodes each `0x14c`-byte record header tag (`0` DepthStencil, `1`
+/// Rasterizer, `2` Blend, `3` SampleMask, `5` StencilReadWriteMask), and forwards the decoded
+/// overrides to `pipeline_hook` so the derived PSO clones and patches the base state.
 pub(crate) unsafe extern "win64" fn dev_create_derived_pso(
     this: *mut DeviceXObject,
     base_pso: *mut PsoXObject,
@@ -435,18 +345,10 @@ pub(crate) unsafe extern "win64" fn dev_create_derived_pso(
         let Some(records) = (unsafe { checked_slice(p_records, total_bytes) }) else {
             return E_INVALIDARG;
         };
-        for i in 0..(count as usize) {
-            let off = i * DERIVED_PSO_RECORD_SIZE;
-            let tag = u32::from_le_bytes(
-                records[off..off + 4].try_into().unwrap_or([0xFF; 4]),
-            );
-            if !matches!(tag, 0 | 1 | 2 | 3 | 5) {
-                crate::d3d12_trace!(
-                    "CreateDerivedPipelineState(slot 55) rejected unknown tag={tag}"
-                );
-                return E_INVALIDARG;
-            }
-        }
+        let Some(overrides) = decode_derived_pso_records(records, count) else {
+            crate::d3d12_trace!("CreateDerivedPipelineState(slot 55) rejected malformed/unknown record");
+            return E_INVALIDARG;
+        };
         let state = Arc::clone(&dev.inner.state);
         let id = state.alloc_pipeline_id();
         crate::d3d12_trace!(
@@ -455,7 +357,7 @@ pub(crate) unsafe extern "win64" fn dev_create_derived_pso(
             id
         );
         if let Some(ref hook) = state.pipeline_hook {
-            hook.on_create_derived_pso(base_obj.inner.id, id);
+            hook.on_create_derived_pso(base_obj.inner.id, id, &overrides);
         }
         let inner = PsoXInner {
             inline_record: base_obj.inner.inline_record,
@@ -589,6 +491,15 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_graphics_pso_x(
             req.prog_ms = (!prog_ms.is_empty()).then(|| prog_ms.to_vec());
             req.stage_ms = (!stage_ms.is_empty()).then(|| stage_ms.to_vec());
             req.blob_a_state = blob_a_state;
+            req.prog_vas = [
+                if prog_a.is_empty() { 0 } else { desc.p_prog_a as usize as u64 },
+                if prog_b.is_empty() { 0 } else { desc.p_prog_b as usize as u64 },
+                if prog_ms.is_empty() {
+                    0
+                } else {
+                    desc.stages_extra[0].p_code as usize as u64
+                },
+            ];
             hook.on_create_graphics_pso(req);
         }
         let inner = PsoXInner {
@@ -651,6 +562,11 @@ pub(crate) unsafe extern "win64" fn dev_deserialize_compute_pso_x(
             req.kind1 = (!kind1.is_empty()).then(|| kind1.to_vec());
             req.kind6 = (!kind6.is_empty()).then(|| kind6.to_vec());
             req.kind7 = (!kind7.is_empty()).then(|| kind7.to_vec());
+            req.code_base = if kind6.is_empty() {
+                0
+            } else {
+                desc.p_kind6 as usize as u64
+            };
             hook.on_create_compute_pso(req);
         }
         let inner = PsoXInner {

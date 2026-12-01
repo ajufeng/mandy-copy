@@ -258,6 +258,20 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         host_image_copy_via_vulkan14: false,
         maintenance7: false,
         separate_depth_stencil_attachment_access: false,
+        custom_border_color: false,
+        custom_border_color_without_format: false,
+        max_custom_border_color_samplers: 0,
+        vertex_attribute_divisor: false,
+        vertex_attribute_zero_divisor: false,
+        vertex_attribute_divisor_khr: false,
+        vertex_attribute_divisor_via_vulkan14: false,
+        max_vertex_attrib_divisor: 1,
+        fragment_shader_pixel_interlock: false,
+        conservative_rasterization: false,
+        image_sliced_view_of_3d: false,
+        maintenance5: false,
+        maintenance5_via_vulkan14: false,
+        a8_unorm_supported: false,
         swapchain: false,
         d16_unorm_s8_uint_supported: false,
         ms_fallback_samples: [vk::SampleCountFlags::TYPE_1; 3],
@@ -277,7 +291,7 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
     let base_mask = base.feature_extension_mask();
     let base_hash = compute_cache_identity_hash(&base, DriverQuirks::default(), &[]);
     type CapToggle = (&'static str, fn(&mut DeviceCapabilities));
-    let toggles: [CapToggle; 16] = [
+    let toggles: [CapToggle; 25] = [
         ("texture_compression_bc", |c| c.texture_compression_bc = true),
         ("shader_sampled_image_array_dynamic_indexing", |c| {
             c.shader_sampled_image_array_dynamic_indexing = true
@@ -304,6 +318,25 @@ fn feature_extension_mask_includes_all_pass2a_core_features() {
         }),
         ("sampler_filter_minmax", |c| c.sampler_filter_minmax = true),
         ("robust_image_access", |c| c.robust_image_access = true),
+        ("custom_border_color", |c| c.custom_border_color = true),
+        ("custom_border_color_without_format", |c| {
+            c.custom_border_color_without_format = true
+        }),
+        ("vertex_attribute_divisor", |c| {
+            c.vertex_attribute_divisor = true
+        }),
+        ("vertex_attribute_zero_divisor", |c| {
+            c.vertex_attribute_zero_divisor = true
+        }),
+        ("fragment_shader_pixel_interlock", |c| {
+            c.fragment_shader_pixel_interlock = true
+        }),
+        ("conservative_rasterization", |c| {
+            c.conservative_rasterization = true
+        }),
+        ("image_sliced_view_of_3d", |c| c.image_sliced_view_of_3d = true),
+        ("maintenance5", |c| c.maintenance5 = true),
+        ("a8_unorm_supported", |c| c.a8_unorm_supported = true),
     ];
 
     let mut seen_bits = BTreeSet::new();

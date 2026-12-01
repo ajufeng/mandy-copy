@@ -20,7 +20,7 @@ use crate::com::{ComClass, ComObject, ComPtr, RawVtable, VtableSlot};
 use crate::fence::FenceXObject;
 use crate::ffi::{checked_ref, checked_slice, checked_write, ffi_guard};
 use crate::list::ListXObject;
-use crate::objects::{AllocatorVtable, AllocatorXInner, ResourceXObject};
+use crate::objects::{AllocatorVtable, AllocatorXInner};
 use crate::state::{DeviceState, PresentEvent};
 use crate::types::{
     D3d12CommandQueueDesc, D3d12XboxPageMappingBatch, D3d12XboxPresentParameters,
@@ -589,8 +589,9 @@ fn apply_page_mapping_ops(addr_space: Option<&vk_memory::AddressSpace>, ops: &[C
 /// Slot 32 (Older 30): `PresentX(plane_count, p_planes, p_present_params)`.
 ///
 /// Uses exact retail Xbox 72-byte `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (`token` at `+0x00`,
-/// `resource_count` at `+0x08`, `pp_resources` at `+0x10`) and 32-byte
-/// `D3D12XBOX_PRESENT_PARAMETERS` (`immediate_threshold_percent: f32` at `+0x00`).
+/// `resource_count` at `+0x08`, `pp_resources` at `+0x10`, `p_src_view_rects` at `+0x18`,
+/// `p_dest_placement_base` at `+0x20`, `color_space` at `+0x28`, `scale_filter` at `+0x2C`,
+/// `flags` at `+0x40`) and 32-byte `D3D12XBOX_PRESENT_PARAMETERS`.
 unsafe extern "win64" fn queue_present_x(
     this: *mut QueueXObject,
     plane_count: u32,
@@ -606,28 +607,28 @@ unsafe extern "win64" fn queue_present_x(
         if inner.device.is_device_lost() {
             return DXGI_ERROR_DEVICE_REMOVED;
         }
-        let (frame_token, primary_resource) = if plane_count > 0 {
+        let (frame_token, primary_plane, overlay_plane) = if plane_count > 0 {
             // SAFETY: Validated for non-null, alignment, and `isize::MAX` bounds.
             let Some(planes) = (unsafe { checked_slice(p_planes, plane_count as usize) }) else {
                 return E_INVALIDARG;
             };
-            let p0 = &planes[0];
-            let res = if p0.resource_count > 0 {
-                // SAFETY: Validated for non-null, alignment, and bounds.
-                let Some(res_ptrs) =
-                    (unsafe { checked_slice(p0.pp_resources, p0.resource_count as usize) })
-                else {
-                    return E_INVALIDARG;
-                };
-                // SAFETY: Validated for non-null and alignment.
-                unsafe { checked_ref(res_ptrs[0].cast::<ResourceXObject>()) }.map(|r| r.inner.id)
+            let p0 = match planes[0].decode() {
+                Ok(info) => info,
+                Err(hr) => return hr,
+            };
+            let p1 = if planes.len() >= 2 {
+                match planes[1].decode() {
+                    Ok(info) => Some(info),
+                    Err(hr) => return hr,
+                }
             } else {
                 None
             };
-            (p0.token, res)
+            (planes[0].token, Some(p0), p1)
         } else {
-            (0, None)
+            (0, None, None)
         };
+        let primary_resource = primary_plane.and_then(|p| p.resource);
 
         let threshold_pct = if p_present_params.is_null() {
             0.0f32
@@ -641,8 +642,9 @@ unsafe extern "win64" fn queue_present_x(
 
         let presents = inner.presents.fetch_add(1, Ordering::Relaxed) + 1;
         crate::d3d12_trace!(
-            "QueueX({:?})::PresentX #{presents} planes={plane_count} primary={primary_resource:?} token={frame_token}",
-            inner.role
+            "QueueX({:?})::PresentX #{presents} planes={plane_count} primary={primary_resource:?} overlay={:?} token={frame_token}",
+            inner.role,
+            overlay_plane.and_then(|p| p.resource)
         );
         let sync = if frame_token != 0 {
             let timing = inner.device.frame_pacer.present_timing(frame_token);
@@ -663,6 +665,8 @@ unsafe extern "win64" fn queue_present_x(
             cb(PresentEvent {
                 plane_count,
                 primary_resource,
+                primary_plane,
+                overlay_plane,
                 frame_token,
                 sync,
             });

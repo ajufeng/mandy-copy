@@ -424,6 +424,7 @@ pub mod list_slots {
     // Newer-era-only console slots:
     pub const NEWER_OM_SET_SAMPLE_MASK_X: usize = 142;
     pub const NEWER_BARRIER: usize = 146;
+    pub const NEWER_OM_SET_FRONT_AND_BACK_STENCIL_REF: usize = 147;
     pub const NEWER_ALLOCATE_UPLOAD_MEMORY: usize = 148;
 }
 
@@ -494,6 +495,7 @@ const _: () = {
     assert!(Older.list_slot(list_slots::OLDER_RESET_X) == 137);
     assert!(list_slots::NEWER_OM_SET_SAMPLE_MASK_X == 142);
     assert!(list_slots::NEWER_BARRIER == 146);
+    assert!(list_slots::NEWER_OM_SET_FRONT_AND_BACK_STENCIL_REF == 147);
     assert!(list_slots::NEWER_ALLOCATE_UPLOAD_MEMORY == 148);
 };
 

@@ -60,6 +60,9 @@ impl ReplayRecorder {
             Command::SetDepthBounds { min, max } => self.state.set_depth_bounds(min, max),
             Command::SetBlendFactor { rgba } => self.state.set_blend_factor(rgba),
             Command::SetStencilRef { reference } => self.state.set_stencil_ref(reference),
+            Command::SetFrontAndBackStencilRef { front, back } => {
+                self.state.set_front_and_back_stencil_ref(front, back);
+            }
             Command::SetViewports { viewports } => {
                 self.state.set_viewports(arena.get(viewports));
             }
@@ -237,6 +240,7 @@ impl ReplayRecorder {
                         None,
                         true,
                         true,
+                        Some(ctx.zero_page_vertex_buffer()),
                     )?
                 };
                 // SAFETY: `VK_EXT_mesh_shader` is enabled and mesh PSO is bound.

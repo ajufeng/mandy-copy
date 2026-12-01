@@ -72,11 +72,31 @@ pub(crate) fn collect_device_extensions(
     if caps.shader_object {
         push(vk::EXT_SHADER_OBJECT_NAME);
     }
-    if enable_ext_maintenance5_for_binary {
+    if enable_ext_maintenance5_for_binary || (caps.maintenance5 && !caps.maintenance5_via_vulkan14)
+    {
         push(vk::KHR_MAINTENANCE5_NAME);
     }
     if caps.pipeline_binary {
         push(KHR_PIPELINE_BINARY_NAME);
+    }
+    if caps.custom_border_color {
+        push(vk::EXT_CUSTOM_BORDER_COLOR_NAME);
+    }
+    if caps.vertex_attribute_divisor && !caps.vertex_attribute_divisor_via_vulkan14 {
+        if caps.vertex_attribute_divisor_khr {
+            push(vk::KHR_VERTEX_ATTRIBUTE_DIVISOR_NAME);
+        } else {
+            push(vk::EXT_VERTEX_ATTRIBUTE_DIVISOR_NAME);
+        }
+    }
+    if caps.fragment_shader_pixel_interlock {
+        push(vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME);
+    }
+    if caps.conservative_rasterization {
+        push(vk::EXT_CONSERVATIVE_RASTERIZATION_NAME);
+    }
+    if caps.image_sliced_view_of_3d {
+        push(vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME);
     }
     if caps.memory_priority {
         push(vk::EXT_MEMORY_PRIORITY_NAME);
