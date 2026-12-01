@@ -495,6 +495,18 @@ if (-not $MotionBlur) {
     $settings.LEONIDA_SKIP_PIPELINES = if ($settings.LEONIDA_SKIP_PIPELINES) { "$($settings.LEONIDA_SKIP_PIPELINES),$mb" } else { $mb }
 }
 if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
+elseif ($cards = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name })) {
+    # Windows' default card is what the layer takes when no card is named, and on a PC
+    # whose monitor hangs off the motherboard that is the integrated chip: DLSS cannot
+    # start on it (the SDK answers NVSDK_NGX_Result_FAIL_FeatureNotSupported), so the
+    # picture is the stretch and nothing says why. Say it here instead.
+    if ($cards.Count -gt 1) {
+        Write-Host "  $($cards.Count) cards: $(($cards | ForEach-Object { $_.Name }) -join ', ')."
+        Write-Host '  No -Adapter: Windows'' default card is used, which may not be the NVIDIA one.'
+        Write-Host '  Name it (-Adapter 4090, or -Adapter ''#1'') if the picture comes up stretched.'
+    }
+}
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.LEONIDA_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
