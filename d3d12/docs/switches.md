@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-661 names; 621 have a sentence of a comment below, the others no comment or only a bare list.
+662 names; 622 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -346,6 +346,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_LENT_HEAP` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | `LEONIDA_LENT_HEAP=0`: none, such a dispatch is dropped, as before. |
 | `LEONIDA_LEVELS_MIN_KB` | see the code |  |  |  | `leonida-gpu/tiles.rs` | The bytes from which a texture is made this way: a megabyte, or `LEONIDA_LEVELS_MIN_KB`. |
 | `LEONIDA_LEVELS_ON_DEMAND` | see the code |  |  |  | `leonida-gpu/tiles.rs` | ...osted`); every other texture is made as before. Off unless `LEONIDA_LEVELS_ON_DEMAND=1`.... |
+| `LEONIDA_LIBRARY_DRIVER_CHECK` | on, `0` turns it off | yes |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_DRIVER_CHECK=0`: a library of another driver is handed to the host and never begun anew, as before. |
 | `LEONIDA_LIBRARY_HANDLE` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_HANDLE=0`: closed, as before. |
 | `LEONIDA_LIBRARY_LOCK` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_LOCK=1`: one call at a time, as before. |
 | `LEONIDA_LIBRARY_MAP` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_MAP=0`: read and written through buffers, as before. |
@@ -694,7 +695,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_HDR_CLAMP` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the float colours a pixel program writes are held to what every HDR format of the console can hold, [-65024, 65024] (on; `LEONIDA_HDR_CLAMP=0`: written as they are, as before). |
 | `LEONIDA_LDS_EXACT` | see the code |  |  | yes | `leonida-shader/emit/lds_exact.rs` | `LEONIDA_LDS_EXACT=0` turns this off. |
 | `LEONIDA_LDS_INIT_HOIST` | see the code |  |  | yes | `leonida-shader/emit/lds_init.rs` | `LEONIDA_LDS_INIT_HOIST=0` turns it off. |
-| `LEONIDA_LEGACY_PLAIN` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | ...ain product where the zero rule cannot apply, on any host (`LEONIDA_LEGACY_PLAIN=1`; off by default): of a value with itself, of two factors known to be finite, and with a finite constant that is not 0; and only the fini... |
+| `LEONIDA_LEGACY_PLAIN` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` +1 | ...ain product where the zero rule cannot apply, on any host (`LEONIDA_LEGACY_PLAIN=1`; off by default): of a value with itself, of two factors known to be finite, and with a finite constant that is not 0; and only the fini... |
 | `LEONIDA_LOOPS_WAVE` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` +4 | `LEONIDA_LOOPS_WAVE`: - unset or `1`: console wave64 compute programs on a host of 32-lane waves; - `0`: none; - `2`: every compute program. |
 | `LEONIDA_LSHL_ADD_SCC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_LSHL_ADD_SCC=0` restores the old lowering. |
 | `LEONIDA_MED3_CLAMP` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` | Whether the median of a value and two constants that are normal numbers or infinities is a clamp (`Lower::med3_clamp`; `LEONIDA_MED3_CLAMP=0`: the general form, as before): the same bits, with fewer instructions (bounds... |
