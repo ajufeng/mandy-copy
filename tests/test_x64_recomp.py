@@ -82,7 +82,11 @@ class DecodeTests(unittest.TestCase):
 
         ins = self.one(asm("41 90"))
         self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
-                         ("xchg", (("r", 8, 8, False), ("r", 0, 8, False)), 2, False))
+                         ("xchg", (("r", 8, 4, False), ("r", 0, 4)), 2, False))
+
+        ins = self.one(asm("49 90"))
+        self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
+                         ("xchg", (("r", 8, 8, False), ("r", 0, 8)), 2, False))
 
     def test_modrm_mem(self):
         ins = self.one(asm("48 8b 44 24 08"))   # mov rax,[rsp+8]
