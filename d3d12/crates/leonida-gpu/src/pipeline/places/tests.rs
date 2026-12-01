@@ -1129,8 +1129,9 @@ fn pipelines_with_static_samplers_come_from_the_library() {
     }
     // Loaded with no care for the places (`=1`) such a run reads wrong
     // (the plain names are not in this library: stored now, loaded next):
-    // on 616.64 every pipeline, on 621.40 (RTX 5090) the graphics one in
-    // every run and the compute ones only at times.
+    // on 616.64 every pipeline; on 621.01, 621.24 and 621.40 the graphics
+    // one in every run, and on 621.40 (RTX 5090) the compute ones only at
+    // times.
     let plain = format!("host;{three};save");
     run(dir.path(), Some("1"), &plain).unwrap();
     let careless = run(dir.path(), Some("1"), &format!("make=50,51;{plain}")).unwrap();
