@@ -479,7 +479,7 @@ pub(crate) fn title_presents(present: u64, token: u64) {
     };
     BY_PRESENT[(present % BY_PRESENT.len() as u64) as usize].store((present & 0xffff_ffff) << 32 | u64::from(index), Ordering::Release);
     add(N::Presents, 1);
-    if present % 300 == 0 {
+    if present.is_multiple_of(300) {
         log_counts(present);
     }
 }
@@ -661,7 +661,7 @@ impl WideZ for std::ffi::OsStr {
 }
 
 /// For `dlss::tests`: starts Streamline as [`start`] does (and leaves it started).
-#[cfg(test)]
+#[cfg(all(test, feature = "dlss"))]
 pub(crate) fn started_for_test(device: &ID3D12Device) -> bool {
     match init(device) {
         Ok(state) => {
@@ -843,7 +843,7 @@ pub(crate) fn gbuffer_submitted(depth: u64, motion: u64, size: [u32; 2]) {
                 tracing::info!(n, ?size, ?kept, "frame generation: another G-buffer pass of the frame, no larger than the one kept, passed over");
             }
         }
-        Some((_, .., kept)) => {
+        Some((.., kept)) => {
             let n = GBUFFER_PASSED_OVER.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() {
                 tracing::info!(n, size = ?kept, larger = ?size, "frame generation: a smaller G-buffer pass of the same frame passed over");
@@ -974,7 +974,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     let count = FRAME.load(Ordering::Relaxed);
     // The amount, at the first present and whenever the menu changed it (looked at twice a second
     // or so): no restart, the proxy swap chain stays.
-    if s.set.is_none() || count % 8 == 0 {
+    if s.set.is_none() || count.is_multiple_of(8) {
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
         // Asked once here (each question restarts Streamline's count of presented frames).
@@ -1164,10 +1164,10 @@ pub(crate) fn present_end(frame: u64) {
     } else if let Ok(token) = fg.sl.new_frame_token(Some(index)) {
         let _ = fg.sl.pcl_set_marker(sl::PCLMarker::ePresentEnd, token);
     }
-    if index % 300 == 0 && reflex_on() {
+    if index.is_multiple_of(300) && reflex_on() {
         log_reflex_report(fg);
     }
-    if index % 300 == 0 {
+    if index.is_multiple_of(300) {
         log_hudless(index);
     }
     let tagged = PRESENT_TAGGED.swap(false, Ordering::Relaxed);
@@ -1175,12 +1175,12 @@ pub(crate) fn present_end(frame: u64) {
     // present (r_cgbj41: 1 over 30 presents with the window not focused, so not a running count;
     // DLSS-G generates nothing while the window is not focused).
     const POLL: u32 = 10;
-    if index % POLL == 0 {
+    if index.is_multiple_of(POLL) {
         match fg.sl.dlssg_get_state(&VIEWPORT, None) {
             Ok(st) => {
                 let per = if st.status.0 == 0 { st.numFramesActuallyPresented.clamp(1, 6) } else { 1 };
                 SHOWN.store(per, Ordering::Relaxed);
-                if index % 600 == 0 || (index / POLL).is_power_of_two() {
+                if index.is_multiple_of(600) || (index / POLL).is_power_of_two() {
                     tracing::info!(
                         index,
                         tagged,
@@ -1194,7 +1194,7 @@ pub(crate) fn present_end(frame: u64) {
             }
             Err(e) => {
                 SHOWN.store(1, Ordering::Relaxed);
-                if index % 600 == 0 {
+                if index.is_multiple_of(600) {
                     tracing::warn!(error = %e, "frame generation: no state");
                 }
             }

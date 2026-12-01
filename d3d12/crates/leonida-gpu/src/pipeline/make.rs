@@ -370,33 +370,28 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 }
 
 /// The pipeline with a pixel shader for the console's sample mask (`super::host_pipeline_masked`)
-/// for a draw into views of the formats `bound`, as [`for_formats`] picks one; if it is not made,
-/// queued and `None` at once ([`made_or_start`]).
+/// for the bound targets. Finish its first build before recording the draw. Rendering with the
+/// ordinary pipeline while the twin compiles lets both fading levels write the same pixels.
 pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
-    match p.graphics.as_deref() {
+    let p = match p.graphics.as_deref() {
         Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
-            made_or_start(variant(p, g, &super::host::formats_for(&p.formats, bound)))
+            variant(p, g, &super::host::formats_for(&p.formats, bound))
         }
-        _ => made_or_start(p),
-    }
-}
-
-/// The host pipeline if it is made; otherwise queued (on first use) and `None` at once, for a draw
-/// that has another pipeline to go out with meanwhile. From trustno1-coder/VIctory-NVIDIA 0938dd9
-/// (GPL-3.0-or-later).
-fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+        _ => p,
+    };
     if p.left_out.is_some() {
         return None;
     }
+    note_use(p);
+    if p.made.get().is_none() {
+        p.make();
+    }
+    p.made.get()?.as_ref()
+}
+
+fn note_use(p: &Pending) {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
-    }
-    match p.made.get() {
-        Some(made) => made.as_ref(),
-        None => {
-            start(p, REQUESTED);
-            None
-        }
     }
 }
 
@@ -408,9 +403,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
-    }
+    note_use(p);
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
@@ -894,6 +887,16 @@ mod tests {
         while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn first_masked_draw_observes_the_finished_build() {
+        // An empty stage list is refused. Even with the worker queue occupied, the draw must
+        // distinguish that final result from a twin that could still become ready next frame.
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(masked_for(&p, &p.formats).is_none());
         assert!(matches!(p.made.get(), Some(None)));
     }
 
