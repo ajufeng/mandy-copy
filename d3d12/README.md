@@ -212,9 +212,11 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
    is shown. Ported from fxceless/victory-gta6 pull request 1189 (Tissma95),
    without its FSR stand-in (the own upscaler is used instead).
 10. **Title patches** (`crates/leonida-loader/src/hooks.rs`, `lib.rs`,
-    `windows.rs`): render scale, own upscaler, and `LEONIDA_NO_WATCHDOG`
-    (keeps the title's watchdog from ending a slow frame), taken from the
-    leonida-perf patches.
+    `windows.rs`): render scale, own upscaler, and the watchdog's patch
+    (keeps the title's watchdog from ending a slow frame; on unless
+    `LEONIDA_NO_WATCHDOG=0`, as trustno1-coder/VIctory-NVIDIA and
+    KyleS98/VIctory-Neo quiet it by default), taken from the leonida-perf
+    patches.
 11. **Ray walks end at the root** (`crates/leonida-shader/src/emit/intersect.rs`,
     `crates/leonida-gpu/src/shader_cache.rs`): the `LEONIDA_BVH_MISS` switch, made
     part of the shader cache key so translated shaders with and without it are

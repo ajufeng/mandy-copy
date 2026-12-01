@@ -26,10 +26,10 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return make(&dir, &these);
+        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
     }
     let began = Instant::now();
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -82,7 +82,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, None, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -127,7 +127,153 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    // Leonida: then into the pipeline library, where the game looks them up first: those made for this
+    // translation (this time or before), in the order they were made in.
+    let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let made_now: HashSet<&str> = made_now
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == fingerprint)
+        .map(|(_, key)| key)
+        .collect();
+    let mut wanted: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            made_now.contains(key) && !bad.contains(key) && (!used || early.contains(key))
+        })
+        .collect();
+    wanted.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    wanted.truncate(limit.unwrap_or(usize::MAX));
+    store_in_library(&dir, &fingerprint, &keys, &wanted);
     Ok(())
+}
+
+/// Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`,
+/// on unless `0`).
+fn library_store_on() -> bool {
+    std::env::var("LEONIDA_WARM_LIBRARY").map_or(true, |v| v.trim() != "0")
+}
+
+/// Leonida: the pipelines of `wanted` not yet put into the pipeline library for this translation
+/// (`library-done.txt`, as `warm-done.txt`) are put there by one process of their own
+/// ([`store_these`]): loaded from the library by the name the game looks each up by, or made again
+/// (from the driver's cache, which the processes before filled: some milliseconds each) and stored,
+/// then the library is written. They are noted as done only once it is written.
+///
+/// The precompile left its pipelines to the driver's own cache on disk, and the game's runs did not
+/// take them from it: right after a precompile that had made them, 1,100 to 2,300 pipelines were
+/// "being made" in the first world frames (runs d257, d285, d286, d287), compiled again at a few to
+/// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
+/// none of the driver's files was written in the four minutes of d287's compiling. The game loads
+/// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
+fn store_in_library(dir: &Path, fingerprint: &str, keys: &[String], wanted: &[usize]) {
+    if !library_store_on() || wanted.is_empty() {
+        return;
+    }
+    let done_file = dir.join("library-done.txt");
+    // A library begun anew holds none of them.
+    let listed = if dir.join("host-pipelines.bin").exists() {
+        std::fs::read_to_string(&done_file).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let stored: HashSet<&str> = listed
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(of, _)| *of == fingerprint)
+        .map(|(_, key)| key)
+        .collect();
+    let todo: Vec<usize> = wanted.iter().copied().filter(|&n| !stored.contains(keys[n].as_str())).collect();
+    if todo.is_empty() {
+        return;
+    }
+    // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
+    // again for it: every start would lose that time.
+    let failed_file = dir.join("library-failed.txt");
+    let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
+    if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
+        println!("the pipeline library is not written for this translation (its store failed twice)");
+        return;
+    }
+    println!("{} pipelines to put into the pipeline library", todo.len());
+    let began = Instant::now();
+    let mut there = Vec::new();
+    let mut count = 0;
+    let listed = dir.join("library-todo.txt");
+    let list: Vec<String> = todo.iter().map(usize::to_string).collect();
+    if let Err(e) = std::fs::write(&listed, list.join(",")) {
+        println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
+        return;
+    }
+    let (_, ended) = child(&todo, Some(&listed), |n, _, kept| {
+        if kept {
+            there.push(n);
+        }
+        count += 1;
+        if count % 1000 == 0 {
+            println!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+        }
+    });
+    let _ = std::fs::remove_file(&listed);
+    match ended {
+        None => {
+            let lines: String = there.iter().map(|&n| format!("{fingerprint} {}\n", keys[n])).collect();
+            let noted = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&done_file)
+                .and_then(|mut f| f.write_all(lines.as_bytes()));
+            if let Err(e) = noted {
+                println!("the pipeline library's list could not be written: {e}");
+            }
+            println!(
+                "{} of {} in the pipeline library, written in {:.0} s",
+                there.len(),
+                todo.len(),
+                began.elapsed().as_secs_f64()
+            );
+        }
+        Some(why) => {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&failed_file)
+                .and_then(|mut f| writeln!(f, "{fingerprint}"));
+            println!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+        }
+    }
+}
+
+/// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
+fn store_these(dir: &Path, these: &str) -> Result<()> {
+    let these = match these.strip_prefix('@') {
+        Some(file) => std::fs::read_to_string(file).context("--these @file")?,
+        None => these.to_owned(),
+    };
+    let these: Vec<usize> = these.trim().split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    let cfg = leonida_core::Config::load()?;
+    // As the game has them, before the host device is made: the library, and beside it the list the
+    // static samplers' places follow.
+    known::use_library(dir.to_path_buf());
+    leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let mut out = std::io::stdout();
+    // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
+    known::store(dir, &these, threads, |n, came| {
+        let told = match came {
+            None => writeln!(out, "at {n}"),
+            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            std::process::exit(1);
+        }
+    });
+    // (A line before the write, which takes a while: whoever waits hears from us.)
+    let _ = writeln!(out, "saving").and_then(|()| out.flush());
+    known::save_library();
+    let _ = out.flush();
+    // Only a process that wrote the library ends well.
+    std::process::exit(0)
 }
 
 /// Whether a pipeline that got no host pipeline in the warm's process is written to
@@ -152,18 +298,24 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
-    let list: Vec<String> = these.iter().map(usize::to_string).collect();
+fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+    // (The store's list is in a file: thousands of numbers do not fit a command line.)
+    let list = match store {
+        Some(file) => format!("@{}", file.display()),
+        None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
+    };
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
-            .spawn()
+        let mut command = Command::new(exe);
+        command.args(["warm", "--these", &list]);
+        if store.is_some() {
+            command.arg("--store");
+        } else {
+            // (The store is one process the launcher waits for: not idle.)
+            command.creation_flags(IDLE_PRIORITY_CLASS);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };
     let Some(out) = process.stdout.take() else { return (these.len(), None) };

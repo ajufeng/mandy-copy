@@ -48,6 +48,16 @@ class Fake:
                 self.log.append(f"{stamp(t)}  DEBUG leonida_gpu::frame: present token=1")
                 t += gap
 
+    def memory(self, t, private, used, budget=8000, left=3000, shared=500):
+        """The runtime's video memory line and memory line, as a diagnostics build writes them every 5 s."""
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::host: video memory as the system counts it, with the memory "
+                        f"line: the card's own: budget {budget} MB, in use {used} MB, 100 MB could still be reserved, "
+                        f"0 MB reserved; the PC's shared with the card: budget 16000 MB, in use {shared} MB, 0 MB could "
+                        f"still be reserved, 0 MB reserved (the layer reserves none)")
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::copystat: memory: {private} MB private ({private // 2} MB of it "
+                        f"in memory; the PC has 15000 MB free and {left} MB left to commit); host copies of title "
+                        f"memory: 1 alive 1 MB, of them 0 windows outside buffers 0 MB")
+
     def clean_stop(self, t, exit_code=0):
         self.event(t, "stop_requested", reason="target")
         self.log.append(f"{stamp(t + 0.1)}  INFO leonida_hle::modules::lifecycle: window closed: suspending the title constrained=0 routines=1")
@@ -208,6 +218,27 @@ class Measures(unittest.TestCase):
         self.assertAlmostEqual(s["times"]["world_at_s"], 70.0, places=3)
         self.assertEqual(s["fps"]["under_2_at_s"], 300.0)
         self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
+
+    def test_memory_peaks_come_from_the_runtimes_memory_lines(self):
+        f = passing()
+        for i, t in enumerate(range(70, 390, 5)):
+            # Private bytes grow, the PC's commit left shrinks, the card goes over its budget from 200 s on.
+            f.memory(t, 20000 + 10 * i, 7000 if t < 200 else 9000, left=3000 - i, shared=500 + i)
+        m = f.summarize()["memory"]
+        self.assertEqual((m["source"], m["lines"]), ("memory lines", 64))
+        self.assertEqual((m["private_max_mb"], m["private_max_at_s"]), (20630, 385.0))
+        self.assertEqual(m["in_memory_max_mb"], 10315)
+        self.assertEqual((m["pc_commit_left_min_mb"], m["pc_commit_left_min_at_s"]), (2937, 385.0))
+        self.assertEqual((m["vram_in_use_max_mb"], m["vram_max_at_s"], m["vram_budget_at_max_mb"]), (9000, 200.0, 8000))
+        self.assertEqual(m["vram_over_budget_s"], 185.0)
+        self.assertEqual(m["shared_in_use_max_mb"], 563)
+
+    def test_a_build_without_memory_lines_gives_no_memory_peaks(self):
+        m = passing().summarize()["memory"]
+        self.assertIsNone(m["source"])
+        self.assertEqual(m["lines"], 0)
+        self.assertIsNone(m["private_max_mb"])
+        self.assertIsNone(m["vram_in_use_max_mb"])
 
     def test_without_present_lines_the_frame_lines_give_the_rate(self):
         f = Fake()

@@ -562,6 +562,38 @@ stops at 1,000. If something makes static samplers on the device before the list
 runs and not in others, those runs fall back to the driver; the log then names the file
 to delete to begin anew.
 
+### The precompile and the game's pipelines (2026-12-01)
+
+Right after a precompile (`leonida warm`) that had just made the 4,875 pipelines earlier runs drew
+with, the game compiled 1,100 to 2,300 of them again in the world (runs d257, d285, d286, d287): a
+few to thirty a second, frames of 2 to 10 s for minutes (the launcher waits up to 10 s a frame for a
+pipeline), up to 3,800 draws a frame dropped in the first world frames. Two causes, both fixed:
+
+- **The precompile's processes had no places.** `places::start` took the list's folder from the
+  library's, which only the title's run sets, so in those processes a static sampler took the place
+  its first pipeline gave it, and the driver kept their pipelines under other places than the
+  game's. They now make the listed samplers first, as the game does, and write nothing to the list
+  (`places::use_list`). On the card (`what_a_precompile_makes_the_game_finds_in_the_drivers_cache`):
+  precompiled with the list, a compute and a graphics pipeline took 11.0 and 4.4 ms and a game-like
+  process then 1.1 and 0.8 ms; without it, 12.8 and 4.5, then 9.0 and 5.3 (compiled again).
+- **The driver's cache on disk does not keep what the precompile compiles.** Of 400 pipelines the
+  precompile of run d287 had made, 116 were compiled again by the next process to ask for them (138 s
+  in all; the other 284 about 2 ms each), with the launcher's own settings and with none alike; and in
+  the four minutes run d287's game compiled 1,700 pipelines, none of the driver's files for it was
+  written. The pipeline library is ours, and the game looks there first (a run of 2026-11-27: 2,338
+  loaded, none made), but only a run that ends normally writes it, so test runs never did, and on
+  this PC it was last written on 2026-11-29. The precompile now puts its pipelines into the library
+  itself (`warm --store`: one process with the library and the list in use as the game has them, on
+  8 threads; `library-done.txt`; `LEONIDA_WARM_LIBRARY=0` leaves it alone). The first store after a
+  change of the translator took 388 s for 4,875 (the driver's cache still had about 70 % of them),
+  and the library grew from 1.64 to 2.02 GB. In the run after it (d289) the game loaded 3,540
+  pipelines from the library and made 74; some 700 were still being loaded when the world came up,
+  at 112 to 122 ms a frame instead of seconds, against 2,000 being compiled in d287.
+
+The checks of a precompile against a fresh driver cache use test runs that end by a forced stop,
+which writes neither the library nor (it seems) the driver's cache: a storm in the run after one is
+what the next start of the game would meet too.
+
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
@@ -1167,6 +1199,16 @@ the card's own 55 ms.
   and -1.00 +-0.90, the submitting thread -2.88 +-0.50 and -2.62 +-0.49, the card -0.58 and -0.27. A gain of about a
   millisecond a frame, three of the submitting thread; what it risks is a quiet texture's change seen up to 16 turns
   late, which a tour with it on is to show.
+  The hash itself (`texture::digest`, over a texture's memory at every check that is not skipped, and over all of it the
+  first time it is seen) was a fold of 64x64-bit multiplications that ran at 23.5 GB/s at every size from 16 KiB to
+  256 MiB: the multiplications were its limit, not the memory. Eight lanes of AES rounds (`texture::digest_aes`, with
+  AES-NI, the folded one without) run at 139, 121, 108, 114 and 70 GB/s on 16 KiB, 256 KiB, 2 MiB, 32 MiB and 256 MiB
+  (best of five, `digest_speeds`, a Ryzen 7 7800X3D: 4.6-5.9 times from cache, 2.9 times from memory). A first version,
+  whose lanes met by one round, had pairs of one-bit changes with one digest (1,328 in a million with four lanes; the
+  test of pairs has the eight-lane form as its negative control, 83 in its pairs); with each lane through two rounds before they meet, none in 2.2 million pairs (the
+  test as first run, with every third bit of the 520 bytes; it keeps every seventh to take 7 s), as with the folded
+  one. No frame time was taken with it: the 38 to 40 MB of guarded textures the code counted for one
+  save a frame are 1.7 ms at 23.5 GB/s and 0.3 to 0.6 ms at the speeds above, on the submitting thread.
 - **Open: the copies behind aliased views could go.** The title reads R32_UINT textures its compute programs write
   through R9G9B9E5 views it places over them, and the host copies the texels into a texture of the view's format
   through a buffer (`texture::alias`; 1.0 ms of a timing run's frame for the 2560x1440 one, about 1.6 ms with the

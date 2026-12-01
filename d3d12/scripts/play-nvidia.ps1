@@ -772,7 +772,7 @@ if (-not $NoPrecompile) {
                 $warmArgs += '--again'
             }
         }
-        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in' } |
+        & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
             ForEach-Object { Write-Host "  $_" }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
