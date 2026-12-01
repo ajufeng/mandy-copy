@@ -2207,15 +2207,16 @@ fn published(start: usize, end: usize) -> bool {
 /// name (note 0016's D0 storm attribution): [`is_view`], [`uncommitted_end`],
 /// [`readable_view`], [`allocation_end`], [`rearm_guard`] and
 /// [`writable_region`], and in `inplace` the range [`kind_of`] and
-/// [`private_whole`] asks.
+/// [`private_whole`] asks; and how many askings of cold copies the backoff
+/// skipped (`LEONIDA_WATCH_BACKOFF`).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
+static ASKS: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const ASK_NAMES: [&str; 21] = [
+pub(crate) const ASK_NAMES: [&str; 22] = [
     "kernel_asks",
     "kernel_kib",
     "ranges_by_bits",
@@ -2237,6 +2238,7 @@ pub(crate) const ASK_NAMES: [&str; 21] = [
     "writable_region_asks",
     "kind_of_asks",
     "private_whole_asks",
+    "watch_backoff_skips",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2246,13 +2248,13 @@ pub(crate) fn tally(what: usize, n: u64) {
 
 /// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 21] {
+pub(crate) fn asks() -> [u64; 22] {
     crate::ab::take(&ASKS, &ASKS_TAKEN)
 }
 
 /// [`ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn ask_totals() -> [u64; 21] {
+pub(crate) fn ask_totals() -> [u64; 22] {
     crate::ab::load(&ASKS)
 }
 
