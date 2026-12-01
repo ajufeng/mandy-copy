@@ -1513,18 +1513,41 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// The batches of a call, or `None` if the pointer cannot be used: a
+/// zero-length slice needs no pointer at all, and a non-null one must be
+/// aligned for `PageBatch`.
+///
+/// # Safety
+/// If `count > 0` and `batches` is non-null and aligned for `PageBatch`, it
+/// must point to `count` initialized, readable `PageBatch` values valid for `'a`.
+unsafe fn page_batches<'a>(batches: *const PageBatch, count: u32) -> Option<&'a [PageBatch]> {
+    if count == 0 {
+        return Some(&[]);
+    }
+    if batches.is_null() || !(batches as usize).is_multiple_of(align_of::<PageBatch>()) {
+        return None;
+    }
+    // SAFETY: caller upholds the pointer contract when `count > 0`, non-null, and aligned.
+    Some(unsafe { std::slice::from_raw_parts(batches, count as usize) })
+}
+
 /// The ranges of a batch, or `None` if the pointer cannot be used: a
 /// zero-length slice needs no pointer at all (a title that passes a null or
 /// misaligned one with `count == 0` is fine), and a non-null one must be
 /// aligned for `PageRange`.
-fn batch_ranges(b: &PageBatch) -> Option<&[PageRange]> {
+///
+/// # Safety
+/// If `b.count > 0` and `b.ranges` is non-null and aligned for `PageRange`, it
+/// must point to `b.count` initialized, readable `PageRange` values valid for
+/// the lifetime of `b`.
+unsafe fn batch_ranges(b: &PageBatch) -> Option<&[PageRange]> {
     if b.count == 0 {
         return Some(&[]);
     }
     if b.ranges.is_null() || !(b.ranges as usize).is_multiple_of(align_of::<PageRange>()) {
         return None;
     }
-    // SAFETY: `count` aligned ranges at a non-null pointer, as the batch says.
+    // SAFETY: caller upholds the pointer contract when `b.count > 0`, non-null, and aligned.
     Some(unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) })
 }
 
@@ -1540,12 +1563,17 @@ fn map_range(
     map: &mut impl FnMut(u64, u64, u64) -> bool,
 ) -> Option<(bool, u64)> {
     let len = u64::from(r.count) * PAGE;
+    let after = at.checked_add(len)?;
     let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-    let source = || pool.checked_add(u64::from(r.start) * PAGE);
+    let source = |span: u64| {
+        let from = pool.checked_add(u64::from(r.start) * PAGE)?;
+        from.checked_add(span)?;
+        Some(from)
+    };
     let ok = match r.kind {
-        0 if inside(r.count) => map(at, source()?, len),
+        0 if inside(r.count) => map(at, source(len)?, len),
         1 if inside(1) => {
-            let from = source()?;
+            let from = source(PAGE)?;
             let mut every = true;
             for k in 0..u64::from(r.count) {
                 let to = at.checked_add(k.checked_mul(PAGE)?)?;
@@ -1557,7 +1585,7 @@ fn map_range(
         3 => true,
         _ => false,
     };
-    Some((ok, at.checked_add(len)?))
+    Some((ok, after))
 }
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
@@ -1580,16 +1608,15 @@ extern "system" fn copy_page_mappings(
     };
     // The console shim refuses flags it does not know and reports a mapping
     // that failed instead of returning S_OK for it.
-    if flags != 0 || batches.is_null() && count > 0 {
+    // SAFETY: the title passes `count` batches for the duration of this call.
+    let Some(batches) = (flags == 0).then(|| unsafe { page_batches(batches, count) }).flatten() else {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(flags, count, "CopyPageMappings refused: flags that are not known, or no batches"));
+        ONCE.call_once(|| {
+            tracing::warn!(flags, count, "CopyPageMappings refused: flags that are not known, or invalid batches")
+        });
         return E_INVALIDARG;
-    }
+    };
     let _called = crate::timeline::span("the title's CopyPageMappings");
-    let batches = (count > 0).then(|| {
-        // SAFETY: the title passes `count` batches.
-        unsafe { std::slice::from_raw_parts(batches, count as usize) }
-    });
     let (mut ok, mut left_out) = (true, false);
     let many = crate::resource::many_page_mapper();
     let later = crate::resource::later_page_mapper().filter(|_| alias_behind());
@@ -1601,8 +1628,9 @@ extern "system" fn copy_page_mappings(
         }
         _ => map(to, from, len),
     };
-    for b in batches.into_iter().flatten() {
-        let Some(ranges) = batch_ranges(b) else {
+    for b in batches {
+        // SAFETY: each batch's `ranges` points to `b.count` entries for this call.
+        let Some(ranges) = (unsafe { batch_ranges(b) }) else {
             left_out = true;
             continue;
         };
@@ -1714,14 +1742,18 @@ mod tests {
     #[test]
     fn a_zero_length_batch_needs_no_ranges_pointer() {
         let b = PageBatch { destination: 0, count: 0, ranges: std::ptr::null() };
-        assert!(batch_ranges(&b).is_some_and(|r| r.is_empty()));
+        // SAFETY: `count == 0` never dereferences `ranges`.
+        assert!(unsafe { batch_ranges(&b) }.is_some_and(|r| r.is_empty()));
         // A misaligned pointer is harmless when there is no range to read.
         let b = PageBatch { destination: 0, count: 0, ranges: 1usize as *const PageRange };
-        assert!(batch_ranges(&b).is_some_and(|r| r.is_empty()));
+        // SAFETY: `count == 0` never dereferences `ranges`.
+        assert!(unsafe { batch_ranges(&b) }.is_some_and(|r| r.is_empty()));
         let b = PageBatch { destination: 0, count: 1, ranges: std::ptr::null() };
-        assert!(batch_ranges(&b).is_none());
+        // SAFETY: null pointer is rejected before dereferencing.
+        assert!(unsafe { batch_ranges(&b) }.is_none());
         let b = PageBatch { destination: 0, count: 1, ranges: 1usize as *const PageRange };
-        assert!(batch_ranges(&b).is_none());
+        // SAFETY: misaligned pointer is rejected before dereferencing.
+        assert!(unsafe { batch_ranges(&b) }.is_none());
     }
 
     #[test]
@@ -1740,11 +1772,46 @@ mod tests {
 
     #[test]
     fn a_wrapping_source_or_next_range_is_refused() {
-        let mut map = |_, _, _| true;
+        let mut calls = Vec::new();
+        // Source start wraps `pool + start * PAGE`.
         let r = PageRange { kind: 0, start: 1, count: 1 };
-        assert_eq!(map_range(&r, u64::MAX - 1, u32::MAX, 0x1000, &mut map), None);
-        let r = PageRange { kind: 3, start: 0, count: 1 };
-        assert_eq!(map_range(&r, 0, 0, u64::MAX - 1, &mut map), None);
+        assert_eq!(
+            map_range(&r, u64::MAX - 1, u32::MAX, 0x1000, &mut |a, b, c| {
+                calls.push((a, b, c));
+                true
+            }),
+            None
+        );
+        // Source end wraps `from + len` (kind 0) and `from + PAGE` (kind 1).
+        let r = PageRange { kind: 0, start: 0, count: 2 };
+        assert_eq!(
+            map_range(&r, u64::MAX - PAGE, 2, 0x1000, &mut |a, b, c| {
+                calls.push((a, b, c));
+                true
+            }),
+            None
+        );
+        let r = PageRange { kind: 1, start: 0, count: 1 };
+        assert_eq!(
+            map_range(&r, u64::MAX - 1, 1, 0x1000, &mut |a, b, c| {
+                calls.push((a, b, c));
+                true
+            }),
+            None
+        );
+        // Destination wraps `at + len` for every kind without invoking `map`.
+        for kind in [0u32, 1, 2, 3] {
+            let r = PageRange { kind, start: 0, count: 2 };
+            assert_eq!(
+                map_range(&r, 0x1000, 4, u64::MAX - PAGE, &mut |a, b, c| {
+                    calls.push((a, b, c));
+                    true
+                }),
+                None,
+                "kind {kind} must reject wrapping destination"
+            );
+        }
+        assert!(calls.is_empty(), "wrapping ranges must not invoke map: {calls:?}");
     }
 
     #[test]
@@ -1759,6 +1826,64 @@ mod tests {
         assert!(ok);
         assert_eq!(after, 0x2000 + 2 * PAGE);
         assert_eq!(calls, [(0x2000, 0x1000 + PAGE, PAGE), (0x2000 + PAGE, 0x1000 + PAGE, PAGE)]);
+    }
+
+    #[test]
+    fn ranges_past_the_pool_end_are_refused() {
+        let mut calls = Vec::new();
+        // Kind 0: exact fit at `pool_pages` succeeds, one page past fails without mapping.
+        let exact = PageRange { kind: 0, start: 2, count: 3 };
+        assert_eq!(
+            map_range(&exact, 0x1000, 5, 0x2000, &mut |to, from, len| {
+                calls.push((to, from, len));
+                true
+            }),
+            Some((true, 0x2000 + 3 * PAGE))
+        );
+        assert_eq!(calls.len(), 1);
+        let past = PageRange { kind: 0, start: 2, count: 4 };
+        assert_eq!(
+            map_range(&past, 0x1000, 5, 0x2000, &mut |to, from, len| {
+                calls.push((to, from, len));
+                true
+            }),
+            Some((false, 0x2000 + 4 * PAGE))
+        );
+        assert_eq!(calls.len(), 1);
+        // Kind 1: `start == pool_pages - 1` succeeds, `start == pool_pages` fails.
+        let one_ok = PageRange { kind: 1, start: 4, count: 2 };
+        assert_eq!(
+            map_range(&one_ok, 0x1000, 5, 0x2000, &mut |to, from, len| {
+                calls.push((to, from, len));
+                true
+            }),
+            Some((true, 0x2000 + 2 * PAGE))
+        );
+        assert_eq!(calls.len(), 3);
+        let one_past = PageRange { kind: 1, start: 5, count: 2 };
+        assert_eq!(
+            map_range(&one_past, 0x1000, 5, 0x2000, &mut |to, from, len| {
+                calls.push((to, from, len));
+                true
+            }),
+            Some((false, 0x2000 + 2 * PAGE))
+        );
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[test]
+    fn page_batches_rejects_null_and_misaligned_pointers() {
+        let misaligned = std::ptr::without_provenance::<PageBatch>(1);
+        // SAFETY: `count == 0`, null, and misaligned pointers are never dereferenced.
+        unsafe {
+            assert!(page_batches(std::ptr::null(), 0).is_some_and(|s| s.is_empty()));
+            assert!(page_batches(misaligned, 0).is_some_and(|s| s.is_empty()));
+            assert!(page_batches(std::ptr::null(), 1).is_none());
+            assert!(page_batches(misaligned, 1).is_none());
+        }
+        let batch = PageBatch { destination: 0x2000, count: 0, ranges: std::ptr::null() };
+        // SAFETY: `&batch` points to 1 initialized, aligned `PageBatch`.
+        assert_eq!(unsafe { page_batches(&batch, 1) }.map(<[PageBatch]>::len), Some(1));
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
