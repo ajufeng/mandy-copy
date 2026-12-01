@@ -87,9 +87,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 }
 
 /// What this module said since the start, for the memory lines ([`line`]):
-/// looks once a second ([`refresh`]), those under pressure, those of them
-/// with commit above where pressure by commit begins (4 GiB: the pressure was
-/// physical memory's), those with commit under [`critical_commit`]'s 1.5 GiB;
+/// looks once a second ([`refresh`]), those under pressure, those under
+/// pressure from physical memory alone at the active thresholds, those with
+/// commit under [`critical_commit`]'s 1.5 GiB;
 /// texture passes asked for and refused for a failed allocation and for the
 /// reserve ([`admit_texture_pass`]); new staging buffers asked for and
 /// refused likewise ([`allow_staging_growth`]); allocations that failed for
@@ -126,8 +126,8 @@ pub(crate) fn line() {
         bytes => bytes >> 20,
     };
     tracing::info!(
-        "memory, the PC's (residency), since the start: {} looks a second apart, {} under pressure ({} of them with more than 4 GiB left to commit: \
-         by physical memory alone), {} with less than 1.5 GiB left to commit; the least seen: {} MB of physical memory free, {} MB left to commit; \
+        "memory, the PC's (residency), since the start: {} looks a second apart, {} under pressure ({} by physical memory alone), \
+         {} with less than 1.5 GiB left to commit; the least seen: {} MB of physical memory free, {} MB left to commit; \
          texture passes asked for {}, refused {} after a failed allocation and {} for the reserve; new staging buffers ahead asked for {}, refused {} \
          and {}; allocations failed for want of memory {}; commit critical in {} of {} questions; now {} (LEONIDA_COMMIT_FLOOR: {})",
         n[SAID_LOOKS],
@@ -177,12 +177,16 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+fn next_pressure(was: bool, physical: u64, commit: u64) -> (bool, bool) {
+    let (physical_pressure, commit_pressure) = if was {
+        (physical < 5 * GIB, commit < 6 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
-    }
+        (physical <= 3 * GIB, commit <= 4 * GIB)
+    };
+    (
+        physical_pressure || commit_pressure,
+        physical_pressure && !commit_pressure,
+    )
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -191,11 +195,11 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let (pressure, physical_only) = next_pressure(was, physical, commit);
     count(SAID_LOOKS);
     if pressure {
         count(SAID_PRESSURED);
-        if commit > 4 * GIB {
+        if physical_only {
             count(SAID_PRESSURED_PHYSICAL);
         }
     }
@@ -278,12 +282,38 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB).0);
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB).0);
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB).0);
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB).0);
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB).0);
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB).0);
+    }
+
+    #[test]
+    fn physical_only_pressure_uses_the_active_thresholds() {
+        for (was, physical, commit, expected_pressure, expected_physical_only) in [
+            (true, 6 * GIB, 5 * GIB, true, false),
+            (true, 4 * GIB, 5 * GIB, true, false),
+            (false, 3 * GIB, 4 * GIB + 1, true, true),
+            (false, 3 * GIB, 4 * GIB, true, false),
+            (false, 3 * GIB + 1, 4 * GIB, true, false),
+            (false, 3 * GIB + 1, 4 * GIB + 1, false, false),
+            (true, 5 * GIB - 1, 6 * GIB, true, true),
+            (true, 5 * GIB - 1, 6 * GIB - 1, true, false),
+            (true, 5 * GIB, 6 * GIB - 1, true, false),
+            (true, 5 * GIB, 6 * GIB, false, false),
+        ] {
+            let (pressure, physical_only) = next_pressure(was, physical, commit);
+            assert_eq!(
+                pressure, expected_pressure,
+                "was={was}, physical={physical}, commit={commit}"
+            );
+            assert_eq!(
+                physical_only, expected_physical_only,
+                "was={was}, physical={physical}, commit={commit}"
+            );
+        }
     }
 
     #[test]
