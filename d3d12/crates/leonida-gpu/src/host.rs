@@ -6369,6 +6369,16 @@ impl Host {
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
+        // A software adapter answers that it supports the test and then does not gate the draw:
+        // `OMSetDepthBounds` is accepted and every fragment passes (measured on WARP, which is
+        // what a CI runner without a card gets, and the same frame reads back 255 instead of 0).
+        // The query is right about the API surface and wrong about the driver, so the answer is
+        // no for a software adapter.
+        if crate::indirect::adapter_of(&self.device)
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+        {
+            return false;
+        }
         *BOUNDS.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
             // SAFETY: writes `options` of the given size.

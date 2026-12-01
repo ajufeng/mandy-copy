@@ -326,7 +326,7 @@ fn widest(device: &ID3D12Device) -> u32 {
 const WIDE: u32 = 1 << 20;
 
 /// The description of `device`'s adapter.
-fn adapter_of(device: &ID3D12Device) -> Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> {
+pub(crate) fn adapter_of(device: &ID3D12Device) -> Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
