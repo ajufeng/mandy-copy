@@ -28,82 +28,35 @@ pub(crate) fn vertex_input_dynamic_states(
     out
 }
 
-pub(crate) fn pre_raster_dynamic_states(caps: &DeviceCapabilities) -> SmallVec<[vk::DynamicState; 12]> {
+pub(crate) fn pre_raster_dynamic_states(caps: &DeviceCapabilities) -> SmallVec<[vk::DynamicState; 4]> {
     let mut out = SmallVec::new();
-    out.extend_from_slice(&[
-        vk::DynamicState::VIEWPORT,
-        vk::DynamicState::SCISSOR,
-        vk::DynamicState::DEPTH_BIAS,
-    ]);
     if caps.extended_dynamic_state {
-        out.extend_from_slice(&[vk::DynamicState::CULL_MODE, vk::DynamicState::FRONT_FACE]);
-    }
-    if caps.extended_dynamic_state2 {
         out.extend_from_slice(&[
-            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
         ]);
-    }
-    if caps.extended_dynamic_state3 {
-        if caps.eds3_polygon_mode {
-            out.push(vk::DynamicState::POLYGON_MODE_EXT);
-        }
-        if caps.eds3_depth_clamp_enable {
-            out.push(vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT);
-        }
-        if caps.eds3_depth_clip_enable {
-            out.push(vk::DynamicState::DEPTH_CLIP_ENABLE_EXT);
-        }
+    } else {
+        out.extend_from_slice(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
     }
     out
 }
 
 pub(crate) fn fragment_shader_dynamic_states(
     caps: &DeviceCapabilities,
-) -> SmallVec<[vk::DynamicState; 12]> {
+) -> SmallVec<[vk::DynamicState; 4]> {
     let mut out = SmallVec::new();
-    out.extend_from_slice(&[
-        vk::DynamicState::STENCIL_REFERENCE,
-        vk::DynamicState::STENCIL_COMPARE_MASK,
-        vk::DynamicState::STENCIL_WRITE_MASK,
-    ]);
+    out.push(vk::DynamicState::STENCIL_REFERENCE);
     if caps.depth_bounds {
         out.push(vk::DynamicState::DEPTH_BOUNDS);
-    }
-    if caps.extended_dynamic_state {
-        out.extend_from_slice(&[
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-        ]);
-        if caps.depth_bounds {
-            out.push(vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE);
-        }
     }
     out
 }
 
 pub(crate) fn fragment_output_dynamic_states(
-    caps: &DeviceCapabilities,
-) -> SmallVec<[vk::DynamicState; 8]> {
+    _caps: &DeviceCapabilities,
+) -> SmallVec<[vk::DynamicState; 2]> {
     let mut out = SmallVec::new();
     out.push(vk::DynamicState::BLEND_CONSTANTS);
-    if caps.extended_dynamic_state3 {
-        if caps.eds3_color_write_mask {
-            out.push(vk::DynamicState::COLOR_WRITE_MASK_EXT);
-        }
-        if caps.eds3_sample_mask {
-            out.push(vk::DynamicState::SAMPLE_MASK_EXT);
-        }
-        if caps.eds3_color_blend_enable {
-            out.push(vk::DynamicState::COLOR_BLEND_ENABLE_EXT);
-        }
-        if caps.eds3_color_blend_equation {
-            out.push(vk::DynamicState::COLOR_BLEND_EQUATION_EXT);
-        }
-    }
     out
 }
 
@@ -203,6 +156,7 @@ pub(crate) fn fragment_shader_part_digest(desc: &GraphicsPsoDesc, retain_lto: bo
     }
     hash_spec_params(&mut h, desc.spec_params);
     h.update(&desc.sample_count.as_raw().to_le_bytes());
+    h.update(&desc.sample_mask.to_le_bytes());
     h.update(&desc.rendering.view_mask.to_le_bytes());
     h.update(&desc.rendering.depth_format.as_raw().to_le_bytes());
     h.update(&desc.rendering.stencil_format.as_raw().to_le_bytes());
@@ -234,6 +188,7 @@ pub(crate) fn fragment_output_part_digest(desc: &GraphicsPsoDesc, retain_lto: bo
     h.update(b"gpl-fo-v2\0");
     h.update(&[u8::from(retain_lto)]);
     h.update(&desc.sample_count.as_raw().to_le_bytes());
+    h.update(&desc.sample_mask.to_le_bytes());
     h.update(&desc.rendering.view_mask.to_le_bytes());
     h.update(&desc.rendering.depth_format.as_raw().to_le_bytes());
     h.update(&desc.rendering.stencil_format.as_raw().to_le_bytes());

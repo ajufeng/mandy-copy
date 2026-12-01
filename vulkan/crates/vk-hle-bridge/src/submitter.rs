@@ -20,8 +20,8 @@ use vk_replay::{
     VulkanSubAllocator,
 };
 use vk_scheduler::{
-    ALL_QUEUE_ROLES, DispatchOutcome, QUEUE_ROLE_COUNT, SchedulerHandle, SubmissionReceipt,
-    SubmitWork, WaitSet, extract_segment_writes, queue_role_index,
+    ALL_QUEUE_ROLES, QUEUE_ROLE_COUNT, SchedulerHandle, SubmissionReceipt, SubmitWork, WaitSet,
+    extract_segment_writes, queue_role_index,
 };
 use vk_textures::TextureRegistry;
 
@@ -29,48 +29,15 @@ use crate::bindless_descriptors::BridgeDescriptorManager;
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::error::BridgeError;
 use crate::sparse_bridge::LiveSparseBridge;
-pub use crate::submitter_helpers::OwnedRenderTexture;
-use crate::submitter_helpers::{OwnedGpuImage, emit_initial_dynamic_state_defaults};
-use crate::submitter_hooks::{InFlightBatch, PresentRetireState, QueueCommandPool};
-
-/// Snapshot of a bound image resource ready to be read by `vk_present::PresentComposer`.
-#[derive(Clone, Copy, Debug)]
-pub struct PresentSourceInfo {
-    pub image: vk::Image,
-    pub view: vk::ImageView,
-    pub format: vk::Format,
-    pub extent: SurfaceExtent,
-    pub layout: vk::ImageLayout,
-}
-
-/// Snapshot of a live GPU image's metadata for Bindless Set 0 descriptor updates.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ImageDescriptorInfo {
-    pub image: vk::Image,
-    pub view: vk::ImageView,
-    pub format: vk::Format,
-    pub aspects: vk::ImageAspectFlags,
-    pub mip_levels: u32,
-    pub array_layers: u32,
-    pub is_volume: bool,
-    pub supports_sampled: bool,
-    pub supports_storage: bool,
-}
-
-/// Outcome returned when [`LiveVulkanSubmitter`] replays and submits a command-list segment.
-#[derive(Clone, Debug)]
-pub struct SubmitSegmentOutcome {
-    pub dispatch: DispatchOutcome,
-    pub replay_stats: ReplayStats,
-}
-
-pub(crate) fn map_vk_err(op: &str, r: vk::Result) -> BridgeError {
-    if r == vk::Result::ERROR_DEVICE_LOST {
-        BridgeError::DeviceLost(format!("{op}: {r:?}"))
-    } else {
-        BridgeError::InvalidArgument(format!("{op}: {r:?}"))
-    }
-}
+use crate::submitter_helpers::OwnedGpuImage;
+use crate::submitter_hooks::{
+    InFlightBatch, PresentRetireState, QueueCommandPool, SubmitterAttachmentViewProvider,
+};
+pub(crate) use crate::submitter_render_tex::{ImageDescriptorInfo, map_vk_err};
+pub use crate::submitter_render_tex::{
+    OwnedRenderTexture, PresentSourceInfo, SubmitSegmentOutcome,
+};
+use crate::submitter_render_tex::emit_initial_dynamic_state_defaults;
 
 /// Live Vulkan command-IR replay and submission engine bridging `vk-cmd-ir`, `vk-replay`,
 /// `vk-pipelines`, `vk-textures`, and `vk-scheduler`.
@@ -83,7 +50,7 @@ pub struct LiveVulkanSubmitter {
     pub(crate) replay_pipelines: RwLock<Option<Arc<ReplayPipelines>>>,
     pub(crate) resources: RwLock<ReplayResourceTable>,
     pub(crate) owned_buffers: RwLock<FxHashMap<ResourceId, OwnedBdaBuffer>>,
-    pub(crate) owned_textures: RwLock<FxHashMap<ResourceId, OwnedGpuImage>>,
+    pub(crate) owned_textures: Arc<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
     pub(crate) owned_pipelines: RwLock<FxHashMap<PipelineId, Arc<CompiledPipeline>>>,
     pub(crate) texture_va_to_id: RwLock<FxHashMap<u64, ResourceId>>,
     pub(crate) sparse_bridge: RwLock<Option<Arc<LiveSparseBridge>>>,
@@ -117,8 +84,12 @@ impl LiveVulkanSubmitter {
     ) -> Result<Self, BridgeError> {
         let separate_ds = device.caps().separate_depth_stencil_layouts;
         let replay_pipelines = Arc::new(ReplayPipelines::new(Arc::clone(&device), layout.tier())?);
+        let owned_textures = Arc::new(RwLock::new(FxHashMap::default()));
         let mut resources = ReplayResourceTable::new(separate_ds);
         resources.set0_descriptor_set = set0_descriptor_set;
+        resources.set_attachment_view_provider(Arc::new(SubmitterAttachmentViewProvider::new(
+            Arc::downgrade(&owned_textures),
+        )));
 
         let suballoc = VulkanSubAllocator::new(Arc::clone(&device), DEFAULT_SUBALLOC_BLOCK_BYTES);
 
@@ -160,7 +131,7 @@ impl LiveVulkanSubmitter {
             replay_pipelines: RwLock::new(Some(replay_pipelines)),
             resources: RwLock::new(resources),
             owned_buffers: RwLock::new(FxHashMap::default()),
-            owned_textures: RwLock::new(FxHashMap::default()),
+            owned_textures,
             owned_pipelines: RwLock::new(FxHashMap::default()),
             texture_va_to_id: RwLock::new(FxHashMap::default()),
             sparse_bridge: RwLock::new(None),
@@ -388,7 +359,9 @@ impl LiveVulkanSubmitter {
         let seq = {
             let mut res = self.resources.write();
             res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
-            res.insert_view(view);
+            if let Some(view) = view {
+                res.insert_view(view);
+            }
             self.global_submit_seq.load(Ordering::Acquire)
         };
         if let Some(prev) = prev {
@@ -421,11 +394,13 @@ impl LiveVulkanSubmitter {
         let tex = textures.get(&id)?;
         Some(ImageDescriptorInfo {
             image: tex.raw(),
-            view: tex.view(),
+            image_type: tex.image_type(),
             format: tex.format(),
             aspects: tex.aspects(),
+            extent: tex.extent(),
             mip_levels: tex.mip_levels(),
             array_layers: tex.array_layers(),
+            samples: tex.samples(),
             is_volume: tex.is_volume(),
             supports_sampled: tex.supports_sampled(),
             supports_storage: tex.supports_storage(),
@@ -452,7 +427,7 @@ impl LiveVulkanSubmitter {
     ) -> ReplayPipelineEntry {
         let mut entry =
             ReplayPipelineEntry::from_compiled(&pso, None, None, false, is_mesh, &self.layout);
-        entry.dynamic_vertex_stride = dynamic_vertex_stride;
+        entry.dynamic_vertex_stride = dynamic_vertex_stride || pso.uses_dynamic_vertex_stride();
         entry.inline_vb_table = inline_vb_table;
         {
             let mut owned = self.owned_pipelines.write();

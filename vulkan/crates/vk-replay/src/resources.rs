@@ -8,170 +8,17 @@ use std::sync::Arc;
 use ash::vk;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
-use vk_backend::UnifiedPipelineLayout;
-use vk_cmd_ir::{GpuVa, PipelineId, QueryHeapId, QueryKind, ResourceId};
-use vk_pipelines::CompiledPipeline;
-use vk_textures::GpuTexture;
+use vk_backend::VulkanDevice;
+use vk_cmd_ir::{GpuVa, PipelineId, QueryHeapId, ResourceId};
 
-/// Resolved Vulkan buffer binding for a guest resource or BDA address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayBufferBinding {
-    pub buffer: vk::Buffer,
-    pub offset: u64,
-    pub size: u64,
-    pub device_address: u64,
-    pub guest_va: GpuVa,
-}
-
-/// Resolved Vulkan image binding for a guest texture resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayImageBinding {
-    pub image: vk::Image,
-    pub format: vk::Format,
-    pub dxgi_format: u32,
-    pub aspects: vk::ImageAspectFlags,
-    pub extent: vk::Extent3D,
-    pub mip_levels: u32,
-    pub array_layers: u32,
-    pub samples: vk::SampleCountFlags,
-    pub is_volume: bool,
-    pub simultaneous_access: bool,
-    pub sampled_in_general: bool,
-    pub presentable: bool,
-}
-
-impl ReplayImageBinding {
-    /// Constructs a [`ReplayImageBinding`] directly from a [`vk_textures::GpuTexture`].
-    pub fn from_gpu_texture(tex: &GpuTexture, dxgi_format: u32, is_volume: bool) -> Self {
-        Self {
-            image: tex.raw(),
-            format: tex.format(),
-            dxgi_format,
-            aspects: tex.aspect_mask(),
-            extent: tex.extent(),
-            mip_levels: tex.mip_levels(),
-            array_layers: tex.array_layers(),
-            samples: tex.samples(),
-            is_volume,
-            simultaneous_access: false,
-            sampled_in_general: false,
-            presentable: false,
-        }
-    }
-
-    /// Returns the mip extent `[w, h, d]` for `mip_level`.
-    #[inline]
-    pub const fn mip_extent(&self, mip_level: u32) -> vk::Extent3D {
-        let shift = if mip_level >= 32 { 31 } else { mip_level };
-        let w = self.extent.width >> shift;
-        let h = self.extent.height >> shift;
-        let d = if self.is_volume {
-            self.extent.depth >> shift
-        } else {
-            1
-        };
-        vk::Extent3D {
-            width: if w == 0 { 1 } else { w },
-            height: if h == 0 { 1 } else { h },
-            depth: if d == 0 { 1 } else { d },
-        }
-    }
-
-    /// Decomposes a D3D12 subresource index into `(mip_level, array_layer)`.
-    #[inline]
-    pub const fn decompose_subresource(&self, subresource: u32) -> (u32, u32) {
-        let mips = if self.mip_levels == 0 {
-            1
-        } else {
-            self.mip_levels
-        };
-        (subresource % mips, subresource / mips)
-    }
-}
-
-/// Resolved Vulkan image view for an RTV or DSV attachment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayImageView {
-    pub resource: ResourceId,
-    pub view: vk::ImageView,
-    pub image: vk::Image,
-    pub format: vk::Format,
-    pub aspects: vk::ImageAspectFlags,
-    pub extent: vk::Extent2D,
-    pub mip_level: u32,
-    pub base_array_layer: u32,
-    pub layer_count: u32,
-}
-
-/// Key uniquely identifying an attachment view for lookup in [`ReplayResourceTable`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AttachmentViewKey {
-    pub resource: ResourceId,
-    pub mip_slice: u32,
-    pub first_array_slice: u32,
-    pub array_size: u32,
-}
-
-/// Resolved pipeline entry supporting `OMSetSampleMaskX` masked twin switching and `RECTLIST` GS.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayPipelineEntry {
-    /// Base Vulkan pipeline (`VkPipeline`).
-    pub base: vk::Pipeline,
-    /// Optional masked twin graphics PSO (`OMSetSampleMaskX` when `quad_mask != 0x0F`).
-    pub masked_twin: Option<vk::Pipeline>,
-    /// Optional synthesized `RECTLIST` Geometry Shader variant for topology 17 / PSO 19.
-    pub rect_list_gs: Option<vk::Pipeline>,
-    /// Cached `sample_mask_failed` flag: when `true`, always falls back to `base`.
-    pub sample_mask_failed: bool,
-    /// `true` when this graphics PSO uses `VK_EXT_mesh_shader`.
-    pub is_mesh: bool,
-    /// `true` when the PSO declared `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`
-    /// (`VUID-vkCmdDraw-None-08608`).
-    pub dynamic_vertex_stride: bool,
-    /// `true` when this graphics PSO's vertex shader uses Xbox inline `V#` table fetching via
-    /// `s[0:1]` (`tail.mesh_out_va`) and needs `prepare_inline_vb_table` uploaded before draws.
-    pub inline_vb_table: bool,
-    /// Pipeline layout used for push constants and Set 0/1 binding.
-    pub layout: vk::PipelineLayout,
-    /// VUID-safe push constant stage flags matching `layout`.
-    pub push_constant_stages: vk::ShaderStageFlags,
-    /// Push constant byte size (`160` for `Full160`, `128` for `TailUbo128`).
-    pub push_constant_bytes: u32,
-}
-
-impl ReplayPipelineEntry {
-    /// Builds a [`ReplayPipelineEntry`] from `vk-pipelines` [`CompiledPipeline`] handles and
-    /// [`UnifiedPipelineLayout`].
-    pub fn from_compiled(
-        base: &CompiledPipeline,
-        masked_twin: Option<&CompiledPipeline>,
-        rect_list_gs: Option<&CompiledPipeline>,
-        sample_mask_failed: bool,
-        is_mesh: bool,
-        layout: &UnifiedPipelineLayout,
-    ) -> Self {
-        Self {
-            base: base.raw(),
-            masked_twin: masked_twin.map(CompiledPipeline::raw),
-            rect_list_gs: rect_list_gs.map(CompiledPipeline::raw),
-            sample_mask_failed,
-            is_mesh,
-            dynamic_vertex_stride: false,
-            inline_vb_table: false,
-            layout: layout.pipeline_layout(),
-            push_constant_stages: layout.push_constant_stages(),
-            push_constant_bytes: layout.push_constant_bytes(),
-        }
-    }
-}
-
-/// Resolved Vulkan query pool bound to a D3D12-X [`QueryHeapId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayQueryPool {
-    pub pool: vk::QueryPool,
-    pub kind: QueryKind,
-    pub count: u32,
-}
+pub use crate::resources_views::{
+    AttachmentViewKey, ReplayBufferBinding, ReplayImageBinding, ReplayImageView,
+    ReplayPipelineEntry, ReplayQueryPool,
+};
+use crate::resources_views::{
+    AttachmentViewProvider, AttachmentViewRequest, DeviceAttachmentViewCache,
+    resolve_attachment_vk_format,
+};
 
 /// Subresource key `(resource, mip, layer, aspect_plane)` for [`ImageLayoutTracker`].
 ///
@@ -544,8 +391,8 @@ pub struct ReplayResourceTable {
     bound_sparse_pages: Option<Arc<RwLock<FxHashSet<u64>>>>,
     images: FxHashMap<ResourceId, ReplayImageBinding>,
     views: FxHashMap<AttachmentViewKey, ReplayImageView>,
-    /// Default view fallback keyed only by `ResourceId` (for mip 0 / slice 0 convenience).
     default_views: FxHashMap<ResourceId, ReplayImageView>,
+    view_provider: Option<Arc<dyn AttachmentViewProvider>>,
     pipelines: FxHashMap<PipelineId, ReplayPipelineEntry>,
     query_pools: FxHashMap<QueryHeapId, ReplayQueryPool>,
     /// Set 0 bindless descriptor set bound on graphics & compute pipelines.
@@ -642,13 +489,24 @@ impl ReplayResourceTable {
         self.images.insert(id, binding);
     }
 
-    /// Registers an RTV/DSV attachment view for `(resource, mip_slice, first_array_slice, array_size)`.
+    /// Installs a custom on-demand attachment `VkImageView` provider (e.g. backed by `OwnedGpuImage`).
+    pub fn set_attachment_view_provider(&mut self, provider: Arc<dyn AttachmentViewProvider>) {
+        self.view_provider = Some(provider);
+    }
+
+    /// Enables standalone device-backed on-demand attachment `VkImageView` creation & caching.
+    pub fn enable_on_demand_views(&mut self, device: Arc<VulkanDevice>) {
+        self.view_provider = Some(Arc::new(DeviceAttachmentViewCache::new(device)));
+    }
+
+    /// Registers an RTV/DSV attachment view for `(resource, mip_slice, first_array_slice, array_size, format)`.
     pub fn insert_view(&mut self, view: ReplayImageView) {
         let key = AttachmentViewKey {
             resource: view.resource,
             mip_slice: view.mip_level,
             first_array_slice: view.base_array_layer,
             array_size: view.layer_count,
+            format: view.format,
         };
         if view.mip_level == 0 && view.base_array_layer == 0 {
             self.default_views.insert(view.resource, view);
@@ -687,8 +545,8 @@ impl ReplayResourceTable {
         self.images.get(&id).copied()
     }
 
-    /// Resolves an attachment view by exact `(resource, mip, first_layer, layer_count)`, falling
-    /// back to the resource's default view when `array_size == 0` (D3D12 "all remaining" sentinel).
+    /// Resolves an attachment view by `(resource, mip, first_layer, layer_count)` using the
+    /// resource's native format (convenience wrapper over [`Self::resolve_attachment_view`]).
     pub fn view(
         &self,
         resource: ResourceId,
@@ -696,27 +554,65 @@ impl ReplayResourceTable {
         first_array_slice: u32,
         array_size: u32,
     ) -> Option<ReplayImageView> {
+        self.resolve_attachment_view(resource, 0, mip_slice, first_array_slice, array_size)
+    }
+
+    /// Resolves (or lazily creates via `view_provider`) an attachment view matching
+    /// `(resource, dxgi_format, mip_slice, first_array_slice, array_size)`.
+    pub fn resolve_attachment_view(
+        &self,
+        resource: ResourceId,
+        dxgi_format: u32,
+        mip_slice: u32,
+        first_array_slice: u32,
+        array_size: u32,
+    ) -> Option<ReplayImageView> {
+        let img = self.images.get(&resource);
+        let fmt = img
+            .map(|b| resolve_attachment_vk_format(dxgi_format, b))
+            .unwrap_or(vk::Format::UNDEFINED);
         let key = AttachmentViewKey {
             resource,
             mip_slice,
             first_array_slice,
             array_size,
+            format: fmt,
         };
         if let Some(&v) = self.views.get(&key) {
             return Some(v);
         }
         if array_size == 0
             && let Some(&v) = self.views.get(&AttachmentViewKey {
-                resource,
-                mip_slice,
-                first_array_slice,
                 array_size: 1,
+                ..key
             })
         {
             return Some(v);
         }
+        if let (Some(provider), Some(binding)) = (&self.view_provider, img)
+            && let Some(v) = provider.resolve_attachment_view(
+                AttachmentViewRequest {
+                    resource,
+                    dxgi_format,
+                    mip_slice,
+                    first_array_slice,
+                    array_size,
+                },
+                binding,
+            )
+        {
+            return Some(v);
+        }
         if mip_slice == 0 && first_array_slice == 0 {
-            return self.default_views.get(&resource).copied();
+            if let Some(&v) = self.default_views.get(&resource)
+                && (fmt == vk::Format::UNDEFINED || v.format == fmt)
+                && (array_size == 0 || v.layer_count == array_size)
+            {
+                return Some(v);
+            }
+            if self.view_provider.is_none() {
+                return self.default_views.get(&resource).copied();
+            }
         }
         None
     }

@@ -60,6 +60,8 @@ pub struct CompiledPipeline {
     build_mode: PipelineBuildMode,
     side_effects: PsoSideEffects,
     sample_mask_twin: bool,
+    uses_dynamic_vertex_stride: bool,
+    primitive_restart_enable: bool,
 }
 
 impl CompiledPipeline {
@@ -87,7 +89,22 @@ impl CompiledPipeline {
             build_mode,
             side_effects,
             sample_mask_twin,
+            uses_dynamic_vertex_stride: false,
+            primitive_restart_enable: false,
         }
+    }
+
+    /// Sets whether this graphics pipeline declared `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`
+    /// and whether its static/PSO `IBStripCutValue` enables primitive restart on strip topologies.
+    #[inline]
+    pub fn with_graphics_dynamic_flags(
+        mut self,
+        uses_dynamic_vertex_stride: bool,
+        primitive_restart_enable: bool,
+    ) -> Self {
+        self.uses_dynamic_vertex_stride = uses_dynamic_vertex_stride;
+        self.primitive_restart_enable = primitive_restart_enable;
+        self
     }
 
     #[inline]
@@ -123,6 +140,21 @@ impl CompiledPipeline {
     #[inline]
     pub const fn is_sample_mask_twin(&self) -> bool {
         self.sample_mask_twin
+    }
+
+    /// Returns `true` when this graphics pipeline was created with
+    /// `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE` and therefore requires
+    /// `vkCmdBindVertexBuffers2` with `pStrides` before draws (`VUID-vkCmdDraw-None-08608`).
+    #[inline]
+    pub const fn uses_dynamic_vertex_stride(&self) -> bool {
+        self.uses_dynamic_vertex_stride
+    }
+
+    /// Returns `true` when the source PSO enables primitive restart on strip topologies
+    /// (`D3D12_INDEX_BUFFER_STRIP_CUT_VALUE != DISABLED`).
+    #[inline]
+    pub const fn primitive_restart_enable(&self) -> bool {
+        self.primitive_restart_enable
     }
 }
 

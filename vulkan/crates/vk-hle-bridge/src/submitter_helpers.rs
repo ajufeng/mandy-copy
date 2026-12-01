@@ -1,29 +1,60 @@
-//! Helper types and initial dynamic-state emission for [`crate::LiveVulkanSubmitter`].
+//! Helper types, cached on-demand `VkImageView`s, and minimal D3D12-dynamic initial state
+//! defaults for [`crate::LiveVulkanSubmitter`].
 
 use std::sync::Arc;
 
 use ash::vk;
-use vk_backend::VulkanDevice;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use vk_backend::{ViewKey, VulkanDevice};
 use vk_cmd_ir::ResourceId;
 use vk_d3d12x::D3d12ResourceDesc;
 use vk_memory::select_memory_type;
-use vk_replay::{ReplayImageBinding, ReplayImageView, SubAllocation, VulkanSubAllocator};
-use vk_textures::{FormatSupport, GpuTexture, GpuTextureCreateInfo, SurfaceDimension, dxgi_to_vk};
+use vk_replay::{
+    AttachmentViewRequest, ReplayImageBinding, ReplayImageView, SubAllocation, VulkanSubAllocator,
+    compute_attachment_subrange, resolve_attachment_vk_format,
+};
+use vk_textures::format::{
+    DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16_TYPELESS,
+    DXGI_FORMAT_R32_TYPELESS,
+};
+use vk_textures::{FormatSupport, dxgi_to_vk, mutable_image_create_flags};
 
 use crate::error::BridgeError;
+use crate::submitter_render_tex::{format_supports_view_usage, validated_mutable_formats};
 
-/// Sub-allocated optimal-tiling Vulkan image paired with its primary `VkImageView` (fixes
-/// `maxMemoryAllocationCount` by sub-allocating from [`VulkanSubAllocator`] optimal-image blocks).
+/// Cache key for on-demand `VkImageView`s owned by an [`OwnedGpuImage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageViewSpec {
+    pub view_type: vk::ImageViewType,
+    pub format: vk::Format,
+    pub aspect_mask: vk::ImageAspectFlags,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+    pub swizzle: [vk::ComponentSwizzle; 4],
+    pub min_lod_bits: u32,
+    pub usage: vk::ImageUsageFlags,
+}
+
+/// Sub-allocated optimal-tiling Vulkan image paired with its primary sampled view, optional
+/// level-1 attachment view, and interior-synchronized on-demand view cache (fixes
+/// `maxMemoryAllocationCount`, `VUID-06070`, `VUID-06129`, and per-subresource/format views).
 ///
-/// Field drop order guarantees `view` is destroyed before `image`, which is destroyed before
-/// `_alloc` returns its byte range to [`VulkanSubAllocator`].
+/// Field drop order guarantees all `VkImageView`s are destroyed before `image`, which is
+/// destroyed before `_alloc` returns its byte range to [`VulkanSubAllocator`].
 pub struct OwnedGpuImage {
     device: Arc<VulkanDevice>,
     view: vk::ImageView,
+    attachment_view: vk::ImageView,
+    cached_views: Mutex<FxHashMap<ImageViewSpec, vk::ImageView>>,
     image: vk::Image,
     _alloc: SubAllocation,
+    image_type: vk::ImageType,
     format: vk::Format,
     dxgi_format: u32,
+    mutable_formats: Vec<vk::Format>,
     aspects: vk::ImageAspectFlags,
     extent: vk::Extent3D,
     mip_levels: u32,
@@ -32,6 +63,7 @@ pub struct OwnedGpuImage {
     is_volume: bool,
     supports_sampled: bool,
     supports_storage: bool,
+    supports_attachment: bool,
 }
 
 impl OwnedGpuImage {
@@ -59,6 +91,14 @@ impl OwnedGpuImage {
         if feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
+        let mutable_formats = validated_mutable_formats(
+            &device,
+            dxgi_format,
+            format,
+            vk::ImageAspectFlags::COLOR,
+            usage.contains(vk::ImageUsageFlags::STORAGE),
+        );
+        let create_flags = mutable_image_create_flags(&mutable_formats);
         Self::create_internal(
             device,
             allocator,
@@ -74,6 +114,8 @@ impl OwnedGpuImage {
             vk::SampleCountFlags::TYPE_1,
             format,
             dxgi_format,
+            mutable_formats,
+            create_flags,
             vk::ImageAspectFlags::COLOR,
             usage,
             false,
@@ -81,14 +123,34 @@ impl OwnedGpuImage {
     }
 
     /// Creates a sub-allocated Vulkan image from a guest [`D3d12ResourceDesc`], strictly gating
-    /// usage flags against physical-device `optimalTilingFeatures` for zero VVL errors.
+    /// usage flags and create flags against physical-device `optimalTilingFeatures` for zero VVL
+    /// errors.
     pub fn from_d3d12_desc(
         device: Arc<VulkanDevice>,
         allocator: &Arc<VulkanSubAllocator>,
         desc: &D3d12ResourceDesc,
     ) -> Result<Self, BridgeError> {
-        let fmt_support = FormatSupport::from_caps(device.caps(), false);
-        let fmt_info = dxgi_to_vk(desc.format, fmt_support).map_err(|_| {
+        // SAFETY: `device.physical_device()` belongs to `device.instance()`.
+        let fmt_support = unsafe {
+            FormatSupport::probe(
+                device.instance().raw(),
+                device.physical_device(),
+                device.caps(),
+            )
+        };
+        // Typeless single-channel depth resources (`R32_TYPELESS` / `R16_TYPELESS` with
+        // `ALLOW_DEPTH_STENCIL`) must be created with Vulkan depth formats so DSV attachment
+        // usage is legal.
+        let effective_dxgi = if (desc.flags & 2) != 0 {
+            match desc.format {
+                DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_D32_FLOAT,
+                DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_D16_UNORM,
+                other => other,
+            }
+        } else {
+            desc.format
+        };
+        let fmt_info = dxgi_to_vk(effective_dxgi, fmt_support).map_err(|_| {
             BridgeError::InvalidArgument(format!("unsupported DXGI texture format {}", desc.format))
         })?;
         if fmt_info.vk_format == vk::Format::UNDEFINED {
@@ -187,12 +249,39 @@ impl OwnedGpuImage {
         {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
+        // Also allow DSV usage on depth/stencil textures when hardware supports it.
+        if fmt_info.is_depth_stencil()
+            && feats.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        {
+            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
         // VUID-VkImageCreateInfo-usage-requiredbitmask: `usage` must never be 0.
         if usage.is_empty() {
             return Err(BridgeError::InvalidArgument(format!(
                 "format {:?} supports no optimal-tiling image usage flags",
                 fmt_info.vk_format
             )));
+        }
+
+        let mutable_formats = validated_mutable_formats(
+            &device,
+            desc.format,
+            fmt_info.vk_format,
+            fmt_info.aspect,
+            usage.contains(vk::ImageUsageFlags::STORAGE),
+        );
+        let mut create_flags = mutable_image_create_flags(&mutable_formats);
+        // VUID-00949: `CUBE_COMPATIBLE` requires 2D, square, `array_layers >= 6`, and 1x samples.
+        if image_type == vk::ImageType::TYPE_2D
+            && width == height
+            && array_layers >= 6
+            && samples == vk::SampleCountFlags::TYPE_1
+        {
+            create_flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        // VUID-00950: `2D_ARRAY_COMPATIBLE` is valid on 3D images so 2D/2DArray slice RTV/UAV views work.
+        if image_type == vk::ImageType::TYPE_3D {
+            create_flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
 
         Self::create_internal(
@@ -210,6 +299,8 @@ impl OwnedGpuImage {
             samples,
             fmt_info.vk_format,
             desc.format,
+            mutable_formats,
+            create_flags,
             fmt_info.aspect,
             usage,
             is_volume,
@@ -228,12 +319,17 @@ impl OwnedGpuImage {
         samples: vk::SampleCountFlags,
         format: vk::Format,
         dxgi_format: u32,
+        mutable_formats: Vec<vk::Format>,
+        create_flags: vk::ImageCreateFlags,
         aspects: vk::ImageAspectFlags,
         usage: vk::ImageUsageFlags,
         is_volume: bool,
     ) -> Result<Self, BridgeError> {
         let raw = device.raw();
-        let img_ci = vk::ImageCreateInfo::default()
+        let mut fmt_list_ci =
+            vk::ImageFormatListCreateInfo::default().view_formats(&mutable_formats);
+        let mut img_ci = vk::ImageCreateInfo::default()
+            .flags(create_flags)
             .image_type(image_type)
             .format(format)
             .extent(extent)
@@ -244,7 +340,10 @@ impl OwnedGpuImage {
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: `img_ci` parameters were clamped and usage flags validated against format props.
+        if mutable_formats.len() > 1 {
+            img_ci = img_ci.push_next(&mut fmt_list_ci);
+        }
+        // SAFETY: `img_ci` parameters, create flags, and format list were validated against props.
         let image = unsafe {
             raw.create_image(&img_ci, None)
                 .map_err(|r| BridgeError::InvalidArgument(format!("vkCreateImage: {r:?}")))?
@@ -283,7 +382,9 @@ impl OwnedGpuImage {
             )));
         }
 
-        let view_aspect = if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+        // Primary sampled/default view: single-aspect DEPTH for depth-stencil images (required by
+        // `VUID-VkDescriptorImageInfo-imageView-01976`).
+        let sampled_aspect = if aspects.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageAspectFlags::DEPTH
         } else {
             aspects
@@ -293,7 +394,7 @@ impl OwnedGpuImage {
             .view_type(view_type)
             .format(format)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: view_aspect,
+                aspect_mask: sampled_aspect,
                 base_mip_level: 0,
                 level_count: mip_levels,
                 base_array_layer: 0,
@@ -311,13 +412,51 @@ impl OwnedGpuImage {
             }
         };
 
+        // Dedicated level-0 attachment view: ALWAYS `level_count = 1` (`VUID-06070`) and full
+        // `aspects` including `STENCIL` (`VUID-06129`).
+        let supports_attachment = usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let attachment_view = if supports_attachment {
+            let att_layers = if is_volume {
+                extent.depth.max(1)
+            } else {
+                array_layers.max(1)
+            };
+            let att_view_type = match (image_type, att_layers > 1) {
+                (vk::ImageType::TYPE_1D, false) => vk::ImageViewType::TYPE_1D,
+                (vk::ImageType::TYPE_1D, true) => vk::ImageViewType::TYPE_1D_ARRAY,
+                (_, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+                (_, false) => vk::ImageViewType::TYPE_2D,
+            };
+            let att_ci = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(att_view_type)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspects,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: att_layers,
+                });
+            // SAFETY: `image` is bound with attachment usage and `att_ci` has `level_count == 1`.
+            unsafe { raw.create_image_view(&att_ci, None) }.unwrap_or(vk::ImageView::null())
+        } else {
+            vk::ImageView::null()
+        };
+
         Ok(Self {
             device,
             view,
+            attachment_view,
+            cached_views: Mutex::new(FxHashMap::default()),
             image,
             _alloc: alloc,
+            image_type,
             format,
             dxgi_format,
+            mutable_formats,
             aspects,
             extent,
             mip_levels,
@@ -326,6 +465,7 @@ impl OwnedGpuImage {
             is_volume,
             supports_sampled: usage.contains(vk::ImageUsageFlags::SAMPLED),
             supports_storage: usage.contains(vk::ImageUsageFlags::STORAGE),
+            supports_attachment,
         })
     }
 
@@ -337,6 +477,11 @@ impl OwnedGpuImage {
     #[inline]
     pub fn view(&self) -> vk::ImageView {
         self.view
+    }
+
+    #[inline]
+    pub fn image_type(&self) -> vk::ImageType {
+        self.image_type
     }
 
     #[inline]
@@ -365,6 +510,11 @@ impl OwnedGpuImage {
     }
 
     #[inline]
+    pub fn samples(&self) -> vk::SampleCountFlags {
+        self.samples
+    }
+
+    #[inline]
     pub fn is_volume(&self) -> bool {
         self.is_volume
     }
@@ -377,6 +527,181 @@ impl OwnedGpuImage {
     #[inline]
     pub fn supports_storage(&self) -> bool {
         self.supports_storage
+    }
+
+    /// Returns `true` if `fmt` is legal for creating a `VkImageView` on this image AND its
+    /// `optimalTilingFeatures` support every flag in `usage` (`VUID-VkImageViewCreateInfo-usage-02275`).
+    pub fn supports_view_format_for_usage(&self, fmt: vk::Format, usage: vk::ImageUsageFlags) -> bool {
+        (fmt == self.format || self.mutable_formats.contains(&fmt))
+            && format_supports_view_usage(&self.device, fmt, usage)
+    }
+
+    /// Resolves (or lazily creates and caches) an attachment `VkImageView` for `req` with
+    /// `level_count = 1` (`VUID-06070`) and full `aspects` including `STENCIL` (`VUID-06129`).
+    pub fn get_or_create_attachment_view(
+        &self,
+        req: AttachmentViewRequest,
+        binding: &ReplayImageBinding,
+    ) -> Option<ReplayImageView> {
+        if !self.supports_attachment {
+            return None;
+        }
+        let att_usage = if self
+            .aspects
+            .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+        {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        };
+        let requested_fmt = resolve_attachment_vk_format(req.dxgi_format, binding);
+        let format = if self.supports_view_format_for_usage(requested_fmt, att_usage) {
+            requested_fmt
+        } else if self.supports_view_format_for_usage(self.format, att_usage) {
+            self.format
+        } else {
+            return None;
+        };
+        let (mip_level, base_array_layer, layer_count, _, extent) =
+            compute_attachment_subrange(req, binding);
+        let view_type = match (self.image_type, layer_count > 1) {
+            (vk::ImageType::TYPE_1D, false) => vk::ImageViewType::TYPE_1D,
+            (vk::ImageType::TYPE_1D, true) => vk::ImageViewType::TYPE_1D_ARRAY,
+            (_, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+            (_, false) => vk::ImageViewType::TYPE_2D,
+        };
+        let default_layers = if self.is_volume {
+            self.extent.depth.max(1)
+        } else {
+            self.array_layers.max(1)
+        };
+        if self.attachment_view != vk::ImageView::null()
+            && mip_level == 0
+            && base_array_layer == 0
+            && layer_count == default_layers
+            && format == self.format
+        {
+            return Some(ReplayImageView {
+                resource: req.resource,
+                view: self.attachment_view,
+                image: self.image,
+                format,
+                aspects: self.aspects,
+                extent,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count,
+            });
+        }
+
+        let spec = ImageViewSpec {
+            view_type,
+            format,
+            aspect_mask: self.aspects,
+            base_mip_level: mip_level,
+            level_count: 1,
+            base_array_layer,
+            layer_count,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            min_lod_bits: 0.0f32.to_bits(),
+            usage: att_usage,
+        };
+        let view = self.get_or_create_spec_view(spec)?;
+        Some(ReplayImageView {
+            resource: req.resource,
+            view,
+            image: self.image,
+            format,
+            aspects: self.aspects,
+            extent,
+            mip_level,
+            base_array_layer,
+            layer_count,
+        })
+    }
+
+    /// Resolves (or lazily creates and caches) a per-`T#` bindless `VkImageView` matching `key`
+    /// (format, viewType, mip/array subrange, component swizzle, restricted view usage, and
+    /// absolute `minLod`).
+    pub fn get_or_create_bindless_view(&self, key: &ViewKey) -> Option<vk::ImageView> {
+        let usage = if key.needs_storage_slot {
+            vk::ImageUsageFlags::STORAGE
+        } else {
+            vk::ImageUsageFlags::SAMPLED
+        };
+        let format = if self.supports_view_format_for_usage(key.format, usage) {
+            key.format
+        } else if self.supports_view_format_for_usage(self.format, usage) {
+            self.format
+        } else {
+            return None;
+        };
+        let spec = ImageViewSpec {
+            view_type: key.view_type,
+            format,
+            aspect_mask: key.aspect_mask,
+            base_mip_level: key.base_mip_level,
+            level_count: key.level_count,
+            base_array_layer: key.base_array_layer,
+            layer_count: key.layer_count,
+            swizzle: key.swizzle,
+            min_lod_bits: key.min_lod_bits,
+            usage,
+        };
+        self.get_or_create_spec_view(spec)
+    }
+
+    fn get_or_create_spec_view(&self, spec: ImageViewSpec) -> Option<vk::ImageView> {
+        let mut cache = self.cached_views.lock();
+        if let Some(&hit) = cache.get(&spec) {
+            return Some(hit);
+        }
+        let mut base_mip = spec.base_mip_level;
+        let mut level_count = spec.level_count.max(1);
+        let last_mip = base_mip.saturating_add(level_count - 1);
+        let raw_min_lod = f32::from_bits(spec.min_lod_bits);
+        let mut min_lod_ci = vk::ImageViewMinLodCreateInfoEXT::default();
+        let mut chain_min_lod = false;
+        if raw_min_lod.is_finite() && raw_min_lod > base_mip as f32 && raw_min_lod <= last_mip as f32
+        {
+            if self.device.caps().image_view_min_lod {
+                min_lod_ci = min_lod_ci.min_lod(raw_min_lod);
+                chain_min_lod = true;
+            } else {
+                let shifted = (raw_min_lod.floor() as u32).min(last_mip);
+                let delta = shifted.saturating_sub(base_mip);
+                base_mip = shifted;
+                level_count = level_count.saturating_sub(delta).max(1);
+            }
+        }
+        // Restrict `VkImageView` usage strictly to the target usage so mutable sRGB views on
+        // `EXTENDED_USAGE` storage/attachment images never violate `VUID-02275`.
+        let mut usage_ci = vk::ImageViewUsageCreateInfo::default().usage(spec.usage);
+        let mut ci = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(spec.view_type)
+            .format(spec.format)
+            .components(vk::ComponentMapping {
+                r: spec.swizzle[0],
+                g: spec.swizzle[1],
+                b: spec.swizzle[2],
+                a: spec.swizzle[3],
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: spec.aspect_mask,
+                base_mip_level: base_mip,
+                level_count,
+                base_array_layer: spec.base_array_layer,
+                layer_count: spec.layer_count,
+            })
+            .push_next(&mut usage_ci);
+        if chain_min_lod {
+            ci = ci.push_next(&mut min_lod_ci);
+        }
+        // SAFETY: `self.image` is live on `self.device` and `spec` is validated within bounds.
+        let view = unsafe { self.device.raw().create_image_view(&ci, None) }.ok()?;
+        cache.insert(spec, view);
+        Some(view)
     }
 
     pub fn replay_binding(&self) -> ReplayImageBinding {
@@ -396,10 +721,14 @@ impl OwnedGpuImage {
         }
     }
 
-    pub fn replay_view(&self, id: ResourceId) -> ReplayImageView {
-        ReplayImageView {
+    /// Returns the level-0 default attachment view (when attachment usage is supported).
+    pub fn replay_view(&self, id: ResourceId) -> Option<ReplayImageView> {
+        if self.attachment_view == vk::ImageView::null() {
+            return None;
+        }
+        Some(ReplayImageView {
             resource: id,
-            view: self.view,
+            view: self.attachment_view,
             image: self.image,
             format: self.format,
             aspects: self.aspects,
@@ -409,8 +738,12 @@ impl OwnedGpuImage {
             },
             mip_level: 0,
             base_array_layer: 0,
-            layer_count: self.array_layers,
-        }
+            layer_count: if self.is_volume {
+                self.extent.depth.max(1)
+            } else {
+                self.array_layers.max(1)
+            },
+        })
     }
 }
 
@@ -419,6 +752,15 @@ impl Drop for OwnedGpuImage {
         let raw = self.device.raw();
         // SAFETY: Caller drains GPU idle (or retires past timeline) before dropping `OwnedGpuImage`.
         unsafe {
+            for (_, v) in self.cached_views.get_mut().drain() {
+                if v != vk::ImageView::null() {
+                    raw.destroy_image_view(v, None);
+                }
+            }
+            if self.attachment_view != vk::ImageView::null() {
+                raw.destroy_image_view(self.attachment_view, None);
+                self.attachment_view = vk::ImageView::null();
+            }
             if self.view != vk::ImageView::null() {
                 raw.destroy_image_view(self.view, None);
                 self.view = vk::ImageView::null();
@@ -426,204 +768,6 @@ impl Drop for OwnedGpuImage {
             if self.image != vk::Image::null() {
                 raw.destroy_image(self.image, None);
                 self.image = vk::Image::null();
-            }
-        }
-    }
-}
-
-/// Owned render-target / sampled 2D texture paired with its primary `VkImageView`.
-///
-/// Field drop order guarantees `view` is destroyed strictly BEFORE `texture` (`VkImage` +
-/// `VkDeviceMemory`).
-pub struct OwnedRenderTexture {
-    device: Arc<VulkanDevice>,
-    view: vk::ImageView,
-    texture: GpuTexture,
-    dxgi_format: u32,
-}
-
-impl OwnedRenderTexture {
-    /// Creates an optimal 2D texture usable as RTV, sampled texture, and transfer src/dst.
-    pub fn new_color_2d(
-        device: Arc<VulkanDevice>,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-        dxgi_format: u32,
-    ) -> Result<Self, BridgeError> {
-        let info = GpuTextureCreateInfo {
-            dimension: SurfaceDimension::Tex2d,
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_layers: 1,
-            mip_levels: 1,
-            samples: vk::SampleCountFlags::TYPE_1,
-            format,
-            mutable_formats: Default::default(),
-            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            allow_host_image_copy: false,
-        };
-        let texture = GpuTexture::new(Arc::clone(&device), &info)?;
-        let view_ci = vk::ImageViewCreateInfo::default()
-            .image(texture.raw())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            });
-        // SAFETY: `texture` owns a valid bound `vk::Image` on `device`.
-        let view = unsafe {
-            device
-                .raw()
-                .create_image_view(&view_ci, None)
-                .map_err(|r| BridgeError::InvalidArgument(format!("vkCreateImageView: {r:?}")))?
-        };
-        Ok(Self {
-            device,
-            view,
-            texture,
-            dxgi_format,
-        })
-    }
-
-    #[inline]
-    pub fn texture(&self) -> &GpuTexture {
-        &self.texture
-    }
-
-    #[inline]
-    pub fn view(&self) -> vk::ImageView {
-        self.view
-    }
-
-    #[inline]
-    pub fn dxgi_format(&self) -> u32 {
-        self.dxgi_format
-    }
-
-    pub fn replay_binding(&self) -> ReplayImageBinding {
-        ReplayImageBinding::from_gpu_texture(&self.texture, self.dxgi_format, false)
-    }
-
-    pub fn replay_view(&self, id: ResourceId) -> ReplayImageView {
-        let ext = self.texture.extent();
-        ReplayImageView {
-            resource: id,
-            view: self.view,
-            image: self.texture.raw(),
-            format: self.texture.format(),
-            aspects: self.texture.aspect_mask(),
-            extent: vk::Extent2D {
-                width: ext.width,
-                height: ext.height,
-            },
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        }
-    }
-}
-
-impl Drop for OwnedRenderTexture {
-    fn drop(&mut self) {
-        if self.view != vk::ImageView::null() {
-            // SAFETY: Caller drains GPU idle before dropping owned resources.
-            unsafe { self.device.raw().destroy_image_view(self.view, None) };
-            self.view = vk::ImageView::null();
-        }
-    }
-}
-
-/// Initializes all capability-gated core, EDS1, EDS2, and EDS3 dynamic states expected by
-/// `vk-pipelines::PipelineLibrary` graphics PSOs (`dynamic_states_for_caps`) on a freshly begun
-/// graphics-capable primary command buffer.
-///
-/// # Safety
-/// `cmd` must be a valid primary `VkCommandBuffer` in the recording state on a graphics-capable
-/// queue family of `device`.
-pub(crate) unsafe fn emit_initial_dynamic_state_defaults(
-    device: &VulkanDevice,
-    cmd: vk::CommandBuffer,
-) {
-    let raw = device.raw();
-    let caps = device.caps();
-    // SAFETY: Caller guarantees `cmd` is recording on a graphics-capable queue family.
-    unsafe {
-        raw.cmd_set_depth_bias(cmd, 0.0, 0.0, 0.0);
-        raw.cmd_set_stencil_compare_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
-        raw.cmd_set_stencil_write_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
-        raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
-        raw.cmd_set_blend_constants(cmd, &[0.0, 0.0, 0.0, 0.0]);
-        if caps.depth_bounds {
-            raw.cmd_set_depth_bounds(cmd, 0.0, 1.0);
-        }
-        if caps.extended_dynamic_state {
-            raw.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
-            raw.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
-            raw.cmd_set_depth_test_enable(cmd, false);
-            raw.cmd_set_depth_write_enable(cmd, false);
-            raw.cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
-            raw.cmd_set_stencil_test_enable(cmd, false);
-            raw.cmd_set_stencil_op(
-                cmd,
-                vk::StencilFaceFlags::FRONT_AND_BACK,
-                vk::StencilOp::KEEP,
-                vk::StencilOp::KEEP,
-                vk::StencilOp::KEEP,
-                vk::CompareOp::ALWAYS,
-            );
-            raw.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
-            if caps.depth_bounds {
-                raw.cmd_set_depth_bounds_test_enable(cmd, false);
-            }
-        }
-        if caps.extended_dynamic_state2 {
-            raw.cmd_set_rasterizer_discard_enable(cmd, false);
-            raw.cmd_set_depth_bias_enable(cmd, false);
-            raw.cmd_set_primitive_restart_enable(cmd, false);
-        }
-        if caps.extended_dynamic_state3
-            && let Some(ref eds3) = device.extensions().extended_dynamic_state3
-        {
-            let max_att = (caps.descriptor_limits.max_color_attachments as usize).clamp(1, 8);
-            if caps.eds3_polygon_mode {
-                eds3.cmd_set_polygon_mode(cmd, vk::PolygonMode::FILL);
-            }
-            if caps.eds3_color_write_mask {
-                let masks = [vk::ColorComponentFlags::RGBA; 8];
-                eds3.cmd_set_color_write_mask(cmd, 0, &masks[..max_att]);
-            }
-            if caps.eds3_sample_mask {
-                eds3.cmd_set_sample_mask(cmd, vk::SampleCountFlags::TYPE_1, &[0xFFFF_FFFF]);
-            }
-            if caps.eds3_color_blend_enable {
-                let enables = [vk::FALSE; 8];
-                eds3.cmd_set_color_blend_enable(cmd, 0, &enables[..max_att]);
-            }
-            if caps.eds3_color_blend_equation {
-                let eq = vk::ColorBlendEquationEXT::default()
-                    .src_color_blend_factor(vk::BlendFactor::ONE)
-                    .dst_color_blend_factor(vk::BlendFactor::ZERO)
-                    .color_blend_op(vk::BlendOp::ADD)
-                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                    .alpha_blend_op(vk::BlendOp::ADD);
-                let eqs = [eq; 8];
-                eds3.cmd_set_color_blend_equation(cmd, 0, &eqs[..max_att]);
-            }
-            if caps.eds3_depth_clamp_enable {
-                eds3.cmd_set_depth_clamp_enable(cmd, false);
-            }
-            if caps.eds3_depth_clip_enable {
-                eds3.cmd_set_depth_clip_enable(cmd, true);
             }
         }
     }

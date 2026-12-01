@@ -341,12 +341,21 @@ pub(crate) unsafe extern "win64" fn dev_create_rtv(
         let (dxgi_format, mip_slice, first_array_slice, array_size) = match unsafe {
             checked_ref(desc)
         } {
-                Some(d) => {
-                    let fmt = if d.format == 0 { default_fmt } else { d.format };
-                    (fmt, d.param0, d.param1, d.param2.max(1))
-                }
-                None => (default_fmt, 0, 0, 1),
-            };
+            Some(d) => {
+                let fmt = if d.format == 0 { default_fmt } else { d.format };
+                // Decode union parameters strictly per `D3D12_RTV_DIMENSION` so stack padding
+                // bytes in `Texture2D` (where `param1 = PlaneSlice`) never corrupt array slices.
+                let (mip, first, count) = match d.view_dimension {
+                    2 | 4 => (d.param0, 0, 1),                      // Texture1D / Texture2D
+                    3 | 5 | 8 => (d.param0, d.param1, d.param2),    // 1DArray / 2DArray / 3D
+                    6 => (0, 0, 1),                                 // Texture2DMS
+                    7 => (0, d.param0, d.param1),                   // Texture2DMSArray
+                    _ => (0, 0, 1),
+                };
+                (fmt, mip, first, if count == u32::MAX { 0 } else { count.max(1) })
+            }
+            None => (default_fmt, 0, 0, 1),
+        };
         dev.inner.state.views.lock().insert_rtv(
             dest.ptr,
             RenderTargetView {
@@ -385,16 +394,24 @@ pub(crate) unsafe extern "win64" fn dev_create_dsv(
         let (dxgi_format, flags, mip_slice, first_array_slice, array_size) = match unsafe {
             checked_ref(desc)
         } {
-                Some(d) => {
-                    let fmt = if d.format == 0 { default_fmt } else { d.format };
-                    let f = DepthStencilViewFlags {
-                        read_only_depth: (d.flags & 1) != 0,
-                        read_only_stencil: (d.flags & 2) != 0,
-                    };
-                    (fmt, f, d.param0, d.param1, d.param2.max(1))
-                }
-                None => (default_fmt, DepthStencilViewFlags::default(), 0, 0, 1),
-            };
+            Some(d) => {
+                let fmt = if d.format == 0 { default_fmt } else { d.format };
+                let f = DepthStencilViewFlags {
+                    read_only_depth: (d.flags & 1) != 0,
+                    read_only_stencil: (d.flags & 2) != 0,
+                };
+                // Decode union parameters strictly per `D3D12_DSV_DIMENSION`.
+                let (mip, first, count) = match d.view_dimension {
+                    1 | 3 => (d.param0, 0, 1),                      // Texture1D / Texture2D
+                    2 | 4 => (d.param0, d.param1, d.param2),        // 1DArray / 2DArray
+                    5 => (0, 0, 1),                                 // Texture2DMS
+                    6 => (0, d.param0, d.param1),                   // Texture2DMSArray
+                    _ => (0, 0, 1),
+                };
+                (fmt, f, mip, first, if count == u32::MAX { 0 } else { count.max(1) })
+            }
+            None => (default_fmt, DepthStencilViewFlags::default(), 0, 0, 1),
+        };
         dev.inner.state.views.lock().insert_dsv(
             dest.ptr,
             DepthStencilView {

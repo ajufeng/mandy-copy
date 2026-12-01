@@ -36,6 +36,7 @@ pub mod predication;
 pub mod recorder;
 pub mod rendering;
 pub mod resources;
+pub mod resources_views;
 pub mod scratch;
 pub mod scratch_pool;
 pub mod shaders;
@@ -77,6 +78,10 @@ pub use rendering::{DeferredAttachmentClear, RenderingScope, RenderingScopeStats
 pub use resources::{
     AttachmentViewKey, ImageLayoutOverlay, ImageLayoutTracker, LayoutAccess, ReplayBufferBinding,
     ReplayImageBinding, ReplayImageView, ReplayPipelineEntry, ReplayQueryPool, ReplayResourceTable,
+};
+pub use resources_views::{
+    AttachmentViewProvider, AttachmentViewRequest, DeviceAttachmentViewCache,
+    compute_attachment_subrange, resolve_attachment_vk_format,
 };
 pub use scratch::EmitScratch;
 pub use shaders::{

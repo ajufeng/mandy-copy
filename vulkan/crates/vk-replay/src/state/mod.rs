@@ -85,12 +85,15 @@ pub struct ReplayStateCache {
     pub(super) emitted_cmp_pc_key: Option<PushConstantKey>,
     pub(super) emitted_viewports_dirty: bool,
     pub(super) emitted_scissors_dirty: bool,
+    pub(super) emitted_viewport_count: usize,
+    pub(super) emitted_scissor_count: usize,
     pub(super) emitted_zero_viewport_mask: u32,
     pub(super) emitted_blend_dirty: bool,
     pub(super) emitted_stencil_dirty: bool,
     pub(super) emitted_depth_bounds_dirty: bool,
     pub(super) emitted_sample_positions_dirty: bool,
     pub(super) emitted_topology: Option<vk::PrimitiveTopology>,
+    pub(super) emitted_primitive_restart: Option<bool>,
     pub(super) emitted_index_buffer: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub(super) emitted_vb_dirty_mask: u32,
     pub(super) emitted_vb_dynamic_stride: [Option<bool>; MAX_VERTEX_BUFFERS],
@@ -148,12 +151,15 @@ impl ReplayStateCache {
             emitted_cmp_pc_key: None,
             emitted_viewports_dirty: false,
             emitted_scissors_dirty: false,
+            emitted_viewport_count: 0,
+            emitted_scissor_count: 0,
             emitted_zero_viewport_mask: 0,
-            emitted_blend_dirty: false,
-            emitted_stencil_dirty: false,
-            emitted_depth_bounds_dirty: false,
+            emitted_blend_dirty: true,
+            emitted_stencil_dirty: true,
+            emitted_depth_bounds_dirty: true,
             emitted_sample_positions_dirty: false,
             emitted_topology: None,
+            emitted_primitive_restart: None,
             emitted_index_buffer: None,
             emitted_vb_dirty_mask: 0,
             emitted_vb_dynamic_stride: [None; MAX_VERTEX_BUFFERS],
@@ -195,17 +201,17 @@ impl ReplayStateCache {
         self.emitted_cmp_tail = None;
         self.emitted_gfx_pc_key = None;
         self.emitted_cmp_pc_key = None;
-        self.emitted_viewports_dirty = self.viewport_count > 0;
+        self.emitted_viewports_dirty = true;
+        self.emitted_viewport_count = 0;
+        self.emitted_scissor_count = 0;
         self.emitted_zero_viewport_mask = 0;
-        let has_zero_vp = self.viewports[..self.viewport_count]
-            .iter()
-            .any(|&vp| is_zero_viewport(vp));
-        self.emitted_scissors_dirty = self.scissor_count > 0 || has_zero_vp;
-        self.emitted_blend_dirty = self.blend_factor.is_some();
-        self.emitted_stencil_dirty = self.stencil_ref.is_some();
-        self.emitted_depth_bounds_dirty = self.depth_bounds.is_some();
+        self.emitted_scissors_dirty = true;
+        self.emitted_blend_dirty = true;
+        self.emitted_stencil_dirty = true;
+        self.emitted_depth_bounds_dirty = true;
         self.emitted_sample_positions_dirty = self.sample_positions.is_some();
         self.emitted_topology = None;
+        self.emitted_primitive_restart = None;
         self.emitted_index_buffer = None;
         self.emitted_vb_dirty_mask = 0;
         self.emitted_vb_dynamic_stride = [None; MAX_VERTEX_BUFFERS];
@@ -637,6 +643,7 @@ mod tests {
             sample_mask_failed: false,
             is_mesh: false,
             dynamic_vertex_stride: false,
+            primitive_restart_enable: false,
             inline_vb_table: false,
             layout: vk::PipelineLayout::null(),
             push_constant_stages: vk::ShaderStageFlags::ALL_GRAPHICS,

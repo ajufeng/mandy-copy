@@ -465,18 +465,30 @@ pub fn build_pre_rasterization_library(
         .color_attachment_formats(&desc.rendering.color_formats)
         .depth_attachment_format(desc.rendering.depth_format)
         .stencil_attachment_format(desc.rendering.stencil_format);
-    let vp_ci = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
+    let vp_ci = if caps.extended_dynamic_state {
+        vk::PipelineViewportStateCreateInfo::default()
+    } else {
+        vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1)
+    };
     let rast_ci = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(false)
+        .depth_clamp_enable(caps.depth_clamp && desc.rasterizer.depth_clamp_enable)
         .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
-        .polygon_mode(vk::PolygonMode::FILL)
+        .polygon_mode(if caps.fill_mode_non_solid {
+            desc.rasterizer.polygon_mode
+        } else {
+            vk::PolygonMode::FILL
+        })
         .cull_mode(desc.rasterizer.cull_mode)
         .front_face(desc.rasterizer.front_face)
         .depth_bias_enable(desc.rasterizer.depth_bias_enable)
         .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
-        .depth_bias_clamp(desc.rasterizer.depth_bias_clamp)
+        .depth_bias_clamp(if caps.depth_bias_clamp {
+            desc.rasterizer.depth_bias_clamp
+        } else {
+            0.0
+        })
         .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
         .line_width(1.0);
     let dyn_states = pre_raster_dynamic_states(caps);
@@ -568,8 +580,12 @@ pub fn build_fragment_shader_library(
         .color_attachment_formats(&desc.rendering.color_formats)
         .depth_attachment_format(desc.rendering.depth_format)
         .stencil_attachment_format(desc.rendering.stencil_format);
-    let msaa_ci =
+    let sample_mask_arr = [desc.sample_mask];
+    let mut msaa_ci =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+    if desc.sample_mask != u32::MAX {
+        msaa_ci = msaa_ci.sample_mask(&sample_mask_arr);
+    }
     let read_only = desc.rendering.read_only_dsv;
     let ds_ci = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(desc.depth_stencil.depth_test_enable)
@@ -628,8 +644,12 @@ pub fn build_fragment_output_library(
         .color_attachment_formats(&desc.rendering.color_formats)
         .depth_attachment_format(desc.rendering.depth_format)
         .stencil_attachment_format(desc.rendering.stencil_format);
-    let msaa_ci =
+    let sample_mask_arr = [desc.sample_mask];
+    let mut msaa_ci =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+    if desc.sample_mask != u32::MAX {
+        msaa_ci = msaa_ci.sample_mask(&sample_mask_arr);
+    }
     let vk_blend = desc.normalized_vk_blend_attachments();
     let blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
         .logic_op_enable(false)
@@ -739,6 +759,13 @@ pub fn link_gpl_libraries(
         PipelineBuildMode::GplFastLink
     };
 
+    let is_mesh = desc.mesh_shader.is_some();
+    let uses_dynamic_vertex_stride = !is_mesh
+        && !desc.vertex_input.bindings.is_empty()
+        && device.caps().extended_dynamic_state
+        && !(desc.vertex_input.use_dynamic_vertex_input
+            && device.caps().vertex_input_dynamic_state);
+
     // SAFETY: `pipelines[0]` was created from `device` and ownership transfers to `CompiledPipeline`.
     Ok(unsafe {
         CompiledPipeline::from_raw(
@@ -751,5 +778,6 @@ pub fn link_gpl_libraries(
             desc.side_effects,
             desc.sample_mask_twin,
         )
-    })
+    }
+    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable))
 }

@@ -466,7 +466,8 @@ impl PipelineSubmitGate {
                 item.is_mesh,
                 layout,
             );
-            entry.dynamic_vertex_stride = item.dynamic_vertex_stride;
+            entry.dynamic_vertex_stride =
+                item.dynamic_vertex_stride || item.compiled.uses_dynamic_vertex_stride();
             entry.inline_vb_table = item.inline_vb_table;
             resources.insert_pipeline(item.id, entry);
         }

@@ -340,6 +340,9 @@ pub struct GraphicsPsoDesc {
     pub blend_attachments: SmallVec<[ColorBlendAttachment; 8]>,
     pub rendering: RenderingFormats,
     pub sample_count: vk::SampleCountFlags,
+    /// Static multisample coverage mask (`D3D12_GRAPHICS_PIPELINE_STATE_DESC::SampleMask`;
+    /// `u32::MAX` enables all samples).
+    pub sample_mask: u32,
     pub spec_params: Option<PsoSpecParams>,
     pub side_effects: PsoSideEffects,
 }
@@ -362,6 +365,7 @@ impl Default for GraphicsPsoDesc {
             blend_attachments: SmallVec::new(),
             rendering: RenderingFormats::default(),
             sample_count: vk::SampleCountFlags::TYPE_1,
+            sample_mask: u32::MAX,
             spec_params: None,
             side_effects: PsoSideEffects::default(),
         }
@@ -369,13 +373,18 @@ impl Default for GraphicsPsoDesc {
 }
 
 impl GraphicsPsoDesc {
-    /// Applies decoded Xbox State Blob B (RTV/DSV formats, topology, MSAA sample count, and
-    /// vertex input layout) to this graphics PSO descriptor.
+    /// Applies decoded Xbox State Blob B (RTV/DSV formats, topology, MSAA sample count,
+    /// sample mask, and vertex input layout) to this graphics PSO descriptor.
     pub fn apply_blob_b(&mut self, blob_b: &vk_rdna_decode::BlobBState) {
         let (rendering, topology, samples, vertex_input) = decode_blob_b_to_vk(blob_b);
         self.rendering = rendering;
         self.topology = topology;
         self.sample_count = samples;
+        self.sample_mask = if blob_b.sample_mask == 0 {
+            u32::MAX
+        } else {
+            blob_b.sample_mask
+        };
         self.vertex_input = vertex_input;
         self.recompute_side_effects();
     }
@@ -485,6 +494,7 @@ impl GraphicsPsoDesc {
             u8::from(self.rendering.read_only_dsv),
         ]);
         h.update(&self.sample_count.as_raw().to_le_bytes());
+        h.update(&self.sample_mask.to_le_bytes());
         h.update(&self.rendering.view_mask.to_le_bytes());
         h.update(&self.rendering.depth_format.as_raw().to_le_bytes());
         h.update(&self.rendering.stencil_format.as_raw().to_le_bytes());
@@ -556,76 +566,45 @@ impl GraphicsPsoDesc {
     }
 }
 
-/// Builds the VUID-safe list of dynamic states gated strictly on `caps` (EDS1, EDS2, EDS3,
-/// and `VK_EXT_vertex_input_dynamic_state`).
+/// Builds the VUID-safe list of **true D3D12-dynamic** Vulkan states gated strictly on `caps`.
+///
+/// Static PSO fixed-function state (rasterizer cull/front-face/polygon-mode/depth-clamp/depth-bias,
+/// depth-stencil test/write/compare/stencil-op/masks, color blend enable/equation/write-mask, and
+/// sample mask) is deliberately NOT marked dynamic so Vulkan honors the exact static fields baked
+/// into `VkGraphicsPipelineCreateInfo` (matching `vkd3d-proton` & Vulkan 1.3 spec).
 pub fn dynamic_states_for_caps(
     caps: &DeviceCapabilities,
     use_vertex_input_dynamic: bool,
     is_mesh_pipeline: bool,
-) -> SmallVec<[vk::DynamicState; 28]> {
-    let mut list: SmallVec<[vk::DynamicState; 28]> = SmallVec::new();
+) -> SmallVec<[vk::DynamicState; 16]> {
+    let mut list: SmallVec<[vk::DynamicState; 16]> = SmallVec::new();
+    if caps.extended_dynamic_state {
+        list.extend_from_slice(&[
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
+        ]);
+    } else {
+        list.extend_from_slice(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    }
     list.extend_from_slice(&[
-        vk::DynamicState::VIEWPORT,
-        vk::DynamicState::SCISSOR,
         vk::DynamicState::BLEND_CONSTANTS,
-        vk::DynamicState::DEPTH_BIAS,
         vk::DynamicState::STENCIL_REFERENCE,
-        vk::DynamicState::STENCIL_COMPARE_MASK,
-        vk::DynamicState::STENCIL_WRITE_MASK,
     ]);
     if caps.depth_bounds {
         list.push(vk::DynamicState::DEPTH_BOUNDS);
     }
-    if caps.extended_dynamic_state {
-        list.extend_from_slice(&[
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-        ]);
-        if !is_mesh_pipeline {
+    if !is_mesh_pipeline {
+        if caps.extended_dynamic_state {
             list.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+            if !(use_vertex_input_dynamic && caps.vertex_input_dynamic_state) {
+                list.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            }
         }
-        if caps.depth_bounds {
-            list.push(vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE);
-        }
-    }
-    if caps.extended_dynamic_state2 {
-        list.extend_from_slice(&[
-            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
-        ]);
-        if !is_mesh_pipeline {
+        if caps.extended_dynamic_state2 {
             list.push(vk::DynamicState::PRIMITIVE_RESTART_ENABLE);
         }
-    }
-    if !is_mesh_pipeline && use_vertex_input_dynamic && caps.vertex_input_dynamic_state {
-        list.push(vk::DynamicState::VERTEX_INPUT_EXT);
-    }
-    if caps.extended_dynamic_state3 {
-        if caps.eds3_polygon_mode {
-            list.push(vk::DynamicState::POLYGON_MODE_EXT);
-        }
-        if caps.eds3_color_write_mask {
-            list.push(vk::DynamicState::COLOR_WRITE_MASK_EXT);
-        }
-        if caps.eds3_sample_mask {
-            list.push(vk::DynamicState::SAMPLE_MASK_EXT);
-        }
-        if caps.eds3_color_blend_enable {
-            list.push(vk::DynamicState::COLOR_BLEND_ENABLE_EXT);
-        }
-        if caps.eds3_color_blend_equation {
-            list.push(vk::DynamicState::COLOR_BLEND_EQUATION_EXT);
-        }
-        if caps.eds3_depth_clamp_enable {
-            list.push(vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT);
-        }
-        if caps.eds3_depth_clip_enable {
-            list.push(vk::DynamicState::DEPTH_CLIP_ENABLE_EXT);
+        if use_vertex_input_dynamic && caps.vertex_input_dynamic_state {
+            list.push(vk::DynamicState::VERTEX_INPUT_EXT);
         }
     }
     list

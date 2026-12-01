@@ -373,6 +373,7 @@ pub fn dxgi_format_to_vk(dxgi: u32) -> vk::Format {
         87 | 88 => vk::Format::B8G8R8A8_UNORM,
         91 | 93 => vk::Format::B8G8R8A8_SRGB,
         115 => vk::Format::A4R4G4B4_UNORM_PACK16,
+        118 => vk::Format::D16_UNORM_S8_UINT,
         _ => vk::Format::UNDEFINED,
     }
 }
@@ -419,6 +420,7 @@ pub fn decode_blob_b_to_vk(
         40 => (vk::Format::D32_SFLOAT, vk::Format::UNDEFINED),
         45 => (vk::Format::D24_UNORM_S8_UINT, vk::Format::D24_UNORM_S8_UINT),
         55 => (vk::Format::D16_UNORM, vk::Format::UNDEFINED),
+        118 => (vk::Format::D16_UNORM_S8_UINT, vk::Format::D16_UNORM_S8_UINT),
         _ => (vk::Format::UNDEFINED, vk::Format::UNDEFINED),
     };
     rendering.depth_format = depth_fmt;

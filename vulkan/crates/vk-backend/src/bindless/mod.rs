@@ -105,9 +105,8 @@ pub const SET0_BINDINGS: [Set0BindingSpec; SET0_BINDING_COUNT] = {
         spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), // 11..=13: 2D array
         spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), // 14..=16: 3D
         spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), // 17..=19: 1D
-        spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), // 20..=21: MS float
-        spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), // 22..=23: MS uint
-        spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), // 24..=25: MS sint
+        spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), // 20..=22: 2D MS (float/uint/sint)
+        spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), spec(T::SAMPLED_IMAGE, 256), // 23..=25: 2D MS array (float/uint/sint)
         spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), spec(T::STORAGE_IMAGE, 256), // 26..=28: 1D array
         spec(T::STORAGE_IMAGE, 1024),  // 29: 2D r64ui storage
     ]
@@ -163,8 +162,8 @@ pub const fn sampled_binding(dimension: ImageDimension, class: ComponentClass) -
         ImageDimension::Dim3d => Some(BINDING_SAMPLED_3D),
         ImageDimension::Dim1d => Some(BINDING_SAMPLED_1D),
         ImageDimension::Dim1dArray => None,
-        ImageDimension::Dim2dMs => Some(FIRST_MS_BINDING + (class as u32) * 2),
-        ImageDimension::Dim2dMsArray => Some(FIRST_MS_BINDING + 1 + (class as u32) * 2),
+        ImageDimension::Dim2dMs => Some(FIRST_MS_BINDING + (class as u32)),
+        ImageDimension::Dim2dMsArray => Some(FIRST_MS_BINDING + 3 + (class as u32)),
     }
 }
 
@@ -258,7 +257,7 @@ impl BindlessConfig {
             return self.shader_image_int64_atomics;
         }
         if is_ms_binding(binding) {
-            let class_idx = ((binding - FIRST_MS_BINDING) / 2) as usize;
+            let class_idx = ((binding - FIRST_MS_BINDING) % 3) as usize;
             return self.ms_samples[class_idx] != vk::SampleCountFlags::TYPE_1;
         }
         (binding as usize) < SET0_BINDING_COUNT
@@ -624,8 +623,9 @@ impl BindlessConfig {
             if self.ms_samples[c] == vk::SampleCountFlags::TYPE_1 {
                 continue;
             }
-            let b = (FIRST_MS_BINDING as usize) + 2 * c;
-            let pair = self.counts[b].saturating_add(self.counts[b + 1]);
+            let b_2d = (FIRST_MS_BINDING as usize) + c;
+            let b_arr = (FIRST_MS_BINDING as usize) + 3 + c;
+            let pair = self.counts[b_2d].saturating_add(self.counts[b_arr]);
             if sampled.saturating_add(pair) > sampled_limit
                 || total.saturating_add(pair) > resource_limit
             {
@@ -724,8 +724,18 @@ mod tests {
         assert_eq!(sampled_binding(ImageDimension::Dim1d, ComponentClass::Float), Some(5));
         assert_eq!(sampled_binding(ImageDimension::Dim3d, ComponentClass::Float), Some(6));
         assert_eq!(sampled_binding(ImageDimension::Dim1dArray, ComponentClass::Float), None);
-        assert_eq!(sampled_binding(ImageDimension::Dim2dMs, ComponentClass::Float), Some(20));
-        assert_eq!(sampled_binding(ImageDimension::Dim2dMsArray, ComponentClass::Sint), Some(25));
+        assert_eq!(
+            (0..3)
+                .map(|c| {
+                    let cls = [ComponentClass::Float, ComponentClass::Uint, ComponentClass::Sint][c];
+                    (
+                        sampled_binding(ImageDimension::Dim2dMs, cls),
+                        sampled_binding(ImageDimension::Dim2dMsArray, cls),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![(Some(20), Some(23)), (Some(21), Some(24)), (Some(22), Some(25))]
+        );
         assert_eq!(storage_binding(ImageDimension::Dim2d, ComponentClass::Float), Some(8));
         assert_eq!(storage_binding(ImageDimension::Dim1d, ComponentClass::Sint), Some(19));
         assert_eq!(storage_binding(ImageDimension::Dim1dArray, ComponentClass::Float), Some(26));
@@ -739,13 +749,9 @@ mod tests {
     #[test]
     fn size_bindings_clamps_gracefully_on_small_descriptor_limits() {
         let mut cfg = BindlessConfig {
-            update_after_bind: true,
-            partially_bound: true,
-            variable_descriptor_count: false,
-            null_descriptor: true,
-            shader_image_int64_atomics: true,
-            ms_samples: [vk::SampleCountFlags::TYPE_4; 3],
-            counts: default_binding_counts(),
+            update_after_bind: true, partially_bound: true, variable_descriptor_count: false,
+            null_descriptor: true, shader_image_int64_atomics: true,
+            ms_samples: [vk::SampleCountFlags::TYPE_4; 3], counts: default_binding_counts(),
         };
         let tight = DescriptorLimits {
             max_per_stage_uab_sampled_images: 2048,
@@ -775,20 +781,17 @@ mod tests {
     #[test]
     fn ms_image_capacity_supports_uint_or_sint_without_float() {
         let cfg = BindlessConfig {
-            update_after_bind: true,
-            partially_bound: true,
-            variable_descriptor_count: false,
-            null_descriptor: true,
-            shader_image_int64_atomics: false,
-            ms_samples: [
-                vk::SampleCountFlags::TYPE_1,
-                vk::SampleCountFlags::TYPE_4,
-                vk::SampleCountFlags::TYPE_1,
-            ],
+            update_after_bind: true, partially_bound: true, variable_descriptor_count: false,
+            null_descriptor: true, shader_image_int64_atomics: false,
+            ms_samples: [vk::SampleCountFlags::TYPE_1, vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_1],
             counts: default_binding_counts(),
         };
         assert_eq!(cfg.image_capacity(ImageDimension::Dim2dMs), 256);
         assert_eq!(cfg.image_capacity(ImageDimension::Dim2dMsArray), 256);
+        assert_eq!(
+            (20..=25).map(|b| cfg.binding_enabled(b)).collect::<Vec<_>>(),
+            vec![false, true, false, false, true, false]
+        );
         assert_eq!(cfg.highest_enabled_binding(), Some((28, 256)));
     }
 }

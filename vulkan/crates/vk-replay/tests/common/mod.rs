@@ -559,9 +559,13 @@ impl TestGraphicsBundle {
             .vertex_attribute_descriptions(&vertex_input.attributes);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let vp = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
+        let vp = if device.caps().extended_dynamic_state {
+            vk::PipelineViewportStateCreateInfo::default()
+        } else {
+            vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1)
+        };
         let rast = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(vk::CullModeFlags::NONE)
@@ -587,7 +591,10 @@ impl TestGraphicsBundle {
                     *s,
                     vk::DynamicState::VIEWPORT
                         | vk::DynamicState::SCISSOR
+                        | vk::DynamicState::VIEWPORT_WITH_COUNT
+                        | vk::DynamicState::SCISSOR_WITH_COUNT
                         | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
                         | vk::DynamicState::BLEND_CONSTANTS
                         | vk::DynamicState::STENCIL_REFERENCE
                         | vk::DynamicState::DEPTH_BOUNDS
@@ -641,6 +648,7 @@ impl TestGraphicsBundle {
             sample_mask_failed: false,
             is_mesh: false,
             dynamic_vertex_stride: self.dynamic_vertex_stride,
+            primitive_restart_enable: false,
             inline_vb_table: false,
             layout: self.unified_layout.pipeline_layout(),
             push_constant_stages: self.unified_layout.push_constant_stages(),

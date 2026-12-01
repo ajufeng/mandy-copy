@@ -241,7 +241,8 @@ pub fn rdna2_author_bda_table_kernel() -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// Initializes all capability-gated core, EDS1, EDS2, and EDS3 dynamic states on `cmd`.
+/// Initializes ONLY the true D3D12-dynamic states expected by `vk-pipelines::dynamic_states_for_caps`
+/// on `cmd` without overriding static PSO fixed-function state.
 ///
 /// # Safety
 /// `cmd` must be a valid primary `VkCommandBuffer` in recording state on `device`'s Direct family.
@@ -250,74 +251,16 @@ pub unsafe fn emit_graphics_dynamic_defaults(device: &VulkanDevice, cmd: vk::Com
     let caps = device.caps();
     // SAFETY: Caller guarantees `cmd` is recording on a graphics-capable queue family.
     unsafe {
-        raw.cmd_set_depth_bias(cmd, 0.0, 0.0, 0.0);
-        raw.cmd_set_stencil_compare_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
-        raw.cmd_set_stencil_write_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
         raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
-        raw.cmd_set_blend_constants(cmd, &[0.0, 0.0, 0.0, 0.0]);
+        raw.cmd_set_blend_constants(cmd, &[1.0, 1.0, 1.0, 1.0]);
         if caps.depth_bounds {
             raw.cmd_set_depth_bounds(cmd, 0.0, 1.0);
         }
         if caps.extended_dynamic_state {
-            raw.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
-            raw.cmd_set_front_face(cmd, vk::FrontFace::COUNTER_CLOCKWISE);
-            raw.cmd_set_depth_test_enable(cmd, false);
-            raw.cmd_set_depth_write_enable(cmd, false);
-            raw.cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
-            raw.cmd_set_stencil_test_enable(cmd, false);
-            raw.cmd_set_stencil_op(
-                cmd,
-                vk::StencilFaceFlags::FRONT_AND_BACK,
-                vk::StencilOp::KEEP,
-                vk::StencilOp::KEEP,
-                vk::StencilOp::KEEP,
-                vk::CompareOp::ALWAYS,
-            );
             raw.cmd_set_primitive_topology(cmd, vk::PrimitiveTopology::TRIANGLE_LIST);
-            if caps.depth_bounds {
-                raw.cmd_set_depth_bounds_test_enable(cmd, false);
-            }
         }
         if caps.extended_dynamic_state2 {
-            raw.cmd_set_rasterizer_discard_enable(cmd, false);
-            raw.cmd_set_depth_bias_enable(cmd, false);
             raw.cmd_set_primitive_restart_enable(cmd, false);
-        }
-        if caps.extended_dynamic_state3
-            && let Some(ref eds3) = device.extensions().extended_dynamic_state3
-        {
-            let max_att = (caps.descriptor_limits.max_color_attachments as usize).clamp(1, 8);
-            if caps.eds3_polygon_mode {
-                eds3.cmd_set_polygon_mode(cmd, vk::PolygonMode::FILL);
-            }
-            if caps.eds3_color_write_mask {
-                let masks = [vk::ColorComponentFlags::RGBA; 8];
-                eds3.cmd_set_color_write_mask(cmd, 0, &masks[..max_att]);
-            }
-            if caps.eds3_sample_mask {
-                eds3.cmd_set_sample_mask(cmd, vk::SampleCountFlags::TYPE_1, &[0xFFFF_FFFF]);
-            }
-            if caps.eds3_color_blend_enable {
-                let enables = [vk::FALSE; 8];
-                eds3.cmd_set_color_blend_enable(cmd, 0, &enables[..max_att]);
-            }
-            if caps.eds3_color_blend_equation {
-                let eq = vk::ColorBlendEquationEXT::default()
-                    .src_color_blend_factor(vk::BlendFactor::ONE)
-                    .dst_color_blend_factor(vk::BlendFactor::ZERO)
-                    .color_blend_op(vk::BlendOp::ADD)
-                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                    .alpha_blend_op(vk::BlendOp::ADD);
-                let eqs = [eq; 8];
-                eds3.cmd_set_color_blend_equation(cmd, 0, &eqs[..max_att]);
-            }
-            if caps.eds3_depth_clamp_enable {
-                eds3.cmd_set_depth_clamp_enable(cmd, false);
-            }
-            if caps.eds3_depth_clip_enable {
-                eds3.cmd_set_depth_clip_enable(cmd, true);
-            }
         }
     }
 }

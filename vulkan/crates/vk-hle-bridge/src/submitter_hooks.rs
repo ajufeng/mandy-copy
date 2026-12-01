@@ -3,13 +3,14 @@
 //! [`LiveVulkanSubmitter`].
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ash::vk;
-use parking_lot::Mutex;
-use vk_backend::{QueueRole, UnifiedPipelineLayout, VulkanDevice};
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
+use vk_backend::{QueueRole, UnifiedPipelineLayout, ViewKey, VulkanDevice};
 use vk_cmd_ir::{GpuVa, PipelineId, RecordedCommandList, ResourceId};
 use vk_d3d12x::{
     CommandReplayHook, D3d12HeapProperties, D3d12ResourceDesc, LiveResourceResult,
@@ -17,7 +18,9 @@ use vk_d3d12x::{
 };
 use vk_memory::SubmissionSnapshot;
 use vk_replay::{
-    ImageLayoutOverlay, OwnedBdaBuffer, ReplayPipelines, ReplayRecorder, ScratchBatch, TailUboRing,
+    AttachmentViewProvider, AttachmentViewRequest, ImageLayoutOverlay, OwnedBdaBuffer,
+    ReplayImageBinding, ReplayImageView, ReplayPipelines, ReplayRecorder, ScratchBatch,
+    TailUboRing,
 };
 use vk_scheduler::{
     QueueTicket, SchedulerError, SchedulerHandle, SubmissionReceipt, SubmitGate, SubmitWork,
@@ -28,7 +31,61 @@ use crate::error::BridgeError;
 use crate::submitter::{LiveVulkanSubmitter, map_vk_err};
 use crate::submitter_helpers::OwnedGpuImage;
 
+/// Lock-safe [`AttachmentViewProvider`] backed by [`LiveVulkanSubmitter::owned_textures`].
+///
+/// Resolves per-`(mip_slice, first_layer, layer_count, format, aspect)` RTV/DSV views on demand
+/// during command-list replay without mutating [`vk_replay::ReplayResourceTable`] while keeping
+/// every created `VkImageView` owned by its parent [`OwnedGpuImage`] until GPU retirement.
+pub(crate) struct SubmitterAttachmentViewProvider {
+    owned_textures: Weak<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
+}
+
+impl SubmitterAttachmentViewProvider {
+    pub(crate) fn new(
+        owned_textures: Weak<RwLock<FxHashMap<ResourceId, OwnedGpuImage>>>,
+    ) -> Self {
+        Self { owned_textures }
+    }
+}
+
+impl AttachmentViewProvider for SubmitterAttachmentViewProvider {
+    fn resolve_attachment_view(
+        &self,
+        req: AttachmentViewRequest,
+        binding: &ReplayImageBinding,
+    ) -> Option<ReplayImageView> {
+        let map = self.owned_textures.upgrade()?;
+        let guard = map.read();
+        guard
+            .get(&req.resource)?
+            .get_or_create_attachment_view(req, binding)
+    }
+}
+
 impl LiveVulkanSubmitter {
+    /// Creates or returns a cached per-`T#` bindless `VkImageView` owned by `id`'s [`OwnedGpuImage`].
+    pub(crate) fn get_or_create_bindless_image_view(
+        &self,
+        id: ResourceId,
+        key: &ViewKey,
+    ) -> Option<vk::ImageView> {
+        let textures = self.owned_textures.read();
+        textures.get(&id)?.get_or_create_bindless_view(key)
+    }
+
+    /// Returns `true` if `fmt` is legal for creating a `VkImageView` with `usage` on image `id`.
+    pub(crate) fn supports_image_view_format_for_usage(
+        &self,
+        id: ResourceId,
+        fmt: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> bool {
+        let textures = self.owned_textures.read();
+        textures
+            .get(&id)
+            .is_some_and(|tex| tex.supports_view_format_for_usage(fmt, usage))
+    }
+
     /// Aliases a compiled pipeline registered under `base_id` to `derived_id` in both
     /// `owned_pipelines` and `ReplayResourceTable` so Xbox `CreateDerivedPipelineState` draws
     /// resolve to a live `VkPipeline`. Returns `true` if `base_id` was already compiled.
@@ -591,7 +648,9 @@ impl ResourceCreationHook for LiveVulkanSubmitter {
         let seq = {
             let mut res = self.resources.write();
             res.insert_image(id, binding, vk::ImageLayout::UNDEFINED);
-            res.insert_view(view);
+            if let Some(view) = view {
+                res.insert_view(view);
+            }
             self.global_submit_seq.load(Ordering::Acquire)
         };
         if !gpu_va.is_null() {

@@ -428,7 +428,11 @@ impl BenchGraphicsPso {
         ];
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let vp = if device.caps().extended_dynamic_state {
+            vk::PipelineViewportStateCreateInfo::default()
+        } else {
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1)
+        };
         let rast = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE)
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
@@ -438,7 +442,7 @@ impl BenchGraphicsPso {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
         let dyn_states: Vec<vk::DynamicState> = dynamic_states_for_caps(device.caps(), false, false)
             .into_iter()
-            .filter(|s| matches!(*s, vk::DynamicState::VIEWPORT | vk::DynamicState::SCISSOR | vk::DynamicState::PRIMITIVE_TOPOLOGY | vk::DynamicState::BLEND_CONSTANTS | vk::DynamicState::STENCIL_REFERENCE))
+            .filter(|s| matches!(*s, vk::DynamicState::VIEWPORT | vk::DynamicState::SCISSOR | vk::DynamicState::VIEWPORT_WITH_COUNT | vk::DynamicState::SCISSOR_WITH_COUNT | vk::DynamicState::PRIMITIVE_TOPOLOGY | vk::DynamicState::PRIMITIVE_RESTART_ENABLE | vk::DynamicState::BLEND_CONSTANTS | vk::DynamicState::STENCIL_REFERENCE))
             .collect();
         let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let color_fmts = [vk::Format::R8G8B8A8_UNORM];
@@ -462,7 +466,7 @@ impl BenchGraphicsPso {
     fn entry(&self) -> ReplayPipelineEntry {
         ReplayPipelineEntry {
             base: self.base, masked_twin: None, rect_list_gs: None,
-            sample_mask_failed: false, is_mesh: false, dynamic_vertex_stride: false, inline_vb_table: false,
+            sample_mask_failed: false, is_mesh: false, dynamic_vertex_stride: false, primitive_restart_enable: false, inline_vb_table: false,
             layout: self.unified_layout.pipeline_layout(),
             push_constant_stages: self.unified_layout.push_constant_stages(),
             push_constant_bytes: self.unified_layout.push_constant_bytes(),

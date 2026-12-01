@@ -98,39 +98,63 @@ impl ReplayStateCache {
             )?;
         }
 
-        // 4. Dynamic viewports (D3D12 clip-space Y-up -> Vulkan 1.1+ negative-height Y-flip,
+        // 4. Dynamic viewports (`VIEWPORT_WITH_COUNT` on Vulkan 1.3 / EDS1 so multi-viewport >1
+        //    never hits `VUID-01223`; D3D12 clip-space Y-up -> Vulkan negative-height Y-flip,
         //    plus 1x1 placeholder + empty scissor for zero-sized viewports per VUID-01770).
+        let max_vp = if caps.multi_viewport {
+            MAX_SCISSORS
+        } else {
+            1
+        };
+        let target_vp_count = self.viewport_count.clamp(1, max_vp);
         let mut cur_zero_vp_mask = 0u32;
-        for (i, &vp) in self.viewports[..self.viewport_count].iter().enumerate() {
+        for (i, &vp) in self.viewports[..self.viewport_count.min(max_vp)].iter().enumerate() {
             if is_zero_viewport(vp) {
                 cur_zero_vp_mask |= 1u32 << i;
             }
         }
-        if self.emitted_viewports_dirty && self.viewport_count > 0 {
+        if self.emitted_viewports_dirty || self.emitted_viewport_count != target_vp_count {
             scratch.viewports.clear();
-            for &vp in &self.viewports[..self.viewport_count] {
-                scratch.viewports.push(to_vk_viewport(vp));
+            if self.viewport_count == 0 {
+                scratch.viewports.push(vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                });
+            } else {
+                for &vp in &self.viewports[..target_vp_count] {
+                    scratch.viewports.push(to_vk_viewport(vp));
+                }
             }
-            // SAFETY: `scratch.viewports` is non-empty, every viewport has positive `width`
-            // (`VUID-VkViewport-width-01770`), and depth is clamped to `[0.0, 1.0]`.
-            unsafe { raw.cmd_set_viewport(cmd, 0, &scratch.viewports) };
+            // SAFETY: `scratch.viewports` is non-empty (`1..=max_vp`), every viewport has positive
+            // `width` (`VUID-VkViewport-width-01770`), and depth is clamped to `[0.0, 1.0]`.
+            unsafe {
+                if caps.extended_dynamic_state {
+                    raw.cmd_set_viewport_with_count(cmd, &scratch.viewports);
+                } else {
+                    raw.cmd_set_viewport(cmd, 0, &scratch.viewports[..1]);
+                }
+            }
+            self.emitted_viewport_count = target_vp_count;
             self.emitted_viewports_dirty = false;
             self.stats.viewport_sets += 1;
-            if cur_zero_vp_mask != self.emitted_zero_viewport_mask {
+            if cur_zero_vp_mask != self.emitted_zero_viewport_mask
+                || self.emitted_scissor_count != target_vp_count
+            {
                 self.emitted_scissors_dirty = true;
             }
         }
 
-        // 5. Dynamic scissors (empty scissor for any slot whose viewport is zero-sized).
-        if self.emitted_scissors_dirty && (self.scissor_count > 0 || cur_zero_vp_mask != 0) {
+        // 5. Dynamic scissors (`SCISSOR_WITH_COUNT` strictly matching `emitted_viewport_count` per
+        //    `VUID-vkCmdDraw-viewportCount-03417`; empty scissor for zero-sized viewport slots).
+        let target_sc_count = self.emitted_viewport_count.max(1);
+        if self.emitted_scissors_dirty || self.emitted_scissor_count != target_sc_count {
             scratch.scissors.clear();
-            let count = if cur_zero_vp_mask != 0 {
-                self.scissor_count.max(self.viewport_count.min(MAX_SCISSORS))
-            } else {
-                self.scissor_count
-            };
-            for i in 0..count {
-                if (cur_zero_vp_mask & (1u32 << i)) != 0 || i >= self.scissor_count {
+            for i in 0..target_sc_count {
+                if (cur_zero_vp_mask & (1u32 << i)) != 0 {
                     scratch.scissors.push(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D {
@@ -138,7 +162,7 @@ impl ReplayStateCache {
                             height: 0,
                         },
                     });
-                } else {
+                } else if i < self.scissor_count {
                     let sc = self.scissors[i];
                     let x = sc.left.max(0);
                     let y = sc.top.max(0);
@@ -151,36 +175,58 @@ impl ReplayStateCache {
                             height: h,
                         },
                     });
+                } else if self.scissor_count == 0 {
+                    // Guest did not call RSSetScissorRects yet: use a non-clipping fallback rect.
+                    scratch.scissors.push(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: 16_384,
+                            height: 16_384,
+                        },
+                    });
+                } else {
+                    // D3D12 spec: scissor slots past `scissor_count` default to empty `(0,0,0,0)`.
+                    scratch.scissors.push(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: 0,
+                            height: 0,
+                        },
+                    });
                 }
             }
-            // SAFETY: `scratch.scissors` contains valid non-negative offsets and extents.
-            unsafe { raw.cmd_set_scissor(cmd, 0, &scratch.scissors) };
+            // SAFETY: `scratch.scissors` has length == `emitted_viewport_count` with valid extents.
+            unsafe {
+                if caps.extended_dynamic_state {
+                    raw.cmd_set_scissor_with_count(cmd, &scratch.scissors);
+                } else {
+                    raw.cmd_set_scissor(cmd, 0, &scratch.scissors[..1]);
+                }
+            }
+            self.emitted_scissor_count = target_sc_count;
             self.emitted_zero_viewport_mask = cur_zero_vp_mask;
             self.emitted_scissors_dirty = false;
             self.stats.scissor_sets += 1;
         }
 
-        // 6. Blend constants, stencil ref, depth bounds.
-        if self.emitted_blend_dirty
-            && let Some(rgba) = self.blend_factor
-        {
+        // 6. Blend constants, stencil ref, depth bounds (always initialized once per CB to match
+        //    D3D12 command-list defaults so VVL never sees unset dynamic state).
+        if self.emitted_blend_dirty {
+            let rgba = self.blend_factor.unwrap_or([1.0, 1.0, 1.0, 1.0]);
             // SAFETY: `cmd` is recording.
             unsafe { raw.cmd_set_blend_constants(cmd, &rgba) };
             self.emitted_blend_dirty = false;
         }
-        if self.emitted_stencil_dirty
-            && let Some(reference) = self.stencil_ref
-        {
+        if self.emitted_stencil_dirty {
+            let reference = self.stencil_ref.unwrap_or(0);
             // SAFETY: `cmd` is recording.
             unsafe {
                 raw.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, reference);
             }
             self.emitted_stencil_dirty = false;
         }
-        if self.emitted_depth_bounds_dirty
-            && caps.depth_bounds
-            && let Some((min, max)) = self.depth_bounds
-        {
+        if self.emitted_depth_bounds_dirty && caps.depth_bounds {
+            let (min, max) = self.depth_bounds.unwrap_or((0.0, 1.0));
             let clamped_min = clamp_depth(min, 0.0);
             let clamped_max = clamp_depth(max, 1.0);
             // SAFETY: `caps.depth_bounds` is enabled on this device and bounds are clamped to
@@ -189,16 +235,32 @@ impl ReplayStateCache {
             self.emitted_depth_bounds_dirty = false;
         }
 
-        // 7. Primitive topology (skip for mesh pipelines).
+        // 7. Primitive topology & primitive restart enable (skip for mesh pipelines).
         if !entry.is_mesh {
-            let vk_topo = override_topology.or_else(|| self.topology.map(map_primitive_topology));
-            if let Some(topo) = vk_topo
-                && caps.extended_dynamic_state
-                && self.emitted_topology != Some(topo)
-            {
+            let topo = override_topology
+                .or_else(|| self.topology.map(map_primitive_topology))
+                .unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+            if caps.extended_dynamic_state && self.emitted_topology != Some(topo) {
                 // SAFETY: Vulkan 1.3 core `cmd_set_primitive_topology` is enabled.
                 unsafe { raw.cmd_set_primitive_topology(cmd, topo) };
                 self.emitted_topology = Some(topo);
+            }
+            if caps.extended_dynamic_state2 {
+                // D3D12 `IBStripCutValue` only applies to strip topologies; list restart requires
+                // `primitiveTopologyListRestart` in Vulkan.
+                let effective_restart = entry.primitive_restart_enable
+                    && matches!(
+                        topo,
+                        vk::PrimitiveTopology::LINE_STRIP
+                            | vk::PrimitiveTopology::TRIANGLE_STRIP
+                            | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY
+                            | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
+                    );
+                if self.emitted_primitive_restart != Some(effective_restart) {
+                    // SAFETY: Vulkan 1.3 core `cmd_set_primitive_restart_enable` is enabled.
+                    unsafe { raw.cmd_set_primitive_restart_enable(cmd, effective_restart) };
+                    self.emitted_primitive_restart = Some(effective_restart);
+                }
             }
         }
 

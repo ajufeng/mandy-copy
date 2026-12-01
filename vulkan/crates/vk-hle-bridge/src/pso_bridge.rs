@@ -17,10 +17,12 @@ use vk_pipelines::{
     ShaderProvider, ShaderRequest, ShaderStageInput, ShaderStageKind, dxgi_format_component_type,
 };
 use vk_rdna_decode::{
-    BlobBState, ProgramHeader, ShaderStage as DecodeStage, SignatureElement,
-    WaveSize as DecodeWaveSize, decode_blob_b, inspect_native_shader, parse_fspx_compute_parts,
+    BlobBState, DecodeOptions, Encoding, ExportTargetKind, Opcode, OperandKind, ProgramHeader,
+    SendMsg, ShaderStage as DecodeStage, SignatureElement, WaveSize as DecodeWaveSize,
+    decode_blob_b, decode_reachable, inspect_native_shader, parse_fspx_compute_parts,
     strip_native_rdna2_prologue,
 };
+use vk_textures::FormatSupport;
 
 use crate::compile_gate_adapter::PipelineSubmitGate;
 use crate::submitter::LiveVulkanSubmitter;
@@ -29,6 +31,56 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 fn is_recognized_container(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && matches!(&bytes[0..4], b"DXBC" | b"FSSM" | b"FSPX")
+}
+
+fn is_raw_spirv(bytes: &[u8]) -> bool {
+    bytes.len() >= 20
+        && bytes.len().is_multiple_of(4)
+        && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == SPIRV_MAGIC
+}
+
+/// Classifies a bare native RDNA2 graphics shader blob (`Vs`, `Ms`, or `Ps`) directly from its
+/// `EXP` targets, `Vintrp` instructions, and `MSG_GS_ALLOC_REQ` messages so Xbox slot-57 PSOs
+/// with single-stage depth-only shaders or non-standard slot ordering bind to the exact stage.
+fn detect_native_graphics_stage(bytes: &[u8]) -> Option<DecodeStage> {
+    if bytes.is_empty() || is_recognized_container(bytes) || is_raw_spirv(bytes) {
+        return None;
+    }
+    let code = strip_native_rdna2_prologue(bytes);
+    let prog = decode_reachable(code, DecodeOptions::default()).ok()?;
+    let mut saw_ms = false;
+    let mut saw_vs = false;
+    let mut saw_ps = false;
+    for inst in &prog.insts {
+        if inst.encoding == Encoding::Vintrp {
+            saw_ps = true;
+        }
+        if matches!(inst.opcode, Opcode::SSendmsg | Opcode::SSendmsghalt)
+            && let OperandKind::Imm16 { val, .. } = inst.src[0].kind()
+            && SendMsg::decode(val).msg_id == SendMsg::MSG_GS_ALLOC_REQ
+        {
+            saw_ms = true;
+        }
+        if let OperandKind::ExportTarget { target, .. } = inst.dst2.kind() {
+            match ExportTargetKind::from_raw(target) {
+                ExportTargetKind::Prim => saw_ms = true,
+                ExportTargetKind::Pos(_) | ExportTargetKind::Param(_) => saw_vs = true,
+                ExportTargetKind::Mrt(_) | ExportTargetKind::Mrtz | ExportTargetKind::Null => {
+                    saw_ps = true;
+                }
+                ExportTargetKind::Unknown(_) => {}
+            }
+        }
+    }
+    if saw_ms {
+        Some(DecodeStage::Ms)
+    } else if saw_vs {
+        Some(DecodeStage::Vs)
+    } else if saw_ps {
+        Some(DecodeStage::Ps)
+    } else {
+        None
+    }
 }
 
 fn map_decode_wave(w: DecodeWaveSize) -> vk_spv_ir::WaveSize {
@@ -358,15 +410,42 @@ impl BridgePipelineHook {
             .and_then(decode_blob_b);
 
         // Standard D3D12 populates `req.vs`/`req.ps`; Xbox slot 57 (`DeserializeGraphicsPipelineStateX`)
-        // places Pixel Shader in slot 0 (`prog_a`), Vertex Shader in slot 1 (`prog_b`), and
-        // Mesh Shader in slot 2 (`prog_ms`). `stage_*` blobs are kind-2 metadata records, never code.
-        let vs_blob = req.vs.as_deref().or(req.prog_b.as_deref());
-        let ms_blob = if vs_blob.is_none() {
-            req.prog_ms.as_deref()
-        } else {
-            None
-        };
-        let ps_blob = req.ps.as_deref().or(req.prog_a.as_deref());
+        // carries up to 3 native stage blobs (`prog_a`, `prog_b`, `prog_ms`). Normally `prog_a` is
+        // PS, `prog_b` is VS, and `prog_ms` is MS, but single-stage depth-only PSOs or reordered
+        // slots can place VS/MS in `prog_a`. Classify native blobs from ISA first, then fall back
+        // to positional assignment for containers/SPIR-V/ambiguous blobs.
+        let mut vs_blob: Option<&[u8]> = req.vs.as_deref();
+        let mut ms_blob: Option<&[u8]> = None;
+        let mut ps_blob: Option<&[u8]> = req.ps.as_deref();
+
+        if vs_blob.is_none() || ps_blob.is_none() {
+            let slot_blobs = [
+                (req.prog_a.as_deref(), DecodeStage::Ps),
+                (req.prog_b.as_deref(), DecodeStage::Vs),
+                (req.prog_ms.as_deref(), DecodeStage::Ms),
+            ];
+            let mut deferred_positional: Vec<(&[u8], DecodeStage)> = Vec::new();
+            for (blob_opt, default_stage) in slot_blobs {
+                let Some(blob) = blob_opt else { continue };
+                match detect_native_graphics_stage(blob) {
+                    Some(DecodeStage::Vs) if vs_blob.is_none() => vs_blob = Some(blob),
+                    Some(DecodeStage::Ms) if ms_blob.is_none() => ms_blob = Some(blob),
+                    Some(DecodeStage::Ps) if ps_blob.is_none() => ps_blob = Some(blob),
+                    _ => deferred_positional.push((blob, default_stage)),
+                }
+            }
+            for (blob, default_stage) in deferred_positional {
+                match default_stage {
+                    DecodeStage::Vs if vs_blob.is_none() => vs_blob = Some(blob),
+                    DecodeStage::Ms if ms_blob.is_none() => ms_blob = Some(blob),
+                    DecodeStage::Ps if ps_blob.is_none() => ps_blob = Some(blob),
+                    _ => {}
+                }
+            }
+        }
+        if vs_blob.is_some() {
+            ms_blob = None;
+        }
 
         let (vs_input, ms_input, pre_writes, inline_vb_table) = if let Some(vs_bytes) = vs_blob {
             let mut inline_vb = false;
@@ -447,6 +526,33 @@ impl BridgePipelineHook {
         if let Some(ref blob_a) = req.blob_a_state {
             desc.apply_blob_a(blob_a);
         }
+        // Normalize DSV attachment formats against live device format support so PSOs match the
+        // fallback Vulkan format selected by `OwnedGpuImage::from_d3d12_desc` (e.g. `D24S8 -> D32S8`).
+        // SAFETY: `physical_device` belongs to `instance`.
+        let fmt_support = unsafe {
+            FormatSupport::probe(
+                submitter.device.instance().raw(),
+                submitter.device.physical_device(),
+                submitter.device.caps(),
+            )
+        };
+        let remap_ds = |fmt: vk::Format| -> vk::Format {
+            match fmt {
+                vk::Format::D16_UNORM_S8_UINT if !fmt_support.d16_unorm_s8_uint => {
+                    if fmt_support.d24_unorm_s8_uint {
+                        vk::Format::D24_UNORM_S8_UINT
+                    } else {
+                        vk::Format::D32_SFLOAT_S8_UINT
+                    }
+                }
+                vk::Format::D24_UNORM_S8_UINT if !fmt_support.d24_unorm_s8_uint => {
+                    vk::Format::D32_SFLOAT_S8_UINT
+                }
+                other => other,
+            }
+        };
+        desc.rendering.depth_format = remap_ds(desc.rendering.depth_format);
+        desc.rendering.stencil_format = remap_ds(desc.rendering.stencil_format);
         if desc.blend_attachments.len() < desc.rendering.color_formats.len() {
             desc.blend_attachments
                 .resize(desc.rendering.color_formats.len(), ColorBlendAttachment::default());
@@ -461,9 +567,11 @@ impl BridgePipelineHook {
         }
         desc.recompute_side_effects();
 
+        let caps = submitter.device.caps();
         let dynamic_vertex_stride = !is_mesh
             && !desc.vertex_input.bindings.is_empty()
-            && submitter.device.caps().extended_dynamic_state;
+            && caps.extended_dynamic_state
+            && !(desc.vertex_input.use_dynamic_vertex_input && caps.vertex_input_dynamic_state);
 
         match self
             .pipeline_library
@@ -515,7 +623,9 @@ impl PipelineCreationHook for BridgePipelineHook {
     }
 
     fn on_create_graphics_pso(&self, req: GuestGraphicsPsoRequest) {
-        if req.vs.is_none() && (req.prog_b.is_some() || req.prog_ms.is_some()) {
+        if req.vs.is_none()
+            && (req.prog_a.is_some() || req.prog_b.is_some() || req.prog_ms.is_some())
+        {
             // Defer Xbox slot-57 pipeline-library deserializations until first draw use so loading
             // tens of thousands of precompiled library PSOs does not block the guest render thread.
             self.deferred_psos

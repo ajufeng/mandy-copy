@@ -12,6 +12,8 @@
 pub mod aot_warmer;
 pub mod bcpack_bridge;
 pub mod bindless_descriptors;
+mod bindless_fallbacks;
+mod bindless_views;
 pub mod compile_gate_adapter;
 pub mod detile_bridge;
 pub mod error;
@@ -24,6 +26,7 @@ pub mod sparse_bridge;
 pub mod submitter;
 mod submitter_helpers;
 mod submitter_hooks;
+mod submitter_render_tex;
 mod submitter_sparse;
 
 pub use aot_warmer::{AotManifestEntry, AotPipelineManifest, AotPipelineWarmer, AotWarmConfig, WarmReport};

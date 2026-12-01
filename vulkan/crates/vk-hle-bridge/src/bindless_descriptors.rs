@@ -13,14 +13,17 @@ use ash::vk;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vk_backend::{
-    BINDING_DESCRIPTOR_TABLE, BINDING_SAMPLER, BindlessAllocator, BindlessConfig, ComponentClass,
-    ImageDimension, ViewKey, VulkanDevice, sampled_binding, storage_binding,
+    BINDING_DESCRIPTOR_TABLE, BINDING_SAMPLER, BindlessAllocator, BindlessConfig, ViewKey,
+    VulkanDevice, r32ui_binding, r64ui_binding,
 };
 use vk_cmd_ir::ResourceId;
 use vk_d3d12x::{DescriptorHook, DescriptorUpdate};
 use vk_replay::{OwnedBdaBuffer, VulkanSubAllocator};
 use vk_textures::{DecodedTsharp, Gfx10ImageType, tsharp_index_word, tsharp_key};
 
+use crate::bindless_fallbacks::BindlessFallbacks;
+pub use crate::bindless_views::bindless_kind_bits;
+use crate::bindless_views::build_bindless_view_key;
 use crate::error::BridgeError;
 use crate::submitter::LiveVulkanSubmitter;
 
@@ -62,7 +65,7 @@ pub struct BridgeDescriptorManager {
     allocator: Mutex<BindlessAllocator>,
     resource_views: Mutex<FxHashMap<ResourceId, Vec<ViewKey>>>,
     samplers: Mutex<FxHashMap<[u32; 4], (u32, vk::Sampler)>>,
-    fallback_sampler: Mutex<Option<vk::Sampler>>,
+    fallbacks: Mutex<Option<BindlessFallbacks>>,
     submitter: Weak<LiveVulkanSubmitter>,
     updates_written: AtomicU64,
     destroyed: AtomicBool,
@@ -119,38 +122,10 @@ impl BridgeDescriptorManager {
         };
         let max_sampler_anisotropy = limits.max_sampler_anisotropy.max(1.0);
         let max_sampler_lod_bias = limits.max_sampler_lod_bias.max(0.0);
-        // Populate Set 0 `BINDING_SAMPLER` fallback slot 0 with a valid linear-clamp `VkSampler`
-        // so shaders using inline literal samplers or unregistered S# descriptors never sample
-        // through an uninitialized null descriptor.
-        let fallback_sampler = if config.binding_enabled(BINDING_SAMPLER) {
-            let sci = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::LINEAR)
-                .min_filter(vk::Filter::LINEAR)
-                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .min_lod(0.0)
-                .max_lod(vk::LOD_CLAMP_NONE);
-            // SAFETY: `device` is valid and `sci` uses baseline Vulkan 1.0 sampler parameters.
-            match unsafe { device.raw().create_sampler(&sci, None) } {
-                Ok(s) => {
-                    let img_info = [vk::DescriptorImageInfo::default().sampler(s)];
-                    let write = [vk::WriteDescriptorSet::default()
-                        .dst_set(set0)
-                        .dst_binding(BINDING_SAMPLER)
-                        .dst_array_element(0)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(&img_info)];
-                    // SAFETY: `set0` is live and `BINDING_SAMPLER` slot 0 is reserved for fallback.
-                    unsafe { device.raw().update_descriptor_sets(&write, &[]) };
-                    Some(s)
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // Initialize index-0 fallback descriptors for every enabled sampled image, storage image,
+        // and sampler array in Set 0 so any descriptor miss hits a valid zero/null descriptor.
+        let fallbacks =
+            BindlessFallbacks::create_and_bind(Arc::clone(&device), suballoc, set0, &config)?;
         let allocator = BindlessAllocator::new(&config);
         Ok(Self {
             device,
@@ -165,7 +140,7 @@ impl BridgeDescriptorManager {
             allocator: Mutex::new(allocator),
             resource_views: Mutex::new(FxHashMap::default()),
             samplers: Mutex::new(FxHashMap::default()),
-            fallback_sampler: Mutex::new(fallback_sampler),
+            fallbacks: Mutex::new(Some(fallbacks)),
             submitter,
             updates_written: AtomicU64::new(0),
             destroyed: AtomicBool::new(false),
@@ -192,9 +167,8 @@ impl BridgeDescriptorManager {
             }
         }
         drop(samplers);
-        if let Some(s) = self.fallback_sampler.lock().take() {
-            // SAFETY: Caller has waited for GPU idle before tearing down host resources.
-            unsafe { self.device.raw().destroy_sampler(s, None) };
+        if let Some(mut fb) = self.fallbacks.lock().take() {
+            fb.destroy();
         }
         self.resource_views.lock().clear();
         let mut tbl = self.table_buffer.lock();
@@ -267,12 +241,13 @@ impl BridgeDescriptorManager {
             Gfx10ImageType::Image3d => 8,
             Gfx10ImageType::Cube => 9,
         };
-        self.bind_image_descriptor(resource_id, view_dim, is_storage, clean_words)
+        self.bind_image_descriptor(resource_id, 0, view_dim, is_storage, clean_words)
     }
 
     fn bind_image_descriptor(
         &self,
         resource_id: ResourceId,
+        dxgi_format: u32,
         view_dimension: u32,
         is_storage: bool,
         words: [u32; 8],
@@ -286,56 +261,25 @@ impl BridgeDescriptorManager {
             return None;
         }
 
-        let dim = match view_dimension {
-            2 => ImageDimension::Dim1d,
-            3 => ImageDimension::Dim1dArray,
-            5 | 9 | 10 => ImageDimension::Dim2dArray,
-            6 => ImageDimension::Dim2dMs,
-            7 => ImageDimension::Dim2dMsArray,
-            8 => ImageDimension::Dim3d,
-            _ if info.is_volume => ImageDimension::Dim3d,
-            _ if info.array_layers > 1 => ImageDimension::Dim2dArray,
-            _ => ImageDimension::Dim2d,
-        };
-        let view_type = match dim {
-            ImageDimension::Dim1d => vk::ImageViewType::TYPE_1D,
-            ImageDimension::Dim1dArray => vk::ImageViewType::TYPE_1D_ARRAY,
-            ImageDimension::Dim2dArray | ImageDimension::Dim2dMsArray => {
-                vk::ImageViewType::TYPE_2D_ARRAY
-            }
-            ImageDimension::Dim3d => vk::ImageViewType::TYPE_3D,
-            ImageDimension::Dim2d | ImageDimension::Dim2dMs => vk::ImageViewType::TYPE_2D,
-        };
-        let comp_class = component_class_for_format(info.format);
-        let binding = if is_storage {
-            storage_binding(dim, comp_class)?
-        } else {
-            sampled_binding(dim, comp_class)?
-        };
+        let clean_words = tsharp_key(words);
+        let decoded = DecodedTsharp::decode(&clean_words);
+        let (key, binding) = build_bindless_view_key(
+            &self.device,
+            resource_id,
+            &info,
+            dxgi_format,
+            view_dimension,
+            decoded,
+            is_storage,
+            |fmt, usage| submitter.supports_image_view_format_for_usage(resource_id, fmt, usage),
+        )?;
         if !self.config.binding_enabled(binding) {
             return None;
         }
+        let dim = key.dimension;
+        let view_format = key.format;
 
-        let key = ViewKey {
-            resource_id,
-            image_raw: vk::Handle::as_raw(info.image),
-            dimension: dim,
-            view_type,
-            format: info.format,
-            aspect_mask: info.aspects,
-            base_mip_level: 0,
-            level_count: info.mip_levels,
-            base_array_layer: 0,
-            layer_count: info.array_layers,
-            swizzle: [
-                vk::ComponentSwizzle::R,
-                vk::ComponentSwizzle::G,
-                vk::ComponentSwizzle::B,
-                vk::ComponentSwizzle::A,
-            ],
-            min_lod_bits: 0,
-            needs_storage_slot: is_storage,
-        };
+        let vk_view = submitter.get_or_create_bindless_image_view(resource_id, &key)?;
 
         let (cur_seq, completed_seq) = submitter.retire_seq_watermark();
         let (slot, newly_allocated) = {
@@ -368,32 +312,56 @@ impl BridgeDescriptorManager {
                 vk::DescriptorType::SAMPLED_IMAGE
             };
             let img_info = [vk::DescriptorImageInfo::default()
-                .image_view(info.view)
+                .image_view(vk_view)
                 .image_layout(layout)];
-            let write = [vk::WriteDescriptorSet::default()
-                .dst_set(self.set0)
-                .dst_binding(binding)
-                .dst_array_element(slot.index)
-                .descriptor_type(desc_type)
-                .image_info(&img_info)];
+            let mut writes = vec![
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set0)
+                    .dst_binding(binding)
+                    .dst_array_element(slot.index)
+                    .descriptor_type(desc_type)
+                    .image_info(&img_info),
+            ];
+            // Also populate 32-bit / 64-bit atomic storage bindings (4, 7, 29) when applicable.
+            if is_storage {
+                if view_format == vk::Format::R32_UINT
+                    && let Some(b_r32) = r32ui_binding(dim)
+                    && self.config.binding_enabled(b_r32)
+                    && slot.index < self.config.counts[b_r32 as usize]
+                {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.set0)
+                            .dst_binding(b_r32)
+                            .dst_array_element(slot.index)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(&img_info),
+                    );
+                }
+                if view_format == vk::Format::R64_UINT
+                    && let Some(b_r64) = r64ui_binding(dim)
+                    && self.config.binding_enabled(b_r64)
+                    && slot.index < self.config.counts[b_r64 as usize]
+                {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.set0)
+                            .dst_binding(b_r64)
+                            .dst_array_element(slot.index)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(&img_info),
+                    );
+                }
+            }
             // SAFETY: `self.set0` was created with `UPDATE_AFTER_BIND`, `binding` & `slot.index`
-            // were validated in-bounds, and `info.view` is owned by `submitter` until GPU idle.
+            // were validated in-bounds, and `vk_view` is owned by `submitter` until GPU retirement.
             unsafe {
-                self.device.raw().update_descriptor_sets(&write, &[]);
+                self.device.raw().update_descriptor_sets(&writes, &[]);
             }
         }
 
-        let dim_tag_bit: u32 = match dim {
-            ImageDimension::Dim2d => 0,
-            ImageDimension::Dim2dArray => 1,
-            ImageDimension::Dim3d => 2,
-            ImageDimension::Dim1d => 3,
-            ImageDimension::Dim1dArray => 4,
-            ImageDimension::Dim2dMs => 5,
-            ImageDimension::Dim2dMsArray => 6,
-        };
-        let kind = 1u32 << (dim_tag_bit + if is_storage { 8 } else { 0 });
-        self.write_desc_table_entry(words, slot.index, kind);
+        let kind = bindless_kind_bits(dim, is_storage);
+        self.write_desc_table_entry(clean_words, slot.index, kind);
         tracing::trace!(
             res_id = resource_id.0,
             slot = slot.index,
@@ -562,15 +530,15 @@ impl DescriptorHook for BridgeDescriptorManager {
             DescriptorUpdate::Srv {
                 dest_va,
                 resource_id,
+                dxgi_format,
                 view_dimension,
                 is_buffer,
                 words,
-                ..
             } => {
                 if is_buffer {
                     None
                 } else if let Some(id) = resource_id {
-                    self.bind_image_descriptor(id, view_dimension, false, words)
+                    self.bind_image_descriptor(id, dxgi_format, view_dimension, false, words)
                 } else {
                     self.resolve_tsharp_for_filter(dest_va, words, false)
                 }
@@ -578,15 +546,15 @@ impl DescriptorHook for BridgeDescriptorManager {
             DescriptorUpdate::Uav {
                 dest_va,
                 resource_id,
+                dxgi_format,
                 view_dimension,
                 is_buffer,
                 words,
-                ..
             } => {
                 if is_buffer {
                     None
                 } else if let Some(id) = resource_id {
-                    self.bind_image_descriptor(id, view_dimension, true, words)
+                    self.bind_image_descriptor(id, dxgi_format, view_dimension, true, words)
                 } else {
                     self.resolve_tsharp_for_filter(dest_va, words, true)
                 }
@@ -636,35 +604,6 @@ impl DescriptorHook for BridgeDescriptorManager {
             }
         }
         alloc.gc_retired(completed_seq);
-    }
-}
-
-fn component_class_for_format(format: vk::Format) -> ComponentClass {
-    match format {
-        vk::Format::R8_UINT
-        | vk::Format::R8G8_UINT
-        | vk::Format::R8G8B8A8_UINT
-        | vk::Format::A2B10G10R10_UINT_PACK32
-        | vk::Format::R16_UINT
-        | vk::Format::R16G16_UINT
-        | vk::Format::R16G16B16A16_UINT
-        | vk::Format::R32_UINT
-        | vk::Format::R32G32_UINT
-        | vk::Format::R32G32B32_UINT
-        | vk::Format::R32G32B32A32_UINT
-        | vk::Format::R64_UINT => ComponentClass::Uint,
-        vk::Format::R8_SINT
-        | vk::Format::R8G8_SINT
-        | vk::Format::R8G8B8A8_SINT
-        | vk::Format::R16_SINT
-        | vk::Format::R16G16_SINT
-        | vk::Format::R16G16B16A16_SINT
-        | vk::Format::R32_SINT
-        | vk::Format::R32G32_SINT
-        | vk::Format::R32G32B32_SINT
-        | vk::Format::R32G32B32A32_SINT
-        | vk::Format::R64_SINT => ComponentClass::Sint,
-        _ => ComponentClass::Float,
     }
 }
 

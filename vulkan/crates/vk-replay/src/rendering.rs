@@ -368,8 +368,9 @@ impl RenderingScope {
 
         for rtv in &self.rtvs {
             let view = resources
-                .view(
+                .resolve_attachment_view(
                     rtv.resource,
+                    rtv.dxgi_format,
                     rtv.mip_slice,
                     rtv.first_array_slice,
                     rtv.array_size,
@@ -383,8 +384,9 @@ impl RenderingScope {
 
         let dsv_view = if let Some(dsv) = self.dsv {
             let view = resources
-                .view(
+                .resolve_attachment_view(
                     dsv.resource,
+                    dsv.dxgi_format,
                     dsv.mip_slice,
                     dsv.first_array_slice,
                     dsv.array_size,
@@ -404,12 +406,16 @@ impl RenderingScope {
         // cleanly outside `vkCmdBeginRendering`.
         scratch.clear_barriers();
         for (i, view) in rtv_views.iter().enumerate() {
+            let img_meta = resources.image(view.resource);
+            let is_volume = img_meta.is_some_and(|img| img.is_volume);
+            let (bar_base_layer, bar_layer_count) = if is_volume {
+                (0, 1)
+            } else {
+                (view.base_array_layer, view.layer_count.max(1))
+            };
             let old_layout =
-                layouts.get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
-            let target_layout = if resources
-                .image(view.resource)
-                .is_some_and(|img| img.simultaneous_access)
-            {
+                layouts.get(view.resource, view.mip_level, bar_base_layer, view.aspects);
+            let target_layout = if img_meta.is_some_and(|img| img.simultaneous_access) {
                 vk::ImageLayout::GENERAL
             } else {
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
@@ -419,15 +425,15 @@ impl RenderingScope {
                 .aspect_mask(view.aspects)
                 .base_mip_level(view.mip_level)
                 .level_count(1)
-                .base_array_layer(view.base_array_layer)
-                .layer_count(view.layer_count.max(1));
+                .base_array_layer(bar_base_layer)
+                .layer_count(bar_layer_count);
             let (src_stage, src_access, effective_old) = if old_layout != target_layout {
                 layouts.set_range(
                     view.resource,
                     view.mip_level,
                     1,
-                    view.base_array_layer,
-                    view.layer_count.max(1),
+                    bar_base_layer,
+                    bar_layer_count,
                     view.aspects,
                     target_layout,
                 );
@@ -520,8 +526,12 @@ impl RenderingScope {
         // Build `RenderingAttachmentInfo` into 0-alloc `EmitScratch`.
         scratch.color_attachments.clear();
         for (i, view) in rtv_views.iter().enumerate() {
-            let layout =
-                layouts.get(view.resource, view.mip_level, view.base_array_layer, view.aspects);
+            let layout_layer = if resources.image(view.resource).is_some_and(|img| img.is_volume) {
+                0
+            } else {
+                view.base_array_layer
+            };
+            let layout = layouts.get(view.resource, view.mip_level, layout_layer, view.aspects);
             // CRITICAL INVARIANT: NEVER use CLEAR on resume!
             let clear = if is_resume {
                 None

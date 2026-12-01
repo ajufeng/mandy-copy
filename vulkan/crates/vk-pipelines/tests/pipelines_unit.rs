@@ -836,11 +836,27 @@ fn blob_a_effective_mask_stub_safety_dynamic_states_and_sample_mask_twin() {
         total_device_local_bytes: 0,
     };
     let dyn_states = dynamic_states_for_caps(&minimal_caps, true, false);
-    assert!(dyn_states.contains(&vk::DynamicState::POLYGON_MODE_EXT));
-    assert!(dyn_states.contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT));
+    assert!(dyn_states.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT));
+    assert!(dyn_states.contains(&vk::DynamicState::SCISSOR_WITH_COUNT));
+    assert!(dyn_states.contains(&vk::DynamicState::PRIMITIVE_TOPOLOGY));
+    assert!(dyn_states.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE));
+    assert!(dyn_states.contains(&vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE));
+    assert!(dyn_states.contains(&vk::DynamicState::BLEND_CONSTANTS));
+    assert!(dyn_states.contains(&vk::DynamicState::STENCIL_REFERENCE));
+    // Static PSO fixed-function states MUST NOT be marked dynamic (so Vulkan honors PSO create info).
+    assert!(!dyn_states.contains(&vk::DynamicState::POLYGON_MODE_EXT));
+    assert!(!dyn_states.contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT));
     assert!(!dyn_states.contains(&vk::DynamicState::COLOR_WRITE_MASK_EXT));
+    assert!(!dyn_states.contains(&vk::DynamicState::CULL_MODE));
+    assert!(!dyn_states.contains(&vk::DynamicState::DEPTH_TEST_ENABLE));
+    assert!(!dyn_states.contains(&vk::DynamicState::DEPTH_WRITE_ENABLE));
     assert!(!dyn_states.contains(&vk::DynamicState::VERTEX_INPUT_EXT));
     assert!(!dyn_states.contains(&vk::DynamicState::DEPTH_BOUNDS));
+    let mesh_dyn = dynamic_states_for_caps(&minimal_caps, false, true);
+    assert!(mesh_dyn.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT));
+    assert!(!mesh_dyn.contains(&vk::DynamicState::PRIMITIVE_TOPOLOGY));
+    assert!(!mesh_dyn.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE));
+    assert!(!mesh_dyn.contains(&vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE));
 
     // 4. OMSetSampleMaskX quad mask & SPIR-V patching (Full160 + TailUbo128 + PostDepthCoverage failure cache).
     assert_eq!(quad_pixels(0x0001_0001_0001_0001), 0x0F);

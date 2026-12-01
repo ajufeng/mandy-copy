@@ -155,17 +155,22 @@ impl ClearQueryEngine {
                 rendering.suspend(&self.device, cmd, resources);
             }
             let view = resources
-                .view(
+                .resolve_attachment_view(
                     desc.rtv.resource,
+                    desc.rtv.dxgi_format,
                     desc.rtv.mip_slice,
                     desc.rtv.first_array_slice,
                     desc.rtv.array_size,
                 )
                 .ok_or(ReplayError::MissingResource(desc.rtv.resource))?;
-            let att_layout = if resources
-                .image(view.resource)
-                .is_some_and(|img| img.simultaneous_access)
-            {
+            let img_meta = resources.image(view.resource);
+            let is_volume = img_meta.is_some_and(|img| img.is_volume);
+            let (bar_base_layer, bar_layer_count) = if is_volume {
+                (0, 1)
+            } else {
+                (view.base_array_layer, view.layer_count.max(1))
+            };
+            let att_layout = if img_meta.is_some_and(|img| img.simultaneous_access) {
                 vk::ImageLayout::GENERAL
             } else {
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
@@ -180,8 +185,8 @@ impl ClearQueryEngine {
                     view.resource,
                     view.image,
                     view.mip_level,
-                    view.base_array_layer,
-                    view.layer_count.max(1),
+                    bar_base_layer,
+                    bar_layer_count,
                     view.aspects,
                     att_layout,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -232,11 +237,16 @@ impl ClearQueryEngine {
         let img = resources
             .image(desc.rtv.resource)
             .ok_or(ReplayError::MissingResource(desc.rtv.resource))?;
-        let layers = desc
-            .rtv
-            .array_size
-            .max(1)
-            .min(img.array_layers.max(1).saturating_sub(desc.rtv.first_array_slice));
+        let (base_layer, layers) = if img.is_volume {
+            (0, 1)
+        } else {
+            let l = desc
+                .rtv
+                .array_size
+                .max(1)
+                .min(img.array_layers.max(1).saturating_sub(desc.rtv.first_array_slice));
+            (desc.rtv.first_array_slice, l)
+        };
         if layers == 0 {
             return Ok(());
         }
@@ -255,7 +265,7 @@ impl ClearQueryEngine {
                 desc.rtv.resource,
                 img.image,
                 desc.rtv.mip_slice,
-                desc.rtv.first_array_slice,
+                base_layer,
                 layers,
                 vk::ImageAspectFlags::COLOR,
                 clear_layout,
@@ -266,7 +276,7 @@ impl ClearQueryEngine {
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .base_mip_level(desc.rtv.mip_slice)
                 .level_count(1)
-                .base_array_layer(desc.rtv.first_array_slice)
+                .base_array_layer(base_layer)
                 .layer_count(layers)];
             let val = vk::ClearColorValue { float32: desc.rgba };
             raw.cmd_clear_color_image(cmd, img.image, clear_layout, &val, &range);
@@ -361,8 +371,9 @@ impl ClearQueryEngine {
                 rendering.suspend(&self.device, cmd, resources);
             }
             let view = resources
-                .view(
+                .resolve_attachment_view(
                     desc.dsv.resource,
+                    desc.dsv.dxgi_format,
                     desc.dsv.mip_slice,
                     desc.dsv.first_array_slice,
                     desc.dsv.array_size,

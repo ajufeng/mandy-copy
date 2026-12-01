@@ -119,19 +119,13 @@ pub fn validate_graphics_pso_desc(
         )));
     }
 
-    if desc.rasterizer.polygon_mode != vk::PolygonMode::FILL
-        && !(caps.extended_dynamic_state3 && caps.eds3_polygon_mode)
-    {
+    if desc.rasterizer.polygon_mode != vk::PolygonMode::FILL && !caps.fill_mode_non_solid {
         return Err(PipelineError::UnsupportedCapability(
-            "non-FILL polygon_mode requires extendedDynamicState3PolygonMode".into(),
+            "non-FILL polygon_mode requires fillModeNonSolid".into(),
         ));
     }
 
-    let all_blend_dynamic = caps.extended_dynamic_state3
-        && caps.eds3_color_blend_enable
-        && caps.eds3_color_blend_equation
-        && caps.eds3_color_write_mask;
-    if !caps.independent_blend && !all_blend_dynamic {
+    if !caps.independent_blend {
         let atts = desc.normalized_vk_blend_attachments();
         if let Some((first, rest)) = atts.split_first() {
             for att in rest {
@@ -145,8 +139,7 @@ pub fn validate_graphics_pso_desc(
                     || att.color_write_mask != first.color_write_mask
                 {
                     return Err(PipelineError::UnsupportedCapability(
-                        "per-MRT distinct blend state requires independentBlend or EDS3 dynamic blend"
-                            .into(),
+                        "per-MRT distinct blend state requires independentBlend".into(),
                     ));
                 }
             }
@@ -338,24 +331,40 @@ pub fn build_monolithic_graphics_pipeline(
     let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(desc.topology.to_vk())
         .primitive_restart_enable(desc.primitive_restart_enable);
-    let viewport_ci = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    // Static `depthClampEnable` and non-FILL `polygonMode` require core features not enabled
-    // by `vk-backend`; keep static fields VUID-safe (`false` / `FILL`) and apply via EDS3 dynamic state.
+    // VUID-03379 / VUID-03380: when `VIEWPORT_WITH_COUNT` / `SCISSOR_WITH_COUNT` are dynamic,
+    // `viewportCount` and `scissorCount` MUST be 0.
+    let viewport_ci = if caps.extended_dynamic_state {
+        vk::PipelineViewportStateCreateInfo::default()
+    } else {
+        vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1)
+    };
     let raster_ci = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(false)
+        .depth_clamp_enable(caps.depth_clamp && desc.rasterizer.depth_clamp_enable)
         .rasterizer_discard_enable(desc.rasterizer.rasterizer_discard_enable)
-        .polygon_mode(vk::PolygonMode::FILL)
+        .polygon_mode(if caps.fill_mode_non_solid {
+            desc.rasterizer.polygon_mode
+        } else {
+            vk::PolygonMode::FILL
+        })
         .cull_mode(desc.rasterizer.cull_mode)
         .front_face(desc.rasterizer.front_face)
         .depth_bias_enable(desc.rasterizer.depth_bias_enable)
         .depth_bias_constant_factor(desc.rasterizer.depth_bias_constant_factor)
-        .depth_bias_clamp(desc.rasterizer.depth_bias_clamp)
+        .depth_bias_clamp(if caps.depth_bias_clamp {
+            desc.rasterizer.depth_bias_clamp
+        } else {
+            0.0
+        })
         .depth_bias_slope_factor(desc.rasterizer.depth_bias_slope_factor)
         .line_width(1.0);
-    let msaa_ci =
+    let sample_mask_arr = [desc.sample_mask];
+    let mut msaa_ci =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(desc.sample_count);
+    if desc.sample_mask != u32::MAX {
+        msaa_ci = msaa_ci.sample_mask(&sample_mask_arr);
+    }
 
     let read_only = desc.rendering.read_only_dsv;
     let ds_ci = vk::PipelineDepthStencilStateCreateInfo::default()
@@ -374,13 +383,14 @@ pub fn build_monolithic_graphics_pipeline(
 
     let mut dyn_states =
         dynamic_states_for_caps(caps, desc.vertex_input.use_dynamic_vertex_input, is_mesh);
-    if !is_mesh
-        && !desc.vertex_input.bindings.is_empty()
-        && caps.extended_dynamic_state
-        && !(desc.vertex_input.use_dynamic_vertex_input && caps.vertex_input_dynamic_state)
-    {
-        dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    if desc.vertex_input.bindings.is_empty() {
+        // VUID-vkCmdDraw-pStrides-04913: only mark VERTEX_INPUT_BINDING_STRIDE dynamic when the
+        // pipeline actually declares vertex input bindings (fullscreen / inline-VB shaders never
+        // call `IASetVertexBuffers` / `vkCmdBindVertexBuffers2`).
+        dyn_states.retain(|s| *s != vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
     }
+    let uses_dynamic_vertex_stride =
+        dyn_states.contains(&vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
     let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
     let mut rendering_ci = vk::PipelineRenderingCreateInfo::default()
@@ -443,5 +453,6 @@ pub fn build_monolithic_graphics_pipeline(
             desc.side_effects,
             desc.sample_mask_twin,
         )
-    })
+    }
+    .with_graphics_dynamic_flags(uses_dynamic_vertex_stride, desc.primitive_restart_enable))
 }
