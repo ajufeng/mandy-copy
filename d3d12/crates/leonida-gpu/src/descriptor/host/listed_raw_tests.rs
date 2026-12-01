@@ -548,3 +548,72 @@ fn a_twin_in_a_lists_own_slot_is_moved_to_its_view() {
     }
     LIST_SLOTS.set(was);
 }
+
+/// Calling [`HostHeap::make_listed`] on a fresh thread populates [`LIST_SLOTS`] with that
+/// thread's real [`ListViews`] descriptor range, and [`own_slot`] recognizes every slot inside
+/// that range (and rejects handles outside it) when `LEONIDA_LIST_TWIN_MOVE=1`.
+#[test]
+fn make_listed_populates_thread_list_slots_for_own_slot() {
+    let Some(host) = host() else {
+        return; // no host D3D12 device
+    };
+    std::thread::spawn(move || {
+        assert_eq!(LIST_SLOTS.get(), (0, 0), "fresh thread starts with empty LIST_SLOTS");
+        let heap = HostHeap::new(false, 4).expect("host view heap");
+        let first = heap.dynamic(2).expect("dynamic slots");
+        const SIZE: u64 = 4096;
+        let title = Box::new([0u32; SIZE as usize / 4]);
+        let address = title.as_ptr() as u64;
+        struct Registration(u64);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                crate::shadow::unregister(self.0 as usize, self.0);
+            }
+        }
+        crate::shadow::register(address as usize, address, SIZE);
+        let _registered = Registration(address);
+        let _source = crate::shadow::find(address, SIZE).expect("registered buffer shadow");
+        let _ = &host.device;
+
+        let resource = [1, 0, 0, 0, SIZE as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[42, 1, 5768, 0, 6, 0, 2, 0, 0, 0]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let mut rec = [0u32; 8];
+        crate::descriptor::record(rec.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+        assert!(
+            heap.make_listed(1, [rec[0], rec[1], rec[2]], first).is_some(),
+            "make_listed must succeed on a real placed buffer view"
+        );
+        flush_listed();
+
+        let (from, to) = LIST_SLOTS.get();
+        let expected = LIST_VIEWS.with(|views| {
+            let views = views.borrow();
+            let v = views.as_ref().expect("LIST_VIEWS initialized by make_listed");
+            (v.start, v.start + ListViews::SLOTS as usize * v.step, v.step)
+        });
+        assert_ne!(from, 0);
+        assert_eq!((from, to), (expected.0, expected.1));
+        let step = expected.2;
+
+        {
+            let _off = TwinMove::set(false);
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from }), None);
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to - step }), None);
+        }
+        {
+            let _on = TwinMove::set(true);
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from }), Some(true));
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from + step }), Some(true));
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to - step }), Some(true));
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from.wrapping_sub(step) }), None);
+            assert_eq!(own_slot(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to }), None);
+            if let Some(staging) = staged(false, 1) {
+                assert_eq!(own_slot(staging), Some(false));
+            }
+        }
+    })
+    .join()
+    .expect("LIST_SLOTS worker thread");
+}

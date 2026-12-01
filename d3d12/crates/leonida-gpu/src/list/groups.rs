@@ -905,17 +905,31 @@ pub(super) mod tests {
         let depth_read = b(SYNC_DEPTH, SYNC_DEPTH | SYNC_ALL_SHADING, DEPTH_WRITE, SHADER_RESOURCE | DEPTH_READ);
         let depth_read = texture(depth_read, [DEPTH_LAYOUT, DEPTH_READ_LAYOUT], stencil);
         let waits = TEST_WAITS.get();
+        let queries_before = crate::list::ONE_SUBRESOURCE_QUERIES.with(std::cell::Cell::get);
         // The first level, slice and plane of each.
         for mut part in [drawn(single), depth_read, drawn(chain)] {
             (part.first_level, part._range) = (0, [1, 0, 1, 0, 1]);
             call(title.1, &one(part));
         }
+        let queries_first = crate::list::ONE_SUBRESOURCE_QUERIES.with(std::cell::Cell::get);
+        assert_eq!(queries_first - queries_before, 3, "each host texture queried at most once");
         let recorded = TEST_WAITS.get();
         // (One wait for what was drawn: nothing was, between the two that ask for it.)
         assert_eq!([recorded[0] - waits[0], recorded[1] - waits[1]], [1, 2], "the one moved, the others waited for");
         assert_eq!(left(host_list, single, TARGET), Some(HOST_SHADER_RESOURCE));
         assert_eq!(left(host_list, chain, TARGET), None, "still a target");
         assert_eq!(left(host_list, stencil, DEPTH_TARGET), None, "still a target");
+        // Repeated partial barriers hit the per-texture cache without querying the device again.
+        for mut part in [drawn(single), depth_read, drawn(chain)] {
+            (part.first_level, part._range) = (0, [1, 0, 1, 0, 1]);
+            call(title.1, &one(part));
+        }
+        assert_eq!(
+            crate::list::ONE_SUBRESOURCE_QUERIES.with(std::cell::Cell::get),
+            queries_first,
+            "second partial-barrier pass must hit the per-texture cache"
+        );
+        assert_eq!(left(host_list, single, TARGET), Some(HOST_SHADER_RESOURCE));
         // All of it: a move.
         call(title.1, &one(depth_read));
         assert_eq!(left(host_list, stencil, DEPTH_TARGET), Some(HOST_DEPTH_READ | HOST_SHADER_RESOURCE));

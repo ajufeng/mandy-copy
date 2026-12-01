@@ -1041,12 +1041,13 @@ pub(crate) fn waits_line(frames: f64) {
             u8::from(barrier_merge())
         );
     }
-    let [all, left_out, named] = [0, 1, 2].map(|i| TARGET_WAITS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [all, left_out, named, inline] =
+        [0, 1, 2, 3].map(|i| TARGET_WAITS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if all + left_out + named > 0.0 {
         tracing::info!(
             "the title's waits for what was drawn into targets per frame (LEONIDA_TARGET_BARRIERS; without it \
              none): {all:.0} recorded for every target, {left_out:.0} left out with nothing drawn since the last; \
-             {named:.0} textures its barriers left to be read (each moved to that state unless it was in it)"
+             {named:.0} host textures named for reading ({inline:.0} transitioned in the list, the rest at submission or already in state)"
         );
     }
     if let Some([card, taken]) = leonida_shader::emit::host_wave32() {
@@ -1070,9 +1071,9 @@ pub(crate) fn waits_line(frames: f64) {
 
 /// Since the last frame-rate line: the title's waits for what was drawn into targets
 /// (`crate::list::groups`) that were recorded for every target, those left out
-/// ([`State::wait_for_targets`]), and the textures its barriers left to be read (each asked
-/// to be in its read state: a move unless it was there).
-pub(crate) static TARGET_WAITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// ([`State::wait_for_targets`]), the host textures its barriers named for reading, and
+/// those of them that recorded an in-list transition barrier (`ensure_state_moved`).
+pub(crate) static TARGET_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line: the title's direct dispatches recorded, by the groups each
 /// runs (none, 1, up to 16, up to 256, up to 4,096, more), and those of them whose program can

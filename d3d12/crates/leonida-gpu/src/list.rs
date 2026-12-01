@@ -1194,13 +1194,22 @@ pub fn upscale_inputs(textures: &[*const std::ffi::c_void]) -> Vec<String> {
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+    let _ = ensure_state_moved(list, resource, state);
+}
+
+/// As [`ensure_state`], telling whether the texture was already tracked in a
+/// different state by `list` and recorded an in-list transition barrier here.
+#[cfg(windows)]
+fn ensure_state_moved(list: &crate::host::HostList, resource: This, state: u32) -> bool {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        return true;
     }
+    false
 }
 
 #[cfg(windows)]
@@ -2806,11 +2815,14 @@ pub(super) fn barrier_groups_words(this: This, w: &[u64]) {
             let copy = if crate::resource::is_resource(resource) { crate::resource::made_copy(resource) } else { None };
             let host = crate::host::host();
             let whole = copy.is_some_and(|copy| {
-                state & groups::PART == 0 || host.is_some_and(|host| one_subresource(host, &copy.texture))
+                state & groups::PART == 0 || host.is_some_and(|host| one_subresource(host, &copy))
             });
             if whole {
-                ensure_state(list, resource, state & !(groups::DRAWN | groups::PART));
+                let moved = ensure_state_moved(list, resource, state & !(groups::DRAWN | groups::PART));
                 crate::draw::TARGET_WAITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if moved {
+                    crate::draw::TARGET_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             } else {
                 // (Nothing of that name to move, be it that the host has made no texture
                 // for it: what was drawn into it is waited for.)
@@ -2821,28 +2833,54 @@ pub(super) fn barrier_groups_words(this: This, w: &[u64]) {
     }
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    /// Device queries made by [`one_subresource`] on this thread (for cache tests).
+    pub(super) static ONE_SUBRESOURCE_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a host texture is one subresource (one level, one slice, one
 /// plane, as the card counts its format's): a barrier on a part of it is
-/// then on all of it.
+/// then on all of it. Cached per [`crate::resource::HostTexture::serial`] so
+/// repeated partial barriers do not query the driver again.
 #[cfg(windows)]
-fn one_subresource(host: &crate::host::Host, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+fn one_subresource(host: &crate::host::Host, copy: &crate::resource::HostTexture) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     };
+    const SLOTS: usize = 4096;
+    static CACHE: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    let serial = copy.serial;
+    let slot = (serial as usize).wrapping_mul(0x9E37_79B1) & (SLOTS - 1);
+    if serial > 0 && serial < (1u64 << 62) {
+        let entry = CACHE[slot].load(Relaxed);
+        if (entry >> 2) == serial && (entry & 3) != 0 {
+            return (entry & 3) == 2;
+        }
+    }
+    #[cfg(test)]
+    ONE_SUBRESOURCE_QUERIES.with(|q| q.set(q.get() + 1));
     // SAFETY: a plain query.
-    let desc = unsafe { texture.GetDesc() };
+    let desc = unsafe { copy.texture.GetDesc() };
     // (A volume's levels are one slice each.)
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize };
-    if desc.MipLevels != 1 || slices != 1 {
-        return false;
-    }
-    // (Depth with stencil is two planes. Not said: not taken for one.)
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
-    // SAFETY: a plain query that fills our structure.
-    let said = unsafe {
-        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+    let one = if desc.MipLevels != 1 || slices != 1 {
+        false
+    } else {
+        // (Depth with stencil is two planes. Not said: not taken for one.)
+        let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 0 };
+        // SAFETY: a plain query that fills our structure.
+        let said = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+        };
+        said.is_ok() && info.PlaneCount == 1
     };
-    said.is_ok() && info.PlaneCount == 1
+    if serial > 0 && serial < (1u64 << 62) {
+        CACHE[slot].store((serial << 2) | (1 + u64::from(one)), Relaxed);
+    }
+    one
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
