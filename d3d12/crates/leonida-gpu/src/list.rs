@@ -203,6 +203,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn with_test_list(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: Default::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -2183,7 +2188,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// same for every pixel, so a draw under a mask that leaves pixels out takes its pipeline's
 /// masked twin, whose pixel shader discards them by a dword of its root constants
 /// (`leonida_shader::emit::USER_PIXEL_MASK`, `State::graphics_pipeline`); the twin is made on the
-/// first such draw, and the title's pipeline draws every pixel until it is there. Draws without a
+/// first such draw, before the draw is recorded. Draws without a
 /// pixel shader (depth only) are not masked. The first mask that leaves samples out is logged.
 ///
 /// `LEONIDA_SAMPLE_MASK=0`: ignored, as before.
