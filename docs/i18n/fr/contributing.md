@@ -101,6 +101,6 @@ un **ancien** numéro et ne mène plus nulle part, y compris les deux vers lesqu
 - Remplissez le [modèle](../../../.github/pull_request_template.md) : la réservation, `Depends on:`, `Fixes: #N` pour
   une issue qu'elle ferme, ce que vous avez testé, `GPUs tested:` (fabricant, modèle, pilote et système) et si elle a
   été faite avec l'aide d'une IA.
-- Une pull request en conflit avec `main` reçoit l'étiquette `needs rebase` (`tools/pr_conflict_label.py`, lancé à
-  chaque push sur `main` et toutes les heures). Rebasez-la vous-même sur `main` ; l'étiquette disparaît dans l'heure
+- Une pull request en conflit avec `main` reçoit l'étiquette `needs rebase` (`tools/pr_conflict_label.py`, lancé
+  toutes les heures). Rebasez-la vous-même sur `main` ; l'étiquette disparaît dans l'heure
   une fois qu'elle fusionne proprement. Les relectures commencent par les pull requests qui fusionnent proprement.
