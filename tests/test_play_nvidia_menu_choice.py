@@ -154,6 +154,7 @@ class MenuChoiceTests(unittest.TestCase):
         ran = self.start({"LEONIDA_RENDER_SCALE": "1"}, typed=["Resolution"], dry=True)
         self.assertEqual(ran["settings"]["LEONIDA_RENDER_SCALE"], "1")
         self.assertEqual(self.menu.read_bytes(), before)
+        self.assertNotIn("F1 settings applied.", ran["said"])
 
     def test_a_menu_file_that_cannot_be_written_keeps_every_saved_value(self):
         self.menu.write_text("LEONIDA_RENDER_SCALE_MIN=0.6667\r\nLEONIDA_PANEL=1\r\n", encoding="utf-8")
@@ -164,8 +165,19 @@ class MenuChoiceTests(unittest.TestCase):
         self.assertEqual(ran["settings"]["LEONIDA_RENDER_SCALE_MIN"], "0.5", "the start still runs with the switch")
         self.assertEqual(self.menu.read_bytes(), before)
         self.assertIn("was not updated", ran["said"])
+        self.assertNotIn("F1 settings applied.", ran["said"])
         self.assertTrue(blocker.is_dir(), "what stood at the temporary name is not the launcher's to remove")
+        blocker.rmdir()
+        retried = self.start({"LEONIDA_RENDER_SCALE_MIN": "0.5"}, typed=["Lowest"])
+        self.assertIn("F1 settings applied.", retried["said"])
+        self.assertEqual(self.saved(), {"LEONIDA_PANEL": "1"})
 
+    def test_a_menu_file_that_cannot_be_read_does_not_confirm_settings(self):
+        self.menu.mkdir()
+        ran = self.start({"LEONIDA_RENDER_SCALE_MIN": "0.5"}, typed=["Lowest"])
+        self.assertEqual(ran["settings"]["LEONIDA_RENDER_SCALE_MIN"], "0.5")
+        self.assertIn("could not be read", ran["said"])
+        self.assertNotIn("F1 settings applied.", ran["said"])
 
     def test_a_typed_frame_generation_replaces_the_menus_other_one(self):
         # DLSS's and FSR 3's are one choice: the launcher keeps FSR 3's when both are set, so a saved FSR 3 would

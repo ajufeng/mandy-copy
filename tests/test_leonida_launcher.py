@@ -296,8 +296,10 @@ class PlayHistoryTests(unittest.TestCase):
             configured = settings(check_updates=False, data_dir=tmp, mods_dir=tmp, last_switches="[]",
                                   custom_launch_parameters="-Fullscreen")
             saved = []
+            summary = b"Series X, native output. F1 in the game: settings.\n"
             outputs = [process(b"Glyph directory missing\n", 1),
-                       process(b"Series X, native output. F1 in the game: settings.\n", 23)]
+                       process(b"The F1 menu file was not updated.\n" + summary, 0),
+                       process(b"F1 settings applied.\n" + summary, 23)]
             with (
                 patch.object(tk, "Tk", return_value=root),
                 patch.object(root, "protocol") as protocol,
@@ -311,6 +313,9 @@ class PlayHistoryTests(unittest.TestCase):
             ):
                 launcher.run_gui()
                 app = protocol.call_args.args[1].__self__
+                app.play()
+                app.pump()
+                self.assertEqual(saved[-1], "[]")
                 app.play()
                 app.pump()
                 self.assertEqual(saved[-1], "[]")

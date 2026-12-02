@@ -563,8 +563,8 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
 # -More wins over the menu like a typed switch.
 function Read-SettingsFile([string]$path) {
     $read = [ordered]@{}
-    if (Test-Path $path) {
-        foreach ($line in Get-Content $path) {
+    if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+        foreach ($line in Get-Content -LiteralPath $path -ErrorAction Stop) {
             if ($line -match '^\s*(LEONIDA_[A-Z0-9_]+)\s*=(.*)$') { $read[$Matches[1]] = $Matches[2].Trim() }
         }
     }
@@ -612,7 +612,14 @@ $fromLine.LEONIDA_MENU_CONSOLE = $console
 $fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 # -More is applied over the settings below; its values are what replaces the menu's.
 foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
-$menu = Read-SettingsFile $menuFile
+$menuSynced = $true
+try {
+    $menu = Read-SettingsFile $menuFile
+} catch {
+    $menu = [ordered]@{}
+    $menuSynced = $false
+    Write-Host "The F1 menu file could not be read ($($_.Exception.Message))."
+}
 $menuRead = $menu.Count
 $fromMenu = @(); $replaced = @()
 foreach ($k in @($menu.Keys)) {
@@ -643,11 +650,14 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
         $wrote = $true
         Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
     } catch {
+        $menuSynced = $false
         # Only the file this start wrote goes: whatever stood at that name before is left alone.
         if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
         Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
 }
+# The desktop launcher keeps its pending overrides until the menu file no longer supersedes them.
+if (-not $DryRun -and $menuSynced) { Write-Host 'F1 settings applied.' }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }

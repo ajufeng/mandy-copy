@@ -309,11 +309,6 @@ def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[s
     raise ValueError(f"unknown tool {name}")
 
 
-def launch_settings_applied(line: str) -> bool:
-    """The Windows script prints the Series summary after applying the F1 settings."""
-    return line.strip().startswith(("Series X, ", "Series S, ")) and line.rstrip().endswith("F1 in the game: settings.")
-
-
 def state_for_line(state: str, line: str) -> str:
     """The state shown after a line of output (a heuristic over the scripts' own messages)."""
     text = line.strip()
@@ -323,7 +318,7 @@ def state_for_line(state: str, line: str) -> str:
         return "Preparing shaders"
     if state == "Preparing shaders" and text and not line.startswith(" "):
         return "Running"
-    if launch_settings_applied(text):
+    if text.startswith("Series ") and "F1 in the game" in text:
         return "Running" if state != "Starting" else state
     return state
 
@@ -855,7 +850,7 @@ def run_gui() -> int:
                     if kind == "line":
                         self.append(value)
                         if self.what == "the game":
-                            if self.pending_switches is not None and launch_settings_applied(value):
+                            if self.pending_switches is not None and value.strip() == "F1 settings applied.":
                                 self.settings["last_switches"] = json.dumps(self.pending_switches)
                                 self.pending_switches = None
                                 self.save_play_settings()
