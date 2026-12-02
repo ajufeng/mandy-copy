@@ -1,0 +1,36 @@
+GPU:        NVIDIA GeForce RTX 4090 (Ada / AD102, PCI 10de:2684), subgroup 32..32
+Driver:     NVIDIA 621.24 (proprietary), Vulkan 1.4.357
+Subgroup:   32..32 (minSubgroupSize 32, maxSubgroupSize 32, native64 false)
+OS:         Windows 11 Pro, build 26300 (10.0.26300.10075)
+Commit:     be76908059f7cf440893fac21b22cbe5ee54df4b (main, 2026-11-30)
+Tools:      llvm-mc 21.1.8 (built by scripts\build_llvm_mc.ps1 into
+            %USERPROFILE%\.leonida\llvm-mc\llvm-mc.exe), SPIRV-Tools v2026.4
+            (Vulkan SDK 1.4.363.0), CMake 4.3.2 + Ninja 1.13 (VS 2022 Build Tools), MSVC 14.44.35207
+            (cl 19.44.35226, Windows SDK 10.0.26100.0), Python 3.13.14
+run_gpu_tests.py: 284 shaders: 284 translated, 284 pass spirv-val
+            native:                 217/275 passed, 58 skipped, 0 failed
+            LEONIDA_W64_EMULATE=1:  255/275 passed, 20 skipped, 0 failed
+Failed:     none, in either run. This is the first RTX 4090 record on driver 621.24 in this directory;
+            the previous one (RTX4090.txt) is commit ed94fbef9 on driver 591.86 and reported
+            cs_imgatomic_ext failing there. That failure was not the driver: it was a fixture
+            volume-T# bug (#1518), fixed on main in 2c9a491d5, and this record is the same result as
+            any build after that fix. cs_imgatomic_ext passes, with the detail "all 64 words of the
+            uint image, the sint image and the volume exact".
+Skipped:    native: 35 "no 64-wide compute subgroup on this device", 3 "no 64-wide subgroup on this
+            device" and 1 "this device cannot require a 64-wide fragment subgroup: subgroup 32..32" (the
+            wave64 fixtures, which need 64 lanes), plus 19 shaders the harness reports as run by their own
+            test binary (d3d12_m2_textured_test 4, d3d12_m3_frame_test 4, d3d12_translated_draw_test 3,
+            d3d12_m4_compute_test 2, d3d12_buffer_uav_test 2, d3d12_quad_index_test 2,
+            d3d12_m2_formats_test 1, w64_graphics.py 1).
+            LEONIDA_W64_EMULATE=1: the same 19 plus the fragment one; the 38 wave64-compute skips run
+            under the emulation, which is the 38 = 58 - 20 difference between the two runs.
+
+Notes on this machine, for whoever reads the numbers:
+  - denorm_flush_to_zero_f32 is false in vk_subgroup_info's report, and the denormal fixtures still
+    pass: ps_exp_f32_denorm and ps_exp_f32_denorm_rt are both in the 217/255.
+  - Only `python -I scripts\run_gpu_tests.py` was run for this record. The ctest suite, the D3D12
+    tests and `w64_graphics.py` were not, so nothing here speaks for them.
+  - The card holds 24 GB and the suite needs no game data, so this record can be reproduced on any
+    4090 with the same driver: build Release with runtime\build, then
+    `python -I scripts\run_gpu_tests.py --build runtime\build --work <dir>` and the same with
+    LEONIDA_W64_EMULATE=1.

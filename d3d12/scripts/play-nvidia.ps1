@@ -52,6 +52,8 @@
 #                  pipelines earlier runs drew with are made before the title starts (minutes the first time
 #                  and after a change of the layer, seconds otherwise), so that the world does not come up
 #                  half drawn or stall while they are made.
+# -PrecompileAll   every pipeline the title has created in earlier runs, not only those drawn with (as foxhound's
+#                  launcher): fewer stalls in new places; an hour or more and gigabytes the first time.
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
@@ -85,6 +87,7 @@ param(
     [string]$DlssDir,
     [string]$StreamlineDir,
     [switch]$NoPrecompile,
+    [switch]$PrecompileAll,
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
@@ -119,13 +122,26 @@ if ($wantDlss -and -not $DlssDir) {
     Write-Host "repository's folder) fetches them from NVIDIA once, about 70 MB, with frame generation's."
 }
 
-# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only).
+# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only),
+# whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
+# there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
+# made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
 $leonida = Join-Path $root "target\$Build\leonida.exe"
 $built = Join-Path $root "target\$Build\built-with.txt"
 $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
-$canDlss = $wantDlss -and (Test-Path $sdkDlssLib)
-if (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or ($canDlss -and -not $hasDlss -and (Test-Path $built)))) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
+$canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
+# A build noted as made without DLSS, and the SDK here: it is made again.
+$stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
+$noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
+if ($stale -and $noCargo -and (Test-Path $leonida)) {
+    # The build that is here still runs: only DLSS waits for cargo.
+    Write-Host "NVIDIA's SDK is here, but there is no cargo to build the layer again with DLSS (README.md): the build that is here runs."
+} elseif ($stale -and $DryRun -and -not $noCargo) {
+    # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
+    Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
+    $hasDlss = $true
+} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
@@ -690,7 +706,7 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'PrecompileAll', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
@@ -870,7 +886,17 @@ if (-not $NoPrecompile) {
         }
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
-        $warmArgs = @('warm', '--used')
+        # Leonida: -PrecompileAll makes every pipeline the title has created in any earlier run
+        # (known-pipelines.bin), as foxhound's launcher does, not only those drawn with: places and effects not yet
+        # drawn in then find theirs in the driver's cache instead of compiling while the game waits. Those never drawn
+        # with go into the driver's cache only, not the pipeline library (warm.rs). Some 88,000 against 4,000: an hour
+        # or more the first time, and more than the driver's default 4 GB cache (the warning below).
+        $warmArgs = @('warm')
+        if (-not $PrecompileAll) { $warmArgs += '--used' }
+        else {
+            Write-Host '  -PrecompileAll: every pipeline the title has created, into the driver''s cache. An hour or more the'
+            Write-Host '  first time; set NVIDIA''s Shader Cache Size to Unlimited, or what does not fit is compiled in the game.'
+        }
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
             # Lines are "<file>" (older launchers) or "<file> <bytes>".

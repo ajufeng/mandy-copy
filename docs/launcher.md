@@ -23,7 +23,7 @@ Standard library only (`tools/leonida_launcher.py`).
   confirmation, ends the process and everything it started (`taskkill /T /F`; on Linux the process group).
 - **Settings**: the game folder (a picker, and a check that `game_scarlett_master.exe` is in it), the data folder
   (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
-  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), `-SeriesX`, `-Quality`, `-Resolution`
+  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), precompiling every pipeline (`-PrecompileAll`), `-SeriesX`, `-Quality`, `-Resolution`
   (default = none), `-Capture`, `-Log`. On Linux only the game folder and Series X are used.
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.

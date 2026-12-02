@@ -108,6 +108,8 @@ class RunGameWineTest(unittest.TestCase):
                      "--screenshot-every", "LEONIDA_SHADERS", "LEONIDA_GAME_EXE", "LEONIDA_AUDIO=silent",
                      "kwin_wayland", "DRI3"):
             self.assertIn(word, p.stdout)
+        # The Usage line itself names every required input, not just the Inputs section below it.
+        self.assertIn("--shaders", p.stdout.splitlines()[0])
 
     def test_a_missing_input_is_named(self):
         for flag, word in (("--build", "--build is required"), ("--exe", "--exe (or LEONIDA_GAME_EXE)"),
