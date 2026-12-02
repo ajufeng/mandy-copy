@@ -102,7 +102,9 @@ class PlayNvidiaNoFrameGenTest(unittest.TestCase):
             for shell in shells:
                 menu.unlink(missing_ok=True)
                 run = subprocess.run(
-                    [shell, "-NoProfile", "-NonInteractive", "-Command", DRY_RUN],
+                    # Process-scoped Bypass: the child calls the copied launcher script, which the default
+                    # Restricted policy of a fresh Windows install refuses to run.
+                    [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", DRY_RUN],
                     env=env,
                     capture_output=True,
                     text=True,
