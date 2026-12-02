@@ -278,8 +278,9 @@ impl Runtime {
             .set_environment(env)
             .into_function()
             .map_err(|e| e.to_string())?;
-        self.guard.start(self.config.budget.load);
-        function.call::<()>(()).map_err(|e| e.to_string())
+        self.guard
+            .run(self.config.budget.load, || function.call::<()>(()))
+            .map_err(|e| e.to_string())
     }
 
     /// Calls `function` for mod `idx` with `args`, within the call budget; an
@@ -288,8 +289,10 @@ impl Runtime {
         if !self.shared.borrow().active(idx) {
             return;
         }
-        self.guard.start(self.config.budget.call);
-        if let Err(e) = function.call::<MultiValue>(args) {
+        let called = self.guard.run(self.config.budget.call, || {
+            function.call::<MultiValue>(args)
+        });
+        if let Err(e) = called {
             self.shared.borrow_mut().disable(idx, &e.to_string());
         }
     }

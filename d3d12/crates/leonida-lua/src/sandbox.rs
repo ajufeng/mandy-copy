@@ -27,7 +27,8 @@ use mlua::{
 /// The Lua state's memory limit.
 pub const MEMORY_LIMIT: usize = 128 << 20;
 
-/// How often (in VM instructions) the budget is looked at.
+/// How often (in VM instructions) the budget is looked at, besides at every
+/// function call.
 const HOOK_EVERY: u32 = 4000;
 
 /// The time a mod's code may run in one go, and what loading it may take.
@@ -50,24 +51,33 @@ impl Default for Budget {
 /// went past it.
 #[derive(Clone)]
 pub struct Guard {
-    deadline: Rc<Cell<Instant>>,
+    /// `None` between calls: what the host runs in the state then (setting a
+    /// mod up) has no budget, and an earlier call's deadline must not stop it.
+    deadline: Rc<Cell<Option<Instant>>>,
     tripped: Rc<Cell<bool>>,
 }
 
 impl Guard {
-    /// Starts a call that may run for `limit`.
-    pub fn start(&self, limit: Duration) {
+    /// Runs `call`, which may take `limit`.
+    pub fn run<R>(&self, limit: Duration, call: impl FnOnce() -> R) -> R {
         self.tripped.set(false);
-        self.deadline.set(Instant::now() + limit);
+        let outer = self.deadline.replace(Some(Instant::now() + limit));
+        let result = call();
+        self.deadline.set(outer);
+        result
     }
 
     /// Time spent in a native function (a scan) does not count against the call.
     pub fn pause(&self, spent: Duration) {
-        self.deadline.set(self.deadline.get() + spent);
+        self.deadline.set(self.deadline.get().map(|d| d + spent));
     }
 
     pub fn tripped(&self) -> bool {
         self.tripped.get()
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline.get().is_some_and(|d| Instant::now() > d)
     }
 }
 
@@ -84,14 +94,19 @@ pub fn new_lua() -> Result<(Lua, Guard)> {
     )?;
     lua.set_memory_limit(MEMORY_LIMIT)?;
     let guard = Guard {
-        deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(3600))),
+        deadline: Rc::new(Cell::new(None)),
         tripped: Rc::new(Cell::new(false)),
     };
     let watch = guard.clone();
     lua.set_global_hook(
-        HookTriggers::new().every_nth_instruction(HOOK_EVERY),
+        // At every call too: a native function (`string.rep`, `table.concat`)
+        // runs no VM instructions, so a loop of them would otherwise reach the
+        // count late or never.
+        HookTriggers::new()
+            .on_calls()
+            .every_nth_instruction(HOOK_EVERY),
         move |_, _| {
-            if Instant::now() > watch.deadline.get() {
+            if watch.expired() {
                 watch.tripped.set(true);
                 return Err(mlua::Error::runtime(
                     "the mod used up its time budget (a loop that does not end?)",

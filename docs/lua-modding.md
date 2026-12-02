@@ -176,8 +176,10 @@ chunks only (a precompiled chunk can take the interpreter down), in the mod's en
 runtime offers none and the standard libraries that could reach one are not loaded.
 
 Limits: a call into a mod (loading it, a handler, a menu callback) may run for 200 ms (the load 2 s) of Lua; a loop
-that does not end stops with an error, also inside `pcall`, `xpcall` and `coroutine.resume`, which hand that error
-back instead of swallowing it. The whole Lua state may use 128 MiB. A coroutine can still yield through `pcall`.
+that does not end stops with an error, a loop of library calls such as `string.rep` too, also inside `pcall`, `xpcall`
+and `coroutine.resume`, which hand that error back instead of swallowing it. The time is looked at before every
+function call and every 4,000 instructions, so a library call that is already running ends first. The whole Lua state
+may use 128 MiB. A coroutine can still yield through `pcall`.
 
 An error anywhere (the script's own, a handler, a menu callback, a bad argument, an exceeded limit) is logged with
 the mod's name and **disables that mod only**: its handlers, its menu pages and the keys it holds go, the other mods
