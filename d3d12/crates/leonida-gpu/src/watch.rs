@@ -2101,8 +2101,16 @@ static PLACEHOLDERS: Bits = Bits::new();
 /// Whether our hook made `block` part of a reservation that stays
 /// uncommitted until the hook maps a view or commits in it: what the
 /// notices of [`title_memory_allocated`] and friends forget again.
+///
+/// `LEONIDA_PLACEHOLDER_HOOK=0` turns the hook's word off entirely — this
+/// read seat is the one place that covers every set site — so a counters
+/// A/B can convict this lever's own numbers against the same exe (note
+/// 0016 CA103a). Read once like the other watch arms; set it before any
+/// refresh runs.
 fn hook_named(block: usize) -> bool {
-    PLACEHOLDERS.has(block)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PLACEHOLDER_HOOK").is_none_or(|v| v != "0"))
+        && PLACEHOLDERS.has(block)
 }
 
 /// Whether `block` lies in a placeholder: a reservation in which pages come
@@ -2190,7 +2198,6 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     for block in PLACEHOLDERS.set_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
         PLACEHOLDERS.clear(block);
     }
-
 }
 
 /// Once a frame: a hundredth of the known holes are looked at, in case one
@@ -5426,6 +5433,187 @@ mod tests {
             !hook_named(b6) && !hook_named(p / BLOCK),
             "unmapping left the hook's name over its whole reservation"
         );
+        // SAFETY: views of our own.
+        unsafe {
+            for (from, _) in VIEWS {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: (p + from * BLOCK) as *mut _ });
+            }
+        }
+    }
+
+    /// The off arm the payoff window needs (note 0016 CA103a, the reviewer's
+    /// pass): `LEONIDA_PLACEHOLDER_HOOK=0` reads the hook's word off at its
+    /// one read seat, so the same exe can A/B the lever against itself. This
+    /// is [`the_hook_names_its_own_holes_and_they_are_asked_about_once`]'s
+    /// shape with the arm off — the two holes go back to the kernel's side,
+    /// which under Wine names nothing — and the child pins the cost the arm
+    /// buys back: every refresh re-asks every held hole through the guards'
+    /// walk. The child runs alone and sets the variable itself: `hook_named`'s
+    /// arm reads the environment once, at its first call, inside the child.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_off_arm_sends_the_hook_s_holes_back_to_the_kernel() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_ask_budget_of_the_placeholder_off_arm",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LEONIDA_PLACEHOLDER_HOOK", "0")
+            .output()
+            .expect("the off arm's child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("off arm"), "the off arm's child asked about nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("off arm")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the off arm's ask budget moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`the_off_arm_sends_the_hook_s_holes_back_to_the_kernel`],
+    /// alone in its process so that `ASKS` counts only its own asking. The
+    /// same eight blocks, two holes and three views as
+    /// [`the_ask_budget_of_hook_named_holes`], and the same word of the hook —
+    /// and with the arm off the hook's name is not believed: the first refresh
+    /// pays for the two hole runs by the fallback exactly as with no hook at
+    /// all (nothing seated by the hook's word), and then every pass re-asks
+    /// both holes through the guards' walk — the very per-frame cost the lever
+    /// removes. The kernel is probed registry-blind as in the sibling, and
+    /// under Wine names nothing: the asking comes back whichever way that
+    /// probe falls.
+    #[cfg(feature = "diagnostics")]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_the_placeholder_off_arm"]
+    #[test]
+    fn the_ask_budget_of_the_placeholder_off_arm() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 8;
+        // Blocks 2 and 6 stay holes: two runs of them, not eight blocks.
+        const VIEWS: [(usize, usize); 3] = [(0, 2), (3, 6), (7, BLOCKS)];
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        assert_eq!(
+            std::env::var("LEONIDA_PLACEHOLDER_HOOK").ok().as_deref(),
+            Some("0"),
+            "the parent did not hand the child the off arm"
+        );
+        // SAFETY (all of it): address space of our own, made the way
+        // `crate::modules::xmem` makes it: a placeholder, split at the holes,
+        // with a section of our own mapped in place of each run.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for hole in [2, 6] {
+                assert_ne!(
+                    VirtualFree(
+                        (p + hole * BLOCK) as *mut _,
+                        BLOCK,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0
+                );
+            }
+            for (from, to) in VIEWS {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        // The hook says the word as its set sites say it — and with the arm
+        // off it is believed nowhere, at the one read seat, while the
+        // registry itself still takes the bits. The kernel's word is probed
+        // registry-blind, as in the sibling: it cannot fulfil the arm itself.
+        title_memory_placeholder(p, BLOCKS * BLOCK);
+        let (b2, b6) = (p / BLOCK + 2, p / BLOCK + 6);
+        let named_hook = u64::from(hook_named(b2) || hook_named(b6));
+        let named_kernel = u64::from(kernel_placeholder(b2) && kernel_placeholder(b6));
+        assert_eq!(named_hook, 0, "the off arm left the hook's word believed somewhere");
+        println!(
+            "off arm: the hook's word is believed nowhere, the kernel {} them, so every refresh pays for the two holes again",
+            if named_kernel == 1 { "names" } else { "does not name" }
+        );
+        // The first refresh pays once per hole run by the fallback — exactly
+        // the CA102 child's shape with no hook at all — and the fallback's
+        // placeholder check fails the same way the walk's now does, so
+        // nothing is held and nothing is seated by the hook's word.
+        let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
+        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        assert_eq!(
+            written,
+            (p / BLOCK..p / BLOCK + BLOCKS).collect::<Vec<_>>(),
+            "the first refresh reports the whole range to its caller, holes and all"
+        );
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
+            (1, 2, 2, 0),
+            "the first refresh: one question about the range, one about each hole run"
+        );
+        assert_eq!(
+            (asked(26) - walk0, asked(27) - fall0),
+            (0, 2),
+            "the unknown range is asked about by the fallback, arm or no arm"
+        );
+        assert_eq!(asked(30) - named0, 0, "arm off: nothing seated held by the hook's word");
+        // Every pass after: both holes come back through the guards' walk —
+        // the sibling pins (0,0) here with the arm on, which is the whole
+        // payoff. If the kernel named the holes the walk would hold them and
+        // ask nothing; under Wine it names nothing and this is the ask budget.
+        for pass in 1..=3 {
+            let (hole0, end0) = (asked(9), asked(14));
+            let (walk0, fall0) = (asked(26), asked(27));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
+            assert_eq!(
+                (asked(9) - hole0, asked(14) - end0),
+                (2 * (1 - named_kernel), 2 * (1 - named_kernel)),
+                "refresh {pass}: the holes the kernel does not name are re-asked, arm off"
+            );
+            assert_eq!(
+                (asked(26) - walk0, asked(27) - fall0),
+                (2 * (1 - named_kernel), 0),
+                "off arm: a known hole is re-asked by the guards' walk, never the fallback"
+            );
+        }
+        // The runtime's word before memory goes (the guards forget it). The
+        // views and the placeholder stay, as they do in the tests above: this
+        // process is leaving anyway.
+        title_memory_unmapping(p, BLOCKS * BLOCK);
         // SAFETY: views of our own.
         unsafe {
             for (from, _) in VIEWS {
