@@ -93,7 +93,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             })
             .collect();
         todo.sort_by_key(|&n| &keys[n]);
-        store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs.min(cores))
+        store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs)
     } else {
         HashMap::new()
     };
@@ -205,7 +205,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs.min(cores));
+    store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs);
     Ok(())
 }
 

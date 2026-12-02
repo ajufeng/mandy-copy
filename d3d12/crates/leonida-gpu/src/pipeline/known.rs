@@ -231,6 +231,10 @@ pub fn save_library() -> bool {
     super::library::save_to_disk(true)
 }
 
+fn store_workers(requested: usize, entries: usize) -> usize {
+    requested.max(1).min(entries)
+}
+
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
 /// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
 /// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes
@@ -257,7 +261,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
     let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..threads.max(1) {
+        for _ in 0..store_workers(threads, entries.len()) {
             s.spawn(|| {
                 let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
                 let mut read = |hash: &[u8; 32]| {
@@ -490,6 +494,14 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_workers_follow_the_request_up_to_the_available_work() {
+        assert_eq!(store_workers(32, 100), 32);
+        assert_eq!(store_workers(usize::MAX, 1), 1);
+        assert_eq!(store_workers(32, 0), 0);
+        assert_eq!(store_workers(0, 3), 1);
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {
