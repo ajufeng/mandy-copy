@@ -824,7 +824,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// together: walking the pages between them costs less than another kernel
 /// call (a call that resets written pages costs 30-70 microseconds whatever
 /// the range; our own Wine stack measured 12 us a call over about 6 MiB a
-/// call, ca97 tail 2026-12-02, `ASKS[11]` 2.6-3.0 ms for 243 askings). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
+/// call, a tail of 2026-12-02, `ASKS[11]` 2.6-3.0 ms for 243 askings). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
 ///
 /// But the reset makes every written page between them clean again, the
 /// title's own pages among them, and the title's next write to each takes a
@@ -1363,7 +1363,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 let us = guarding.elapsed().as_micros() as u64;
                 add(C::GuardUs, us);
                 if written.is_some() {
-                    // ca98: the walk is not a kernel asking; booked as
+                    // 2026-12-01: the walk is not a kernel asking; booked as
                     // `GuardUs` alone (with its own count), never again as
                     // `Watches`/`WatchUs`.
                     add(C::GuardWalks, 1);
@@ -2095,7 +2095,7 @@ fn known_holes() -> bool {
 /// Blocks of reservations our own hook made without committing them
 /// ([`title_memory_placeholder`]): the kernel's class 7 answers nothing
 /// under Wine, and the title's placeholder heap is then re-asked thousands
-/// of times a frame (note 0016 CA103, on CA102's pricing of the asking).
+/// of times a frame (measured 2026-12-02, after pricing the asking).
 static PLACEHOLDERS: Bits = Bits::new();
 
 /// Whether our hook made `block` part of a reservation that stays
@@ -2104,8 +2104,8 @@ static PLACEHOLDERS: Bits = Bits::new();
 ///
 /// `LEONIDA_PLACEHOLDER_HOOK=0` turns the hook's word off entirely — this
 /// read seat is the one place that covers every set site — so a counters
-/// A/B can convict this lever's own numbers against the same exe (note
-/// 0016 CA103a). Read once like the other watch arms; set it before any
+/// A/B can convict this lever's own numbers against the same exe
+/// (measured 2026-12-02). Read once like the other watch arms; set it before any
 /// refresh runs.
 fn hook_named(block: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2169,7 +2169,7 @@ fn kernel_placeholder(block: usize) -> bool {
 /// The runtime reserved `[at, at + len)` without committing it (`xmem`'s
 /// `XMemVirtualAlloc`, and the views it unmapped back to placeholders):
 /// every uncommitted block of it is a hole we made and can name ourselves,
-/// where the kernel's class 7 will not answer (Wine, note 0016 CA103). The
+/// where the kernel's class 7 will not answer (Wine, measured 2026-12-02). The
 /// notices of [`title_memory_allocated`] and friends forget the name again
 /// where memory comes and goes; splitting and joining placeholders keeps
 /// every block's bit truthful ([`Bits`], one per block).
@@ -2263,7 +2263,7 @@ fn published(start: usize, end: usize) -> bool {
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
 /// 4 KiB pages they found written; and the `VirtualQuery` callers pinned by
-/// name (note 0016's D0 storm attribution): [`is_view`], [`uncommitted_end`],
+/// name (the D0 storm attribution of 2026-12-01): [`is_view`], [`uncommitted_end`],
 /// [`readable_view`], [`allocation_end`], [`rearm_guard`] and
 /// [`writable_region`], and in `inplace` the range [`kind_of`] and
 /// [`private_whole`] asks; and how many askings of cold copies the backoff
@@ -2271,14 +2271,14 @@ fn published(start: usize, end: usize) -> bool {
 /// changing protections are booked by BOTH places that change a protection
 /// (`cover`'s [`protect_alias`], one call for a page's other view;
 /// [`protect_here`], one call for a whole run, plus its fallback: one call a
-/// block whenever the run's call fails), so since ca100 each site also books
+/// block whenever the run's call fails), so since 2026-12-02 each site also books
 /// its own kind: the alias protections and their ns, the run protections, and
-/// how many runs fell back (R-P1a, note 0016 CA100c: what of the census is
+/// how many runs fell back (R-P1a, the 2026-12-02 census: what of the census is
 /// the fan-out and what the fallback, and what of it is neither). The hole
 /// questions further split by SITE - the guards' `unsure` walk and
 /// `protect_here`'s fallback book a site counter and the walk's own
-/// `VirtualQuery` ns, while `hole_questions` stays their sum (R-N0, note
-/// 0016 CA102: which of the two pays the tail's ~13 k questions a frame).
+/// `VirtualQuery` ns, while `hole_questions` stays their sum (R-N0,
+/// measured 2026-12-02: which of the two pays the tail's ~13 k questions a frame).
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
 /// What of [`ASKS`] the frame line took.
@@ -3126,7 +3126,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             {
-                // R-N0 (note 0016 CA102): which site asks, and what the walk
+                // R-N0 (measured 2026-12-02): which site asks, and what the walk
                 // itself costs - the question's own `VirtualQuery` time was
                 // booked nowhere. `hole_questions` stays the sum.
                 tally(9, 1);
@@ -3437,7 +3437,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         // R-P1a: this site's own kind, a protection of one other view of a
         // page (the alias fan-out), so the frame line can say what of the
         // commingled totals it is. The call and its time are booked whatever
-        // came of it; the block only where it really went read-only (ca100c:
+        // came of it; the block only where it really went read-only (the 2026-12-02 census:
         // the census used to book a block for a call that failed).
         tally(8, started.elapsed().as_nanos() as u64);
         tally(22, 1);
@@ -3486,7 +3486,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         {
             // The call and its time are booked whatever came of it; the
-            // blocks only where they really went read-only (ca100c: the
+            // blocks only where they really went read-only (the 2026-12-02 census: the
             // census used to book a run's blocks for the call that failed and
             // then book them again block by block).
             tally(8, started.elapsed().as_nanos() as u64);
@@ -3508,8 +3508,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         return;
     }
     // The run's one protection did not do it: it goes block by block. R-P1a:
-    // booked, so the frame line says how often the batched way fails (note
-    // 0016 CA100c: the per-block calls behind the census).
+    // booked, so the frame line says how often the batched way fails (the
+    // 2026-12-02 census: the per-block calls behind the census).
     #[cfg(feature = "diagnostics")]
     tally(25, 1);
     let mut uncommitted_until = from;
@@ -3526,7 +3526,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             {
-                // R-N0: this site is `protect_here`'s fallback walk (note 0016 CA102).
+                // R-N0: this site is `protect_here`'s fallback walk (measured 2026-12-02).
                 tally(9, 1);
                 tally(27, 1);
                 tally(29, started.elapsed().as_nanos() as u64);
@@ -3536,7 +3536,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             g.absent.insert(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
-                // Note 0016 CA103: of the holes the walk will now leave
+                // Measured 2026-12-02: of the holes the walk will now leave
                 // alone, how many the hook's own word named — the payoff
                 // population, read beside ASKS[9]/[26] in a counters window.
                 #[cfg(feature = "diagnostics")]
@@ -5025,7 +5025,7 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
-    /// Note 0016's ask budget: how many questions to Windows one refresh of
+    /// The ask budget: how many questions to Windows one refresh of
     /// view memory may cost, pinned at today's numbers so that a cut shows up
     /// offline, in the test suite, and not in a play window — and so that
     /// nothing can quietly make it worse. `ASKS` is one set of counters for
@@ -5061,7 +5061,7 @@ mod tests {
     /// alone in its process so that `ASKS` counts only its own asking. Eight
     /// blocks under one placeholder of the kind the runtime streams with, and
     /// a view mapped in place of every block but two, which stay holes: the
-    /// shape of note 0016's `uncommitted_end` storm, ~15k asks a frame.
+    /// shape of the `uncommitted_end` storm measured 2026-12-01, ~15k asks a frame.
     ///
     /// The kernel answers these address-space calls the same under Wine 11.23
     /// as on Windows; only the placeholder's *bit* that [`placeholder`] asks
@@ -5072,7 +5072,7 @@ mod tests {
     /// campaign works on is the unknown one: a hole that Windows will not
     /// name costs one `VirtualQuery` every single refresh, forever.
     #[cfg(feature = "diagnostics")]
-    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_a_refresh"]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored the_ask_budget_of_a_refresh"]
     #[test]
     fn the_ask_budget_of_a_refresh() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5191,7 +5191,7 @@ mod tests {
         }
     }
 
-    /// Note 0016 CA103's payoff pin (lever N4): holes of reservations our own
+    /// The payoff pin of the placeholder-hook lever: holes of reservations our own
     /// hook made are named by the hook's word ([`title_memory_placeholder`]),
     /// which is the answer the kernel's class 7 will not give under Wine — so
     /// a refresh asks about them once, by the fallback, and never again. The
@@ -5239,7 +5239,7 @@ mod tests {
     /// the held holes and forgets none of the hook's, and where the runtime
     /// says memory came the name goes and the asking comes back.
     #[cfg(feature = "diagnostics")]
-    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_hook_named_holes"]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored the_ask_budget_of_hook_named_holes"]
     #[test]
     fn the_ask_budget_of_hook_named_holes() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5441,7 +5441,7 @@ mod tests {
         }
     }
 
-    /// The off arm the payoff window needs (note 0016 CA103a, the reviewer's
+    /// The off arm the payoff window needs (measured 2026-12-02, the reviewer's
     /// pass): `LEONIDA_PLACEHOLDER_HOOK=0` reads the hook's word off at its
     /// one read seat, so the same exe can A/B the lever against itself. This
     /// is [`the_hook_names_its_own_holes_and_they_are_asked_about_once`]'s
@@ -5487,7 +5487,7 @@ mod tests {
     /// under Wine names nothing: the asking comes back whichever way that
     /// probe falls.
     #[cfg(feature = "diagnostics")]
-    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_the_placeholder_off_arm"]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself, and the off arm must be set before the first hook read: the parent the_off_arm_sends_the_hook_s_holes_back_to_the_kernel re-runs this binary with LEONIDA_PLACEHOLDER_HOOK=0 and reports the child's numbers; to run it alone, set that variable"]
     #[test]
     fn the_ask_budget_of_the_placeholder_off_arm() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5622,7 +5622,7 @@ mod tests {
         }
     }
 
-    /// Note 0016 CA103's killer fixture for the correctness axis the payoff
+    /// The killer fixture for the correctness axis the payoff
     /// depends on (the falsifier's R-N4b, assumptions A1+A2): a hole the
     /// hook's own word names is SILENT to the guards' walk — so between a
     /// fill nobody mentions and a stale copy of it stands only the rotation
@@ -5666,9 +5666,9 @@ mod tests {
     /// a hundredth of `held` a call, so two held blocks take two calls here;
     /// at population the same math bounds a wrongly-named block's life to a
     /// hundred frames, which is why the warn that call fires is watched in
-    /// every window (note 0016 CA103).
+    /// every window (measured 2026-12-02).
     #[cfg(feature = "diagnostics")]
-    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_hook_named_fill_never_mentioned_by_the_runtime"]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored the_hook_named_fill_never_mentioned_by_the_runtime"]
     #[test]
     fn the_hook_named_fill_never_mentioned_by_the_runtime() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5832,7 +5832,7 @@ mod tests {
         // the fill child above.
     }
 
-    /// Note 0016's killer fixture for any cache of `uncommitted_end`'s answers
+    /// The killer fixture for any cache of `uncommitted_end`'s answers
     /// (the ~15k `VirtualQuery` asks a frame, open PR #2391's boot hang in
     /// Rust): an ordinary commit fills a known hole with no word of the
     /// runtime's — no `title_memory_allocated`, nothing — and the guards must
@@ -5880,7 +5880,7 @@ mod tests {
     /// reported written, never guarded.
     #[cfg(feature = "diagnostics")]
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored the_fill_of_a_hole_never_mentioned_by_the_runtime"]
     fn the_fill_of_a_hole_never_mentioned_by_the_runtime() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
@@ -6043,7 +6043,7 @@ mod tests {
         // the pin child above, and the point was made with no word given.
     }
 
-    /// Note 0016's V1 measurement (rig R1 of the falsifier pass): a refresh
+    /// A V1-candidate measurement (R1 of the falsifier passes): a refresh
     /// asks Windows about a hole ONE question per REGION, not per block —
     /// the killer fixture above shows two blocks of one run cost one question.
     /// Whether the title's holes are runs or single blocks is therefore the
@@ -6083,12 +6083,12 @@ mod tests {
     /// by TWO into adjacent placeholders of one block each (the shape
     /// [`placeholder`] makes and #2391's census says the title walks: each
     /// unmapped slot its own region). If the second shape asks twice a
-    /// refresh, merging adjacent runs at the edges (note 0016's V1) has an
+    /// refresh, merging adjacent runs at the edges (the V1 candidate) has an
     /// offline lever to pull; if Windows — or Wine — answers the two as one,
     /// the offline rig cannot see V1 at all and only a counters census can.
     #[cfg(feature = "diagnostics")]
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored how_a_hole_splits_into_the_regions_windows_sees"]
     fn how_a_hole_splits_into_the_regions_windows_sees() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
@@ -6222,7 +6222,7 @@ mod tests {
         // as in the other two children, and the count was the point.
     }
 
-    /// Note 0016's R2, the correctness killer any V1-shaped edge-merge patch
+    /// The R2 measurement, the correctness killer any V1-shaped edge-merge patch
     /// must survive (rig of the falsifier pass 2): the split gap of R1 — TWO
     /// adjacent one-block placeholder regions — with ONE of the two filled by
     /// an ordinary commit and NO word of the runtime's. A patch that merges
@@ -6266,7 +6266,7 @@ mod tests {
     /// the bytes the heap wrote are still there afterwards.
     #[cfg(feature = "diagnostics")]
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored the_half_of_a_split_gap_the_heap_took_back"]
     fn the_half_of_a_split_gap_the_heap_took_back() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
@@ -6432,7 +6432,7 @@ mod tests {
         // other children, and the numbers were the point.)
     }
 
-    /// Note 0016's R3, the cap rig the falsifier pass 2 demands before any
+    /// The R3 measurement, the cap evidence the falsifier pass 2 demands before any
     /// V3-shaped per-frame ask budget: a range whose gap is FOUR separate
     /// one-block placeholder regions (the per-block population #2391's census
     /// says the title walks) must be known WHOLE in every frame — one
@@ -6478,7 +6478,7 @@ mod tests {
     /// question.
     #[cfg(feature = "diagnostics")]
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored four_regions_known_whole_every_frame"]
     fn four_regions_known_whole_every_frame() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
@@ -6651,8 +6651,8 @@ mod tests {
         );
     }
 
-    /// Note 0016's R-P1b, the rig behind the biggest owned CPU line of the
-    /// floor (35.9 ms a frame of one-block protections, ca100): a range the
+    /// The R-P1b split counters behind the biggest owned CPU line of the
+    /// floor (35.9 ms a frame of one-block protections, measured 2026-12-02): a range the
     /// title streams, mapped at its ends and placeholders in the middle, must
     /// be guarded with the LEAST number of protection calls the shape allows.
     /// Today the range's ONE call fails (a run is not one committed run), and
@@ -6693,7 +6693,7 @@ mod tests {
     /// protected.
     #[cfg(feature = "diagnostics")]
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored a_run_across_holes_falls_back_block_by_block"]
     fn a_run_across_holes_falls_back_block_by_block() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::PAGE_READONLY;
@@ -6739,7 +6739,7 @@ mod tests {
         for block in 1..5 {
             assert_ne!(protection(p + block * BLOCK), PAGE_READONLY, "a placeholder protected");
         }
-        // R-N2 (note 0016 CA102): the guards' final word, block by block —
+        // R-N2 (measured 2026-12-02): the guards' final word, block by block —
         // the state equality any re-batch of the fallback must keep while it
         // cuts calls. The mapped blocks noted guarded; the holes known holes,
         // never noted guarded. A fallback that skips its question and marks
@@ -6826,15 +6826,15 @@ mod tests {
     }
 
     /// The price of the four protection-call shapes `protect_here` deals with,
-    /// measured where the floor is measured (this Wine). Note 0016 CA101: the tail
+    /// measured where the floor is measured (this Wine), measured 2026-12-02: the tail
     /// books 8.1 ms a frame of `changing protections` for ~258 booked blocks a frame,
     /// which only BOUNDS the unit price, and whether it is worth splitting a run at
     /// the holes we already know about (so the batched call stops failing) turns on
     /// that price - so the price is measured once, offline. IGNORED on purpose: a
     /// timing probe is not a pin. Run it by hand:
-    /// `bash fork/dev/rusttest.sh leonida-gpu what_a_protection_call_costs --include-ignored`.
+    /// `cargo test -p leonida-gpu --features diagnostics -- --ignored what_a_protection_call_costs`.
     #[test]
-    #[ignore]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored what_a_protection_call_costs"]
     fn what_a_protection_call_costs() {
         use std::time::Instant;
         use windows_sys::Win32::System::Memory::{
@@ -6892,7 +6892,7 @@ mod tests {
             across[0] + 4 * hole[0] + 2 * one[0],
             2 * one[0],
         );
-        // R-N0 (note 0016 CA102): the question itself. Both sites - the guards'
+        // R-N0 (measured 2026-12-02): the question itself. Both sites - the guards'
         // walk and the protection fallback - ask Windows the same way, one
         // `VirtualQuery` through `uncommitted_end`; the tail books ~13.7k of
         // them a frame (ASKS[9]) with no time ever booked. Price the unit here
@@ -7710,7 +7710,7 @@ mod tests {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
-        // R-P1a (note 0016 CA100b): the two places that change a protection
+        // R-P1a (the 2026-12-02 census): the two places that change a protection
         // book their own kind, so the frame line's "blocks made read-only"
         // reads as runs and as the fan-out over a page's other views. The
         // first check of these pages does both: a run over the guarded view
