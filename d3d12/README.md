@@ -279,7 +279,9 @@ Also in, off by default:
   `LEONIDA_DUMP_TARGETS=1`, F9 saves the next frame's picture, its commands and
   every 2D target.
 - `LEONIDA_ADAPTER=<part of a card's name, or #index>` (`host.rs`): the card to
-  run on when there is more than one (`play-nvidia.ps1 -Adapter`).
+  run on when there is more than one (`play-nvidia.ps1 -Adapter`). Unset: Windows'
+  default card, or the card DXGI ranks highest-performance when the default is
+  an integrated GPU.
 
 ---
 
@@ -571,7 +573,10 @@ What to expect:
 On a PC with two cards, `-Adapter` picks one by part of its name or its index
 (`-Adapter 5060`, `-Adapter '#1'`); it sets `LEONIDA_ADAPTER`, and the log says
 which card the game is on. Without it the game uses Windows' default card, the
-one the main display is on.
+one the main display is on, unless that card is an integrated GPU: then it runs
+on the card Windows names high-performance, and takes the default card only if
+the device cannot be made there. On a laptop with an integrated and a discrete
+GPU, the default is usually the discrete one, and the switch is logged.
 
 Measured on the same PC (Ryzen 7 9800X3D), same build and settings
 (`play-S-540p`, the default), one run each in the prison prologue:

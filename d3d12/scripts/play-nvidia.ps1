@@ -44,7 +44,8 @@
 #                  Series X, same save, RTX 4060 Ti, frame generation off (2026-11-29): -Lowest 1080 57.0 and 59.6 ms
 #                  a frame (median, two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
-#                  (-Adapter '#1'). Default: Windows' default card.
+#                  (-Adapter '#1'). Default: the automatic choice (Windows' default card, or the card DXGI ranks
+#                  highest-performance when the default is an integrated GPU).
 # -Build           target\diag (the default, the build all measurements are of) or target\release
 # -DlssDir         the folder with nvngx_dlss.dll, if not nvidia-sdk\DLSS\lib\Windows_x86_64\rel
 # -StreamlineDir   the folder with sl.interposer.dll (frame generation), if not nvidia-sdk\Streamline\bin\x64

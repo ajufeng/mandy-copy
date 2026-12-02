@@ -1489,11 +1489,29 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-        } else if let Some(adapter) = chosen_adapter() {
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            crate::tdr::log();
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            if let Some(adapter) = chosen_adapter() {
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            } else if let Some(adapter) = default_adapter() {
+                // The card DXGI ranks highest-performance. Where its driver
+                // cannot make the device, Windows' default card is the run's,
+                // as before.
+                if let Err(error) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                    let card = adapter
+                        .GetDesc1()
+                        .map(|desc| card_name(&desc))
+                        .unwrap_or_else(|_| "the high-performance card".to_owned());
+                    tracing::warn!(
+                        %error,
+                        %card,
+                        "the card could not make a device; Windows' default card is used"
+                    );
+                    device = None;
+                }
+            }
+            if device.is_none() {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1601,8 +1619,9 @@ impl Host {
 /// Reject it before creating a device in diagnostics' software-only mode.
 /// LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
-/// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
-/// that matches no hardware card is logged with the list and ignored.
+/// its index in DXGI's order (`#1`). Unset: `None`, and the caller tries
+/// [`default_adapter`] and then Windows' default card. A value that matches
+/// no hardware card is logged with the list and ignored.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     let want = std::env::var("LEONIDA_ADAPTER").ok()?;
     let want = want.trim();
@@ -1617,14 +1636,12 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
             let Ok(desc) = adapter.GetDesc1() else { continue };
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let name = card_name(&desc);
             let hit = match index {
                 Some(n) => n == i,
                 None => name.to_lowercase().contains(&want.to_lowercase()),
             };
-            if hit && !software {
+            if hit && !software(&desc) {
                 tracing::warn!(
                     adapter = %name,
                     index = i,
@@ -1638,9 +1655,91 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
         tracing::warn!(
             want,
             cards = %seen.join(", "),
-            "LEONIDA_ADAPTER names no hardware card; Windows' default card is used"
+            "LEONIDA_ADAPTER names no hardware card; the automatic choice is used"
         );
         None
+    }
+}
+
+/// A card's name, as its description holds it.
+fn card_name(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..len])
+}
+
+/// Whether a card is DXGI's software one (WARP or a display stub): its flag,
+/// or Microsoft's Basic Render Driver, which a hosted test runner has as its
+/// first adapter.
+fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+/// Whether a card has no memory of its own: an integrated GPU, whose budget
+/// is the system's (128-512 MB as its own on the ones seen, where a card
+/// this title runs on has gigabytes of its own). A heuristic: an integrated
+/// GPU that reserves 1 GiB or more passes for a card, so the switch is not
+/// made (the old behaviour), and a discrete card with under 1 GiB is taken
+/// for an integrated one. DXCore's `IsIntegrated` says it for certain; this
+/// needs no more than DXGI.
+fn integrated(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.DedicatedVideoMemory < 1 << 30
+}
+
+/// The card DXGI ranks highest-performance (on a laptop, usually the discrete
+/// one). `None` where DXGI cannot answer or answers with the software adapter.
+fn high_performance_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter = factory
+            .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            .ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        (!software(&desc)).then_some(adapter)
+    }
+}
+
+/// Whether a run takes `fast` instead of `default_card`: the default card is
+/// an integrated GPU, and `fast` is another card with memory of its own.
+fn takes_fast_card(default_card: &DXGI_ADAPTER_DESC1, fast: Option<&DXGI_ADAPTER_DESC1>) -> bool {
+    let Some(fast) = fast else { return false };
+    !software(default_card)
+        && integrated(default_card)
+        && !integrated(fast)
+        && !software(fast)
+        && fast.AdapterLuid != default_card.AdapterLuid
+}
+
+/// The card a run with no `LEONIDA_ADAPTER` takes in place of Windows'
+/// default one: the card DXGI ranks highest-performance, when the default is
+/// an integrated GPU and that card is another one with memory of its own.
+/// `None`: the default card is the one to use. Windows' default card is the
+/// integrated one on a laptop, where this title's device on it has ended in
+/// a device removal (#3034); the shader host's tests already ask for this
+/// card (`leonida-shader/src/emit/host.rs`), so on such a laptop the run and
+/// its shaders agree.
+fn default_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let default = factory.EnumAdapters1(0).ok()?;
+        let default_card = default.GetDesc1().ok()?;
+        if software(&default_card) || !integrated(&default_card) {
+            return None;
+        }
+        let fast = high_performance_adapter()?;
+        let desc = fast.GetDesc1().ok()?;
+        if !takes_fast_card(&default_card, Some(&desc)) {
+            return None;
+        }
+        tracing::info!(
+            adapter = %card_name(&desc),
+            memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+            default_adapter = %card_name(&default_card),
+            "the default card is an integrated GPU; the host device is on the card DXGI ranks highest-performance"
+        );
+        Some(fast)
     }
 }
 
@@ -1779,6 +1878,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// A card's description, with memory of its own in MiB and a LUID of its
+    /// own; `software` marks DXGI's software adapter.
+    fn a_card(luid: u32, dedicated_mb: usize, software: bool) -> DXGI_ADAPTER_DESC1 {
+        DXGI_ADAPTER_DESC1 {
+            AdapterLuid: windows::Win32::Foundation::LUID { LowPart: luid, HighPart: 0 },
+            DedicatedVideoMemory: dedicated_mb << 20,
+            Flags: if software { DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    /// On a laptop whose default card is the integrated one, the run takes the
+    /// discrete card Windows names high-performance; every other default stays.
+    #[test]
+    fn the_discrete_card_is_taken_only_in_place_of_an_integrated_default() {
+        let igpu = a_card(1, 512, false);
+        let dgpu = a_card(2, 8192, false);
+        assert!(super::takes_fast_card(&igpu, Some(&dgpu)));
+        // A default card with memory of its own is the run's card.
+        assert!(!super::takes_fast_card(&dgpu, Some(&igpu)));
+        // The same card, or none named: the default.
+        assert!(!super::takes_fast_card(&igpu, Some(&igpu)));
+        assert!(!super::takes_fast_card(&igpu, None));
+        // Never the software adapter, and never another integrated one.
+        assert!(!super::takes_fast_card(&igpu, Some(&a_card(3, 0, true))));
+        assert!(!super::takes_fast_card(&igpu, Some(&a_card(4, 128, false))));
+        // Nor is a software default switched away from.
+        assert!(!super::takes_fast_card(&a_card(5, 0, true), Some(&dgpu)));
+        let mut stub = a_card(6, 0, false);
+        stub.VendorId = 0x1414;
+        stub.DeviceId = 0x8c;
+        assert!(super::software(&stub));
+        assert!(!super::takes_fast_card(&stub, Some(&dgpu)));
+    }
+
+    /// A card with little memory of its own is an integrated one.
+    #[test]
+    fn a_card_with_little_memory_of_its_own_is_integrated() {
+        assert!(super::integrated(&a_card(1, 0, false)));
+        assert!(super::integrated(&a_card(1, 512, false)));
+        assert!(super::integrated(&a_card(1, 1023, false)));
+        assert!(!super::integrated(&a_card(2, 1024, false)));
+        assert!(!super::integrated(&a_card(2, 8192, false)));
+    }
 
     #[test]
     fn warp_adapter_accepts_only_software() {
