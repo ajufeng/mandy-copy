@@ -4,7 +4,7 @@
 //! `d3d12.dll` is loaded, so that DLL is delay-loaded (src/agility.rs,
 //! build.rs). Without the exports Windows 10 keeps its own runtime, which
 //! stops at shader model 6.5 and refuses every translated pipeline.
-#![cfg(all(windows, target_env = "msvc"))]
+#![cfg(all(windows, any(target_env = "msvc", target_abi = "llvm")))]
 
 use std::process::Command;
 

@@ -110,6 +110,27 @@ unless you add the `x86_64-pc-windows-msvc` Rust target or pass a prebuilt stati
 `-DLEONIDA_XMA2_DECODER_LIB=<path>`, built yourself from this checkout's `runtime/xma_decoder` with the command in
 [runtime/xma_decoder/README.md](../runtime/xma_decoder/README.md).
 
+### The D3D12 runtime (`leonida.exe`)
+
+`leonida.exe` cross-builds without xwin, with [llvm-mingw](https://github.com/mingw-w64/llvm-mingw)'s `bin` first on
+`PATH` and Rust's `x86_64-pc-windows-gnullvm` target for the pinned toolchain. From `d3d12/`:
+
+```sh
+rustup target add x86_64-pc-windows-gnullvm
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static"
+cargo build --release --target x86_64-pc-windows-gnullvm -p leonida
+```
+
+It exports `D3D12SDKVersion` and `D3D12SDKPath` and delay-loads `d3d12.dll` as the MSVC build does
+(`d3d12/apps/leonida/build.rs`); `d3d12/apps/leonida/tests/agility.rs` checks both under Wine:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER=wine \
+  cargo test --target x86_64-pc-windows-gnullvm -p leonida --test agility
+```
+
+Point `LEONIDA_RUNTIME` of `scripts/play-linux.sh` at `d3d12/target/x86_64-pc-windows-gnullvm/release/leonida.exe`.
+
 ### Which Wine
 
 Both runtimes keep the title's graphics memory write-watched (`MEM_WRITE_WATCH`;

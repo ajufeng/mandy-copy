@@ -11,10 +11,26 @@
 //!
 //! From trustno1-coder/VIctory-NVIDIA (GPL-3.0-or-later), commit 0f0ada1 there.
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    let env = std::env::var("CARGO_CFG_TARGET_ENV");
+    let abi = std::env::var("CARGO_CFG_TARGET_ABI");
+    match (env.as_deref(), abi.as_deref()) {
+        (Ok("msvc"), _) => {
+            println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+            println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
+        // x86_64-pc-windows-gnullvm (llvm-mingw's clang and lld): the same
+        // switches through lld's MinGW driver. `-Xlinker` keeps the comma that
+        // `-Wl,` would split on; mingw-w64's own runtime has the delay-load
+        // helper. GNU ld (x86_64-pc-windows-gnu) can do neither.
+        (Ok("gnu"), Ok("llvm")) => {
+            for symbol in ["D3D12SDKVersion", "D3D12SDKPath"] {
+                println!("cargo:rustc-link-arg-bins=-Xlinker");
+                println!("cargo:rustc-link-arg-bins=--Xlink=-export:{symbol},DATA");
+            }
+            println!("cargo:rustc-link-arg-bins=-Wl,--delayload=d3d12.dll");
+        }
+        _ => {}
     }
 }
