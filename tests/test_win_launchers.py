@@ -41,6 +41,47 @@ public class FakePython {
 
 class WinLaunchersTests(unittest.TestCase):
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_only_a_chosen_wide_aspect_overrides_the_saved_console(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            runtime = root / "d3d12"
+            game = root / "Synthetic Game"
+            for directory in (scripts, runtime / "scripts", game):
+                directory.mkdir(parents=True)
+            launcher = scripts / "play-d3d12.ps1"
+            shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
+            shutil.copyfile(NVIDIA_LAUNCHER, runtime / "scripts" / NVIDIA_LAUNCHER.name)
+            (game / "game_scarlett_master.exe").touch()
+            (runtime / "leonida-settings.txt").write_text("LEONIDA_MENU_CONSOLE=series-s\n", encoding="utf-8")
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
+$options = @{
+    Game = $env:TEST_GAME
+    Data = $env:TEST_DATA
+    AspectRatio = '21:9'
+    DryRun = $true
+    NoDlss = $true
+    NoFrameGen = $true
+    NoPrecompile = $true
+}
+& $env:TEST_LAUNCHER @options -Chosen none
+& $env:TEST_LAUNCHER @options -Chosen AspectRatio
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_LAUNCHER=str(launcher), TEST_GAME=str(game), TEST_DATA=str(root / "data"))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            lines = result.stdout.splitlines()
+            self.assertEqual([line for line in lines if line.startswith("LEONIDA_MENU_CONSOLE=")],
+                             ["LEONIDA_MENU_CONSOLE=series-s", "LEONIDA_MENU_CONSOLE=series-x"])
+            self.assertEqual([line for line in lines if line.startswith("LEONIDA_NATIVE_ULTRAWIDE=")],
+                             ["LEONIDA_NATIVE_ULTRAWIDE=3440x1440"])
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_nvidia_menu_restart_preserves_motion_blur_switch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

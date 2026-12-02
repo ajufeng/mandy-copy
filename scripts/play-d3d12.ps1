@@ -81,7 +81,10 @@ param(
     [switch]$PrecompileAll,
     [switch]$Log,
     [switch]$DryRun,
-    [string]$PcGlyphs = ''
+    [string]$PcGlyphs = '',
+    # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
+    # Only those count as typed for the F1 menu: the launcher passes every option at every start.
+    [string]$Chosen
 )
 
 $ErrorActionPreference = "Stop"
@@ -128,8 +131,15 @@ if ($Adapter) { $launch.Adapter = $Adapter }
 if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 # The switches typed here, by play-nvidia.ps1's names: those win over the F1 menu's saved values, while the Series X
 # default and its -Lowest 1080 above, which nobody typed, leave the menu's choice standing.
-$launch.Typed = @($PSBoundParameters.Keys | ForEach-Object {
+# Launcher.bat names those it changed (-Chosen); a start by hand counts the switches typed.
+$typedHere = if ($PSBoundParameters.ContainsKey('Chosen')) {
+    @($Chosen -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' })
+} else { @($PSBoundParameters.Keys) }
+$launch.Typed = @($typedHere | ForEach-Object {
     switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
 })
-if ($nativeOutputAsked -and 'SeriesX' -notin $launch.Typed) { $launch.Typed += 'SeriesX' }
+if ($nativeOutputAsked -and ('AspectRatio' -in $typedHere -or 'Ultrawide' -in $typedHere) -and
+    'SeriesX' -notin $launch.Typed) {
+    $launch.Typed += 'SeriesX'
+}
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

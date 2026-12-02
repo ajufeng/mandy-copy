@@ -66,6 +66,7 @@ DEFAULTS: dict = {
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
+    "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
     "check_updates": True,   # at start: is the clone behind its upstream (git fetch)
 }
@@ -263,9 +264,34 @@ def switch_args(settings: dict, picture: dict | None = None) -> list[str]:
     return args
 
 
+def switch_values(args: list[str]) -> dict:
+    """The switches of `args` (switch_args) by name, each with its value or True."""
+    values: dict = {}
+    for i, arg in enumerate(args):
+        if arg.startswith("-") and arg[1:].isalpha():
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            values[arg[1:]] = nxt if nxt is not None and not (nxt.startswith("-") and nxt[1:].isalpha()) else True
+    return values
+
+
+def chosen_switches(args: list[str], last: str) -> list[str]:
+    """The switches whose value changed since the last PLAY (`last`: its switch_args as JSON), sorted: those were
+    chosen now and win over the F1 menu's saved values (scripts/play-d3d12.ps1 -Chosen); the others the launcher
+    passes at every start leave the menu's standing. None at the first PLAY, which has nothing to compare with."""
+    try:
+        before = json.loads(last) if last else None
+    except json.JSONDecodeError:
+        before = None
+    if not isinstance(before, list):
+        return []
+    now, then = switch_values(args), switch_values([a for a in before if isinstance(a, str)])
+    return sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
+
+
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS,
-                 picture: dict | None = None) -> list[str]:
-    """The command PLAY runs. Raises ValueError when the game folder is not set."""
+                 picture: dict | None = None, *, chosen: list[str] | None = None) -> list[str]:
+    """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
+    count as typed for the F1 menu (-Chosen; `none` for none)."""
     game = settings["game_dir"].strip()
     if not game:
         raise ValueError("Choose the game folder in Settings first.")
@@ -274,6 +300,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS,
                    os.path.join(repo, "scripts", "play-d3d12.ps1"), "-Game", game]
         if settings["data_dir"].strip():
             command += ["-Data", settings["data_dir"].strip()]
+        if chosen is not None:
+            command += ["-Chosen", ",".join(chosen) or "none"]
         if picture is None and settings["hud_position"]:
             picture = picture_context(repo, windows)
         return command + switch_args(settings, picture)
@@ -794,12 +822,22 @@ def run_gui() -> int:
             settings = self.settings
             if not settings["series_x"]:
                 settings = dict(settings, aspect_ratio="", hud_position="")
+            picture = picture_context() if settings["hud_position"] else None
+            args = switch_args(settings, picture)
+            chosen = chosen_switches(args, self.settings["last_switches"])
             try:
-                command = play_command(settings)
+                command = play_command(settings, picture=picture, chosen=chosen)
             except ValueError as exc:
                 messagebox.showwarning("Play", str(exc))
                 return
             self.run(command, "the game", "Starting")
+            # A failed spawn leaves the options pending for the next PLAY.
+            if self.process is not None:
+                self.settings["last_switches"] = json.dumps(args)
+                try:
+                    save_settings(self.settings)
+                except OSError:
+                    pass
 
         def run(self, command, what, state):
             if self.process is not None:
