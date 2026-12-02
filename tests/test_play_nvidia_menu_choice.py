@@ -220,6 +220,7 @@ function Start-Process {
     [pscustomobject]@{ ExitCode = 0 }
 }
 Set-Location -LiteralPath $env:TEST_LAUNCH_DIR
+if ($env:TEST_MENU_BEFORE) { [IO.File]::WriteAllText($env:TEST_MENU, $env:TEST_MENU_BEFORE) }
 & $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoDlss -NoSmoothMotion -NoFrameGen -NoPrecompile FIRST_ARGS
 [IO.File]::WriteAllText($env:TEST_MENU, "LEONIDA_FSR_FRAMEGEN=1`r`n")
 # Replay the F1 command against the exported environment the runtime would inherit.
@@ -228,26 +229,30 @@ $play = $env:LEONIDA_MENU_PLAY -replace "'", "''"
 Invoke-Expression "& '$play' $env:LEONIDA_MENU_ARGS"
 """
             cases = (
-                (env["TEST_RELATIVE_SDK"], "", sdk, None, "1"),
-                (missing_sdk, "-FidelityFxDir $env:TEST_RELATIVE_SDK", sdk, None, "1"),
-                (missing_sdk, "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_RELATIVE_SDK}", sdk, None, "1"),
+                (env["TEST_RELATIVE_SDK"], "", "", sdk, None, "1"),
+                (missing_sdk, "-FidelityFxDir $env:TEST_RELATIVE_SDK", "", sdk, None, "1"),
+                (missing_sdk, "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_RELATIVE_SDK}", "", sdk, None, "1"),
                 (missing_sdk, "-FidelityFxDir $env:TEST_MISSING_SDK "
-                 "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK} -FsrFrameGen", sdk, "1", "1"),
-                (invalid_sdk, "-FsrFrameGen", invalid_sdk, None, None),
+                 "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK} -FsrFrameGen", "", sdk, "1", "1"),
+                (invalid_sdk, "-FsrFrameGen", "", invalid_sdk, None, None),
+                (sdk, "-More @{LEONIDA_FIDELITYFX_DIR=''}", "", None, None, None),
+                (sdk, "", "LEONIDA_FIDELITYFX_DIR=\r\n", None, None, None),
             )
-            for inherited, args, expected_sdk, first_fg, restarted_fg in cases:
-                with self.subTest(args=args, inherited=inherited):
+            for inherited, args, saved, expected_sdk, first_fg, restarted_fg in cases:
+                with self.subTest(args=args, inherited=inherited, saved=saved):
                     menu.unlink(missing_ok=True)
                     res = subprocess.run(
                         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                          "-Command", command.replace("FIRST_ARGS", args)],
-                        env={**env, "LEONIDA_FIDELITYFX_DIR": str(inherited)}, capture_output=True, text=True,
+                        env={**env, "LEONIDA_FIDELITYFX_DIR": str(inherited), "TEST_MENU_BEFORE": saved},
+                        capture_output=True, text=True,
                         encoding="utf-8", errors="replace", timeout=60,
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     launches = [json.loads(line) for line in res.stdout.splitlines() if line.startswith("{")]
-                    self.assertEqual(launches, [{"sdk": str(expected_sdk), "fg": first_fg},
-                                                {"sdk": str(expected_sdk), "fg": restarted_fg}], res.stdout)
+                    expected_path = str(expected_sdk) if expected_sdk is not None else None
+                    self.assertEqual(launches, [{"sdk": expected_path, "fg": first_fg},
+                                                {"sdk": expected_path, "fg": restarted_fg}], res.stdout)
 
     def test_series_s_saved_dlss_replaces_the_upscaler_implied_by_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

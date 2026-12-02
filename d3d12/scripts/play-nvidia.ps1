@@ -682,11 +682,16 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
 # Keep an explicit SDK directory in the runtime's environment even with FSR off. F1 restarts from the runtime's
 # working directory, so resolve relative paths here and leave the SDK directory out of the restart command.
 $fsrDir = $settings.LEONIDA_FIDELITYFX_DIR
-if (-not $fsrDir) { $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } else { $env:LEONIDA_FIDELITYFX_DIR } }
+# An empty -More or saved value clears the inherited SDK directory.
+if (-not $settings.ContainsKey('LEONIDA_FIDELITYFX_DIR') -and -not $menu.Contains('LEONIDA_FIDELITYFX_DIR')) {
+    $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } else { $env:LEONIDA_FIDELITYFX_DIR }
+}
 if ($fsrDir) {
     try { $fsrDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($fsrDir) }
     catch { Write-Verbose "Could not resolve the FidelityFX directory. $($_.Exception.Message)" }
     $settings.LEONIDA_FIDELITYFX_DIR = $fsrDir
+} else {
+    $settings.Remove('LEONIDA_FIDELITYFX_DIR')
 }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if (-not $fsrDir) { $fsrDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
