@@ -2162,30 +2162,60 @@ fn tighter_keep(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under nine tenths of the budget the system
 /// gives it ([`room_percent`] says another share; `LEONIDA_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// sets a limit on those copies' bytes instead, up to the budget itself).
+/// Past the budget the system moves the card's memory into the PC's, which
+/// ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = texture_budget_bytes() {
-        return filled < limit;
-    }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
-    }
-    match memory {
+    let limit = texture_budget_bytes();
+    // Read only where the share of the budget decides.
+    let held_and_kept = || {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+        // used; the free room of our own texture pool does not.
+        (crate::pool::texture_room(), crate::shadow::card_room_kept() + targets_room_kept())
+    };
+    room_for(memory.map(|[budget, used, ..]| (budget, used)), filled, limit, room_percent(), held_and_kept)
+}
+
+/// [`room`] on plain numbers: `memory` the card's budget and the bytes this
+/// process has in use of it, `filled` the bytes of host copies of textures,
+/// `limit` that of `LEONIDA_TEXTURE_BUDGET_MB`, `percent` [`room_percent`],
+/// and `held_and_kept` the free room of our texture pool and the bytes kept
+/// for copies not made yet.
+///
+/// A limit stands in for the floor and the share of the budget (8 GB setups
+/// set one, 4,000 MB in #2658's profile, so that characters keep their
+/// textures past nine tenths of it), but not for the budget itself: while the
+/// card is at or over it, no copy is added. Before, a limit returned at once,
+/// and on an 8 GB card the runs of 2026-11-29 went on adding copies at
+/// 7,823 MB of a 7,256 MB budget until the driver faulted (from
+/// olgundemirkan's #2658). A budget of 0 (an adapter that reports none) is
+/// taken as no budget there, so the limit alone decides, as before.
+#[cfg(any(windows, test))]
+fn room_for(
+    memory: Option<(u64, u64)>,
+    filled: u64,
+    limit: Option<u64>,
+    percent: u64,
+    held_and_kept: impl FnOnce() -> (u64, u64),
+) -> bool {
+    const WITHOUT_BUDGET: u64 = 4 << 30;
+    if let Some(limit) = limit {
+        return filled < limit && memory.is_none_or(|(budget, used)| budget == 0 || used < budget);
+    }
+    if filled < texture_floor_bytes(memory.map(|(budget, _)| budget)) {
+        return true;
+    }
+    match memory {
+        Some((budget, used)) => {
+            let (held, kept) = held_and_kept();
+            used.saturating_sub(held) + kept < budget / 100 * percent
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -5920,6 +5950,51 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// `LEONIDA_TEXTURE_BUDGET_MB` lets copies be made past the share of the
+    /// card's budget, but not past the budget: an 8 GB card at 7,823 MB of a
+    /// 7,256 MB budget, under a 4,000 MB limit, makes no more (#2658).
+    #[test]
+    fn a_texture_limit_stops_at_the_cards_budget() {
+        const MIB: u64 = 1 << 20;
+        let unused = || unreachable!("a limit decides without the pool or the kept room");
+        let budget = 7_256 * MIB;
+        let limit = Some(4_000 * MIB);
+        // Under the limit, over nine tenths of the budget: made (the limit's purpose).
+        assert!(room_for(Some((budget, 7_000 * MIB)), 3_000 * MIB, limit, 90, unused));
+        // Under the limit, the card at and over its budget: not made.
+        assert!(!room_for(Some((budget, budget)), 3_000 * MIB, limit, 90, unused));
+        assert!(!room_for(Some((budget, 7_823 * MIB)), 3_000 * MIB, limit, 90, unused));
+        // At the limit: not made, whatever the card has.
+        assert!(!room_for(Some((budget, 1_000 * MIB)), 4_000 * MIB, limit, 90, unused));
+        // Under the floor too: a limit has no floor, so the card's budget still decides.
+        assert!(!room_for(Some((budget, 7_500 * MIB)), 500 * MIB, limit, 90, unused));
+        // No budget reported, or a budget of 0: the limit alone.
+        assert!(room_for(None, 3_000 * MIB, limit, 90, unused));
+        assert!(!room_for(None, 4_000 * MIB, limit, 90, unused));
+        assert!(room_for(Some((0, 5_000 * MIB)), 3_000 * MIB, limit, 90, unused));
+        assert!(!room_for(Some((0, 5_000 * MIB)), 4_000 * MIB, limit, 90, unused));
+    }
+
+    /// Without a limit the decision is as before: the floor, then the share
+    /// of the budget with the pool's free room and the kept room counted.
+    #[test]
+    fn without_a_texture_limit_the_share_of_the_budget_decides() {
+        const MIB: u64 = 1 << 20;
+        let budget = 10_000 * MIB;
+        let none = || (0, 0);
+        // Under the floor (2 GiB): made even over the budget.
+        assert!(room_for(Some((budget, 10_500 * MIB)), 1_000 * MIB, None, 90, || unreachable!()));
+        // Over the floor: the share decides.
+        assert!(room_for(Some((budget, 8_900 * MIB)), 3_000 * MIB, None, 90, none));
+        assert!(!room_for(Some((budget, 9_000 * MIB)), 3_000 * MIB, None, 90, none));
+        // The pool's free room is given back, the kept room taken.
+        assert!(room_for(Some((budget, 9_200 * MIB)), 3_000 * MIB, None, 90, || (300 * MIB, 0)));
+        assert!(!room_for(Some((budget, 8_500 * MIB)), 3_000 * MIB, None, 90, || (0, 600 * MIB)));
+        // No budget reported: 4 GiB of copies.
+        assert!(room_for(None, 3_000 * MIB, None, 90, || unreachable!()));
+        assert!(!room_for(None, 4_096 * MIB, None, 90, || unreachable!()));
     }
 
     /// The room kept for render targets goes once the world's targets are
