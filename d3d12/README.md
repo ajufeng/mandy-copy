@@ -11,7 +11,8 @@ for Rust tests, next to their `.exe` in `target/.../deps/`). The Linux launcher 
 its prefix separately; do not put the DXC pair in the prefix's System32 directory. If the prefix overrides
 either DLL to builtin-only, prefer the native pair (`WINEDLLOVERRIDES='dxcompiler,dxil=n'`).
 Wine's built-in FXC can compile a shader without preserving its embedded root signature. When the app-local
-DXC pair is missing or cannot load, the runtime warns once and uses FXC; affected passes may still fail.
+DXC pair is absent or cannot be loaded, the runtime warns once and falls back to FXC (affected passes may
+still fail); once DXC is loaded, shader compile errors are reported directly without retrying FXC.
 Native Windows continues to use the system FXC and does not require either DLL.
 
 It grew from the VIctory runtime: Marvisak/VIctory, through trustno1-coder/VIctory-NVIDIA (merged into Leonida at

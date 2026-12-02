@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::Dxc::{
@@ -35,53 +35,70 @@ impl CompiledShader {
     }
 }
 
-/// Compiles owned runtime HLSL as native Windows does, or through app-local DXC on Wine.
-/// This diagnostics entry point uses the same path as the runtime's SM 5.1 helpers.
+/// Maps a `D3DCompile` target and flag mask to its DXC Shader Model 6.0 equivalent on Wine.
 ///
-/// # Safety
-/// `entry` and `target` must point to readable NUL-terminated names for the duration of the call.
-#[cfg(feature = "diagnostics")]
-#[doc(hidden)]
-pub unsafe fn compile_runtime_hlsl(source: &str, entry: PCSTR, target: PCSTR, flags: u32) -> Result<Vec<u8>> {
-    // SAFETY: the caller supplies valid entry and target names; the source name is optional.
-    let code = unsafe { compile_named(source, PCSTR::null(), entry, target, flags)? };
-    Ok(code.bytes()?.to_vec())
+/// Native Windows (`wine == false`) intentionally stays on system FXC so Windows shader
+/// compilation is unchanged; `compiler/tests.rs` exercises both this routing policy and `compile_dxc`.
+fn dxc_profile_for(wine: bool, target: &[u8], flags: u32) -> Option<PCWSTR> {
+    // DXC supports unbounded descriptor tables by default. Leave profiles and flags we
+    // don't translate to FXC so they are not silently changed.
+    if !wine || flags & !D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES != 0 {
+        return None;
+    }
+    match target {
+        b"cs_5_1" => Some(w!("cs_6_0")),
+        b"ps_5_1" => Some(w!("ps_6_0")),
+        b"vs_5_1" => Some(w!("vs_6_0")),
+        _ => None,
+    }
 }
 
 /// # Safety
 /// `entry`, `target`, and a non-null `name` must be readable NUL-terminated names.
-pub(super) unsafe fn compile_named(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR, flags: u32) -> Result<CompiledShader> {
-    // DXC supports unbounded descriptor tables by default. Leave profiles and flags we
-    // don't translate to FXC so they are not silently changed.
-    if flags & !D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES == 0 && on_wine() {
-        // SAFETY: target is a null-terminated profile as required above.
-        let profile = match unsafe { target.as_bytes() } {
-            b"cs_5_1" => Some(w!("cs_6_0")),
-            b"ps_5_1" => Some(w!("ps_6_0")),
-            b"vs_5_1" => Some(w!("vs_6_0")),
-            _ => None,
-        };
-        if let Some(profile) = profile {
-            static DXC: LazyLock<Option<CreateInstance>> = LazyLock::new(|| match load_dxc() {
-                Ok(create) => Some(create),
-                Err(error) => {
-                    tracing::warn!(%error, "app-local DXC unavailable; using FXC on Wine (embedded root signatures may be missing)");
-                    None
-                }
-            });
-            if let Some(create) = *DXC {
-                // SAFETY: entry is a null-terminated name as required above.
-                let entry = std::str::from_utf8(unsafe { entry.as_bytes() })
-                    .map_err(|_| Error::new(E_INVALIDARG, "DXC entry point must be UTF-8"))?;
-                return compile_dxc(create, source, entry, profile);
+pub(super) unsafe fn compile_named(
+    source: &str,
+    name: PCSTR,
+    entry: PCSTR,
+    target: PCSTR,
+    flags: u32,
+) -> Result<CompiledShader> {
+    // SAFETY: target is a NUL-terminated profile as required above.
+    if let Some(profile) = dxc_profile_for(on_wine(), unsafe { target.as_bytes() }, flags) {
+        static DXC: LazyLock<Option<Dxc>> = LazyLock::new(|| match load_dxc() {
+            Ok(dxc) => Some(dxc),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "app-local DXC unavailable; falling back to FXC on Wine (embedded root signatures may be missing)"
+                );
+                None
             }
+        });
+        if let Some(dxc) = DXC.as_ref() {
+            // SAFETY: entry is a NUL-terminated name as required above.
+            let entry = std::str::from_utf8(unsafe { entry.as_bytes() })
+                .map_err(|_| Error::new(E_INVALIDARG, "DXC entry point must be UTF-8"))?;
+            // Once DXC is loaded, compile errors return directly without retrying Wine's FXC.
+            return compile_dxc(dxc, source, entry, profile);
         }
     }
 
     let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
     // SAFETY: the source and names live through the call, and both out pointers are ours.
     let compiled = unsafe {
-        D3DCompile(source.as_ptr().cast(), source.len(), name, None, None, entry, target, flags, 0, &mut code, Some(&mut errors))
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            name,
+            None,
+            None,
+            entry,
+            target,
+            flags,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
     };
     if let Err(error) = compiled {
         if let Some(errors) = errors {
@@ -108,67 +125,142 @@ fn on_wine() -> bool {
 
 type CreateInstance = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 
+struct SendCompiler(IDxcCompiler3);
+
+// SAFETY: `DxcCreateInstance` binds DXC's stateless process-wide default allocator, and
+// `Dxc::compiler` serializes every COM call behind a `Mutex` so the instance is never
+// entered concurrently across threads.
+unsafe impl Send for SendCompiler {}
+
+struct Dxc {
+    compiler: Mutex<SendCompiler>,
+}
+
 fn load_app_dll(path: &Path) -> Result<HMODULE> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: called with a fully qualified path beside the executable, encoded with a NUL.
+    // SAFETY: called with a fully qualified path, encoded as UTF-16 with a trailing NUL.
     unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) }
         .map_err(|error| Error::new(error.code(), format!("{}: {error}", path.display())))
 }
 
-fn load_dxc() -> Result<CreateInstance> {
+fn load_dxc() -> Result<Dxc> {
     let exe = std::env::current_exe().map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-    let dir = exe.parent().filter(|dir| dir.is_absolute()).ok_or_else(|| Error::new(E_FAIL, "no executable directory"))?;
+    let dir = exe
+        .parent()
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| Error::new(E_FAIL, "no executable directory"))?;
     load_dxc_from(dir)
 }
 
-fn load_dxc_from(dir: &Path) -> Result<CreateInstance> {
-    let compiler = load_app_dll(&dir.join("dxcompiler.dll"))?;
+fn load_dxc_from(dir: &Path) -> Result<Dxc> {
+    let compiler_dll = load_app_dll(&dir.join("dxcompiler.dll"))?;
     // SAFETY: initialized module and NUL-terminated export name.
-    let factory = unsafe { GetProcAddress(compiler, s!("DxcCreateInstance")) }
-        .ok_or_else(|| Error::new(Error::from_thread().code(), "dxcompiler.dll has no DxcCreateInstance export"))
-        .and_then(|factory| {
-            // Keep both DLL references for the life of the process. Preload the matching validator
-            // by absolute path so DXC's later lookup by base name finds it without a path search.
-            load_app_dll(&dir.join("dxil.dll"))?;
+    let factory = match unsafe { GetProcAddress(compiler_dll, s!("DxcCreateInstance")) } {
+        Some(factory) => {
             // SAFETY: resolved the named DXC export; CreateInstance matches dxcapi.h.
-            Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstance>(factory) })
-        });
-    if factory.is_err() {
-        // SAFETY: we own this reference and won't use the address after an unsuccessful load.
-        let _ = unsafe { FreeLibrary(compiler) };
-    }
-    factory
-}
-
-fn invoke_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWSTR) -> Result<IDxcResult> {
-    let mut compiler = None::<IDxcCompiler3>;
-    // SAFETY: the factory is from the retained DLL, and Option<COM interface> is its nullable out pointer.
-    unsafe { create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, (&mut compiler as *mut Option<IDxcCompiler3>).cast()).ok()? };
-    let compiler = compiler.ok_or_else(Error::empty)?;
-    let entry: Vec<u16> = entry.encode_utf16().chain([0]).collect();
-    let buffer = DxcBuffer { Ptr: source.as_ptr().cast(), Size: source.len(), Encoding: DXC_CP_UTF8.0 };
-    let args = [
-        w!("leonida.hlsl"), w!("-E"), PCWSTR(entry.as_ptr()), w!("-T"), profile,
-        w!("-HV"), w!("2016"), w!("-flegacy-macro-expansion"), w!("-O1"),
-    ];
-    // SAFETY: buffer and arguments are readable and live for this synchronous compile. No includes.
-    unsafe { compiler.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>) }
-}
-
-fn compile_dxc(create: CreateInstance, source: &str, entry: &str, profile: PCWSTR) -> Result<CompiledShader> {
-    let result = invoke_dxc(create, source, entry, profile)?;
-    // SAFETY: result is a live DXC result from the synchronous call above.
-    unsafe {
-        let status = result.GetStatus()?;
-        if let Err(error) = status.ok() {
-            if let Some(message) = dxc_errors(&result) {
-                tracing::warn!("DXC: {message}");
-                return Err(Error::new(status, message));
-            }
+            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstance>(factory) }
+        }
+        None => {
+            let error = Error::new(Error::from_thread().code(), "dxcompiler.dll has no DxcCreateInstance export");
+            // SAFETY: we own this reference and won't use any address from it.
+            let _ = unsafe { FreeLibrary(compiler_dll) };
             return Err(error);
         }
-        result.GetResult().map(CompiledShader::Dxc)
+    };
+    // Preload the matching validator by absolute path so DXC's later lookup by base name
+    // finds it without searching PATH or System32.
+    let dxil_dll = match load_app_dll(&dir.join("dxil.dll")) {
+        Ok(dll) => dll,
+        Err(error) => {
+            // SAFETY: we own this reference and won't call `factory` after a failed validator load.
+            let _ = unsafe { FreeLibrary(compiler_dll) };
+            return Err(error);
+        }
+    };
+    let mut compiler = None::<IDxcCompiler3>;
+    // SAFETY: `factory` comes from `compiler_dll`, and `Option<IDxcCompiler3>` is its nullable COM out-pointer.
+    let created = unsafe {
+        factory(
+            &CLSID_DxcCompiler,
+            &IDxcCompiler3::IID,
+            (&mut compiler as *mut Option<IDxcCompiler3>).cast(),
+        )
+        .ok()
     }
+    .and_then(|()| compiler.ok_or_else(|| Error::new(E_FAIL, "DxcCreateInstance returned no IDxcCompiler3")));
+    match created {
+        Ok(compiler) => {
+            // Keep both DLL handles loaded for the life of the process so the cached COM
+            // compiler and DXC's validator lookup remain resident.
+            let _ = (compiler_dll, dxil_dll);
+            Ok(Dxc {
+                compiler: Mutex::new(SendCompiler(compiler)),
+            })
+        }
+        Err(error) => {
+            // SAFETY: no COM object survived; release both DLL references we just took.
+            unsafe {
+                let _ = FreeLibrary(dxil_dll);
+                let _ = FreeLibrary(compiler_dll);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn invoke_dxc(dxc: &Dxc, source: &str, entry: &str, profile: PCWSTR) -> Result<IDxcResult> {
+    let entry: Vec<u16> = entry.encode_utf16().chain([0]).collect();
+    let buffer = DxcBuffer {
+        Ptr: source.as_ptr().cast(),
+        Size: source.len(),
+        Encoding: DXC_CP_UTF8.0,
+    };
+    let args = [
+        w!("leonida.hlsl"),
+        w!("-E"),
+        PCWSTR(entry.as_ptr()),
+        w!("-T"),
+        profile,
+        w!("-HV"),
+        w!("2016"),
+        w!("-flegacy-macro-expansion"),
+        w!("-O1"),
+    ];
+    let guard = dxc.compiler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: buffer and arguments are readable and live for this synchronous compile;
+    // the mutex serializes access to the cached `IDxcCompiler3`. No includes.
+    unsafe { guard.0.Compile(&buffer, Some(&args), None::<&IDxcIncludeHandler>) }
+}
+
+fn compile_dxc(dxc: &Dxc, source: &str, entry: &str, profile: PCWSTR) -> Result<CompiledShader> {
+    let result = invoke_dxc(dxc, source, entry, profile).inspect_err(|error| {
+        let hr = error.code().0 as u32;
+        tracing::warn!("DXC: Compile failed ({hr:#010x}): {error}");
+    })?;
+    // SAFETY: result is a live DXC result from the synchronous call above.
+    unsafe {
+        let status = result.GetStatus().inspect_err(|error| {
+            let hr = error.code().0 as u32;
+            tracing::warn!("DXC: GetStatus failed ({hr:#010x}): {error}");
+        })?;
+        if status.is_err() {
+            return Err(dxc_status_error(status, dxc_errors(&result)));
+        }
+        result
+            .GetResult()
+            .inspect_err(|error| {
+                let hr = error.code().0 as u32;
+                tracing::warn!("DXC: GetResult failed ({hr:#010x}): {error}");
+            })
+            .map(CompiledShader::Dxc)
+    }
+}
+
+fn dxc_status_error(status: HRESULT, message: Option<String>) -> Error {
+    let hr = status.0 as u32;
+    let message = message.unwrap_or_else(|| format!("compilation failed without diagnostic output ({hr:#010x})"));
+    tracing::warn!("DXC: {message}");
+    Error::new(status, message)
 }
 
 /// # Safety
@@ -214,127 +306,7 @@ unsafe fn blob_bytes(_blob: &impl Interface, pointer: *mut c_void, size: usize) 
 }
 
 #[cfg(test)]
-fn test_dxc_factory() -> Option<CreateInstance> {
-    static TEST_DXC: LazyLock<Option<CreateInstance>> = LazyLock::new(|| {
-        let pair = |dir: &Path| dir.is_absolute() && dir.join("dxcompiler.dll").is_file() && dir.join("dxil.dll").is_file();
-        if let Some(dir) = std::env::var_os("LEONIDA_TEST_DXC_DIR").map(std::path::PathBuf::from).filter(|d| pair(d)) {
-            return load_dxc_from(&dir).ok();
-        }
-        if let Ok(create) = load_dxc() {
-            return Some(create);
-        }
-        let kits = std::path::PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits").join("10").join("bin");
-        let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(kits)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path().join("x64")))
-            .filter(|d| pair(d))
-            .collect();
-        candidates.sort();
-        candidates.into_iter().rev().find_map(|dir| load_dxc_from(&dir).ok())
-    });
-    *TEST_DXC
-}
+mod tests;
 
 #[cfg(test)]
-pub(crate) fn test_dxc_compile(source: &str, entry: &str, profile: PCWSTR) -> Option<Result<Vec<u8>>> {
-    let create = test_dxc_factory()?;
-    Some(compile_dxc(create, source, entry, profile).and_then(|code| Ok(code.bytes()?.to_vec())))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12PipelineState, ID3D12RootSignature,
-    };
-
-    #[test]
-    fn native_compile_preserves_embedded_root_signatures_and_reports_invalid_hlsl() {
-        // SAFETY: literal NUL-terminated names.
-        let cs = unsafe {
-            compile_named(crate::host::CARD_COMPARE, s!("card compare"), s!("main"), s!("cs_5_1"), 0)
-        }
-        .expect("CARD_COMPARE compiles with FXC");
-        let bytes = cs.bytes().expect("compiled bytes");
-        assert!(!bytes.is_empty());
-
-        let unbounded = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=unbounded))"
-ByteAddressBuffer tables[] : register(t0);
-RWByteAddressBuffer out_buf : register(u0);
-[RootSignature("UAV(u0), " RS)]
-[numthreads(1, 1, 1)]
-void main() { out_buf.Store(0, tables[0].Load(0)); }
-"#;
-        // SAFETY: literal NUL-terminated names.
-        let table_cs = unsafe {
-            compile_named(
-                unbounded,
-                s!("unbounded"),
-                s!("main"),
-                s!("cs_5_1"),
-                D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES,
-            )
-        }
-        .expect("unbounded descriptor table shader compiles");
-        let table_bytes = table_cs.bytes().expect("compiled bytes");
-
-        if let Some(host) = crate::host::host() {
-            // SAFETY: valid compiled blobs with embedded root signatures.
-            unsafe {
-                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).expect("CARD_COMPARE root signature");
-                let _pso: ID3D12PipelineState = host
-                    .device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                        ..Default::default()
-                    })
-                    .expect("CARD_COMPARE compute PSO");
-                let _table_root: ID3D12RootSignature =
-                    host.device.CreateRootSignature(0, table_bytes).expect("unbounded table root signature");
-            }
-        }
-
-        // SAFETY: literal NUL-terminated names.
-        let bad = unsafe { compile_named("void main( {", s!("invalid"), s!("main"), s!("cs_5_1"), 0) };
-        assert!(bad.is_err(), "invalid HLSL must fail compilation");
-    }
-
-    #[test]
-    fn dxc_compiles_card_compare_with_embedded_root_signature_and_utf8_errors() {
-        let Some(create) = test_dxc_factory() else {
-            eprintln!("skipping DXC unit check: no dxcompiler.dll + dxil.dll pair found");
-            return;
-        };
-        let compiled = compile_dxc(create, crate::host::CARD_COMPARE, "main", w!("cs_6_0"))
-            .expect("DXC compiles CARD_COMPARE as cs_6_0");
-        let bytes = compiled.bytes().expect("compiled bytes");
-        assert!(!bytes.is_empty());
-        if let Some(host) = crate::host::host() {
-            // SAFETY: signed DXIL blob with embedded root signature.
-            unsafe {
-                let root: ID3D12RootSignature =
-                    host.device.CreateRootSignature(0, bytes).expect("DXC CARD_COMPARE root signature");
-                let _pso: ID3D12PipelineState = host
-                    .device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                        ..Default::default()
-                    })
-                    .expect("DXC CARD_COMPARE compute PSO");
-            }
-        }
-
-        let bad = invoke_dxc(create, "void main( { not_hlsl;", "main", w!("cs_6_0"))
-            .expect("DXC returns a result for invalid HLSL");
-        // Check DXC's own output directly because Wine may not preserve extended Error::new text.
-        // SAFETY: bad is a live DXC result from the call above.
-        let status = unsafe { bad.GetStatus() }.expect("DXC compile status");
-        assert!(status.is_err(), "invalid HLSL must fail DXC compilation");
-        let msg = unsafe { dxc_errors(&bad) }.expect("DXC diagnostic text");
-        assert!(msg.contains("error:"), "expected UTF-8 DXC diagnostic, got: {msg:?}");
-        assert!(compile_dxc(create, "void main( { not_hlsl;", "main", w!("cs_6_0")).is_err());
-    }
-}
+pub(crate) use tests::test_dxc_compile;

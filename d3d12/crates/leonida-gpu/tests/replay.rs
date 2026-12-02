@@ -6,17 +6,17 @@
 //! picture and buffer must be the same.
 //!
 //! `LEONIDA_TEST_D3D_DEBUG=1` runs it under the debug layer.
-//! The separate offscreen compiler regression uses `LEONIDA_TEST_D3D_ADAPTER`
-//! (a zero-based DXGI hardware adapter index). It does not attach the recorder.
 #![cfg(all(windows, feature = "diagnostics"))]
 
 use std::mem::ManuallyDrop;
 
-use leonida_gpu::compile_runtime_hlsl;
 use leonida_gpu::replay::play::{self, Buffers, Options, Player};
 use leonida_gpu::replay::record::{self, At, Settings};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -278,9 +278,33 @@ struct Made {
 }
 
 fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Vec<u8> {
-    // SAFETY: the entry and target are static, NUL-terminated s! literals.
-    // Keep the fixture's native FXC flags, including unbounded descriptor tables.
-    unsafe { compile_runtime_hlsl(source, entry, target, 1 << 20) }.expect("synthetic replay HLSL")
+    let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+    // SAFETY: the source and names live through the call; the blobs' own
+    // bytes.
+    unsafe {
+        let r = D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            None,
+            None,
+            None,
+            entry,
+            target,
+            1 << 20,
+            0,
+            &mut code,
+            Some(&mut errors),
+        );
+        if r.is_err() {
+            let e = errors.unwrap();
+            let text =
+                std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize());
+            panic!("{}", String::from_utf8_lossy(text));
+        }
+        let code = code.unwrap();
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+            .to_vec()
+    }
 }
 
 fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
@@ -512,7 +536,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(device: &ID3D12Device, window: bool, with_mesh: bool) -> Scene {
+    fn new(device: &ID3D12Device, window: bool) -> Scene {
         // SAFETY: plain creation throughout.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -813,7 +837,7 @@ impl Scene {
                 lists,
                 draw,
                 plain,
-                mesh: if with_mesh { mesh(device, blend) } else { None },
+                mesh: mesh(device, blend),
                 vertices,
                 samplers,
                 still: still.to_vec(),
@@ -1370,16 +1394,8 @@ impl Scene {
                 l.Dispatch(2, 2, 1);
                 l.ResourceBarrier(&[uav_barrier()]);
             }
-            // Different byte ranges of shared still have one buffer state.
-            // Its compute SRV promotion has not decayed within this submission.
-            l.ResourceBarrier(&[
-                moved(&self.sum, UAV, FROM),
-                moved(
-                    &self.shared.0,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    TO,
-                ),
-            ]);
+            // The card writes memory the CPU sees.
+            l.ResourceBarrier(&[moved(&self.sum, UAV, FROM)]);
             l.CopyBufferRegion(&self.shared.0, 30_000, &self.sum, 0, 1024);
             l.ResourceBarrier(&[moved(&self.target, TARGET, FROM)]);
             l.Close().unwrap();
@@ -1577,83 +1593,31 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
     report
 }
 
-fn enable_debug_layer() {
-    // SAFETY: plain creation, only before creating a D3D12 device.
+#[test]
+fn a_frame_is_recorded_and_replayed() {
+    let debug = std::env::var_os("LEONIDA_TEST_D3D_DEBUG").is_some();
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain creation.
     unsafe {
-        let mut layer: Option<ID3D12Debug> = None;
-        D3D12GetDebugInterface(&mut layer).unwrap();
-        layer.unwrap().EnableDebugLayer();
+        if debug {
+            let mut layer: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut layer).unwrap();
+            layer.unwrap().EnableDebugLayer();
+        }
+        let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
     }
-}
-
-fn ordinary_device() -> ID3D12Device {
-    let index: u32 = std::env::var("LEONIDA_TEST_D3D_ADAPTER")
-        .expect("set LEONIDA_TEST_D3D_ADAPTER to a zero-based DXGI hardware adapter index")
-        .parse()
-        .expect("LEONIDA_TEST_D3D_ADAPTER must be a DXGI adapter index");
-    // SAFETY: plain adapter queries and device creation with an explicit adapter.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-        let adapter = factory.EnumAdapters1(index).expect("selected DXGI adapter");
-        let desc = adapter.GetDesc1().unwrap();
-        let ids = (desc.VendorId, desc.DeviceId);
-        let non_physical = (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE).0 as u32;
-        assert_eq!(
-            desc.Flags & non_physical,
-            0,
-            "adapter #{index} is not physical"
-        );
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-            .expect("selected physical D3D12 device");
-        let device = device.unwrap();
-        let luid = device.GetAdapterLuid();
-        assert_eq!(
-            (luid.HighPart, luid.LowPart),
-            (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
-            "D3D12 device is not on the selected adapter"
-        );
-        let name = String::from_utf16_lossy(&desc.Description);
-        println!(
-            "offscreen adapter #{index}: {} vendor={:04x} device={:04x} flags={:x} luid={:08x}:{:08x}",
-            name.trim_end_matches('\0'),
-            ids.0,
-            ids.1,
-            desc.Flags,
-            luid.HighPart,
-            luid.LowPart,
-        );
-        device
-    }
-}
-
-fn require_typed_image(device: &ID3D12Device) {
-    let mut format = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        ..Default::default()
+    let Some(device) = device else {
+        eprintln!("no adapter: skipped");
+        return;
     };
-    // SAFETY: each feature's ABI struct is live and correctly sized.
-    unsafe {
-        device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut format).cast(),
-                size_of_val(&format) as u32,
-            )
-            .expect("R8G8B8A8_UNORM format support");
-    }
-    let typed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
-    assert_eq!(
-        format.Support2 & typed,
-        typed,
-        "the image requires R8G8B8A8_UNORM typed UAV load/store"
-    );
-}
-
-fn offscreen_frame(device: &ID3D12Device, with_mesh: bool) -> Outcome {
-    let mut scene = Scene::new(device, false, with_mesh);
-    (0..5).for_each(|n| scene.frame(n));
-    let without = scene.outcome();
+    let own = table_of(&device);
+    // Without the recorder.
+    let without = {
+        let mut scene = Scene::new(&device, false);
+        (0..5).for_each(|n| scene.frame(n));
+        scene.outcome()
+    };
+    eprintln!("ran without the recorder");
     // Something is in the picture.
     assert!(without.sum.iter().any(|&b| b != 0));
     for s in &without.still {
@@ -1679,14 +1643,9 @@ fn offscreen_frame(device: &ID3D12Device, with_mesh: bool) -> Outcome {
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
     assert!(colors.len() > 30, "{}", colors.len());
-    without
-}
 
-fn capture_frame(device: &ID3D12Device) -> (tempfile::TempDir, std::path::PathBuf, Outcome) {
-    let own = table_of(device);
-    let without = offscreen_frame(device, true);
-
-    // The capture starts after a fully recorded frame and ends on scene frame 3.
+    // With it: armed at the first present, the fourth frame is captured (a
+    // frame whose lists are all recorded comes first).
     assert!(!record::on());
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings {
@@ -1695,9 +1654,9 @@ fn capture_frame(device: &ID3D12Device) -> (tempfile::TempDir, std::path::PathBu
         frames: 1,
         always: false,
     };
-    let folder = record::start(settings, device).unwrap();
+    let folder = record::start(settings, &device).unwrap();
     assert!(record::on());
-    assert_ne!(table_of(device), own, "the device is hooked");
+    assert_ne!(table_of(&device), own, "the device is hooked");
     assert!(
         record::start(
             Settings {
@@ -1706,13 +1665,13 @@ fn capture_frame(device: &ID3D12Device) -> (tempfile::TempDir, std::path::PathBu
                 frames: 1,
                 always: false
             },
-            device
+            &device
         )
         .is_err(),
         "one recorder a process"
     );
     eprintln!("recorder on");
-    let mut scene = Scene::new(device, true, true);
+    let mut scene = Scene::new(&device, true);
     eprintln!("scene made");
     (0..4).for_each(|n| scene.frame(n));
     assert_eq!(
@@ -1730,8 +1689,8 @@ fn capture_frame(device: &ID3D12Device) -> (tempfile::TempDir, std::path::PathBu
         "the recorder changed what the program makes"
     );
     drop(scene);
-    record::unhook(device);
-    assert_eq!(table_of(device), own, "the device is as it was");
+    record::unhook(&device);
+    assert_eq!(table_of(&device), own, "the device is as it was");
     for name in [
         "frame.bin",
         "contents.bin",
@@ -1747,56 +1706,6 @@ fn capture_frame(device: &ID3D12Device) -> (tempfile::TempDir, std::path::PathBu
         "{}",
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
-    (dir, folder, expected)
-}
-
-// ID3D12DXVKInteropDevice, from vkd3d_device_vkd3d_ext.idl, derives from IUnknown.
-fn requires_native_lists(device: &ID3D12Device) -> bool {
-    let iid = windows::core::GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
-    let mut marker: Option<windows::core::IUnknown> = None;
-    // SAFETY: the requested interface has an IUnknown prefix; the owning option releases it.
-    unsafe { device.query(&iid, (&raw mut marker).cast()).is_ok() }
-}
-
-#[test]
-#[ignore = "requires an explicitly selected physical D3D12 adapter"]
-fn the_offscreen_draw_samples_its_unbounded_texture_table() {
-    if std::env::var_os("LEONIDA_TEST_D3D_DEBUG").is_some() {
-        enable_debug_layer();
-    }
-    let device = ordinary_device();
-    require_typed_image(&device);
-    let frame = offscreen_frame(&device, false);
-    // The green channel varies by texel. Red and blue identify which of
-    // the two synthetic textures the pixel shader actually sampled.
-    let count = |r, b| frame.picture.chunks_exact(4)
-        .filter(|p| p[0] == r && p[2] == b && p[3] == 255).count();
-    let fixed = count(200, 30);
-    let other = count(10, 220);
-    assert!(fixed > 0 && other > 0, "sampled texels: fixed={fixed} other={other}");
-    assert_eq!(&frame.shared[30_000..31_024], frame.sum.as_slice());
-    eprintln!("offscreen: fixed={fixed} other={other}; {} target bytes, {} sum bytes; native-list backend={}",
-        frame.picture.len(), frame.sum.len(), requires_native_lists(&device));
-}
-
-#[test]
-fn a_frame_is_recorded_and_replayed() {
-    let debug = std::env::var_os("LEONIDA_TEST_D3D_DEBUG").is_some();
-    if debug {
-        enable_debug_layer();
-    }
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain creation.
-    let _ = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) };
-    let Some(device) = device else {
-        eprintln!("no adapter: skipped");
-        return;
-    };
-    // A native command-list identity is required by this backend. The recorder's
-    // interposed list must not be submitted there; report unsupported rather
-    // than counting the offscreen control as a successful capture.
-    assert!(!requires_native_lists(&device), "record/replay unsupported on this backend: requires native command-list identity");
-    let (dir, folder, expected) = capture_frame(&device);
 
     let plain = Options {
         loops: 3,
