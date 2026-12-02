@@ -456,7 +456,12 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
-        $settings.LEONIDA_FG_LIMIT_FPS = '28'
+        # Leonida: 'auto' since 2026-12-02 (fg.rs, Follow): the limit follows the rate this machine renders at
+        # (also the runtime's default when the variable is unset, so -FrameGen and the F1 menu follow it too).
+        # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
+        # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
+        # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
+        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
