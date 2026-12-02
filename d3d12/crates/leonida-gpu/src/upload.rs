@@ -6,20 +6,25 @@
 //! reads by address has no more (`leonida_shader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
 //! zeros. So upload memory is taken in blocks of 64 KiB out of arenas in
-//! [4 GiB, 2^37) (`MEMORY_PAGES`), as upstream VIctory 0f637570 and 6d021fe3
-//! place it (there an allocation of its own each). An arena is a title buffer
-//! to the host copies ([`crate::shadow`]) and lives as long as the process:
-//! the directory of memory by address ([`crate::memory`]) keeps the copy it
-//! found at an address for good, so the same addresses must stay the same
-//! copy. `LEONIDA_UPLOAD_LOW=0`: from the process heap, as before.
+//! [4 GiB, 2^37 - 64 KiB) (the title's range, [`crate::title_range`]), as
+//! upstream VIctory 0f637570 and 6d021fe3 place it (there an allocation of its
+//! own each); where no arena can be had, from the process heap (read as zeros
+//! by address, but not null). An arena is a title buffer to the host copies
+//! ([`crate::shadow`]) and lives as long as the process: the directory of
+//! memory by address ([`crate::memory`]) keeps the copy it found at an
+//! address for good, so the same addresses must stay the same copy.
+//! `LEONIDA_UPLOAD_LOW=0`: from the process heap, as before.
 //!
-//! Early low-window pool, out-of-reach [2^37, 2^40) arena placement, and
-//! failed-search backoff adapted from Kemerd/VIctory-NVIDIA-RT (`cbe02a6f9c`,
+//! Early low-window pool fallback, out-of-reach [2^37, 2^40) arena placement,
+//! and failed-search backoff adapted from Kemerd/VIctory-NVIDIA-RT (`cbe02a6f9c`,
 //! `3e7e69cccf`, `1527faeac4`, GPL-3.0) and trustno1-coder/VIctory-NVIDIA
 //! (`30b979ee48`, `e69e39c55b`, `0dd6ed89f7`, GPL-3.0).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::title_range::{self, Miss, Range, Where};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
@@ -27,14 +32,16 @@ const BLOCK: usize = 64 << 10;
 const ARENA: usize = 4 << 20;
 /// The size of an [`EARLY`] or [`POOL`] reservation: `memory.rs`'s `ARENA`.
 const EARLY_PIECE: usize = 64 << 20;
-/// Address-space reservations kept at the top of [4 GiB, 2^37) for uploads.
+/// Address-space reservations kept at the top of [4 GiB, 2^37 - 64 KiB) for
+/// uploads when [`crate::title_range`] is not holding the range.
 const POOL_PIECES: usize = 32;
 
-const LOW_START: usize = 1 << 32;
+const LOW_START: usize = title_range::LOW;
 /// Exclusive upper bound of the shader-reachable low window: stops below
 /// `MEMORY_PAGES - 1` (`0x1f_ffff`), which `lower.rs` and `memory.rs` keep
 /// permanently empty as the out-of-range clamp sentinel.
-const LOW_END: usize = (leonida_shader::emit::MEMORY_PAGES as usize - 1) * BLOCK;
+const LOW_END: usize = title_range::HIGH;
+const _: () = assert!(LOW_END == (leonida_shader::emit::MEMORY_PAGES as usize - 1) * BLOCK);
 const OUT_START: usize = 1 << 37;
 const OUT_END: usize = 1 << 40;
 
@@ -125,8 +132,13 @@ fn reserve_between(len: usize, lowest: usize, end: usize) -> Option<usize> {
     allocate_between(len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, lowest, end).ok()
 }
 
-/// Last failed search in [4 GiB, 2^37): when it failed, and the smallest byte
-/// length that found no room since it expired.
+/// `len` bytes committed and watched in `[from, to)`: the address, or `0`.
+fn allocate(len: usize, from: usize, to: usize) -> usize {
+    reserve_between(len, from, to).unwrap_or(0)
+}
+
+/// Last failed search in `[4 GiB, 2^37 - 64 KiB)`: when it failed, and the
+/// smallest byte length that found no room since it expired.
 static WINDOW_FULL: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
 
 fn window_allows_at(state: &mut Option<(Instant, usize)>, len: usize, now: Instant) -> bool {
@@ -167,9 +179,17 @@ fn reserve_in_low_window(len: usize) -> Option<usize> {
     got
 }
 
+fn title_range_is_held() -> bool {
+    title_range::kept()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
 /// Pieces of write-watched address space ([`EARLY_PIECE`] each) reserved at
 /// startup (`LEONIDA_LOW_EARLY_MB`, 3,200 with `LEONIDA_BVH_BUILDER=1`, else
-/// 0) in [2^37, 2^40) (or [4 GiB, 2^37) if the upper window stops early) for
+/// 0) in `[2^37, 2^40)` (or `[4 GiB, 2^37 - 64 KiB)` if the upper window stops
+/// early and [`crate::title_range`] is not holding the low range) for
 /// `memory.rs`'s 64 MiB arenas. Separate 64 MiB reservations keep
 /// `GetWriteWatch` from walking a single multi-gigabyte VAD per submission.
 static EARLY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -188,11 +208,18 @@ pub(crate) fn reserve_early() {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(if builder { 3200 } else { 0 });
+        let held = title_range_is_held();
         let pieces = {
             let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..early_pieces_for_mb(mb) {
                 let got = allocate_between(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH, OUT_START, OUT_END)
-                    .or_else(|_| allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH));
+                    .or_else(|_| {
+                        if held {
+                            Err(0)
+                        } else {
+                            allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH)
+                        }
+                    });
                 let Ok(at) = got else {
                     break;
                 };
@@ -236,14 +263,15 @@ fn from_early(len: usize) -> Option<usize> {
 /// Per piece of the low-window upload pool: its start and bytes handed out.
 static POOL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// Reserves the low-window upload pool (address space only, nothing committed)
-/// at the top of [4 GiB, 2^37) and early arena reservations ([`reserve_early`]),
+/// Reserves early arena space ([`reserve_early`]) in `[2^37, 2^40)` and, when
+/// [`crate::title_range`] is not holding `[4 GiB, 2^37 - 64 KiB)`, the fallback
+/// top-down low-window upload pool (address space only, nothing committed),
 /// before the title's mappings or Streamline/NGX/CUDA fill the low range.
 pub fn reserve_space() {
     use windows_sys::Win32::System::Memory::MEM_RESERVE;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        {
+        if !title_range_is_held() {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..POOL_PIECES {
                 let Ok(at) = allocate_in_window(EARLY_PIECE, MEM_RESERVE | MEM_WRITE_WATCH | MEM_TOP_DOWN) else {
@@ -300,27 +328,81 @@ fn from_pool(len: usize) -> Option<usize> {
     got
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own pools
-/// are (copies then take only written pages). From [`POOL`] first.
+/// Independent zeroed write-watched reservation in `[4 GiB, 2^37 - 64 KiB)`,
+/// placed in `range` when it is held and falling back to the host low window
+/// (with [`WINDOW_FULL`] backoff) otherwise. Every returned address is the base
+/// of an independent `VirtualAlloc2` reservation.
+fn reserve_in(range: &Mutex<Option<Range>>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let anywhere = Where::Anywhere {
+        lowest: title_range::LOW,
+        highest: title_range::HIGH - 1,
+        top_down: false,
+    };
+    match title_range::place(range, len, 0, anywhere, |from, to| allocate(len, from, to)) {
+        Ok(at) => return Some(at),
+        Err(Miss::NotOurs) => {}
+        Err(miss) => {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    len,
+                    times = n,
+                    ?miss,
+                    "an arena was not placed in the title's range; asked of the host below 2^37"
+                );
+            }
+        }
+    }
+    let got = reserve_in_low_window(len);
+    if got.is_none() {
+        static NONE: AtomicU64 = AtomicU64::new(0);
+        let n = NONE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(
+                len,
+                times = n,
+                %error,
+                "no arena below 2^37, where shaders reach memory by address"
+            );
+        }
+    }
+    got
+}
+
+/// Fresh zeroed memory in `[4 GiB, 2^37 - 64 KiB)` (where the directory of
+/// memory by address reaches, `MEMORY_PAGES`, short of its empty last page),
+/// write-watched as the title's own pools are (copies then take only written
+/// pages): in the title's range ([`crate::title_range`]) where it is held, or
+/// from the fallback [`POOL`] / low window when it is not.
 pub(crate) fn reserve(len: usize) -> Option<usize> {
     if len == 0 {
         return None;
     }
     reserve_space();
-    from_pool(len).or_else(|| reserve_in_low_window(len))
+    if title_range_is_held() {
+        reserve_in(title_range::kept(), len)
+    } else {
+        from_pool(len).or_else(|| reserve_in(title_range::kept(), len))
+    }
 }
 
 /// Fresh zeroed write-watched memory for host-side buffers that no shader ever
 /// addresses by CPU pointer (`crate::memory`'s directory and 64 MiB arenas:
 /// shaders read them through a numbered D3D12 UAV buffer and an offset).
 ///
-/// Placed in [2^37, 2^40) first (or committed from [`EARLY`]) so [4 GiB, 2^37)
-/// stays free for the title's mappings and [`Upload`], and so arenas still
-/// succeed after Streamline/NGX/CUDA and title heaps fill [4 GiB, 2^37); falls
-/// back to [4 GiB, 2^37) only if [2^37, 2^40) has no room. Every returned
-/// address is the base of an independent `VirtualAlloc2` reservation, so
-/// [`release`] can always `MEM_RELEASE` it.
+/// Placed in `[2^37, 2^40)` first (or committed from [`EARLY`]) so
+/// `[4 GiB, 2^37 - 64 KiB)` stays free for the title's mappings and [`Upload`],
+/// and so arenas still succeed after Streamline/NGX/CUDA and title heaps fill
+/// the low window; falls back to `reserve_in` (`[4 GiB, 2^37 - 64 KiB)`) only
+/// if `[2^37, 2^40)` has no room. Every returned address is the base of an
+/// independent `VirtualAlloc2` reservation, so [`release`] can always
+/// `MEM_RELEASE` it (and re-hold it in [`crate::title_range`] if it came from
+/// the low window).
 pub(crate) fn reserve_out_of_reach(len: usize) -> Option<usize> {
     if len == 0 {
         return None;
@@ -328,7 +410,7 @@ pub(crate) fn reserve_out_of_reach(len: usize) -> Option<usize> {
     reserve_space();
     from_early(len)
         .or_else(|| reserve_between(len, OUT_START, OUT_END))
-        .or_else(|| reserve_in_low_window(len))
+        .or_else(|| reserve_in(title_range::kept(), len))
 }
 
 /// The last Win32 error of this thread, for a log line after a failed call.
@@ -338,12 +420,22 @@ pub(crate) fn last_error() -> u32 {
 }
 
 /// Gives back a whole `VirtualAlloc2` reservation from [`reserve_out_of_reach`].
+/// If `at` lies inside `[4 GiB, 2^37 - 64 KiB)` and [`crate::title_range`] is
+/// holding the range, the freed span is held again.
 pub(crate) fn release(at: usize) {
+    release_in(title_range::kept(), at);
+}
+
+fn release_in(range: &Mutex<Option<Range>>, at: usize) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    if at != 0 {
-        // SAFETY: `at` is the base of an independent reservation that nothing
-        // else references once its caller gives it back.
-        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    if at == 0 {
+        return;
+    }
+    // SAFETY: `at` is the base of an independent reservation that nothing
+    // else references once its caller gives it back.
+    let freed = unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    if freed != 0 && (title_range::LOW..title_range::HIGH).contains(&at) {
+        title_range::freed(range, at);
     }
 }
 
@@ -359,8 +451,18 @@ impl Upload {
         if !low() {
             return Self::from_heap(len);
         }
-        let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        Upload::new_in(&mut arenas, len, reserve)
+    }
+
+    /// An upload of `len` bytes from `arenas`, with a new one from `reserve` if it must, else
+    /// from the process heap; `None` only if the heap has no room either.
+    fn new_in(
+        arenas: &mut Vec<Arena>,
+        len: usize,
+        reserve: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<Upload> {
+        let n = len.max(1).div_ceil(BLOCK);
         let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
         let (a, first) = match found {
             Some(place) => place,
@@ -368,12 +470,15 @@ impl Upload {
                 let blocks = n.max(ARENA / BLOCK);
                 let bytes = blocks.checked_mul(BLOCK)?;
                 let Some(at) = reserve(bytes) else {
-                    static TOLD: std::sync::Once = std::sync::Once::new();
-                    TOLD.call_once(|| {
+                    // Memory shaders read as zeros by address, rather than null: the title
+                    // writes through what it is handed.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
                         tracing::warn!(
-                            bytes = len,
-                            "an upload from the process heap instead: ray tracing may miss some of it"
-                        );
+                            len,
+                            "lists' uploads from the process heap: no arena below 2^37 (shaders \
+                             that read them by address read zeros)"
+                        )
                     });
                     return Self::from_heap(len);
                 };
@@ -452,6 +557,70 @@ mod tests {
     }
 
     #[test]
+    fn uploads_come_from_the_heap_when_no_arena_can_be_had() {
+        let mut arenas = Vec::new();
+        let mut upload = Upload::new_in(&mut arenas, 100, |_| None)
+            .expect("no arena could be had and allocate_upload would hand out null");
+        let start = upload.start();
+        assert!(!start.is_null());
+        assert!(matches!(upload.0, Kind::Heap(_)));
+        // SAFETY: 100 bytes were handed out.
+        assert!(unsafe { std::slice::from_raw_parts(start, 100) }.iter().all(|&x| x == 0));
+        assert!(arenas.is_empty());
+    }
+
+    #[test]
+    fn arenas_take_the_held_range_and_keep_others_out() {
+        use crate::title_range::tests::{release, reserve_within, test_range};
+        let (range, lo) = test_range(1 << 30, 88 << 30);
+        let range = Mutex::new(Some(range));
+        let at = reserve_in(&range, ARENA).expect("an arena");
+        let held = lo..lo + (1 << 30);
+        assert!(held.contains(&at), "the arena {at:#x} is not in the held range at {lo:#x}");
+        // As CUDA's `cuInit` asks, anywhere in the range: refused.
+        let foreign = reserve_within(lo, lo + (1 << 30), 256 << 20);
+        assert_eq!(foreign, 0, "another reservation was let into the range");
+        release(at);
+    }
+
+    #[test]
+    fn without_a_held_range_arenas_come_from_the_host_below_the_directory_end() {
+        let at = reserve_in(&Mutex::new(None), BLOCK).expect("an arena");
+        assert!(at >= title_range::LOW && at + BLOCK <= title_range::HIGH, "{at:#x}");
+        crate::title_range::tests::release(at);
+    }
+
+    #[test]
+    fn release_reholds_title_range_spans_and_leaves_out_of_reach_free() {
+        use crate::title_range::tests::{foreign_fits_at, test_range};
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+        let size = 1 << 30;
+        let (range, lo) = test_range(size, 84 << 30);
+        let range = Mutex::new(Some(range));
+
+        // Out-of-reach [2^37, 2^40) allocation: `release_in` frees it via `VirtualFree`
+        // without touching the held `title_range`.
+        let out = reserve_out_of_reach(2 * BLOCK).expect("out-of-reach reservation");
+        assert!((OUT_START..OUT_END).contains(&out), "{out:#x}");
+        release_in(&range, out);
+        // SAFETY: plain query of the released address.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { VirtualQuery(out as *const _, &mut mbi, size_of_val(&mbi)) }, 0);
+        assert_eq!(mbi.State, MEM_FREE);
+        assert_eq!(range.lock().unwrap().as_ref().unwrap().held(), size);
+
+        // Fallback allocation inside a held `title_range`: `release_in` frees it and
+        // immediately re-holds the span so foreign reservations cannot claim it.
+        let in_range = reserve_in(&range, ARENA).expect("in-range reservation");
+        assert!((lo..lo + size).contains(&in_range), "{in_range:#x}");
+        assert_eq!(range.lock().unwrap().as_ref().unwrap().held(), size - ARENA);
+        release_in(&range, in_range);
+        assert_eq!(range.lock().unwrap().as_ref().unwrap().held(), size);
+        assert!(!foreign_fits_at(in_range, BLOCK), "released title_range span was left open");
+    }
+
+    #[test]
     fn a_gap_is_blocks_side_by_side() {
         assert_eq!(gap(&[true, false, true, false, false, true], 1), Some(1));
         assert_eq!(gap(&[true, false, true, false, false, true], 2), Some(3));
@@ -518,7 +687,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
-        // A bounded 128 MiB test window in [4 GiB, 2^37) filled completely by two
+        // A bounded 128 MiB test window in [4 GiB, 2^37 - 64 KiB) filled completely by two
         // 64 MiB reservations: searching that sub-window fails at once without
         // touching the rest of the process address space.
         let near = allocate_in_window(2 * EARLY_PIECE, MEM_RESERVE).expect("128 MiB test window");

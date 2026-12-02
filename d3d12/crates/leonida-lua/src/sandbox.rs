@@ -1,7 +1,7 @@
-//! The Lua state and what a mod can reach in it.
+//! A mod's Lua state and what the mod can reach in it.
 //!
-//! One state holds all the mods; each gets an environment of its own made
-//! from a short list of what is safe: the base functions, the `coroutine`,
+//! Each mod has a Lua state of its own, with an environment made from a
+//! short list of what is safe: the base functions, the `coroutine`,
 //! `table`, `string`, `utf8` and `math` libraries, and `os.time`, `os.clock`,
 //! `os.date` and `os.difftime`. There is no `io`, no `package`, no `debug`,
 //! no `dofile` or `loadfile`, no `os.execute`, `os.remove`, `os.rename`,
@@ -12,8 +12,9 @@
 //!
 //! Each mod's library tables are copies, so one mod changing `string.rep`
 //! changes nothing for another. A time budget and a memory limit stop a mod
-//! that loops or allocates without end; `pcall` and the like cannot swallow
-//! the budget's error.
+//! that loops or allocates without end. The limit is the mod's own, so a mod
+//! that holds memory does not starve the others; `pcall` and the like cannot
+//! swallow the budget's error.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,7 +25,7 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, Result, StdLib, Table, Value, VmState,
 };
 
-/// The Lua state's memory limit.
+/// The memory limit of one mod's Lua state.
 pub const MEMORY_LIMIT: usize = 128 << 20;
 
 /// How often (in VM instructions) the budget is looked at.
@@ -46,12 +47,21 @@ impl Default for Budget {
     }
 }
 
-/// The state's guard: the moment the running call must end by, and whether it
-/// went past it.
+/// The states' guard (one call runs at a time): the moment the running call
+/// must end by, and whether it went past it.
 #[derive(Clone)]
 pub struct Guard {
     deadline: Rc<Cell<Instant>>,
     tripped: Rc<Cell<bool>>,
+}
+
+impl Default for Guard {
+    fn default() -> Guard {
+        Guard {
+            deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(3600))),
+            tripped: Rc::new(Cell::new(false)),
+        }
+    }
 }
 
 impl Guard {
@@ -71,8 +81,8 @@ impl Guard {
     }
 }
 
-/// A fresh state with its guard.
-pub fn new_lua() -> Result<(Lua, Guard)> {
+/// A fresh state for one mod, watched by `guard`.
+pub fn new_lua(guard: &Guard) -> Result<Lua> {
     let lua = Lua::new_with(
         StdLib::COROUTINE
             | StdLib::TABLE
@@ -84,10 +94,6 @@ pub fn new_lua() -> Result<(Lua, Guard)> {
     )?;
     lua.set_memory_limit(MEMORY_LIMIT)?;
     hide_string_dump(&lua)?;
-    let guard = Guard {
-        deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(3600))),
-        tripped: Rc::new(Cell::new(false)),
-    };
     let watch = guard.clone();
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(HOOK_EVERY),
@@ -101,7 +107,7 @@ pub fn new_lua() -> Result<(Lua, Guard)> {
             Ok(VmState::Continue)
         },
     )?;
-    Ok((lua, guard))
+    Ok(lua)
 }
 
 /// The string metatable points at the real `string` table, so a mod would find

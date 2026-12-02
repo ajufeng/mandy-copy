@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-683 names; 643 have a sentence of a comment below, the others no comment or only a bare list.
+684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -45,6 +45,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_KBM_SPEED` | see the code |  |  |  | `leonida/player_context.rs` | `LEONIDA_PLAYER_VEHICLE_AT=off` leaves it unused. - `LEONIDA_KBM_SPEED=1`: how fast the ped moves ([`SpeedRule`]). |
 | `LEONIDA_KEYS` | see the code |  |  |  | `leonida/leonida.rs` +2 | The scripted keys (`LEONIDA_KEYS`) also press the first pad's buttons, by the stand-in pad's table: with a real pad connected the stand-in is not there, and a title that listens to the pad (the title's start screen) saw... |
 | `LEONIDA_KEYS_FILE` | see the code |  |  |  | `leonida/player_find.rs` +2 | Then, for `&lt;seconds&gt;`, it reads every candidate's position every `LEONIDA_PLAYER_INTERVAL_MS` (250) together with the keys held at that moment (the file `LEONIDA_KEYS_FILE` names). |
+| `LEONIDA_LOW_EARLY_MB` | see the code |  |  |  | `leonida/main.rs` +1 | Pieces of write-watched address space ([`EARLY_PIECE`] each) reserved at startup (`LEONIDA_LOW_EARLY_MB`, 3,200 with `LEONIDA_BVH_BUILDER=1`, else 0) in `[2^37, 2^40)` (or `[4 GiB, 2^37 - 64 KiB)` if the upper window sto... |
 | `LEONIDA_LUA` | see the code |  |  |  | `leonida/run.rs` +2 | `LEONIDA_LUA=0` turns it all off: no thread, and a present pays one atomic load in [`tick`]. |
 | `LEONIDA_NATIVE_ALL` | see the code |  |  |  | `leonida/native_scan.rs` | ... handlers for a run to be listed and to enter the union. - `LEONIDA_NATIVE_ALL=1`: also scan read-only and image-backed memory (the default is private/mapped memory a program can write to). - `LEONIDA_NATIVE_LOOSE=1`: a... |
 | `LEONIDA_NATIVE_LOOSE` | see the code |  |  |  | `leonida/native_scan.rs` | ...efault is private/mapped memory a program can write to). - `LEONIDA_NATIVE_LOOSE=1`: a pointer into code counts even when the target is not a function start (the default needs a `.pdata` function start, or a 16-aligned b... |
@@ -87,6 +88,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_SKIP_CPU_CHECK` | see the code |  |  |  | `leonida/run.rs` |  |
 | `LEONIDA_TELEPORT` | see the code |  |  |  | `leonida/player.rs` +1 | Nothing leaves the machine; nothing of the title is stored here. - `LEONIDA_TELEPORT=&lt;delay s&gt;,&lt;x&gt;,&lt;y&gt;,&lt;z&gt;[,&lt;hold ms&gt;]` teleports once, that many seconds after start (the menu's Teleport page and `leonida.teleport` do th... |
 | `LEONIDA_TELEPORT_LIFT` | see the code |  |  |  | `leonida/player.rs` | ...port page and `leonida.teleport` do the same on demand). - `LEONIDA_TELEPORT_LIFT=&lt;metres&gt;` is added to the target's z (a few metres above the ground, so a position slightly under it does not trap the player). - `LEONIDA... |
+| `LEONIDA_TITLE_RANGE` | see the code |  |  |  | `leonida/main.rs` +2 | The addresses translated shaders reach, held for the title (`LEONIDA_TITLE_RANGE`). |
 | `LEONIDA_TRANSLATE_ONLY` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_TRANSLATE_ONLY=&lt;hash prefix&gt;,...` translates those containers alone. |
 | `LEONIDA_UPSCALE` | see the code |  | yes |  | `leonida/run.rs` +6 | `LEONIDA_UPSCALE=stretch\|dlss`: the upscale dispatch is ours (`leonida_hle::modules::ffx`: DLSS, or a plain stretch) instead of the title's own FidelityFX passes, which are slow translated on 32-lane hosts; the rest of t... |
 | `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
@@ -197,7 +199,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_COMMIT_FLOOR_MB` | see the code |  |  | yes | `leonida-gpu/resource.rs` | `LEONIDA_COMMIT_FLOOR=1` (off by default; `LEONIDA_AB` can name it), and less left than `LEONIDA_COMMIT_FLOOR_MB` megabytes (4096 where it is unset: where `crate::residency` begins to speak of pressure by commit). |
 | `LEONIDA_COMPARE_ON_SENDER` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` | Whether the compare of a submission sent ahead is recorded by the sender thread (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender thread, [`Host::send_late`], which sends... |
 | `LEONIDA_COMPOSE_NAN` | see the code |  |  |  | `leonida-gpu/compose.rs` | A clamp to [0,1] that is safe for NaN and infinity (CLEAN, set when the pass is made from LEONIDA_COMPOSE_NAN): saturate() makes a NaN 0, which showed as black specks and a black sun where the upscaler or frame generatio... |
-| `LEONIDA_CONSTANTS_ONCE` | on, `0` turns it off | yes |  |  | `leonida-gpu/host.rs` +1 | ... whose slots any other table showing the same bytes joins (`LEONIDA_CONSTANTS_ONCE`).... |
+| `LEONIDA_CONSTANTS_ONCE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` +1 | ... whose slots any other table showing the same bytes joins (`LEONIDA_CONSTANTS_ONCE`).... |
 | `LEONIDA_CONSTANT_MARKS` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | `LEONIDA_CONSTANT_MARKS=1` turns it on. |
 | `LEONIDA_CONSTANT_SLOT_INLINE` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` |  |
 | `LEONIDA_CONTENT_TABLES` | off unless set and not `0` | yes |  | yes | `leonida-gpu/draw.rs` | Off unless `LEONIDA_CONTENT_TABLES=1`; by turns under A/B. |
@@ -371,7 +373,6 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_LIST_POOL` | see the code |  |  |  | `leonida-gpu/list.rs` | Whether host lists that have run are used again (on by default; `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before). |
 | `LEONIDA_LIST_SLOTS` | see the code |  |  |  | `leonida-gpu/draw.rs` | For the frame listing, after a draw whose shader `LEONIDA_LIST_SLOTS` names: the heap slots it will pick textures from by index, and what the title and the host hold there (one `~slot` line each), with the words they wer... |
 | `LEONIDA_LIST_VIEWS` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | Whether a list makes a view its tables hold once (`LEONIDA_LIST_VIEWS=0`: for every table). |
-| `LEONIDA_LOW_EARLY_MB` | see the code |  |  |  | `leonida-gpu/upload.rs` | Pieces of write-watched address space ([`EARLY_PIECE`] each) reserved at startup (`LEONIDA_LOW_EARLY_MB`, 3,200 with `LEONIDA_BVH_BUILDER=1`, else 0) in [2^37, 2^40) (or [4 GiB, 2^37) if the upper window stops early) for... |
 | `LEONIDA_MAPPED_BY_PAGE` | see the code |  |  |  | `leonida-gpu/texture.rs` | ... pass over the heap's views at 90-160 ms a frame (run 81). `LEONIDA_MAPPED_BY_PAGE=1`: by page.... |
 | `LEONIDA_MAPPED_BY_VIEWS` | see the code |  |  |  | `leonida-gpu/texture.rs` | `LEONIDA_MAPPED_BY_VIEWS=0`: the host is asked, as before. |
 | `LEONIDA_MAP_THREADS` | see the code | yes | yes |  | `leonida-gpu/host/menu.rs` +3 | With `LEONIDA_MAP_THREADS=1` (the NVIDIA launcher's) the GPU's page mappings came here range by range, a page after the other at 0.2-4 ms each in the world: single holds of 23-69 ms from this function, and 110 ms a frame... |

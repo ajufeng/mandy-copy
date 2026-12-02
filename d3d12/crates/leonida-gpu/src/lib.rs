@@ -132,6 +132,8 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+pub mod title_range;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
@@ -142,8 +144,10 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
-/// Reserves the low address space for memory shaders read by address; call it
-/// first thing in `main`, before other allocations can fill [4 GiB, 2^37).
+/// Reserves early write-watched arena space in [2^37, 2^40) and, when
+/// [`title_range::keep`] is not holding [4 GiB, 2^37 - 64 KiB), the low-window
+/// upload pool fallback; call after [`title_range::keep`] and before libraries
+/// load.
 #[cfg(windows)]
 pub use upload::reserve_space as reserve_upload_space;
 

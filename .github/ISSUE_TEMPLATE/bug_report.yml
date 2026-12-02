@@ -57,7 +57,7 @@ body:
     id: output
     attributes:
       label: Output
-      description: The last lines the console printed, from the stage that failed down to the error.
+      description: The last lines the console printed, from the stage that failed down to the error. For the D3D12 runtime add -Log to play-nvidia.ps1 or play-d3d12.ps1 - the file is %LOCALAPPDATA%\Leonida\logs\play-*.log, and without -Log nothing is written there; its last 30 lines name the card (host wave lanes), the shader cache (shader preparation) and the error.
       render: text
     validations:
       required: true

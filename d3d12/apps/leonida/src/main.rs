@@ -190,9 +190,6 @@ fn main() -> Result<()> {
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
     let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
-    // Before anything else can take the low address space shaders read by address.
-    #[cfg(windows)]
-    leonida_hle::reserve_upload_space();
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if leonida_hle::modules::audio::capture::child() {
@@ -248,6 +245,14 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The addresses translated shaders reach, held for the title's memory before a
+            // library in the process takes them (`LEONIDA_TITLE_RANGE`).
+            #[cfg(windows)]
+            leonida_gpu::title_range::keep();
+            // Early write-watched arena space in [2^37, 2^40) (`LEONIDA_LOW_EARLY_MB`) and
+            // low-window upload pool fallback when `title_range` is not holding the range.
+            #[cfg(windows)]
+            leonida_hle::reserve_upload_space();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
