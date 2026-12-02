@@ -181,6 +181,9 @@ OF = {
     0xA0: ("pushseg", "fs"), 0xA1: ("popseg", "fs"), 0xA8: ("pushseg", "gs"), 0xA9: ("popseg", "gs"),
     0xA2: ("cpuid", "sys"),
     0xA3: ("bt", "Ev Gv"), 0xAB: ("bts", "Ev Gv"), 0xB3: ("btr", "Ev Gv"), 0xBB: ("btc", "Ev Gv"),
+    # double-precision shifts: decoded for their length, no emitter yet (reported unhandled)
+    0xA4: ("shld", "Ev Gv Ib"), 0xA5: ("shld", "Ev Gv c"),
+    0xAC: ("shrd", "Ev Gv Ib"), 0xAD: ("shrd", "Ev Gv c"),
     0xAF: ("imul", "Gv Ev"), 0xBC: ("bsf", "Gv Ev"), 0xBD: ("bsr", "Gv Ev"),
     0xB0: ("cmpxchg", "Eb Gb"), 0xB1: ("cmpxchg", "Ev Gv"),
     0xB8: ("popcnt_jmpe", "Gv Ev"), 0xB9: ("ud1", "Ev"), 0xBA: ("grp8", "Ev Ib"),

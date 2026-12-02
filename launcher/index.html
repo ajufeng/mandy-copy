@@ -421,7 +421,7 @@ for (const img of document.querySelectorAll("img[data-logo]")) {
 // each: `console` (series_s, series_x) and `upscale` (dlss, off = -NoDlss, and dlss_mode, -Dlss <mode>).
 const DEFAULTS = { game_dir: "", data_dir: "", mods_dir: "", background: "", series_s: false, series_x: false, dlss: true, dlss_mode: "", resolution: "",
   frame_gen: 0, smooth_motion: false, aspect: "", present_scale: "", ray_tracing: false, quality: false, adapter: "", precompile: true,
-  capture: false, log: false };
+  precompile_all: true, capture: false, log: false };
 const GROUPS = [
   { title: "Folders", fields: [
     { key: "game_dir", kind: "path", label: "Game folder", check: "game",
@@ -452,7 +452,9 @@ const GROUPS = [
       help: "On a PC with more than one: part of its name (5060) or its index (#1)." } ] },
   { title: "Start", fields: [
     { key: "precompile", kind: "switch", label: "Prepare shaders first", windows: true,
-      help: "Every shader is translated and the pipelines of earlier runs are made before the game starts: minutes the first time, seconds after. Off starts at once, and the world can come up half drawn." },
+      help: "Translate every shader and warm pipelines before starting." },
+    { key: "precompile_all", kind: "switch", label: "Warm every recorded pipeline", windows: true, when: s => s.precompile,
+      help: "Off warms only pipelines used to draw in earlier runs. The first full warm-up can take an hour or more." },
     { key: "capture", kind: "switch", label: "Capture key", windows: true, help: "F9 in the game saves that frame to %LOCALAPPDATA%\\Leonida\\captures." },
     { key: "log", kind: "switch", label: "Write a log file", windows: true, help: "The runtime's log goes to %LOCALAPPDATA%\\Leonida\\logs." } ] },
   { title: "Launcher", fields: [
@@ -481,6 +483,7 @@ function switchArgs(s) {
   if (s.ray_tracing) a.push("-RayTracing");
   if (s.smooth_motion) a.push("-SmoothMotion");
   if (!s.precompile) a.push("-NoPrecompile");
+  else if (!s.precompile_all) a.push("-PrecompileUsed");
   if (s.series_x && !s.series_s) a.push("-SeriesX");
   if (s.quality) a.push("-Quality");
   if (s.resolution && !(s.dlss && s.dlss_mode)) a.push("-Resolution", s.resolution);
@@ -505,7 +508,8 @@ function facts(s) {
     : lighter ? "720p to 1080p" : "1440 lines, game's upscaler";
   const frames = (s.frame_gen ? "Frame generation " + s.frame_gen + "x" : "No generated frames") + (s.smooth_motion ? ", Smooth Motion" : "");
   const shape = s.aspect ? (s.aspect === "auto" ? "The screen's shape" : s.aspect) + (s.present_scale === "stretch" ? ", stretched" : ", black bars") : "16:9";
-  const start = s.precompile ? "Shaders prepared first" : "Starts at once";
+  const start = S?.platform === "linux" || !s.precompile ? "Starts without precompiling"
+    : s.precompile_all ? "Shaders and all recorded pipelines prepared first" : "Shaders and used pipelines prepared first";
   return [["Profile", lighter ? "Series S" : "Series X"], ["Picture", picture + (s.ray_tracing ? ", ray tracing" : "")], ["Frames", frames],
           ["Window", shape], ["Start", start + (s.capture ? ", F9 captures" : "") + (s.log ? ", log file" : "")]];
 }
@@ -643,6 +647,7 @@ let saveTimer = 0;
 function change(patch) {
   Object.assign(S.settings, patch);
   if (S.settings.series_s) S.settings.series_x = false;
+  if (!S.settings.precompile) S.settings.precompile_all = false;
   render();
   if (S.sample) return;
   clearTimeout(saveTimer);

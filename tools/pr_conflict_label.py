@@ -8,8 +8,13 @@ per-pull-request trigger: one run per push to every pull request flooded the rep
 the ones that cannot be merged as they stand and tells their authors to rebase.
 
 GitHub computes `mergeable` in the background and answers `null` until it has, so a pull request whose answer is
-still unknown is asked again a few times and otherwise left as it is for the next run. Only the GitHub REST API is
-read and written: no pull request code is checked out or run. The token comes from `GITHUB_TOKEN` (or `GH_TOKEN`); `--dry-run` prints the changes and writes nothing.
+still unknown is asked again a few times and otherwise left as it is for the next run. A run over every open pull
+request reads them 100 per request through the GraphQL API: the workflow's token gets 1,000 requests an hour for the
+whole repository, and one request per open pull request on every attempt of every run spent them with several hundred
+open, so runs failed with HTTP 403 and the other workflows had none left. A listing is cheap, so its attempts are
+LIST_WAIT seconds apart: three waits give GitHub about the minutes a pass of one request per pull request used to,
+to compute the merges a push to `main` reset. `--pr` still asks for each one by number.
+Only the GitHub API is read and written: no pull request code is checked out or run. The token comes from `GITHUB_TOKEN` (or `GH_TOKEN`); `--dry-run` prints the changes and writes nothing.
 Standard library only; no game files.
 """
 import argparse
@@ -25,6 +30,17 @@ LABEL = "needs rebase"
 LABEL_COLOR = "d93f0b"
 LABEL_DESCRIPTION = "Conflicts with the base branch: rebase it on main"
 API = "https://api.github.com"
+# Every open pull request, 100 per request: its number, GitHub's merge answer and its labels.
+PULLS_QUERY = """query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number mergeable labels(first: 100) { nodes { name } } }
+    }
+  }
+}"""
+MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}    # "UNKNOWN": not computed yet
+LIST_WAIT = 60.0    # seconds between the attempts of a run over every open pull request
 
 
 class ApiError(Exception):
@@ -34,7 +50,8 @@ class ApiError(Exception):
 
 
 def github_api(token):
-    """A function (method, path, body=None) -> parsed JSON (or None) that calls the GitHub REST API with `token`."""
+    """A function (method, path, body=None) -> parsed JSON (or None) that calls the GitHub API with `token`: REST,
+    and GraphQL at `/graphql`."""
     def call(method, path, body=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
         req = urllib.request.Request(API + path, data=data, method=method, headers={
@@ -61,14 +78,23 @@ def decide(mergeable, labeled):
     return None
 
 
-def open_pull_numbers(api, repo):
-    numbers, page = [], 1
+def open_pulls(api, repo):
+    """{number: (mergeable, labeled)} for every open pull request, read 100 per request. `mergeable` is True, False
+    or None (not computed yet)."""
+    owner, _, name = repo.partition("/")
+    pulls, after = {}, None
     while True:
-        batch = api("GET", f"/repos/{repo}/pulls?state=open&per_page=100&page={page}")
-        numbers += [p["number"] for p in batch]
-        if len(batch) < 100:
-            return numbers
-        page += 1
+        answer = api("POST", "/graphql", {"query": PULLS_QUERY,
+                                          "variables": {"owner": owner, "name": name, "after": after}})
+        if answer.get("errors") or not (answer.get("data") or {}).get("repository"):
+            raise ApiError(200, json.dumps(answer.get("errors"))[:300])     # GraphQL reports its errors in the body
+        page = answer["data"]["repository"]["pullRequests"]
+        for node in page["nodes"]:
+            labeled = any(label.get("name") == LABEL for label in node["labels"]["nodes"])
+            pulls[node["number"]] = (MERGEABLE.get(node["mergeable"]), labeled)
+        if not page["pageInfo"]["hasNextPage"]:
+            return pulls
+        after = page["pageInfo"]["endCursor"]
 
 
 def ensure_label(api, repo):
@@ -91,8 +117,14 @@ def apply(api, repo, number, action):
                 raise
 
 
-def run(api, repo, numbers, dry_run=False, attempts=4, wait=10.0, sleep=time.sleep, out=print):
-    """Label or unlabel each pull request of `numbers`. Returns {'add': [...], 'remove': [...], 'unknown': [...]}."""
+def run(api, repo, numbers, dry_run=False, attempts=4, wait=None, sleep=time.sleep, out=print, pulls=None):
+    """Label or unlabel each pull request of `numbers`. Returns {'add': [...], 'remove': [...], 'unknown': [...]}.
+
+    `pulls` is what open_pulls() answered when `numbers` are all the open pull requests: each attempt then reads
+    them again in pages instead of one request per pull request, LIST_WAIT seconds after the last one (10 seconds
+    between attempts that ask by number, unless `wait` says otherwise)."""
+    if wait is None:
+        wait = 10.0 if pulls is None else LIST_WAIT
     done = {"add": [], "remove": [], "unknown": []}
     pending = list(numbers)
     label_ready = dry_run
@@ -100,15 +132,23 @@ def run(api, repo, numbers, dry_run=False, attempts=4, wait=10.0, sleep=time.sle
         if attempt:
             sleep(wait)     # asking for a pull request starts GitHub's merge computation; give it time
         unknown = []
+        if pulls is not None and attempt:
+            pulls = open_pulls(api, repo)
         for number in pending:
-            pr = api("GET", f"/repos/{repo}/pulls/{number}")
-            if pr.get("state") != "open":
-                continue
-            labeled = any(label.get("name") == LABEL for label in pr.get("labels", []))
-            if pr.get("mergeable") is None:
+            if pulls is None:
+                pr = api("GET", f"/repos/{repo}/pulls/{number}")
+                if pr.get("state") != "open":
+                    continue
+                mergeable = pr.get("mergeable")
+                labeled = any(label.get("name") == LABEL for label in pr.get("labels", []))
+            elif number in pulls:
+                mergeable, labeled = pulls[number]
+            else:
+                continue    # closed or merged since it was listed
+            if mergeable is None:
                 unknown.append(number)
                 continue
-            action = decide(pr["mergeable"], labeled)
+            action = decide(mergeable, labeled)
             if action is None:
                 continue
             out(f"#{number}: {action} '{LABEL}'" + (" (dry run)" if dry_run else ""))
@@ -137,8 +177,9 @@ def main(argv=None):
     if not args.repo or not token:
         ap.error("needs --repo (or GITHUB_REPOSITORY) and GITHUB_TOKEN (or GH_TOKEN)")
     api = github_api(token)
-    numbers = args.pr or open_pull_numbers(api, args.repo)
-    done = run(api, args.repo, numbers, dry_run=args.dry_run)
+    pulls = None if args.pr else open_pulls(api, args.repo)
+    numbers = args.pr or sorted(pulls)
+    done = run(api, args.repo, numbers, dry_run=args.dry_run, pulls=pulls)
     print(f"{len(numbers)} checked: {len(done['add'])} labeled, {len(done['remove'])} unlabeled, "
           f"{len(done['unknown'])} not computed yet")
     return 0

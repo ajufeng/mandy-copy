@@ -72,6 +72,27 @@ fn check_script_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `root` joined with a plain relative `name`, checked not to leave it: a
+/// link or junction inside the folder must not lead out of it.
+pub fn inside(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let rel = safe_relative(name)?;
+    let path = root.join(rel);
+    // A link or junction inside the folder must not lead out of it.
+    let canon_root = std::fs::canonicalize(root).map_err(|e| format!("the mod's folder: {e}"))?;
+    // The deepest entry that is there, a link counted even when its target is missing:
+    // canonicalising a link to nothing fails, and that is a refusal.
+    let mut probe = path.as_path();
+    while std::fs::symlink_metadata(probe).is_err() {
+        probe = probe.parent().ok_or("no such folder")?;
+    }
+    let canon = std::fs::canonicalize(probe)
+        .map_err(|e| format!("`{name}` cannot be resolved inside the mod's folder ({e})"))?;
+    if !canon.starts_with(&canon_root) {
+        return Err(format!("`{name}` leads out of the mod's folder"));
+    }
+    Ok(path)
+}
+
 /// Whether `path` is a plain relative path of ordinary names (no `..`, no
 /// root, no drive, no stream or reserved device syntax): what a mod may name
 /// inside its folder.
