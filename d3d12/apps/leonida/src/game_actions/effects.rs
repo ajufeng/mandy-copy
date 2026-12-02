@@ -345,16 +345,22 @@ unsafe fn boost(game: &Game, on: bool) -> Result<(), String> {
     unsafe { game.on_vehicle(SET_VEHICLE_CHEAT_POWER_INCREASE, &[float(if on { BOOST_POWER } else { 1.0 })]) }
 }
 
-unsafe fn no_reload(game: &Game, on: bool) -> Result<(), String> {
+/// No reload and Infinite ammo both hold the clip: it stays infinite while either is on, so turning one off
+/// does not take it from the other.
+fn infinite_clip() -> u64 {
+    u64::from(value("weapons.no_reload") == Some(true) || value("weapons.infinite_ammo") == Some(true))
+}
+
+unsafe fn no_reload(game: &Game, _on: bool) -> Result<(), String> {
     // SAFETY: SET_PED_INFINITE_AMMO_CLIP takes the ped and a BOOL.
-    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[u64::from(on)]) }
+    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[infinite_clip()]) }
 }
 
 unsafe fn infinite_ammo(game: &Game, on: bool) -> Result<(), String> {
     // The refill alone did nothing in the title (2026-12-02): its ammunition is kept elsewhere. A clip that never
     // empties never draws on the reserve, so the ammunition does not go down; the refill is still asked, when there.
     // SAFETY: SET_PED_INFINITE_AMMO_CLIP takes the ped and a BOOL.
-    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[u64::from(on)]) }?;
+    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[infinite_clip()]) }?;
     if on && game.natives.find(REFILL_AMMO_IN_CURRENT_PED_WEAPON).is_some() {
         // SAFETY: _REFILL_AMMO_IN_CURRENT_PED_WEAPON takes the ped.
         let _ = unsafe { game.on_player(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]) };
@@ -519,7 +525,7 @@ const PARTS_BLOCK_LEN: usize = 0x800;
 /// (hash, quantity, id). The garage added two items to it (hood, spoiler) and took them off when undone.
 fn find_parts(block: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
     let word = |o: usize| block.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    (0..block.len().saturating_sub(0x1C)).step_by(4).find_map(|o| {
+    (0..=block.len().saturating_sub(0x1C)).step_by(4).find_map(|o| {
         let (cap, count, first, zero) = (word(o)?, word(o + 4)?, word(o + 8)?, word(o + 12)?);
         let fits = (1..=0x100).contains(&cap) && (1..=cap).contains(&count) && zero == 0 && first != 0;
         if !fits || word(o + 0x18)? != first || o + 0x10 + count as usize * 12 > block.len() {
@@ -607,6 +613,16 @@ mod tests {
     }
 
     #[test]
+    fn turning_off_one_clip_toggle_keeps_the_other() {
+        set("weapons.no_reload", true);
+        set("weapons.infinite_ammo", true);
+        set("weapons.no_reload", false);
+        assert_eq!(infinite_clip(), 1);
+        set("weapons.infinite_ammo", false);
+        assert_eq!(infinite_clip(), 0);
+    }
+
+    #[test]
     fn set_marks_a_change_and_keeps_up_by_its_rule() {
         let (i, t) = toggle("player.fast_run").unwrap();
         assert!(set("player.fast_run", true).is_some());
@@ -633,6 +649,9 @@ mod tests {
         assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
         assert_eq!(items[6], (0xc656_0bef, 0, 0));
         assert!(find_parts(&[0u8; 64]).is_none());
+        // A one-item list that ends exactly at the end of the block is found too.
+        let one: Vec<u8> = [4u32, 1, 0x13a, 0, 0x803a_b1b9, 2, 0x13a].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(find_parts(&one), Some(vec![(0x803a_b1b9, 2, 0x13a)]));
     }
 
     #[test]
