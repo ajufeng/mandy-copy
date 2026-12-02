@@ -58,7 +58,7 @@ DEFAULTS: dict = {
     "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
-    "precompile_all": False, # -PrecompileAll
+    "precompile_all": True, # off = -PrecompileUsed
     "series_x": False,       # -SeriesX
     "quality": False,        # -Quality
     "resolution": "",        # -Resolution <height>, empty = the default path
@@ -116,6 +116,8 @@ def normalise(data: object) -> dict:
         settings["aspect_ratio"] = LEGACY_ASPECT_RATIOS.get(legacy, "")
     if settings["series_s"]:
         settings["series_x"] = False
+    if not settings["precompile"]:
+        settings["precompile_all"] = False
     return settings
 
 
@@ -244,8 +246,8 @@ def switch_args(settings: dict, picture: dict | None = None) -> list[str]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
         args.append("-NoPrecompile")
-    elif settings["precompile_all"]:
-        args.append("-PrecompileAll")
+    elif not settings["precompile_all"]:
+        args.append("-PrecompileUsed")
     if settings["series_x"] and not settings["series_s"]:
         args.append("-SeriesX")
     if settings["quality"]:
@@ -997,6 +999,7 @@ def run_gui() -> int:
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
+            # Selecting a full warm-up enables shader preparation. Disabling preparation clears both boxes.
             def precompile_all_ticked(*_):
                 if self.vars["precompile_all"].get():
                     self.vars["precompile"].set(True)

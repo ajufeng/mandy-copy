@@ -69,17 +69,17 @@ measurements and what is still wrong in the picture are in the [top-level README
 
 ## Shaders and pipelines are made before the title starts
 
-`scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) precompiles before it starts the title, as
-Hookshot's release builds do; `-NoPrecompile` skips it. `-PrecompileAll` makes every pipeline the title has created in
-earlier runs, not only those drawn with; those never drawn with go into the driver's cache only, not the pipeline
-library.
+`scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) defaults to full precompilation before starting
+the title. `-PrecompileUsed` limits the warm-up to pipelines earlier runs drew with. `-NoPrecompile` skips both
+stages. The first full warm-up can take an hour or more. Parallel compiler processes can use several GB of system
+RAM. On NVIDIA, set Shader Cache Size to Unlimited.
 
 1. `leonida shaders <the title's shaders.rpf>` translates every shader into the cache with the settings of this
    start. That takes minutes the first time and after a change of the translator or of a setting a translation
    depends on (`crates/leonida-gpu/src/shader_cache.rs` lists them); later starts find every shader there.
-2. `leonida warm --used` makes the host pipelines earlier runs drew with, in processes of their own, so that the
-   driver's cache on disk has them (`crates/leonida-gpu/src/pipeline/known.rs`). Runs write the title's pipelines
-   down for it (`LEONIDA_PIPELINE_BOOK=1`, set by the launcher), so the first session in a place still makes that
+2. `leonida warm` makes every host pipeline recorded in earlier runs in separate processes. Pipelines that have yet
+   to be drawn go into the driver's disk cache only (`crates/leonida-gpu/src/pipeline/known.rs`). The launcher sets
+   `LEONIDA_PIPELINE_BOOK=1` to record the title's pipelines, so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
 
 ---

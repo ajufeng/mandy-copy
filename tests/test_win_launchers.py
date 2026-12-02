@@ -40,6 +40,63 @@ public class FakePython {
 
 
 class WinLaunchersTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_d3d12_precompile_modes(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -OutputAssembly $env:TEST_RUNTIME -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+public class FakeRuntime {
+    public static void Main(string[] args) {
+        if (args[0] == "aspect-output") return;
+        string prefix = args[0] == "shaders" ? "shaders in the cache" : "pipelines known";
+        Console.WriteLine(prefix + ": " + string.Join(" ", args));
+    }
+}
+'@
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+}
+function Start-Process { 'title launch' }
+$options = @{ Game = $env:TEST_GAME; Data = $env:TEST_DATA; NoDlss = $true }
+$launcher = $env:TEST_LAUNCHER
+& $launcher @options
+& $launcher @options -PrecompileUsed
+& $launcher @options -NoPrecompile -PrecompileUsed
+& $launcher @options -PrecompileAll
+& $launcher @options -PrecompileAll:$false
+& $launcher @options -DryRun -PrecompileUsed | Where-Object { $_ -like 'LEONIDA_MENU_ARGS=*' }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher = root / "scripts" / "play-d3d12.ps1"
+            nvidia = root / "d3d12" / "scripts" / NVIDIA_LAUNCHER.name
+            runtime = root / "d3d12" / "target" / "diag" / "leonida.exe"
+            game = root / "synthetic title"
+            for folder in (launcher.parent, nvidia.parent, runtime.parent, game):
+                folder.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
+            shutil.copyfile(NVIDIA_LAUNCHER, nvidia)
+            (game / "game_scarlett_master.exe").touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_RUNTIME=str(runtime), TEST_GAME=str(game), TEST_DATA=str(root / "data"),
+                       TEST_LAUNCHER=str(launcher), LOCALAPPDATA=str(root))
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = [line.strip() for line in result.stdout.splitlines()
+                 if line.strip().startswith(("shaders in the cache:", "pipelines known:", "title launch"))]
+        shaders = f"shaders in the cache: shaders {game}"
+        self.assertEqual(calls, [shaders, "pipelines known: warm", "title launch",
+                                 shaders, "pipelines known: warm --used", "title launch",
+                                 "title launch", shaders, "pipelines known: warm", "title launch",
+                                 shaders, "pipelines known: warm --used", "title launch"])
+        restart, = [line for line in result.stdout.splitlines() if line.startswith("LEONIDA_MENU_ARGS=")]
+        self.assertIn(" -PrecompileUsed ", restart)
+
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_rejected_ultrawide_height_preserves_saved_f1_settings(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -189,12 +246,12 @@ $options = @{
     DryRun = $true
     NoDlss = $true
     NoFrameGen = $true
-    NoPrecompile = $true
     WindowsBarMB = 0
     SeriesX = $true
     Resolution = '1080'
     AspectRatio = '21:9'
     HudPosition = 'OFF'
+    PrecompileUsed = $true
 }
 & $env:TEST_NVIDIA_LAUNCHER @options
 & $env:TEST_NVIDIA_LAUNCHER @options -MenuRestart
@@ -214,6 +271,12 @@ $options = @{
             }.items():
                 self.assertEqual([line.split("=", 1)[1] for line in lines if line.startswith(key + "=")], values)
             self.assertFalse(any(line.startswith("LEONIDA_OUTPUT=") for line in lines))
+            restart_args = [line for line in lines if line.startswith("LEONIDA_MENU_ARGS=")]
+            self.assertEqual(len(restart_args), 2)
+            for args in restart_args:
+                self.assertRegex(args, r"(?:^| )-PrecompileUsed(?: |$)")
+                self.assertIn("-AspectRatio '21:9'", args)
+                self.assertIn("-HudPosition 'OFF'", args)
 
     @unittest.skipUnless(WINDOWS_POWERSHELL, "requires Windows PowerShell")
     def test_existing_runtime_without_aspect_command_can_launch_at_default_output(self) -> None:

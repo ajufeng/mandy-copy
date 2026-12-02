@@ -7,13 +7,13 @@ const vm = require("node:vm");
 const page = readFileSync(join(__dirname, "..", "launcher", "index.html"), "utf8");
 const options = page.slice(page.indexOf("function wideRatio("), page.indexOf("function localCommand("));
 
-function launcherPicture(width, height, scale, monitor = null) {
+function launcherPicture(width, height, scale, monitor = null, precompileAll = true) {
     const result = vm.runInNewContext(
         options + "\n({ wide: ultrawideSelected(settings), args: switchArgs(settings) })",
         {
             S: { platform: "windows", picture: { monitor_ultrawide: monitor } },
             settings: { series_x: true, aspect_ratio: "auto", hud_position: "center",
-                dlss: true, precompile: true, adapter: "" },
+                dlss: true, precompile: true, precompile_all: precompileAll, adapter: "" },
             window: { screen: { width, height }, devicePixelRatio: scale },
         },
     );
@@ -47,4 +47,10 @@ test("Match monitor leaves the HUD switch off for standard or inexact screens", 
 
 test("The server monitor hint takes precedence over CSS dimensions", () => {
     assert.equal(launcherPicture(2926, 823, 1.75, false).wide, false);
+});
+
+test("Used-only precompile and an ultrawide HUD choice are passed together", () => {
+    assert.deepEqual(launcherPicture(5120, 1440, 1, null, false), {
+        wide: true, args: ["-PrecompileUsed", "-SeriesX", "-AspectRatio", "auto", "-HudPosition", "center"],
+    });
 });
