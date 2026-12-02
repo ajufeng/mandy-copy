@@ -38,7 +38,12 @@ Standard library only (`tools/leonida_launcher.py`).
   first), duplicate a container under a new name, delete (the folder is moved to `save-backups\deleted`, not erased),
   export and import a single blob, and a read-only hex and strings viewer. All of them are refused while the game
   is running.
-- **Tools**: fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
+- **Updates**: at start (unless **Check for updates at start** is off in Settings) the launcher runs `git fetch` in
+  its own folder and, when the clone is behind the branch it follows, says how many new commits there are on the
+  Play page with an **Update** button. Update runs `git pull --ff-only` (it stops, changing nothing, if local
+  changes or another branch are in the way), then rebuilds the runtime when `d3d12/` changed. A copy downloaded as
+  a zip has no `.git`: the launcher says so, and updating means a `git clone` of the repository instead.
+- **Tools**: update Leonida (as above), fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
   GitHub), rebuild the runtime (`d3d12\scripts\build-nvidia.ps1`), open the logs folder
   (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The two scripts are Windows only.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
