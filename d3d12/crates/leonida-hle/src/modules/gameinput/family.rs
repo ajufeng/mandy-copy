@@ -63,6 +63,7 @@ impl Family {
 static ACTIVE: AtomicU8 = AtomicU8::new(Family::Xbox as u8);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 static FORCED: AtomicU8 = AtomicU8::new(0);
+static CONNECTED_PAD: AtomicU8 = AtomicU8::new(0);
 
 /// The family of the device used last (or the one `LEONIDA_PROMPTS` forces). Lock-free, readable from any thread
 /// every frame.
@@ -78,6 +79,34 @@ pub fn generation() -> u32 {
 /// Whether `LEONIDA_PROMPTS` forces the answer.
 pub fn forced() -> bool {
     FORCED.load(Ordering::Relaxed) != 0
+}
+
+/// Which pad family is currently connected, if any (Sony takes precedence over XInput).
+pub fn connected_pad() -> Option<Family> {
+    match CONNECTED_PAD.load(Ordering::Relaxed) {
+        1 => Some(Family::Xbox),
+        2 => Some(Family::PlayStation),
+        _ => None,
+    }
+}
+
+pub(super) fn connected_pad_from(sony_pad: bool, other_pad: bool) -> Option<Family> {
+    if sony_pad {
+        Some(Family::PlayStation)
+    } else if other_pad {
+        Some(Family::Xbox)
+    } else {
+        None
+    }
+}
+
+pub(super) fn set_connected_pad(pad: Option<Family>) {
+    let encoded = match pad {
+        Some(Family::Xbox) => 1,
+        Some(Family::PlayStation) => 2,
+        _ => 0,
+    };
+    CONNECTED_PAD.store(encoded, Ordering::Relaxed);
 }
 
 /// The family before any deliberate input, from what is connected when the runtime first looks, and why (for
@@ -469,5 +498,13 @@ mod tests {
         assert!(!forced());
         s.publish("again");
         assert_eq!(generation(), before + 1, "no change, no new generation");
+    }
+
+    #[test]
+    fn connected_pad_classification_prefers_sony_over_xinput() {
+        assert_eq!(connected_pad_from(false, false), None);
+        assert_eq!(connected_pad_from(false, true), Some(Family::Xbox));
+        assert_eq!(connected_pad_from(true, false), Some(Family::PlayStation));
+        assert_eq!(connected_pad_from(true, true), Some(Family::PlayStation));
     }
 }

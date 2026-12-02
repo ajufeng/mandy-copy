@@ -319,7 +319,10 @@ tells it the family in use. `LEONIDA_PROMPTS_LIVE=0` turns it off (one family's 
 
 - **What is served.** Unless `LEONIDA_PROMPTS` forces a family, a PlayStation pad or the keyboard and mouse at the
   read gets the live movie (`ps_live_prompt_glyphs.gfx` where the runtime looks, or `LEONIDA_PS_LIVE_GLYPHS`); with
-  the keyboard, `LEONIDA_PROMPTS_PAD=xbox` keeps the keyboard movie. An Xbox pad keeps the title's movie. Without a
+  the keyboard, `LEONIDA_PROMPTS_PAD=xbox` -- or an Xbox pad already connected at the read with `LEONIDA_PROMPTS_PAD`
+  unset/`auto` (and no Sony pad present or mirrored) -- keeps the keyboard movie instead (`LEONIDA_PROMPTS_PAD=playstation`
+  still forces the live movie). An Xbox pad in use keeps the title's movie. Because the title reads its glyph movie once
+  near startup, a pad connected only after that read keeps whichever movie was served then. Without a
   usable live movie, the family's own is served as before. The log line `the title reads its glyph movie` says
   `glyphs="PlayStation and keyboard (live)"`.
 - **Finding the slots.** A thread (`leonida-prompts-live`, below normal priority) looks 2, 4, 7, 10, 15, 20, 30, 45, 60,

@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-678 names; 638 have a sentence of a comment below, the others no comment or only a bare list.
+679 names; 639 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -662,7 +662,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_PROCESS_PRIORITY` | see the code |  |  |  | `leonida-hle/runtime.rs` | `LEONIDA_PROCESS_PRIORITY=normal`: as it was started. |
 | `LEONIDA_PROMPTS` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +2 | ...at once cannot make the answer flicker faster than that; - `LEONIDA_PROMPTS` forces a family (`xbox`, `playstation` or `ps5`/`ps4`/`ps3`, `keyboard`); `auto` follows the devices.... |
 | `LEONIDA_PROMPTS_LIVE` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | Following a switch during play ([`live`], `LEONIDA_PROMPTS_LIVE`, on unless `0`): unless `LEONIDA_PROMPTS` forces a family, a PlayStation pad or the keyboard and mouse at the read is served `ps_live_prompt_glyphs.gfx` (o... |
-| `LEONIDA_PROMPTS_PAD` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` keeps the keyboard movie instead (the pad half of the live movie is PlayStation). |
+| `LEONIDA_PROMPTS_PAD` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` -- or an Xbox pad already connected when `LEONIDA_PROMPTS_PAD` is unset -- keeps the keyboard movie instead (the pad half of the live movie is PlayStation). |
 | `LEONIDA_PROMPTS_SWITCH_MS` | see the code |  |  |  | `leonida-hle/modules/gameinput/family.rs` | Only the change after it waits, `LEONIDA_PROMPTS_SWITCH_MS` (300 ms) from that switch: input from another family inside that time is ignored, not queued, so two devices used at once cannot make the answer flicker faster... |
 | `LEONIDA_PS_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | ...he archive) \| \| \| PlayStation \| `ps_prompt_glyphs.gfx`, or `LEONIDA_PS_GLYPHS` \| `tools/ps_prompt_glyphs.py` \| \| keyboard and mouse \| `pc_prompt_glyphs.gfx`, or `LEONIDA_PC_GLYPHS` \| `tools/pc_prompt_glyphs.py` \| \| PlayS... |
 | `LEONIDA_PS_LIVE_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | ...oard, following a switch \| `ps_live_prompt_glyphs.gfx`, or `LEONIDA_PS_LIVE_GLYPHS` \| `tools/live_prompt_glyphs.py` \| How the swap finds the stream without the archive's table of contents (encrypted, and not used by this... |
@@ -678,6 +678,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_CLZERO_ASK` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_CLZERO_ASK=1` asks every time, as before. |
+| `LEONIDA_FSR_MAX_SCALED` | see the code |  |  |  | `leonida-loader/hooks.rs` | Environment variable that also points the FidelityFX upscaler's maximum-size vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default). |
 | `LEONIDA_NO_WATCHDOG` | see the code |  |  |  | `leonida-loader/hooks.rs` +2 | LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches. |
 | `LEONIDA_OUTPUT_1440` | see the code |  |  |  | `leonida-loader/hooks.rs` |  |
 | `LEONIDA_PATCH_CLZERO` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_CLZERO=0` emulates each time, as before. |

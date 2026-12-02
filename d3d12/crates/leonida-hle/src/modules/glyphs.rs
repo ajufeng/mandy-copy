@@ -28,9 +28,10 @@
 //! Following a switch during play ([`live`], `LEONIDA_PROMPTS_LIVE`, on unless `0`): unless `LEONIDA_PROMPTS` forces
 //! a family, a PlayStation pad or the keyboard and mouse at the read is served `ps_live_prompt_glyphs.gfx` (or
 //! `LEONIDA_PS_LIVE_GLYPHS`, by `tools/live_prompt_glyphs.py`), which holds the PlayStation and the keyboard set and
-//! shows the one [`live`] writes into it. With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` keeps the
-//! keyboard movie instead (the pad half of the live movie is PlayStation). An Xbox pad keeps the title's own movie.
-//! When the live movie is missing or not usable, the family's own movie is served as before.
+//! shows the one [`live`] writes into it. With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` -- or an Xbox pad
+//! already connected when `LEONIDA_PROMPTS_PAD` is unset -- keeps the keyboard movie instead (the pad half of the live
+//! movie is PlayStation). An Xbox pad keeps the title's own movie. When the live movie is missing or not usable, the
+//! family's own movie is served as before.
 pub mod live;
 
 use std::ffi::OsString;
@@ -80,15 +81,29 @@ pub static PLAYSTATION_LIVE: Set = Set {
 };
 
 /// The live set for the family at the read, when following a switch is on and no family is forced.
-/// `pad` is `LEONIDA_PROMPTS_PAD`: `xbox` keeps a keyboard start on the keyboard movie.
-pub fn live_set_for(family: Family, live: bool, forced: bool, pad: Option<&str>) -> Option<&'static Set> {
+/// `pad` is `LEONIDA_PROMPTS_PAD`: `xbox` keeps a keyboard start on the keyboard movie, and
+/// `playstation` forces the PlayStation live movie even when an Xbox pad is connected. When `pad`
+/// is unset (or `auto`), a connected Xbox pad (`connected_pad == Some(Family::Xbox)`) also keeps
+/// a keyboard start on the keyboard movie so PlayStation prompts are not served to an Xbox pad.
+pub fn live_set_for(
+    family: Family,
+    live: bool,
+    forced: bool,
+    pad: Option<&str>,
+    connected_pad: Option<Family>,
+) -> Option<&'static Set> {
     if !live || forced {
         return None;
     }
     match family {
         Family::PlayStation => Some(&PLAYSTATION_LIVE),
-        Family::KeyboardMouse if !pad.is_some_and(|p| p.trim().eq_ignore_ascii_case("xbox")) => Some(&PLAYSTATION_LIVE),
-        _ => None,
+        Family::KeyboardMouse => match pad.map(str::trim) {
+            Some(p) if p.eq_ignore_ascii_case("xbox") => None,
+            Some(p) if !p.is_empty() && !p.eq_ignore_ascii_case("auto") => Some(&PLAYSTATION_LIVE),
+            _ if connected_pad == Some(Family::Xbox) => None,
+            _ => Some(&PLAYSTATION_LIVE),
+        },
+        Family::Xbox => None,
     }
 }
 
@@ -237,7 +252,13 @@ pub fn replacement(file: &str, offset: u64, size: u32, family: impl FnOnce() -> 
     let family = family();
     let live = live::enabled_by(std::env::var("LEONIDA_PROMPTS_LIVE").ok().as_deref());
     let pad = std::env::var("LEONIDA_PROMPTS_PAD").ok();
-    let live_served = live_set_for(family, live, super::gameinput::family_forced(), pad.as_deref())
+    let live_served = live_set_for(
+        family,
+        live,
+        super::gameinput::family_forced(),
+        pad.as_deref(),
+        super::gameinput::connected_pad(),
+    )
         .and_then(|set| live_movie(family).map(|movie| (set, movie)));
     if live_served.is_some() {
         live::start(family);
@@ -310,15 +331,41 @@ mod tests {
 
     #[test]
     fn the_live_movie_serves_a_playstation_pad_and_the_keyboard_unless_forced_or_off() {
-        assert_eq!(live_set_for(Family::PlayStation, true, false, None), Some(&PLAYSTATION_LIVE));
-        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, None), Some(&PLAYSTATION_LIVE));
-        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("XBox")), None, "LEONIDA_PROMPTS_PAD=xbox");
-        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("playstation")), Some(&PLAYSTATION_LIVE));
-        assert_eq!(live_set_for(Family::Xbox, true, false, None), None, "an Xbox pad keeps the title's movie");
-        assert_eq!(live_set_for(Family::PlayStation, false, false, None), None, "LEONIDA_PROMPTS_LIVE=0");
-        assert_eq!(live_set_for(Family::KeyboardMouse, true, true, None), None, "LEONIDA_PROMPTS forces one family");
+        assert_eq!(live_set_for(Family::PlayStation, true, false, None, None), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, None, None), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("XBox"), None), None, "LEONIDA_PROMPTS_PAD=xbox");
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, false, Some("playstation"), None), Some(&PLAYSTATION_LIVE));
+        assert_eq!(live_set_for(Family::Xbox, true, false, None, None), None, "an Xbox pad keeps the title's movie");
+        assert_eq!(live_set_for(Family::PlayStation, false, false, None, None), None, "LEONIDA_PROMPTS_LIVE=0");
+        assert_eq!(live_set_for(Family::KeyboardMouse, true, true, None, None), None, "LEONIDA_PROMPTS forces one family");
         assert_ne!(PLAYSTATION_LIVE, PLAYSTATION);
         assert_ne!(PLAYSTATION_LIVE, KEYBOARD);
+    }
+
+    #[test]
+    fn connected_xbox_pad_does_not_get_playstation_live_movie_on_keyboard_start() {
+        assert_eq!(
+            live_set_for(Family::KeyboardMouse, true, false, None, Some(Family::Xbox)),
+            None,
+            "connected Xbox pad should not receive PlayStation+keyboard live movie"
+        );
+        assert_eq!(
+            live_set_for(Family::KeyboardMouse, true, false, Some("auto"), Some(Family::Xbox)),
+            None,
+        );
+        assert_eq!(
+            live_set_for(Family::KeyboardMouse, true, false, Some("playstation"), Some(Family::Xbox)),
+            Some(&PLAYSTATION_LIVE),
+            "explicit LEONIDA_PROMPTS_PAD=playstation overrides connected Xbox pad"
+        );
+        assert_eq!(
+            live_set_for(Family::KeyboardMouse, true, false, None, Some(Family::PlayStation)),
+            Some(&PLAYSTATION_LIVE),
+        );
+        assert_eq!(
+            live_set_for(Family::KeyboardMouse, true, false, None, None),
+            Some(&PLAYSTATION_LIVE),
+        );
     }
 
     #[test]
