@@ -185,9 +185,11 @@ runtime offers none and the standard libraries that could reach one are not load
 Limits: a call into a mod (loading it, a handler, a menu callback) may run for 200 ms (the load 2 s) of Lua; a loop
 that does not end stops with an error, a loop of library calls such as `string.rep` too, also inside `pcall`, `xpcall`
 and `coroutine.resume`, which hand that error back instead of swallowing it. The time is looked at before every
-function call and every 4,000 instructions, so a library call that is already running ends first. Each mod has a Lua
-state of its own and may use 128 MiB: a mod that holds memory leaves the others theirs (all the mods together may use
-128 MiB times their number), and `collectgarbage("count")` counts its own. A coroutine can still yield through `pcall`.
+function call and every 4,000 instructions, so what runs in between ends first: one library call, or up to 4,000
+instructions without a call, which can take long on long strings (`s .. s` copies all of `s` in one instruction).
+Each mod has a Lua state of its own and may use 128 MiB: a mod that holds memory leaves the others theirs (all the
+mods together may use 128 MiB times their number), and `collectgarbage("count")` counts its own. A coroutine can still
+yield through `pcall`.
 
 An error anywhere (the script's own, a handler, a menu callback, a bad argument, an exceeded limit) is logged with
 the mod's name and **disables that mod only**: its handlers, its menu pages and the keys it holds go, the other mods

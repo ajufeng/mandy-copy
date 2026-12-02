@@ -59,13 +59,19 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// Runs `call`, which may take `limit`.
+    /// Runs `call`, which may take `limit`. The deadline before it comes back
+    /// however `call` ends, an unwinding panic included.
     pub fn run<R>(&self, limit: Duration, call: impl FnOnce() -> R) -> R {
+        struct Restore<'a>(&'a Cell<Option<Instant>>, Option<Instant>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
         self.tripped.set(false);
         let outer = self.deadline.replace(Some(Instant::now() + limit));
-        let result = call();
-        self.deadline.set(outer);
-        result
+        let _restore = Restore(&self.deadline, outer);
+        call()
     }
 
     /// Time spent in a native function (a scan) does not count against the call.
