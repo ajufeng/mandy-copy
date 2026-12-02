@@ -38,22 +38,28 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// Sets how many empty blocks stay, by the card's memory (budget and use) and
+/// the system's remaining commit headroom: [`SPARE_KEPT`] below 85 %
+/// ([`crate::host::keep_freed`]) when commit headroom allows it, shrinking
+/// under commit pressure and dropping to 0 when commit is critical.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let critical = crate::residency::critical_commit();
+    let avail_commit = crate::residency::available_commit();
+    let keep = crate::host::keep_freed() && !pressure;
+    let limit = spares(memory, keep);
+    let texture_limit = texture_spares(limit, keep, avail_commit, critical);
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
         TEXTURE_BLOCKS.store(pool.blocks(), Ordering::Relaxed);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if critical {
             0
         } else if pressure {
             1
@@ -65,7 +71,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
     small::room(
         tick,
-        if crate::residency::critical_commit() {
+        if critical {
             0
         } else if pressure {
             1
@@ -82,6 +88,24 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+/// Empty 64 MiB texture blocks kept under both VRAM budget and Windows commit
+/// headroom: local VRAM heaps are charged 1:1 to system commit under WDDM, so
+/// high-VRAM GPUs must not hoard up to 4 GiB of empty blocks when commit is low.
+fn texture_spares(base: usize, keep: bool, avail_commit: u64, critical: bool) -> usize {
+    const COMMIT_FLOOR: u64 = 4 << 30;
+    if critical {
+        return 0;
+    }
+    if avail_commit < COMMIT_FLOOR {
+        return base.min(1);
+    }
+    if !keep {
+        return base;
+    }
+    let by_commit = usize::try_from((avail_commit - COMMIT_FLOOR) / (2 * BLOCK)).unwrap_or(usize::MAX);
+    base.min(by_commit.max(SPARE))
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -875,6 +899,9 @@ pub(crate) unsafe fn texture_with_cast(
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = take_texture(info.SizeInBytes, info.Alignment.max(1), || {
+        if crate::residency::critical_commit() {
+            return None;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1344,5 +1371,51 @@ mod tests {
         drop(second_ref);
         assert!(!RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.0 == raw));
         assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
+    }
+
+    #[test]
+    fn room_and_texture_pool_drop_spares_and_refuse_new_blocks_under_critical_commit() {
+        const CHILD: &str = "TEST_CHILD_POOL_CRITICAL";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "pool::tests::room_and_texture_pool_drop_spares_and_refuse_new_blocks_under_critical_commit",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LEONIDA_KEEP_FREED", "1")
+                .env_remove("LEONIDA_TEXTURE_POOL")
+                .status()
+                .expect("spawn child test");
+            assert!(status.success(), "child pool critical-commit test failed: {status}");
+            return;
+        }
+        // Initialize the host device BEFORE arming the 500 ms OOM window so cold
+        // device creation never eats into `residency::RETRY_UPLOAD_AT`.
+        let host = crate::host::host();
+        // Hermetic child process: mark commit critical via an OOM allocation error.
+        crate::residency::allocation_error(&windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_OUTOFMEMORY,
+        ));
+        room(Some([48 << 30, 10 << 30, 0, 0]));
+        assert_eq!(SPARES.load(Ordering::Relaxed), 0, "SPARES must drop to 0 under critical commit");
+        if let Some(host) = host {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 32,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            // SAFETY: valid 32x32 RGBA8 texture desc on the live host device.
+            let made = unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) };
+            assert!(made.is_none(), "texture pool must not grow a 64 MiB heap under critical commit");
+            assert_eq!(lock(&TEXTURES).blocks(), 0);
+        }
     }
 }

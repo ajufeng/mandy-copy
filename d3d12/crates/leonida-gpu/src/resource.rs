@@ -2813,8 +2813,8 @@ const FLOOR_IDLE_MS: u64 = 2_500;
 const FLOOR_IDLE_FRAMES: u64 = 60;
 
 /// Whether host copies of textures the title fills go sooner because the
-/// system has little left to commit: `LEONIDA_COMMIT_FLOOR=1` (off by
-/// default; `LEONIDA_AB` can name it), and less left than
+/// system has little left to commit: `LEONIDA_COMMIT_FLOOR` (on by default;
+/// `=0` turns it off; `LEONIDA_AB` can name it), and less left than
 /// `LEONIDA_COMMIT_FLOOR_MB` megabytes (4096 where it is unset: where
 /// `crate::residency` begins to speak of pressure by commit).
 ///
@@ -2829,10 +2829,15 @@ const FLOOR_IDLE_FRAMES: u64 = 60;
 /// as 22f73d8 mended it: its first form refused new copies under the floor,
 /// and a scene went dark.)
 #[cfg(windows)]
+fn commit_floor_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+#[cfg(windows)]
 fn commit_floor() -> bool {
     fn env_on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMIT_FLOOR").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| commit_floor_enabled(std::env::var_os("LEONIDA_COMMIT_FLOOR").as_deref()))
     }
     #[cfg(feature = "diagnostics")]
     let on = crate::ab::pick("LEONIDA_COMMIT_FLOOR").unwrap_or_else(env_on);
@@ -5908,6 +5913,45 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(commit_floor_times(true, 1_000, u64::MAX, 4), None);
         assert_eq!(commit_floor_times(true, FLOOR_IDLE_MS, u64::MAX, 4), None);
         const { assert!(FLOOR_IDLE_MS >= 2_500 && FLOOR_IDLE_FRAMES >= 60) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_floor_defaults_on_and_zero_disables_it() {
+        const CHILD: &str = "TEST_CHILD_COMMIT_FLOOR";
+        match std::env::var(CHILD).ok().as_deref() {
+            Some("default") => {
+                assert!(commit_floor(), "LEONIDA_COMMIT_FLOOR should default to on below the floor");
+            }
+            Some("off") => {
+                assert!(!commit_floor(), "LEONIDA_COMMIT_FLOOR=0 should disable the commit floor");
+            }
+            _ => {
+                let exe = std::env::current_exe().expect("test executable");
+                let run = |mode: &str, floor_env: Option<&str>| {
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.args([
+                        "--exact",
+                        "resource::tests::commit_floor_defaults_on_and_zero_disables_it",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, mode)
+                    .env("LEONIDA_COMMIT_FLOOR_MB", "1048576");
+                    match floor_env {
+                        Some(v) => {
+                            cmd.env("LEONIDA_COMMIT_FLOOR", v);
+                        }
+                        None => {
+                            cmd.env_remove("LEONIDA_COMMIT_FLOOR");
+                        }
+                    }
+                    let status = cmd.status().expect("spawn child test");
+                    assert!(status.success(), "child commit_floor mode={mode} failed: {status}");
+                };
+                run("default", None);
+                run("off", Some("0"));
+            }
+        }
     }
 
     #[test]
