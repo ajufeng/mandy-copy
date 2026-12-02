@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+683 names; 643 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -122,7 +122,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_ALIAS_DIRECT` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/resource.rs` +2 | ...wo formats ([`direct_pair`]), instead of through a buffer (`LEONIDA_ALIAS_DIRECT=1`; off by default: through the buffer, as before; `LEONIDA_AB` can name it).... |
 | `LEONIDA_ALIAS_LATER` | on, `0` turns it off | yes |  |  | `leonida-gpu/queue.rs` | Whether the title's page-mapping copies are done by a thread of ours behind its call (`LEONIDA_ALIAS_LATER=0`: in the call, as before; needs the line of submissions). |
 | `LEONIDA_ALIAS_QUICK` | off unless set and not `0` | yes |  | yes | `leonida-gpu/resource.rs` | Off unless `LEONIDA_ALIAS_QUICK=1`; by turns under A/B. |
-| `LEONIDA_ALLOCATOR_RING` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | The command allocators host lists record into, shared between lists (`LEONIDA_ALLOCATOR_RING`, on; `0`: one allocator for each list and one for each prelude, as before). |
+| `LEONIDA_ALLOCATOR_RING` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | The command allocators host lists record into, pooled (`LEONIDA_ALLOCATOR_RING`, on; `0`: one allocator for each list and one for each prelude, as before). |
 | `LEONIDA_ALLOCATOR_TRIM` | see the code |  |  | yes | `leonida-gpu/host.rs` +1 | Whether host lists that waited idle that long are let go (`LEONIDA_ALLOCATOR_TRIM=1`; off by default), and after how many seconds (`LEONIDA_ALLOCATOR_TRIM_S`, 30, 5 to 3600): `crate::list`'s pool is last in, first out, s... |
 | `LEONIDA_ALLOCATOR_TRIM_S` | see the code |  |  |  | `leonida-gpu/host.rs` | Whether host lists that waited idle that long are let go (`LEONIDA_ALLOCATOR_TRIM=1`; off by default), and after how many seconds (`LEONIDA_ALLOCATOR_TRIM_S`, 30, 5 to 3600): `crate::list`'s pool is last in, first out, s... |
 | `LEONIDA_AMBIENT` | see the code |  | yes |  | `leonida-gpu/ambient.rs` +3 | `LEONIDA_AMBIENT`: - unset or `0`/`off`: the title's own output. - a number: that share of the estimate (1: all of it). - `constant:&lt;level&gt;`: the constant, as beloooo's fork has it. |

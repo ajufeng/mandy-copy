@@ -319,7 +319,7 @@ unsafe impl Send for Closed {}
 #[cfg(windows)]
 const CLOSED_MOST: usize = 96;
 
-/// (With shared command allocators, `LEONIDA_ALLOCATOR_RING`, every idle list is closed and this pool is not used:
+/// (With pooled command allocators, `LEONIDA_ALLOCATOR_RING`, every idle list is closed and this pool is not used:
 /// the switch matters only with `LEONIDA_ALLOCATOR_RING=0`.)
 #[cfg(windows)]
 fn closed_ahead() -> bool {
@@ -327,7 +327,7 @@ fn closed_ahead() -> bool {
 }
 
 /// Since the start: lists [`detach`] and [`detach_parts`] took closed from [`IDLE_CLOSED`], and those they closed
-/// themselves (with shared command allocators: those taken from [`IDLE`], and those made new).
+/// themselves (with pooled command allocators: those taken from [`IDLE`], and those made new).
 #[cfg(windows)]
 pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -335,7 +335,7 @@ pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std
 #[cfg(windows)]
 fn fresh_closed() -> Option<crate::host::HostList> {
     use std::sync::atomic::Ordering::Relaxed;
-    // Idle lists are closed with shared allocators ([`recycle`]).
+    // Idle lists are closed with pooled allocators ([`recycle`]).
     if crate::host::recorders::on() {
         if let Some(list) = take_idle() {
             CLOSED_TAKEN[0].fetch_add(1, Relaxed);
@@ -378,7 +378,7 @@ fn pools() -> bool {
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     match take_idle() {
-        // Closed while idle with shared allocators: it takes one now.
+        // Closed while idle with pooled allocators: it takes one now.
         Some(list) if crate::host::recorders::on() => match list.open() {
             Ok(()) => Some(list),
             Err(e) => {
@@ -414,7 +414,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
-        // (With shared allocators every idle list is closed: below.)
+        // (With pooled allocators every idle list is closed: below.)
         if ran.contains(&i) && !crate::host::recorders::on() && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
             host.reset();
             host.close_empty();
@@ -425,7 +425,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay. With shared allocators it stays closed,
+        // goes, its allocators stay. With pooled allocators it stays closed,
         // its recordings over: an open list would keep an allocator to
         // itself while it waits ([`crate::host::recorders`]).
         if crate::host::recorders::on() {

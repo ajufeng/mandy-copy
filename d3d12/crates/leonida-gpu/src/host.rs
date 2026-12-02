@@ -1906,7 +1906,7 @@ impl Drop for HostList {
         }
         // Its recordings are over once the submissions running now have run
         // (a list let go is not always one whose run was waited for): their
-        // allocators, shared, must not take other lists' commands before.
+        // pooled allocators must not take other lists' commands before.
         if !recordings.is_empty() {
             retire(std::mem::take(recordings));
         }
@@ -3097,7 +3097,7 @@ fn take_batch_scratch() -> Option<ID3D12Resource> {
 /// The switch also took each list's and prelude's allocator anew when it was
 /// that old, for the memory an allocator keeps of its largest recording. It
 /// moved little (findings.md: private bytes 30.7 -> 30.1 GB): the driver keeps
-/// what an allocator lets go for itself. Allocators are shared now
+/// what an allocator lets go for itself. Allocators are pooled now
 /// ([`recorders`]), and that part is gone.
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA 64d4931 (`VICTORY_ALLOCATOR_TRIM`;
@@ -3130,13 +3130,12 @@ fn allocator_trim_line() {
     }
     static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if recorders::on() && LINES.fetch_add(1, Ordering::Relaxed).is_multiple_of(12) {
-        let [shared, open, empty, waiting, s1, s10, s60] = recorders::census();
-        let [made, resets, appended] = recorders::COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let [pooled, empty, waiting, s1, s10, s60] = recorders::census();
+        let [made, resets] = recorders::COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
         tracing::info!(
-            "command allocators lists record into (LEONIDA_ALLOCATOR_RING): {shared} shared, {open} another list may \
-             record in, {empty} empty, {waiting} with recordings not over (of them begun over 1 s ago {s1}, 10 s \
-             {s10}, 60 s {s60}); since the start {made} made, {resets} resets, {appended} recordings begun in an \
-             allocator another list had closed in"
+            "command allocators lists record into (LEONIDA_ALLOCATOR_RING): {pooled} pooled, {empty} empty, {waiting} \
+             with a recording not over (of them begun over 1 s ago {s1}, 10 s {s10}, 60 s {s60}); since the start \
+             {made} made, {resets} resets"
         );
     }
 }
@@ -9296,8 +9295,19 @@ impl HostList {
     /// submission finished, or if it never ran.
     pub(crate) fn retire(&self) {
         {
-            let recordings = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
-            debug_assert!(!recordings.last().is_some_and(recorders::Recording::is_open), "a host list retired while it records");
+            let mut recordings = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
+            // Not reached (every caller closed it): an open recording's
+            // allocator must not reset while the list records into it, so the
+            // list is closed first, as a list let go is ([`HostList`]'s drop).
+            if recordings.last().is_some_and(recorders::Recording::is_open) {
+                debug_assert!(false, "a host list retired while it records");
+                tracing::warn!("a host list retired while it records: closed first");
+                // SAFETY: our list, open; what it recorded never runs.
+                let _ = unsafe { self.list.Close() };
+                if let Some(open) = recordings.last_mut() {
+                    open.ended();
+                }
+            }
             // (Retired already and not opened since: nothing to let go. An
             // idle list is retired when it goes to the pool and again by the
             // title's reset that takes it.)
@@ -11113,15 +11123,15 @@ mod batch_scratch_tests {
         assert_eq!(allocator_trim_secs(Some("soon")), 30);
     }
 
-    /// Lists record into shared allocators ([`recorders`]): a list closed
-    /// lends its allocator to the next one that opens, and a list reset after
-    /// its run lets go of its recording there. Recording, closing, executing
-    /// and resetting this way is valid D3D12 (the debug layer, when on, says
-    /// otherwise).
+    /// Lists record into pooled allocators ([`recorders`]): recordings alive
+    /// at once are in allocators of their own (no list records after another
+    /// in one before its reset), and a list reset after its run gives its
+    /// allocator back, reset. Recording, closing, executing and resetting this
+    /// way is valid D3D12 (the debug layer, when on, says otherwise).
     #[test]
-    fn lists_record_in_shared_allocators_and_run() {
+    fn lists_record_in_pooled_allocators_and_run() {
         let Some(host) = host() else {
-            eprintln!("no D3D12 device; shared allocators not tested");
+            eprintln!("no D3D12 device; pooled allocators not tested");
             return;
         };
         if !recorders::on() {
@@ -11139,8 +11149,11 @@ mod batch_scratch_tests {
         let d = host.new_closed_list().unwrap();
         d.recorded_for_run();
         assert!(d.recordings.lock().unwrap().last().is_some_and(recorders::Recording::is_own));
-        // Two recordings run from what may be one allocator, then both are
-        // over and it may reset; the third records after.
+        let slot = |l: &HostList| l.recordings.lock().unwrap().last().map(recorders::Recording::slot);
+        let slots: std::collections::BTreeSet<_> = [slot(&a), slot(&b), slot(&d)].into_iter().flatten().collect();
+        assert_eq!(slots.len(), 3, "recordings alive at once share no allocator");
+        // Recordings in allocators of their own run, then are over and their
+        // allocators reset; the third list records after.
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let lists = [
             Some(a.list.cast::<ID3D12CommandList>().unwrap()),
@@ -11168,19 +11181,18 @@ mod batch_scratch_tests {
     /// the allocator the one before left (reset when that one ran) instead
     /// of one each: an allocator keeps the memory of its largest recording,
     /// and with one of each list's own (`LEONIDA_ALLOCATOR_RING=0`) 199 lists
-    /// of 20,000 copies kept 247 MB on an RTX 3080, 66 MB with them shared
+    /// of 20,000 copies kept 247 MB on an RTX 3080, 66 MB with them pooled
     /// (the lists themselves, some 0.3 MB each). Counted by allocators, as
-    /// the process's memory is every thread's. Other tests' lists record in
-    /// the shared allocators too (a list let go keeps its recording until
-    /// submissions run, which in a test binary may be never): one of these
-    /// may append to such an allocator until it is sealed, and other tests
-    /// may take ours in between. Neither makes many: with an allocator of
+    /// the process's memory is every thread's. Other tests' lists take
+    /// pooled allocators too (a list let go keeps its recording until
+    /// submissions run, which in a test binary may be never), and may take
+    /// ours in between: that makes a few more, not many: with an allocator of
     /// each list's own (the switch off and the check below taken out) the
     /// 200 took 200.
     #[test]
     fn lists_recorded_in_turn_share_allocators() {
         let Some(host) = host() else {
-            eprintln!("no D3D12 device; shared allocators not tested");
+            eprintln!("no D3D12 device; pooled allocators not tested");
             return;
         };
         if !recorders::on() {
