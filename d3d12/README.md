@@ -52,6 +52,15 @@ measurements and what is still wrong in the picture are in the [top-level README
 | The near ground black with white specks on dirt and sand edges up close | Always: an indirect mesh dispatch record runs its X with Y and Z of 1, as the console reads it (X alone); the terrain's tessellation writes (X, 0, 0), which D3D12 drops, so the ground was in depth but missing from the G-buffer. Unfilled slots (X past 65,535) still run empty (tests `warp_window_leaves_unfilled_slots_empty_and_uncharged`, `warp_batch_clamps_as_the_clamp_of_one_does`, on WARP) | `crates/leonida-gpu/src/indirect.rs`, `indirect/batch.rs`, `indirect/bench.rs` | VIctory-NVIDIA 216bca9 (invismann), through voidopcode/vilocity 41bccf0 |
 | Particles from a character's body missing on NVIDIA | Always: the model emitters `CS_Emit_Dynamic_Model_Skinned`, `_AttachMesh` and `CS_Emit_Dynamic_Model` (ae0deeafe219c15c, 407eca669212d400, 18d957e62926ed3e) take the paired form (named in the launcher's `LEONIDA_PAIRED_FOR`): alone none of them translates for 32-lane host waves (LDS read and written in one lane branch of a 64-thread group), paired all three do | `scripts/play-nvidia.ps1` | voidopcode/vilocity 324fe01, 4244b51 |
 | A black disc where the sun is, toward water | Always, with `LEONIDA_NAN_SCRUB=1` (the launcher sets it): the floats an image store writes keep an infinity, as on the console, and only NaN becomes 0 there (`LEONIDA_NAN_SCRUB_STORE_INF=0`: held at 65504 with its sign, as before). The water's plain transmission volumetrics (6871d6e4b3ac9a10, a10179ab7eda0dc3) store an infinity for "no surface along this ray"; held at 65504 it was a surface 65 km off, and toward the sun the light crossed that much volume and none was left. The colours a pixel program writes are held as before (test `the_nan_scrub_keeps_the_integer_bits_an_image_store_writes`) | `crates/leonida-shader/src/emit/lower.rs` | voidopcode/vilocity 767369a |
+| Wrong values out of float-to-integer conversions past their range (a negative level of a depth pyramid in the culling programs), and branches on a stale SCC after shift-adds | `LEONIDA_CVT_SATURATE` (on; 0 off): `v_cvt_{i32,u32,flr_i32,rpi_i32}_f32` clamp their operand before the conversion, NaN to 0 and past the range to its top (+inf and 2^31 give 0x7fffffff), as RDNA 2 does, since in DXIL a conversion out of range is undefined; `LEONIDA_LSHL_ADD_SCC` (on; 0 off): `s_lshl{1..4}_add_u32` set SCC to the carry of the 64-bit sum (tests `float_to_integer_conversions_saturate`, `scalar_shift_adds_set_scc_to_their_carry`, on the card and on WARP) | `crates/leonida-shader/src/emit/lower.rs` | ReTerryDavis/ReVIctory a892756, 9c99926, through voidopcode/vilocity eaa934e |
+| Infinity where a division's fix-up should give zero (0/y or x/inf with a NaN quotient) | `LEONIDA_DIV_FIXUP_ZERO_FIRST` (on; 0 off): `v_div_fixup_f32` resolves the zero cases before a NaN quotient's infinity, as the ISA orders them (test `division_fixup_puts_zeros_before_a_nan_quotient`) | `crates/leonida-shader/src/emit/lower.rs` | DoubleGhosty/cool_fox 2b2b00fa and trustno1-coder/VIctory-NVIDIA feb90ade, through voidopcode/vilocity 83bcc2a |
+| BC7 blocks of modes other than 4 and 5 with two channels' precisions swapped and the p-bit lost, where their control word has bits 4:3 set | Always (`leonida-formats` `bcpack.rs`): only modes 4 and 5 have a rotation field (test `bc7_rotation_is_only_of_modes_4_and_5`) | `crates/leonida-formats/src/bcpack.rs` | fxceless/victory-fork 06702fe8, through voidopcode/vilocity 4365d81 |
+| Stale constants read through a slot the title emptied (a constant buffer view made with no description left the view there before live) | Always: such a view is a null view, as in D3D12, and a draw's table makes that slot null (test `a_null_constant_view_replaces_the_view_there_before`) | `crates/leonida-gpu/src/descriptor.rs`, `draw.rs` | makmatvey (Marvisak/VIctory#2449), through trustno1-coder/VIctory-NVIDIA 8d2d77c4 and voidopcode/vilocity 12cf6fb |
+| Guards, clean blocks and views of freed 32-bit title memory taken for true of the next memory at its address | Always: `XMemFreeDefault`'s 32-bit path tells the GPU side before it releases the reservation, as the title's own `VirtualFree` does | `crates/leonida-hle/src/modules/xmem.rs` | ZigZagBoi1/ScarlettPort 745d6f3, through voidopcode/vilocity ed024d5 |
+| A pad's press waiting up to 8 ms for its reading | `LEONIDA_PAD_QUICK` (on; 0 off): the input thread looks every millisecond at XInput's packet numbers of the pads it has and at the Sony readers' count of new readings, and polls at once when one moved; keyboard and mouse stay at every 8 ms (gameinput module tests) | `crates/leonida-hle/src/modules/gameinput.rs`, `gameinput/hid.rs` | voidopcode/vilocity 3eda937 |
+| The world slower than the wall clock under 15 frames a second (the title's game step stops at 1/15 s a frame) | `LEONIDA_SIM_MAX_STEP_MS=100`, `125`, `200` or `250` (unset: the title's own): the two loads of the step's ceiling (+0x2226045, +0x2226833 in 1.0.2.1) read another constant of the image that holds the value asked for; all places checked first (test `the_game_step_loads_point_at_the_ceiling_asked_for`, the retail executable's check) | `crates/leonida-loader/src/hooks.rs` | kylepelham/El1xr 9372c47f (game time 0.97-0.98 of the wall clock there, 0.89-0.92 without) |
+| With the 60 fps patch the scripts told 60 frames a second, from which the title halves a count it hands them | Always with the 60 fps patch: the function that tells the scripts the frame rate answers 59 (test `the_scripts_are_told_fifty_nine`) | `crates/leonida-loader/src/vipatch.rs` | trustno1-coder/VIctory-NVIDIA PR #65 and kylepelham/El1xr `sim_target.rs` |
+| Textures wait for room that render targets never use | `LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` (0, off: the reserve of `LEONIDA_CARD_ROOM_FOR_TARGETS_MB` is kept for the run, as before; 20000 is the value measured upstream): once the world's render targets hold half of the reserve and have not grown by 64 MiB for that many ms, nothing is kept for targets any more, and the texture queue gets the rest back; 64 MiB of growth brings the reserve back. Where the targets level off at 2.1-2.9 GB, 160-990 MB stayed reserved for targets that never came while thousands of textures waited (test `room_for_targets_is_given_up_once_they_settle`; upstream's 5-second log line of the room test is not part of this change) | `crates/leonida-gpu/src/resource.rs` | readmet3xt-lab, trustno1-coder/VIctory-NVIDIA `21b040da` |
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
@@ -203,9 +212,11 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
    is shown. Ported from fxceless/victory-gta6 pull request 1189 (Tissma95),
    without its FSR stand-in (the own upscaler is used instead).
 10. **Title patches** (`crates/leonida-loader/src/hooks.rs`, `lib.rs`,
-    `windows.rs`): render scale, own upscaler, and `LEONIDA_NO_WATCHDOG`
-    (keeps the title's watchdog from ending a slow frame), taken from the
-    leonida-perf patches.
+    `windows.rs`): render scale, own upscaler, and the watchdog's patch
+    (keeps the title's watchdog from ending a slow frame; on unless
+    `LEONIDA_NO_WATCHDOG=0`, as trustno1-coder/VIctory-NVIDIA and
+    KyleS98/VIctory-Neo quiet it by default), taken from the leonida-perf
+    patches.
 11. **Ray walks end at the root** (`crates/leonida-shader/src/emit/intersect.rs`,
     `crates/leonida-gpu/src/shader_cache.rs`): the `LEONIDA_BVH_MISS` switch, made
     part of the shader cache key so translated shaders with and without it are
@@ -319,7 +330,14 @@ still reaches.
   cap, ray tracing, Smooth Motion, console profile, graphics card, and the
   speed switches. Lines marked LIVE change at once; the others are saved to
   `leonida-settings.txt` and apply at the next start, which "SAVE AND RESTART
-  NOW" does for you. F3 shows the numbers panel.
+  NOW" does for you. F3 shows the numbers panel. The last choice wins, one
+  setting at a time: a switch you type (`-Resolution`, `-SeriesS`,
+  `-Fullscreen` ...) wins over what the menu saved for the same setting, the
+  menu file drops that value, and the menu shows the command line's; every
+  setting you did not type keeps the menu's. "SAVE AND RESTART NOW" keeps the
+  menu's values, since they were chosen after the switches it starts with
+  again. Each start says which values came from the menu and which the command
+  line replaced.
 - **DLSS frame generation** (NVIDIA Streamline), 2x to 6x, from the menu. The
   amount changes while playing. Frames are only generated while the game's
   window has the focus.
@@ -493,6 +511,7 @@ subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
+| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.5 to 0.667 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
 | `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
 | `play-X-720p.ps1` | Series X | 1280x720 | 0.333 | not yet |
 | `play-X-540p.ps1` | Series X | 960x540 | 0.25 | not yet |
@@ -522,8 +541,11 @@ What to expect:
   limit about a minute into the world (`0x8007000E`, then a driver fault).
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
   let eligible title memory windows use CPU-mapped VRAM while the card had room.
-  The launcher sets it by itself on PCs with under 24 GB of RAM (Windows lets
-  the card share half the RAM) and leaves it off on larger ones. Pass a cap in
+  The launcher sets it by itself on PCs with under 48 GB of RAM (Windows lets
+  the card share half the RAM), unless the card has under 6 GB, and leaves it
+  off otherwise. It only takes effect where the card has GPU upload heaps
+  (resizable BAR, and a Windows and driver that offer it): without them the
+  runtime logs once that the cap does nothing. Pass a cap in
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{LEONIDA_WINDOWS_BAR_MB='...'}`
   takes precedence.

@@ -80,11 +80,22 @@ extern "system" fn udp_port_result(_: This, block: *mut AsyncBlock, out: *mut u1
 static SECURITY: u8 = 0;
 
 fn wide(text: *const u16) -> Option<String> {
-    // SAFETY: the title passes a NUL-terminated UTF-16 string or null.
-    (!text.is_null()).then(|| unsafe {
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
-    })
+    if text.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut i = 0usize;
+    loop {
+        // SAFETY: the title passes a NUL-terminated UTF-16 string; it need not
+        // be 2-byte aligned.
+        let unit = unsafe { text.add(i).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        i += 1;
+    }
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// The allow list comes from the service: unreachable offline.
@@ -275,5 +286,24 @@ mod tests {
         );
         assert_ne!(token, 0);
         assert!(method::<Unregister>(&OBJECT, 0x88)(this, token, false));
+    }
+
+    #[test]
+    fn wide_reads_unaligned_utf16_strings() {
+        let units: Vec<u16> = "https://example.invalid/\0".encode_utf16().collect();
+        let mut bytes = Vec::with_capacity(1 + units.len() * 2);
+        bytes.push(0xAA);
+        for u in &units {
+            bytes.extend_from_slice(&u.to_ne_bytes());
+        }
+        let unaligned = bytes.as_ptr().wrapping_add(1).cast::<u16>();
+        assert_eq!(wide(unaligned).as_deref(), Some("https://example.invalid/"));
+        assert_eq!(wide(std::ptr::null()), None);
+
+        type UrlUtf16 = extern "system" fn(This, *const u16, *mut AsyncBlock) -> HRESULT;
+        let this: This = &OBJECT;
+        let mut b = block();
+        assert_eq!(method::<UrlUtf16>(&OBJECT, 0x58)(this, unaligned, &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), UNREACHABLE);
     }
 }

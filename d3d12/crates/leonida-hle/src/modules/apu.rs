@@ -9,9 +9,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -139,6 +140,64 @@ struct State {
     dequeued: u32,
 }
 
+// SAFETY: `memory` and `event` are owned by `Connection` and freed only in
+// `Drop` once the last `Arc<Connection>` is released; mutable state is guarded
+// by `Mutex<State>`.
+unsafe impl Send for Connection {}
+// SAFETY: see above; `event` is a Win32 handle safe to signal across threads.
+unsafe impl Sync for Connection {}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: our event.
+            unsafe { CloseHandle(self.event) };
+        }
+        // SAFETY: allocated in `XApuConnect` with this layout.
+        unsafe { std::alloc::dealloc(self.memory, self.layout) };
+    }
+}
+
+fn connections() -> &'static RwLock<HashMap<usize, Arc<Connection>>> {
+    static CONNECTIONS: OnceLock<RwLock<HashMap<usize, Arc<Connection>>>> = OnceLock::new();
+    CONNECTIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register(connection: Arc<Connection>) -> *mut Connection {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0x1000);
+    let mut map = connections().write().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && !map.contains_key(&id) {
+            map.insert(id, connection);
+            return id as *mut Connection;
+        }
+    }
+}
+
+fn lookup(handle: *mut Connection) -> Option<Arc<Connection>> {
+    let id = handle as usize;
+    if id == 0 {
+        return None;
+    }
+    connections()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn remove(handle: *mut Connection) -> Option<Arc<Connection>> {
+    let id = handle as usize;
+    if id == 0 {
+        return None;
+    }
+    connections()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+}
+
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -148,11 +207,24 @@ pub extern "system" fn XApuConnect(
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
 ) -> HRESULT {
+    if !output.is_null() {
+        // SAFETY: checked non-null; clear output on failure paths.
+        unsafe {
+            output.write_unaligned(ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            });
+        }
+    }
+    if !handle.is_null() {
+        // SAFETY: checked non-null; clear handle on failure paths.
+        unsafe { handle.write_unaligned(std::ptr::null_mut()) };
+    }
     if input.is_null() || output.is_null() || handle.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: checked non-null.
-    let input = unsafe { &*input };
+    // SAFETY: checked non-null; title pointers need not be aligned.
+    let input = unsafe { input.read_unaligned() };
     if !(1..=500).contains(&input.streams)
         || !(1..=16).contains(&input.commands_per_stream)
         || input.memory == 0
@@ -198,7 +270,7 @@ pub extern "system" fn XApuConnect(
         options = input.options,
         "audio decoder connected"
     );
-    let connection = Box::new(Connection {
+    let connection = Arc::new(Connection {
         memory,
         layout,
         event,
@@ -212,30 +284,24 @@ pub extern "system" fn XApuConnect(
             dequeued: 0,
         }),
     });
-    // SAFETY: checked non-null.
+    let id = register(connection);
+    // SAFETY: checked non-null; title pointers need not be aligned.
     unsafe {
-        output.write(ConnectOutput {
+        output.write_unaligned(ConnectOutput {
             memory: memory.cast(),
             result_event: event,
         });
-        handle.write(Box::into_raw(connection));
+        handle.write_unaligned(id);
     }
     S_OK
 }
 
 pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
-    if handle.is_null() {
-        return E_INVALIDARG;
+    if remove(handle).is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
-    // SAFETY: made by `XApuConnect`; disconnected once.
-    let connection = unsafe { Box::from_raw(handle) };
-    if !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
-    }
-    // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
-    S_OK
 }
 
 pub extern "system" fn XApuEnqueueCommand(
@@ -243,12 +309,15 @@ pub extern "system" fn XApuEnqueueCommand(
     command: *const CommandId,
     total: *mut u32,
 ) -> HRESULT {
-    if handle.is_null() || command.is_null() {
+    if command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a connection from `XApuConnect`; every command starts with an id.
-    let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
-    let mut state = lock(connection);
+    let Some(connection) = lookup(handle) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: checked non-null; every command starts with an id.
+    let id = unsafe { command.read_unaligned() };
+    let mut state = lock(&connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
         return INVALID_STREAM;
@@ -310,8 +379,8 @@ pub extern "system" fn XApuEnqueueCommand(
     state.commands = state.commands.wrapping_add(1);
     state.results.push_back(result);
     if !total.is_null() {
-        // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        // SAFETY: optional out parameter; title pointers need not be aligned.
+        unsafe { total.write_unaligned(state.commands) };
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
@@ -372,11 +441,13 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
-    if handle.is_null() || out.is_null() {
+    if out.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let Some(connection) = lookup(handle) else {
+        return E_INVALIDARG;
+    };
+    let mut state = lock(&connection);
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
@@ -389,14 +460,13 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
 }
 
 pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u32) -> u32 {
-    if handle.is_null() {
+    let Some(connection) = lookup(handle) else {
         return 0;
-    }
-    // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    };
+    let state = lock(&connection);
     if !total.is_null() {
-        // SAFETY: optional out parameter.
-        unsafe { total.write(state.dequeued) };
+        // SAFETY: optional out parameter; title pointers need not be aligned.
+        unsafe { total.write_unaligned(state.dequeued) };
     }
     state.results.len() as u32
 }
@@ -674,5 +744,94 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    #[test]
+    fn connect_accepts_unaligned_input_output_and_handle() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 2,
+            memory: 0x1000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut in_buf = vec![0u8; size_of::<ConnectInput>() + 1];
+        let mut out_buf = vec![0xAAu8; size_of::<ConnectOutput>() + 1];
+        let mut handle_buf = vec![0xBBu8; size_of::<*mut Connection>() + 1];
+        let mut total_buf = vec![0xCCu8; size_of::<u32>() + 1];
+
+        let in_ptr = in_buf.as_mut_ptr().wrapping_add(1).cast::<ConnectInput>();
+        let out_ptr = out_buf.as_mut_ptr().wrapping_add(1).cast::<ConnectOutput>();
+        let handle_ptr = handle_buf
+            .as_mut_ptr()
+            .wrapping_add(1)
+            .cast::<*mut Connection>();
+        let total_ptr = total_buf.as_mut_ptr().wrapping_add(1).cast::<u32>();
+
+        // SAFETY: buffers are sized to hold each struct/scalar at offset +1.
+        unsafe { in_ptr.write_unaligned(input) };
+        assert_eq!(XApuConnect(in_ptr, out_ptr, handle_ptr), S_OK);
+        // SAFETY: written above.
+        let handle = unsafe { handle_ptr.read_unaligned() };
+        let output = unsafe { out_ptr.read_unaligned() };
+        assert!(!handle.is_null() && !output.memory.is_null());
+
+        let notify = id(NOTIFY, 0);
+        assert_eq!(XApuEnqueueCommand(handle, &notify, total_ptr), S_OK);
+        // SAFETY: written above.
+        assert_eq!(unsafe { total_ptr.read_unaligned() }, 1);
+        assert_eq!(XApuGetResultCount(handle, total_ptr), 1);
+        assert_eq!(unsafe { total_ptr.read_unaligned() }, 0);
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn stale_and_foreign_handles_are_rejected_without_uaf() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 2,
+            memory: 0x1000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+
+        let notify = id(NOTIFY, 0);
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        let mut total = 77u32;
+        for bad in [handle, 0xdead_beefusize as *mut Connection] {
+            assert_eq!(XApuDisconnect(bad), E_INVALIDARG);
+            assert_eq!(XApuEnqueueCommand(bad, &notify, &mut total), E_INVALIDARG);
+            assert_eq!(XApuDequeueResult(bad, res.as_mut_ptr()), E_INVALIDARG);
+            assert_eq!(XApuGetResultCount(bad, &mut total), 0);
+            assert_eq!(total, 77);
+        }
+
+        // Failed XApuConnect clears non-null output and handle.
+        let bad_input = ConnectInput {
+            streams: 0,
+            ..input
+        };
+        let mut out_dirty = ConnectOutput {
+            memory: 0x1234usize as *mut c_void,
+            result_event: 0x5678usize as HANDLE,
+        };
+        let mut handle_dirty = 0x9abcusize as *mut Connection;
+        assert_eq!(
+            XApuConnect(&bad_input, &mut out_dirty, &mut handle_dirty),
+            E_INVALIDARG
+        );
+        assert!(out_dirty.memory.is_null() && out_dirty.result_event.is_null());
+        assert!(handle_dirty.is_null());
     }
 }

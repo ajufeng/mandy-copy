@@ -29,6 +29,7 @@
 #ifdef LEONIDA_VULKAN_DEVICE
 #include "d3d12_com.h"  // rt::d3d12::create_console_descriptor_heap for slot 14
 #include "../src/vulkan_gpu_labels.h"
+#include "../src/submit_phases.h"
 #endif
 #include "d3d12_xs_placed_depth.h"
 #include "d3d12_trace.h"
@@ -41,6 +42,7 @@
 #include "xmem.h"  // PageBatch, PageRange (queue slot 31)
 #include "../src/frame_pacer.h"
 #include "../src/local_diagnostics.h"
+#include "../src/sample_mask_fragment.h"
 #include "d3d12_xs_pso_stream.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 #include "../src/title_page_watch.h"  // leonida::kernel_writes for slot 14
@@ -341,15 +343,28 @@ void local_write_through(const DeviceProxy* device, D3D12_CPU_DESCRIPTOR_HANDLE 
 }
 
 // Caller holds descriptor_range_mutex, keeping the backing alive for the complete copy.
-std::uint64_t copy_title_slots(std::uint8_t* dest, SIZE_T source, SIZE_T bytes) {
-    const SIZE_T slots = bytes / kLocalDescriptorBytes;
-    if (!local_accessible(source, bytes, false)) return 0;
+std::uint64_t copy_title_slots(std::uint8_t* dest, SIZE_T source, SIZE_T bytes, SIZE_T stride) {
+    if (!stride) return 0;
+    const SIZE_T slots = bytes / stride;
+    if (!slots || !local_accessible(source, bytes, false)) return 0;
     std::uint64_t copied = 0;
     for (SIZE_T i = 0; i < slots; ++i) {
-        const SIZE_T at = i * kLocalDescriptorBytes;
-        const auto* from = reinterpret_cast<const std::uint64_t*>(source + at);
-        if (!(from[0] | from[1] | from[2] | from[3])) continue;  // keep slots populated only in the real heap
-        std::memcpy(dest + at, from, kLocalDescriptorBytes);
+        const SIZE_T at = i * stride;
+        const auto* from = reinterpret_cast<const std::uint8_t*>(source + at);
+        std::uint64_t nonzero = 0;
+        if (stride == 16) {
+            std::uint64_t q[2];
+            std::memcpy(q, from, sizeof(q));
+            nonzero = q[0] | q[1];
+        } else if (stride == 32) {
+            std::uint64_t q[4];
+            std::memcpy(q, from, sizeof(q));
+            nonzero = q[0] | q[1] | q[2] | q[3];
+        } else {
+            for (SIZE_T b = 0; b < stride; ++b) nonzero |= from[b];
+        }
+        if (!nonzero) continue;  // keep slots populated only in the real heap
+        std::memcpy(dest + at, from, stride);
         ++copied;
     }
     return copied;
@@ -364,10 +379,11 @@ std::uint64_t pull_title_descriptors(void*, std::uint8_t* real, std::size_t byte
     for (const DescriptorRange& range : descriptor_ranges()) {
         const SIZE_T size = range.custom_end - range.custom_start;
         if (addr < range.real_start || addr - range.real_start >= size) continue;
+        const SIZE_T stride = range.stride ? range.stride : kLocalDescriptorBytes;
         const SIZE_T offset = addr - range.real_start;
-        if (offset % kLocalDescriptorBytes) return 0;
+        if (offset % stride) return 0;
         // real is the queue's live vkMapMemory destination. Wine can report it as free to VirtualQuery.
-        return copy_title_slots(real, range.custom_start + offset, std::min(bytes, size - offset));
+        return copy_title_slots(real, range.custom_start + offset, std::min(bytes, size - offset), stride);
     }
     return 0;
 }
@@ -382,18 +398,19 @@ void local_mirror_table(const DeviceProxy* device, std::uint64_t gpu_handle) {
         const std::uint64_t gpu_start = local_real_gpu_start(range.heap).ptr;
         const std::uint64_t bytes = range.custom_end - range.custom_start;
         if (!gpu_start || gpu_handle < gpu_start || gpu_handle >= gpu_start + bytes) continue;
-        const std::uint64_t offset = (gpu_handle - gpu_start) / kLocalDescriptorBytes * kLocalDescriptorBytes;
-        const std::uint64_t slots = (std::min<std::uint64_t>)(kLocalMirrorSlots, (bytes - offset) / kLocalDescriptorBytes);
-        const SIZE_T copy_bytes = slots * kLocalDescriptorBytes;
         // A mapped real range is the Vulkan device's live arena: shaders of lists already submitted read it, and the
         // queue rewrites the slots it pulls there in place (buffer addresses rebased) when it submits. A raw copy made
         // here, while a list is recorded, could overwrite a translated slot an earlier submission is still reading.
         // The queue pulls the title's slots for every bound table itself (pull_title_descriptors), so a mapped range
         // is left to it.
         if (range.mapped) return;
+        const SIZE_T stride = range.stride ? range.stride : kLocalDescriptorBytes;
+        const std::uint64_t offset = (gpu_handle - gpu_start) / stride * stride;
+        const std::uint64_t slots = (std::min<std::uint64_t>)(kLocalMirrorSlots, (bytes - offset) / stride);
+        const SIZE_T copy_bytes = slots * stride;
         if (!local_accessible(range.real_start + offset, copy_bytes, true)) return;
         const auto copied = copy_title_slots(reinterpret_cast<std::uint8_t*>(range.real_start + offset),
-                                             range.custom_start + offset, copy_bytes);
+                                             range.custom_start + offset, copy_bytes, stride);
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 4)
             std::fprintf(stderr, "[rt] d3d12_xs: local: table at heap offset 0x%llx: %llu of %llu slots taken from the "
@@ -1505,7 +1522,14 @@ void arm_mirror_callback(const std::shared_ptr<MirrorLink>& link, ID3D12Fence* f
 }
 
 void wait_for_fence_progress(FenceMirror* mirror) {
+#ifdef LEONIDA_VULKAN_DEVICE
+    // Vulkan timeline semaphores are monotonic (cannot rewind); when SetEventOnCompletion succeeded, use a 1000 ms
+    // safety-net timeout instead of a 10 ms rewind poll to avoid thousands of idle Wine threadpool wakeups/s.
+    const LONGLONG poll_ms = mirror->arm_failed.load(std::memory_order_relaxed) ? 10 : 1000;
+    const LONGLONG kRewindPollInterval = -poll_ms * 10'000;  // relative 100 ns units
+#else
     constexpr LONGLONG kRewindPollInterval = -10 * 10'000;  // 10 ms in relative 100 ns units
+#endif
     ULARGE_INTEGER due{};
     due.QuadPart = static_cast<ULONGLONG>(kRewindPollInterval);
     FILETIME timeout{due.LowPart, due.HighPart};
@@ -2081,6 +2105,10 @@ bool execute_with_values(ChildProxy* self, UINT count, void* const* lists);
 // list proxy replaced by its real list (a bundle on the list side unwraps the same way at the console's
 // ExecuteBundle); the real queue never sees a proxy.
 std::uint64_t queue_execute_command_lists(ChildProxy* self, std::uint64_t count_word, std::uint64_t lists_word) {
+    // The "submit frame" line: the console call as a whole, its list-value waits and writes included (outermost).
+    const leonida::submit_phases::TitleCall frame_call(leonida::submit_phases::part_lists);
+    // While the title submits, a held list-value wait is not released for want of progress: this may carry its write.
+    const list_values::Pump::TitleCall title_call;
     if (lists_word &&
         execute_with_values(self, static_cast<UINT>(count_word), reinterpret_cast<void* const*>(lists_word)))
         return 0;
@@ -2299,16 +2327,29 @@ AsyncMapper& async_mapper() {
 // CopyPageMappingsBatchX's batches, copied: the remap of a deferred call runs after the caller freed its arrays.
 struct PageMappingCopy {
     std::vector<xmem::PageBatch> batches;
-    std::vector<std::vector<xmem::PageRange>> ranges;
+    std::vector<xmem::PageRange> range_storage;
     std::uintptr_t pool = 0;
     UINT pages = 0, flags = 0;
 
+    PageMappingCopy(const PageMappingCopy&) = delete;
+    PageMappingCopy& operator=(const PageMappingCopy&) = delete;
+    PageMappingCopy(PageMappingCopy&&) = delete;
+    PageMappingCopy& operator=(PageMappingCopy&&) = delete;
+
     PageMappingCopy(UINT count, const xmem::PageBatch* in, std::uintptr_t pool_, UINT pages_, UINT flags_)
-        : batches(in, in + count), ranges(count), pool(pool_), pages(pages_), flags(flags_) {
+        : batches(in, in + count), pool(pool_), pages(pages_), flags(flags_) {
+        std::size_t total_ranges = 0;
+        for (UINT b = 0; b < count; ++b)
+            if (in[b].ranges) total_ranges += in[b].count;
+        range_storage.reserve(total_ranges);
         for (UINT b = 0; b < count; ++b) {
-            if (!in[b].ranges) continue;  // xmem refuses a batch with ranges but no array; it still sees none
-            ranges[b].assign(in[b].ranges, in[b].ranges + in[b].count);
-            batches[b].ranges = ranges[b].data();
+            if (!in[b].ranges || !in[b].count) {
+                batches[b].ranges = nullptr;
+                continue;  // xmem refuses a batch with ranges but no array; zero-count batches need no dangling ptr
+            }
+            const std::size_t offset = range_storage.size();
+            range_storage.insert(range_storage.end(), in[b].ranges, in[b].ranges + in[b].count);
+            batches[b].ranges = range_storage.data() + offset;
         }
     }
 };
@@ -2415,7 +2456,14 @@ HRESULT queue_copy_page_mappings(ChildProxy* self, UINT count, const xmem::PageB
             CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         const auto deadline = t0 + std::chrono::milliseconds(kPageMappingWaitMs);
         bool reached = values->written->GetCompletedValue() >= point;
-        if (!reached && event && SUCCEEDED(values->written->SetEventOnCompletion(point, event))) {
+        // When this queue is already held behind a pending gate or unsatisfied fence wait (as opposed to an unheld
+        // Signal merely queued in an async worker's inbox), waiting kPageMappingWaitMs (16 ms) while holding
+        // queue_order on the title's thread cannot complete `point` and would stall the title from submitting the
+        // producer or reaching PresentX: defer immediately.
+        const bool queue_held = !reached && !pump.stopped() &&
+                                (pump.has_pending_gate(values) ||
+                                 list_values::queue_is_held(queue, values->written, point));
+        if (!reached && !queue_held && event && SUCCEEDED(values->written->SetEventOnCompletion(point, event))) {
             for (;;) {
                 reached = values->written->GetCompletedValue() >= point;
                 const auto now = clock::now();
@@ -2528,11 +2576,24 @@ HRESULT queue_copy_page_mappings(ChildProxy* self, UINT count, const xmem::PageB
         stats.max = (std::max)(stats.max, t2 - t0);
         if (t2 - stats.since >= std::chrono::seconds(10)) {
             const auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            // Pages changed by a table update alone (GPU-only pages with a CPU pair, and those pairs' CPU pages) and
+            // by a host map or unmap (a wineserver round trip each under Wine), since the last line, by path
+            // (rt::xmem::Slot31Counts).
+            static rt::xmem::Slot31Counts before{};
+            rt::xmem::Slot31Counts now{};
+            if (rt::xmem::slot31_mapping_counts_fn) rt::xmem::slot31_mapping_counts_fn(now);
+            const auto since = [](std::uint64_t a, std::uint64_t b) { return static_cast<unsigned long long>(a - b); };
             std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31: %llu calls (%llu batches) in %.0f s: %.1f ms waiting "
-                                 "for the queue, %.1f ms mapping, %.1f ms the longest call\n",
+                                 "for the queue, %.1f ms mapping, %.1f ms the longest call; pages %llu by table, %llu "
+                                 "by host remap (table: %llu GPU-only, %llu CPU twins; %llu twins the title mapped "
+                                 "kept; host: %llu with no CPU pair, %llu views replaced)\n",
                          static_cast<unsigned long long>(stats.calls), static_cast<unsigned long long>(stats.ranges),
                          std::chrono::duration<double>(t2 - stats.since).count(), ms(stats.wait), ms(stats.map),
-                         ms(stats.max));
+                         ms(stats.max), since(now.table(), before.table()), since(now.host(), before.host()),
+                         since(now.gpu_pages, before.gpu_pages), since(now.twin_pages, before.twin_pages),
+                         since(now.twins_kept, before.twins_kept), since(now.unpaired_pages, before.unpaired_pages),
+                         since(now.views_replaced, before.views_replaced));
+            before = now;
             stats = {};
             stats.since = t2;
         }
@@ -2729,6 +2790,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             const unsigned present_x_slot =
                 newer && !qroutes.present_x_set ? qroutes.present_x + 2 : qroutes.present_x;
             if (Slot >= self->slot_count) {
+                // A present stands behind the work held so far, which may then go without its values once nothing
+                // else can run (d3d12_xs_list_values.h). Noted before it, whichever presentation takes it.
+                if (Slot == present_x_slot) list_values::Pump::get().note_present();
                 HRESULT hr = S_OK;
                 bool external_queue = false;
                 if (call_presentation(self->device, [&](const PresentationHandler& p) {
@@ -3002,9 +3066,13 @@ UploadChunk* upload_chunk_new(DeviceProxy* device, std::size_t size) {
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ID3D12Resource* resource = nullptr;
-    const HRESULT hr = device->real->CreateCommittedResource(
-        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+    HRESULT hr = E_FAIL;
+    {
+        const InternalDeviceChildGuard internal_child;
+        hr = device->real->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+    }
     void* cpu = nullptr;
     if (SUCCEEDED(hr) && resource && SUCCEEDED(resource->Map(0, nullptr, &cpu)) && cpu &&
         resource->GetGPUVirtualAddress() != 0) {
@@ -3143,13 +3211,19 @@ constexpr unsigned kConsoleClearDepthStencilView = 51;
 constexpr unsigned kConsoleClearRenderTargetView = 52;
 constexpr unsigned kConsoleClearUavUint = 53;
 constexpr unsigned kConsoleClearUavFloat = 54;
+constexpr unsigned kConsoleSyncTopOfPipe = 131;
+constexpr unsigned kConsoleSyncBottomOfPipe = 132;
 constexpr unsigned kConsoleReset = 139;
+constexpr unsigned kConsoleOMSetSampleMask = 142;
 constexpr unsigned kConsoleBarrier = 146;
 constexpr unsigned kConsoleAllocateUpload = 148;
 
 // console_to_pc_list_slot and kListNotForwarded are in d3d12_xs_device.h (the mock tests check the table).
-static_assert(console_to_pc_list_slot(kConsoleReset) == 10 && console_to_pc_list_slot(kConsoleBarrier) == 80,
-              "the console list table names Reset and Barrier");
+static_assert(console_to_pc_list_slot(kConsoleReset) == 10 && console_to_pc_list_slot(kConsoleBarrier) == 80 &&
+                  console_to_pc_list_slot(85) == 16 && console_to_pc_list_slot(86) == 17 &&
+                  console_to_pc_list_slot(129) == 79 && console_to_pc_list_slot(28) == 52 &&
+                  console_to_pc_list_slot(29) == 53 && console_to_pc_list_slot(30) == 54,
+              "the console list table names Reset, Barrier, copies, DispatchMesh and queries");
 
 struct ListProxy {
     void** vtable;                      // +0x00
@@ -3209,15 +3283,15 @@ struct ListStats {
 };
 
 // The list tail (D3D-445). From CopyTextureRegionX on, the newer console layout sits two slots later than the older
-// one (docs/d3d12_xs_console_abi.md 5.3). The table is keyed by the older-layout slot. Only CopyTextureRegionX has a
-// measured name; the other measured pairs are named by their older slot, so that both layouts print the same text
-// for the same method.
+// one (docs/d3d12_xs_console_abi.md 5.3). The table is keyed by the older-layout slot. CopyTextureRegionX (83/85) and
+// CopyResourceX (84/86) have measured names; the other measured pairs are named by their older slot, so that both
+// layouts print the same text for the same method.
 struct ListTailName {
     unsigned older_slot;
     const char* name;
 };
 constexpr ListTailName kListTailNames[] = {
-    {83, "CopyTextureRegionX"},         {84, "tail method, older slot 84"}, {85, "tail method, older slot 85"},
+    {83, "CopyTextureRegionX"},         {84, "CopyResourceX"},              {85, "tail method, older slot 85"},
     {88, "tail method, older slot 88"}, {89, "tail method, older slot 89"}, {90, "tail method, older slot 90"},
     {93, "tail method, older slot 93"}, {94, "tail method, older slot 94"},
 };
@@ -3353,7 +3427,7 @@ bool is_list_proxy_impl(const void* list);
 constexpr bool is_list_state_slot(unsigned slot) {
     return (slot >= 20 && slot <= 25) || (slot >= 32 && slot <= 50) || slot == 59;
 }
-constexpr unsigned kConsoleBeginQuery = 56, kConsoleEndQuery = 57, kConsoleEndEvent = 60;
+constexpr unsigned kConsoleBeginQuery = 28, kConsoleEndQuery = 29, kConsoleEndEvent = 60;
 
 // The state a forwarded call set, as the real list received it (the slots with their own translation note theirs
 // in place: 32, 47-50).
@@ -3422,6 +3496,8 @@ void restart_recording(ListProxy* self) {
     self->part_has_work = false;
 }
 
+void dispatch_sample_mask(ID3D12GraphicsCommandList*, std::uint64_t);
+
 // The list cut (the comment above): false when no spare real list could be had, and the caller keeps the wait in the
 // current part's gate, ahead of its work and writes (stricter than the console; a deadlock on the part's own write is
 // bounded by the wait's timeout).
@@ -3472,7 +3548,7 @@ bool cut_list(ListProxy* self, const list_values::Wait& wait) {
     self->real = next;
     self->real_closed = false;
     self->part_has_work = false;
-    self->state.replay(next);
+    self->state.replay(next, &dispatch_sample_mask);
     const std::uint64_t cuts = list_values::counters().cuts.fetch_add(1, std::memory_order_relaxed) + 1;
     if (cuts == 1 || (cuts & (cuts - 1)) == 0)  // the first cut, then at powers of two
         std::fprintf(stderr, "[rt] d3d12_xs: a list is cut at a wait for a memory value (%llu cuts so far)\n",
@@ -3516,7 +3592,10 @@ void take_timestamp(ListProxy* self, list_values::Write& write) {
         std::lock_guard lock(device->timestamps_mutex);
         if (!device->timestamps_tried) {
             device->timestamps_tried = true;
-            device->timestamps = list_values::Timestamps::create(device->real);
+            {
+                const InternalDeviceChildGuard internal_child;
+                device->timestamps = list_values::Timestamps::create(device->real);
+            }
             std::fprintf(stderr, device->timestamps
                                      ? "[rt] d3d12_xs: list timestamp writes take the GPU's timestamp at their place\n"
                                      : "[rt] d3d12_xs: no timestamp query heap: list timestamp writes take the CPU's "
@@ -3671,6 +3750,110 @@ void log_refused_barrier(const char* reason, UINT32 count, const void* groups) {
                  reason, count, groups);
 }
 
+using SampleMaskHook = bool (*)(ID3D12GraphicsCommandList*, std::uint64_t);
+std::atomic<SampleMaskHook> g_sample_mask_hook{nullptr};
+std::atomic<int> g_sample_mask_env{-1};
+
+bool sample_mask_enabled() {
+    int cached = g_sample_mask_env.load(std::memory_order_acquire);
+    if (cached < 0) {
+        wchar_t v[4]{};
+        const DWORD n = GetEnvironmentVariableW(L"LEONIDA_SAMPLE_MASK", v, 4);
+        cached = (n == 1 && v[0] == L'0') ? 0 : 1;
+        g_sample_mask_env.store(cached, std::memory_order_release);
+    }
+    return cached != 0;
+}
+
+void dispatch_sample_mask(ID3D12GraphicsCommandList* real, std::uint64_t mask) {
+    if (!sample_mask_enabled()) return;
+    if (SampleMaskHook hook = g_sample_mask_hook.load(std::memory_order_acquire)) {
+        hook(real, mask);
+        return;
+    }
+#ifdef LEONIDA_VULKAN_DEVICE
+    rt::d3d12::record_sample_mask(real, mask);
+#else
+    (void)real;
+    (void)mask;
+#endif
+}
+
+// OMSetSampleMaskX(mask): console list slot 142 (0x470) in the newer console layout.
+void record_console_sample_mask(ListProxy* self, std::uint64_t mask) {
+    if (!sample_mask_enabled()) return;
+    const std::uint8_t pixels = leonida::quad_pixels(mask);
+    if (pixels != leonida::kFullPixelMask) {
+        static std::atomic<bool> logged{false};
+        if (first_call(logged))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: list slot 142 (OMSetSampleMaskX) active (first non-trivial mask "
+                         "0x%llx -> quad 0x%x; LEONIDA_SAMPLE_MASK=0 disables)\n",
+                         static_cast<unsigned long long>(mask), unsigned(pixels));
+    }
+    if (self->track_state) self->state.sample_mask(mask);
+    dispatch_sample_mask(self->real, mask);
+}
+
+using PipelineSyncHook = bool (*)(ID3D12GraphicsCommandList*, unsigned, std::uint64_t, std::uint64_t, std::uint64_t,
+                                  std::uint64_t);
+std::atomic<PipelineSyncHook> g_pipeline_sync_hook{nullptr};
+
+// SyncTopOfPipeX / SyncBottomOfPipeX: console list slots 131 (+0x418) and 132 (+0x420) in the newer console layout
+// (slots 129 and 130 in the older layout). Emits a full global pipeline memory barrier covering compute UAV/PSB writes
+// to subsequent vertex/index/mesh/indirect/transfer/shader reads.
+void record_console_pipeline_sync(ListProxy* self, unsigned slot, std::uint64_t flags, std::uint64_t control,
+                                  std::uint64_t address, std::uint64_t size) {
+    if (self->bundle) return;  // D3D12 forbids barriers inside bundles
+    const bool top_of_pipe = (slot == kConsoleSyncTopOfPipe || slot == 129);
+    static std::atomic<bool> logged_top{false}, logged_bottom{false};
+    if (first_call(top_of_pipe ? logged_top : logged_bottom))
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: list slot %u (%s) active (flags=0x%llx control=0x%llx addr=0x%llx size=0x%llx; "
+                     "emitting global pipeline memory barrier)\n",
+                     slot, top_of_pipe ? "SyncTopOfPipeX" : "SyncBottomOfPipeX",
+                     static_cast<unsigned long long>(flags), static_cast<unsigned long long>(control),
+                     static_cast<unsigned long long>(address), static_cast<unsigned long long>(size));
+    if (PipelineSyncHook hook = g_pipeline_sync_hook.load(std::memory_order_acquire)) {
+        hook(self->real, slot, flags, control, address, size);
+        return;
+    }
+#ifdef LEONIDA_VULKAN_DEVICE
+    if (rt::d3d12::record_pipeline_sync(self->real)) return;
+#endif
+    // Fallback for non-Vulkan PC/mock command lists: emit a global aliasing ResourceBarrier (PC slot 26).
+    if (self->real && self->pc_slot_count > 26) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.Aliasing.pResourceBefore = nullptr;
+        barrier.Aliasing.pResourceAfter = nullptr;
+        using BarrierFn = void(WINAPI*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+        auto** const real_vtable = *reinterpret_cast<void***>(self->real);
+        reinterpret_cast<BarrierFn>(real_vtable[26])(self->real, 1, &barrier);
+    }
+}
+
+using CopyMemoryHook = bool (*)(ID3D12GraphicsCommandList*, std::uint64_t, std::uint64_t, std::uint64_t);
+std::atomic<CopyMemoryHook> g_copy_memory_hook{nullptr};
+
+// CopyMemoryToMemoryX(dstVA, srcVA, sizeBytes, flags): console list slot 62 (older layout slot 60).
+void record_console_copy_memory(ListProxy* self, std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
+    if (!dst_va || !src_va || !size || dst_va > UINT64_MAX - size || src_va > UINT64_MAX - size) return;
+    const std::uint64_t dst = upload_translate(self->device, dst_va);
+    const std::uint64_t src = upload_translate(self->device, src_va);
+    self->part_has_work = true;
+    if (CopyMemoryHook hook = g_copy_memory_hook.load(std::memory_order_acquire)) {
+        hook(self->real, dst, src, size);
+        return;
+    }
+#ifdef LEONIDA_VULKAN_DEVICE
+    rt::d3d12::record_copy_memory(self->real, dst, src, size);
+#else
+    (void)dst, (void)src;
+#endif
+}
+
 template <unsigned Slot>
 std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -3723,6 +3906,30 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
                 }
             }
 #endif
+            if constexpr (Slot == 62) {
+                if (layout != kConsoleLayoutOlder) {
+                    record_console_copy_memory(self, a1, a2, a3);
+                    return 0;
+                }
+            }
+            if constexpr (Slot == kConsoleOMSetSampleMask) {
+                if (layout != kConsoleLayoutOlder) {
+                    record_console_sample_mask(self, a1);
+                    return 0;
+                }
+            }
+            if constexpr (Slot == kConsoleSyncTopOfPipe || Slot == kConsoleSyncBottomOfPipe) {
+                if (layout != kConsoleLayoutOlder) {
+                    record_console_pipeline_sync(self, Slot, a1, a2, a3, a4);
+                    return 0;
+                }
+            }
+            if constexpr (Slot == 130) {
+                if (layout == kConsoleLayoutOlder) {
+                    record_console_pipeline_sync(self, Slot, a1, a2, a3, a4);
+                    return 0;
+                }
+            }
             if constexpr (Slot == kConsoleAllocateUpload) {
                 return upload_alloc(self->device, a1, a2);  // (size, alignment); the comment at UploadChunk
             }
@@ -3737,6 +3944,18 @@ std::uint64_t WINAPI list_slot(ListProxy* self, std::uint64_t a1, std::uint64_t 
             }
             return 0;  // unmodelled console slot: recorded above, never a PC call
         } else {
+            if constexpr (Slot == 60) {
+                if (layout == kConsoleLayoutOlder) {
+                    record_console_copy_memory(self, a1, a2, a3);
+                    return 0;
+                }
+            }
+            if constexpr (Slot == 129) {
+                if (layout == kConsoleLayoutOlder) {
+                    record_console_pipeline_sync(self, Slot, a1, a2, a3, a4);
+                    return 0;
+                }
+            }
             if (pc >= self->pc_slot_count) {
                 static std::atomic<bool> beyond_warned[kListSlots];
                 bool expected = false;
@@ -3984,6 +4203,7 @@ void WINAPI list_om_set_depth_bounds(ListProxy* self, FLOAT min, FLOAT max) {
         return;
     }
     if (kPcOMSetDepthBounds >= self->pc_slot_count) return;
+    if (self->track_state) self->state.depth_bounds(min, max);
     using Fn = void(WINAPI*)(IUnknown*, FLOAT, FLOAT);
     auto** const real_vtable = *reinterpret_cast<void***>(self->real);
     reinterpret_cast<Fn>(real_vtable[kPcOMSetDepthBounds])(self->real, min, max);
@@ -4027,7 +4247,9 @@ IUnknown* list_real_or_null(const void* object) {
 // lock, so the fence values rise in submission order.
 class ValueSubmission {
 public:
-    explicit ValueSubmission(ChildProxy* queue) : queue_(queue) {}
+    explicit ValueSubmission(ChildProxy* queue, UINT reserve_lists = 0) : queue_(queue) {
+        if (reserve_lists) group_.reserve(reserve_lists);
+    }
 
     void add(ID3D12CommandList* list) { group_.push_back(list); }
 
@@ -4035,9 +4257,18 @@ public:
               const std::vector<list_values::Wait>& gate, const std::vector<list_values::Write>& writes) {
         // Pre-writes land with the group before the gate: behind the work submitted so far, before the queue stands
         // at the gate (stand_at submits the group first when a wait is unmet). A met gate is no gate: they then land
-        // behind the part, with its writes. The memory is read once here, for both.
+        // behind the part, with its writes. Evaluate each wait once into unmet_scratch_ so stand_at avoids repeating
+        // ReadProcessMemory loops when flush() has no prior group or writes to submit.
         bool met = true;
-        for (const list_values::Wait& w : gate) met = met && list_values::met_now(w);
+        if (!gate.empty()) {
+            unmet_scratch_.clear();
+            for (const list_values::Wait& w : gate) {
+                if (!list_values::met_now(w)) {
+                    unmet_scratch_.push_back(w);
+                    met = false;
+                }
+            }
+        }
         for (const list_values::Write& write : pre_writes) {
             writes_.push_back(write);
             // Landing before the part has run, a GPU timestamp of the part's would not be written yet: the CPU's
@@ -4050,7 +4281,8 @@ public:
     }
 
     void flush() {
-        if (!group_.empty()) {
+        const bool bare = group_.empty();
+        if (!bare) {
             using ExecuteFn = void(WINAPI*)(void*, std::uint64_t, ID3D12CommandList* const*);
             reinterpret_cast<ExecuteFn>(queue_->real_vtable[kQueueExecuteCommandLists])(
                 queue_->real, static_cast<std::uint64_t>(group_.size()), group_.data());
@@ -4062,7 +4294,7 @@ public:
             const std::uint64_t value = ++values->written_value;
             if (SUCCEEDED(signal(values->written, value))) {
                 values->written->SetEventOnCompletion(value, list_values::Pump::get().wake());
-                list_values::Pump::get().add_writes(queue_->values, value, std::move(writes_));
+                list_values::Pump::get().add_writes(queue_->values, value, std::move(writes_), bare);
             } else {
                 // Nothing would ever say when they may land: dropped, as without fences.
                 list_values::bump(list_values::counters().writes_failed, writes_.size());
@@ -4090,13 +4322,18 @@ private:
             list_values::bump(counters.waits_met_at_submit, waits.size());
             return;
         }
+        // Count the subset of waits in `waits` that already compared true in part().
+        if (waits.size() > unmet_scratch_.size())
+            list_values::bump(counters.waits_met_at_submit, waits.size() - unmet_scratch_.size());
         // The work before the wait goes first; its writes are in flight from here on, so a relay can find them.
-        flush();
+        const bool had_work = !group_.empty() || !writes_.empty();
+        if (had_work) flush();
         list_values::QueueValues* values = queue_->values.get();
         if (!values) return;  // no fences: the wait runs on, as before
         std::vector<list_values::Wait> unmet;
-        for (const list_values::Wait& w : waits) {
-            if (list_values::met_now(w)) {
+        unmet.reserve(unmet_scratch_.size());
+        for (const list_values::Wait& w : unmet_scratch_) {
+            if (had_work && list_values::met_now(w)) {
                 list_values::bump(counters.waits_met_at_submit);
                 continue;
             }
@@ -4115,13 +4352,14 @@ private:
         if (unmet.empty()) return;
         const std::uint64_t value = ++values->gate_value;
         list_values::bump(counters.gates_held);
-        list_values::Pump::get().add_gate(queue_->values, value, std::move(unmet));
         wait(values->gate, value);
+        list_values::Pump::get().add_gate(queue_->values, value, std::move(unmet));
     }
 
     ChildProxy* queue_;
     std::vector<ID3D12CommandList*> group_;
     std::vector<list_values::Write> writes_;
+    std::vector<list_values::Wait> unmet_scratch_;
 };
 
 bool execute_with_values(ChildProxy* self, UINT count, void* const* lists) {
@@ -4137,7 +4375,7 @@ bool execute_with_values(ChildProxy* self, UINT count, void* const* lists) {
             std::fprintf(stderr, "[rt] d3d12_xs: no fences for list memory writes and waits: their parts run "
                                  "without them\n");
     }
-    ValueSubmission submission(self);
+    ValueSubmission submission(self, count);
     for (UINT i = 0; i < count; ++i) {
         if (!is_list_proxy_impl(lists[i])) {
             const std::uint64_t entry = unwrap_object(reinterpret_cast<std::uint64_t>(lists[i]));
@@ -4733,15 +4971,14 @@ HRESULT proxy_unwrapping_call(DeviceProxy* self, std::uint64_t a1, std::uint64_t
     return static_cast<HRESULT>(static_cast<std::uint32_t>(forward_device<Slot>(self, r1, r2, r3, r4, a5)));
 }
 
-// A console descriptor heap carries a size as well as an address, and that size is 32 bytes per descriptor. A PC
-// desc's trailing words are whatever the caller holds next; they do not encode NumDescriptors * 32, so this
-// separates the two layouts without guessing anything about the address itself.
+// A console descriptor heap carries a size as well as an address, and that size is NumDescriptors * stride (16 bytes
+// per sampler S#, 32 bytes per view/RTV/DSV). A PC desc's trailing words are whatever the caller holds next; they do
+// not encode NumDescriptors * stride, so this separates the two layouts without guessing anything about the address.
 static bool console_heap_range_plausible(const D3D12_DESCRIPTOR_HEAP_DESC* desc, std::uint64_t address,
-                                         std::uint64_t size) {
-    constexpr std::uint64_t kConsoleDescriptorSize = 32;
-    if (address == 0 || size == 0) return false;
-    if (desc->NumDescriptors == 0 || desc->NumDescriptors > (0xFFFFFFFFull / kConsoleDescriptorSize)) return false;
-    if (size != static_cast<std::uint64_t>(desc->NumDescriptors) * kConsoleDescriptorSize) return false;
+                                         std::uint64_t size, std::uint64_t stride) {
+    if (address == 0 || size == 0 || stride == 0) return false;
+    if (desc->NumDescriptors == 0 || desc->NumDescriptors > (0xFFFFFFFFull / stride)) return false;
+    if (size != static_cast<std::uint64_t>(desc->NumDescriptors) * stride) return false;
     return true;
 }
 
@@ -4812,14 +5049,14 @@ HRESULT proxy_create_descriptor_heap(DeviceProxy* self, const D3D12_DESCRIPTOR_H
             }
             // A non-zero word is not evidence of that layout - the bytes after a PC desc are whatever the caller holds
             // next, and they are almost always readable and non-zero. The size has to agree with the descriptor count
-            // (32 bytes each, the console's and this layer's stride), and the range has to be the title's writable
+            // (16 bytes per sampler S#, 32 bytes per view/RTV/DSV), and the range has to be the title's writable
             // memory; otherwise the PC heap stands (a read-only or mismatched range falls back). Physical pages are
             // committed on first touch (xmem), so the range's pages are committed first, as slot 133 does: a range the
             // title mapped but has not written yet is still reserved and would read as not writable.
             // The range may also lie under a slot-133 shadow or a title window whose write watch made its pages
             // read-only (the title places a buffer over the memory it carves the heap from); those pages are the
             // title's writable memory all the same, so they are pinned writable while the range is checked.
-            const bool plausible = console_heap_range_plausible(desc, address, size) && address <= UINTPTR_MAX - size;
+            const bool plausible = console_heap_range_plausible(desc, address, size, stride) && address <= UINTPTR_MAX - size;
             std::uint64_t pin = 0;
             if (plausible) {
                 if (const PlacedAtVaPagesHook pages = g_placed_at_va_pages.load(std::memory_order_acquire))
@@ -5038,8 +5275,10 @@ void proxy_copy_descriptors_simple(DeviceProxy* self, UINT num_descriptors, D3D1
         const std::uint64_t n = ++copies;
         if (n <= 24 || n % 600 == 0 || n % 600 == 1) {
             std::uint32_t w[8]{};
-            if (dest.ptr && num_descriptors && accessible_range(reinterpret_cast<const void*>(dest.ptr), sizeof w, false))
-                std::memcpy(w, reinterpret_cast<const void*>(dest.ptr), sizeof w);  // a handle need not be CPU memory (mocks)
+            const std::size_t preview_bytes = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 16 : sizeof w;
+            if (dest.ptr && num_descriptors &&
+                accessible_range(reinterpret_cast<const void*>(dest.ptr), preview_bytes, false))
+                std::memcpy(w, reinterpret_cast<const void*>(dest.ptr), preview_bytes);  // a handle need not be CPU memory (mocks)
             std::fprintf(stderr, "[rt] fsdraw: CopyDescriptorsSimple #%llu n %u type %d dest 0x%llx -> 0x%llx src 0x%llx -> "
                                  "0x%llx first slot now [%08x %08x %08x %08x %08x %08x %08x %08x]\n",
                          static_cast<unsigned long long>(n), num_descriptors, int(type),
@@ -5146,13 +5385,13 @@ void proxy_create_sampler_x(DeviceProxy* self, const D3D12_SAMPLER_DESC* desc, s
             std::fprintf(stderr, "[rt] d3d12_xs: slot 61 CreateSamplerX without a description (skipped)\n");
         return;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+    const D3D12_CPU_DESCRIPTOR_HANDLE custom{static_cast<SIZE_T>(dest)};
     // A destination in the title's own descriptor range is translated to the real heap's, as device slots 17 to 24 do.
-    handle = translate_cpu_handle(self, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dest)});
+    const D3D12_CPU_DESCRIPTOR_HANDLE handle = translate_cpu_handle(self, custom);
     self->real->CreateSampler(desc, handle);
     // And stored at the title's address for a title-backed heap, as slot 22 does: a title that copies its samplers
     // from that memory would otherwise copy zeros.
-    local_write_through(self, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dest)}, 1);
+    local_write_through(self, custom, 1);
 }
 
 // The Xbox slot 67 creates a compute pipeline from native GPU code: (desc, riid, out), named
@@ -6508,9 +6747,16 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             if (riid && self->native_graphics)
                 hr = proxy_create_native_graphics(self, reinterpret_cast<const void*>(a1), *riid,
                                                   reinterpret_cast<void**>(a3));
-            if (hr == E_NOTIMPL)
+            if (hr == E_NOTIMPL) {
+                static std::atomic<bool> logged_slot57_fallback{false};
+                if (!logged_slot57_fallback.exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr,
+                                 "[rt] d3d12_xs: slot 57 native graphics PSO fell back to "
+                                 "proxy_create_graphics_pipeline_from_native_code (native_graphics=%d)\n",
+                                 self->native_graphics ? 1 : 0);
                 hr = proxy_create_graphics_pipeline_from_native_code(
                     self, reinterpret_cast<const void*>(a1), riid, reinterpret_cast<void**>(a3));
+            }
             return hr_to_u64(d3d12_trace::result("XboxID3D12Device::CreateNativeGraphicsPipelineState", hr));
         }
         note_slot(57);
@@ -7120,8 +7366,9 @@ const char* list_tail_slot_name(unsigned slot, unsigned char console_layout) {
 // Every counter of list_values::Counters, by name: the stats and their reset stay in step.
 #define LEONIDA_LIST_VALUE_COUNTERS(X)                                                                         \
     X(writes_recorded) X(writes_landed) X(writes_failed) X(waits_recorded) X(waits_met_at_submit)            \
-    X(waits_relayed) X(gates_held) X(gates_met) X(gates_timed_out) X(cuts) X(cuts_deferred) X(cut_failures)  \
-    X(gates_short) X(demotions) X(late_met) X(bundle_ops) X(releases) X(release_us) X(release_us_max)        \
+    X(waits_relayed) X(gates_held) X(gates_met) X(gates_released) X(released_present) X(released_cycle)      \
+    X(released_stalled) X(released_lost) X(met_after_release) X(cuts) X(cuts_deferred) X(cut_failures)        \
+    X(bundle_ops) X(releases) X(release_us) X(release_us_max)                                                 \
     X(pass_us_max) X(release_stalls) X(remaps_now) X(remaps_deferred) X(remaps_failed) X(remap_wait_us_max)    \
     X(stamps_gpu) X(stamps_cpu) X(labels_handed) X(writes_arena) X(writes_title_pages)
 
@@ -7139,10 +7386,44 @@ void reset_list_value_stats() {
 #define LEONIDA_RESET(name) c.name.store(0, std::memory_order_relaxed);
     LEONIDA_LIST_VALUE_COUNTERS(LEONIDA_RESET)
 #undef LEONIDA_RESET
+    c.gpu_relay_downgraded_bare.store(0, std::memory_order_relaxed);
+    c.gpu_relay_downgraded_val.store(0, std::memory_order_relaxed);
 }
 #undef LEONIDA_LIST_VALUE_COUNTERS
 
-void set_list_value_wait_timeout_ms(unsigned ms) { list_values::Pump::get().set_timeout_ms(ms); }
+void set_list_value_signal_submitted_hook(bool (*hook)(ID3D12Fence*, std::uint64_t)) {
+    list_values::signal_submitted_hook() = hook;
+}
+
+static std::atomic<bool (*)(ID3D12Fence*, std::uint64_t, ID3D12Fence*, std::uint64_t)> g_list_value_relay_hook{nullptr};
+
+void set_list_value_relay_wait_hook(bool (*hook)(ID3D12Fence*, std::uint64_t, ID3D12Fence*, std::uint64_t)) {
+    g_list_value_relay_hook.store(hook, std::memory_order_release);
+    list_values::relay_wait_hook() =
+        hook ? +[](ID3D12Fence* gate, std::uint64_t gate_value,
+                   std::span<const list_values::RelayTarget> targets) -> bool {
+            auto* fn = g_list_value_relay_hook.load(std::memory_order_acquire);
+            return fn && !targets.empty() && fn(gate, gate_value, targets[0].fence, targets[0].value);
+        }
+             : nullptr;
+}
+
+void set_copy_memory_hook(bool (*hook)(ID3D12GraphicsCommandList*, std::uint64_t, std::uint64_t, std::uint64_t)) {
+    g_copy_memory_hook.store(hook, std::memory_order_release);
+}
+
+void set_sample_mask_hook(bool (*hook)(ID3D12GraphicsCommandList*, std::uint64_t)) {
+    g_sample_mask_hook.store(hook, std::memory_order_release);
+}
+
+void refresh_sample_mask_env() { g_sample_mask_env.store(-1, std::memory_order_release); }
+
+void set_pipeline_sync_hook(bool (*hook)(ID3D12GraphicsCommandList*, unsigned, std::uint64_t, std::uint64_t,
+                                         std::uint64_t, std::uint64_t)) {
+    g_pipeline_sync_hook.store(hook, std::memory_order_release);
+}
+
+void note_list_value_present() { list_values::Pump::get().note_present(); }
 
 void set_list_values_enabled(bool on) { list_values::set_enabled(on); }
 

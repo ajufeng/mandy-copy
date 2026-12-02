@@ -87,10 +87,10 @@ impl Config {
         };
         let cache_dir = env_path("LEONIDA_CACHE_DIR")
             .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
+            .map_or_else(|| default_dir("cache", &env), Ok)?;
         let data_dir = env_path("LEONIDA_DATA_DIR")
             .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .map_or_else(|| default_dir("data", &env), Ok)?;
         Ok(Config {
             game_dir: env_path("LEONIDA_GAME_DIR").or(file.game_dir),
             cache_dir,
@@ -135,11 +135,12 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 }
 
 /// `%LOCALAPPDATA%/leonida/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+fn default_dir(name: &str, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
+    let base = non_empty("LOCALAPPDATA")
+        .or_else(|| non_empty("XDG_CACHE_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| non_empty("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set LEONIDA_CACHE_DIR and LEONIDA_DATA_DIR")?;
     Ok(base.join("leonida").join(name))
 }
@@ -156,7 +157,11 @@ mod tests {
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "LEONIDA_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| match k {
+            "LEONIDA_GAME_DIR" => Some(OsString::from("from-env")),
+            "LOCALAPPDATA" => Some(OsString::from("local")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
@@ -168,7 +173,11 @@ mod tests {
             game_dir: Some("from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "LEONIDA_GAME_DIR").then(OsString::new);
+        let env = |k: &str| match k {
+            "LEONIDA_GAME_DIR" => Some(OsString::new()),
+            "LOCALAPPDATA" => Some(OsString::from("local")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
@@ -179,7 +188,11 @@ mod tests {
             test_titles: vec!["from-file".into()],
             ..Default::default()
         };
-        let env = |k: &str| (k == "LEONIDA_TEST_TITLES").then(OsString::new);
+        let env = |k: &str| match k {
+            "LEONIDA_TEST_TITLES" => Some(OsString::new()),
+            "LOCALAPPDATA" => Some(OsString::from("local")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
@@ -188,7 +201,11 @@ mod tests {
     fn test_titles_env_splits_paths() {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
-        let env = |k: &str| (k == "LEONIDA_TEST_TITLES").then(|| value.clone());
+        let env = |k: &str| match k {
+            "LEONIDA_TEST_TITLES" => Some(value.clone()),
+            "LOCALAPPDATA" => Some(OsString::from("local")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
@@ -222,6 +239,32 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.cache_subdir("x").is_err());
+    }
+
+    #[test]
+    fn empty_user_dir_env_values_fall_back_and_missing_dirs_error() {
+        let with_xdg = |k: &str| match k {
+            "LOCALAPPDATA" => Some(OsString::new()),
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/xdg")),
+            _ => None,
+        };
+        let cfg = Config::resolve(FilePaths::default(), None, with_xdg).unwrap();
+        assert_eq!(cfg.cache_dir, PathBuf::from("/tmp/xdg/leonida/cache"));
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/xdg/leonida/data"));
+
+        let with_home = |k: &str| match k {
+            "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("/tmp/home")),
+            _ => None,
+        };
+        let cfg = Config::resolve(FilePaths::default(), None, with_home).unwrap();
+        assert_eq!(cfg.cache_dir, PathBuf::from("/tmp/home/.cache/leonida/cache"));
+
+        let all_empty = |k: &str| match k {
+            "LOCALAPPDATA" | "XDG_CACHE_HOME" | "HOME" => Some(OsString::new()),
+            _ => None,
+        };
+        assert!(Config::resolve(FilePaths::default(), None, all_empty).is_err());
     }
 
     #[test]
