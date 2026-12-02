@@ -181,6 +181,26 @@ class MenuChoiceTests(unittest.TestCase):
         self.assertNotIn("LEONIDA_FRAME_GEN", ran["settings"])
         self.assertEqual(self.saved(), {})
 
+    def test_a_typed_ray_tracing_path_replaces_the_menus_other_one(self):
+        # -HardwareRT runs in place of -RayTracing: a saved software builder would run beside typed hardware rays.
+        hardware = {"LEONIDA_HW_RT": "1", "LEONIDA_AMBIENT": "0", "LEONIDA_RT_RESOLVE": "1",
+                    "LEONIDA_ACTIVATE_RAYS": "1"}
+        self.menu.write_text("LEONIDA_BVH_BUILDER=1\r\nLEONIDA_AMBIENT=1\r\nLEONIDA_PANEL=1\r\n", encoding="utf-8")
+        ran = self.start(hardware, typed=["HardwareRT"])
+        self.assertEqual(ran["settings"]["LEONIDA_HW_RT"], "1")
+        self.assertEqual(ran["settings"]["LEONIDA_AMBIENT"], "0")
+        self.assertNotIn("LEONIDA_BVH_BUILDER", ran["settings"])
+        self.assertEqual(self.saved(), {"LEONIDA_PANEL": "1"})
+        self.menu.write_text("LEONIDA_HW_RT=1\r\n", encoding="utf-8")
+        ran = self.start({"LEONIDA_BVH_BUILDER": "1", "LEONIDA_AMBIENT": "0"}, typed=["RayTracing"])
+        self.assertEqual(ran["settings"]["LEONIDA_BVH_BUILDER"], "1")
+        self.assertNotIn("LEONIDA_HW_RT", ran["settings"])
+        self.assertEqual(self.saved(), {})
+        # The menu's restart replays the switches of the start before: the hardware rays it saved stay.
+        self.menu.write_text("LEONIDA_HW_RT=1\r\n", encoding="utf-8")
+        ran = self.start({"LEONIDA_BVH_BUILDER": "1", "LEONIDA_AMBIENT": "0"}, typed=["RayTracing"], restart=True)
+        self.assertEqual(ran["settings"]["LEONIDA_HW_RT"], "1")
+
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
 class MenuRestartArgsTests(unittest.TestCase):

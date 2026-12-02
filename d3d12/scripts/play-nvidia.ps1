@@ -593,7 +593,10 @@ $switchSettings = @{
     Aspect = 'LEONIDA_ASPECT'
     PresentScale = 'LEONIDA_PRESENT_SCALE'
     Adapter = 'LEONIDA_ADAPTER'
-    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
+    # The title's rays run one way or the other (-HardwareRT in place of -RayTracing): a typed one replaces the menu's
+    # other, which would otherwise run beside it.
+    RayTracing = 'LEONIDA_BVH_BUILDER', 'LEONIDA_HW_RT', 'LEONIDA_AMBIENT'
+    HardwareRT = 'LEONIDA_HW_RT', 'LEONIDA_BVH_BUILDER', 'LEONIDA_AMBIENT'
     Quality = 'LEONIDA_RELAY', 'LEONIDA_CARD_STEPS'
 }
 $typedNames = if ($PSBoundParameters.ContainsKey('Typed')) { @($Typed) } else { @($PSBoundParameters.Keys) }
