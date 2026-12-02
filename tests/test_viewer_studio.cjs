@@ -66,7 +66,8 @@ function loadStudio() {
     vm.runInContext(script, context);
     vm.runInContext(`
         scene = { objects: new Set(), add(o) { this.objects.add(o); }, remove(o) { this.objects.delete(o); } };
-        camera = { position: new THREE.Vector3().set(0, 2, 5) };
+        camera = { position: new THREE.Vector3().set(0, 2, 5), near: 0.1, far: 1000, projections: 0,
+            updateProjectionMatrix() { this.projections++; } };
         controls = {
             target: new THREE.Vector3().set(0, 0, 0), update() {},
             saveState() { this.eye = camera.position.toArray(); this.center = this.target.toArray(); },
@@ -177,6 +178,25 @@ test('a completed model timer leaves the next model loading bar visible', () => 
     assert.equal(bar.style.transform, 'scaleX(0)');
 });
 
+test('the camera fit keeps a 2 cm prop and a 600 m terrain tile between the near and far planes', () => {
+    for (const [x, y, z] of [[0.02, 0.02, 0.02], [5, 1.5, 2], [600, 40, 600]]) {
+        const studio = loadStudio();
+        studio.context.boxSize = { x, y, z };
+        studio.run(`THREE.Box3 = class { setFromObject() { return this; } getCenter(v) { return v; }
+            getSize(v) { return Object.assign(v, boxSize); } };
+            loadModel('/models/a.glb', 'a.glb', '', 1);`);
+        studio.loads[0].onLoad({ scene: fakeModel() });
+        // The camera sits at maxDim * (1.5, 1.2, 1.8) from the centred model; every point of the model's box is
+        // within half its diagonal of the centre.
+        const maxDim = Math.max(x, y, z), distance = maxDim * Math.hypot(1.5, 1.2, 1.8);
+        const radius = Math.hypot(x, y, z) / 2;
+        const camera = studio.run('camera');
+        assert.ok(camera.near < distance - radius, `${maxDim} m: near ${camera.near} clips the model`);
+        assert.ok(camera.far > distance + radius, `${maxDim} m: far ${camera.far} clips the model`);
+        assert.ok(camera.projections > 0, 'the projection is rebuilt with the new planes');
+    }
+});
+
 test('switching models in clay mode disposes the old model\'s geometry, material and texture, not the clay', () => {
     const studio = loadStudio();
     const [modelA, modelB] = [fakeModel(), fakeModel()];
@@ -235,6 +255,79 @@ test('paging a large model category keeps one page and restores the selected row
     const filtered = studio.elements.get('model-list').children[0].children[1];
     assert.match(filtered.children[0].children[0].innerHTML, /model-10000\.glb/);
     assert.equal(filtered.children.length, 1);
+});
+
+test('switching to EU relabels the stats panel, the buttons, the texture gallery and the empty lists', async () => {
+    const studio = loadStudio();
+    const ids = ['stat-name', 'stat-category', 'stat-triangles', 'stat-vertices', 'stat-size'];
+    // In the page each label is the text node in front of its value: <div>Модель: <b id="stat-name">.
+    const labels = ids.map(id => (studio.context.document.getElementById(id).previousSibling = { nodeValue: '' }));
+    studio.context.fetch = async () => ({ json: async () => ({ textures: [] }) });
+    await studio.run('loadTextures()');
+    studio.run('renderCategoryChips({}); renderAccordionList();');
+    const allChip = studio.elements.get('category-chips').children[0];
+    studio.elements.set('chip-all', allChip);
+    assert.equal(allChip.innerText, 'Все (0)');
+    assert.equal(studio.elements.get('tex-count').innerText, '0 текстур найдено');
+    assert.equal(visibleText(studio.elements.get('textures-grid').innerHTML), 'Текстуры не найдены');
+    assert.equal(visibleText(studio.elements.get('model-list').innerHTML), 'Ничего не найдено');
+
+    studio.run(`setLanguage('eu')`);
+    assert.deepEqual(labels.map(label => label.nodeValue),
+        ['Model: ', 'Category: ', 'Polygons (triangles): ', 'Vertices: ', 'File size: ']);
+    assert.equal(studio.elements.get('btn-reset-camera').innerText, 'Reset Camera');
+    assert.equal(studio.elements.get('tex-heading').innerText, 'Texture Gallery (DDS & PNG)');
+    assert.equal(allChip.innerText, 'All (0)');
+    assert.equal(studio.elements.get('tex-count').innerText, '0 textures found');
+    assert.equal(visibleText(studio.elements.get('textures-grid').innerHTML), 'No textures found');
+    assert.equal(visibleText(studio.elements.get('model-list').innerHTML), 'No models found');
+
+    studio.context.textures = Array.from({ length: 81 }, () => ({ name: 'a.png', format: 'PNG Image', size: 4, preview: '/a.png' }));
+    studio.run('allTextures = textures; renderTexturesGrid();');
+    assert.equal(visibleText(studio.elements.get('textures-grid').children.at(-1).innerHTML), 'Show all (1 more)');
+    studio.context.fetch = async () => { throw new Error('offline'); };
+    await studio.run('loadTextures()');
+    assert.equal(studio.elements.get('tex-count').innerText, 'Could not load the textures');
+});
+
+test('category chips and headers show the catNames of the chosen language and keep the server name as the filter', () => {
+    const studio = loadStudio();
+    studio.context.models = [
+        { name: 'car.glb', folder: 'veh', category: 'Транспорт (Vehicles)', size: 4, url: '/models/car.glb' },
+        { name: 'odd.glb', folder: 'x', category: 'Custom', size: 4, url: '/models/odd.glb' },
+    ];
+    studio.run(`allModels = models; renderCategoryChips({'Транспорт (Vehicles)': 1, Custom: 1}); renderAccordionList();`);
+    const chips = () => studio.elements.get('category-chips').children.slice(1).map(chip => chip.innerText);
+    const headers = () => studio.elements.get('model-list').children.map(group => visibleText(group.children[0].innerHTML).trim());
+    assert.deepEqual(chips(), ['Транспорт (1)', 'Custom (1)']);
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Транспорт', 'Custom']);
+
+    studio.run(`setLanguage('eu')`);
+    assert.deepEqual(chips(), ['Vehicles (1)', 'Custom (1)']);
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Vehicles', 'Custom']);
+    // The chip still filters by the server's name.
+    studio.run(`selectCategory('Транспорт (Vehicles)', document.getElementById('category-chips').children[1])`);
+    assert.equal(studio.run('activeCategory'), 'Транспорт (Vehicles)');
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Vehicles']);
+});
+
+test('model search matches the category name shown in the chosen language, not only the server name', () => {
+    const studio = loadStudio();
+    studio.context.models = [
+        { name: 'tree.glb', folder: 'x', category: 'Растительность (Nature)', size: 4, url: '/models/tree.glb' },
+        { name: 'car.glb', folder: 'y', category: 'Транспорт (Vehicles)', size: 4, url: '/models/car.glb' },
+    ];
+    studio.run(`currentLang = 'eu'; allModels = models; renderAccordionList();`);
+    const search = query => {
+        studio.context.query = query;
+        studio.run(`document.getElementById('model-search').value = query; onModelSearch();`);
+        return studio.elements.get('model-list').children.map(group => visibleText(group.children[0].innerHTML).trim().split(/\s+/)[0]);
+    };
+    // "Vegetation" is only in the EU label "Vegetation & Nature", not in the server's name.
+    assert.deepEqual(search('Vegetation'), ['Vegetation']);
+    // The server's name still matches, in either language.
+    assert.deepEqual(search('Транспорт'), ['Vehicles']);
+    assert.deepEqual(search('Nature'), ['Vegetation']);
 });
 
 test('each model category pages independently, including a partial last page', () => {
@@ -461,4 +554,85 @@ test('hostile texture preview URLs and format labels render escaped across both 
             }
         }
     }
+});
+
+// A model as GLTFLoader returns it: two meshes share Body, a third has a material array, one node is not a mesh.
+function inspectedModel(bodyName = 'Body') {
+    const texture = image => ({ isTexture: true, image, dispose() {} });
+    const albedo = texture({ width: 1024, height: 512 });
+    const body = { name: bodyName, map: albedo, normalMap: texture({ naturalWidth: 512, naturalHeight: 512, width: 0 }),
+        roughnessMap: null, emissiveMap: albedo, aoMap: texture(null), dispose() {} };
+    const flat = { name: '', vertexColors: false, map: null, dispose() {} };
+    const painted = { name: 'Decals', vertexColors: true, map: null, dispose() {} };
+    const mesh = material => ({ isMesh: true, material, userData: {},
+        geometry: { attributes: { position: { count: 3 } }, index: null, dispose() {} } });
+    // disposeModel calls dispose() on a material array itself (claimed separately as VIEWER-DISPOSE-RESOURCES), so the
+    // array carries one: these tests are about the details panel, not disposal.
+    const nodes = [mesh(body), mesh(body), mesh(Object.assign([flat, painted], { dispose() {} })),
+        { isMesh: false, userData: {} }];
+    return { position: new Vector3(), userData: {}, traverse(visit) { visit(this); nodes.forEach(visit); } };
+}
+
+function materialRows(studio) {
+    return studio.elements.get('stat-material-list').innerHTML.split('<div class="mat-row">').slice(1);
+}
+
+test('the stats panel lists the model\'s size, meshes, materials and the textures each material uses', () => {
+    const studio = loadStudio();
+    studio.context.THREE.Box3 = class {
+        setFromObject() { return this; }
+        getCenter(v) { return v; }
+        getSize(v) { return Object.assign(v, { x: 4.5234, y: 1.4, z: 0.021549 }); }
+    };
+    studio.run(`setShadingMode('clay'); loadModel('/models/car.glb', 'car.glb', '', 1);`);
+    studio.loads[0].onLoad({ scene: inspectedModel() });
+    assert.equal(studio.elements.get('stat-dimensions').innerText, '4.52 × 1.4 × 0.0215 m');
+    // 3 meshes, 3 materials (clay mode shows the model's own, not the studio clay), 3 textures (albedo is used twice).
+    assert.equal(studio.elements.get('stat-parts').innerText, '3 / 3 / 3');
+    assert.equal(studio.elements.get('stat-materials').hidden, false);
+    const rows = materialRows(studio);
+    assert.deepEqual(rows.map(visibleText), [
+        'Body · мешей: 2map 1024×512normalMap 512×512emissiveMap 1024×512aoMap ?',
+        '(без имени) · мешей: 1без текстур',
+        'Decals · мешей: 1цвета вершин',
+    ]);
+    // Only the material with neither a texture nor vertex colours is marked.
+    assert.deepEqual(rows.map(row => row.includes('class="mat-none"')), [false, true, false]);
+});
+
+test('material names render as text and the details follow the language switch', () => {
+    const studio = loadStudio();
+    studio.run(`loadModel('/models/x.glb', 'x.glb', '', 1);`);
+    studio.loads[0].onLoad({ scene: inspectedModel(HOSTILE) });
+    const [hostile] = materialRows(studio);
+    assert.deepEqual(tagShape(hostile), ['<b>', '</b>', '<div class="">', '</div>', '<div class="">', '</div>',
+        '<div class="">', '</div>', '<div class="">', '</div>', '</div>']);
+    assert.ok(visibleText(hostile).startsWith(HOSTILE + ' · '));
+    studio.run(`setLanguage('eu')`);
+    assert.equal(studio.elements.get('t-stat-dimensions').innerText, 'Size (W × H × D):');
+    assert.equal(studio.elements.get('t-stat-parts').innerText, 'Meshes / materials / textures:');
+    assert.equal(studio.elements.get('t-stat-materials').innerText, 'Materials and textures');
+    assert.deepEqual(materialRows(studio).slice(1).map(visibleText),
+        ['(unnamed) · meshes: 1no texture', 'Decals · meshes: 1vertex colours']);
+});
+
+test('the details belong to the model shown: a failed load keeps them, an empty model hides the material list', () => {
+    const studio = loadStudio();
+    studio.run('renderModelDetails()');
+    assert.equal(studio.elements.get('stat-parts').innerText, '—');
+    assert.equal(studio.elements.get('stat-materials').hidden, true);
+    studio.run(`loadModel('/models/a.glb', 'a.glb', '', 1); loadModel('/models/b.glb', 'b.glb', '', 1);`);
+    studio.loads[1].onLoad({ scene: inspectedModel() });
+    studio.loads[0].onLoad({ scene: inspectedModel('stale') });
+    studio.run(`loadModel('/models/c.glb', 'c.glb', '', 1);`);
+    studio.loads[2].onError(new Error('download failed'));
+    assert.equal(studio.elements.get('stat-parts').innerText, '3 / 3 / 3');
+    assert.ok(visibleText(materialRows(studio)[0]).startsWith('Body · '));
+    // The default Box3 stub gives no numeric size: the panel says so instead of printing NaN.
+    assert.equal(studio.elements.get('stat-dimensions').innerText, '—');
+    studio.run(`loadModel('/models/empty.glb', 'empty.glb', '', 1);`);
+    studio.loads[3].onLoad({ scene: { position: new Vector3(), userData: {}, traverse(visit) { visit(this); } } });
+    assert.equal(studio.elements.get('stat-parts').innerText, '0 / 0 / 0');
+    assert.equal(studio.elements.get('stat-materials').hidden, true);
+    assert.equal(studio.elements.get('stat-material-list').innerHTML, '');
 });

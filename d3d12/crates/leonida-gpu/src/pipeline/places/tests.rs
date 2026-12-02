@@ -512,8 +512,14 @@ fn a_run() {
     let mut number = 0u32;
     for step in steps.split(';').filter(|s| !s.is_empty()) {
         let (what, value) = step.split_once('=').unwrap_or((step, ""));
-        if what == "host" {
-            library::use_pipeline_cache(dir.clone().into());
+        // Leonida: `listonly` makes the host device as a precompile's process does (no library, the
+        // list only read: `use_list`), `nolist` as one did before that (neither).
+        if matches!(what, "host" | "listonly" | "nolist") {
+            match what {
+                "host" => library::use_pipeline_cache(dir.clone().into()),
+                "listonly" => use_list(dir.clone().into()),
+                _ => {}
+            }
             let Some(made) = crate::host::host() else {
                 println!("PLACES none");
                 return;
@@ -951,6 +957,54 @@ fn the_drivers_own_cache_knows_the_places() {
     let moved_again = made("host;make=40").unwrap();
     println!("made by the driver (compute, graphics; ms): first {first:?}, the next run {again:?}");
     println!("with one other sampler made first: {moved:?}, the next such run {moved_again:?}");
+}
+
+/// Leonida: what a precompile's process makes (`leonida warm`: no library, the list only read,
+/// [`use_list`]) is what the game's run then finds in the driver's own cache, as the places of
+/// the listed samplers are the game's there; a process with no list (as the precompile's were)
+/// gives them other places, and the game's run compiles its pipelines again. Nothing is added to
+/// the list by such a process. A measurement on the card: the times are printed, and the game's
+/// pipelines after the precompile have to be made in a small part of what compiling took.
+#[test]
+#[ignore = "a measurement on the card, in processes of its own; see the module's notes"]
+fn what_a_precompile_makes_the_game_finds_in_the_drivers_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let listed_before = "1,2,3,4,5";
+    let made = |steps: &str| {
+        let ran = run(dir.path(), None, steps)?;
+        assert!(ran.pipes.iter().all(|p| !p.loaded && p.wrong == 0), "{steps}: {ran:?}");
+        Some(ran)
+    };
+    // As runs of the game left it: the five samplers listed.
+    let Some(_) = made(&format!("list={listed_before};listonly")) else { return };
+    let ms = |ran: &Ran| ran.pipes.iter().map(|p| p.ms).collect::<Vec<_>>();
+    let pipes = |number: u32| format!("number={number};pipe=c:1,2,3;pipe=g:4,5");
+    // Now: the precompile's process, then the game's.
+    let number = fresh();
+    let warm = made(&format!("listonly;{}", pipes(number))).expect("the card again");
+    let game = made(&format!("host;{}", pipes(number))).expect("the card again");
+    // Before: a precompile's process without the list.
+    let other = fresh() + 1;
+    let warm_before = made(&format!("nolist;{}", pipes(other))).expect("the card again");
+    let game_before = made(&format!("host;{}", pipes(other))).expect("the card again");
+    println!("precompiled with the list: {:?} ms, then the game: {:?} ms", ms(&warm), ms(&game));
+    println!("precompiled without it: {:?} ms, then the game: {:?} ms", ms(&warm_before), ms(&game_before));
+    let list = std::fs::read_to_string(dir.path().join(FILE)).expect("the list");
+    assert_eq!(List::parse(&list).expect("a list").samplers, listed(listed_before), "the list as it was");
+    if !game.nvidia {
+        println!("not an NVIDIA card: nothing held against the times");
+        return;
+    }
+    // The precompile's process held the places and never asked the library about them.
+    assert_eq!((warm.places.as_str(), warm_before.places.as_str()), ("unasked", "none"));
+    assert!(warm.pipes.iter().all(|p| p.usage == "skip"), "{warm:?}");
+    let sum = |ran: &Ran| ran.pipes.iter().map(|p| p.ms).sum::<f64>();
+    assert!(
+        sum(&game) * 4.0 < sum(&warm),
+        "the game's pipelines were compiled again after the precompile: {:?} ms against {:?}",
+        ms(&game),
+        ms(&warm)
+    );
 }
 
 /// What is done about it: the samplers a run meets are listed, the next

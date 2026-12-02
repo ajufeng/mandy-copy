@@ -238,6 +238,31 @@ pub(crate) fn note_present(n: u64) {
     }
 }
 
+/// Leonida: with `LEONIDA_FRAME_TIMES=<file>`, every present's number and time (microseconds since 1970) as a line
+/// `<frame> <us>`, written a second's worth at a time: the frame-rate line gives averages over five seconds, and
+/// what a player feels as a stutter is single long frames, which only these show. Nothing is recorded.
+pub(crate) fn note_frame_time(n: u64) {
+    static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = FILE.get_or_init(|| std::env::var_os("LEONIDA_FRAME_TIMES").map(std::path::PathBuf::from)) else {
+        return;
+    };
+    static PENDING: std::sync::Mutex<(Vec<(u64, u128)>, Option<std::time::Instant>)> = std::sync::Mutex::new((Vec::new(), None));
+    let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.0.push((n, us));
+    let due = pending.1.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+    if !due {
+        return;
+    }
+    pending.1 = Some(std::time::Instant::now());
+    let lines: String = pending.0.drain(..).map(|(f, t)| format!("{f} {t}\n")).collect();
+    drop(pending);
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        let _ = file.write_all(lines.as_bytes());
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);

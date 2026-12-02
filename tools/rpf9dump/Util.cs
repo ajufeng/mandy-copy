@@ -85,11 +85,32 @@ public static class Util
         return (-1, -1);
     }
 
+    private static bool IsReservedWindowsDeviceName(string stem) =>
+        stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+        stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+        stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+        stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+        (stem.Length == 4 &&
+         stem[3] >= '1' && stem[3] <= '9' &&
+         (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+          stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)));
+
     public static string Safe(string s)
     {
+        if (string.IsNullOrEmpty(s)) return "x";
         var bad = Path.GetInvalidFileNameChars();
-        var c = s.Select(ch => bad.Contains(ch) || char.IsControl(ch) ? '_' : ch).ToArray();
-        var v = new string(c).Trim(' ', '.'); return v.Length == 0 ? "x" : v[..Math.Min(120, v.Length)];
+        var c = s.Select(ch => char.IsControl(ch) || bad.Contains(ch) || "<>:\"/\\|?*".Contains(ch) ? '_' : ch).ToArray();
+        var v = new string(c).Trim(' ', '.');
+        if (v.Length > 120) v = v[..120].TrimEnd(' ', '.');
+        if (v.Length == 0) return "x";
+        int dot = v.IndexOf('.');
+        string stem = (dot >= 0 ? v[..dot] : v).TrimEnd(' ');
+        if (IsReservedWindowsDeviceName(stem))
+        {
+            v = "_" + v;
+            if (v.Length > 120) v = v[..120].TrimEnd(' ', '.');
+        }
+        return v;
     }
     // Uncompressed 32-bit BGRA DDS (legacy header, A8R8G8B8 masks).
     public static byte[] BgraDds(RageTexturePixels px)

@@ -18,11 +18,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from support import rdna2spirv, translate_lines  # noqa: E402
+import check_absent_lane_ub as checker  # noqa: E402
+from support import rdna2spirv, translate_lines, translate_listing  # noqa: E402
 from test_wave64_emulate_opt import VSHARP, run_emulated_workgroup  # noqa: E402
 
+ROOT = Path(__file__).resolve().parents[2]
 POISON = 0xDEADBEEF
 FIXTURE = Path(__file__).with_name("fixtures") / "w64x_partial_swizzle.asm"
+DISASM_FIXTURE = Path(__file__).with_name("fixtures") / "disasm" / "cs_w64x_partial_swizzle.s"
+GPU_ASM = ROOT / "runtime" / "test" / "shaders" / "cs_w64x_partial_swizzle.asm"
+GPU_EXPECTED = [508, 523, 0, 0, 528, 0, 531, 0]
 
 
 def translate(threads, emulate=True):
@@ -71,6 +76,48 @@ class PartialWaveSwizzle(unittest.TestCase):
         with patch.object(rdna2spirv.Gen, "x_lane_word", lambda self, idx, lane: self.x_word(idx)):
             plain = translate(64)
         self.assertEqual(translate(64), plain)
+
+    def test_disasm_fixture_matches_asm_and_translates(self):
+        """The pre-disassembled GPU test listing has the `; encoding:` bytes `s_cbranch_execz` needs."""
+        def mnemonics(lines):
+            return [re.sub(r"_e32$", "", ln.split()[0]) for ln in lines]
+
+        def encodings(lines):
+            out = []
+            for ln in lines:
+                m = re.search(r";\s*encoding:\s*\[([^\]]+)\]\s*$", ln)
+                self.assertIsNotNone(m, f"missing ; encoding: comment in {ln!r}")
+                raw_bytes = bytes(int(tok.strip(), 16) for tok in m.group(1).split(","))
+                self.assertIn(len(raw_bytes), (4, 8), f"unexpected instruction byte length in {ln!r}")
+                out.append(raw_bytes)
+            return out
+
+        asm = [ln.strip() for ln in GPU_ASM.read_text(encoding="utf-8").splitlines()
+               if ln.strip() and not ln.lstrip().startswith(";")]
+        raw = DISASM_FIXTURE.read_bytes()
+        listing = [ln.strip() for ln in raw.decode("utf-8").splitlines()[1:] if ln.strip()]
+        self.assertEqual(mnemonics(listing), mnemonics(asm))
+
+        encs = encodings(listing)
+        branch_idx = next(i for i, ln in enumerate(listing) if ln.startswith("s_cbranch_execz "))
+        printed_disp = int(listing[branch_idx].split()[1].split(";")[0])
+        enc_disp = int.from_bytes(encs[branch_idx][:2], "little", signed=True)
+        self.assertEqual(enc_disp, printed_disp, "encoded branch displacement must match printed operand")
+        byte_offset = sum(len(b) for b in encs[branch_idx + 1 : branch_idx + 7])
+        self.assertEqual(enc_disp * 4, byte_offset, "branch displacement must land on s_mov_b64 exec, s[6:7]")
+
+        fssm = bytearray(0x148)
+        struct.pack_into("<4I", fssm, 0x138, 0x8, 40, 1, 1)
+        for emulate in (False, True):
+            with self.subTest(emulate=emulate):
+                with patch.object(rdna2spirv, "WAVE64_EMULATE", emulate):
+                    spv = translate_listing("cs_w64x_partial_swizzle", raw, fssm=bytes(fssm))
+                self.assertIn("OpEntryPoint", spv)
+                self.assertEqual(checker.check_absent_lane_ub(spv), [])
+                if emulate:
+                    mem, _ = run_emulated_workgroup(spv, (40, 1, 1), push_constants=VSHARP + [0] * 28)
+                    got = [mem.get(4 * i, 0) for i in range(len(GPU_EXPECTED))]
+                    self.assertEqual(got, GPU_EXPECTED)
 
 
 if __name__ == "__main__":

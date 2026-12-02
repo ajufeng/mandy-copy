@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the two button prompt movies the D3D12 runtime serves, where it looks for them, on the player's PC.
+"""Builds the button prompt movies the D3D12 runtime serves, where it looks for them, on the player's PC.
 
 The runtime (leonida-hle, `modules/glyphs.rs`; docs/prompt_glyphs.md) answers the title's read of its Xbox glyph
 movie with ``pc_prompt_glyphs.gfx`` while the keyboard and mouse are in use and ``ps_prompt_glyphs.gfx`` for a
@@ -10,9 +10,12 @@ and ``LEONIDA_PS_GLYPHS``). This writes both into ``d3d12/target`` of this repos
 * the keyboard movie from the built-in key caps of tools/pc_prompt_glyphs.py, or from your own pictures
   (``--pc-glyphs <folder>``);
 * the PlayStation movie of tools/ps_prompt_glyphs.py;
+* the live movie of tools/live_prompt_glyphs.py (``ps_live_prompt_glyphs.gfx``, ``LEONIDA_PS_LIVE_GLYPHS``): the
+  PlayStation and the keyboard set in one, which follows a device switch during play;
 
-each over the title's own movie read from ``<game>/data.rpf`` (read-only), and the standalone movie padded to the
-same 28,148 bytes when that cannot be read. Both hold tags of the game's movie: they stay on your PC.
+each over the title's own movie read from ``<game>/data.rpf`` (read-only), and for the first two the standalone
+movie padded to the same 28,148 bytes when that cannot be read (the live movie needs the title's, and is left out
+without it). All hold tags of the game's movie: they stay on your PC.
 
 A movie of yours is never touched: a set is skipped when its variable is set, or when a movie file that this step
 did not write is anywhere the runtime looks (this step's own copy is then removed, so it cannot come first). What
@@ -32,6 +35,7 @@ import sys
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(TOOLS)
 sys.path.insert(0, TOOLS)
+import live_prompt_glyphs as live  # noqa: E402
 import pc_prompt_glyphs as pc  # noqa: E402
 import ps_prompt_glyphs as ps  # noqa: E402
 
@@ -39,7 +43,14 @@ MOVIE_SIZE = 28148
 MADE_BY = "tools/prompt_glyph_movies.py"
 # (file, variable) of each set, as glyphs.rs names them.
 SETS = {"keyboard": ("pc_prompt_glyphs.gfx", "LEONIDA_PC_GLYPHS"),
-        "PlayStation": ("ps_prompt_glyphs.gfx", "LEONIDA_PS_GLYPHS")}
+        "PlayStation": ("ps_prompt_glyphs.gfx", "LEONIDA_PS_GLYPHS"),
+        "live": ("ps_live_prompt_glyphs.gfx", "LEONIDA_PS_LIVE_GLYPHS")}
+# What the runtime shows when a set is not built.
+FALLBACK = {"keyboard": "the title shows its Xbox glyphs for it",
+            "PlayStation": "the title shows its Xbox glyphs for it",
+            "live": "the prompts keep the device in use at start"}
+TOOL_FILES = ("pc_prompt_glyphs.py", "ps_prompt_glyphs.py", "live_prompt_glyphs.py", "abc_file.py",
+              "prompt_glyph_movies.py")
 
 
 def default_dest(repo=REPO):
@@ -97,14 +108,14 @@ def file_digest(h, path):
 def inputs_digest(which, archive, pictures):
     """What a movie is built from: the tools' sources, the archive, and the player's pictures if any."""
     h = hashlib.sha256(which.encode("utf-8") + b"\n")
-    for name in ("pc_prompt_glyphs.py", "ps_prompt_glyphs.py", "prompt_glyph_movies.py"):
+    for name in TOOL_FILES:
         with open(os.path.join(TOOLS, name), "rb") as f:
             h.update(hashlib.sha256(f.read()).digest())
     if archive:
         file_digest(h, archive)
     else:
         h.update(b"no archive\n")
-    if which == "keyboard" and pictures:
+    if which in ("keyboard", "live") and pictures:
         h.update(b"pictures\n")
         for name in sorted(os.listdir(pictures)):
             if pc.NAME.search(name):
@@ -112,9 +123,19 @@ def inputs_digest(which, archive, pictures):
     return h.hexdigest()
 
 
+_TRACED = {}
+
+
+def traced(pictures):
+    """The keyboard set traced (once for the keyboard and the live movie)."""
+    if pictures not in _TRACED:
+        _TRACED[pictures] = pc.trace(pc.read_folder(pictures) if pictures else pc.builtin())
+    return _TRACED[pictures]
+
+
 def build_keyboard(archive, pictures):
     """(movie, how it was built) of the keyboard-and-mouse set."""
-    glyphs = pc.trace(pc.read_folder(pictures) if pictures else pc.builtin())
+    glyphs = traced(pictures)
     try:
         return pc.build_over(ps.read_archive_movie(archive), glyphs), "over the title's movie"
     except (OSError, ValueError, TypeError):
@@ -128,7 +149,12 @@ def build_playstation(archive, pictures=None):
         return ps.pad_movie(ps.build(), MOVIE_SIZE), "standalone"
 
 
-BUILDERS = {"keyboard": build_keyboard, "PlayStation": build_playstation}
+def build_live(archive, pictures):
+    """The PlayStation and keyboard sets in one, with the code that shows the one in use; only over the title's."""
+    return live.build_over(ps.read_archive_movie(archive), traced(pictures)), "over the title's movie"
+
+
+BUILDERS = {"keyboard": build_keyboard, "PlayStation": build_playstation, "live": build_live}
 
 
 def write_movie(path, data, stamp):
@@ -168,6 +194,10 @@ def build_one(which, game, dest, pictures, dirs, env):
     archive = os.path.join(game, "data.rpf") if game else None
     if archive and not os.path.isfile(archive):
         archive = None
+    if which == "live" and not archive:
+        if ours is not None:
+            remove_ours(target)
+        return "left out: it needs the title's movie (data.rpf)"
     digest = inputs_digest(which, archive, pictures)
     if ours is not None and ours.get("inputs") == digest:
         return "up to date"
@@ -175,12 +205,12 @@ def build_one(which, game, dest, pictures, dirs, env):
     if len(data) != MOVIE_SIZE:
         raise ValueError("the %s movie came out %d bytes, not %d" % (which, len(data), MOVIE_SIZE))
     write_movie(target, data, {"made_by": MADE_BY, "sha256": hashlib.sha256(data).hexdigest(), "inputs": digest,
-                               "built": how, "pictures": "yours" if which == "keyboard" and pictures else "built-in"})
+                               "built": how, "pictures": "yours" if which in ("keyboard", "live") and pictures else "built-in"})
     return "built (%s)" % how
 
 
 def build_movies(game, dest=None, pc_pictures=None, dirs=None, env=None, log=print):
-    """Builds the keyboard and PlayStation movies the runtime does not yet have from elsewhere: {set: what
+    """Builds the keyboard, PlayStation and live movies the runtime does not yet have from elsewhere: {set: what
     happened}. Logs only what it built and what failed; a failure of one set does not stop the other."""
     dest = os.path.abspath(dest or default_dest())
     dirs = search_dirs() if dirs is None else dirs
@@ -198,8 +228,8 @@ def build_movies(game, dest=None, pc_pictures=None, dirs=None, env=None, log=pri
         log("prompt glyphs: %s in %s" % ("; ".join("%s movie %s" % (w, done[w]) for w in built), dest))
     for which, what in done.items():
         if what.startswith("failed"):
-            log("prompt glyphs: the %s movie was not built (%s); the title shows its Xbox glyphs for it"
-                % (which, what[len("failed: "):]))
+            log("prompt glyphs: the %s movie was not built (%s); %s"
+                % (which, what[len("failed: "):], FALLBACK[which]))
     return done
 
 

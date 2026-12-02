@@ -316,6 +316,7 @@ fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>) ->
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let pack = crate::draw::pack_in(&host.user_data);
     // A program that carries any of the console grid's words but not all of them (or no packing),
     // would have every thread leave at once: it does not translate.
@@ -434,12 +435,30 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `LEONIDA_BVH_BUILDER=1`, and hardware ray tracing not running in its place
+/// (`crate::hwrt::active`, whose `XboxBvhBuilder.dll` the title then calls).
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") && !crate::hwrt::active()
+    })
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`LEONIDA_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, `crate::mirror`) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -784,10 +803,9 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
 
 /// The host pipeline of a title pipeline for a draw under the console's sample mask into views
 /// of the formats `bound` (as [`host_pipeline_for`]): its pixel shader discards the pixels the
-/// mask leaves out (`leonida_shader::emit::with_pixel_mask`). `None` while it is being made (its
-/// first use starts that, and the draw does not wait), when the title's pipeline has no pixel
-/// shader, or when it cannot be made; the draw then takes the title's pipeline, which draws every
-/// pixel. Asked only once the title's pipeline is made: the masked pixel shader reads the
+/// mask leaves out (`leonida_shader::emit::with_pixel_mask`). Its first use completes the build.
+/// When there is no pixel shader or the twin cannot be made, the draw uses the title's pipeline.
+/// Asked only once the title's pipeline is made: the masked pixel shader reads the
 /// position where the vertex or mesh shader writes it, which that translation says.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
@@ -837,6 +855,13 @@ pub(crate) fn why_gone(this: This) -> crate::drops::Why {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines created or loaded from the library since the start.
+#[cfg(windows)]
+pub(crate) fn made() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

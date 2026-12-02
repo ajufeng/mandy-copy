@@ -83,6 +83,7 @@ pub fn new_lua() -> Result<(Lua, Guard)> {
         LuaOptions::default(),
     )?;
     lua.set_memory_limit(MEMORY_LIMIT)?;
+    hide_string_dump(&lua)?;
     let guard = Guard {
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(3600))),
         tripped: Rc::new(Cell::new(false)),
@@ -101,6 +102,27 @@ pub fn new_lua() -> Result<(Lua, Guard)> {
         },
     )?;
     Ok((lua, guard))
+}
+
+/// The string metatable points at the real `string` table, so a mod would find
+/// `dump` there (`("x").dump`) even though its own copy does not have it: a
+/// precompiled chunk, which the interpreter does not survive. The state's
+/// string metatable gets a table without `dump` in its place.
+fn hide_string_dump(lua: &Lua) -> Result<()> {
+    let meta: Table = lua.load("return getmetatable('')").eval()?;
+    let strings: Table = lua.globals().get("string")?;
+    let public = lua.create_table()?;
+    for pair in strings.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if let Value::String(name) = &k
+            && name.to_string_lossy() == "dump"
+        {
+            continue;
+        }
+        public.set(k, v)?;
+    }
+    meta.set("__index", public)?;
+    Ok(())
 }
 
 /// Base functions a mod keeps.
