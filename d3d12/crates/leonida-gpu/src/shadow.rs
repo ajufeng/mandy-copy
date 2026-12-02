@@ -2825,12 +2825,8 @@ fn back_piece(
 /// and `old` as for [`back_piece`], the piece's title memory at `title_at`;
 /// the GPU's bytes are put there ([`put_changed`], beside title memory as it
 /// was read). The bytes written. `title`, `read_as` and `runs` are scratch.
-///
-/// The merge of #2699 (the AVX2 form of [`back_piece`]) stopped filling what
-/// this took title memory as read from, and the first GPU byte written back
-/// through a copy in the PC's memory sliced an empty buffer: a panic, run
-/// e4-gputiming of 2026-12-02 ("range end index 290 out of range for slice of
-/// length 0").
+/// (Without title memory as read, which #2699 left unfilled, this sliced an
+/// empty buffer at the first GPU byte.)
 fn back_into_title(
     title_at: usize,
     host: &mut [u8],
@@ -2840,12 +2836,10 @@ fn back_into_title(
     runs: &mut Vec<(usize, usize)>,
 ) -> usize {
     let read = |first: usize, into: &mut [u8]| crate::host::read_into((title_at + first) as *const u8, into);
+    // Some only with runs to write.
     let Some((first, n)) = back_piece(host, old, title, read_as, runs, read) else {
         return 0;
     };
-    if runs.is_empty() {
-        return 0;
-    }
     put_changed(title_at + first, &read_as[..n], &title[..n])
 }
 
@@ -3802,14 +3796,14 @@ mod merge_tests {
         }
         let gpu = host.clone();
         let mut scratch = Vec::new();
-        let (mut mask, mut runs) = (Vec::new(), Vec::new());
+        let (mut read_as, mut runs) = (Vec::new(), Vec::new());
         let mut asked = None;
         let read = |first: usize, into: &mut [u8]| {
             asked = Some((first, into.len()));
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut read_as, &mut runs, read), Some((5, 5)));
         assert_eq!(asked, Some((5, 5)));
         let mut wanted = title_memory[5..10].to_vec();
         wanted[0] = gpu[5];
@@ -3824,10 +3818,10 @@ mod merge_tests {
 
         // Nothing differs: title memory is not read.
         let mut same = old.clone();
-        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut mask, &mut runs, |_, _| unreachable!()), None);
+        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut read_as, &mut runs, |_, _| unreachable!()), None);
         // Title memory not there: nothing to write, the copy unchanged.
         let mut host = gpu.clone();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, _| false), None);
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut read_as, &mut runs, |_, _| false), None);
         assert!(host == gpu);
         // The GPU wrote what the title holds already: nothing to write.
         let mut title_memory = old.clone();
@@ -3838,10 +3832,10 @@ mod merge_tests {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), None);
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut read_as, &mut runs, read), None);
         // A whole piece changed: the scratch grows to it.
         let mut host: Vec<u8> = old.iter().map(|b| !b).collect();
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut read_as, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
         assert_eq!(scratch.len(), PIECE);
     }
 
@@ -3859,16 +3853,16 @@ mod merge_tests {
         let mut title_memory = old.clone();
         title_memory[3] = 44;
         title_memory[5] = 66; // the title alone
-        let (mut scratch, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut scratch, mut read_as, mut runs) = (Vec::new(), Vec::new(), Vec::new());
         let read = |first: usize, into: &mut [u8]| {
             into.copy_from_slice(&title_memory[first..first + into.len()]);
             true
         };
-        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((1, 4)));
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut read_as, &mut runs, read), Some((1, 4)));
         assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
         assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
         assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
-        assert_eq!(mask, [2, 3, 44, 5], "title memory as read");
+        assert_eq!(read_as, [2, 3, 44, 5], "title memory as read");
     }
 
     /// A stretch written back reaches title memory with the GPU's bytes, the
@@ -3940,13 +3934,13 @@ mod merge_tests {
             super::back_piece_scalar(&mut host_s, &old, &mut title_bs, &mut runs_s, 0);
 
             let (mut host_v, mut title_bv) = (now.clone(), title0.clone());
-            let (mut mask, mut runs_v) = (Vec::new(), Vec::new());
+            let (mut read_as, mut runs_v) = (Vec::new(), Vec::new());
             if let Some(first) = super::first_difference(&host_v, &old) {
                 let last = super::last_difference(&host_v, &old).unwrap_or(first);
                 let slice_n = last + 1 - first;
                 title_bv.truncate(first + slice_n);
                 let mut scratch = Vec::new();
-                let res = back_piece(&mut host_v, &old, &mut scratch, &mut mask, &mut runs_v, |off, into| {
+                let res = back_piece(&mut host_v, &old, &mut scratch, &mut read_as, &mut runs_v, |off, into| {
                     into.copy_from_slice(&title0[off..off + into.len()]);
                     true
                 });
@@ -4046,10 +4040,10 @@ mod merge_tests {
             }
             std::hint::black_box(&r_s);
         });
-        let (mut host_v, mut tv_vec, mut mask_v, mut r_v) = (gpu.clone(), Vec::new(), Vec::new(), Vec::new());
+        let (mut host_v, mut tv_vec, mut read_as_v, mut r_v) = (gpu.clone(), Vec::new(), Vec::new(), Vec::new());
         let back_v = bench(500, || {
             host_v.copy_from_slice(&gpu);
-            let _ = back_piece(&mut host_v, &old, &mut tv_vec, &mut mask_v, &mut r_v, |off, into| {
+            let _ = back_piece(&mut host_v, &old, &mut tv_vec, &mut read_as_v, &mut r_v, |off, into| {
                 into.copy_from_slice(&title0[off..off + into.len()]);
                 true
             });
@@ -6847,6 +6841,8 @@ mod land_tests {
         let shadow = Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, false);
         // Declared at submission; its snapshot taken with the submission's.
         shadow.writing(title, LEN);
+        // (Takes every snapshot noted in the process, other tests' too: each
+        // is copied where its own noting asked, as at a submission.)
         super::take_snapshots();
         // The GPU writes the copy, the title its memory, while it runs.
         copy[100] = 0xa1; // the GPU alone
