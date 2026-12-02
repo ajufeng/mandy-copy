@@ -187,11 +187,13 @@ class MenuRestartArgsTests(unittest.TestCase):
     def test_fsr_sdk_path_survives_the_menus_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "d3d12"
+            launch_dir = Path(tmp) / "start here"
             script = root / "scripts" / SCRIPT.name
             runtime = root / "target" / "diag" / "leonida.exe"
-            sdk = root / "AMD's [SDK]"
+            sdk = launch_dir / "AMD's \u2019 [SDK]"
             missing_sdk = root / "missing SDK"
-            for folder in (script.parent, runtime.parent, sdk):
+            invalid_sdk = root / "directories instead of DLLs"
+            for folder in (script.parent, runtime.parent, sdk, invalid_sdk):
                 folder.mkdir(parents=True)
             script.write_bytes(SCRIPT.read_bytes())
             runtime.touch()
@@ -199,13 +201,16 @@ class MenuRestartArgsTests(unittest.TestCase):
             exe.touch()
             for name in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
                 (sdk / name).touch()
+                (invalid_sdk / name).mkdir()
 
             menu = root / "leonida-settings.txt"
             env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LEONIDA_")}
             env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), TEST_SDK=str(sdk),
+                       TEST_RELATIVE_SDK="." + os.sep + sdk.name, TEST_LAUNCH_DIR=str(launch_dir),
                        TEST_MISSING_SDK=str(missing_sdk), TEST_MENU=str(menu), LOCALAPPDATA=str(root))
             command = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
 function Start-Process {
     [pscustomobject]@{
@@ -213,21 +218,24 @@ function Start-Process {
         fg = $env:LEONIDA_FSR_FRAMEGEN
     } | ConvertTo-Json -Compress
 }
+Set-Location -LiteralPath $env:TEST_LAUNCH_DIR
 & $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoDlss -NoSmoothMotion -NoFrameGen -NoPrecompile FIRST_ARGS
 [IO.File]::WriteAllText($env:TEST_MENU, "LEONIDA_FSR_FRAMEGEN=1`r`n")
 # Replay the F1 command against the exported environment the runtime would inherit.
+Set-Location -LiteralPath (Split-Path -Parent $env:TEST_EXE)
 $play = $env:LEONIDA_MENU_PLAY -replace "'", "''"
 Invoke-Expression "& '$play' $env:LEONIDA_MENU_ARGS"
 """
             cases = (
-                (sdk, "", None),
-                (missing_sdk, "-FidelityFxDir $env:TEST_SDK", None),
-                (missing_sdk, "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK}", None),
+                (env["TEST_RELATIVE_SDK"], "", sdk, None, "1"),
+                (missing_sdk, "-FidelityFxDir $env:TEST_RELATIVE_SDK", sdk, None, "1"),
+                (missing_sdk, "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_RELATIVE_SDK}", sdk, None, "1"),
                 (missing_sdk, "-FidelityFxDir $env:TEST_MISSING_SDK "
-                 "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK} -FsrFrameGen", "1"),
+                 "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK} -FsrFrameGen", sdk, "1", "1"),
+                (invalid_sdk, "-FsrFrameGen", invalid_sdk, None, None),
             )
-            for inherited, args, first_fg in cases:
-                with self.subTest(args=args):
+            for inherited, args, expected_sdk, first_fg, restarted_fg in cases:
+                with self.subTest(args=args, inherited=inherited):
                     menu.unlink(missing_ok=True)
                     res = subprocess.run(
                         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -237,8 +245,8 @@ Invoke-Expression "& '$play' $env:LEONIDA_MENU_ARGS"
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     launches = [json.loads(line) for line in res.stdout.splitlines() if line.startswith("{")]
-                    self.assertEqual(launches, [{"sdk": str(sdk), "fg": first_fg}, {"sdk": str(sdk), "fg": "1"}],
-                                     res.stdout)
+                    self.assertEqual(launches, [{"sdk": str(expected_sdk), "fg": first_fg},
+                                                {"sdk": str(expected_sdk), "fg": restarted_fg}], res.stdout)
 
     def test_series_s_saved_dlss_replaces_the_upscaler_implied_by_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

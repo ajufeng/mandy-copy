@@ -679,16 +679,19 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
 }
 # Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
 # both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
-# Keep an explicit SDK directory in the runtime's environment even with FSR off, so F1 can enable it on restart.
-if (-not $settings.LEONIDA_FIDELITYFX_DIR) {
-    if ($FidelityFxDir) { $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir }
-    elseif ($env:LEONIDA_FIDELITYFX_DIR) { $settings.LEONIDA_FIDELITYFX_DIR = $env:LEONIDA_FIDELITYFX_DIR }
+# Keep an explicit SDK directory in the runtime's environment even with FSR off. F1 restarts from the runtime's
+# working directory, so resolve relative paths here and leave the SDK directory out of the restart command.
+$fsrDir = $settings.LEONIDA_FIDELITYFX_DIR
+if (-not $fsrDir) { $fsrDir = if ($FidelityFxDir) { $FidelityFxDir } else { $env:LEONIDA_FIDELITYFX_DIR } }
+if ($fsrDir) {
+    try { $fsrDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($fsrDir) }
+    catch { Write-Verbose "Could not resolve the FidelityFX directory. $($_.Exception.Message)" }
+    $settings.LEONIDA_FIDELITYFX_DIR = $fsrDir
 }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
-    $fsrDir = $settings.LEONIDA_FIDELITYFX_DIR
     if (-not $fsrDir) { $fsrDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
     $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $fsrDir $_ }
-    if ($fsrFiles | Where-Object { -not (Test-Path -LiteralPath $_) }) {
+    if ($fsrFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }) {
         Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
         Write-Host "in $fsrDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
         $settings.Remove('LEONIDA_FSR_FRAMEGEN')
@@ -743,10 +746,6 @@ foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX'
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
-}
-# If -More overrode a typed SDK directory, replay the resolved directory.
-if ($PSBoundParameters['FidelityFxDir']) {
-    $again += "-FidelityFxDir '$($settings.LEONIDA_FIDELITYFX_DIR -replace "'", "''")'"
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
 # The menu's SAVE AND RESTART starts this script again with these switches, the ones this start was given (not the
