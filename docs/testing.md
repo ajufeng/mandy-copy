@@ -159,13 +159,17 @@ python -I scripts/red_green.py <pull request number>
   and the report says so; a second crash gives `compiler crashed`. Run it again later, or on another machine.
 - `red does not build` is the case the fork-CI steps above call "does not build without the pull request's new
   file": the test needs the new code, which does not show that it catches the bug.
-- `green fails` can be **your machine**, not the pull request: a test that fails on `main` alone fails
-  with the pull request merged too, so every run reads that verdict whatever the change does. The usual
-  one here is a device test on an integrated GPU, because the crate's tests make their device with
-  `D3D12CreateDevice(None, ..)`; run the crate's tests on `main` and compare before reading the
-  verdict. #2995 and the crate switches it adds are the way out.
+- `green fails` can be **your machine**, not the pull request, when the red side has no result for the
+  test: a test that fails on `main` alone and that the red side never runs (its build failed, it was not
+  constructed, or the test exists only on the green side) reads `green fails` whatever the change does.
+  When the red side does run it, the same failure lands in `fail_on_both` and the verdict stays `red then
+  green`, so this only bites the cases with no red-side result. The usual one here is a device test on an
+  integrated GPU, because the crate's tests make their device with `D3D12CreateDevice(None, ..)`; run the
+  crate's tests on `main` and compare before reading the verdict. #2995 and the crate switches it adds are
+  the way out.
 - `red not constructible: the pull request changes no test` is also what a **merged** pull request
-  reads: its merge base is then its own head, so there is nothing left to compare. Check
+  reads: for a merge-commit merge (this repository uses them; a squash merge would still leave a diff) its
+  merge base is then its own head, so there is nothing left to compare. Check
   `gh pr view <n> --json state` before concluding anything about the tests.
 - `--mutate` also checks that the tests catch the change itself, what verifiers do by hand by removing a line of the
   fix. After the green side, it undoes each hunk of the pull request's code alone (Rust and Python files it changes,
