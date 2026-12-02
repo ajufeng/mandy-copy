@@ -60,9 +60,25 @@ class MainSignal(unittest.TestCase):
             self.assertNotEqual(group(name, "workflow_dispatch", 1), group(name, "schedule", 1))
 
     def test_jobs_are_not_restricted_to_push_events(self):
+        # A job that runs only on push would leave the nightly snapshot without it. change-scope is the exception:
+        # it runs on pull requests and pushes and only decides what the other jobs skip.
         for name in WORKFLOWS:
             jobs = workflow(name).split("\njobs:\n", 1)[1]
-            self.assertNotRegex(jobs, r"(?m)^\s+if:.*github\.event_name\s*==\s*'push'")
+            for job, body in re.findall(r"(?ms)^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", jobs):
+                if job == "change-scope":
+                    continue
+                with self.subTest(workflow=name, job=job):
+                    self.assertNotRegex(body, r"(?m)^\s+if:.*github\.event_name\s*==\s*'push'")
+
+    def test_merge_queue_shortcut_never_skips_the_nightly_snapshot(self):
+        # change-scope may skip a push the merge queue already passed, but only a push: the daily scheduled run and
+        # a manual dispatch still run every job on main.
+        text = workflow("ci")
+        scope = re.search(r"(?ms)^  change-scope:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n)", text).group(1)
+        step = re.search(r"(?ms)- name: Check whether the merge queue already passed this commit\n(.*?)\n      - ", scope)
+        self.assertIsNotNone(step, "change-scope no longer has the merge-queue step; update this test with it")
+        self.assertRegex(step.group(1), r"(?m)^\s+if: github\.event_name == 'push'$")
+        self.assertIn("event=merge_group&head_sha=$GITHUB_SHA&status=success", step.group(1))
 
     def test_legacy_runtime_workflows_are_manual_dispatch_only(self):
         # Legacy C++ runtime/ is deprecated in favor of d3d12/ and the new Rust Vulkan runtime,
