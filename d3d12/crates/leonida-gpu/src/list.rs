@@ -587,7 +587,10 @@ fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Det
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<(This, Detached)> = Vec::with_capacity(lists.len());
+    // `taken` is deduplicated and its slots are large (about 5 KB each), and what it holds
+    // moves into the queued job: it grows as lists are found instead of reserving a slot per
+    // naming. `order` has one small entry per naming, so it is reserved whole.
+    let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
