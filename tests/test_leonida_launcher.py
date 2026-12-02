@@ -181,23 +181,33 @@ class CommandTests(unittest.TestCase):
             root = Path(tmp)
             scripts = root / "scripts"
             runtime_scripts = root / "d3d12" / "scripts"
+            tools = root / "tools"
             game = root / "synthetic title"
             glyphs = root / "O'Brien & $(literal) [original]"
-            for folder in (scripts, runtime_scripts, game, glyphs):
+            for folder in (scripts, runtime_scripts, tools, game, glyphs):
                 folder.mkdir(parents=True)
             shutil.copyfile(ROOT / "scripts" / "play-d3d12.ps1", scripts / "play-d3d12.ps1")
             (game / launcher.EXPECTED_EXE).touch()
+            (tools / "prompt_glyph_movies.py").write_text(
+                "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8", newline="\n",
+            )
+            source = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+            glyph_invocation = source[source.index("$glyphTool = "):source.index("# The title's own graphics settings")]
             (runtime_scripts / "play-nvidia.ps1").write_text(
-                "param([string]$PcGlyphs, [string]$Adapter, [string[]]$Typed)\n"
-                "@{ glyphs = $PcGlyphs; adapter = $Adapter; typed = $Typed } | ConvertTo-Json -Compress\n",
+                "param([string]$Exe, [string]$PcGlyphs, [string]$Adapter, [string[]]$Typed)\n"
+                "$root = Split-Path -Parent $PSScriptRoot\n"
+                + glyph_invocation
+                + "@{ glyphs = $PcGlyphs; adapter = $Adapter; typed = $Typed } | ConvertTo-Json -Compress\n",
                 encoding="utf-8", newline="\n",
             )
             configured = settings(game_dir=str(game), data_dir=str(root / "my data"),
                                   custom_launch_parameters=f'-DryRun -PcGlyphs "{glyphs}\\\\" -Adapter #1')
             command, history = launcher.desktop_play_command(configured, repo=tmp, windows=True)
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
-            received = json.loads(result.stdout)
+            env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30, check=True)
+            glyph_argv, received = map(json.loads, result.stdout.splitlines())
             self.assertEqual(Path(received["glyphs"]), glyphs)
+            self.assertEqual(glyph_argv, ["--game", str(game), "--pc-glyphs", received["glyphs"]])
             self.assertEqual(received["adapter"], "#1")
             self.assertEqual(received["typed"], ["Adapter", "DryRun", "PcGlyphs"])
             self.assertIsNone(history)
