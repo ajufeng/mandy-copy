@@ -29,12 +29,13 @@ extern "system" fn create_device(
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 #[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
+fn host_gpu_failed(what: &str, removal_reason: Option<HRESULT>) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     leonida_loader::log_crash(&format!("Leonida: host GPU failure: {what}"));
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005_u32 as HRESULT;
+    let code = removal_reason.unwrap_or(DXGI_ERROR_DEVICE_REMOVED) as u32;
     // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
 }
 
@@ -121,6 +122,45 @@ mod tests {
     use leonida_loader::ImportResolver;
     use leonida_loader::Resolution;
     use leonida_pe::ImportSymbol;
+
+    #[cfg(windows)]
+    #[test]
+    fn host_gpu_failure_sets_the_process_exit_code() {
+        const REASON: &str = "LEONIDA_TEST_HOST_GPU_REMOVAL_REASON";
+        if let Ok(reason) = std::env::var(REASON) {
+            let reason = (!reason.is_empty()).then(|| reason.parse::<u32>().unwrap() as HRESULT);
+            host_gpu_failed("synthetic failure", reason);
+        }
+
+        // The callback terminates its process. Run it in a child with each
+        // synthetic removal reason and read the actual Windows exit status.
+        let exe = std::env::current_exe().unwrap();
+        let test = concat!(
+            module_path!(),
+            "::host_gpu_failure_sets_the_process_exit_code"
+        );
+        let test = test.split_once("::").unwrap().1;
+        for reason in [Some(0x887A_0006u32), Some(0x887A_0007), None] {
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", test, "--nocapture"])
+                .env(
+                    REASON,
+                    reason.map(|code| code.to_string()).unwrap_or_default(),
+                )
+                .output()
+                .unwrap();
+            let status = output.status.code().unwrap() as u32;
+            let expected = reason.unwrap_or(0x887A_0005);
+            assert_eq!(
+                status, expected,
+                "expected {expected:#010x}, got {status:#010x}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Leonida: host GPU failure: synthetic failure")
+            );
+        }
+    }
 
     #[test]
     fn the_interface_id_import_is_bound_to_data() {

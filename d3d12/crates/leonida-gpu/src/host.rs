@@ -18,6 +18,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+use crate::object::HRESULT;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1375,10 +1377,11 @@ fn private_bytes() -> u64 {
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_FAILURE: OnceLock<fn(&str, Option<HRESULT>) -> !> = OnceLock::new();
 
-/// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
+/// Sets what a host GPU failure does. The callback gets the crash text and
+/// the failing HRESULT from `GetDeviceRemovedReason`, if available.
+pub fn on_failure(report: fn(&str, Option<HRESULT>) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
@@ -1387,9 +1390,11 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    let mut removal_reason = None;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            removal_reason = Some(e.code().0);
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -1406,7 +1411,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(&text, removal_reason),
         None => std::process::abort(),
     }
 }

@@ -132,6 +132,20 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(s["exit"]["kind"], "device_lost")
         self.assertEqual(s["crash"]["kind"], "device_lost")
 
+    def test_device_loss_exit_codes_fail_after_the_stop_without_a_crash_log(self):
+        for code in (0x887A0005, 0x887A0006, 0x887A0007):
+            for recorded in (code, code - (1 << 32)):
+                with self.subTest(exit_code=recorded):
+                    f = Fake(world_seconds=5)
+                    f.event(1, "game", pid=1)
+                    f.frames(10, 20, 50.0, 4000)
+                    f.clean_stop(20, exit_code=recorded)
+                    s = f.summarize()
+                    self.assertEqual(s["verdict"]["result"], "FAIL", s["verdict"])
+                    self.assertEqual(s["verdict"]["reasons"], ["device_lost"])
+                    self.assertEqual(s["crash"]["kind"], "device_lost")
+                    self.assertEqual(s["exit"], {"code_hex": f"0x{code:08X}", "kind": "device_lost"})
+
     def test_an_out_of_memory_list_close_counts_as_a_lost_device(self):
         f = passing()
         f.log.append(f"{stamp(200)}  ERROR leonida_gpu::host: a host command list did not close (0x8007000E): "

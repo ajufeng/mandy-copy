@@ -34,7 +34,11 @@ GAP_FAIL_S = 10.0
 ALIVE_S = 30.0
 # The memory stop: the PC under its commit floor this long (5 s memory lines).
 COMMIT_LOW_S = 20.0
-DEVICE_LOST = 0x887A0005
+DEVICE_LOST_CODES = {
+    0x887A0005,  # DXGI_ERROR_DEVICE_REMOVED
+    0x887A0006,  # DXGI_ERROR_DEVICE_HUNG
+    0x887A0007,  # DXGI_ERROR_DEVICE_RESET
+}
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 LINE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+([\w:]+): (.*)$")
@@ -482,7 +486,10 @@ def summary(run):
     world_s = (end - world) if world is not None and end is not None else 0.0
     fps = fps_block(run, world, end)
     code = exited.get("exit_code") if exited else None
-    if code is not None and code & 0xFFFFFFFF == DEVICE_LOST:
+    if code is not None:
+        code &= 0xFFFFFFFF
+    device_lost = code in DEVICE_LOST_CODES
+    if device_lost:
         run.crashes.append({"kind": "device_lost", "at_s": exited["t_s"]})
     before = [c for c in run.crashes if stop is None or c["at_s"] is None or c["at_s"] <= stop]
     after = [c for c in run.crashes if c not in before]
@@ -563,8 +570,8 @@ def summary(run):
             "title_watchdog": bool(first and first.get("title_watchdog")),
             "count": len(run.crashes),
         },
-        "exit": {"code_hex": f"0x{code & 0xFFFFFFFF:08X}" if code is not None else None,
-                 "kind": ("device_lost" if code is not None and code & 0xFFFFFFFF == DEVICE_LOST else
+        "exit": {"code_hex": f"0x{code:08X}" if code is not None else None,
+                 "kind": ("device_lost" if device_lost else
                           "killed" if killed else "clean" if code == 0 else "other" if code is not None else None)},
         "stop": {"reason": reason, "killed": killed, "cache_saved": run.ended_at is not None if stop is not None else None,
                  "suspend": run.suspend, "memory_why": (run.event("stop_requested") or {}).get("why")},
