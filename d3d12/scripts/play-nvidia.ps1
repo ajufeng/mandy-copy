@@ -190,6 +190,12 @@ $settings = @{
     # thread and the heap sync holding it (run d43, timeline d46). In turns of 4 s standing (runs d50, 147 phases):
     # the frame's median -0.47 +-0.18 ms, the submitting thread -0.58 +-0.11; the card 0.52 busier, as it is fed sooner.
     LEONIDA_PORT_GUARD = '1'
+    # Leonida: renderer port #7, the write watch's journal noted in parts with locks of their own (watch.rs,
+    # port_journal). Walking after the lift, Series S, RTX 4070 Laptop, Core Ultra 7 155H (2026-12-02, main 229d352ee),
+    # in turns of 8 s, two runs of 38 pairs each: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms (of 37 to 38),
+    # the submitting thread -1.29 +-1.65 and -0.79 +-1.03. (On 2026-11-27, a six-core PC standing in Series X, 22
+    # phases, it was 91.4 ms against 83.7: measured before ports 1 to 6 and many changes since.)
+    LEONIDA_PORT_JOURNAL = '1'
     # Leonida: the card is not kept awake between submissions (it was '1': a small compute loop that keeps the
     # card's clocks up while it stands idle between submissions, host\awake.rs). Switched in turns of 4 s (LEONIDA_AB)
     # from one save, Series X, RTX 4060 Ti, Ryzen 5 7600X (2026-11-28), the frame with the loop against without:
