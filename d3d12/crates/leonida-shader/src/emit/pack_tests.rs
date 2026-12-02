@@ -157,6 +157,7 @@ fn translate(native: &NativeProgram, k: u32) -> Result<HostShader, ShaderError> 
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

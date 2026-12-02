@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-674 names; 634 have a sentence of a comment below, the others no comment or only a bare list.
+681 names; 641 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -21,12 +21,12 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +39 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +41 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +4 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
 | `LEONIDA_CRASH_SAVE` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_CRASH_SAVE=&lt;rva&gt;:&lt;len&gt;,...` (hex) writes those title ranges to `crash-&lt;rva&gt;.bin` in the cache dir on a crash. |
-| `LEONIDA_D3D12_DRED` | off unless set and not `0` |  | yes | yes | `leonida/replay.rs` +7 | Whether device-removed data is on (`LEONIDA_D3D12_DRED`, diagnostics builds). |
+| `LEONIDA_D3D12_DRED` | off unless set and not `0` |  | yes | yes | `leonida/replay.rs` +8 | Whether device-removed data is on (`LEONIDA_D3D12_DRED`, diagnostics builds). |
 | `LEONIDA_DLSS_DIR` | see the code |  | yes |  | `leonida/leonida.rs` +3 | ... `LEONIDA_DLSS_SDK`, and `nvngx_dlss.dll` is looked for in `LEONIDA_DLSS_DIR` (else beside the executable).... |
 | `LEONIDA_DUMP_MATCH` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_DUMP_MATCH=&lt;dir&gt;;&lt;text&gt;\|&lt;text&gt;...`: the containers whose line holds one of the texts (a name, `#hash`), as the title has them. |
 | `LEONIDA_DXIL` | see the code |  |  |  | `leonida/main.rs` +1 | The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's `bin\&lt;version&gt;\x64\dxil.dll`, else wherever `LoadLibrary` finds it. |
@@ -162,9 +162,9 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_BOOK` | see the code |  |  |  | `leonida-gpu/book.rs` | The book is kept with device-removed data on (`LEONIDA_D3D12_DRED`) or the check; `LEONIDA_BOOK=0` keeps none. |
 | `LEONIDA_BURY_LAG` | see the code |  |  |  | `leonida-gpu/host.rs` | Objects let go while nothing runs wait as well: lists recorded and not yet sent may name them. `LEONIDA_BURY_LAG=0`: not. |
 | `LEONIDA_BVH_BOUNDS` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Whether the structure builder's accesses through its root views stay near them, and a size in a structure's header that cannot be one counts as none (`LEONIDA_BVH_BOUNDS=0`: neither). |
-| `LEONIDA_BVH_BUILDER` | see the code |  | yes |  | `leonida-gpu/fg.rs` +6 | ... for the rest of the run at first. shortcut: and only with `LEONIDA_BVH_BUILDER=1`, until a run has shown the whole builder and the host side of title memory by address (`memory.rs`) working on a card; nothing reads the... |
+| `LEONIDA_BVH_BUILDER` | see the code |  | yes |  | `leonida-gpu/fg.rs` +9 | With `LEONIDA_BVH_BUILDER=1` too, hardware ray tracing is kept and the title's builder does not run (`crate::pipeline::builder_allowed`). |
 | `LEONIDA_BVH_FENCES` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Whether buffer atomics of the ray-tracing structure builder stand between two fences (`LEONIDA_BVH_FENCES=0`: they do not). |
-| `LEONIDA_BVH_MISS` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +2 | With every ray a miss (`LEONIDA_BVH_MISS=1`) the tiles they trace come out lit: in the fork, stair-stepped sun patches on walls and clothes and hair glowing in the sun. |
+| `LEONIDA_BVH_MISS` | see the code |  | yes |  | `leonida-gpu/hwrt.rs` +6 | The tests' way to translate as with `LEONIDA_BVH_MISS=1` ([`bvh_miss`]). |
 | `LEONIDA_BVH_QUARANTINE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_BVH_QUARANTINE=1`: what the structure builder's stages store stays in the host's copies and is not copied back into title memory. |
 | `LEONIDA_BVH_SIZES_WAIT` | see the code |  |  |  | `leonida-gpu/memory.rs` | Whether a submission that asks for the sizes of structures is waited for, and landed, before the title goes on (`LEONIDA_BVH_SIZES_WAIT=1`; off). |
 | `LEONIDA_BVH_TRACE` | see the code |  |  |  | `leonida-gpu/memory.rs` | `LEONIDA_BVH_TRACE=1`: the sizes the builder is asked for (its program of one thread that stores a structure's compacted size) and when title memory has them, and the copies to a place of that size. |
@@ -310,6 +310,9 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_HELPER_OWN` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Whether a pixel shader's helper lane reads its own value where the console reads the first lane's (`lower.rs` `first_lane`); on unless `LEONIDA_HELPER_OWN=0`. |
 | `LEONIDA_HELPER_PRIORITY` | on, `0` turns it off | yes |  |  | `leonida-gpu/cores.rs` +5 | Whether the threads the submitting thread waits for run at its priority (`LEONIDA_HELPER_PRIORITY`, on unless `0`; `LEONIDA_AB` can flip it while the title runs): above normal, ahead of the title's threads and of the thr... |
 | `LEONIDA_HURRY` | on, `0` turns it off | yes |  | yes | `leonida-gpu/list/thin.rs` | Whether what the thread that prepares submissions stands at is translated first, and above normal priority while it is (`LEONIDA_HURRY`, on unless `0`: in turn, as before; `LEONIDA_AB` can flip it while the title runs). |
+| `LEONIDA_HW_RT` | see the code |  | yes |  | `leonida-gpu/descriptor/host.rs` +19 | Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery` execution on the host GPU's RT cores). Gated behind `LEONIDA_HW_RT=1`. |
+| `LEONIDA_HW_RT_COPY_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | With hardware ray tracing and `LEONIDA_HW_RT_COPY_BACK=1`: off, every shader write is copied back (trustno1-coder/VIctory-NVIDIA 9a427c14 did so always: with writes left on the card its lighting swapped between two state... |
+| `LEONIDA_HW_RT_REFIT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (on by default when `LEONIDA_HW_RT=1`; set `LEONIDA_HW_RT_REFIT=0` to force full BLAS rebuilds). |
 | `LEONIDA_INDEX_HEAP_SPANS` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 |  |
 | `LEONIDA_INDIRECT_BATCH_2` | see the code | yes |  |  | `leonida-gpu/draw.rs` | (`LEONIDA_AB=&lt;s&gt;,LEONIDA_INDIRECT_BATCH_2`, `..._3` or `..._4`: that setting while the switch is on, so that one run measures it against the setting in one scene.) |
 | `LEONIDA_INDIRECT_BATCH_3` | see the code | yes |  |  | `leonida-gpu/draw.rs` |  |
@@ -410,9 +413,10 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_PIPELINE_LOWEST` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Below the title's own threads (loading, recording), and the streaming one, which is below normal itself (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before). |
 | `LEONIDA_PIPELINE_PANIC_CATCH` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_PANIC_CATCH=0`: the panic goes on, as before. |
 | `LEONIDA_PIPELINE_SLOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_SLOW=0`: in the order the title creates them, as before. |
+| `LEONIDA_PIPELINE_WAIT_DEADLINE` | on, `0` turns it off | yes |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_DEADLINE=0` reserves the frame's budget as before (only the frame's: a pipeline's own budget is counted in real time in every mode, [`wait_once`]; with `LEONIDA_AB`, on and off while the title runs... |
 | `LEONIDA_PIPELINE_WAIT_MS` | see the code |  | yes | yes | `leonida-gpu/host/menu.rs` +2 | ...e budget in every frame in which a draw asked for it: with `LEONIDA_PIPELINE_WAIT_MS=10000` the picture stood still while the thing drawn with it was in view, and moved again when the camera turned away.... |
 | `LEONIDA_PIPELINE_WAIT_ONCE` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_ONCE=0` waits as before. |
-| `LEONIDA_PIPELINE_WAIT_SHARED` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_SHARED=0` counts as before. |
+| `LEONIDA_PIPELINE_WAIT_SHARED` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_SHARED=0` counts the frame's budget as before (a pipeline's own budget is counted in real time in every mode, [`wait_once`]). |
 | `LEONIDA_PIPELINE_WORKERS` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to 64), else two thirds of the logical processors, 2 to 16. |
 | `LEONIDA_PLACED_FILLER` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_PLACED_FILLER=1`: kept in the key, as before. |
 | `LEONIDA_PLACED_LEFT_READERS` | see the code | yes |  |  | `leonida-gpu/host/card_steps.rs` | ...ne of its lists waits for them and the CPU still needs it (`LEONIDA_PLACED_LEFT_READERS=1`; off by default; `LEONIDA_AB` can name it). [`Host::card_steps`] is asked when something keeps a submission from being prepared.... |
@@ -453,7 +457,8 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_READ_BACK` | see the code |  |  |  | `leonida-gpu/list.rs` | `LEONIDA_READ_BACK=0` leaves them unmade, as before. |
 | `LEONIDA_READ_BACK_POOL` | on, `0` turns it off | yes |  |  | `leonida-gpu/host.rs` | Whether a list's read-back buffers are kept, when the list is reset, for the next read backs of their sizes (`LEONIDA_READ_BACK_POOL=0`: each is made for its read back and let go with its list, as before; `LEONIDA_AB` ca... |
 | `LEONIDA_READ_ZERO_GAPS` | see the code |  |  |  | `leonida-gpu/host.rs` | ...ite over all of a texture's bytes less at each read of it (`LEONIDA_READ_ZERO_GAPS=0`: the whole buffer first, as before).... |
-| `LEONIDA_REAPER` | see the code | yes |  |  | `leonida-gpu/host.rs` | Whether what the host is done with is let go of on a thread of its own ([`reaper`]; on by default, `LEONIDA_REAPER=0` turns it off; `LEONIDA_AB` can turn it on and off while the title runs). |
+| `LEONIDA_REAPER` | see the code | yes |  |  | `leonida-gpu/host.rs` +1 | Whether what the host is done with is let go of on a thread of its own ([`reaper`]; on by default, `LEONIDA_REAPER=0` turns it off; `LEONIDA_AB` can turn it on and off while the title runs). |
+| `LEONIDA_REAPER_LIMIT` | see the code | yes |  |  | `leonida-gpu/host.rs` +1 | The bound on the reaper thread's line, as [`REAPING`] counts it (`LEONIDA_REAPER_LIMIT=&lt;things&gt;`, 4,096 by default; `0`: no bound, as before; `LEONIDA_AB` can turn the bound on and off while the title runs). |
 | `LEONIDA_RECHECK_SOON` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a texture found changed with nothing to tell of it is looked at again in the next frame (`LEONIDA_RECHECK_SOON=0`: after four, as before). |
 | `LEONIDA_RECORD_ALWAYS` | see the code |  |  |  | `leonida-gpu/replay/record.rs` | From `LEONIDA_RECORD`, `LEONIDA_RECORD_AT` (seconds, or `f&lt;frame&gt;`), `LEONIDA_RECORD_FRAMES` and `LEONIDA_RECORD_ALWAYS=1`. |
 | `LEONIDA_RECORD_AT` | see the code |  |  |  | `leonida-gpu/replay/record.rs` | From `LEONIDA_RECORD`, `LEONIDA_RECORD_AT` (seconds, or `f&lt;frame&gt;`), `LEONIDA_RECORD_FRAMES` and `LEONIDA_RECORD_ALWAYS=1`. |
@@ -471,6 +476,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_REMAP_BOOST` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the thread that changes a mapping runs at the highest priority while it holds title memory still (`LEONIDA_REMAP_BOOST=0`: at its own). |
 | `LEONIDA_REMAP_HISTORY` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | The cursor of the single shared pass with `LEONIDA_REMAP_HISTORY=0` (as before: the heap whose pass runs first takes the ranges). |
 | `LEONIDA_REMAP_SPANS` | on, `0` turns it off | yes |  | yes | `leonida-gpu/texture.rs` +1 | Whether a read in place that names its range ([`title_memory_reading_range`]) waits only for the changes of mapping that touch that range (`LEONIDA_REMAP_SPANS=0`: for every change, as before; `LEONIDA_AB` can name it).... |
+| `LEONIDA_RENDER_SCALE_MIN` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +2 |  |
 | `LEONIDA_REPLAY_GBV` | see the code |  |  |  | `leonida-gpu/replay/play.rs` |  |
 | `LEONIDA_REPLAY_PEEK` | see the code |  |  |  | `leonida-gpu/replay/play/diverge.rs` |  |
 | `LEONIDA_RETIRE_QUEUES` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_RETIRE_QUEUES=0`: every thread takes the first, as before. |
@@ -557,7 +563,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_TEXTURE_STAGE_MB` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of textures (a scene's first minutes) then drains in fewer frames. |
 | `LEONIDA_TEXTURE_STAGE_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` |  |
 | `LEONIDA_TEXTURE_SWEEP` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_TEXTURE_SWEEP=0` lets nothing go. |
-| `LEONIDA_THIN` | see the code |  | yes | yes | `leonida-gpu/draw.rs` +7 | List calls that only write down their arguments (`LEONIDA_THIN=1`); what they mean is worked out by threads of ours, beside the title's. |
+| `LEONIDA_THIN` | see the code |  | yes | yes | `leonida-gpu/draw.rs` +8 | List calls that only write down their arguments (`LEONIDA_THIN=1`); what they mean is worked out by threads of ours, beside the title's. |
 | `LEONIDA_THIN_PARK` | off unless set and not `0` | yes |  | yes | `leonida-gpu/list/thin.rs` +1 | Whether thread `i` of the `threads` that translate takes no work now: with `LEONIDA_THIN_PARK` (off unless asked for; by turns under A/B) the last `LEONIDA_THIN_PARK_N` (2) of them sleep, so that one run measures fewer t... |
 | `LEONIDA_THIN_PARK_N` | see the code |  |  |  | `leonida-gpu/list/thin.rs` | ..._PARK` (off unless asked for; by turns under A/B) the last `LEONIDA_THIN_PARK_N` (2) of them sleep, so that one run measures fewer threads against all of them.... |
 | `LEONIDA_THIN_THREADS` | see the code |  | yes | yes | `leonida-gpu/list/thin.rs` +1 |  |
@@ -657,7 +663,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_PROCESS_PRIORITY` | see the code |  |  |  | `leonida-hle/runtime.rs` | `LEONIDA_PROCESS_PRIORITY=normal`: as it was started. |
 | `LEONIDA_PROMPTS` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +2 | ...at once cannot make the answer flicker faster than that; - `LEONIDA_PROMPTS` forces a family (`xbox`, `playstation` or `ps5`/`ps4`/`ps3`, `keyboard`); `auto` follows the devices.... |
 | `LEONIDA_PROMPTS_LIVE` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | Following a switch during play ([`live`], `LEONIDA_PROMPTS_LIVE`, on unless `0`): unless `LEONIDA_PROMPTS` forces a family, a PlayStation pad or the keyboard and mouse at the read is served `ps_live_prompt_glyphs.gfx` (o... |
-| `LEONIDA_PROMPTS_PAD` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` keeps the keyboard movie instead (the pad half of the live movie is PlayStation). |
+| `LEONIDA_PROMPTS_PAD` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | With the keyboard at the read, `LEONIDA_PROMPTS_PAD=xbox` -- or an Xbox pad already connected when `LEONIDA_PROMPTS_PAD` is unset -- keeps the keyboard movie instead (the pad half of the live movie is PlayStation). |
 | `LEONIDA_PROMPTS_SWITCH_MS` | see the code |  |  |  | `leonida-hle/modules/gameinput/family.rs` | Only the change after it waits, `LEONIDA_PROMPTS_SWITCH_MS` (300 ms) from that switch: input from another family inside that time is ignored, not queued, so two devices used at once cannot make the answer flicker faster... |
 | `LEONIDA_PS_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` +1 | ...he archive) \| \| \| PlayStation \| `ps_prompt_glyphs.gfx`, or `LEONIDA_PS_GLYPHS` \| `tools/ps_prompt_glyphs.py` \| \| keyboard and mouse \| `pc_prompt_glyphs.gfx`, or `LEONIDA_PC_GLYPHS` \| `tools/pc_prompt_glyphs.py` \| \| PlayS... |
 | `LEONIDA_PS_LIVE_GLYPHS` | see the code |  |  |  | `leonida-hle/modules/glyphs.rs` | ...oard, following a switch \| `ps_live_prompt_glyphs.gfx`, or `LEONIDA_PS_LIVE_GLYPHS` \| `tools/live_prompt_glyphs.py` \| How the swap finds the stream without the archive's table of contents (encrypted, and not used by this... |
@@ -673,12 +679,12 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_CLZERO_ASK` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_CLZERO_ASK=1` asks every time, as before. |
+| `LEONIDA_FSR_MAX_SCALED` | see the code |  |  |  | `leonida-loader/hooks.rs` | Environment variable that also points the FidelityFX upscaler's maximum-size vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default). |
 | `LEONIDA_NO_WATCHDOG` | see the code |  |  |  | `leonida-loader/hooks.rs` +2 | LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches. |
 | `LEONIDA_OUTPUT_1440` | see the code |  |  |  | `leonida-loader/hooks.rs` |  |
 | `LEONIDA_PATCH_CLZERO` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_CLZERO=0` emulates each time, as before. |
 | `LEONIDA_PATCH_WAITS` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_WAITS=0` emulates each time, as before. |
 | `LEONIDA_PROFILE_ONLY` | see the code |  |  | yes | `leonida-loader/profile.rs` | `LEONIDA_PROFILE_ONLY=&lt;name&gt;[,&lt;name&gt;..]` samples only the threads whose name or start (`module+rva`) holds one of them, which makes the rounds short. |
-| `LEONIDA_RENDER_SCALE_MIN` | see the code |  | yes |  | `leonida-loader/hooks.rs` +1 |  |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |
 | `LEONIDA_STACKS` | see the code |  |  |  | `leonida-loader/profile.rs` +1 | `LEONIDA_STACKS=&lt;seconds&gt;[,&lt;seconds&gt;...]` prints each thread's unwound stack as `module+rva` that many seconds after [`dump_stacks_on_schedule`], to find what a title waits on. |
 
@@ -705,6 +711,8 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_GROUP_SYNC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | `LEONIDA_GROUP_SYNC`: - unset or `2`: every barrier waits, as before. - `1`: the title's `s_barrier` waits only in a block every lane runs, in a program no lane can be cut out of at the iteration limit. - `0`: no barrier... |
 | `LEONIDA_HDR_CLAMP` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the float colours a pixel program writes are held to what every HDR format of the console can hold, [-65024, 65024] (on; `LEONIDA_HDR_CLAMP=0`: written as they are, as before). |
 | `LEONIDA_HOST_FLOAT` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_HOST_FLOAT`: a set of those bits (decimal or `0x` hex); unset: [`HOST_FLOAT_DEFAULT`], `0` none (the forms spelled out for every host, as before). |
+| `LEONIDA_HW_RT_LIFT` | see the code |  |  |  | `leonida-shader/emit/mod.rs` +2 | `LEONIDA_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the loops are lifted as before): with [`hw_rt`], no traversal loop is lifted to `RayQuery`, so every ray takes the software walk's forced miss ([`bvh_m... |
+| `LEONIDA_HW_RT_WHY` | see the code |  |  |  | `leonida-shader/emit/rayquery.rs` | Whether diagnostic lifting logs are enabled (`LEONIDA_HW_RT_WHY=1`). |
 | `LEONIDA_LDS_EXACT` | see the code |  |  | yes | `leonida-shader/emit/lds_exact.rs` | `LEONIDA_LDS_EXACT=0` turns this off. |
 | `LEONIDA_LDS_INIT_HOIST` | see the code |  |  | yes | `leonida-shader/emit/lds_init.rs` | `LEONIDA_LDS_INIT_HOIST=0` turns it off. |
 | `LEONIDA_LEGACY_PLAIN` | see the code |  |  | yes | `leonida-shader/emit/lower.rs` +1 | ...ain product where the zero rule cannot apply, on any host (`LEONIDA_LEGACY_PLAIN=1`; off by default): of a value with itself, of two factors known to be finite, and with a finite constant that is not 0; and only the fini... |
@@ -738,8 +746,8 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
 ## Only in tests
 
-Read by test code alone, or made up by it: `LEONIDA_A`, `LEONIDA_B`, `LEONIDA_BCPACK_CASES`, `LEONIDA_BCPACK_TABLES`, `LEONIDA_BENCH_CS`, `LEONIDA_BENCH_EXPECT_HEAP_SWEEP`, `LEONIDA_BENCH_FILE`, `LEONIDA_BENCH_HOLES`, `LEONIDA_BENCH_N`, `LEONIDA_BENCH_S`, `LEONIDA_BENCH_THREADS`, `LEONIDA_BENCH_WARP`, `LEONIDA_BLOCK_WAY`, `LEONIDA_CONSOLE_DXC`, `LEONIDA_DIFF_ONLY`, `LEONIDA_EXIT_CHILD`, `LEONIDA_HOST_LOCK_CHILD`, `LEONIDA_LONG`, `LEONIDA_MENU_PREVIEW`, `LEONIDA_NONE_SUCH`, `LEONIDA_PC_DXC`, `LEONIDA_PLACES_DIR`, `LEONIDA_PLACES_RUN`, `LEONIDA_PROBE`, `LEONIDA_PROBE_STREAMLINE`, `LEONIDA_REF_PS`, `LEONIDA_REF_VS`, `LEONIDA_SAVE_CHILD`, `LEONIDA_SAVE_OP`, `LEONIDA_SAVE_STOP`, `LEONIDA_TEST_D3D_DEBUG`, `LEONIDA_TEST_FOLDER`, `LEONIDA_TEST_KEYS`, `LEONIDA_TEST_ROUNDS`, `LEONIDA_TILES_TEST_CARD`, `LEONIDA_TRAP_LOG`, `LEONIDA_XMA_REFERENCE`, `LEONIDA_XMA_STREAMS`.
+Read by test code alone, or made up by it: `LEONIDA_A`, `LEONIDA_B`, `LEONIDA_BCPACK_CASES`, `LEONIDA_BCPACK_TABLES`, `LEONIDA_BENCH_CS`, `LEONIDA_BENCH_EXPECT_HEAP_SWEEP`, `LEONIDA_BENCH_FILE`, `LEONIDA_BENCH_HOLES`, `LEONIDA_BENCH_N`, `LEONIDA_BENCH_S`, `LEONIDA_BENCH_THREADS`, `LEONIDA_BENCH_WARP`, `LEONIDA_BLOCK_WAY`, `LEONIDA_CONSOLE_DXC`, `LEONIDA_DIFF_ONLY`, `LEONIDA_EXIT_CHILD`, `LEONIDA_HOST_LOCK_CHILD`, `LEONIDA_KNOWN_SHADERS`, `LEONIDA_LONG`, `LEONIDA_MENU_PREVIEW`, `LEONIDA_NONE_SUCH`, `LEONIDA_PC_DXC`, `LEONIDA_PLACES_DIR`, `LEONIDA_PLACES_RUN`, `LEONIDA_PROBE`, `LEONIDA_PROBE_STREAMLINE`, `LEONIDA_REF_PS`, `LEONIDA_REF_VS`, `LEONIDA_SAVE_CHILD`, `LEONIDA_SAVE_OP`, `LEONIDA_SAVE_STOP`, `LEONIDA_TEST_D3D_DEBUG`, `LEONIDA_TEST_FOLDER`, `LEONIDA_TEST_KEYS`, `LEONIDA_TEST_ROUNDS`, `LEONIDA_TILES_TEST_CARD`, `LEONIDA_TRAP_LOG`, `LEONIDA_XMA_REFERENCE`, `LEONIDA_XMA_STREAMS`.
 
 ## Only in comments
 
-Named in a comment of `d3d12/` and read nowhere by that name: `LEONIDA_PLAYER_PROBE_MAX`, `LEONIDA_READ_WATCH`, `LEONIDA_REFRESH_NEXT`.
+Named in a comment of `d3d12/` and read nowhere by that name: `LEONIDA_BVH_SIZE_ANSWER`, `LEONIDA_PLAYER_PROBE_MAX`, `LEONIDA_READ_WATCH`, `LEONIDA_REFRESH_NEXT`, `LEONIDA_SOFT_VIEWS`.

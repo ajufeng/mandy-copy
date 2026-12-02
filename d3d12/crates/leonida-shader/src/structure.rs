@@ -16,7 +16,6 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -58,7 +57,7 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
+    unique: Unique,
     memo: IteCache,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
@@ -114,6 +113,89 @@ const MEMO_WAYS: usize = 4;
 /// every node the diagram can have.
 const MEMO_SETS: usize = 1 << 6;
 const MEMO_MAX_SETS: usize = MAX_NODES / MEMO_WAYS;
+
+/// Bits of a [`Unique`] slot that hold a node number: `MAX_NODES` is `1 << 21`.
+const SLOT_NODE_BITS: u32 = 21;
+const SLOT_NODE_MASK: u32 = (1 << SLOT_NODE_BITS) - 1;
+
+/// The node of each (variable, low, high) triple, found by open addressing over node numbers.
+/// A slot is four bytes: the node number in its low 21 bits and 11 bits of its triple's hash
+/// above them, so that a probe past a slot of another triple does not read that node; 0 is an
+/// empty slot (node 0 is a constant, in no triple). Never more than half full. The map this
+/// was, `(u32, Bool, Bool) -> Bool` in a hash table, was 17 bytes a slot at 44 to 87 % full, in
+/// diagrams of a million nodes that every thread of a run reads at random.
+#[derive(Debug, Clone)]
+struct Unique {
+    slots: Vec<u32>,
+    /// One less than the number of slots, a power of two.
+    mask: usize,
+}
+
+const _: () = assert!(MAX_NODES == 1 << SLOT_NODE_BITS);
+
+impl Unique {
+    const START: usize = 1 << 10;
+
+    fn new() -> Self {
+        Unique {
+            slots: vec![0; Self::START],
+            mask: Self::START - 1,
+        }
+    }
+
+    fn hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+        let x = (u64::from(v) | u64::from(lo.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ (x >> 32) ^ u64::from(hi.0)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^ (x >> 32)
+    }
+
+    fn tag(hash: u64) -> u32 {
+        (hash >> 53) as u32
+    }
+
+    /// The node of `triple`, or the slot it goes in.
+    fn find(
+        &self,
+        nodes: &[(u32, Bool, Bool)],
+        triple: (u32, Bool, Bool),
+        hash: u64,
+    ) -> Result<Bool, usize> {
+        let tag = Self::tag(hash);
+        let mut at = hash as usize & self.mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return Err(at);
+            }
+            if slot >> SLOT_NODE_BITS == tag {
+                let node = slot & SLOT_NODE_MASK;
+                if nodes[node as usize] == triple {
+                    return Ok(Bool(node));
+                }
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    fn put(&mut self, at: usize, hash: u64, node: Bool) {
+        self.slots[at] = node.0 | Self::tag(hash) << SLOT_NODE_BITS;
+    }
+
+    /// Twice the slots, with every node (but the constants) in one.
+    fn grow(&mut self, nodes: &[(u32, Bool, Bool)]) {
+        let size = self.slots.len() * 2;
+        self.slots = vec![0; size];
+        self.mask = size - 1;
+        for (node, &(v, lo, hi)) in nodes.iter().enumerate().skip(2) {
+            let hash = Self::hash(v, lo, hi);
+            let mut at = hash as usize & self.mask;
+            while self.slots[at] != 0 {
+                at = (at + 1) & self.mask;
+            }
+            self.put(at, hash, Bool(node as u32));
+        }
+    }
+}
 
 /// The results of [`Bools::ite`], in a table that forgets. A result depends
 /// on its triple alone, and the nodes made on the way to it (by it or by the
@@ -220,7 +302,7 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
+            unique: Unique::new(),
             memo: IteCache::new(),
             atoms: Vec::new(),
             born: Vec::new(),
@@ -274,9 +356,10 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        match self.unique.entry((v, lo, hi)) {
-            Entry::Occupied(found) => *found.get(),
-            Entry::Vacant(slot) => {
+        let hash = Unique::hash(v, lo, hi);
+        match self.unique.find(&self.nodes, (v, lo, hi), hash) {
+            Ok(found) => found,
+            Err(at) => {
                 if self.nodes.len() >= MAX_NODES {
                     // The caller fails once it sees `overflow`.
                     self.overflow = true;
@@ -284,7 +367,10 @@ impl Bools {
                 }
                 let b = Bool(self.nodes.len() as u32);
                 self.nodes.push((v, lo, hi));
-                slot.insert(b);
+                self.unique.put(at, hash, b);
+                if self.nodes.len() * 2 > self.unique.slots.len() {
+                    self.unique.grow(&self.nodes);
+                }
                 b
             }
         }
@@ -2045,6 +2131,66 @@ mod tests {
             assert_eq!(r, fs[ATOMS + 2 + i], "{i}");
         }
         assert_eq!(small.nodes.len(), before);
+    }
+
+    #[test]
+    fn the_unique_table_gives_a_triple_its_node_again_through_every_growth() {
+        // Nodes made at random (half of them over the first few nodes, so that triples come up
+        // again; the others over any), checked against a hash map of the triples: the
+        // same triple is the same node, a new one is the next node, and after the table has
+        // doubled many times every triple is still found, and none that was not made is.
+        let mut b = Bools::new();
+        let mut model: HashMap<(u32, Bool, Bool), Bool> = HashMap::new();
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut made = vec![Bool::FALSE, Bool::TRUE];
+        let (mut again, mut fresh) = (0, 0);
+        for i in 0..400_000 {
+            let pool = if i % 2 == 0 {
+                made.len().min(60)
+            } else {
+                made.len()
+            };
+            let (lo, hi) = (made[random(pool)], made[random(pool)]);
+            let v = random(40) as u32;
+            let got = b.mk(v, lo, hi);
+            if lo == hi {
+                assert_eq!(got, lo);
+                continue;
+            }
+            match model.get(&(v, lo, hi)) {
+                Some(&was) => {
+                    assert_eq!(got, was);
+                    again += 1;
+                }
+                None => {
+                    assert_eq!(
+                        got.0 as usize,
+                        b.nodes.len() - 1,
+                        "a new triple is the next node"
+                    );
+                    model.insert((v, lo, hi), got);
+                    made.push(got);
+                    fresh += 1;
+                }
+            }
+            assert_eq!(b.nodes[got.0 as usize], (v, lo, hi));
+        }
+        assert_eq!(b.nodes.len(), model.len() + 2);
+        assert!(again > 20_000 && fresh > 100_000, "{again} {fresh}");
+        assert!(b.unique.slots.len() >= 1 << 18, "{}", b.unique.slots.len());
+        let nodes = b.nodes.len();
+        for (&(v, lo, hi), &node) in &model {
+            assert_eq!(b.mk(v, lo, hi), node);
+        }
+        assert_eq!(b.nodes.len(), nodes, "every triple was found");
+        // A triple of the variable no node was made over is new, whatever its children.
+        assert_eq!(b.mk(40, made[2], made[3]).0 as usize, nodes);
     }
 
     #[test]

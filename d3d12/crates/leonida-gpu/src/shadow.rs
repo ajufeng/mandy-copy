@@ -3411,7 +3411,14 @@ fn wc_no_back() -> bool {
         crate::switch::on(SWITCH)
     });
     // (On unless `0` once asked for; `LEONIDA_AB` decides it when it names it.)
-    asked && crate::toggled!("LEONIDA_WC_NO_BACK")
+    // With hardware ray tracing and `LEONIDA_HW_RT_COPY_BACK=1`: off, every shader write is copied
+    // back (trustno1-coder/VIctory-NVIDIA 9a427c14 did so always: with writes left on the card its
+    // lighting swapped between two states). Not by default here: in mandy the copies back landed on
+    // texture memory (200 "a texture picked by index changed after its upload" in three minutes,
+    // stretched and flickering textures, 30-45 ms a frame copying back; RTX 4070, 2026-12-01).
+    asked
+        && crate::toggled!("LEONIDA_WC_NO_BACK")
+        && !(crate::hwrt::active() && std::env::var_os("LEONIDA_HW_RT_COPY_BACK").is_some_and(|v| v == "1"))
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,

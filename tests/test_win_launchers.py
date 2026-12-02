@@ -176,6 +176,97 @@ $options = @{
             self.assertEqual(r_missing.returncode, 1, r_missing.stdout + r_missing.stderr)
             self.assertIn("Python 3.12 or newer is needed", r_missing.stdout + r_missing.stderr)
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_dynamic_resolution_preset_forwards_explicit_motion_blur_values(self) -> None:
+        preset_source = NVIDIA_LAUNCHER.with_name("play-X-1080-1440p.ps1")
+        stub = r"""
+param([switch]$SeriesX, [string]$Lowest, [switch]$MotionBlur)
+$motionBlurArgument = if ($PSBoundParameters.ContainsKey('MotionBlur')) {
+    $MotionBlur.IsPresent.ToString()
+} else {
+    'omitted'
+}
+"$($SeriesX.IsPresent) $Lowest $motionBlurArgument"
+"""
+        command = r"""
+$ErrorActionPreference = 'Stop'
+& $env:TEST_LAUNCHER_PRESET
+& $env:TEST_LAUNCHER_PRESET -MotionBlur:$false
+& $env:TEST_LAUNCHER_PRESET -MotionBlur
+& $env:TEST_LAUNCHER_PRESET -MotionBlur:$true
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            preset = root / preset_source.name
+            shutil.copyfile(preset_source, preset)
+            (root / NVIDIA_LAUNCHER.name).write_text(stub, encoding="utf-8", newline="\n")
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env={**os.environ, "TEST_LAUNCHER_PRESET": str(preset)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["True 1080 omitted", "True 1080 False", "True 1080 True", "True 1080 True"])
+
+    def test_dynamic_resolution_preset_binds_motion_blur_switch(self) -> None:
+        powershell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not powershell:
+            self.skipTest("requires PowerShell")
+
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+function Show-Preset([string[]]$Lines) {
+    $Lines -like 'LEONIDA_OUTPUT=*'
+    $Lines -like 'LEONIDA_RENDER_SCALE_MIN=*'
+    'PRESET_SKIPS=' + ($Lines -like 'LEONIDA_SKIP_PIPELINES=*')
+}
+$preset = $env:TEST_LAUNCHER_PRESET
+$exe = $env:TEST_LAUNCHER_EXE
+Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun)
+Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -MotionBlur:$false)
+Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -MotionBlur)
+Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -MotionBlur:$true)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            source = ROOT / "d3d12" / "scripts"
+            preset = scripts / "play-X-1080-1440p.ps1"
+            shutil.copyfile(source / preset.name, preset)
+            shutil.copyfile(source / "play-nvidia.ps1", scripts / "play-nvidia.ps1")
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_LAUNCHER_PRESET=str(preset), TEST_LAUNCHER_EXE=str(executable))
+            result = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual([line for line in lines if line.startswith("LEONIDA_OUTPUT=")],
+                         ["LEONIDA_OUTPUT=2560x1440"] * 4)
+        self.assertEqual([line for line in lines if line.startswith("LEONIDA_RENDER_SCALE_MIN=")],
+                         ["LEONIDA_RENDER_SCALE_MIN=0.75"] * 4)
+        skips = [line for line in lines if line.startswith("PRESET_SKIPS=")]
+        self.assertEqual(len(skips), 4, result.stdout)
+        self.assertEqual(skips[0], skips[1])
+        self.assertEqual(skips[2], skips[3])
+        self.assertNotEqual(skips[0], skips[2])
+
 
 if __name__ == "__main__":
     unittest.main()
