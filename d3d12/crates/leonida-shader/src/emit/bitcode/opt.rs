@@ -249,12 +249,14 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            let mut need_merge = false;
             for _ in 0..4 {
                 let mut changed = false;
                 if passes & REUSE != 0 {
                     changed |= self.hoist_handles();
                 }
                 changed |= self.merge(passes);
+                need_merge = false;
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -262,11 +264,16 @@ impl Module {
                     changed |= self.guards();
                 }
                 if passes & CHAINS != 0 {
-                    changed |= self.chains();
+                    let c = self.chains();
+                    changed |= c;
+                    need_merge = c;
                 }
                 if !changed {
                     break;
                 }
+            }
+            if need_merge && passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+                self.merge(passes);
             }
         }
         if passes & DEAD != 0 {
@@ -1428,6 +1435,7 @@ impl Module {
                 let (V::Inst(i), Some(want)) = (cur, t.existing) else { return false };
                 match m.insts[i as usize].op {
                     Op::Bin(Bin::And, x, y) if y == want => cur = x,
+                    Op::Bin(Bin::And, x, y) if x == want => cur = y,
                     _ => return false,
                 }
             }
@@ -3301,5 +3309,128 @@ mod tests {
         for run_idx in 1..16 {
             assert_eq!(run_once(), first, "run {run_idx} diverged from run 0");
         }
+    }
+
+    #[test]
+    fn chains_accepts_commuted_and_operands() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let cond = |m: &mut Module, k: V| {
+            let v = m.call(b, reads, vec![k, k]);
+            m.cmp(b, pred::NE, v, zero)
+        };
+        let (a, c1, c2) = (cond(&mut m, zero), cond(&mut m, one), cond(&mut m, two));
+        // Earlier commuted pair `c1 & a` dominates the chain `(a & c1) & c2`.
+        // `REUSE` merges `a & c1` into `c1 & a`; `chains()` must treat `(c1 & a) & c2`
+        // as already canonical rather than re-emitting a duplicate chain every round.
+        let ba = m.bin(b, Bin::And, c1, a);
+        let v0 = m.select(b, ba, one, zero);
+        m.call(b, writes, vec![v0, zero]);
+        let ab = m.bin(b, Bin::And, a, c1);
+        let abc = m.bin(b, Bin::And, ab, c2);
+        let v1 = m.select(b, abc, one, zero);
+        m.call(b, writes, vec![v1, one]);
+        m.terminate(b, Term::Ret);
+
+        // Direct check: after REUSE merges `a & c1` into `c1 & a`, `chains()` must see
+        // `(c1 & a) & c2` as already canonical (no ping-pong with `REUSE`).
+        assert!(m.merge(REUSE));
+        assert!(
+            !m.chains(),
+            "commuted (c1 & a) & c2 is already canonical and must not rewrite again"
+        );
+        m.optimise(CHAINS | REUSE | DEAD);
+        let ands = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::And, ..)))
+            .count();
+        assert_eq!(ands, 2, "only c1 & a and (c1 & a) & c2 should remain");
+        m.write();
+    }
+
+    #[test]
+    fn optimise_merges_chains_emitted_on_final_round() {
+        let Kit {
+            mut m,
+            b: b0,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let (zero, one, two, three) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        let (yes, no) = (m.bool(true), m.bool(false));
+        let cond = |m: &mut Module, k: V| {
+            let v = m.call(b0, reads, vec![k, k]);
+            m.cmp(b0, pred::NE, v, zero)
+        };
+        let (c0, c1, c2, c3) = (
+            cond(&mut m, zero),
+            cond(&mut m, one),
+            cond(&mut m, two),
+            cond(&mut m, three),
+        );
+        // Three cascading constant-branch prunes push `phi3 -> false` into round 3
+        // (the 4th and final round of `optimise`'s loop), so `chains()` fires on round 3.
+        let (b1, dead0) = (m.new_block(), m.new_block());
+        let (b2, dead1) = (m.new_block(), m.new_block());
+        let (b3, dead2) = (m.new_block(), m.new_block());
+        let b4 = m.new_block();
+
+        let p0 = m.cmp(b0, pred::EQ, zero, zero);
+        m.terminate(b0, Term::CondBr(p0, b1, dead0));
+        m.terminate(dead0, Term::Br(b1));
+
+        let phi1 = m.phi(b1, i1t);
+        m.set_phi(phi1, vec![(yes, b0), (c0, dead0)]);
+        m.terminate(b1, Term::CondBr(phi1, b2, dead1));
+        m.terminate(dead1, Term::Br(b2));
+
+        let phi2 = m.phi(b2, i1t);
+        m.set_phi(phi2, vec![(yes, b1), (c1, dead1)]);
+        m.terminate(b2, Term::CondBr(phi2, b3, dead2));
+        m.terminate(dead2, Term::Br(b3));
+
+        let phi3 = m.phi(b3, i1t);
+        m.set_phi(phi3, vec![(no, b2), (c2, dead2)]);
+
+        // Both b3 and b4 build conjunctions gated on `phi3` becoming `false` in round 3
+        // (with their inner operands already ordered so `chains()` fires only in round 3);
+        // b3 dominates b4 so the shared prefix `c0 & c1 & c2` must be reused.
+        let r1 = m.bin(b3, Bin::And, c1, c2);
+        let s1 = m.select(b3, c0, r1, phi3);
+        let v1 = m.select(b3, s1, one, zero);
+        m.call(b3, writes, vec![v1, one]);
+        m.terminate(b3, Term::Br(b4));
+
+        let r2 = m.bin(b4, Bin::And, c1, c2);
+        let r3 = m.bin(b4, Bin::And, r2, c3);
+        let s2 = m.select(b4, c0, r3, phi3);
+        let v2 = m.select(b4, s2, one, zero);
+        m.call(b4, writes, vec![v2, two]);
+        m.terminate(b4, Term::Ret);
+
+        m.optimise(ALL);
+        let ands_in = |bk: usize| {
+            m.blocks[bk]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::And, ..)))
+                .count()
+        };
+        assert_eq!(ands_in(b3), 2, "b3 builds (c0 & c1) & c2");
+        assert_eq!(
+            ands_in(b4),
+            1,
+            "b4 must reuse b3's (c0 & c1) & c2 prefix via post-chains merge"
+        );
+        m.write();
     }
 }
