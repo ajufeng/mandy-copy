@@ -69,7 +69,8 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+        // (hardware ray tracing, `LEONIDA_HW_RT`, has real structures too)
+        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::active();
         if builder {
             return false;
         }
@@ -82,7 +83,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::active();
         if builder {
             return std::env::var_os("LEONIDA_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
@@ -128,6 +129,7 @@ fn skip_rt_shadow() -> bool {
     *SKIP.get_or_init(|| {
         std::env::var_os("LEONIDA_SKIP_RT_SHADOW").is_some_and(|v| v == "1")
             && std::env::var_os("LEONIDA_BVH_BUILDER").is_none_or(|v| v != "1")
+            && !crate::hwrt::active()
     })
 }
 

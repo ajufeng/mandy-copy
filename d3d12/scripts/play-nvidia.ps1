@@ -36,6 +36,8 @@
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
 # -RayTracing      the title's real ray tracing (the structure builder runs). Shaders build for minutes the
 #                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
+# -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
+#                  -RayTracing. The ray-tracing shaders are translated again the first time.
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -71,6 +73,7 @@ param(
     [switch]$SeriesX,
     [switch]$Quality,
     [switch]$RayTracing,
+    [switch]$HardwareRT,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
@@ -444,7 +447,13 @@ if ($Aspect) { $settings.LEONIDA_ASPECT = $Aspect }
 if ($PresentScale) { $settings.LEONIDA_PRESENT_SCALE = $PresentScale }
 if ($StreamlineDir) { $settings.LEONIDA_STREAMLINE_DIR = $StreamlineDir }
 if ($Quality) { $settings.LEONIDA_RELAY = '1'; $settings.LEONIDA_CARD_STEPS = '0' }
-if ($RayTracing) {
+if ($HardwareRT) {
+    # A trial: the title's structures are built as DXR structures and its traversal loops become ray queries
+    # (crate::hwrt, emit/rayquery.rs). Its rays light the picture: no stand-in beside them, and the passes left out
+    # without structures run. Loops that are not lifted miss every node by themselves (emit/intersect.rs bvh_miss).
+    $settings.LEONIDA_HW_RT = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
+    $settings.LEONIDA_RT_RESOLVE = '1'; $settings.LEONIDA_ACTIVATE_RAYS = '1'
+} elseif ($RayTracing) {
     # The title's own rays light the picture: no stand-in beside them.
     $settings.LEONIDA_BVH_BUILDER = '1'; $settings.LEONIDA_AMBIENT = '0'; $settings.Remove('LEONIDA_AMBIENT_MOST')
 } else {
@@ -644,7 +653,7 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
 }
 # DLSS frame generation and real ray tracing do not work together yet (0.1 frames a second): with ray tracing
 # on, frame generation is left off and Smooth Motion can do the extra frames.
-if ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
+if (($settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1') -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
     Write-Host 'Ray tracing is on: DLSS frame generation is left off (the two together do not work yet).'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
@@ -706,7 +715,7 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'PrecompileAll', 'Log', 'Capture', 'Fullscreen') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'PrecompileAll', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
@@ -734,6 +743,7 @@ if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
+if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial)' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
