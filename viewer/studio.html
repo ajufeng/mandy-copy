@@ -886,6 +886,13 @@ function loadModel(url, name, category, size) {
     const center = box.getCenter(new THREE.Vector3());
     const sizeVec = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(sizeVec.x, sizeVec.y, sizeVec.z) || 1.0;
+    // The fit below puts the camera about 2.6 x maxDim from the model's centre. With the fixed near 0.1 and far 1000
+    // a model under about 6 cm lay wholly in front of the near plane and one over about 290 m (a terrain tile, a far
+    // LOD) wholly beyond the far plane: an empty canvas. Scale both planes with the fit, leaving room to zoom.
+    const fitDistance = maxDim * Math.hypot(1.5, 1.2, 1.8);
+    camera.near = fitDistance / 1000;
+    camera.far = fitDistance * 100;
+    camera.updateProjectionMatrix();
 
     currentMesh.position.sub(center);
     camera.position.set(maxDim * 1.5, maxDim * 1.2, maxDim * 1.8);
