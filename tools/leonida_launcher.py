@@ -29,6 +29,12 @@ import threading
 import time
 
 EXPECTED_EXE = "game_scarlett_master.exe"
+# Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
+# precompile because NVIDIA's shader cache was at its default size, which throws part of it away.
+NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Control Panel > Manage 3D settings > "
+                     "Global Settings > Shader Cache Size > Unlimited > Apply (a global setting, not per program). "
+                     "With the default size the driver throws part of the precompiled pipelines away and the game "
+                     "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -48,7 +54,7 @@ DEFAULTS: dict = {
     "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
-    "precompile_all": False, # -PrecompileAll
+    "precompile_all": True, # off = -PrecompileUsed
     "series_x": False,       # -SeriesX
     "quality": False,        # -Quality
     "resolution": "",        # -Resolution <height>, empty = the default path
@@ -60,6 +66,7 @@ DEFAULTS: dict = {
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
+    "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
     "check_updates": True,   # at start: is the clone behind its upstream (git fetch)
 }
@@ -100,6 +107,8 @@ def normalise(data: object) -> dict:
             settings[key] = value if isinstance(value, str) else default
     if settings["series_s"]:
         settings["series_x"] = False
+    if not settings["precompile"]:
+        settings["precompile_all"] = False
     return settings
 
 
@@ -148,8 +157,8 @@ def switch_args(settings: dict) -> list[str]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
         args.append("-NoPrecompile")
-    elif settings["precompile_all"]:
-        args.append("-PrecompileAll")
+    elif not settings["precompile_all"]:
+        args.append("-PrecompileUsed")
     if settings["series_x"] and not settings["series_s"]:
         args.append("-SeriesX")
     if settings["quality"]:
@@ -169,8 +178,33 @@ def switch_args(settings: dict) -> list[str]:
     return args
 
 
-def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
-    """The command PLAY runs. Raises ValueError when the game folder is not set."""
+def switch_values(args: list[str]) -> dict:
+    """The switches of `args` (switch_args) by name, each with its value or True."""
+    values: dict = {}
+    for i, arg in enumerate(args):
+        if arg.startswith("-") and arg[1:].isalpha():
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            values[arg[1:]] = nxt if nxt is not None and not (nxt.startswith("-") and nxt[1:].isalpha()) else True
+    return values
+
+
+def chosen_switches(args: list[str], last: str) -> list[str]:
+    """The switches whose value changed since the last PLAY (`last`: its switch_args as JSON), sorted: those were
+    chosen now and win over the F1 menu's saved values (scripts/play-d3d12.ps1 -Chosen); the others the launcher
+    passes at every start leave the menu's standing. None at the first PLAY, which has nothing to compare with."""
+    try:
+        before = json.loads(last) if last else None
+    except json.JSONDecodeError:
+        before = None
+    if not isinstance(before, list):
+        return []
+    now, then = switch_values(args), switch_values([a for a in before if isinstance(a, str)])
+    return sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
+
+
+def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None) -> list[str]:
+    """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
+    count as typed for the F1 menu (-Chosen; `none` for none)."""
     game = settings["game_dir"].strip()
     if not game:
         raise ValueError("Choose the game folder in Settings first.")
@@ -179,6 +213,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
                    os.path.join(repo, "scripts", "play-d3d12.ps1"), "-Game", game]
         if settings["data_dir"].strip():
             command += ["-Data", settings["data_dir"].strip()]
+        if chosen is not None:
+            command += ["-Chosen", ",".join(chosen) or "none"]
         return command + switch_args(settings)
     # scripts/play-linux.sh takes the executable and --series-x; the other options are Windows launcher switches.
     command = ["sh", os.path.join(repo, "scripts", "play-linux.sh"), os.path.join(game, EXPECTED_EXE)]
@@ -685,12 +721,21 @@ def run_gui() -> int:
                                        "Choose the folder of your own copy in Settings.")
                 self.show("Settings")
                 return
+            args = switch_args(self.settings)
             try:
-                command = play_command(self.settings)
+                command = play_command(self.settings, chosen=chosen_switches(args, self.settings["last_switches"]))
             except ValueError as exc:
                 messagebox.showwarning("Play", str(exc))
                 return
             self.run(command, "the game", "Starting")
+            # The options this start passed, for the next one to tell a changed option from one passed again; only
+            # once it started, so a start that failed leaves a change to count as one the next time.
+            if self.process is not None:
+                self.settings["last_switches"] = json.dumps(args)
+                try:
+                    save_settings(self.settings)
+                except OSError:
+                    pass
 
         def run(self, command, what, state):
             if self.process is not None:
@@ -834,14 +879,16 @@ def run_gui() -> int:
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
-            # -PrecompileAll is only passed with the shader preparation on (switch_args): ticking it ticks that
-            # too, and turning the preparation off turns it off, so the two boxes never say what does not run.
-            self.vars["precompile_all"].trace_add(
-                "write", lambda *_: self.vars["precompile_all"].get() and self.vars["precompile"].set(True))
+            # Selecting a full warm-up enables shader preparation. Disabling preparation clears both boxes.
+            def precompile_all_ticked(*_):
+                if self.vars["precompile_all"].get():
+                    self.vars["precompile"].set(True)
+                    messagebox.showinfo("Precompile every pipeline", NVIDIA_CACHE_NOTE)
+            self.vars["precompile_all"].trace_add("write", precompile_all_ticked)
             self.vars["precompile"].trace_add(
                 "write", lambda *_: self.vars["precompile"].get() or self.vars["precompile_all"].set(False))
             console_row = ttk.Frame(options)
-            console_row.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            console_row.grid(row=len(checks) // 2, column=0, columnspan=2, sticky="w", pady=(10, 0))
             ttk.Label(console_row, text="Console profile").pack(side="left", padx=(0, 8))
             default_console = "series_x" if WINDOWS else "series_s"
             console = tk.StringVar(value="series_s" if self.settings["series_s"]
@@ -856,15 +903,17 @@ def run_gui() -> int:
                             value="series_x", command=_console_pick).pack(side="left")
             ttk.Radiobutton(console_row, text="Series S profile (-SeriesS, for 8 GB cards)", variable=console,
                             value="series_s", command=_console_pick).pack(side="left", padx=(8, 0))
-            ttk.Label(options, text="Resolution (-Resolution)").grid(row=6, column=0, sticky="w", pady=(10, 0))
+            ttk.Label(options, text="Resolution (-Resolution)").grid(row=len(checks) // 2 + 1, column=0, sticky="w", pady=(10, 0))
             res = tk.StringVar(value=self.settings["resolution"] or "default")
             self.vars["resolution"] = res
             ttk.Combobox(options, textvariable=res, state="readonly", width=12,
-                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=6, column=1, sticky="w",
+                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=len(checks) // 2 + 1, column=1, sticky="w",
                                                                                   pady=(10, 0))
             ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
                       "without it nothing is precompiled.", style="Muted.TLabel",
-                      wraplength=720).grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                      wraplength=720).grid(row=len(checks) // 2 + 2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            tk.Label(options, text=NVIDIA_CACHE_NOTE, bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"), anchor="w",
+                     justify="left", wraplength=720).grid(row=len(checks) // 2 + 3, column=0, columnspan=2, sticky="w", pady=(6, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder and the Series X profile; the other options are for Windows.",
