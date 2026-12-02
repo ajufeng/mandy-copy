@@ -216,7 +216,8 @@ function Start-Process {
     [pscustomobject]@{
         sdk = $env:LEONIDA_FIDELITYFX_DIR
         fg = $env:LEONIDA_FSR_FRAMEGEN
-    } | ConvertTo-Json -Compress
+    } | ConvertTo-Json -Compress | Write-Host
+    [pscustomobject]@{ ExitCode = 0 }
 }
 Set-Location -LiteralPath $env:TEST_LAUNCH_DIR
 & $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoDlss -NoSmoothMotion -NoFrameGen -NoPrecompile FIRST_ARGS
