@@ -95,9 +95,10 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
   is the **integrated chip**. A device test can then pass, or fail, against a card the claim was never about.
   Measured on a 7800X3D with an RTX 4090 in the same box: the `pipeline::places` tests printed `vendor=1002`
   (AMD's) and `not an NVIDIA card`, and `dlss_starts_on_this_card` answered `FeatureNotSupported` for DLSS on a
-  machine that runs it. **Print the adapter's vendor id in the test's output, or name the card**
-  (`LEONIDA_ADAPTER`, `play-nvidia.ps1 -Adapter`); a number that does not say which card produced it is not a
-  measurement of a card.
+  machine that runs it. **Print the adapter's vendor id in the test's output, or name the card**: for a
+  launcher run, `play-nvidia.ps1 -Adapter` (which sets `LEONIDA_ADAPTER` for the child, `play-nvidia.ps1:497`),
+  and for a direct `cargo test`, `LEONIDA_ADAPTER` in the environment - the launcher's switch does nothing to
+  a test you start yourself. A number that does not say which card produced it is not a measurement of a card.
 
 ## Test without the game first
 
