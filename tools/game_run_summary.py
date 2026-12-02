@@ -6,17 +6,28 @@ Reads, in the run folder:
 
 * `stderr.log`: the `[d3d12-trace] #<seq> <method> <outcome>` lines (`--trace-d3d12`) and the `[rt] ...` lines;
 * `boot.jsonl`: the startup trace (`--trace`, runtime/README.md "Startup trace");
-* `exit_code` and `seconds`: written by the launcher (the process exit code and the run time).
+* `exit_code` and `seconds`: written by the launcher (the process exit code and the run time);
+* `memory_peak`: the run cgroup's `memory.peak` in bytes, when the launcher found it (cgroup v2, kernel 5.19+):
+  the peak of the run's own systemd scope when it has one, else of the caller's cgroup.
 
 Prints the run time, how the run ended, the exceptions by code, the startup trace events by kind, the D3D12 calls by
-outcome, the presents, the most frequent failing calls by method name, whether the runtime served its silent audio
-endpoint (`LEONIDA_AUDIO=silent`), and the `[rt]` lines counted by category: the text before the line's first colon,
-with every number masked as `#` (`slot 31` counts as `slot #`; a name such as `d3d12` stays) and anything that is not a short list of plain words counted as `(other)`.
+outcome, the presents, the most frequent failing calls by method name, the cgroup's peak memory, whether the runtime
+served its silent audio endpoint (`LEONIDA_AUDIO=silent`), and the `[rt]` lines counted by category: the text before
+the line's first colon, with every number masked as `#` (`slot 31` counts as `slot #`; a name such as `d3d12` stays)
+and anything that is not a short list of plain words counted as `(other)`.
+
+The end uses the `RUN` block's `END` words (`docs/agent_collaboration.md`): `device lost` when the runtime logged
+`vulkan: the device was lost ...`, `title breakpoint` for exit 3 with an `0x80000003` exception, and `time limit`
+when `timeout` stopped it. The time limit is checked first, a guest exit before a device-lost line, and a device
+loss before the breakpoint, so a loss written during teardown does not rename a clean end. A breakpoint the trace
+skipped (`LEONIDA_SKIP_ASSERTS` records the exception and an `int3_skipped` event, and exit 3 is also
+`LEONIDA_UNIMPLEMENTED=stop`) is not the breakpoint; a later one the trace did not skip is.
 
 It never prints a log line. The logs and traces in the run folder can quote what the title prints (debug strings,
 file paths, the title's own messages), so they stay on the machine that made them: share this summary in issues and
 pull requests, not the files it reads (AGENTS.md, "No game data"). Method names and outcomes come from fixed strings
-in the runtime (runtime/shims/d3d12_trace.h), so they are safe to print.
+in the runtime (runtime/shims/d3d12_trace.h), so they are safe to print. The `[rt]` lines are the C++ `gta6rt`
+runtime's; the native Rust runtime's `Leonida: host GPU failure: ... device removed` lines are not read.
 
 Standard library only; reads files, never runs them. A missing file counts as empty; a truncated last line (the shape
 a crash leaves) is skipped.
@@ -39,9 +50,10 @@ RT_LINE = re.compile(r"^(?:.+ : )?\[rt\] (.*)$")
 # A category is a short run of plain words before the first colon: "audio", "present", "xmem pool", "slot 31".
 CATEGORY = re.compile(r"^[A-Za-z][A-Za-z0-9_ ./-]{0,39}$")
 SILENT_AUDIO = "audio: serving the silent output endpoint"
+DEVICE_LOST = "vulkan: the device was lost"
 PACING = re.compile(r"^present: pacing summary frames=(\d+) ")
 # The exception codes and module+RVA locations the startup trace writes; anything else is not printed.
-EXCEPTION_CODE = re.compile(r"^(?:0x)?[0-9A-Fa-f]{1,8}$")
+EXCEPTION_CODE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]{1,8}$")
 LOCATION = re.compile(r"^(?:host:)?[A-Za-z0-9_.-]{1,64}\+0x[0-9A-Fa-f]{1,16}$")
 TIMEOUT_CODES = (124, 137)  # timeout(1): SIGTERM at the limit, SIGKILL after its grace period
 
@@ -69,6 +81,11 @@ def _read_int(path):
         return None
 
 
+def _same_code(a: str, b: str) -> bool:
+    """Two exception codes equal after dropping a leading 0x and case."""
+    return a.lower().removeprefix("0x") == b.lower().removeprefix("0x")
+
+
 def rt_category(text: str) -> str:
     """The category of one `[rt]` line's text, numbers masked; `(other)` when it is not a short list of words."""
     head, colon, _ = text.partition(":")
@@ -84,6 +101,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
     presents = collections.Counter()
     categories = collections.Counter()
     rt_total = silent_audio = 0
+    device_lost = False
     paced_frames = None
     for line in _lines(os.path.join(run, "stderr.log")):
         m = D3D12_LINE.match(line.rstrip("\r\n"))
@@ -102,12 +120,15 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
             categories[rt_category(text)] += 1
             if text.startswith(SILENT_AUDIO):
                 silent_audio += 1
+            if text.startswith(DEVICE_LOST):
+                device_lost = True
             p = PACING.match(text)
             if p:
                 paced_frames = max(paced_frames or 0, int(p.group(1)))
 
     kinds = collections.Counter()
     exception_codes = collections.Counter()
+    breakpoints = []
     last_exception = None
     exit_event = None
     bad_lines = 0
@@ -130,27 +151,44 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
             exception_codes[code] += 1
             at = str(event.get("at", ""))
             last_exception = {"code": code, "at": at if LOCATION.match(at) else None}
+            if _same_code(code, "0x80000003"):
+                breakpoints.append(at)
+        elif kind == "int3_skipped":
+            # One skip accounts for one breakpoint at the same address; a later
+            # breakpoint the trace did not skip still names the end.
+            at = str(event.get("at", ""))
+            for i in range(len(breakpoints) - 1, -1, -1):
+                if breakpoints[i] == at:
+                    del breakpoints[i]
+                    break
         elif kind in ("exit", "error"):
             exit_event = kind, event.get("code") if type(event.get("code")) is int else None
 
     code = _read_int(os.path.join(run, "exit_code"))
     seconds = _read_int(os.path.join(run, "seconds"))
+    memory_peak = _read_int(os.path.join(run, "memory_peak"))
     # GNU timeout also forwards a child's exit status and can report a SIGKILL before its deadline.
     finished_before_limit = limit_seconds is not None and seconds is not None and 0 <= seconds < limit_seconds
     if code is None:
-        end = "no exit code recorded: the run did not start or the session ended first"
+        end = ("device lost (no exit code recorded)" if device_lost
+               else "no exit code recorded: the run did not start or the session ended first")
     elif code in TIMEOUT_CODES and not finished_before_limit:
         end = f"time limit{f' ({limit_seconds} s)' if limit_seconds else ''} reached, stopped (exit {code})"
+    elif code == 3 and not device_lost and breakpoints:
+        end = f"title breakpoint (process exit {code})"
     elif exit_event and exit_event[0] == "exit":
         end = f"guest returned {exit_event[1]} (process exit {code})"
     elif exit_event:
         end = f"loader error event (process exit {code})"
+    elif device_lost:
+        end = f"device lost (process exit {code})"
     else:
         end = f"process exit {code} (0x{code & 0xFFFFFFFF:08x}), no exit event in the startup trace"
 
     return {
         "seconds": seconds,
         "exit_code": code,
+        "memory_peak_bytes": memory_peak,
         "end": end,
         "exceptions": sum(exception_codes.values()),
         "exception_codes": dict(exception_codes.most_common()),
@@ -177,6 +215,9 @@ def _pairs(counts, sep=" "):
 def render(s: dict, top: int = 12) -> str:
     secs = "unknown" if s["seconds"] is None else f"{s['seconds']} s"
     out = [f"run time: {secs}; end: {s['end']}"]
+    if s["memory_peak_bytes"] is not None:
+        out.append(f"cgroup memory peak: {s['memory_peak_bytes'] / 2**30:.1f} GiB "
+                   f"(the run's scope, else the caller cgroup's lifetime peak)")
     exc = f"exceptions traced: {s['exceptions']}"
     if s["exception_codes"]:
         exc += f" (by code: {_pairs(s['exception_codes'])})"

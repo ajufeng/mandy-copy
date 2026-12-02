@@ -12,7 +12,7 @@ SELF=$ROOT/scripts/run_game_wine.sh
 
 usage() {
   cat <<'EOF'
-Usage: scripts/run_game_wine.sh --build DIR --exe FILE --game-dir DIR --out DIR [options] [-- gta6rt arguments]
+Usage: scripts/run_game_wine.sh --build DIR --exe FILE --game-dir DIR --shaders DIR --out DIR [options] [-- gta6rt arguments]
 
 Runs `gta6rt.exe --run <exe>` once under Wine, headless or on this display, with sound off, a pinned Vulkan device,
 a time limit and the startup and D3D12 traces on, then prints counts only. Every path comes from here or from the
@@ -245,6 +245,8 @@ else
 fi
 export QT_QPA_PLATFORM=offscreen
 DRM_SYSFS=${LEONIDA_DRM_SYSFS_DIR:-/sys/class/drm}
+CGROUP_SELF=${LEONIDA_SELF_CGROUP_PATH:-/proc/self/cgroup}
+CGROUP_ROOT=${LEONIDA_CGROUP_ROOT:-/sys/fs/cgroup}
 if [ -n "$DEVICE" ]; then
   export MESA_VK_DEVICE_SELECT="$DEVICE!"
   # kwin and Xwayland's glamor on the card that renders, so the present path stays on one device.
@@ -324,6 +326,13 @@ kill "$WATCH" 2>/dev/null || true
 wait "$WATCH" 2>/dev/null || true
 teardown; SESSION_PID=
 T1=$(date +%s)
+
+# The cgroup's peak memory (cgroup v2, kernel 5.19+): the run's own systemd scope when it has one (the unit
+# also carries MemoryMax), else the caller's cgroup since it was created. Absent on cgroup v1: no line then.
+cg_rel=$(sed -n 's/^0:://p' "$CGROUP_SELF" 2>/dev/null || true)
+if [ -n "$cg_rel" ] && [ -r "$CGROUP_ROOT$cg_rel/memory.peak" ]; then
+  cat "$CGROUP_ROOT$cg_rel/memory.peak" > "$RUN/memory_peak" 2>/dev/null || rm -f "$RUN/memory_peak"
+fi
 
 echo "== $(tr '\n' ';' < "$RUN/session.txt" 2>/dev/null | sed 's/;$//')"
 if [ ! -f "$RUN/exit_code" ]; then

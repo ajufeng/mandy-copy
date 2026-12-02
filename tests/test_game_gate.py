@@ -4,6 +4,8 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -326,6 +328,62 @@ class Script(unittest.TestCase):
         for name in params:
             others = {m for m in re.findall(r"\$(\w+)\b", text) if m.lower() == name.lower() and m != name}
             self.assertFalse(others, f"${name} is also written {sorted(others)}")
+
+    # -PlayArgs, and whether they switch DLSS off for scripts/play-d3d12.ps1 as PowerShell binds them. The gate refuses
+    # a build made without DLSS once NVIDIA's SDK is there, unless the start says -NoDlss.
+    NO_DLSS = {
+        "": False,
+        "-SeriesS -NoFrameGen": False,
+        "-NoDlss": True,
+        "-NoD": True,
+        "-nodlss": True,
+        "-SeriesS -NoDlss -NoFrameGen": True,
+        "-NoDlss:$true": True,
+        "-NoDlss: $true": True,
+        "-SeriesS -NoDlss: $true -NoFrameGen": True,
+        "-NoDlss:$false": False,
+        "-NoDlss: $false": False,
+        "-SeriesS -NoDlss: $false -NoFrameGen": False,
+        "-Adapter 'Fixture -NoDlss Adapter'": False,
+        "-Adapter 'Fixture -NoDlss Adapter' -NoDlss:$false": False,
+        "-Adapter 'Fixture -NoDlss Adapter' -NoDlss": True,
+        "-No": False,  # several switches begin so: the play script refuses it as well
+        "-NoDlssX": False,  # no such switch
+        "-NoDlss -Bogus": False,  # does not bind at all: the start fails on it, and the gate says so
+        "-SeriesS; $true": False,  # what the text writes behind a `;` is not the answer
+    }
+
+    def test_the_dlss_preflight_asks_powershell_not_a_pattern(self):
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotRegex(text, r"\$PlayArgs\s+-(not)?match")
+        self.assertIn("$noDlss = Test-NoDlssBound $play $PlayArgs", text)
+
+    def test_the_dlss_preflight_follows_the_switch_powershell_binds(self):
+        # A pattern over the text took `-NoDlss: $true` (a space after the colon) for a start that wants DLSS, and a
+        # quoted adapter name with -NoDlss in it for one that does not. The gate's own function is taken out of the
+        # script and put to PowerShell 7 with each line of the table, against the real play script's parameters.
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("no PowerShell 7 here")
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "$language = 'System.Management.Automation.Language'; "
+                  "$ast = ($language + '.Parser' -as [type])::ParseFile($env:GATE_SCRIPT, [ref]$null, [ref]$null); "
+                  "$fn = $ast.Find({ $args[0].GetType().Name -eq 'FunctionDefinitionAst' -and "
+                  "$args[0].Name -eq 'Test-NoDlssBound' }, $true); "
+                  "if (-not $fn) { throw 'the gate has no Test-NoDlssBound' }; "
+                  ". ([scriptblock]::Create($fn.Extent.Text)); "
+                  "foreach ($line in ($env:GATE_PLAY_ARGS | ConvertFrom-Json)) "
+                  "{ [string]((Test-NoDlssBound $env:GATE_PLAY $line) -eq $true) }")
+        forms = list(self.NO_DLSS)
+        env = dict(os.environ, GATE_SCRIPT=os.path.join(ROOT, "scripts", "game-gate.ps1"),
+                   GATE_PLAY=os.path.join(ROOT, "scripts", "play-d3d12.ps1"), GATE_PLAY_ARGS=json.dumps(forms))
+        done = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(done.stdout.split()), len(forms), done.stdout)
+        self.assertEqual(dict(zip(forms, done.stdout.split())),
+                         {form: str(said) for form, said in self.NO_DLSS.items()})
 
 
 class Contract(unittest.TestCase):

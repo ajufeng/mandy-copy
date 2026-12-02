@@ -124,13 +124,26 @@ if ($wantDlss -and -not $DlssDir) {
     Write-Host "repository's folder) fetches them from NVIDIA once, about 70 MB, with frame generation's."
 }
 
-# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only).
+# The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only),
+# whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
+# there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
+# made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
 $leonida = Join-Path $root "target\$Build\leonida.exe"
 $built = Join-Path $root "target\$Build\built-with.txt"
 $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
-$canDlss = $wantDlss -and (Test-Path $sdkDlssLib)
-if (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or ($canDlss -and -not $hasDlss -and (Test-Path $built)))) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
+$canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
+# A build noted as made without DLSS, and the SDK here: it is made again.
+$stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
+$noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
+if ($stale -and $noCargo -and (Test-Path $leonida)) {
+    # The build that is here still runs: only DLSS waits for cargo.
+    Write-Host "NVIDIA's SDK is here, but there is no cargo to build the layer again with DLSS (README.md): the build that is here runs."
+} elseif ($stale -and $DryRun -and -not $noCargo) {
+    # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
+    Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
+    $hasDlss = $true
+} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
