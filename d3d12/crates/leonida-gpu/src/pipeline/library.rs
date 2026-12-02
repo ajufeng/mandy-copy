@@ -5,8 +5,9 @@
 //!    a hash of all that its host description holds (the translated
 //!    shaders' code, which changes when a translation does, our root
 //!    signature, the graphics state). The library is saved under the cache
-//!    folder; the host refuses a library of another adapter or driver, and
-//!    an entry whose description differs, so neither is ever used. NVIDIA
+//!    folder; the host refuses a library of another adapter and an entry
+//!    whose description differs, and a library of another driver is kept
+//!    from it (below), so none of them is ever used. NVIDIA
 //!    pipelines with static samplers are named by the places of their
 //!    samplers too ([`super::places`]), or left to the driver's own cache.
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
@@ -48,12 +49,43 @@
 //! with a 64 MB file written past the system's cache, mapped and replaced:
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `LEONIDA_LIBRARY_HANDLE=0`: closed, as before.
+//!
+//! A library of another driver is not handed to the host. The host is to
+//! refuse one itself, and did not (issue 2781: an RTX 4060 Ti whose driver
+//! went from 616.64 to 621.01). The library was made from the old file,
+//! and each of its pipelines was refused when it was loaded
+//! (`E_INVALIDARG`, 0x80070057). A name that is in a library cannot be
+//! stored again (the same answer), so each was compiled at its first use
+//! in every run, 410 to 5,228 ms a time; every save wrote the old driver's
+//! pipelines back, and some minutes in the device was removed
+//! (0x887A0005). With the file deleted, none of it. So:
+//!
+//! 1. A line beside the file names the adapter and driver whose pipelines
+//!    it holds ([`NOTE_FILE`]). A library whose line names another is not
+//!    made: its files are deleted and the run begins an empty one
+//!    ([`open_in`]).
+//! 2. A file saved before the line was kept has none. It is used as
+//!    before, and its line then says that older pipelines may be in it
+//!    ([`OLDER`]). When one of them is refused and the pipeline made in its
+//!    stead cannot take its name, the run begins the library anew: an
+//!    empty one, in which that pipeline is the first, and which the next
+//!    save writes over the file ([`Library::begin_anew`]). The old library
+//!    goes with all that is in it, this driver's pipelines too (a library
+//!    has no way to let go of one entry); only what the run keeps in it
+//!    beside the title's pipelines is stored again. Only such a library is
+//!    begun anew. In one that this driver made whole, a pipeline that is
+//!    refused is not another driver's: it would be refused again in the
+//!    next library, and that one begun anew in turn.
+//!
+//! `LEONIDA_LIBRARY_DRIVER_CHECK=0`: a library of another driver is handed
+//! to the host and never begun anew, as before.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
@@ -107,6 +139,24 @@ fn mapped() -> bool {
 fn holds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a library of another adapter or driver is kept from the host
+/// ([`open_in`]), and one that turns out to hold such pipelines is begun
+/// anew ([`Library::begin_anew`]); see the module's notes. On by default;
+/// `LEONIDA_LIBRARY_DRIVER_CHECK=0` uses such a library as before.
+fn driver_check() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIBRARY_DRIVER_CHECK_TEST.get() {
+        return on;
+    }
+    crate::toggled!("LEONIDA_LIBRARY_DRIVER_CHECK")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own setting of [`driver_check`] on its thread.
+    static LIBRARY_DRIVER_CHECK_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A whole file mapped into memory: read-only (the library's file) or
@@ -323,7 +373,7 @@ pub(crate) fn removal_note() -> String {
             );
         }
     }
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    let (at, len) = (VIEW[0].load(Ordering::Acquire), VIEW[1].load(Ordering::Relaxed));
     if at == 0 {
         text.push_str("; its file is not mapped");
         return text;
@@ -349,7 +399,9 @@ pub(crate) fn removal_note() -> String {
     }
     // Within two seconds: pages not in memory come from the disk.
     let started = std::time::Instant::now();
-    // SAFETY: the view lives as long as the library, which is never dropped.
+    // SAFETY: the view lives for the rest of the run: the run's library is
+    // never dropped, and a file it was begun anew from stays mapped
+    // (`Library::retired`).
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
     for (n, page) in bytes.chunks(4096).enumerate() {
@@ -383,7 +435,7 @@ pub(crate) fn removal_note() -> String {
 /// `LEONIDA_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    let (at, len) = (VIEW[0].load(Ordering::Acquire), VIEW[1].load(Ordering::Relaxed));
     if at == 0
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_TRIM").is_none_or(|v| v != "0"))
@@ -397,10 +449,10 @@ pub(crate) fn trim() {
         return;
     }
     let work = move || {
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
+        // SAFETY: the view lives for the rest of the run (see
+        // `removal_note`). Unlocking pages that are not locked fails, as
+        // expected, and takes them out of the working set: the documented
+        // way to let pages of a mapped file go.
         unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -411,28 +463,105 @@ pub(crate) fn trim() {
     }
 }
 
-pub(super) struct Library {
+/// Whose pipelines the host's library holds: what one of them that is
+/// refused means ([`Library::stale`]), and what the line beside the file is
+/// to say ([`Library::note`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Origin {
+    /// Begun empty by this run: this run's driver made all of it.
+    Empty,
+    /// Made from the file, whose line names this run's adapter and driver:
+    /// they made all of it.
+    Noted,
+    /// Made from the file, whose line names them and says that older
+    /// pipelines may be in it ([`OLDER`]).
+    Older,
+    /// Made from the file, which has no line (it was saved before the line
+    /// was kept), or the system does not tell this run's driver.
+    Unnoted,
+    /// Made from the file, whose line names another adapter or driver (the
+    /// check is off).
+    Another,
+}
+
+impl Origin {
+    /// Whether pipelines of another driver may be in the library.
+    fn doubtful(self) -> bool {
+        matches!(self, Origin::Older | Origin::Unnoted | Origin::Another)
+    }
+}
+
+/// The host's library, and what goes with it when it is begun anew.
+struct Active {
     library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
-    _blob: Blob,
+    /// The bytes the library was made from: the host reads them for as long
+    /// as the library lives (declared after it, so dropped after it).
+    blob: Blob,
+    /// How often the library was begun anew in this run.
+    generation: u64,
+    origin: Origin,
+    /// The line beside the file says what it is to say of this library.
+    noted: AtomicBool,
+    /// Begun anew and not saved since: the file is still the library that
+    /// was given up.
+    anew: AtomicBool,
+}
+
+/// What a run notes of a library that may hold another driver's pipelines
+/// ([`Origin::doubtful`]), for when it is begun anew.
+#[derive(Default)]
+struct Seen {
+    /// The names this run stored. A store of one of them that is refused
+    /// found this run's pipeline (two threads made the same one), not the
+    /// file's.
+    stored: HashSet<String>,
+    /// The pipelines kept in the library beside the title's
+    /// ([`Library::load`], [`Library::store`]): a library begun anew gets
+    /// them again.
+    beside: Vec<(String, ID3D12PipelineState)>,
+}
+
+/// The host's pipeline library. Its locks are taken in this order:
+/// [`one_call`], [`same_name`], `saving`, `active`, `seen`.
+pub(super) struct Library {
+    /// The device the library is on: a library begun anew is made on it.
+    device: ID3D12Device1,
+    /// The adapter and driver the device is on ([`stamp`]), if the system
+    /// tells them.
+    stamp: Option<String>,
+    /// Every call of the library shares it, and beginning the library anew
+    /// takes it alone: the library given up is let go when no call is in
+    /// it. A save shares it too (the stores it keeps out with `saving`), so
+    /// loads go on while the library is written, as before.
+    active: RwLock<Active>,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    seen: Mutex<Seen>,
+    /// The mapped file of a library that was begun anew. It stays mapped
+    /// for the rest of the run: [`trim`] and [`removal_note`] may be
+    /// reading the view they found before it was given up.
+    retired: OnceLock<Blob>,
+    /// Whether this is the global library published to [`VIEW`] and [`BLOB`].
+    published: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
 // its own calls (see the module's notes); what it does not, two loads of
 // one name, is serialised by `same_name`.
 unsafe impl Send for Library {}
-// SAFETY: as above; the other fields are an atomic and a lock.
+// SAFETY: as above; the other fields are atomics, locks, and the bytes of
+// the library's file, which are only read.
 unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
+/// safety: such a load may change that pipeline's entry). A store holds it
+/// too: what this run stored under a name is then known to a store of that
+/// name that is refused ([`Library::stale`]). Names share 64 locks, so two
+/// different names seldom wait.
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
@@ -452,6 +581,13 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// Beside [`LIBRARY_FILE`]: one line that names the adapter and driver
+/// whose pipelines the library holds ([`stamp`]); see the module's notes.
+const NOTE_FILE: &str = "host-pipelines.driver";
+/// Ends that line for a library taken over as it was (its file was saved
+/// before the line was kept, or used under another driver with the check
+/// off): pipelines of another driver may be in it.
+const OLDER: &str = " older=1";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
@@ -463,6 +599,49 @@ pub(super) fn host_library() -> Option<&'static Library> {
 }
 
 impl Library {
+    /// The library `library`, made from `blob`, whose pipelines are those
+    /// `origin` says.
+    fn of(
+        device: &ID3D12Device1,
+        library: ID3D12PipelineLibrary1,
+        blob: Blob,
+        origin: Origin,
+        stamp: Option<String>,
+    ) -> Library {
+        Library {
+            device: device.clone(),
+            stamp,
+            active: RwLock::new(Active {
+                library,
+                blob,
+                generation: 0,
+                origin,
+                noted: AtomicBool::new(matches!(origin, Origin::Noted | Origin::Older)),
+                anew: AtomicBool::new(false),
+            }),
+            added: AtomicU64::new(0),
+            saving: RwLock::new(()),
+            seen: Mutex::new(Seen::default()),
+            retired: OnceLock::new(),
+            published: AtomicBool::new(false),
+        }
+    }
+
+    /// Makes this the run's library: the bytes of its file are counted for
+    /// the memory lines, and a mapped file's view is the one [`trim`] lets
+    /// go and [`removal_note`] reads. Only for the library that is never
+    /// dropped ([`library`]): those two read the view without asking.
+    fn publish(&self) {
+        self.published.store(true, Ordering::Relaxed);
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        BLOB.store(active.blob.bytes().len() as u64, Ordering::Relaxed);
+        if let Blob::Mapped(file) = &active.blob {
+            VIEW[1].store(file.len, Ordering::Relaxed);
+            VIEW[0].store(file.at.Value as usize, Ordering::Release);
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        }
+    }
+
     /// The pipeline stored as `name`, loaded by `load`; `None` if it is not
     /// there with that description.
     pub(super) fn load(
@@ -473,11 +652,15 @@ impl Library {
         let wide = HSTRING::from(name);
         let _all = one_call();
         let _one = same_name(name);
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         let _call = call("load", name);
-        let loaded = load(&self.library, PCWSTR(wide.as_ptr())).ok();
+        let loaded = load(&active.library, PCWSTR(wide.as_ptr())).ok();
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         TRIMMED.store(false, Ordering::Relaxed);
+        if let Some(pso) = &loaded {
+            self.beside(&active, name, pso);
+        }
         loaded
     }
 
@@ -486,15 +669,236 @@ impl Library {
     pub(super) fn store(&self, name: &str, pso: &ID3D12PipelineState) -> bool {
         let wide = HSTRING::from(name);
         let _all = one_call();
+        let _one = same_name(name);
         let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         let _call = call("store", name);
         // SAFETY: a live pipeline; a name already stored is refused, which
         // leaves the library as it was.
-        let stored = unsafe { self.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
+        let stored = unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
         if stored {
-            self.added.fetch_add(1, Ordering::Relaxed);
+            self.stored(&active, name);
         }
+        // Taken or not: a library begun anew takes it.
+        self.beside(&active, name, pso);
         stored
+    }
+
+    /// `name` was stored in the library.
+    fn stored(&self, active: &Active, name: &str) {
+        self.added.fetch_add(1, Ordering::Relaxed);
+        if active.origin.doubtful() {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).stored.insert(name.to_owned());
+        }
+    }
+
+    /// `pso` is kept in the library as `name` beside the title's pipelines.
+    fn beside(&self, active: &Active, name: &str, pso: &ID3D12PipelineState) {
+        if active.origin.doubtful() {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).beside.push((name.to_owned(), pso.clone()));
+        }
+    }
+
+    /// Stores `pso`, made because the library of `generation` refused to
+    /// load `name` (`refused`). A name that is taken is left as it is, as
+    /// before, unless that shows a library of another driver
+    /// ([`Library::stale`]): then the library is begun anew, and `pso` is
+    /// stored in the new one.
+    fn keep(
+        &self,
+        name: &str,
+        wide: &HSTRING,
+        pso: &ID3D12PipelineState,
+        generation: u64,
+        refused: &windows::core::Error,
+    ) -> bool {
+        let _all = one_call();
+        let _one = same_name(name);
+        let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
+        let _call = call("store", name);
+        {
+            let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a live pipeline; a name already stored (a description that
+            // differs) is refused, which leaves the library as it was.
+            match unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) } {
+                Ok(()) => {
+                    self.stored(&active, name);
+                    return true;
+                }
+                Err(taken) if self.stale(&active, name, generation, &taken) => {}
+                Err(_) => return false,
+            }
+        }
+        let (anew, kept) = {
+            let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+            if active.generation == generation {
+                let anew = self.begin_anew(&mut active, name, wide, pso, refused);
+                (anew, anew)
+            } else {
+                // Another thread began it anew meanwhile: that library is
+                // stored in.
+                // SAFETY: as above. The name is free there, or this run's
+                // (the other thread made the same pipeline).
+                let stored = unsafe { active.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
+                if stored {
+                    self.stored(&active, name);
+                }
+                (false, stored)
+            }
+        };
+        if anew {
+            self.let_go();
+        }
+        kept
+    }
+
+    /// Whether `taken`, the host's refusal to store `name`, shows a library
+    /// of another driver (issue 2781). The name is taken (`E_INVALIDARG`),
+    /// and in the very library that refused to load it; that library was
+    /// made from the file and may hold another driver's pipelines
+    /// ([`Origin::doubtful`]); and no store of this run put the name there
+    /// (two threads that made the same pipeline at once: the second finds
+    /// the first one's, which says nothing of the file). That it is the
+    /// name the host refused, and not the pipeline, is seen when an empty
+    /// library takes the pipeline ([`Library::begin_anew`]).
+    fn stale(&self, active: &Active, name: &str, generation: u64, taken: &windows::core::Error) -> bool {
+        taken.code() == E_INVALIDARG
+            && active.generation == generation
+            && active.origin.doubtful()
+            && driver_check()
+            && !self.seen.lock().unwrap_or_else(|e| e.into_inner()).stored.contains(name)
+    }
+
+    /// Begins the library anew (see the module's notes): the run goes on
+    /// with an empty one, in which `pso` is stored as `name`, and the
+    /// library made from the file is given up with all that is in it.
+    /// `refused` is the host's answer to the load of `name`. What the run
+    /// keeps in the library beside the title's pipelines goes into the new
+    /// one ([`Seen::beside`]): the places of static samplers are checked
+    /// against those ([`super::places`]), and the pipelines stored from now
+    /// on hold the places that check found. False, and nothing changed, if
+    /// the host makes no empty library, or the empty one does not take
+    /// `pso` either (it was not the name, then, that the old one refused).
+    fn begin_anew(
+        &self,
+        active: &mut Active,
+        name: &str,
+        wide: &HSTRING,
+        pso: &ID3D12PipelineState,
+        refused: &windows::core::Error,
+    ) -> bool {
+        let fresh = match made(&self.device, &[]) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                tracing::warn!(
+                    name,
+                    error = %e,
+                    "host pipeline library entry could not be loaded or replaced, and the host made no empty library to start instead"
+                );
+                return false;
+            }
+        };
+        // SAFETY: a live pipeline.
+        if unsafe { fresh.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_err() {
+            return false;
+        }
+        tracing::warn!(
+            name,
+            error = %refused,
+            "host pipeline library entry could not be loaded or replaced; discarding stale library and starting an empty one"
+        );
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut again = 0u64;
+        for (name, pso) in &seen.beside {
+            let wide = HSTRING::from(name.as_str());
+            // SAFETY: a live pipeline; one kept twice is refused the second
+            // time.
+            again += u64::from(unsafe { fresh.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok());
+        }
+        let generation = active.generation + 1;
+        let old = std::mem::replace(
+            active,
+            Active {
+                library: fresh,
+                blob: Blob::None,
+                generation,
+                origin: Origin::Empty,
+                noted: AtomicBool::new(false),
+                anew: AtomicBool::new(true),
+            },
+        );
+        // `pso` and what was stored again: what was stored since the last
+        // save went with the old library.
+        self.added.store(1 + again, Ordering::Relaxed);
+        // No one finds the old file's view from here on; who found it
+        // before still reads it (`retired`).
+        if self.published.load(Ordering::Relaxed) {
+            VIEW[0].store(0, Ordering::Release);
+            VIEW[1].store(0, Ordering::Release);
+            BLOB.store(0, Ordering::Relaxed);
+        }
+        let Active { library, blob, .. } = old;
+        // The host's last reference to the old library: it reads the bytes
+        // no more. Bytes held in memory go; a mapped file stays mapped.
+        drop(library);
+        if matches!(blob, Blob::Mapped(_))
+            && let Err(blob) = self.retired.set(blob)
+        {
+            std::mem::forget(blob);
+        }
+        crate::host::trail(|| {
+            format!(
+                "pipeline library: begun anew ({name} was neither loaded nor replaced: {refused}); {again} of {} pipelines kept beside the title's stored again",
+                seen.beside.len()
+            )
+        });
+        true
+    }
+
+    /// Lets the pages of the file an earlier library was made from go from
+    /// the process's memory, as [`trim`] does for the run's library: the
+    /// host read them, and nothing reads them again. The view itself stays
+    /// (`retired`).
+    fn let_go(&self) {
+        let Some(Blob::Mapped(file)) = self.retired.get() else { return };
+        // SAFETY: our view, mapped for as long as `self` lives. Unlocking
+        // pages that are not locked fails, as expected, and takes them out
+        // of the working set (see `trim`).
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(file.at.Value, file.len) };
+        crate::host::trail(|| {
+            format!("pipeline library: the pages of the file it was begun anew from let go ({} bytes)", file.len)
+        });
+    }
+
+    /// Brings the line beside the library's file in `dir` up to what is
+    /// known of the library ([`NOTE_FILE`]); `replaced` when a save just put
+    /// the library in the file's place. A library this run began empty is
+    /// noted as this driver's once it is the file. One taken over from a
+    /// file with no line is noted as possibly older at the first save; one
+    /// whose line names another driver (the check off), once this run's
+    /// pipelines are written into the file. Under a driver the system does
+    /// not name, a library that is written keeps no line.
+    fn note(&self, dir: &std::path::Path, active: &Active, replaced: bool) {
+        let path = dir.join(NOTE_FILE);
+        let Some(stamp) = &self.stamp else {
+            if replaced {
+                let _ = std::fs::remove_file(path);
+            }
+            return;
+        };
+        if active.noted.load(Ordering::Relaxed) {
+            return;
+        }
+        let older = match active.origin {
+            Origin::Empty if replaced => "",
+            Origin::Unnoted => OLDER,
+            Origin::Another if replaced => OLDER,
+            _ => return,
+        };
+        match write_atomically(&path, format!("{stamp}{older}\n").as_bytes()) {
+            Ok(()) => active.noted.store(true, Ordering::Relaxed),
+            Err(e) => tracing::warn!(error = %e, "the host pipeline library's driver could not be noted beside it"),
+        }
     }
 }
 
@@ -502,43 +906,149 @@ fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
-            if library.is_none() {
-                tracing::warn!("no host pipeline library: pipelines are not kept");
+            let host = crate::host::host()?;
+            let device = host.device.cast::<ID3D12Device1>().ok()?;
+            let dir = DIR.get().map(PathBuf::as_path);
+            let library = open_in(&device, dir, dir.and_then(|_| stamp(host)));
+            match &library {
+                Some(library) => library.publish(),
+                None => tracing::warn!("no host pipeline library: pipelines are not kept"),
             }
             library
         })
         .as_ref()
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
+/// The adapter and driver the host device is on, as [`NOTE_FILE`] names
+/// them. `None` if the system does not tell them: no line is compared or
+/// written then.
+fn stamp(host: &crate::host::Host) -> Option<String> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
     };
+    // SAFETY: plain queries.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+    }
+    .ok()?;
+    stamp_of(&adapter, host.driver())
+}
+
+/// The line for the adapter `adapter` with the driver `driver`: the
+/// adapter's vendor, device, subsystem and revision numbers, and the
+/// driver's version as the system counts it (`Host::driver`; 0: not known,
+/// and then there is no line).
+fn stamp_of(adapter: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1, driver: i64) -> Option<String> {
+    (driver != 0).then(|| {
+        format!(
+            "vendor={:#06x} device={:#06x} subsys={:#010x} rev={:#04x} driver={driver}",
+            adapter.VendorId, adapter.DeviceId, adapter.SubSysId, adapter.Revision
+        )
+    })
+}
+
+/// What the line beside the library's file in `dir` says, if there is one
+/// that can be read.
+fn noted(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read(dir.join(NOTE_FILE)).ok()?;
+    Some(String::from_utf8_lossy(&text).trim().to_owned())
+}
+
+/// Deletes the files of the library in `dir`, which is another driver's:
+/// the one a save left beside it, the library, and then its line. The line
+/// stays while a file does (something else has it open): it goes on saying
+/// whose that file is.
+fn discard(dir: &std::path::Path) {
+    let gone = |file: &str| match std::fs::remove_file(dir.join(file)) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    // Both, whatever comes of the first.
+    let files = [gone(NEXT_FILE), gone(LIBRARY_FILE)];
+    if !(files == [true, true] && gone(NOTE_FILE)) {
+        tracing::warn!("the host pipeline library of another driver could not be deleted; it is not used");
+    }
+}
+
+/// A library made from `bytes` (none: an empty one; passed a real null
+/// pointer so VKD3D-Proton does not reject a dangling empty-slice pointer).
+fn made(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    let ptr = if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() };
+    let mut raw: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: `ptr` is null when `bytes.len() == 0`, else points to `bytes`
+    // which outlive the library (kept beside it).
+    unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            ptr,
+            bytes.len(),
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut raw).cast(),
+        )
+        .ok()?;
+    }
+    raw.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
+}
+
+/// An empty library: nothing of it is in a file yet.
+fn begun(device: &ID3D12Device1, stamp: Option<String>) -> Option<Library> {
+    let library = made(device, &[]).ok()?;
+    Some(Library::of(device, library, Blob::None, Origin::Empty, stamp))
+}
+
+/// The library kept in the folder `dir` (none: an empty one that is not
+/// kept), for a device on the adapter and driver `stamp` names. A library
+/// whose line names another adapter or driver is not made (see the
+/// module's notes): its files are deleted, and an empty one is begun.
+fn open_in(device: &ID3D12Device1, dir: Option<&std::path::Path>, stamp: Option<String>) -> Option<Library> {
+    let Some(dir) = dir else { return open(device, Blob::None, Origin::Empty, stamp) };
+    let origin = match (&stamp, stamp.as_ref().and_then(|_| noted(dir))) {
+        (Some(stamp), Some(line)) if line == *stamp => Origin::Noted,
+        (Some(stamp), Some(line)) if line.strip_suffix(OLDER) == Some(stamp.as_str()) => Origin::Older,
+        (Some(stamp), Some(line)) => {
+            // What the line says, whatever is in the file.
+            let line: String = line.chars().take(160).flat_map(char::escape_debug).collect();
+            if driver_check() {
+                tracing::info!(
+                    noted = %line,
+                    now = %stamp,
+                    "host pipeline library is from another driver; starting an empty one"
+                );
+                crate::host::trail(|| {
+                    format!("pipeline library: another driver's ({line}), its files deleted; an empty one begun")
+                });
+                discard(dir);
+                return begun(device, Some(stamp.clone()));
+            }
+            tracing::info!(
+                noted = %line,
+                now = %stamp,
+                "host pipeline library is from another driver; used as it is (LEONIDA_LIBRARY_DRIVER_CHECK=0)"
+            );
+            Origin::Another
+        }
+        _ => Origin::Unnoted,
+    };
+    open(device, Blob::of(dir), origin, stamp)
+}
+
+/// The library in `blob`, whose pipelines are those `origin` says, or an
+/// empty one if the host rejects the blob (an adapter or driver change,
+/// damage).
+fn open(device: &ID3D12Device1, blob: Blob, origin: Origin, stamp: Option<String>) -> Option<Library> {
     if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
+        match made(device, blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
+                tracing::info!(
+                    bytes,
+                    mapped = matches!(blob, Blob::Mapped(_)),
+                    pipelines = ?origin,
+                    "host pipeline library loaded"
+                );
+                return Some(Library::of(device, library, blob, origin, stamp));
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
         }
@@ -548,13 +1058,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // The rejected bytes are let go (a mapped file is unmapped) before the
     // empty library is made: nothing reads them any more.
     drop(blob);
-    let library = make(&[]).ok()?;
-    Some(Library {
-        library,
-        _blob: Blob::None,
-        added: AtomicU64::new(0),
-        saving: RwLock::new(()),
-    })
+    begun(device, stamp)
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -580,13 +1084,24 @@ pub(crate) fn pipeline(
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    pipeline_in(library, name, load, create)
+}
+
+/// As [`pipeline`], in `library`.
+fn pipeline_in(
+    library: &Library,
+    name: &str,
+    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
-    let loaded = {
+    let (loaded, generation) = {
         let _all = one_call();
         let _one = same_name(name);
+        let active = library.active.read().unwrap_or_else(|e| e.into_inner());
         let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        (load(&active.library, PCWSTR(wide.as_ptr())), active.generation)
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -616,13 +1131,7 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if library.keep(name, &wide, &pso, generation, &refused) {
         LAST_KEPT.with(|kept| kept.set(true));
     }
     Ok(pso)
@@ -669,26 +1178,40 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    save_to(dir, library, now);
+}
+
+/// Writes `library` and the lists beside it to the folder `dir`, if
+/// pipelines were added since the last save (or the library was begun
+/// anew) or a list changed.
+fn save_to(dir: &std::path::Path, library: &Library, now: bool) {
+    static TMP_NEXT: AtomicU64 = AtomicU64::new(0);
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let tmp = dir.join(format!("{LIBRARY_FILE}.tmp-{}-{}", std::process::id(), TMP_NEXT.fetch_add(1, Ordering::Relaxed)));
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let (bytes, active) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
+        // Nor is the library begun anew before its file and the line beside
+        // it are written: shared until then.
+        let active = library.active.read().unwrap_or_else(|e| e.into_inner());
+        library.note(dir, &active, false);
+        // A library begun anew counts as added to: its file is still the
+        // library that was given up.
+        let added = library.added.load(Ordering::Relaxed) + u64::from(active.anew.load(Ordering::Relaxed));
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
         // SAFETY: a plain query.
-        let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
-        if added == 0 {
+        let size = if added == 0 { 0 } else { unsafe { active.library.GetSerializedSize() } };
+        let bytes = if added == 0 {
             0
         } else if !now && size as u64 > in_play_most() {
             // Leonida: not while the title runs. The whole library is written each time, and a pipeline made
@@ -708,7 +1231,7 @@ pub(crate) fn save(now: bool) {
             0
         } else {
             let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            if let Err(e) = serialise(&active.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
@@ -716,26 +1239,42 @@ pub(crate) fn save(now: bool) {
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
-        }
+        };
+        (bytes, active)
     };
     // Through `used`: a process that asked for none yet (`leonida shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
+    let library_written = if bytes > 0 {
+        match replace_library(dir, &tmp) {
+            Ok(in_place) => {
+                if in_place && VIEW[0].load(Ordering::Acquire) != 0 {
+                    REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+                    REPLACED[0].fetch_add(1, Ordering::Relaxed);
+                }
+                crate::host::trail(|| {
+                    format!(
+                        "pipeline library: saved {bytes} bytes, {}",
+                        if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
+                    )
+                });
+                // The library begun anew is the file now, or will be at the next
+                // start.
+                active.anew.store(false, Ordering::Relaxed);
+                if in_place {
+                    library.note(dir, &active, true);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        crate::host::trail(|| {
-            format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
-            )
-        });
-    }
+    } else {
+        Ok(())
+    };
+    drop(active);
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
@@ -778,8 +1317,12 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<bool> {
+    if std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+        let _ = std::fs::remove_file(dir.join(NEXT_FILE));
+        return Ok(true);
+    }
+    std::fs::rename(tmp, dir.join(NEXT_FILE)).map(|()| false)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -919,10 +1462,13 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)), Origin::Unnoted, None)
+            .expect("an empty library");
+        let active = library.active.read().unwrap();
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { active.library.GetSerializedSize() } > 0);
+        assert!(matches!(active.blob, Blob::None));
+        assert_eq!(active.origin, Origin::Empty);
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
@@ -1048,5 +1594,630 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    /// Sets [`driver_check`] on the test's thread until dropped.
+    struct Check(Option<bool>);
+
+    fn check(on: bool) -> Check {
+        Check(LIBRARY_DRIVER_CHECK_TEST.replace(Some(on)))
+    }
+
+    impl Drop for Check {
+        fn drop(&mut self) {
+            LIBRARY_DRIVER_CHECK_TEST.set(self.0);
+        }
+    }
+
+    /// What the tests below make pipelines of on the host's card: two root
+    /// signatures and two compute shaders, so that one description differs
+    /// from another by either.
+    struct Card {
+        device: ID3D12Device1,
+        /// The card's line ([`stamp`]).
+        stamp: Option<String>,
+        roots: [ID3D12RootSignature; 2],
+        codes: [Vec<u8>; 2],
+    }
+
+    impl Card {
+        /// `None` without a host GPU.
+        fn new() -> Option<Card> {
+            use windows::Win32::Graphics::Direct3D::ID3DBlob;
+            use windows::core::s;
+            let host = crate::host::host()?;
+            let device = host.device.cast::<ID3D12Device1>().ok()?;
+            // A buffer to write at `u0`; with `constants`, four of them at
+            // `b0` beside it.
+            let root = |constants: bool| -> ID3D12RootSignature {
+                let parameters = [
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: 0,
+                                RegisterSpace: 0,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    },
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Constants: D3D12_ROOT_CONSTANTS {
+                                ShaderRegister: 0,
+                                RegisterSpace: 0,
+                                Num32BitValues: 4,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    },
+                ];
+                let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                    Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                    Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                        Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                            NumParameters: if constants { 2 } else { 1 },
+                            pParameters: parameters.as_ptr(),
+                            NumStaticSamplers: 0,
+                            pStaticSamplers: std::ptr::null(),
+                            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                        },
+                    },
+                };
+                // SAFETY: the description points at live arrays; the blob is
+                // read in full before it is released.
+                unsafe {
+                    let mut blob: Option<ID3DBlob> = None;
+                    D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("serialised");
+                    let blob = blob.expect("a blob");
+                    let bytes =
+                        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                    device.CreateRootSignature(0, bytes).expect("a root signature")
+                }
+            };
+            let code = |number: u32| {
+                let source = format!(
+                    "RWByteAddressBuffer o : register(u0);\n\
+                     [numthreads(1, 1, 1)] void main() {{ o.Store(0, {number}u); }}"
+                );
+                crate::host::compile(&source, s!("main"), s!("cs_5_1")).expect("compiled")
+            };
+            let (roots, codes) = ([root(false), root(true)], [code(7), code(8)]);
+            Some(Card { device, stamp: stamp(host), roots, codes })
+        }
+
+        /// The description of the compute pipeline with that root signature
+        /// and that shader.
+        fn desc(&self, root: usize, code: usize) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&self.roots[root]) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: self.codes[code].as_ptr().cast(),
+                    BytecodeLength: self.codes[code].len(),
+                },
+                ..Default::default()
+            }
+        }
+
+        fn make(&self, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> ID3D12PipelineState {
+            // SAFETY: the description points at live data.
+            unsafe { self.device.CreateComputePipelineState(desc) }.expect("a pipeline")
+        }
+
+        /// The bytes of a library that holds `pipelines` under those names:
+        /// the file of an earlier run.
+        fn file(&self, pipelines: &[(&str, &ID3D12PipelineState)]) -> Vec<u8> {
+            let library = made(&self.device, &[]).expect("an empty library");
+            // SAFETY: live pipelines, and a buffer of the size the library
+            // asks for.
+            unsafe {
+                for (name, pso) in pipelines {
+                    let wide = HSTRING::from(*name);
+                    library.StorePipeline(PCWSTR(wide.as_ptr()), *pso).expect("stored");
+                }
+                let mut bytes = vec![0u8; library.GetSerializedSize()];
+                library.Serialize(&mut bytes).expect("serialised");
+                bytes
+            }
+        }
+
+        /// A folder with such a file and no line beside it, as a run before
+        /// the line was kept left it; and the file's bytes.
+        fn folder(&self, pipelines: &[(&str, &ID3D12PipelineState)]) -> (tempfile::TempDir, Vec<u8>) {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = self.file(pipelines);
+            std::fs::write(dir.path().join(LIBRARY_FILE), &bytes).unwrap();
+            (dir, bytes)
+        }
+
+        /// The library of the folder `dir`, as a run opens it.
+        fn open(&self, dir: &tempfile::TempDir) -> Library {
+            open_in(&self.device, Some(dir.path()), self.stamp.clone()).expect("a library")
+        }
+    }
+
+    /// How often `library` was begun anew, and whose pipelines it holds.
+    fn state(library: &Library) -> (u64, Origin) {
+        let active = library.active.read().unwrap();
+        (active.generation, active.origin)
+    }
+
+    /// The host's answer if it refused (`None`: it did not).
+    fn refusal<T>(answer: windows::core::Result<T>) -> Option<windows::core::HRESULT> {
+        answer.err().map(|e| e.code())
+    }
+
+    /// What the host answers to a load of `name` with `desc` from `library`.
+    fn load(
+        library: &Library,
+        name: &str,
+        desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let wide = HSTRING::from(name);
+        let active = library.active.read().unwrap();
+        // SAFETY: the description points at live data.
+        unsafe { active.library.LoadComputePipeline(PCWSTR(wide.as_ptr()), desc) }
+    }
+
+    /// `name` with `desc` through `library`, as a host pipeline of the title
+    /// goes ([`pipeline_in`]): the host's answer to the load if it refused,
+    /// and whether the pipeline was made.
+    fn through(
+        card: &Card,
+        library: &Library,
+        name: &str,
+        desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    ) -> (Option<windows::core::HRESULT>, bool) {
+        let (refused, made) = (std::cell::Cell::new(None), std::cell::Cell::new(false));
+        pipeline_in(
+            library,
+            name,
+            |library, name| {
+                // SAFETY: the description points at live data.
+                let loaded: windows::core::Result<ID3D12PipelineState> =
+                    unsafe { library.LoadComputePipeline(name, desc) };
+                refused.set(loaded.as_ref().err().map(|e| e.code()));
+                loaded
+            },
+            || {
+                made.set(true);
+                // SAFETY: as above.
+                unsafe { card.device.CreateComputePipelineState(desc) }
+            },
+        )
+        .expect("a pipeline");
+        (refused.get(), made.get())
+    }
+
+    /// The line beside the library's file in `dir`, if there is one.
+    fn line(dir: &tempfile::TempDir) -> Option<String> {
+        std::fs::read_to_string(dir.path().join(NOTE_FILE)).ok()
+    }
+
+    #[test]
+    fn the_adapter_and_driver_are_named_on_one_line() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+        let adapter = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x10DE,
+            DeviceId: 0x2803,
+            SubSysId: 0x1234_5678,
+            Revision: 0xA1,
+            ..Default::default()
+        };
+        assert_eq!(
+            stamp_of(&adapter, 9_007_199_256_360_997).as_deref(),
+            Some("vendor=0x10de device=0x2803 subsys=0x12345678 rev=0xa1 driver=9007199256360997")
+        );
+        // Another driver, another line; no version known, no line.
+        assert_ne!(stamp_of(&adapter, 9_007_199_256_360_998), stamp_of(&adapter, 9_007_199_256_360_997));
+        assert_eq!(stamp_of(&adapter, 0), None);
+        // The host's own: one line, the same each time it is asked for.
+        if let Some(host) = crate::host::host() {
+            let line = stamp(host);
+            assert_eq!(line, stamp(host));
+            assert!(line.is_none_or(|l| l.starts_with("vendor=0x") && l.is_ascii() && !l.contains('\n')));
+        }
+    }
+
+    /// A library whose line names another driver is not made, and its files
+    /// go (issue 2781's change of driver); with the check off it is used as
+    /// before.
+    #[test]
+    fn a_library_of_another_driver_is_not_handed_to_the_host() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let Some(stamp) = card.stamp.clone() else {
+            return; // the system tells no driver: no line is kept
+        };
+        let desc = card.desc(0, 0);
+        let (dir, bytes) = card.folder(&[("kept", &card.make(&desc))]);
+        let file = |name: &str| dir.path().join(name);
+        // The same card, as an earlier driver noted it.
+        let another = format!("{stamp}0\n");
+        std::fs::write(file(NOTE_FILE), &another).unwrap();
+        {
+            let _off = check(false);
+            let library = card.open(&dir);
+            assert_eq!(state(&library), (0, Origin::Another));
+            assert_eq!(through(&card, &library, "kept", &desc), (None, false), "loaded, as before");
+            assert_eq!(line(&dir), Some(another.clone()));
+        }
+        // A library a save left beside the file is the old driver's too.
+        std::fs::write(file(NEXT_FILE), &bytes).unwrap();
+        let _on = check(true);
+        let library = card.open(&dir);
+        assert_eq!(state(&library), (0, Origin::Empty));
+        for name in [LIBRARY_FILE, NEXT_FILE, NOTE_FILE] {
+            assert!(!file(name).exists(), "{name} is left");
+        }
+        // What only the old file held is not there: it is made, stored and
+        // saved, and the line names this driver.
+        assert_eq!(through(&card, &library, "kept", &desc), (Some(E_INVALIDARG), true));
+        assert_eq!(library.added.load(Ordering::Relaxed), 1);
+        save_to(dir.path(), &library, true);
+        assert!(file(LIBRARY_FILE).exists());
+        assert_eq!(line(&dir), Some(format!("{stamp}\n")));
+        drop(library);
+        // The next run under this driver has it from the file.
+        let library = card.open(&dir);
+        assert_eq!(state(&library), (0, Origin::Noted));
+        assert_eq!(through(&card, &library, "kept", &desc), (None, false));
+        drop(library);
+        // And a run under another driver begins an empty one again, whatever
+        // the line says of older pipelines.
+        std::fs::write(file(NOTE_FILE), format!("{stamp}0{OLDER}\n")).unwrap();
+        assert_eq!(state(&card.open(&dir)), (0, Origin::Empty));
+        assert!(!file(LIBRARY_FILE).exists());
+    }
+
+    /// A library of another driver whose file cannot be deleted (something
+    /// has it open) is not used either, and no line calls that file this
+    /// driver's.
+    #[test]
+    fn a_library_of_another_driver_that_cannot_be_deleted_is_not_called_this_drivers() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let Some(stamp) = card.stamp.clone() else {
+            return; // the system tells no driver: no line is kept
+        };
+        let _on = check(true);
+        let desc = card.desc(0, 0);
+        let (dir, bytes) = card.folder(&[("kept", &card.make(&desc))]);
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file(NOTE_FILE), format!("{stamp}0\n")).unwrap();
+        // Something has the old library open and shares it with no one.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(file(LIBRARY_FILE)).unwrap();
+        let library = card.open(&dir);
+        assert_eq!(state(&library), (0, Origin::Empty), "it is not used");
+        assert_eq!(through(&card, &library, "kept", &desc), (Some(E_INVALIDARG), true));
+        save_to(dir.path(), &library, true);
+        drop((library, held));
+        // The line names this driver only if this driver's library is the
+        // file (where the system let the old one go after all).
+        let ours = !file(NEXT_FILE).exists() && std::fs::read(file(LIBRARY_FILE)).is_ok_and(|now| now != bytes);
+        assert_eq!(line(&dir) == Some(format!("{stamp}\n")), ours);
+        // The next run uses what the line vouches for, and nothing else.
+        let library = card.open(&dir);
+        assert_eq!(state(&library), (0, if ours { Origin::Noted } else { Origin::Empty }));
+    }
+
+    /// Issue 2781 as it was (the check off). The file's pipeline is refused
+    /// with `E_INVALIDARG` (here its description differs, as the old
+    /// driver's pipeline was not the new driver's), the pipeline made in its
+    /// stead cannot take the name, and the next run finds the same.
+    #[test]
+    fn with_the_check_off_a_refused_pipeline_is_made_in_every_run() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let _off = check(false);
+        let (old, new) = (card.desc(0, 0), card.desc(1, 0));
+        let (dir, bytes) = card.folder(&[("test_pso_a", &card.make(&old))]);
+        for _run in 0..2 {
+            let library = card.open(&dir);
+            assert_eq!(through(&card, &library, "test_pso_a", &new), (Some(E_INVALIDARG), true));
+            // Not stored: the name is taken, and stays so.
+            assert_eq!(library.added.load(Ordering::Relaxed), 0);
+            let wide = HSTRING::from("test_pso_a");
+            // SAFETY: a live pipeline.
+            let taken = unsafe {
+                library.active.read().unwrap().library.StorePipeline(PCWSTR(wide.as_ptr()), &card.make(&new))
+            };
+            assert_eq!(refusal(taken), Some(E_INVALIDARG));
+            assert_eq!(refusal(load(&library, "test_pso_a", &new)), Some(E_INVALIDARG));
+            assert!(load(&library, "test_pso_a", &old).is_ok());
+            assert_eq!(state(&library).0, 0);
+            // The save has nothing to write: the file stays the old one.
+            save_to(dir.path(), &library, true);
+            drop(library);
+            assert_eq!(std::fs::read(dir.path().join(LIBRARY_FILE)).unwrap(), bytes);
+        }
+    }
+
+    /// The same with the check on: the run begins the library anew. The
+    /// pipeline made is stored and loaded from then on, the old library is
+    /// given up with all that is in it, and the save writes the new one
+    /// over the file, under this driver's line.
+    #[test]
+    fn a_pipeline_neither_loaded_nor_replaced_begins_the_library_anew() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let _on = check(true);
+        let (old, new, other) = (card.desc(0, 0), card.desc(1, 0), card.desc(0, 1));
+        // The file mapped, as a run has it, and its bytes held in memory.
+        for held in [false, true] {
+            let (dir, bytes) = card.folder(&[("test_pso_a", &card.make(&old)), ("other", &card.make(&other))]);
+            let library = if held {
+                open(&card.device, Blob::Held(bytes.clone()), Origin::Unnoted, card.stamp.clone()).expect("a library")
+            } else {
+                card.open(&dir)
+            };
+            assert_eq!(state(&library), (0, Origin::Unnoted));
+            let mapped = matches!(library.active.read().unwrap().blob, Blob::Mapped(_));
+            assert_eq!(through(&card, &library, "test_pso_a", &new), (Some(E_INVALIDARG), true));
+            assert_eq!(state(&library), (1, Origin::Empty));
+            assert_eq!(library.added.load(Ordering::Relaxed), 1);
+            // Loaded now, not made.
+            let began = std::time::Instant::now();
+            assert_eq!(through(&card, &library, "test_pso_a", &new), (None, false));
+            println!("loaded from the library begun anew in {:.3} ms", began.elapsed().as_secs_f64() * 1e3);
+            // The old library is gone with all that was in it.
+            assert_eq!(refusal(load(&library, "test_pso_a", &old)), Some(E_INVALIDARG));
+            assert_eq!(refusal(load(&library, "other", &other)), Some(E_INVALIDARG));
+            // Its mapped file stays mapped (`trim` and `removal_note` may
+            // be reading it) and reads as it did; bytes held in memory go.
+            assert!(matches!(library.active.read().unwrap().blob, Blob::None));
+            match library.retired.get() {
+                Some(Blob::Mapped(file)) => assert!(mapped && file.bytes() == &bytes[..]),
+                Some(_) => panic!("only a mapped file is kept"),
+                None => assert!(!mapped),
+            }
+            // The save writes the new library over the old file, and the
+            // line says whose it is.
+            save_to(dir.path(), &library, true);
+            assert!(!library.active.read().unwrap().anew.load(Ordering::Relaxed));
+            assert_eq!(library.added.load(Ordering::Relaxed), 0);
+            let in_place = !dir.path().join(NEXT_FILE).exists();
+            if in_place {
+                assert_ne!(std::fs::read(dir.path().join(LIBRARY_FILE)).unwrap(), bytes);
+                assert_eq!(line(&dir), card.stamp.as_ref().map(|stamp| format!("{stamp}\n")));
+            }
+            drop(library);
+            // The next run has the pipeline from the file.
+            let library = card.open(&dir);
+            if in_place && card.stamp.is_some() {
+                assert_eq!(state(&library), (0, Origin::Noted));
+            }
+            assert_eq!(through(&card, &library, "test_pso_a", &new), (None, false));
+            assert_eq!(refusal(load(&library, "other", &other)), Some(E_INVALIDARG));
+        }
+    }
+
+    /// Two threads that make the same new pipeline at once: the second
+    /// finds the name taken by the first one's. That is this run's
+    /// pipeline, says nothing of the file, and begins nothing anew.
+    #[test]
+    fn a_name_stored_in_this_run_does_not_begin_the_library_anew() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let _on = check(true);
+        let (old, new) = (card.desc(0, 0), card.desc(1, 1));
+        let file = card.file(&[("old", &card.make(&old))]);
+        let library = open(&card.device, Blob::Held(file), Origin::Unnoted, card.stamp.clone()).expect("a library");
+        // One after the other: the first stores it; the second was refused
+        // the load before that, and makes it too.
+        assert_eq!(through(&card, &library, "test_pso_x", &new), (Some(E_INVALIDARG), true));
+        let second = pipeline_in(
+            &library,
+            "test_pso_x",
+            |_, _| Err(E_INVALIDARG.into()),
+            // SAFETY: the description points at live data.
+            || unsafe { card.device.CreateComputePipelineState(&new) },
+        );
+        assert!(second.is_ok());
+        assert_eq!((state(&library), library.added.load(Ordering::Relaxed)), ((0, Origin::Unnoted), 1));
+        // And at once: no thread makes it before every thread was refused
+        // the load.
+        const THREADS: usize = 4;
+        let refused = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let _on = check(true);
+                    let desc = card.desc(0, 1);
+                    let made = pipeline_in(
+                        &library,
+                        "test_pso_y",
+                        // SAFETY: the description points at live data.
+                        |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                        || {
+                            refused.wait();
+                            // SAFETY: as above.
+                            unsafe { card.device.CreateComputePipelineState(&desc) }
+                        },
+                    );
+                    assert!(made.is_ok());
+                });
+            }
+        });
+        assert_eq!((state(&library), library.added.load(Ordering::Relaxed)), ((0, Origin::Unnoted), 2));
+        // The file's own pipeline is still there.
+        assert_eq!(through(&card, &library, "old", &old), (None, false));
+    }
+
+    /// Threads that find the old driver's pipelines at the same time begin
+    /// the library anew once, and each one's pipeline is in the new one.
+    #[test]
+    fn threads_that_find_it_out_together_begin_the_library_anew_once() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let _on = check(true);
+        const THREADS: usize = 8;
+        const EACH: usize = 6;
+        let (old, new) = (card.desc(0, 0), card.desc(1, 1));
+        let made = card.make(&old);
+        // In the file under the old description: `kept` are asked for as
+        // they are, `stale` with the new one.
+        let names = |kind: &str| (0..EACH).map(|n| format!("{kind} {n}")).collect::<Vec<_>>();
+        let (kept, stale) = (names("kept"), names("stale"));
+        let in_file: Vec<_> = kept.iter().chain(&stale).map(|name| (name.as_str(), &made)).collect();
+        let library = open(&card.device, Blob::Held(card.file(&in_file)), Origin::Unnoted, card.stamp.clone())
+            .expect("a library");
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (card, library, start, kept, stale) = (&card, &library, &start, &kept, &stale);
+                scope.spawn(move || {
+                    let _on = check(true);
+                    let (old, new) = (card.desc(0, 0), card.desc(1, 1));
+                    start.wait();
+                    for n in 0..EACH {
+                        let n = (n + thread) % EACH;
+                        for (name, desc) in [(&kept[n], &old), (&stale[n], &new)] {
+                            let made = pipeline_in(
+                                library,
+                                name,
+                                // SAFETY: the description points at live data.
+                                |library, name| unsafe { library.LoadComputePipeline(name, desc) },
+                                // SAFETY: as above.
+                                || unsafe { card.device.CreateComputePipelineState(desc) },
+                            );
+                            assert!(made.is_ok(), "{name}");
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(state(&library), (1, Origin::Empty));
+        for name in &stale {
+            assert!(load(&library, name, &new).is_ok(), "{name}");
+            assert_eq!(refusal(load(&library, name, &old)), Some(E_INVALIDARG), "{name}");
+        }
+    }
+
+    /// What a run keeps in the library beside the title's pipelines (the
+    /// pipelines the places of static samplers are checked with) is in the
+    /// library begun anew: what was loaded from the file, what this run
+    /// stored, and what the file refused.
+    #[test]
+    fn pipelines_kept_beside_the_titles_go_into_the_library_begun_anew() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let _on = check(true);
+        let descs = [card.desc(0, 0), card.desc(0, 1), card.desc(1, 0), card.desc(1, 1)];
+        let old = card.make(&descs[0]);
+        let (dir, _) = card.folder(&[("loads", &old), ("differs", &old), ("title", &old), ("unused", &old)]);
+        let library = card.open(&dir);
+        // As the places are checked: each pipeline loaded, or made and
+        // stored.
+        let beside = |name: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC| {
+            // SAFETY: the description points at live data.
+            library.load(name, |library, name| unsafe { library.LoadComputePipeline(name, desc) }).is_some()
+        };
+        assert!(beside("loads", &descs[0]));
+        assert!(!beside("differs", &descs[1]));
+        assert!(!library.store("differs", &card.make(&descs[1])), "the file's has the name");
+        assert!(!beside("new", &descs[2]));
+        assert!(library.store("new", &card.make(&descs[2])));
+        assert_eq!(state(&library), (0, Origin::Unnoted), "none of that begins it anew");
+        // A pipeline of the title does.
+        assert_eq!(through(&card, &library, "title", &descs[3]), (Some(E_INVALIDARG), true));
+        assert_eq!(state(&library), (1, Origin::Empty));
+        assert_eq!(library.added.load(Ordering::Relaxed), 4);
+        let kept = [("loads", &descs[0]), ("differs", &descs[1]), ("new", &descs[2]), ("title", &descs[3])];
+        for (name, desc) in kept {
+            assert!(load(&library, name, desc).is_ok(), "{name}");
+        }
+        assert_eq!(refusal(load(&library, "unused", &descs[0])), Some(E_INVALIDARG));
+        // And in its file.
+        save_to(dir.path(), &library, true);
+        drop(library);
+        let library = card.open(&dir);
+        for (name, desc) in kept {
+            assert!(load(&library, name, desc).is_ok(), "{name} in the file");
+        }
+    }
+
+    /// Only a library that may hold another driver's pipelines is begun
+    /// anew. In one that its line calls this driver's own, a pipeline that
+    /// is refused is left as it is, as before.
+    #[test]
+    fn a_library_this_driver_made_whole_is_not_begun_anew() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let Some(stamp) = card.stamp.clone() else {
+            return; // the system tells no driver: no line is kept
+        };
+        let _on = check(true);
+        let (old, new) = (card.desc(0, 0), card.desc(1, 0));
+        let lines = [(format!("{stamp}\n"), Origin::Noted, 0), (format!("{stamp}{OLDER}\n"), Origin::Older, 1)];
+        for (line, origin, anew) in lines {
+            let (dir, _) = card.folder(&[("test_pso_a", &card.make(&old))]);
+            std::fs::write(dir.path().join(NOTE_FILE), line).unwrap();
+            let library = card.open(&dir);
+            assert_eq!(state(&library), (0, origin));
+            assert_eq!(through(&card, &library, "test_pso_a", &new), (Some(E_INVALIDARG), true));
+            assert_eq!(state(&library).0, anew, "{origin:?}");
+            // Left as it is, the file's pipeline is still there; begun
+            // anew, the one just made.
+            assert!(load(&library, "test_pso_a", if anew == 0 { &old } else { &new }).is_ok());
+        }
+    }
+
+    /// The line says no more of a library than is known of it.
+    #[test]
+    fn the_line_beside_the_file_says_what_is_known_of_the_library() {
+        let Some(card) = Card::new() else {
+            return; // no host GPU here
+        };
+        let Some(stamp) = card.stamp.clone() else {
+            return; // the system tells no driver: no line is kept
+        };
+        let (dir, bytes) = card.folder(&[("old", &card.make(&card.desc(0, 0)))]);
+        let in_place = || !dir.path().join(NEXT_FILE).exists();
+        // A file from before the line was kept is taken over at the first
+        // save, which has nothing else to write: older pipelines may be in
+        // it.
+        let library = card.open(&dir);
+        assert_eq!(state(&library), (0, Origin::Unnoted));
+        save_to(dir.path(), &library, true);
+        assert_eq!(line(&dir), Some(format!("{stamp}{OLDER}\n")));
+        assert_eq!(std::fs::read(dir.path().join(LIBRARY_FILE)).unwrap(), bytes);
+        drop(library);
+        assert_eq!(state(&card.open(&dir)), (0, Origin::Older));
+        // With the check off a library of another driver is used. Its line
+        // names that driver until this run's pipelines are in the file.
+        let _off = check(false);
+        let another = format!("{stamp}0\n");
+        std::fs::write(dir.path().join(NOTE_FILE), &another).unwrap();
+        let library = card.open(&dir);
+        save_to(dir.path(), &library, true);
+        assert_eq!(line(&dir), Some(another));
+        assert_eq!(through(&card, &library, "new", &card.desc(1, 1)), (Some(E_INVALIDARG), true));
+        save_to(dir.path(), &library, true);
+        if in_place() {
+            assert_eq!(line(&dir), Some(format!("{stamp}{OLDER}\n")));
+        }
+        drop(library);
+        // Under a driver the system does not name, a library that is
+        // written keeps no line.
+        let library = open_in(&card.device, Some(dir.path()), None).expect("a library");
+        assert_eq!(state(&library), (0, Origin::Unnoted));
+        assert_eq!(through(&card, &library, "newer", &card.desc(1, 0)), (Some(E_INVALIDARG), true));
+        save_to(dir.path(), &library, true);
+        if in_place() {
+            assert_eq!(line(&dir), None);
+        }
     }
 }

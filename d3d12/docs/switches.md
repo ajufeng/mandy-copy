@@ -358,6 +358,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_LENT_HEAP` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | `LEONIDA_LENT_HEAP=0`: none, such a dispatch is dropped, as before. |
 | `LEONIDA_LEVELS_MIN_KB` | see the code |  |  |  | `leonida-gpu/tiles.rs` | The bytes from which a texture is made this way: a megabyte, or `LEONIDA_LEVELS_MIN_KB`. |
 | `LEONIDA_LEVELS_ON_DEMAND` | see the code |  |  |  | `leonida-gpu/tiles.rs` | ...osted`); every other texture is made as before. Off unless `LEONIDA_LEVELS_ON_DEMAND=1`.... |
+| `LEONIDA_LIBRARY_DRIVER_CHECK` | on, `0` turns it off | yes |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_DRIVER_CHECK=0`: a library of another driver is handed to the host and never begun anew, as before. |
 | `LEONIDA_LIBRARY_HANDLE` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_HANDLE=0`: closed, as before. |
 | `LEONIDA_LIBRARY_LOCK` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_LOCK=1`: one call at a time, as before. |
 | `LEONIDA_LIBRARY_MAP` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_MAP=0`: read and written through buffers, as before. |
