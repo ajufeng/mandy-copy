@@ -1,6 +1,6 @@
 # Public GitHub metadata exporter
 
-A standalone, read-only proof of concept for [issue #563](https://github.com/ubiquitarianism/leonida/issues/563).
+A standalone, read-only proof of concept for [issue #563](https://github.com/ProjectLeonida/mandy/issues/563).
 It queries GitHub's **public REST API** and writes JSON containing public issues, pull requests,
 issue/PR conversation comments, PR reviews, original IDs/URLs, authors, and timestamps.
 It does **not** clone repositories, download game data, or access private content.
@@ -10,7 +10,7 @@ It does **not** clone repositories, download game data, or access private conten
 Python 3.9+; standard library only:
 
 ```sh
-python scripts/export_github_metadata.py ubiquitarianism/leonida --output metadata.json
+python -I scripts/export_github_metadata.py ProjectLeonida/mandy --output metadata.json
 ```
 
 Requests are unauthenticated, including when `GITHUB_TOKEN` is set, so private repositories
@@ -19,7 +19,7 @@ cannot be exported. GitHub's lower unauthenticated rate limit applies.
 Offline tests (mocked API; no network calls):
 
 ```sh
-python -m unittest discover -s tests -p 'test_export_github_metadata.py'
+python -I tests/test_export_github_metadata.py
 ```
 
 The exporter walks public issue records (including PRs), their issue comments, and PR reviews,
