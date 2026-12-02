@@ -955,8 +955,16 @@ def run_gui() -> int:
         def build_settings(self):
             page = self.pages["Settings"]
             page.columnconfigure(0, weight=1)
-            inner = ttk.Frame(page, padding=(28, 22))
-            inner.grid(row=0, column=0, sticky="nsew")
+            page.rowconfigure(0, weight=1)
+            page_padding, options_padding = 28, 12
+            canvas = tk.Canvas(page, bg=BG, highlightthickness=0, borderwidth=0)
+            scroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scroll.set)
+            canvas.grid(row=0, column=0, sticky="nsew")
+            scroll.grid(row=0, column=1, sticky="ns")
+            inner = ttk.Frame(canvas, padding=(page_padding, 22))
+            body = canvas.create_window(0, 0, window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(body)))
             inner.columnconfigure(1, weight=1)
             ttk.Label(inner, text="Settings", font=("Segoe UI", 20, "bold")).grid(row=0, column=0, columnspan=3,
                                                                                     sticky="w")
@@ -968,7 +976,8 @@ def run_gui() -> int:
             self.folder_row(inner, 4, "Data folder", "data_dir",
                             "Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12).")
             self.folder_row(inner, 6, "Mods folder", "mods_dir", "Empty: the mods folder of this repository.")
-            options = ttk.LabelFrame(inner, text="Options (the switches of scripts\\play-d3d12.ps1)", padding=12)
+            options = ttk.LabelFrame(inner, text="Options (the switches of scripts\\play-d3d12.ps1)",
+                                     padding=options_padding)
             options.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(20, 0))
             options.columnconfigure(0, weight=1)
             options.columnconfigure(1, weight=1)
@@ -1015,22 +1024,60 @@ def run_gui() -> int:
             for key in ("aspect_ratio", "resolution", "series_x", "dlss"):
                 self.vars[key].trace_add("write", self.update_picture_choices)
             self.update_picture_choices()
-            ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
-                      "without it nothing is precompiled.", style="Muted.TLabel",
-                      wraplength=720).grid(row=picture_row + 3, column=0, columnspan=2, sticky="w", pady=(10, 0))
-            tk.Label(options, text=NVIDIA_CACHE_NOTE, bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"), anchor="w",
-                     justify="left", wraplength=720).grid(row=picture_row + 4, column=0, columnspan=2,
-                                                           sticky="w", pady=(6, 0))
+            preparation_note = ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before "
+                                          "starting ticked too: without it nothing is precompiled.",
+                                          style="Muted.TLabel")
+            preparation_note.grid(row=picture_row + 3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            cache_note = tk.Label(options, text=NVIDIA_CACHE_NOTE, bg=BG, fg=ACCENT,
+                                  font=("Segoe UI", 10, "bold"), anchor="w", justify="left")
+            cache_note.grid(row=picture_row + 4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+            def fit_settings(event):
+                canvas.itemconfigure(body, width=event.width)
+                note_width = max(1, event.width - 2 * (page_padding + options_padding) - 4)
+                preparation_note.configure(wraplength=note_width)
+                cache_note.configure(wraplength=note_width)
+
+            canvas.bind("<Configure>", fit_settings)
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder, Series X profile and ultrawide settings.",
                           style="Muted.TLabel", wraplength=720).grid(row=9, column=0, columnspan=3, sticky="w",
                                                                      pady=(10, 0))
-            buttons = ttk.Frame(inner)
-            buttons.grid(row=10, column=0, columnspan=3, sticky="w", pady=(18, 0))
+            buttons = ttk.Frame(page, padding=(page_padding, 8, page_padding, 16))
+            buttons.grid(row=1, column=0, columnspan=2, sticky="ew")
             ttk.Button(buttons, text="Save", command=self.save).pack(side="left")
             self.saved_var = tk.StringVar()
             ttk.Label(buttons, textvariable=self.saved_var, style="Muted.TLabel").pack(side="left", padx=12)
+
+            window_system = canvas.tk.call("tk", "windowingsystem")
+            wheel_step = 1 if window_system == "aqua" else 120
+
+            def scroll_settings(event):
+                if event.num in (4, 5):
+                    units = -1 if event.num == 4 else 1
+                elif event.delta:
+                    steps = max(1, abs(event.delta) // wheel_step)
+                    units = -steps if event.delta > 0 else steps
+                else:
+                    return "break"
+                canvas.yview_scroll(units, "units")
+                return "break"
+
+            wheel_tag = f"SettingsWheel{canvas}"
+            canvas.bind_class(wheel_tag, "<MouseWheel>", scroll_settings)
+            if window_system == "x11":
+                canvas.bind_class(wheel_tag, "<Button-4>", scroll_settings)
+                canvas.bind_class(wheel_tag, "<Button-5>", scroll_settings)
+
+            def bind_settings_wheel(widget):
+                # Handle the wheel before a dropdown can change its selection.
+                widget.bindtags((wheel_tag, *widget.bindtags()))
+                for child in widget.winfo_children():
+                    bind_settings_wheel(child)
+
+            bind_settings_wheel(canvas)
+            bind_settings_wheel(buttons)
             self.check_game()
 
         def browse(self, var):

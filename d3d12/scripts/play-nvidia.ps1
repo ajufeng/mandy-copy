@@ -643,24 +643,6 @@ foreach ($k in @($menu.Keys)) {
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
-# The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
-# start still runs with the command line's values and the file stays whole, so nothing saved is lost.
-if (-not $DryRun -and $menu.Count -ne $menuRead) {
-    $tmp = "$menuFile.tmp"
-    $wrote = $false
-    try {
-        # CRLF, as the menu writes the file (host/menu.rs).
-        $text = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).`r`n" +
-            (($menu.Keys | ForEach-Object { "$_=$($menu[$_])`r`n" }) -join '')
-        [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
-        $wrote = $true
-        Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
-    } catch {
-        # Only the file this start wrote goes: whatever stood at that name before is left alone.
-        if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
-        Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
-    }
-}
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -834,6 +816,23 @@ Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $pictur
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
     return
+}
+
+# Persist F1 overrides only after the launch settings pass validation.
+if ($menu.Count -ne $menuRead) {
+    $tmp = "$menuFile.tmp"
+    $wrote = $false
+    try {
+        # CRLF, as the menu writes the file (host/menu.rs).
+        $text = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).`r`n" +
+            (($menu.Keys | ForEach-Object { "$_=$($menu[$_])`r`n" }) -join '')
+        [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
+        $wrote = $true
+        Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
+    } catch {
+        if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+        Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
+    }
 }
 
 if ($smooth) {

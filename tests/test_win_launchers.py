@@ -41,6 +41,43 @@ public class FakePython {
 
 class WinLaunchersTests(unittest.TestCase):
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_rejected_ultrawide_height_preserves_saved_f1_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            target = root / "target" / "diag"
+            scripts.mkdir()
+            target.mkdir(parents=True)
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            (target / "leonida.exe").touch()
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            menu = root / "leonida-settings.txt"
+            saved = b"LEONIDA_HUD_POSITION=center\r\nLEONIDA_RENDER_SCALE=0.75\r\n"
+            menu.write_bytes(saved)
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
+try {
+    & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -SeriesX -Resolution 2160 -HudPosition off `
+        -NoDlss -NoFrameGen -NoPrecompile -WindowsBarMB 0 -More @{ LEONIDA_NATIVE_ULTRAWIDE = '3440x1440' }
+    throw 'Expected an invalid ultrawide render height'
+} catch {
+    if ($_.Exception.Message -notlike '*2160p is above it*') { throw }
+    exit 0
+}
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(menu.read_bytes(), saved)
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_only_a_chosen_wide_aspect_overrides_the_saved_console(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
