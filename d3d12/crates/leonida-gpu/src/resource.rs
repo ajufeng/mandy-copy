@@ -1608,10 +1608,42 @@ impl Drop for Held {
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
+/// texture leaves the table before it is freed. Every live one made at an
+/// address is kept, the newest last: it is the one found, and when it goes
+/// the one made before it is found again ([`targets_put`], [`targets_take`]).
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// [`TARGETS_AT`]: `texture` made at `at`, found there from now on.
+#[cfg(any(windows, test))]
+fn targets_put(targets: &mut std::collections::BTreeMap<u64, Vec<usize>>, at: u64, texture: usize) {
+    let here = targets.entry(at).or_default();
+    here.retain(|&t| t != texture);
+    here.push(texture);
+}
+
+/// [`TARGETS_AT`]: `texture` at `at` goes. Whether what is found there
+/// changed (it was the newest): the one before it, or none.
+#[cfg(any(windows, test))]
+fn targets_take(
+    targets: &mut std::collections::BTreeMap<u64, Vec<usize>>,
+    at: u64,
+    texture: usize,
+) -> bool {
+    let Some(here) = targets.get_mut(&at) else {
+        return false;
+    };
+    let Some(place) = here.iter().position(|&t| t == texture) else {
+        return false;
+    };
+    let newest = place + 1 == here.len();
+    here.remove(place);
+    if here.is_empty() {
+        targets.remove(&at);
+    }
+    newest
+}
 
 /// How often [`TARGETS_AT`] changed: raised under its lock before each change.
 #[cfg(windows)]
@@ -1813,7 +1845,7 @@ fn alias_source<T>(this: This, found: impl FnOnce(This) -> Option<T>) -> Option<
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&other) = targets.get(&key.1) else {
+    let Some(&other) = targets.get(&key.1).and_then(|here| here.last()) else {
         drop(targets);
         if quick {
             ALIAS_NONE.with_borrow_mut(|c| {
@@ -3539,7 +3571,7 @@ fn hand_out_resource(
             let at_addr = resource.data() as u64;
             let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
             TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            targets.insert(at_addr, at);
+            targets_put(&mut targets, at_addr, at);
             drop(targets);
             crate::descriptor::host::levels_changed(at_addr);
         }
@@ -3567,9 +3599,12 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    targets.remove(&at);
+                let this = std::ptr::from_ref::<Resource>(self) as usize;
+                // Raised before the change, as the count says, whether or not
+                // what is found there changes. A release cannot make a kept
+                // "nothing there" wrong; a raise too many only looks again.
+                TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if targets_take(&mut targets, at, this) {
                     drop(targets);
                     crate::descriptor::host::levels_changed(at);
                 }
@@ -5113,6 +5148,81 @@ mod tests {
         resource_release(memory);
         // (The counts are added a thousand at a time: they may not have moved.)
         let _ = before;
+    }
+
+    /// Two textures the host writes made at one address: the newer is found
+    /// there; when it goes the older one is found again, and when the older
+    /// goes first the newer stays. Only a change of what is found says so.
+    #[test]
+    fn the_texture_found_at_an_address_gives_way_to_the_one_before_it() {
+        type Table = std::collections::BTreeMap<u64, Vec<usize>>;
+        let mut targets = Table::new();
+        let found = |t: &Table| t.get(&64).and_then(|h| h.last()).copied();
+        targets_put(&mut targets, 64, 1);
+        targets_put(&mut targets, 64, 2);
+        assert_eq!(found(&targets), Some(2));
+        assert!(targets_take(&mut targets, 64, 2), "the one found went");
+        assert_eq!(found(&targets), Some(1), "the older one is found again");
+        assert!(targets_take(&mut targets, 64, 1));
+        assert!(targets.is_empty(), "no entry is left behind");
+        targets_put(&mut targets, 64, 1);
+        targets_put(&mut targets, 64, 2);
+        let older_went = targets_take(&mut targets, 64, 1);
+        assert!(!older_went, "an older one going changes nothing found");
+        assert_eq!(found(&targets), Some(2));
+        assert!(!targets_take(&mut targets, 64, 9), "one never made there");
+        assert!(!targets_take(&mut targets, 128, 2), "nor elsewhere");
+        targets_put(&mut targets, 64, 2);
+        assert_eq!(targets[&64], vec![2], "made twice, kept once");
+    }
+
+    /// A view the title places over a texture the host writes still finds
+    /// it after another such texture made at the same address is released
+    /// (the table kept one per address and dropped the entry with it). The
+    /// same with the quick way's answers kept (`LEONIDA_ALIAS_QUICK`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn releasing_the_newer_texture_at_an_address_finds_the_older_again() {
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        for quick in [None, Some(true)] {
+            ALIAS_QUICK_TEST.set(quick);
+            newer_then_older_at_one_address();
+        }
+        ALIAS_QUICK_TEST.set(None);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn newer_then_older_at_one_address() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let null = std::ptr::null();
+        let (mut older, mut newer, mut view) = (null, null, null);
+        let target_desc = ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        };
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut older),
+            S_OK
+        );
+        let at = resource(older).data() as u64;
+        assert_eq!(
+            create_at_address(null, at, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut newer),
+            S_OK
+        );
+        assert_eq!(
+            create_at_address(null, at, &texture(4, 4, 67, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut view),
+            S_OK
+        );
+        resource(view).host.placed.store(true, Relaxed);
+        assert_eq!(alias_of(view).map(|held| held.get()), Some(newer));
+        resource_release(newer);
+        assert_eq!(alias_of(view).map(|held| held.get()), Some(older), "the older texture is found again");
+        resource_release(older);
+        assert!(!aliased(view), "and nothing once both went");
+        resource_release(view);
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
