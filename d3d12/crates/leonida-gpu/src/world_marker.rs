@@ -237,7 +237,17 @@ pub(crate) fn fit_sprite(
     anchor: f32,
     canvas_width: i32,
 ) -> Option<D3D12_VIEWPORT> {
-    fit_at(viewport, anchor, LEGACY_CANVAS.0 as f32 / canvas_width as f32)
+    fit_sprite_for_display(viewport, anchor, canvas_width, scale())
+}
+
+fn fit_sprite_for_display(
+    viewport: D3D12_VIEWPORT,
+    anchor: f32,
+    canvas_width: i32,
+    display_scale: f32,
+) -> Option<D3D12_VIEWPORT> {
+    let canvas_scale = canvas_width as f32 / LEGACY_CANVAS.0 as f32;
+    fit_at(viewport, anchor, (display_scale * canvas_scale).min(1.0))
 }
 
 pub(crate) fn fit_startup_prompt(
@@ -395,19 +405,29 @@ mod tests {
     }
 
     #[test]
-    fn fit_sprite_narrows_the_wide_canvas_around_its_anchor() {
-        let viewport = D3D12_VIEWPORT {
-            Width: 7680.0,
-            Height: 2160.0,
-            MaxDepth: 1.0,
-            ..Default::default()
-        };
-        let fitted = fit_sprite(viewport, 0.5, 7680).unwrap();
-        assert_eq!(
-            (fitted.TopLeftX, fitted.Width, fitted.Height),
-            (2880.0, 3840.0, 2160.0)
-        );
-        assert_eq!(fitted.TopLeftX + 0.75 * fitted.Width, 0.75 * viewport.Width);
+    fn fit_sprite_preserves_width_on_a_proportional_canvas() {
+        for (output_width, output_height, canvas_width) in [
+            (3440.0, 1440.0, 5160),
+            (3840.0, 1080.0, 7680),
+            (5120.0, 1440.0, 7680),
+        ] {
+            let viewport = D3D12_VIEWPORT {
+                Width: canvas_width as f32,
+                Height: 2160.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            };
+            let display_scale = 16.0 * output_height / (9.0 * output_width);
+            for anchor in [-0.8, 0.8] {
+                let fitted =
+                    fit_sprite_for_display(viewport, anchor, canvas_width, display_scale).unwrap();
+                let fraction = (anchor + 1.0) * 0.5;
+                let anchor_x = fitted.TopLeftX + fraction * fitted.Width;
+                assert!((fitted.Width - viewport.Width).abs() < 0.001);
+                assert!((anchor_x - fraction * viewport.Width).abs() < 0.001);
+                assert_eq!(fitted.Height, viewport.Height);
+            }
+        }
     }
 
     #[test]
