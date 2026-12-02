@@ -633,9 +633,9 @@ lists (`LEONIDA_PLACES_RUN`):
 
 Some 0.62 ms for each sampler past the first few and about 60 ms that does not move, which is what one
 probe pipeline per listed sampler costs. The 25 is the title's own count (the note above); the 320 is
-the list `the_check_looks_at_every_kind_of_sampler` builds, and its 266 ms is what that list costs, not
+the list `the_check_looks_at_every_kind_of_sampler` builds, and its 258 ms is what that list costs, not
 what a start of the title does. If places cannot differ, the check confirms what cannot be otherwise;
-`LEONIDA_LIBRARY_STATIC_SAMPLERS=0` skips it - for about **75 ms** of a start on this driver, not 266.
+`LEONIDA_LIBRARY_STATIC_SAMPLERS=0` skips it - for about **75 ms** of a start on this driver, not 258.
 
 **Not settled**: whether it is per root signature, per pipeline or per device with another rule (the
 test reads one list at a time), and it is one card. `the_table_of_static_samplers` models the driver's
