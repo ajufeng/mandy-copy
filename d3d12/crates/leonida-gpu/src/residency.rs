@@ -257,6 +257,75 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// Leonida: a hard minimum working set for the process, `LEONIDA_MIN_WORKING_SET_MB` (unset or 0: none, as
+/// before; opt-in), asked for once when the host device is made: Windows then keeps at least that much of the
+/// game in the PC's memory, for the rest of the run, and pages other programs instead. It only keeps pages
+/// that are in memory from being taken out; nothing is read in or locked. At most half of the PC's physical
+/// memory is asked for; a refusal (privilege, too little memory free) is a warning and changes nothing.
+/// What it costs: that memory is not other programs' while the game runs, and the PC's free memory is lower,
+/// so [`pressured`] comes sooner (it limits texture prefetch).
+///
+/// On a 16 GB laptop (RTX 5060, 2 December 2026) Windows kept about 5 GB of the game's ~21 GB of private
+/// memory in memory and paged the rest at ~100 MB/s; the submitting thread waited for page-ins (a WPR capture).
+/// With 6,144 MB kept, by turns of 15 s in one run: the submitting thread's work 1.8 ms less a frame and the
+/// card's idle 3.2 ms less (90 % intervals 0.7-3.4 and 0.8-5.8); the frame's median -1.1 ms did not clear 0.
+/// Across separate runs of the same walk: 55.0 and 55.4 ms a frame median against 62.4 and 62.7 without
+/// (`d3d12/docs/findings.md`, "Memory on a 16 GB laptop").
+pub(crate) fn keep_working_set_minimum() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let Ok(text) = std::env::var("LEONIDA_MIN_WORKING_SET_MB") else {
+        return;
+    };
+    let Ok(asked) = text.trim().parse::<u64>() else {
+        tracing::warn!(value = %text, "LEONIDA_MIN_WORKING_SET_MB is not a number of MB: no minimum working set");
+        return;
+    };
+    if asked == 0 {
+        return;
+    }
+    let Some(total) = memory_status().map(|s| s.ullTotalPhys) else {
+        return;
+    };
+    let Some((bytes, cut)) = working_set_minimum(asked, total) else {
+        return;
+    };
+    // A hard minimum; the maximum stays soft (the size given only has to be at least the minimum).
+    // SAFETY: our own process; sizes in bytes.
+    let ok = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            bytes as usize,
+            total.max(bytes) as usize,
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    } != 0;
+    if ok {
+        tracing::info!(
+            mb = bytes >> 20,
+            cut_to_half_the_memory = cut,
+            "at least this much of the game is kept in the PC's memory (LEONIDA_MIN_WORKING_SET_MB)"
+        );
+    } else {
+        tracing::warn!(
+            mb = bytes >> 20,
+            error = %std::io::Error::last_os_error(),
+            "Windows refused the minimum working set (LEONIDA_MIN_WORKING_SET_MB): left as before"
+        );
+    }
+}
+
+/// The minimum working set to ask for, in bytes, for `asked_mb` MiB on a PC of `total` bytes of physical
+/// memory, and whether it was cut to half of that; none for nothing.
+fn working_set_minimum(asked_mb: u64, total: u64) -> Option<(u64, bool)> {
+    let asked = asked_mb.saturating_mul(MIB);
+    let most = total / 2;
+    let bytes = asked.min(most);
+    (bytes > 0).then_some((bytes, asked > most))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,5 +365,15 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn a_working_set_minimum_is_what_is_asked_and_at_most_half_the_memory() {
+        assert_eq!(working_set_minimum(0, 16 * GIB), None, "nothing asked");
+        assert_eq!(working_set_minimum(6144, 16 * GIB), Some((6 * GIB, false)));
+        assert_eq!(working_set_minimum(8192, 16 * GIB), Some((8 * GIB, false)), "exactly half is not cut");
+        assert_eq!(working_set_minimum(12288, 16 * GIB), Some((8 * GIB, true)), "cut to half");
+        assert_eq!(working_set_minimum(u64::MAX, 16 * GIB), Some((8 * GIB, true)), "a huge value does not wrap");
+        assert_eq!(working_set_minimum(6144, 1), None, "half of the memory is nothing");
     }
 }
