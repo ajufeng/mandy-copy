@@ -1366,26 +1366,29 @@ mod tests {
         });
         SWAP_CHAIN.store(true, Release);
 
-        // SAFETY: headless composition swap chain (needs no HWND) so `before_present` receives a valid `IDXGISwapChain3`.
+        // `before_present` only forwards `swap_chain.as_raw()` into `ConfigureFrameGeneration.swap_chain`
+        // (making zero COM calls on it), so use a minimal COM-shaped stub rather than `CreateSwapChainForComposition`
+        // (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` on headless Session-0 Windows runners with no desktop compositor).
+        unsafe extern "system" fn stub_swap_chain_fn() -> i32 {
+            -2147467263 // E_NOTIMPL
+        }
+        #[repr(C)]
+        struct StubSwapChainVtbl([unsafe extern "system" fn() -> i32; 64]);
+        #[repr(C)]
+        struct StubSwapChain {
+            vtable: *const StubSwapChainVtbl,
+        }
+        static STUB_SC_VTBL: StubSwapChainVtbl = StubSwapChainVtbl([stub_swap_chain_fn; 64]);
+        let mut stub_sc = StubSwapChain { vtable: &STUB_SC_VTBL };
+        // SAFETY: `stub_sc` is a valid COM-shaped object (`vtable` at offset 0 with non-null slots) that outlives
+        // `swap_chain`, and `ManuallyDrop` ensures `Release` is never called on it.
         let (queue, swap_chain) = unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let q_desc = D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
             };
             let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&q_desc).unwrap();
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 64,
-                Height: 64,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                ..Default::default()
-            };
-            let sc = factory.CreateSwapChainForComposition(&queue, &sc_desc, None).unwrap().cast::<IDXGISwapChain3>().unwrap();
+            let sc = std::mem::ManuallyDrop::new(IDXGISwapChain3::from_raw((&raw mut stub_sc).cast()));
             (queue, sc)
         };
 
