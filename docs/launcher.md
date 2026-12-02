@@ -1,7 +1,7 @@
-# The Leonida Launcher
+# The Mandy Launcher
 
 A desktop window for the port, in the usual shape of a game launcher: a narrow navigation column on the left, a hero
-area with a big PLAY button, a status line and pages. It is Leonida's own design: no other company's name, logo, font
+area with a big PLAY button, a status line and pages. It is the project's own design, in the colours of `assets/mandy.png` (indigo, violet, pink; the picture sits at the top of the left column): no other company's name, logo, font
 or artwork, and no game assets in the repository. The hero shows the newest screenshot you have taken (read at run
 time from the runtime's `screenshots` folder next to `leonida.exe`, else `%LOCALAPPDATA%\Leonida\captures`), or a
 generated gradient. It is not an official product.
