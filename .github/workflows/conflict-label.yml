@@ -2,14 +2,14 @@ name: Needs rebase label
 
 # Labels the open pull requests that conflict with main `needs rebase` and unlabels them once they merge again
 # (tools/pr_conflict_label.py). A push to main can make any open pull request conflict, so it checks all of them;
-# the hourly run catches a rebase and any merge GitHub had not computed yet.
+# the scheduled run catches a new push to main, a rebase and any merge GitHub had not computed yet.
 #
 # There is no pull request trigger. One run per push to every pull request queued hundreds of runs here, ahead of
-# the builds and tests that share the repository's runners; checking all of them per push to main and per hour keeps
-# at most one run waiting. The job checks out main and reads only the GitHub API: no pull request code runs.
+# the builds and tests that share the repository's runners. There is no push trigger either: with the merge queue,
+# main moves in bursts, and from 1 to 2 December 2026 the push runs took 188 runner minutes (49 runs of about
+# 3.3 min, 40 more cancelled) on the runners the queue's checks wait for. The hourly run labels a new conflict at
+# most about an hour late. The job checks out main and reads only the GitHub API: no pull request code runs.
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
@@ -17,7 +17,7 @@ on:
 permissions: {}
 
 concurrency:
-  # One run at a time and one waiting; a newer push replaces the waiting one, since each run checks every pull request.
+  # One run at a time and one waiting; a newer run replaces the waiting one, since each run checks every pull request.
   group: conflict-label
   cancel-in-progress: false
 
