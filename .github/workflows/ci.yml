@@ -31,17 +31,44 @@ env:
 
 jobs:
   change-scope:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reads this commit's merge-queue runs of this workflow (push only).
+      actions: read
     outputs:
       docs-only: ${{ steps.paths.outputs.docs-only }}
+      queue-tested: ${{ steps.queue.outputs.queue-tested }}
     steps:
+      # The merge queue fast-forwards main to the exact commit it tested (merge method MERGE), so a push of a
+      # queued merge has the SHA of a merge_group run of this same file. From 1 to 2 December 2026, all 25 push runs
+      # after the queue started were on a SHA this workflow had already passed in merge_group (424 runner minutes).
+      # Only a successful merge_group run of ci.yml for this SHA counts; a direct push, a failed or missing queue
+      # run, or an API error leaves queue-tested false and the push runs every job as before.
+      - name: Check whether the merge queue already passed this commit
+        if: github.event_name == 'push'
+        id: queue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=merge_group&head_sha=$GITHUB_SHA&status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.path | startswith(".github/workflows/ci.yml"))] | length') || passed=0
+          if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then
+            echo "queue-tested=true" >> "$GITHUB_OUTPUT"
+            echo "Merge queue already passed CI on $GITHUB_SHA; the other jobs are skipped."
+          else
+            echo "queue-tested=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Check whether only documentation changed
+        if: github.event_name == 'pull_request'
         id: paths
         shell: bash
         run: |
@@ -85,7 +112,7 @@ jobs:
 
   check:
     needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
     runs-on: windows-latest
     # The standard-library loop takes about 20 minutes on this runner (486 files in 20 min 15 s, the whole job
     # 21 min 20 s, on 24 November 2026). At 15 the job was cancelled on every run and reported nothing.
@@ -147,7 +174,7 @@ jobs:
   # tests that skip on Windows run here).
   linux-python-and-viewer:
     needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -206,7 +233,7 @@ jobs:
 
   semantic-tests:
     needs: change-scope
-    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' && needs.change-scope.outputs.queue-tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
