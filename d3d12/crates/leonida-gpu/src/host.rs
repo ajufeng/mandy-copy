@@ -11386,8 +11386,12 @@ fn split_line(frames: f64) {
     }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
-         written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
-         bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
+         written, {:.0} askings refused); {:.0} questions about holes ({:.0} by the guards' walk in {:.1} ms, \
+         {:.0} by the protection fallback in {:.1} ms); view ranges: {:.0} answered by their \
+         bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only \
+         ({:.0} run protections over them, {:.0} runs of them falling back to one protection \
+         a block; {:.0} protections of other views of the same pages in {:.1} ms), \
+         {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
          as they were, {:.1} MB to go up in {:.0} runs (LEONIDA_SEND_CHANGED); the view questions came from: \
          {:.0} whole ranges, {:.0} ends past uncommitted, {:.0} readable views, {:.0} ends of allocations, \
@@ -11399,10 +11403,18 @@ fn split_line(frames: f64) {
         a[12],
         a[10],
         a[9],
+        a[26],
+        a[28] / 1e6,
+        a[27],
+        a[29] / 1e6,
         a[2],
         a[3],
         a[4],
         a[5],
+        a[24],
+        a[25],
+        a[22],
+        a[23] / 1e6,
         a[6],
         a[7] / 1e6,
         a[8] / 1e6,
