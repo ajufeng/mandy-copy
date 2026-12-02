@@ -368,6 +368,11 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 static SAMPLERS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Serializes [`sync_heaps`] against tests that inspect a slot before
+/// the next sync without racing the background sync thread.
+#[cfg(test)]
+static TEST_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -383,6 +388,8 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
+    #[cfg(test)]
+    let _test_sync = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -2703,6 +2710,7 @@ mod tests {
             let source = elsewhere.as_mut_ptr() as u64;
             let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
             create_sampler(std::ptr::null(), &sampler, source);
+            let hold = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the heap slot and source both hold 16 descriptor bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -2712,6 +2720,7 @@ mod tests {
                 )
             };
             assert!(!host.made(5));
+            drop(hold);
             sync_heaps();
             assert!(host.made(5));
         }
