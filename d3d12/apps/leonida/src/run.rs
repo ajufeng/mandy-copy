@@ -160,6 +160,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // `LEONIDA_SKIP_BINK=1|all`: the title's Bink exports go through the
+    // movie skipper (`leonida_hle::modules::bink`); unset, they are bound as
+    // before. Beneath `TakeDispatch`, which only looks at the FidelityFX DLL.
+    let with_dlls = leonida_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -444,6 +448,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: the Bink imports of DLLs loaded later go
+                // through the movie skipper too (`LEONIDA_SKIP_BINK`).
+                let resolver = leonida_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

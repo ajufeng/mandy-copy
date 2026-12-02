@@ -13,6 +13,7 @@ The qemu tests skip cleanly when qemu-system-aarch64 is not installed.
 
     python -I tests/test_x64_recomp.py
 """
+import itertools
 import os
 import sys
 import unittest
@@ -82,7 +83,11 @@ class DecodeTests(unittest.TestCase):
 
         ins = self.one(asm("41 90"))
         self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
-                         ("xchg", (("r", 8, 8, False), ("r", 0, 8, False)), 2, False))
+                         ("xchg", (("r", 8, 4, False), ("r", 0, 4)), 2, False))
+
+        ins = self.one(asm("49 90"))
+        self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
+                         ("xchg", (("r", 8, 8, False), ("r", 0, 8)), 2, False))
 
     def test_modrm_mem(self):
         ins = self.one(asm("48 8b 44 24 08"))   # mov rax,[rsp+8]
@@ -163,6 +168,51 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(ins.rep, "f2")
         ins = self.one(asm("f3 0f 1e fa"))      # endbr64 (decoded, no crash)
         self.assertEqual(ins.size, 4)
+
+
+    def test_vzeroupper_and_vzeroall_have_no_modrm(self):
+        # VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no
+        # ModRM byte. Reading one behind the three-byte instruction swallowed the byte that
+        # followed it, so a function's decode fell out of step from its first vzeroupper on.
+        # tools/gdk_runtime_calls.py already makes this exception for the same opcode.
+        for code in (asm("c5 f8 77"), asm("c5 fc 77")):
+            ins = self.one(code)
+            self.assertEqual(ins.mnem, "v77", code.hex())
+            self.assertEqual(ins.size, 3, code.hex())
+            self.assertEqual(ins.ops, ())
+
+    def test_vzeroupper_does_not_swallow_the_next_instruction(self):
+        # vzeroupper; ret: with the extra ModRM byte the ret's 0xc3 was consumed as an
+        # operand and the walk then ran into the bytes after the function (rva 0xa4ab00).
+        insns = list(x.disasm(asm("c5 f8 77 c3"), 0x1000))
+        self.assertEqual([(i.mnem, i.size) for i in insns], [("v77", 3), ("ret", 1)])
+
+    def test_truncated_vex_and_evex_are_decode_errors(self):
+        # decode_one promises never to read past `end`. A VEX or EVEX prefix as the last
+        # bytes of the buffer used to index one byte past it and raise IndexError, which a
+        # caller that only catches DecodeError (tools/recomp_census.py among them) does not
+        # survive.
+        for code in (asm("c4 68"), asm("c4 68 c3"), asm("c5 f8"), asm("62 f1 7c 48")):
+            with self.assertRaises(x.DecodeError, msg=code.hex()):
+                x.decode_one(code, 0, len(code), 0x1000)
+
+    def test_never_reads_past_end(self):
+        # The same promise over every sequence up to four bytes of an alphabet of prefixes,
+        # REX bytes, escape bytes and opcodes: each either decodes within the buffer or
+        # raises DecodeError.
+        alphabet = bytes([0x62, 0xC4, 0xC5, 0x0F, 0x66, 0x67, 0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E,
+                          0x26, 0x64, 0x65, 0x48, 0x40, 0x4F, 0x90, 0xC3, 0xE8, 0xEB, 0x8B, 0x83,
+                          0x00, 0xFF, 0x38, 0x3A])
+        for n in (1, 2, 3, 4):
+            for combo in itertools.product(alphabet, repeat=n):
+                code = bytes(combo)
+                try:
+                    ins = x.decode_one(code, 0, n, 0x1000)
+                except x.DecodeError:
+                    continue
+                except IndexError as e:
+                    self.fail(f"decode_one read past end on {code.hex()}: {e}")
+                self.assertLessEqual(ins.size, n, code.hex())
 
     def test_group7_0f01_carries_modrm(self):
         # 0F 01 /r is the system-instruction group. Every form has a ModRM byte, so

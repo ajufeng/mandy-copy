@@ -53,7 +53,25 @@ def comment_text(line: str) -> str | None:
 
 def without_marker(text: str) -> str:
     """The note without its leading marker word ("ASSUMPTION: x" -> "x"), which the list already shows."""
-    return re.sub(r"^\**\s*(ASSUMPTION|UNVERIFIED|VERIFY)S?\b[^:]*:\**\s*", "", text, count=1, flags=re.IGNORECASE)
+    if text.startswith("**"):
+        # The bold run is either a label that ends before the note ("**VERIFY:** x", "**VERIFY**: x",
+        # "**Assumptions to confirm:** x"), which goes whole, or it holds the note ("**VERIFY: x** y"), and then
+        # only the marker word goes and the note stays.
+        m = re.match(r"^\*\*\s*(?:ASSUMPTION|UNVERIFIED|VERIFY)S?\b(?:\s*\([^)]*\))?", text, re.IGNORECASE)
+        close = text.find("**", m.end()) if m else -1
+        if close < 0:
+            return text
+        inside, tail = text[m.end():close], text[close + 2:]
+        colon = inside.find(":")
+        if colon >= 0 and inside[colon + 1:].strip():
+            return inside[colon + 1:].strip() + tail
+        label = inside.strip()
+        if label and not label.endswith(":"):
+            # No colon marks where a label ends, so the words in the bold run may be the note: keep them.
+            return label + tail
+        return tail.lstrip().lstrip(":").lstrip()
+    return re.sub(r"^(?:ASSUMPTION|UNVERIFIED|VERIFY)S?\b(?:\s*\([^)]*\))?(?:\s*:\s*|\s+)", "", text,
+                  count=1, flags=re.IGNORECASE)
 
 
 def code_notes(path: str, rel: str) -> list[dict]:
@@ -192,12 +210,28 @@ def called_classes(paths: list[str]) -> set[str]:
     """The class ids the executable's gdk_runtime_calls reports list (any image in them)."""
     ids = set()
     for p in paths:
-        with open(p, encoding="utf-8") as f:
+        with open(p, encoding="utf-8-sig") as f:
             doc = json.load(f)
-        for image in doc.get("images", [doc]):
-            for c in image.get("classes", []):
-                if c.get("class_id"):
-                    ids.add(str(c["class_id"]).lower())
+        if not isinstance(doc, dict):
+            raise ValueError(f"{p}: expected a JSON object")
+        images = doc["images"] if "images" in doc else [doc]
+        if not isinstance(images, list):
+            raise ValueError(f"{p}: 'images' must be a list")
+        for image in images:
+            if not isinstance(image, dict):
+                raise ValueError(f"{p}: each image entry must be an object")
+            classes = image["classes"] if "classes" in image else []
+            if not isinstance(classes, list):
+                raise ValueError(f"{p}: 'classes' must be a list")
+            for c in classes:
+                if not isinstance(c, dict):
+                    raise ValueError(f"{p}: each class entry must be an object")
+                cid = c.get("class_id")
+                if cid is not None:
+                    if not isinstance(cid, str):
+                        raise ValueError(f"{p}: 'class_id' must be a string")
+                    if cid:
+                        ids.add(cid.lower())
     return ids
 
 

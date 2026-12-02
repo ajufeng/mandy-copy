@@ -23,7 +23,7 @@ Standard library only (`tools/leonida_launcher.py`).
   confirmation, ends the process and everything it started (`taskkill /T /F`; on Linux the process group).
 - **Settings**: the game folder (a picker, and a check that `game_scarlett_master.exe` is in it), the data folder
   (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
-  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), `-SeriesX`, `-Quality`, `-Resolution`
+  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), precompiling every pipeline (`-PrecompileAll`, which needs the shader preparation on: its box ticks it), `-SeriesX`, `-Quality`, `-Resolution`
   (default = none), `-Capture`, `-Log`. On Linux only the game folder and Series X are used.
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
@@ -34,7 +34,12 @@ Standard library only (`tools/leonida_launcher.py`).
   first), duplicate a container under a new name, delete (the folder is moved to `save-backups\deleted`, not erased),
   export and import a single blob, and a read-only hex and strings viewer. All of them are refused while the game
   is running.
-- **Tools**: fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
+- **Updates**: at start (unless **Check for updates at start** is off in Settings) the launcher runs `git fetch` in
+  its own folder and, when the clone is behind the branch it follows, says how many new commits there are on the
+  Play page with an **Update** button. Update runs `git pull --ff-only` (it stops, changing nothing, if local
+  changes or another branch are in the way), then rebuilds the runtime when `d3d12/` changed. A copy downloaded as
+  a zip has no `.git`: the launcher says so, and updating means a `git clone` of the repository instead.
+- **Tools**: update Leonida (as above), fetch NVIDIA's DLSS files (`d3d12\Get-NVIDIA-DLSS.cmd`, after a confirmation: about 70 MB from NVIDIA's
   GitHub), rebuild the runtime (`d3d12\scripts\build-nvidia.ps1`), open the logs folder
   (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The two scripts are Windows only.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.

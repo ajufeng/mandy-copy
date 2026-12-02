@@ -18,8 +18,17 @@ pub(crate) fn is_build_1_0_2_1(hash: &blake3::Hash) -> bool {
     hash.to_hex().starts_with(BUILD_1_0_2_1)
 }
 
-/// Environment variable that turns the watchdog hook on.
+/// Environment variable for the watchdog hook: on unless `0`.
 pub(crate) const NO_WATCHDOG_ENV: &str = "LEONIDA_NO_WATCHDOG";
+
+/// Whether the watchdog hook applies, given [`NO_WATCHDOG_ENV`]'s value: always but for `0`, which leaves the
+/// title's watchdog alone. Leonida: on by default, as trustno1-coder/VIctory-NVIDIA aee4c45a (through
+/// KyleS98/VIctory-Neo b686df1, GPL-3.0) quiets the title's watchdog by default: a stall of the title's main thread
+/// past 30 s (a long load, the driver compiling) is then not ended as a crash. Those ports set the watchdog's own
+/// quit flag twice a second; the patches here (checked against the build and their bytes) skip its fault instead.
+pub(crate) fn watchdog_disarmed(switch: Option<&str>) -> bool {
+    switch.is_none_or(|value| value.trim() != "0")
+}
 
 /// One code patch: `rva` must hold exactly `expect` before `new` is written.
 pub(crate) struct Patch<'a> {
@@ -164,6 +173,60 @@ impl OwnedPatch {
     }
 }
 
+/// Leonida: the title's memory pools come from a table of nine sizes per console (`.rdata`, the row at 0x6186250 for
+/// Series S and the one 0x50 on for the other consoles, copied at start by the function at 0x1e1ced0). Each row is
+/// 8 bytes, then its nine sizes of 8 bytes each from +8 (the copy reads `[row + 0x8]`), so the third size, at
+/// 0x6186268 for Series S, is the pool whose allocator (`.data` 0x71c2808, made at 0x1e1d418) the render targets come from: 1277 MiB on
+/// Series S, 2199 MiB on the others. A Series S render scale above its own 2/3 does not fit it: at 1.0 an
+/// allocation of 1 MiB (64 KiB aligned) fails at the first pipelines and the allocator, which treats a failure as
+/// fatal, stops the title at its breakpoint (0x2219650, called from 0x4fac40e). Given the other consoles' size, it
+/// fits. With [`SERIES_S_TRANSIENT_HEAP`] too, Series S at 1080p ran five minutes into the world (RTX 3060,
+/// 2026-12-01), where before both it stopped as soon as it started.
+const SERIES_S_TARGET_POOL: Patch<'static> = Patch {
+    what: "Series S: the render-target pool as large as the other consoles'",
+    rva: 0x6186268,
+    expect: &[0x00, 0x00, 0xD0, 0x4F, 0x00, 0x00, 0x00, 0x00],
+    new: &[0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00],
+};
+
+/// The second Series S budget such a scale outgrows: a heap counted in 64 KiB pages, 0x1290 (297 MiB) on Series S
+/// and 0x2c60 (710 MiB) on the others (`mov eax, 0x1290` then a `cmovne` at 0x1d488ac, in the function at 0x1d488a0
+/// that the start at 0x5b056a0 keeps in `.data` 0x75eaeb8). The check at 0x2473e83 compares a resource's size with it
+/// and stops the title at the breakpoint at 0x2473e88 when it is larger: at scale 1.0 a size of 432 MiB, once the
+/// pool above was large enough. Given the other consoles' count, it fits.
+const SERIES_S_TRANSIENT_HEAP: Patch<'static> = Patch {
+    what: "Series S: the 64 KiB-page heap as large as the other consoles'",
+    rva: 0x1d488ac,
+    expect: &[0xB8, 0x90, 0x12, 0x00, 0x00],
+    new: &[0xB8, 0x60, 0x2C, 0x00, 0x00],
+};
+
+/// The Series S budgets a scale above its own 2/3 outgrows, given the other consoles' sizes.
+const SERIES_S_LARGER: [&Patch<'static>; 2] = [&SERIES_S_TARGET_POOL, &SERIES_S_TRANSIENT_HEAP];
+
+/// Whether the highest scale the title can render at needs [`SERIES_S_LARGER`]: one above Series S' own 2/3
+/// (`apply_levers` says which scale that is).
+fn needs_series_s_larger(scale: f32) -> bool {
+    scale > 2.0 / 3.0 + 1e-3
+}
+
+/// Writes [`SERIES_S_LARGER`] into the image at `base` when `scale` needs it: both budgets or neither, so a build
+/// where one place differs keeps the console's own pair. Returns how many places were written.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn series_s_budgets(base: usize, scale: f32) -> usize {
+    if !needs_series_s_larger(scale) {
+        return 0;
+    }
+    let pair: Vec<OwnedPatch> = SERIES_S_LARGER
+        .iter()
+        .map(|p| OwnedPatch { what: p.what, rva: p.rva, expect: p.expect.to_vec(), new: p.new.to_vec() })
+        .collect();
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &pair) }
+}
+
 /// The upscaler choice: `mov eax, 6` (own upscaler) then `cmovne eax, ecx`
 /// (FSR when the profile asks for it). NOPing the cmovne keeps 6.
 const OWN_UPSCALER: Patch<'static> = Patch {
@@ -211,14 +274,21 @@ const FSR_SCALES: [(f32, usize); 8] = [
     (0.58, 0x61671d4),
 ];
 
+/// Environment variable that also points the FidelityFX upscaler's maximum-size
+/// vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default).
+/// With that slot patched, Series X through FidelityFX (DLSS or stretch) below render
+/// scale 1.0 stops drawing the world; leaving it off renders at the requested scale and
+/// keeps the world lit.
+pub(crate) const FSR_MAX_SCALED_ENV: &str = "LEONIDA_FSR_MAX_SCALED";
+
 /// The render-scale patches for `scale`, with the image at `base`:
 /// - the own upscaler's minimum scale (an immediate, 2/3 by default) set to
 ///   `scale` and its maximum made equal to the minimum (`vmaxss` → `vmovss`),
 ///   so the scale is fixed;
 /// - FSR's scale (a load of 2/3 on Series S, another of 1.0 on the other consoles) pointed at a constant
-///   equal to `scale`, when this build has one, and its maximum size made the scaled
-///   size (vtable slot 11 → slot 10's function).
-fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
+///   equal to `scale`, when this build has one, and optionally its maximum size made the scaled
+///   size (vtable slot 11 → slot 10's function) when `max_scaled` is set.
+fn render_scale_patches(base: usize, scale: f32, fsr: bool, max_scaled: bool) -> Vec<OwnedPatch> {
     let mut patches = vec![
         OwnedPatch {
             what: "render scale: own upscaler minimum",
@@ -251,12 +321,14 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
                     patches.push(OwnedPatch { what, rva: at, expect: load(at, stock), new: load(at, constant) });
                 }
             }
-            patches.push(OwnedPatch {
-                what: "render scale: FSR maximum = scaled size",
-                rva: 0x6300ba8,
-                expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
-                new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
-            });
+            if max_scaled {
+                patches.push(OwnedPatch {
+                    what: "render scale: FSR maximum = scaled size",
+                    rva: 0x6300ba8,
+                    expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
+                    new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
+                });
+            }
         }
         None => tracing::warn!(
             scale,
@@ -359,6 +431,15 @@ pub(crate) unsafe fn max_step(base: usize, hash: &blake3::Hash) -> usize {
     applied
 }
 
+/// Whether the "FSR maximum = scaled size" patch is opted in (`LEONIDA_FSR_MAX_SCALED=1`; off by default).
+fn parse_fsr_max_scaled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+fn fsr_max_scaled() -> bool {
+    parse_fsr_max_scaled(std::env::var_os(FSR_MAX_SCALED_ENV).as_deref())
+}
+
 /// The scale `LEONIDA_RENDER_SCALE` asks for, if valid.
 fn parse_scale(text: &str) -> Option<f32> {
     let v: f32 = text.trim().parse().ok()?;
@@ -371,15 +452,8 @@ fn parse_scale(text: &str) -> Option<f32> {
 /// # Safety
 /// As `disarm_watchdog`.
 pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
-    let scale = std::env::var(RENDER_SCALE_ENV).ok().filter(|v| !v.trim().is_empty());
-    let min = std::env::var(RENDER_SCALE_MIN_ENV).ok().filter(|v| !v.trim().is_empty());
-    let pinned = scale.as_deref().and_then(parse_scale).is_some();
-    let own = std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0");
-    let fsr = std::env::var_os(FSR_UPSCALER_ENV).is_some_and(|v| v == "1");
-    let output = std::env::var(OUTPUT_ENV).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
-        std::env::var_os(OUTPUT_1440_ENV).is_some_and(|v| v == "1").then(|| "2560x1440".to_owned())
-    });
-    if scale.is_none() && min.is_none() && !own && !fsr && output.is_none() {
+    let levers = Levers::from_env();
+    if levers.is_empty() {
         return 0;
     }
     // Every image the loader maps comes here (the title's DLLs too); only
@@ -388,9 +462,51 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         tracing::debug!("resolution levers: not the 1.0.2.1 executable; nothing patched");
         return 0;
     }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_levers(base, &levers) }
+}
+
+/// The resolution levers the environment asks for, as [`resolution_levers`] reads them.
+#[derive(Default)]
+struct Levers {
+    scale: Option<String>,
+    min: Option<String>,
+    own: bool,
+    fsr: bool,
+    output: Option<String>,
+}
+
+impl Levers {
+    fn from_env() -> Self {
+        let set = |var: &str| std::env::var(var).ok().filter(|v| !v.trim().is_empty());
+        Levers {
+            scale: set(RENDER_SCALE_ENV),
+            min: set(RENDER_SCALE_MIN_ENV),
+            own: std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0"),
+            fsr: std::env::var_os(FSR_UPSCALER_ENV).is_some_and(|v| v == "1"),
+            output: set(OUTPUT_ENV).or_else(|| {
+                std::env::var_os(OUTPUT_1440_ENV).is_some_and(|v| v == "1").then(|| "2560x1440".to_owned())
+            }),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.scale.is_none() && self.min.is_none() && !self.own && !self.fsr && self.output.is_none()
+    }
+}
+
+/// Writes `levers` into the 1.0.2.1 image at `base`. Returns how many places were written.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
+    let Levers { scale, min, own, fsr, output } = levers;
+    let (own, fsr) = (*own, *fsr);
+    let pinned_scale = scale.as_deref().and_then(parse_scale);
+    let pinned = pinned_scale.is_some();
     let mut applied = 0;
     if let Some(text) = output {
-        match parse_output(&text) {
+        match parse_output(text) {
             // The title's own output.
             Some((3840, 2160)) => {}
             Some((width, height)) => {
@@ -412,10 +528,10 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         applied += usize::from(unsafe { apply(base, &FSR_UPSCALER) });
     }
     if let Some(text) = scale {
-        match parse_scale(&text) {
+        match parse_scale(text) {
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
-                for p in render_scale_patches(base, scale, !own) {
+                for p in render_scale_patches(base, scale, !own, fsr_max_scaled()) {
                     // SAFETY: forwarded from this function's contract.
                     applied += usize::from(unsafe { apply(base, &p.borrowed()) });
                 }
@@ -423,11 +539,13 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
             None => tracing::warn!(text, "{RENDER_SCALE_ENV} wants a number in 0.2..=1.0"),
         }
     }
-    if let Some(text) = min.filter(|_| !pinned) {
-        match parse_scale(&text) {
+    let mut dynamic = false;
+    if let Some(text) = min.as_ref().filter(|_| !pinned) {
+        match parse_scale(text) {
             Some(min) => {
+                dynamic = true;
                 // The minimum alone (the first of the render-scale patches); the title's own choice stays above it.
-                if let Some(p) = render_scale_patches(base, min, false).into_iter().next() {
+                if let Some(p) = render_scale_patches(base, min, false, false).into_iter().next() {
                     // SAFETY: forwarded from this function's contract.
                     let done = unsafe { apply(base, &p.borrowed()) };
                     applied += usize::from(done);
@@ -436,6 +554,16 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
             }
             None => tracing::warn!(text, "{RENDER_SCALE_MIN_ENV} wants a number in 0.2..=1.0"),
         }
+    }
+    // Series S' budgets, for the highest scale the title can render at. A pinned scale is that scale. Otherwise the
+    // title's own dynamic resolution rises up to its maximum, max(minimum, 1.0) on Series S (the minimum stored at
+    // 0x28f1e78, the maximum's `vmaxss` at 0x28f1e87, 1.0 from 0x1fb4300 there and 2/3 elsewhere), so with its
+    // upscaler forced or a lowest scale asked for the ceiling is 1.0 whatever the lowest. Only Series S' budgets
+    // change: the other consoles' hold any of these already.
+    let ceiling = pinned_scale.or_else(|| (own || dynamic).then_some(1.0));
+    if let Some(top) = ceiling {
+        // SAFETY: forwarded from this function's contract.
+        applied += unsafe { series_s_budgets(base, top) };
     }
     applied
 }
@@ -540,6 +668,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_watchdog_is_quieted_unless_told_not_to() {
+        assert!(watchdog_disarmed(None));
+        assert!(watchdog_disarmed(Some("1")));
+        assert!(watchdog_disarmed(Some("")));
+        assert!(!watchdog_disarmed(Some("0")));
+        assert!(!watchdog_disarmed(Some(" 0 ")));
+    }
+
+    #[test]
     fn the_output_patches_change_the_mode_row_the_reservation_and_the_settings_viewport() {
         let pair = |b: &[u8]| {
             (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()))
@@ -590,15 +727,28 @@ mod tests {
     fn a_scale_one_of_the_fidelityfx_loads_reads_already_leaves_that_load() {
         let base = 0x7ff0_0000_0000;
         // 2/3 is Series S' own: only the other consoles' load changes.
-        let p = render_scale_patches(base, 0.6667, true);
-        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER, 0x6300ba8]);
+        let p = render_scale_patches(base, 0.6667, true, false);
+        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER]);
         assert_eq!(p[2].expect, [0xC5, 0xFA, 0x10, 0x05, 0x28, 0x78, 0x6D, 0x03]);
         assert_eq!(FSR_LOAD_OTHER + 8 + 0x36d7828, FSR_SCALE_OTHER.1);
         let disp = i32::from_le_bytes(p[2].new[4..].try_into().unwrap());
         assert_eq!((FSR_LOAD_OTHER + 8).wrapping_add_signed(disp as isize), FSR_SCALE_S.1);
         // 1.0 is the other consoles' own: only Series S' load changes.
-        let p = render_scale_patches(base, 1.0, true);
-        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_S, 0x6300ba8]);
+        let p = render_scale_patches(base, 1.0, true, false);
+        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_S]);
+    }
+
+    #[test]
+    fn the_fidelityfx_maximum_patch_is_left_out_by_default() {
+        use std::ffi::OsStr;
+        assert!(!parse_fsr_max_scaled(None));
+        assert!(!parse_fsr_max_scaled(Some(OsStr::new("0"))));
+        assert!(parse_fsr_max_scaled(Some(OsStr::new("1"))));
+        let base = 0x7ff0_0000_0000;
+        let off = render_scale_patches(base, 0.6667, true, parse_fsr_max_scaled(None));
+        assert!(!off.iter().any(|p| p.rva == 0x6300ba8));
+        let on = render_scale_patches(base, 0.6667, true, parse_fsr_max_scaled(Some(OsStr::new("1"))));
+        assert_eq!(on.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER, 0x6300ba8]);
     }
 
     /// With `LEONIDA_GAME_DIR` set to the folder of the Xbox package and the 1.0.2.1 executable in it: every
@@ -628,11 +778,13 @@ mod tests {
             let offset = s.file_offset as usize + rva - s.rva as usize;
             &data[offset..offset + len]
         };
-        for p in [&FSR_UPSCALER, &OWN_UPSCALER] {
+        for p in [&FSR_UPSCALER, &OWN_UPSCALER, &SERIES_S_TARGET_POOL, &SERIES_S_TRANSIENT_HEAP] {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
+        // The other consoles' row: what the Series S pool is given.
+        assert_eq!(at(SERIES_S_TARGET_POOL.rva + 0x50, 8), SERIES_S_TARGET_POOL.new, "the other consoles' pool");
         // The image's base does not matter to these: the vtable slot (a relocated pointer) is left out.
-        let scales = render_scale_patches(0, 0.5, true);
+        let scales = render_scale_patches(0, 0.5, true, true);
         for p in output_patches(2560, 1440).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
@@ -645,6 +797,146 @@ mod tests {
                 assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
             }
         }
+    }
+
+    /// Series S' own scale and those below it keep the console's budgets; any scale above it gets the larger pair.
+    #[test]
+    fn only_a_scale_above_series_s_own_grows_its_budgets() {
+        for scale in [0.3333, 0.5, 0.6, 0.6667, 2.0 / 3.0] {
+            assert!(!needs_series_s_larger(scale), "{scale}");
+        }
+        for scale in [0.75, 0.8, 1.0] {
+            assert!(needs_series_s_larger(scale), "{scale}");
+        }
+        assert_eq!(u64::from_le_bytes(SERIES_S_TARGET_POOL.expect.try_into().unwrap()), 1277 << 20);
+        assert_eq!(u64::from_le_bytes(SERIES_S_TARGET_POOL.new.try_into().unwrap()), 2199 << 20);
+        // The heap's page counts: 297 MiB on Series S, 710 MiB on the others.
+        let pages = |b: &[u8]| u32::from_le_bytes(b[1..5].try_into().unwrap()) as u64;
+        assert_eq!(pages(SERIES_S_TRANSIENT_HEAP.expect), 0x1290);
+        assert_eq!(pages(SERIES_S_TRANSIENT_HEAP.new), 0x2c60);
+    }
+
+    /// The budgets land in an image: both at a scale above 2/3, neither at Series S' own, and neither when one
+    /// place holds other bytes (an image of zeros with the two places written, as far as the pool's place).
+    #[test]
+    fn the_series_s_budgets_are_written_both_or_neither() {
+        let image = || {
+            let mut bytes = vec![0u8; SERIES_S_TARGET_POOL.rva + 8];
+            for p in SERIES_S_LARGER {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+            }
+            bytes
+        };
+        let at = |bytes: &[u8], p: &Patch<'_>| bytes[p.rva..p.rva + p.expect.len()].to_vec();
+        for (scale, written) in [(1.0, 2), (0.75, 2), (0.6667, 0), (0.5, 0)] {
+            let mut bytes = image();
+            // SAFETY: the buffer holds every place written; the patches only change bytes the buffer owns.
+            let done = unsafe { series_s_budgets(bytes.as_mut_ptr() as usize, scale) };
+            assert_eq!(done, written, "{scale}");
+            for p in SERIES_S_LARGER {
+                assert_eq!(at(&bytes, p), if written == 2 { p.new } else { p.expect }, "{scale}: {}", p.what);
+            }
+        }
+        // The heap's place holds other bytes: the pool is left as it was too.
+        let mut bytes = image();
+        let heap = SERIES_S_TRANSIENT_HEAP.rva;
+        bytes[heap] = 0x90;
+        // SAFETY: as above.
+        assert_eq!(unsafe { series_s_budgets(bytes.as_mut_ptr() as usize, 1.0) }, 0);
+        assert_eq!(at(&bytes, &SERIES_S_TARGET_POOL), SERIES_S_TARGET_POOL.expect);
+    }
+
+    /// The levers give Series S its budgets for the highest scale the title can render at: a pinned one, else the
+    /// 1.0 its own upscaler may rise to there. Run through `apply_levers`, as `resolution_levers` does after its
+    /// checks, on an image of zeros with the two places written (as far as the FSR vtable slot the levers read).
+    #[test]
+    fn the_levers_give_series_s_its_budgets_for_the_highest_scale_it_can_reach() {
+        let written = |levers: Levers| -> bool {
+            let mut bytes = vec![0u8; 0x640_0000];
+            for p in SERIES_S_LARGER {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+            }
+            // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
+            unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) };
+            SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
+        };
+        let s = |v: &str| Some(v.to_owned());
+        // -Resolution 1080 and -Lowest 1080, with the own upscaler the launcher forces for both.
+        assert!(written(Levers { scale: s("1"), own: true, ..Default::default() }));
+        assert!(written(Levers { min: s("1"), own: true, ..Default::default() }));
+        // -Lowest 720: the lowest is Series S' own 2/3, but the title may rise to 1.0 above it.
+        assert!(written(Levers { min: s("0.6667"), own: true, ..Default::default() }));
+        // The own upscaler alone (the F1 menu's OWN UPSCALER).
+        assert!(written(Levers { own: true, ..Default::default() }));
+        // A lowest scale alone (the F1 menu's LOWEST SCALE without OWN UPSCALER): the maximum is still
+        // max(lowest, 1.0) there. One the levers refuse asks for nothing.
+        assert!(written(Levers { min: s("0.6667"), ..Default::default() }));
+        assert!(written(Levers { min: s("0.6667"), fsr: true, ..Default::default() }));
+        assert!(!written(Levers { min: s("half"), ..Default::default() }));
+        // A pinned scale at Series S' own 2/3 or below is the most the title renders at; a pinned scale wins over a
+        // lowest one.
+        assert!(!written(Levers { scale: s("0.6667"), own: true, ..Default::default() }));
+        assert!(!written(Levers { scale: s("0.5"), min: s("1"), own: true, ..Default::default() }));
+        // Neither the own upscaler nor a scale.
+        assert!(!written(Levers { fsr: true, ..Default::default() }));
+    }
+
+    /// `resolution_levers`, as the loader calls it: it reads the levers from the environment and patches only the
+    /// 1.0.2.1 executable (a hash that starts as that build's). The environment is set under a lock and put back.
+    #[test]
+    fn the_loader_entry_reads_the_environment_and_patches_only_that_build() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _held = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            RENDER_SCALE_ENV,
+            RENDER_SCALE_MIN_ENV,
+            OWN_UPSCALER_ENV,
+            FSR_UPSCALER_ENV,
+            OUTPUT_ENV,
+            OUTPUT_1440_ENV,
+        ];
+        let saved: Vec<_> = vars.iter().map(std::env::var_os).collect();
+        let set = |pairs: &[(&str, &str)]| {
+            for v in vars {
+                // SAFETY: the only test that changes these, under `ENV`; nothing else in this process sets them.
+                unsafe { std::env::remove_var(v) };
+            }
+            for (v, value) in pairs {
+                // SAFETY: as above.
+                unsafe { std::env::set_var(v, value) };
+            }
+        };
+        let mut prefix = [0u8; 32];
+        prefix[..8].copy_from_slice(&[0xb9, 0x9f, 0x87, 0x6b, 0x74, 0xd4, 0xa7, 0x7f]);
+        let build = blake3::Hash::from(prefix);
+        let other = blake3::Hash::from([0u8; 32]);
+        let written = |hash: &blake3::Hash| -> bool {
+            let mut bytes = vec![0u8; 0x640_0000];
+            for p in SERIES_S_LARGER {
+                bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+            }
+            // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
+            unsafe { resolution_levers(bytes.as_mut_ptr() as usize, hash) };
+            SERIES_S_LARGER.iter().all(|p| bytes[p.rva..p.rva + p.new.len()] == *p.new)
+        };
+        // -Resolution 1080 on Series S, as the launcher sets it.
+        set(&[(RENDER_SCALE_ENV, "1"), (OWN_UPSCALER_ENV, "1")]);
+        let (at_build, at_other) = (written(&build), written(&other));
+        // Nothing asked for.
+        set(&[]);
+        let unasked = written(&build);
+        for (v, value) in vars.iter().zip(saved) {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(v, value),
+                    None => std::env::remove_var(v),
+                }
+            }
+        }
+        assert!(at_build, "the 1.0.2.1 executable with -Resolution 1080");
+        assert!(!at_other, "another image");
+        assert!(!unasked, "no lever set");
     }
 
     /// The game step's loads are pointed from the title's 1/15 s at the constant asked for, the displacement
@@ -680,7 +972,7 @@ mod tests {
     #[test]
     fn half_scale_patches_both_upscalers() {
         let base = 0x7ff0_0000_0000;
-        let p = render_scale_patches(base, 0.5, true);
+        let p = render_scale_patches(base, 0.5, true, true);
         assert_eq!(p.len(), 5);
         assert_eq!(p[0].new, 0.5f32.to_le_bytes());
         // The FSR loads now read 0.5 at 0x5fc6edc: disp from the next instruction. Series S' (2/3 before), then
@@ -760,8 +1052,8 @@ mod tests {
 
     #[test]
     fn odd_scales_patch_only_the_own_upscaler() {
-        assert_eq!(render_scale_patches(0, 0.55, true).len(), 2);
-        assert_eq!(render_scale_patches(0, 0.5, false).len(), 2);
+        assert_eq!(render_scale_patches(0, 0.55, true, false).len(), 2);
+        assert_eq!(render_scale_patches(0, 0.5, false, false).len(), 2);
     }
 }
 

@@ -5,7 +5,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOWS = {"ci": "23 3 * * *", "runtime": "53 3 * * *"}
+WORKFLOWS = {"ci": "23 3 * * *"}
+DEPRECATED_RUNTIME_WORKFLOWS = ("runtime", "xma2-decoder")
 SUFFIX = (
     "${{ github.event_name }}-${{ github.event.pull_request.number || "
     "(github.event_name == 'push' && github.ref) || github.run_id }}"
@@ -23,14 +24,13 @@ def group(name, event, run_id, *, ref="refs/heads/main", pr=None):
 
 
 class MainSignal(unittest.TestCase):
-    def test_one_staggered_daily_schedule_per_workflow(self):
+    def test_one_daily_schedule_per_active_workflow(self):
         for name, cron in WORKFLOWS.items():
             with self.subTest(workflow=name):
                 text = workflow(name)
                 self.assertEqual(re.findall(r'^    - cron: "([^"]+)"$', text, re.M), [cron])
                 self.assertIn("  schedule:\n", text)
                 self.assertEqual(cron.split()[2:], ["*", "*", "*"])
-        self.assertNotEqual(WORKFLOWS["ci"], WORKFLOWS["runtime"])
 
     def test_push_pr_and_manual_triggers_remain(self):
         for name in WORKFLOWS:
@@ -58,15 +58,24 @@ class MainSignal(unittest.TestCase):
             self.assertNotEqual(group(name, "schedule", 1), group(name, "push", 1))
             self.assertNotEqual(group(name, "schedule", 1), group(name, "schedule", 2))
             self.assertNotEqual(group(name, "workflow_dispatch", 1), group(name, "schedule", 1))
-        self.assertNotEqual(group("ci", "schedule", 1), group("runtime", "schedule", 1))
 
     def test_jobs_are_not_restricted_to_push_events(self):
         for name in WORKFLOWS:
             jobs = workflow(name).split("\njobs:\n", 1)[1]
             self.assertNotRegex(jobs, r"(?m)^\s+if:.*github\.event_name\s*==\s*'push'")
-        # The Wine artifact consumer remains available to schedules, but still needs a real artifact.
+
+    def test_legacy_runtime_workflows_are_manual_dispatch_only(self):
+        # Legacy C++ runtime/ is deprecated in favor of d3d12/ and the new Rust Vulkan runtime,
+        # so its workflows are excluded from automatic push, pull_request, and scheduled CI runs.
+        for name in DEPRECATED_RUNTIME_WORKFLOWS:
+            with self.subTest(workflow=name):
+                text = workflow(name)
+                self.assertRegex(text, r"(?m)^  workflow_dispatch:\s*$")
+                for trigger in ("push", "pull_request", "schedule"):
+                    self.assertNotRegex(text, rf"(?m)^  {trigger}:")
+                self.assertIn("  cancel-in-progress: false\n", text)
+        # When runtime.yml is dispatched manually, the Wine artifact consumer still needs a real artifact.
         runtime = workflow("runtime")
-        self.assertIn("github.event_name != 'pull_request'", runtime)
         self.assertIn("needs.windows.outputs.wine-artifact == 'success'", runtime)
 
 
