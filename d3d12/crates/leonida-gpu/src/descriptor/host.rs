@@ -7147,7 +7147,12 @@ mod tests {
         let before = if spans.by_start.contains_key(&start) {
             None
         } else {
-            spans.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
+            spans
+                .by_start
+                .range(..start)
+                .next_back()
+                .filter(|(_, span)| span.0 > start)
+                .map(|(_, span)| span)
         };
         before
             .into_iter()
@@ -7160,7 +7165,10 @@ mod tests {
     fn original_compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
         join(ranges);
         while ranges.len() > most / 2 && ranges.len() > 1 {
-            *ranges = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
+            *ranges = ranges
+                .chunks(2)
+                .map(|pair| (pair[0].0, pair[pair.len() - 1].1))
+                .collect();
         }
     }
 
@@ -7183,8 +7191,17 @@ mod tests {
         for start in 0..122 {
             for end in 0..124 {
                 let ranges = [(start, end), (start, end), (u64::MAX - 2, u64::MAX)];
-                let old = sorted_slots(ranges.iter().flat_map(|&(a, b)| original_slots_holding(&spans, a, b)).collect());
-                assert_eq!(sorted_slots(spans.slots_holding_ranges(&ranges)), old, "{start}..{end}");
+                let old = sorted_slots(
+                    ranges
+                        .iter()
+                        .flat_map(|&(a, b)| original_slots_holding(&spans, a, b))
+                        .collect(),
+                );
+                assert_eq!(
+                    sorted_slots(spans.slots_holding_ranges(&ranges)),
+                    old,
+                    "{start}..{end}"
+                );
             }
         }
     }
@@ -7205,23 +7222,24 @@ mod tests {
         }
     }
 
-
-
-
     fn descriptor_write_fixture() -> (Spans, Vec<(u64, u64)>) {
         let mut spans = Spans::default();
         for i in 0..24_000u32 {
             let at = u64::from(i) * 0x4000;
-            spans.by_start.insert(at, (at + 0x6000, [2 * i, 2 * i + 1].into()));
+            spans
+                .by_start
+                .insert(at, (at + 0x6000, [2 * i, 2 * i + 1].into()));
             if i % 3 == 0 {
                 spans.shows(2 * i, 1, at + 0x2800);
             }
         }
-        let writes: Vec<_> = (0..5_000).map(|i| {
-            let at = (i * 131 % 26_000) * 0x4000;
-            let start = at + [0, 0x1000, 0x3000, 0x7000][i as usize % 4];
-            (start, start + [0x800, 0x1000, 0xa000][i as usize % 3])
-        }).collect();
+        let writes: Vec<_> = (0..5_000)
+            .map(|i| {
+                let at = (i * 131 % 26_000) * 0x4000;
+                let start = at + [0, 0x1000, 0x3000, 0x7000][i as usize % 4];
+                (start, start + [0x800, 0x1000, 0xa000][i as usize % 3])
+            })
+            .collect();
         (spans, writes)
     }
 
@@ -7232,8 +7250,12 @@ mod tests {
 
         // Run the two implementations in alternating order. Setup and
         // output checks are outside the timed section.
-        fn measure<T, R>(name: &str, setup: impl Fn() -> T, old: impl Fn(T) -> R, new: impl Fn(T) -> R)
-        where
+        fn measure<T, R>(
+            name: &str,
+            setup: impl Fn() -> T,
+            old: impl Fn(T) -> R,
+            new: impl Fn(T) -> R,
+        ) where
             R: std::fmt::Debug + PartialEq,
         {
             assert_eq!(old(setup()), new(setup()));
@@ -7256,21 +7278,37 @@ mod tests {
                 times.sort_by(f64::total_cmp);
                 (times[6] + times[7]) / 2.0
             });
-            println!("{name}: {before:.2} -> {after:.2} us ({:.2}x)", before / after);
+            println!(
+                "{name}: {before:.2} -> {after:.2} us ({:.2}x)",
+                before / after
+            );
         }
 
         let (spans, writes) = descriptor_write_fixture();
         for n in [1, 32, writes.len()] {
-            measure(&format!("placed writes / count {n}"),
+            measure(
+                &format!("placed writes / count {n}"),
                 || &writes[..n],
-                |ranges| sorted_slots(ranges.iter().flat_map(|&(a, b)| original_slots_holding(&spans, a, b)).collect()),
+                |ranges| {
+                    sorted_slots(
+                        ranges
+                            .iter()
+                            .flat_map(|&(a, b)| original_slots_holding(&spans, a, b))
+                            .collect(),
+                    )
+                },
                 |ranges| sorted_slots(spans.slots_holding_ranges(ranges)),
             );
         }
-        measure("bake history / full + 5000 disjoint writes",
+        measure(
+            "bake history / full + 5000 disjoint writes",
             || {
-                let kept = (0..BAKE_MOST as u64).map(|i| (i * 8, i * 8 + 2)).collect::<Vec<_>>();
-                let batch = (0..5_000u64).map(|i| (i * 8 + 4, i * 8 + 6)).collect::<Vec<_>>();
+                let kept = (0..BAKE_MOST as u64)
+                    .map(|i| (i * 8, i * 8 + 2))
+                    .collect::<Vec<_>>();
+                let batch = (0..5_000u64)
+                    .map(|i| (i * 8 + 4, i * 8 + 6))
+                    .collect::<Vec<_>>();
                 (kept, batch)
             },
             |(mut kept, batch)| {
@@ -7287,7 +7325,6 @@ mod tests {
             },
         );
     }
-
 
     #[test]
     #[ignore = "CPU contention benchmark"]
@@ -7348,7 +7385,11 @@ mod tests {
                     outputs.push(sorted_slots(slots));
                     rendezvous.wait();
                 }
-                Samples { held, waits: writer.join().unwrap(), outputs }
+                Samples {
+                    held,
+                    waits: writer.join().unwrap(),
+                    outputs,
+                }
             })
         }
 
@@ -7368,7 +7409,10 @@ mod tests {
                 outputs,
             } = if variant == 0 {
                 sample(|spans, ranges| {
-                    ranges.iter().flat_map(|&(a, b)| original_slots_holding(spans, a, b)).collect()
+                    ranges
+                        .iter()
+                        .flat_map(|&(a, b)| original_slots_holding(spans, a, b))
+                        .collect()
                 })
             } else {
                 sample(Spans::slots_holding_ranges)
@@ -7390,7 +7434,10 @@ mod tests {
             ("writer signal to lock acquisition", &mut waits),
         ] {
             let [old, new] = values.each_mut().map(|times| percentiles(times));
-            println!("{name} p50/p95 (us): {:.2}/{:.2} -> {:.2}/{:.2}", old[0], old[1], new[0], new[1]);
+            println!(
+                "{name} p50/p95 (us): {:.2}/{:.2} -> {:.2}/{:.2}",
+                old[0], old[1], new[0], new[1]
+            );
         }
     }
 
