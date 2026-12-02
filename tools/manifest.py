@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_mode import published_mode  # noqa: E402
-from report_paths import same_report_path  # noqa: E402
+from report_paths import path_key, same_report_path  # noqa: E402
 
 CHUNK = 8 * 1024 * 1024
 DEFAULT = os.path.join(os.path.dirname(__file__), "..", "reports", "manifest.json")
@@ -92,23 +92,63 @@ def sha256(path: str, *, expected_size: int | None = None) -> str:
     return _hash_file(path, expected_size=expected_size)[1]
 
 
+def _inside(parent: str, child: str) -> bool:
+    """True when the existing child resolves within the existing parent."""
+    try:
+        target = os.path.realpath(child)
+        folder = os.stat(parent)
+        while True:
+            if os.path.samestat(folder, os.stat(target)):
+                return True
+            ancestor = os.path.dirname(target)
+            if ancestor == target:
+                return False
+            target = ancestor
+    except OSError:
+        return False
+
+
+def _manifest_entry(root, files, target):
+    """Find the existing manifest's directory entry, including spellings the OS treats as aliases."""
+    directory, name = os.path.split(target)
+    try:
+        if not os.path.samefile(root, directory):
+            return None
+        if name in files:
+            return name
+        inode = os.stat(target).st_ino
+        with os.scandir(root) as entries:
+            candidates = [entry.name for entry in entries if entry.inode() == inode]
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates and hasattr(os, "O_PATH"):
+            # On Linux the descriptor identifies the opened directory entry even when it has hard links.
+            fd = os.open(target, os.O_PATH)
+            try:
+                name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+            finally:
+                os.close(fd)
+            if name in candidates:
+                return name
+    except OSError:
+        pass
+    return None
+
+
 def walk(game_dir: str, *, exclude=None):
     def scan_failed(error: OSError) -> None:
         raise error
 
-    excluded_dir = excluded_name = None
-    if exclude is not None:
-        directory, name = os.path.split(os.path.abspath(exclude))
-        excluded_dir = os.path.normcase(os.path.realpath(directory))
-        excluded_name = os.path.normcase(name)
+    target = os.path.realpath(exclude) if exclude is not None else None
+    excluded = path_key(target) if target is not None else None
 
     # os.walk otherwise treats missing or unreadable directories as empty.
     for root, _, files in os.walk(game_dir, onerror=scan_failed):
-        contains_manifest = excluded_dir is not None and os.path.normcase(os.path.realpath(root)) == excluded_dir
+        entry = _manifest_entry(root, files, target) if target is not None else None
         for name in sorted(files):
-            if contains_manifest and os.path.normcase(name) == excluded_name:
-                continue
             p = os.path.join(root, name)
+            if name == entry or (excluded is not None and path_key(p) == excluded):
+                continue
             rel = os.path.relpath(p, game_dir)
             if os.sep != "/":
                 rel = rel.replace(os.sep, "/")
@@ -125,12 +165,7 @@ def create(game_dir: str, out: str, jobs: int = 1) -> int:
     if os.path.isdir(out):
         raise ManifestError(f"--out is a folder, not a manifest file: {out}")
     if os.path.isfile(out):
-        try:
-            inside = os.path.normcase(os.path.commonpath(
-                [os.path.realpath(game_dir), os.path.realpath(out)])) == os.path.normcase(os.path.realpath(game_dir))
-        except ValueError:
-            inside = False
-        if inside:
+        if _inside(game_dir, out):
             try:
                 load_manifest(out)
             except (ManifestError, OSError):
