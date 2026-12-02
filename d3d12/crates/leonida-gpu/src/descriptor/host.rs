@@ -2426,36 +2426,40 @@ fn keep_by_list_counted(first: bool) {
 }
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `LEONIDA_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
+/// (0: none), given the parsed `LEONIDA_DYNAMIC_SLOTS` override. A host that
+/// takes more than [`PORTABLE_VIEWS`] can use up to four times as many;
+/// otherwise the pool comes out of the title's slots kept in place, at most
+/// half the heap.
+///
+/// 2^18 ran out in the title's bigger places (session play-1125-0127:
+/// 27,000 to 35,000 tables a frame, up to 3,285 of them refused, with 2,639
+/// indirect draws and dispatches). On a heap capped at 1,000,000 views
+/// (RTX 3060 Ti, Series S) 2^18 refused 18.87 tables of 9,100 draws a frame
+/// and let 17.67 go without (17 fps); twice as many (clamped to half the
+/// heap) refused none for five minutes in the same scene.
+fn dynamic_slots_for(count: u32, null: u32, asked: Option<u32>) -> u32 {
+    if null < PORTABLE_VIEWS {
+        let max = null / 2;
+        return asked.unwrap_or(DYNAMIC << 1).clamp(DYNAMIC.min(max), max);
+    }
+    null.saturating_sub(count)
+        .min(asked.unwrap_or(DYNAMIC << 2))
+        .max(DYNAMIC)
+}
+
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("LEONIDA_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
-        // LOCAL (NVIDIA, 11/25): a host heap capped at 1,000,000 views ran
-        // these out with the fast settings (THIN: 1,100-4,800 of 12,000-16,600
-        // tables a frame refused, each a dropped draw). `LEONIDA_DYNAMIC_SLOTS`
-        // takes more of them from the title's slots kept in place (tables
-        // past those are made afresh here anyway), at most half the heap.
-        static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        return *CAPPED.get_or_init(|| {
-            let asked = std::env::var("LEONIDA_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
-            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
-            if slots != DYNAMIC {
-                tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
-            }
-            slots
-        });
+    let slots = dynamic_slots_for(count, null, asked);
+    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if null < PORTABLE_VIEWS && slots > DYNAMIC && WARNED.set(()).is_ok() {
+        tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    slots
 }
 
 thread_local! {
@@ -7007,6 +7011,34 @@ mod listed_raw_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_dynamic_slots_default_to_half_the_heap() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(0, null, None), null / 2);
+    }
+
+    #[test]
+    fn explicit_dynamic_slots_override_is_honoured_and_bounded() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(0, null, Some(300_000)), 300_000);
+        assert_eq!(dynamic_slots_for(0, null, Some(DYNAMIC)), DYNAMIC);
+        assert_eq!(dynamic_slots_for(0, null, Some(800_000)), null / 2);
+    }
+
+    #[test]
+    fn a_small_capped_heap_does_not_panic() {
+        assert_eq!(dynamic_slots_for(0, 0, None), 0);
+        assert_eq!(dynamic_slots_for(0, 100_000, None), 50_000);
+    }
+
+    #[test]
+    fn uncapped_dynamic_slots_are_unchanged() {
+        assert_eq!(
+            dynamic_slots_for(1_000, UNCAPPED_VIEWS - 1, None),
+            DYNAMIC << 2
+        );
+    }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
     /// shader clamps to 2,047 (`leonida-shader`, `emit/shader.rs`) stays inside it; the slots past
