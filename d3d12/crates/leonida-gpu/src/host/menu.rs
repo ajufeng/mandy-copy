@@ -134,11 +134,12 @@ fn get(var: &str) -> String {
             crate::console::Console::SeriesS => "series-s",
             crate::console::Console::SeriesX => "series-x",
         }.to_owned(),
-        (NATIVE_ASPECT_ENV, "") => match std::env::var("LEONIDA_NATIVE_ULTRAWIDE").as_deref() {
+        (NATIVE_ASPECT_ENV, raw) if raw.trim().is_empty() => match std::env::var("LEONIDA_NATIVE_ULTRAWIDE").as_deref() {
             Ok("3440x1440") => "21:9",
             Ok("3840x1080" | "5120x1440") => "32:9",
             _ => "16:9",
         }.to_owned(),
+        (NATIVE_ASPECT_ENV, raw) => raw.trim().to_ascii_lowercase(),
         _ => value,
     }
 }

@@ -24,8 +24,9 @@ scripts\play-d3d12.ps1 -Game "E:\path\to\package" -AspectRatio 32:9 -HudPosition
 scripts/play-linux.sh /path/to/game_scarlett_master.exe --series-x --aspect-ratio 21:9 --hud-position center
 ```
 
-For manual starts, set `LEONIDA_ASPECT_RATIO` and use Series X. `LEONIDA_HUD_POSITION` accepts `edges`, `center`,
-or `off`. The window follows the output's aspect by default. The window shape and fit settings can override it.
+For manual starts, set `LEONIDA_ASPECT_RATIO` and use Series X. A blank value uses the standard output.
+`LEONIDA_HUD_POSITION` accepts `edges`, `center`, or `off`. Both variables ignore case and surrounding whitespace.
+The window follows the output's aspect by default. The window shape and fit settings can override it.
 
 The preset sizes the Xbox display surfaces independently of the scene render scale. The runtime increases the
 render-target and scene-pool budgets when the scene can exceed the stock 2560×1440 pixel count. For scenes wider than
@@ -33,8 +34,8 @@ render-target and scene-pool budgets when the scene can exceed the stock 2560×1
 shader-cache key. When Windows reports insufficient commit, lower the render scale or increase the page file.
 
 The automatic budgets are 7200 MiB for the 3440×1440 and 3840×1080 render-target heaps, 8000 MiB for the
-5120×1440 heap, and 1600 MiB for the scene pool. Unit tests cover the budget selection. In-game stability
-at those budgets remains unverified on this branch.
+5120×1440 heap, and 1600 MiB for the scene pool. The launch check requires 19,203 MiB of available system commit
+for the 7200 MiB heap preset and 20,003 MiB for the 8000 MiB preset. Unit tests cover the budget selection.
 
 - `LEONIDA_RT_HEAP_MB` overrides the render-target heap reservation in MiB (2200–24576).
 - `LEONIDA_SCENE_POOL_MB` overrides the scene-pool reservation in MiB (711–4095).

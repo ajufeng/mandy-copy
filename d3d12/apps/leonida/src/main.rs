@@ -204,10 +204,12 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     #[cfg(windows)]
-    if matches!(&cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Translate { .. }) {
-        if let Some(profile) = ultrawide::Profile::requested()? {
-            profile.configure_shaders();
-        }
+    if matches!(
+        &cli.command,
+        Command::Shaders { .. } | Command::Warm { .. } | Command::Translate { .. }
+    ) && let Some(profile) = ultrawide::Profile::requested()?
+    {
+        profile.configure_shaders();
     }
     match cli.command {
         #[cfg(windows)]

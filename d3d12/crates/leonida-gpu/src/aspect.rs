@@ -26,10 +26,10 @@ pub enum NativeAspect {
 impl NativeAspect {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
-            "auto" => Some(Self::Auto),
-            "16:9" => Some(Self::Standard),
+            "" | "16:9" => Some(Self::Standard),
             "21:9" => Some(Self::Wide),
             "32:9" => Some(Self::Superwide),
+            value if value.eq_ignore_ascii_case("auto") => Some(Self::Auto),
             _ => None,
         }
     }
@@ -116,9 +116,10 @@ pub(crate) fn hud_at_edges() -> bool {
 }
 
 fn hud_position_for(value: Option<&str>, legacy_off: bool) -> &'static str {
-    if legacy_off || value == Some("off") {
+    let value = value.map(str::trim).unwrap_or_default();
+    if legacy_off || value.eq_ignore_ascii_case("off") {
         "off"
-    } else if matches!(value, Some("center" | "centered")) {
+    } else if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("centered") {
         "center"
     } else {
         "edges"
@@ -291,6 +292,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_aspect_accepts_blank_and_case_insensitive_auto() {
+        assert!(NativeAspect::parse("  ") == Some(NativeAspect::Standard));
+        assert!(NativeAspect::parse(" AUTO ") == Some(NativeAspect::Auto));
+        assert!(NativeAspect::parse("21x9").is_none());
+    }
+
+    #[test]
     fn native_aspect_uses_the_desktop_and_reported_modes() {
         let standard = Some((2560, 1440));
         let low_wide = Some((3840, 1080));
@@ -312,7 +320,8 @@ mod tests {
     fn ultrawide_hud_defaults_to_edges_and_can_disable_correction() {
         assert_eq!(hud_position_for(None, false), "edges");
         assert_eq!(hud_position_for(Some("center"), false), "center");
-        assert_eq!(hud_position_for(Some("off"), false), "off");
+        assert_eq!(hud_position_for(Some(" OFF "), false), "off");
+        assert_eq!(hud_position_for(Some("Centered"), false), "center");
         assert_eq!(hud_position_for(Some("edges"), true), "off");
     }
 
