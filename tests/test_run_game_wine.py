@@ -108,6 +108,8 @@ class RunGameWineTest(unittest.TestCase):
                      "--screenshot-every", "LEONIDA_SHADERS", "LEONIDA_GAME_EXE", "LEONIDA_AUDIO=silent",
                      "kwin_wayland", "DRI3"):
             self.assertIn(word, p.stdout)
+        # The Usage line itself names every required input, not just the Inputs section below it.
+        self.assertIn("--shaders", p.stdout.splitlines()[0])
 
     def test_a_missing_input_is_named(self):
         for flag, word in (("--build", "--build is required"), ("--exe", "--exe (or LEONIDA_GAME_EXE)"),
@@ -193,6 +195,29 @@ class RunGameWineTest(unittest.TestCase):
         p = self.run_script(*self.inputs(), "--visible")
         self.assertEqual(p.returncode, 2)
         self.assertIn("already holds a run", p.stderr)
+
+    def test_records_the_cgroup_memory_peak(self):
+        proc = self.tmp / "cgroup"
+        proc.write_text("0::/test.scope\n", encoding="utf-8", newline="\n")
+        root = self.tmp / "sys_cgroup"
+        (root / "test.scope").mkdir(parents=True)
+        (root / "test.scope" / "memory.peak").write_text("25316786176\n", encoding="utf-8", newline="\n")
+        p = self.run_script(*self.inputs(), "--visible", "--seconds", "30",
+                            LEONIDA_SELF_CGROUP_PATH=str(proc), LEONIDA_CGROUP_ROOT=str(root))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.out / "memory_peak").read_text(encoding="utf-8").strip(), "25316786176")
+        self.assertIn("cgroup memory peak: 23.6 GiB (the run's scope, else the caller cgroup's lifetime peak)", p.stdout)
+
+    def test_no_cgroup_v2_peak_is_not_an_error(self):
+        proc = self.tmp / "cgroup"
+        proc.write_text("12:memory:/test.scope\n", encoding="utf-8", newline="\n")
+        # A peak at the root itself: an empty v2 path must not read it (the cgroup file has no "0::" line).
+        (self.tmp / "memory.peak").write_text("999\n", encoding="utf-8", newline="\n")
+        p = self.run_script(*self.inputs(), "--visible", "--seconds", "30",
+                            LEONIDA_SELF_CGROUP_PATH=str(proc), LEONIDA_CGROUP_ROOT=str(self.tmp))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((self.out / "memory_peak").exists())
+        self.assertNotIn("memory peak", p.stdout)
 
     def test_without_a_device_it_warns(self):
         p = self.run_script(*self.inputs(), "--visible", "--seconds", "30")

@@ -220,6 +220,94 @@ class MenuRestartArgsTests(unittest.TestCase):
                     self.assertEqual(settings.get("LEONIDA_UPSCALE"), upscaler)
                     self.assertEqual(settings.get("LEONIDA_OWN_UPSCALER"), own)
 
+    def test_the_dlss_build_is_asked_for_once_its_sdk_is_here_whatever_the_switches(self):
+        """D3D12-F1-DLSS-REBUILD: the launcher asked for the build with DLSS only when the start's switches wanted
+        DLSS, before it read the menu's settings: a build noted as made without DLSS was never made again for a DLSS
+        choice the menu saved behind a replayed -Resolution, and that start fell back from DLSS with NVIDIA's SDK
+        installed. The SDK asks for the build now. A dry run builds nothing: it says what a start does first and
+        prints the settings of the start after it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / SCRIPT.name
+            script.write_bytes(SCRIPT.read_bytes())
+            exe = root / "placeholder.exe"
+            exe.touch()
+            lib = root / "nvidia-sdk" / "DLSS" / "lib" / "Windows_x86_64"
+            (lib / "rel").mkdir(parents=True)
+            (lib / "x64").mkdir()
+            dll, sdk = lib / "rel" / "nvngx_dlss.dll", lib / "x64" / "nvsdk_ngx_d.lib"
+            for build in ("diag", "release"):
+                (root / "target" / build).mkdir(parents=True)
+                (root / "target" / build / "leonida.exe").touch()
+            menu = root / "leonida-settings.txt"
+            # The launcher looks for cargo: a stand-in on a PATH that holds no other, so this PC's does not decide.
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "cargo.cmd").write_text("@exit /b 0\r\n", encoding="ascii")
+            found_as = {".ps1", *(e.lower() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e)}
+            no_cargo = os.pathsep.join(
+                d for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and not any((Path(d) / f"cargo{ext}").exists() for ext in found_as))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_")}
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe))
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
+            launch = "& $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoFrameGen -DryRun"
+            without, with_dlss = "diagnostics,mimalloc", "diagnostics,dlss,mimalloc"
+            here = {"sdk", "dll", "cargo", "menu"}
+            # (the build's note, what is here, switches) -> (a build is asked for, LEONIDA_UPSCALE, the own upscaler)
+            cases = (
+                # The reported start: the menu's DLSS behind a replayed -Resolution.
+                (without, here, "-Resolution 720 -MenuRestart", True, "dlss", None),
+                # A -Resolution typed for this start wins over the menu's choice, and the build is asked for all the same.
+                (without, here, "-Resolution 720", True, None, "1"),
+                # Series X drops a DLSS choice that -Dlss did not make; the SDK still asks for the build.
+                (without, here, "-SeriesX -MenuRestart", True, None, "1"),
+                # No menu file: Series S asks for DLSS by itself, and the dry run shows it after the build too.
+                (without, here - {"menu"}, "", True, "dlss", None),
+                (with_dlss, here, "-Resolution 720 -MenuRestart", False, "dlss", None),
+                (without, here - {"sdk"}, "-Resolution 720 -MenuRestart", False, "stretch", "1"),
+                (without, here, "-Resolution 720 -NoDlss -MenuRestart", False, "stretch", "1"),
+                # Only the diag build is made here.
+                (without, here, "-Resolution 720 -MenuRestart -Build release", False, "stretch", "1"),
+                # The build alone is not DLSS: without NVIDIA's own file the start still falls back.
+                (without, here - {"dll"}, "-Resolution 720 -MenuRestart", True, "stretch", "1"),
+                # Without cargo nothing can be built: the launcher says so and the build that is here runs.
+                (without, here - {"cargo"}, "-Resolution 720 -MenuRestart", False, "stretch", "1"),
+            )
+            for built, there, args, asked, upscaler, own in cases:
+                with self.subTest(built=built, missing=sorted(here - there), args=args):
+                    for build in ("diag", "release"):
+                        (root / "target" / build / "built-with.txt").write_text(built, encoding="ascii")
+                    for name, file in (("sdk", sdk), ("dll", dll)):
+                        if name in there:
+                            file.touch()
+                        elif file.exists():
+                            file.unlink()
+                    if "menu" in there:
+                        menu.write_text("LEONIDA_UPSCALE=dlss\n", encoding="utf-8")
+                    elif menu.exists():
+                        menu.unlink()
+                    env["PATH"] = (str(tools) + os.pathsep if "cargo" in there else "") + no_cargo
+                    res = subprocess.run([*command, f"{launch} {args}"], env=env, capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace", timeout=60)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual("builds the layer again with DLSS" in res.stdout, asked, res.stdout)
+                    self.assertEqual("there is no cargo" in res.stdout, "cargo" not in there, res.stdout)
+                    settings = dict(line.split("=", 1) for line in res.stdout.splitlines()
+                                    if line.startswith("LEONIDA_") and "=" in line)
+                    self.assertEqual(settings.get("LEONIDA_UPSCALE"), upscaler)
+                    self.assertEqual(settings.get("LEONIDA_OWN_UPSCALER"), own)
+            # The note of a build whose exe is gone, and no cargo: nothing here "runs", so the dry run says neither.
+            (root / "target" / "diag" / "leonida.exe").unlink()
+            env["PATH"] = no_cargo
+            res = subprocess.run([*command, f"{launch} -Resolution 720 -MenuRestart"], env=env, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("there is no cargo", res.stdout)
+            self.assertNotIn("builds the layer again with DLSS", res.stdout)
+
     def test_the_restart_replays_every_frame_generation_switch(self):
         """The menu's SAVE AND RESTART starts the launcher again with LEONIDA_MENU_ARGS: a switch left out of it is
         lost on that start (-NoFrameGen was, and the restart turned frame generation on)."""

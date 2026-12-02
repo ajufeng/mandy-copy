@@ -338,7 +338,9 @@ impl GraphicsState {
     pub(crate) fn screen_pass(&self) -> bool {
         self.inputs.is_empty()
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
-                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+                || !self.depth.DepthEnable.as_bool()
+                    && !self.depth.StencilEnable.as_bool()
+                    && !self.depth_bounds)
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
@@ -440,7 +442,11 @@ impl GraphicsState {
             })
             .collect();
         let bounds = if self.depth_bounds {
-            " depth-bounds"
+            if !self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN {
+                " depth-bounds-always"
+            } else {
+                " depth-bounds"
+            }
         } else {
             ""
         };
@@ -460,17 +466,20 @@ impl GraphicsState {
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
-        D3D12_DEPTH_STENCIL_DESC1 {
-            DepthEnable: d.DepthEnable,
-            DepthWriteMask: d.DepthWriteMask,
-            DepthFunc: d.DepthFunc,
-            StencilEnable: d.StencilEnable,
-            StencilReadMask: d.StencilReadMask,
-            StencilWriteMask: d.StencilWriteMask,
-            FrontFace: d.FrontFace,
-            BackFace: d.BackFace,
-            DepthBoundsTestEnable: self.depth_bounds.into(),
-        }
+        effective_depth_bounds_desc(
+            D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: d.DepthEnable,
+                DepthWriteMask: d.DepthWriteMask,
+                DepthFunc: d.DepthFunc,
+                StencilEnable: d.StencilEnable,
+                StencilReadMask: d.StencilReadMask,
+                StencilWriteMask: d.StencilWriteMask,
+                FrontFace: d.FrontFace,
+                BackFace: d.BackFace,
+                DepthBoundsTestEnable: self.depth_bounds.into(),
+            },
+            self.depth_format,
+        )
     }
 
     /// The vertex buffer slots the input layout reads.
@@ -913,7 +922,11 @@ impl HostPipeline {
                 &state,
             );
             let pso = match mesh_pipeline(
-                &host.device, &root, None, code(0), code(1), g, depth_bounds,
+                &host.device,
+                &root,
+                MeshStages { amplify: None, ms: code(0), ps: code(1) },
+                g,
+                depth_bounds,
                 library.name(&name).as_deref(),
             ) {
                 Ok(pso) => pso,
@@ -935,7 +948,14 @@ impl HostPipeline {
                     &[&code_bytes(&stage), &code_bytes(&code(0)), &code_bytes(&code(1))],
                     &state,
                 );
-                match mesh_pipeline(&host.device, &root, Some(stage), code(0), code(1), g, depth_bounds, library.name(&name).as_deref()) {
+                match mesh_pipeline(
+                    &host.device,
+                    &root,
+                    MeshStages { amplify: Some(stage), ms: code(0), ps: code(1) },
+                    g,
+                    depth_bounds,
+                    library.name(&name).as_deref(),
+                ) {
                     Ok(amplified) => {
                         crate::host::name(&amplified, || format!("{shaders:?} amplified"));
                         Some((amplified, at))
@@ -1137,6 +1157,30 @@ pub(super) fn stream_pipeline<S>(
     )
 }
 
+/// Normalizes host `DEPTH_STENCIL1` state for pipelines with `DepthBoundsTestEnable`.
+///
+/// When a depth buffer is bound (`dsv_format != DXGI_FORMAT_UNKNOWN`) and
+/// `DepthBoundsTestEnable` is enabled with `DepthEnable` off, WARP (and drivers
+/// that gate early-Z DSV fetches on `DepthEnable || StencilEnable`) bypass the
+/// depth-stencil stage completely and pass fragments outside `[min, max]`.
+/// Enabling `DepthEnable` with `COMPARISON_FUNC_ALWAYS` and
+/// `DEPTH_WRITE_MASK_ZERO` is a no-op on depth comparison and writes (including
+/// on read-only DSVs) while keeping the depth-bounds test active.
+fn effective_depth_bounds_desc(
+    mut depth: D3D12_DEPTH_STENCIL_DESC1,
+    dsv_format: DXGI_FORMAT,
+) -> D3D12_DEPTH_STENCIL_DESC1 {
+    if depth.DepthBoundsTestEnable.as_bool()
+        && !depth.DepthEnable.as_bool()
+        && dsv_format != DXGI_FORMAT_UNKNOWN
+    {
+        depth.DepthEnable = true.into();
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    }
+    depth
+}
+
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
@@ -1148,6 +1192,7 @@ fn graphics_depth_bounds_pipeline(
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    let depth = effective_depth_bounds_desc(depth, d.DSVFormat);
     #[repr(C)]
     struct Stream {
         root: Sub<*mut std::ffi::c_void>,
@@ -1211,16 +1256,21 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
-fn mesh_pipeline(
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
+struct MeshStages {
     amplify: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
+}
+
+fn mesh_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    stages: MeshStages,
     g: &GraphicsState,
     depth_bounds: bool,
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let MeshStages { amplify, ms, ps } = stages;
     use windows::core::Interface;
     /// `A`: the amplification stage's subobject, or nothing (`()`, no bytes in the stream).
     #[repr(C)]
@@ -1533,9 +1583,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made");
+        mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made again");
+        mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
@@ -1611,8 +1661,8 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        if !host.depth_bounds() {
-            eprintln!("no host depth bounds support; skipped");
+        if !host.depth_bounds() || !device_supports_depth_bounds_sm60(&host.device) {
+            eprintln!("no host SM 6.0 depth bounds support; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
@@ -1620,8 +1670,8 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
-        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_0");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_0");
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
@@ -1770,16 +1820,52 @@ mod tests {
             out.unwrap()
         };
 
+        let (rtv_heap, dsv_heap, rtv, dsv) = {
+            // SAFETY: dedicated per-test 1-slot CPU descriptor heaps isolate RTV/DSV handles
+            // from concurrent `Host::rtv` / `Host::dsv` ring wraparound during parallel test runs.
+            unsafe {
+                let rtv_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let dsv_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                let dsv = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                host.device.CreateRenderTargetView(&color, None, rtv);
+                host.device.CreateDepthStencilView(&depth, None, dsv);
+                (rtv_heap, dsv_heap, rtv, dsv)
+            }
+        };
+        let _keep_heaps = (&rtv_heap, &dsv_heap);
+
         let run_draw = |min: f32, max: f32| -> u8 {
             let mut state = crate::draw::State::default();
             let first_list = host.new_list().unwrap();
+            // Clear targets before the command-list cut so `State::replay` on the
+            // continuation list sets `OMSetDepthBounds` without an intervening clear.
+            // SAFETY: open command list and live CPU descriptor handles.
+            unsafe {
+                first_list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                first_list
+                    .list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+            }
             state.set_depth_bounds(&first_list, min, max);
             first_list.close();
             // Replay onto a second host list, exercising `State::replay`.
             let list = host.new_list().unwrap();
             state.replay(&list);
-            let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1796,8 +1882,6 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
-                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
@@ -1840,7 +1924,7 @@ mod tests {
                 )]);
             }
             list.close();
-            host.execute(&[&list]);
+            host.execute(&[&first_list, &list]);
             let mut ptr = std::ptr::null_mut();
             // SAFETY: `execute` waited for the GPU; readback holds 1024 bytes.
             unsafe {
@@ -1853,6 +1937,432 @@ mod tests {
 
         assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
         assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+    }
+
+    #[test]
+    fn depth_bounds_without_depth_test_enables_noop_always_depth_only_with_dsv() {
+        let mut g = GraphicsState {
+            depth_bounds: true,
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            ..GraphicsState::default()
+        };
+        g.depth.DepthEnable = false.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        assert!(!g.screen_pass());
+
+        let d1 = g.depth1();
+        assert!(d1.DepthEnable.as_bool());
+        assert_eq!(d1.DepthWriteMask, D3D12_DEPTH_WRITE_MASK_ZERO);
+        assert_eq!(d1.DepthFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+        assert!(d1.DepthBoundsTestEnable.as_bool());
+        assert!(g.describe().contains("depth-bounds"));
+
+        // Without a DSV format, DepthEnable stays false so D3D12 validation is happy.
+        g.depth_format = DXGI_FORMAT_UNKNOWN;
+        let d_unknown = g.depth1();
+        assert!(!d_unknown.DepthEnable.as_bool());
+        assert!(d_unknown.DepthBoundsTestEnable.as_bool());
+
+        // When DepthEnable is already true, the caller's comparison and write mask stay intact.
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        let d_explicit = g.depth1();
+        assert!(d_explicit.DepthEnable.as_bool());
+        assert_eq!(d_explicit.DepthWriteMask, D3D12_DEPTH_WRITE_MASK_ALL);
+        assert_eq!(d_explicit.DepthFunc, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+    }
+
+    fn device_supports_depth_bounds_sm60(device: &ID3D12Device) -> bool {
+        let mut opts2 = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_0,
+        };
+        // SAFETY: queries `D3D12_FEATURE_D3D12_OPTIONS2` and `D3D12_FEATURE_SHADER_MODEL`.
+        let ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut opts2).cast(),
+                    size_of_val(&opts2) as u32,
+                )
+                .is_ok()
+                && device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut model).cast(),
+                        size_of_val(&model) as u32,
+                    )
+                    .is_ok()
+        };
+        ok && opts2.DepthBoundsTestSupported.as_bool()
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_0.0
+    }
+
+    #[test]
+    fn depth_bounds_without_depth_test_filters_on_warp_and_in_parallel() {
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_0");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_0");
+
+        let run_parallel_depth_bounds_check = |device: &ID3D12Device, label: &'static str| {
+            let Ok((root, _)) = root_signature(device, &[], &[], false) else {
+                eprintln!("{label}: root signature unavailable; skipped");
+                return;
+            };
+            let mut g = GraphicsState::default();
+            #[repr(C, align(8))]
+            struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
+            let sub = Sub21(
+                21,
+                D3D12_DEPTH_STENCIL_DESC1 {
+                    DepthEnable: false.into(),
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                    DepthBoundsTestEnable: true.into(),
+                    ..Default::default()
+                },
+            );
+            // SAFETY: `sub` is a complete subobject 21.
+            unsafe { g.read(21, (&raw const sub).cast()) };
+            g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            g.depth_format = DXGI_FORMAT_D32_FLOAT;
+
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer, never released by the descriptor.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: code(&vs),
+                PS: code(&ps),
+                BlendState: g.blend,
+                SampleMask: g.sample_mask,
+                RasterizerState: g.rasterizer,
+                DepthStencilState: g.depth,
+                IBStripCutValue: g.strip_cut,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let pso = graphics_depth_bounds_pipeline(device, &root, &desc, g.depth1(), None)
+                .expect("depth-bounds PSO made");
+
+            // SAFETY: creates a direct command queue for isolated parallel submissions.
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+            }
+            .unwrap();
+
+            std::thread::scope(|s| {
+                for worker in 0..4usize {
+                    let (device, queue, root, pso) = (&device, &queue, &root, &pso);
+                    s.spawn(move || {
+                        // SAFETY: per-thread D3D12 resources, heaps, allocator, command list, fence, and event.
+                        unsafe {
+                            let rtv_heap: ID3D12DescriptorHeap = device
+                                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                    NumDescriptors: 1,
+                                    ..Default::default()
+                                })
+                                .unwrap();
+                            let dsv_heap: ID3D12DescriptorHeap = device
+                                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                                    NumDescriptors: 2,
+                                    ..Default::default()
+                                })
+                                .unwrap();
+                            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                            let dsv_rw = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+                            let dsv_ro = D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: dsv_rw.ptr
+                                    + device.GetDescriptorHandleIncrementSize(
+                                        D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                                    ) as usize,
+                            };
+
+                            let default_heap = D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            };
+                            let color_desc = D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: 4,
+                                Height: 4,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                ..Default::default()
+                            };
+                            let mut color: Option<ID3D12Resource> = None;
+                            device
+                                .CreateCommittedResource(
+                                    &default_heap,
+                                    D3D12_HEAP_FLAG_NONE,
+                                    &color_desc,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    Some(&D3D12_CLEAR_VALUE {
+                                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                        Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] },
+                                    }),
+                                    &mut color,
+                                )
+                                .unwrap();
+                            let color = color.unwrap();
+
+                            let depth_desc = D3D12_RESOURCE_DESC {
+                                Format: DXGI_FORMAT_D32_FLOAT,
+                                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                ..color_desc
+                            };
+                            let mut depth: Option<ID3D12Resource> = None;
+                            device
+                                .CreateCommittedResource(
+                                    &default_heap,
+                                    D3D12_HEAP_FLAG_NONE,
+                                    &depth_desc,
+                                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                    Some(&D3D12_CLEAR_VALUE {
+                                        Format: DXGI_FORMAT_D32_FLOAT,
+                                        Anonymous: D3D12_CLEAR_VALUE_0 {
+                                            DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                                                Depth: 0.5,
+                                                Stencil: 0,
+                                            },
+                                        },
+                                    }),
+                                    &mut depth,
+                                )
+                                .unwrap();
+                            let depth = depth.unwrap();
+
+                            device.CreateRenderTargetView(&color, None, rtv);
+                            device.CreateDepthStencilView(&depth, None, dsv_rw);
+                            let ro_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                                Format: DXGI_FORMAT_D32_FLOAT,
+                                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                                Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+                                ..Default::default()
+                            };
+                            device.CreateDepthStencilView(&depth, Some(&ro_desc), dsv_ro);
+
+                            let mut readback: Option<ID3D12Resource> = None;
+                            device
+                                .CreateCommittedResource(
+                                    &D3D12_HEAP_PROPERTIES {
+                                        Type: D3D12_HEAP_TYPE_READBACK,
+                                        ..Default::default()
+                                    },
+                                    D3D12_HEAP_FLAG_NONE,
+                                    &D3D12_RESOURCE_DESC {
+                                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                        Width: 1024,
+                                        Height: 1,
+                                        DepthOrArraySize: 1,
+                                        MipLevels: 1,
+                                        SampleDesc: DXGI_SAMPLE_DESC {
+                                            Count: 1,
+                                            Quality: 0,
+                                        },
+                                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                        ..Default::default()
+                                    },
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    None,
+                                    &mut readback,
+                                )
+                                .unwrap();
+                            let readback = readback.unwrap();
+
+                            let alloc: ID3D12CommandAllocator = device
+                                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                                .unwrap();
+                            let list: ID3D12GraphicsCommandList = device
+                                .CreateCommandList(
+                                    0,
+                                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                    &alloc,
+                                    None,
+                                )
+                                .unwrap();
+                            list.Close().unwrap();
+                            let list1: ID3D12GraphicsCommandList1 = list.cast().unwrap();
+                            let fence: ID3D12Fence =
+                                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                            let event = CreateEventW(None, false, false, None).unwrap();
+                            let mut fence_val = 0u64;
+
+                            let cases = [
+                                (0.6f32, 1.0f32, false, 0u8),
+                                (0.0f32, 0.4f32, true, 0u8),
+                                (0.4f32, 0.6f32, false, 255u8),
+                                (0.5f32, 0.5f32, true, 255u8),
+                            ];
+
+                            for iter in 0..8usize {
+                                let (lo, hi, read_only, expected) =
+                                    cases[(worker + iter) % cases.len()];
+                                alloc.Reset().unwrap();
+                                list.Reset(&alloc, None).unwrap();
+                                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                                list.ClearDepthStencilView(
+                                    dsv_rw,
+                                    D3D12_CLEAR_FLAG_DEPTH,
+                                    0.5,
+                                    0,
+                                    None,
+                                );
+                                if read_only {
+                                    list.ResourceBarrier(&[crate::host::transition(
+                                        &depth,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                        D3D12_RESOURCE_STATE_DEPTH_READ,
+                                    )]);
+                                }
+                                let active_dsv = if read_only { dsv_ro } else { dsv_rw };
+                                list1.OMSetDepthBounds(lo, hi);
+                                list.OMSetRenderTargets(1, Some(&rtv), false, Some(&active_dsv));
+                                list.RSSetViewports(&[D3D12_VIEWPORT {
+                                    TopLeftX: 0.0,
+                                    TopLeftY: 0.0,
+                                    Width: 4.0,
+                                    Height: 4.0,
+                                    MinDepth: 0.0,
+                                    MaxDepth: 1.0,
+                                }]);
+                                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                                    left: 0,
+                                    top: 0,
+                                    right: 4,
+                                    bottom: 4,
+                                }]);
+                                list.SetGraphicsRootSignature(root);
+                                list.SetPipelineState(pso);
+                                list.IASetPrimitiveTopology(
+                                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                                );
+                                list.DrawInstanced(3, 1, 0, 0);
+                                if read_only {
+                                    list.ResourceBarrier(&[crate::host::transition(
+                                        &depth,
+                                        D3D12_RESOURCE_STATE_DEPTH_READ,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                    )]);
+                                }
+                                list.ResourceBarrier(&[crate::host::transition(
+                                    &color,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                )]);
+                                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&readback),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                            Offset: 0,
+                                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                Width: 4,
+                                                Height: 4,
+                                                Depth: 1,
+                                                RowPitch: 256,
+                                            },
+                                        },
+                                    },
+                                };
+                                let src = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&color),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                        SubresourceIndex: 0,
+                                    },
+                                };
+                                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                                list.ResourceBarrier(&[crate::host::transition(
+                                    &color,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                )]);
+                                list.Close().unwrap();
+
+                                queue
+                                    .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                                fence_val += 1;
+                                queue.Signal(&fence, fence_val).unwrap();
+                                fence.SetEventOnCompletion(fence_val, event).unwrap();
+                                WaitForSingleObject(event, INFINITE);
+
+                                let mut ptr = std::ptr::null_mut();
+                                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                                let pixel = *ptr.cast::<u8>();
+                                readback.Unmap(0, None);
+                                assert_eq!(
+                                    pixel, expected,
+                                    "{label} worker {worker} iter {iter} bounds [{lo}, {hi}] read_only={read_only}"
+                                );
+                            }
+                            let _ = windows::Win32::Foundation::CloseHandle(event);
+                        }
+                    });
+                }
+            });
+        };
+
+        let mut tested_luid = None;
+        if let Ok(warp_adapter) = crate::host::warp_adapter() {
+            let mut warp_dev: Option<ID3D12Device> = None;
+            // SAFETY: creates a standalone WARP device for software depth-bounds verification.
+            if unsafe {
+                D3D12CreateDevice(
+                    &warp_adapter,
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                    &mut warp_dev,
+                )
+            }
+            .is_ok()
+                && let Some(warp_dev) = warp_dev
+                && device_supports_depth_bounds_sm60(&warp_dev)
+            {
+                // SAFETY: `GetAdapterLuid` is a plain query on a live device.
+                let luid = unsafe { warp_dev.GetAdapterLuid() };
+                tested_luid = Some((luid.HighPart, luid.LowPart));
+                run_parallel_depth_bounds_check(&warp_dev, "warp");
+            } else {
+                eprintln!("WARP adapter lacks SM 6.0 depth-bounds support; skipped WARP pass");
+            }
+        } else {
+            eprintln!("no WARP adapter; skipped WARP pass");
+        }
+        if let Some(host) = host()
+            && device_supports_depth_bounds_sm60(&host.device)
+        {
+            // SAFETY: `GetAdapterLuid` is a plain query on a live device.
+            let luid = unsafe { host.device.GetAdapterLuid() };
+            if tested_luid != Some((luid.HighPart, luid.LowPart)) {
+                run_parallel_depth_bounds_check(&host.device, "host");
+            }
+        }
     }
 
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
