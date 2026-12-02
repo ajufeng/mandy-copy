@@ -29,6 +29,12 @@ import threading
 import time
 
 EXPECTED_EXE = "game_scarlett_master.exe"
+# Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
+# precompile because NVIDIA's shader cache was at its default size, which throws part of it away.
+NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Control Panel > Manage 3D settings > "
+                     "Global Settings > Shader Cache Size > Unlimited > Apply (a global setting, not per program). "
+                     "With the default size the driver throws part of the precompiled pipelines away and the game "
+                     "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -982,9 +988,12 @@ def run_gui() -> int:
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
-            # -NoPrecompile takes precedence in switch_args.
-            self.vars["precompile_all"].trace_add(
-                "write", lambda *_: self.vars["precompile_all"].get() and self.vars["precompile"].set(True))
+            def precompile_all_ticked(*_):
+                if self.vars["precompile_all"].get():
+                    self.vars["precompile"].set(True)
+                    messagebox.showinfo("Precompile every pipeline", NVIDIA_CACHE_NOTE)
+
+            self.vars["precompile_all"].trace_add("write", precompile_all_ticked)
             self.vars["precompile"].trace_add(
                 "write", lambda *_: self.vars["precompile"].get() or self.vars["precompile_all"].set(False))
 
@@ -1009,6 +1018,9 @@ def run_gui() -> int:
             ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
                       "without it nothing is precompiled.", style="Muted.TLabel",
                       wraplength=720).grid(row=picture_row + 3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            tk.Label(options, text=NVIDIA_CACHE_NOTE, bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"), anchor="w",
+                     justify="left", wraplength=720).grid(row=picture_row + 4, column=0, columnspan=2,
+                                                           sticky="w", pady=(6, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder, Series X profile and ultrawide settings.",

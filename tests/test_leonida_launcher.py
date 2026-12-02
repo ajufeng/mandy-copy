@@ -346,5 +346,12 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(launcher.normalise({"check_updates": False})["check_updates"])
 
 
+class NvidiaCacheNoteTests(unittest.TestCase):
+    def test_the_note_names_the_setting_and_where_it_is(self):
+        note = launcher.NVIDIA_CACHE_NOTE
+        for words in ("Shader Cache Size", "Unlimited", "Global Settings", "not per program"):
+            self.assertIn(words, note)
+
+
 if __name__ == "__main__":
     unittest.main()
