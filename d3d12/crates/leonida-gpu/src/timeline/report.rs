@@ -1427,36 +1427,105 @@ mod tests {
         };
         {
             let mut open = gate.0.lock().unwrap();
-            while !*open {
-                open = gate.1.wait(open).unwrap();
+            loop {
+                if *open {
+                    break;
+                }
+                let (guard, timeout) = gate
+                    .1
+                    .wait_timeout(open, std::time::Duration::from_secs(2))
+                    .unwrap();
+                open = guard;
+                assert!(!timeout.timed_out(), "the worker did not finish within two seconds");
             }
         }
         let last = super::super::record::ticks();
         let me = record::thread();
         let other = worker.join().unwrap();
-        // A contended lock.
-        let held = lock.lock().unwrap();
-        let second = {
-            let lock = lock.clone();
-            std::thread::spawn(move || {
-                drop(lock.lock().unwrap());
-                record::thread()
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(held);
-        let second = second.join().unwrap();
+        // A contended lock, measured against the recorder rather than against the clock.
+        //
+        // This thread takes the lock and spawns the waiter, which asks for the lock and blocks
+        // inside it. The recorder's own standing() counter for that lock says when the waiter
+        // has reached that wait - the wrapper takes the counter before it waits - and only then
+        // does this thread start its hold of 30 ms. The wait is therefore the holder's hold and
+        // not the time the waiter took to arrive.
+        //
+        // The counter is a hash of the address into 4096 slots and the recorder is process-wide,
+        // so another waiter or a timer can share the slot: the hold can then begin before the
+        // waiter is really there and the wait is short. Each sample therefore has a lock of its
+        // own, and a collision of that kind can spoil one sample and not all of them: the test
+        // takes three samples and fails only when none of them waited.
+        // The recorder's key for a lock is the address of the wait primitive inside the mutex,
+        // which is the mutex's own address in this toolchain's standard library. The selection
+        // below filters on that key, so if the layout ever moves the wait, this test fails and
+        // says the recorder's counter saw the waiter's key in none of the samples.
+        let locks: Vec<Arc<Mutex<()>>> = (0..3).map(|_| Arc::new(Mutex::new(()))).collect();
+        let mut samples: Vec<(u64, u64, u32, bool, u64)> = Vec::new();
+        for lock in &locks {
+            let object = &**lock as *const Mutex<()> as u64;
+            let held = lock.lock().unwrap();
+            let at = record::ticks();
+            let waiter = {
+                let lock = lock.clone();
+                std::thread::spawn(move || {
+                    drop(lock.lock().unwrap());
+                    record::thread()
+                })
+            };
+            // The waiter is inside the wait: the recorder's own counter says so. Two seconds,
+            // so a waiter that never arrives is reported as not reached instead of hanging the
+            // spin; the join below still waits for the waiter to finish, which it does once the
+            // lock is released.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !record::stood_at(object) {
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let reached = record::stood_at(object);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+            let waiter = waiter.join().unwrap();
+            let locked = record::ticks();
+            samples.push((at, locked, waiter, reached, object));
+        }
         let data = record::end();
         assert_eq!(data.lost, 0);
         let trace = Trace::new(data.events, &[]);
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");
-        let contended = trace.waits[&second]
-            .iter()
-            .filter(|w| ms(w.t1 - w.t0) >= 10.0)
-            .find_map(|w| trace.waker(second, w));
-        assert_eq!(contended.map(|c| c.0), Some(me));
+        // The wait that is measured is the one inside a sample's own ticks, and it has to be
+        // 10 ms or more: that is the floor of a wait worth measuring, not a filter (a wait of
+        // a few microseconds is the lock being free, and is not recorded at all).
+        let mut lengths = Vec::new();
+        let mut measured = false;
+        for (at, locked, waiter, _, object) in &samples {
+            let waits = trace.waits.get(waiter).map_or(&[][..], |w| w.as_slice());
+            let wait = waits
+                .iter()
+                .filter(|w| w.object == *object && w.t0 >= *at && w.t1 <= *locked)
+                .max_by(|a, b| ms(a.t1 - a.t0).total_cmp(&ms(b.t1 - b.t0)));
+            let length = wait.map(|w| ms(w.t1 - w.t0));
+            lengths.push(length.map_or("-".to_string(), |v| format!("{v:.2}")));
+            let (Some(wait), Some(length)) = (wait, length) else {
+                continue;
+            };
+            if length < 10.0 {
+                continue;
+            }
+            assert_eq!(trace.waker(*waiter, wait).map(|c| c.0), Some(me), "the holder is the waker");
+            measured = true;
+            break;
+        }
+        assert!(
+            measured,
+            "no sample of the {} waited on the lock for 10 ms or more: {lengths:?} ms; the recorder's \
+             counter saw the waiter's key in {} of them",
+            samples.len(),
+            samples.iter().filter(|sample| sample.3).count()
+        );
         let mut names = Names::new();
         let sites: Vec<String> = data.stacks.iter().map(|s| names.site(s)).collect();
         assert!(sites.iter().any(|s| s.contains("real_waits_are_recorded")), "{sites:?}");
