@@ -823,7 +823,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this, in pages, are asked about
 /// together: walking the pages between them costs less than another kernel
 /// call (a call that resets written pages costs 30-70 microseconds whatever
-/// the range). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
+/// the range; our own Wine stack measured 12 us a call over about 6 MiB a
+/// call, ca97 tail 2026-12-02, `ASKS[11]` 2.6-3.0 ms for 243 askings). `LEONIDA_ASK_GAP_KB=<KiB>`, 8192 by default.
 ///
 /// But the reset makes every written page between them clean again, the
 /// title's own pages among them, and the title's next write to each takes a
@@ -1362,8 +1363,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 let us = guarding.elapsed().as_micros() as u64;
                 add(C::GuardUs, us);
                 if written.is_some() {
-                    add(C::Watches, 1);
-                    add(C::WatchUs, us);
+                    // ca98: the walk is not a kernel asking; booked as
+                    // `GuardUs` alone (with its own count), never again as
+                    // `Watches`/`WatchUs`.
+                    add(C::GuardWalks, 1);
                     slow(us);
                 }
             }

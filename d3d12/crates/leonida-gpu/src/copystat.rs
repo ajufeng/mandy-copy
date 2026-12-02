@@ -61,7 +61,8 @@ pub(crate) enum C {
     BackCompared,
     /// Reading around unmapped pages after a failed bulk read.
     SparseUs,
-    /// Guarding view memory (part of the write-watch askings' time).
+    /// Guarding view memory when the kernel was not asked (the fallback
+    /// walk; `Watches` counts only the kernel's askings, 2026-12-01).
     GuardUs,
     /// Bytes copied whole because their memory is neither write-watched
     /// nor a view (`Shadow::update_free`).
@@ -134,6 +135,12 @@ pub(crate) enum C {
     /// (`crate::host::HostList::reset`).
     ResetLetGoNs,
     ResetCommandsNs,
+    /// Times a write-watch asking answered from the guard record instead of
+    /// the kernel (`guard` at `watch.rs`); their time is already `GuardUs`.
+    /// Before 2026-12-01 these were booked as `Watches`/`WatchUs` too, which made
+    /// the copies line read 62 ms of watches when the kernel call summed to
+    /// 3 ms/frame (a 2026-12-01 tail, `ASKS[11]`).
+    GuardWalks,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1247,7 +1254,7 @@ pub(crate) fn log(frames: f64) {
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
-         guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
+         {:.0} guard walks {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out; heap-id guard: {} dynamic-slot releases refused",
         c[C::RecordCalls as usize],
@@ -1262,6 +1269,7 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::SnapshotUs as usize]),
         mb(c[C::BackCompared as usize]),
         ms(c[C::SparseUs as usize]),
+        c[C::GuardWalks as usize],
         ms(c[C::GuardUs as usize]),
         mb(c[C::WholeBytes as usize]),
         c[C::PaceWaits as usize],
