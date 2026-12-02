@@ -93,31 +93,61 @@ def sha256(path: str, *, expected_size: int | None = None) -> str:
 
 
 def _inside(parent: str, child: str) -> bool:
-    """True when `child` is `parent` or a file inside it, including another case spelling of that folder."""
+    """True when the existing child resolves within the existing parent."""
     try:
-        folder = path_key(parent)
-        target = path_key(child)
+        target = os.path.realpath(child)
+        folder = os.stat(parent)
+        while True:
+            if os.path.samestat(folder, os.stat(target)):
+                return True
+            ancestor = os.path.dirname(target)
+            if ancestor == target:
+                return False
+            target = ancestor
     except OSError:
         return False
-    if target == folder:
-        return True
-    prefix = folder if folder.endswith(os.sep) else folder + os.sep
-    return target.startswith(prefix)
+
+
+def _manifest_entry(root, files, target):
+    """Find the existing manifest's directory entry, including spellings the OS treats as aliases."""
+    directory, name = os.path.split(target)
+    try:
+        if not os.path.samefile(root, directory):
+            return None
+        if name in files:
+            return name
+        inode = os.stat(target).st_ino
+        with os.scandir(root) as entries:
+            candidates = [entry.name for entry in entries if entry.inode() == inode]
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates and hasattr(os, "O_PATH"):
+            # On Linux the descriptor identifies the opened directory entry even when it has hard links.
+            fd = os.open(target, os.O_PATH)
+            try:
+                name = os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))
+            finally:
+                os.close(fd)
+            if name in candidates:
+                return name
+    except OSError:
+        pass
+    return None
 
 
 def walk(game_dir: str, *, exclude=None):
     def scan_failed(error: OSError) -> None:
         raise error
 
-    # path_key folds case on a volume that ignores it. normcase(realpath()) keeps the typed case on macOS, so
-    # Game/manifest.json and game/manifest.json used to stay in the scan.
-    excluded = path_key(exclude) if exclude is not None else None
+    target = os.path.realpath(exclude) if exclude is not None else None
+    excluded = path_key(target) if target is not None else None
 
     # os.walk otherwise treats missing or unreadable directories as empty.
     for root, _, files in os.walk(game_dir, onerror=scan_failed):
+        entry = _manifest_entry(root, files, target) if target is not None else None
         for name in sorted(files):
             p = os.path.join(root, name)
-            if excluded is not None and path_key(p) == excluded:
+            if name == entry or (excluded is not None and path_key(p) == excluded):
                 continue
             rel = os.path.relpath(p, game_dir)
             if os.sep != "/":

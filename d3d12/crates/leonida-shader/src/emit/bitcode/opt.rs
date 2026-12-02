@@ -3222,9 +3222,10 @@ mod tests {
         }
         assert_eq!(m.bounded(small, 12), Some(0.0));
 
-        // 5-level 4-way diamond DAG with distinct ops per edge (>4^5 = 1,024 paths;
-        // 10 levels would be >10^6 without a visit budget): capped cleanly to None.
-        for _ in 0..10 {
+        // 5-level 4-way diamond DAG with distinct ops per edge: 2,729 visits
+        // without the budget, more than the 64 it allows, so the budget (not
+        // the depth limit, which 10 levels would hit first) caps it to None.
+        for _ in 0..5 {
             let mut incoming = Vec::with_capacity(4);
             let j = m.new_block();
             for _ in 0..4 {
