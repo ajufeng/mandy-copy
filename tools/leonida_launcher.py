@@ -49,6 +49,7 @@ DEFAULTS: dict = {
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
     "ray_tracing": False,    # -RayTracing
+    "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
     "precompile_all": False, # -PrecompileAll
@@ -227,7 +228,9 @@ def switch_args(settings: dict, picture: dict | None = None) -> list[str]:
         args += ["-Dlss", settings["dlss_mode"]]
     if settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
-    if settings["ray_tracing"]:
+    if settings.get("hardware_rt"):
+        args.append("-HardwareRT")
+    elif settings["ray_tracing"]:
         args.append("-RayTracing")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
@@ -792,18 +795,24 @@ def run_gui() -> int:
             options.columnconfigure(1, weight=1)
             checks = (("dlss", "DLSS (off = -NoDlss: the picture is stretched)"),
                       ("ray_tracing", "Ray tracing (-RayTracing, slower)"),
+                      ("hardware_rt", "Hardware ray tracing (-HardwareRT, a trial)"),
                       ("smooth_motion", "Smooth Motion (-SmoothMotion, RTX 40 and 50)"),
                       ("precompile", "Prepare shaders before starting (off = -NoPrecompile)"),
                       ("series_x", "Series X profile (-SeriesX, much slower)"),
                       ("quality", "Quality (-Quality, slower)"),
                       ("capture", "Capture: F9 saves a frame (-Capture)"),
                       ("log", "Log to a file (-Log)"),
-                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, very long the first time)"))
+                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, with Prepare shaders; very long the first time)"))
             for index, (key, text) in enumerate(checks):
                 var = tk.BooleanVar(value=self.settings[key])
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
+            # -NoPrecompile takes precedence in switch_args.
+            self.vars["precompile_all"].trace_add(
+                "write", lambda *_: self.vars["precompile_all"].get() and self.vars["precompile"].set(True))
+            self.vars["precompile"].trace_add(
+                "write", lambda *_: self.vars["precompile"].get() or self.vars["precompile_all"].set(False))
 
             def picture_choice(row, key, label):
                 values = self.PICTURE_CHOICES[key]
@@ -823,6 +832,9 @@ def run_gui() -> int:
             for key in ("aspect_ratio", "resolution", "series_x", "dlss"):
                 self.vars[key].trace_add("write", self.update_picture_choices)
             self.update_picture_choices()
+            ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
+                      "without it nothing is precompiled.", style="Muted.TLabel",
+                      wraplength=720).grid(row=picture_row + 3, column=0, columnspan=2, sticky="w", pady=(10, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder, Series X profile and ultrawide settings.",

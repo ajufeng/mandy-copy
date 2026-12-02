@@ -35,6 +35,7 @@
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
+# -HardwareRT   a trial: the title's rays on the card's ray-tracing cores (DXR 1.1), in place of -RayTracing
 # -Capture       F9 in the game saves that frame and the pictures it drew
 # -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
 #                made before the title starts (minutes the first time, seconds after)
@@ -74,6 +75,7 @@ param(
     [switch]$NoSmoothMotion,
     [switch]$NoDlss,
     [switch]$RayTracing,
+    [switch]$HardwareRT,
     [switch]$Capture,
     [switch]$NoPrecompile,
     [switch]$PrecompileAll,
@@ -117,7 +119,7 @@ if ($Ultrawide) { $launch.Ultrawide = $Ultrawide }
 if ($HudPosition) { $launch.HudPosition = $HudPosition }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'PrecompileAll', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileAll', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
 if ($Resolution) { $launch.Resolution = $Resolution }

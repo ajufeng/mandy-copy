@@ -25,6 +25,7 @@ Standard library only (`tools/leonida_launcher.py`).
   (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
   `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), precompiling every pipeline
   (`-PrecompileAll`), `-SeriesX`, `-Quality`, `-Resolution` (default leaves it unset), `-Capture`, and `-Log`.
+  Checking **Precompile every pipeline** also turns on **Prepare shaders before starting**.
   Check **Series X profile** to show **Aspect ratio (-AspectRatio)**. **Ultrawide HUD correction (-HudPosition)**
   appears when the resulting aspect is ultrawide. Linux uses the game folder, Series X profile, aspect ratio,
   and HUD settings. See [Ultrawide](ultrawide.md).
