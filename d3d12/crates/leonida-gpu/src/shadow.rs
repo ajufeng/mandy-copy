@@ -1001,11 +1001,40 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
-fn window_mapped_most() -> u64 {
+///
+/// With `LEONIDA_WINDOWS_BAR_CARD_MIN_MB`, a card with less of its own memory
+/// (MiB) than that gets none, whatever the cap ([`mapped_cap`]): the launcher
+/// sets it with its own cap, 11,776 on PCs of 20 GB or more, where the textures
+/// of a smaller card lack the room the windows take (`docs/findings.md`), else
+/// 6,144. It is judged here, on the card the runtime took, which the launcher
+/// cannot tell. A card whose memory is not known keeps the cap, as before.
+fn window_mapped_most(host: &crate::host::Host) -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("LEONIDA_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let most = mb("LEONIDA_WINDOWS_BAR_MB").unwrap_or(0) << 20;
+        let line = mb("LEONIDA_WINDOWS_BAR_CARD_MIN_MB").map(|v| v << 20);
+        let card = if most > 0 && line.is_some() { host.card_memory() } else { None };
+        let cap = mapped_cap(most, line, card);
+        if cap != most {
+            tracing::info!(
+                card_mb = card.unwrap_or(0) >> 20,
+                line_mb = line.unwrap_or(0) >> 20,
+                "title memory windows stay in the PC's memory: the card has less of its own than \
+                 LEONIDA_WINDOWS_BAR_CARD_MIN_MB, and its memory is the textures'"
+            );
+        }
+        cap
     })
+}
+
+/// The cap of windows in card memory the CPU maps: `most`, unless the card's
+/// own memory `card` is known and under `line`.
+fn mapped_cap(most: u64, line: Option<u64>, card: Option<u64>) -> u64 {
+    match (line, card) {
+        (Some(line), Some(card)) if card < line => 0,
+        _ => most,
+    }
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -1050,8 +1079,8 @@ fn mapped_windows(most: u64, supported: impl FnOnce() -> bool) -> MappedWindows 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let most = window_mapped_most();
     let host = host()?;
+    let most = window_mapped_most(&host);
     match mapped_windows(most, || host.mapped_card_memory()) {
         MappedWindows::Off => return None,
         MappedWindows::Unsupported => {
@@ -8465,7 +8494,31 @@ mod refresh_dirty_tests {
 
 #[cfg(test)]
 mod mapped_windows_tests {
-    use super::{MappedWindows, mapped_windows};
+    use super::{MappedWindows, mapped_cap, mapped_windows};
+
+    /// `LEONIDA_WINDOWS_BAR_CARD_MIN_MB` judges the card the runtime took (both in bytes here, the line from MiB):
+    /// under the line no windows go to it (the cap is none, and no buffer is asked for), at or over it the cap
+    /// stands, and without the line or a known card nothing changes.
+    #[test]
+    fn a_card_under_the_line_gets_no_windows() {
+        let (cap, line, mib) = (3072u64 << 20, 11_776u64 << 20, 1u64 << 20);
+        // As DXGI reports them: an RTX 3080 10 GB, an 8 GB card, a 12 GB card (12,288 MiB), a 16 GB one.
+        assert_eq!(mapped_cap(cap, Some(line), Some(10_240 * mib)), 0, "a 10 GB card");
+        assert_eq!(mapped_cap(cap, Some(line), Some(8_192 * mib)), 0, "an 8 GB card");
+        assert_eq!(mapped_cap(cap, Some(line), Some(12_288 * mib)), cap, "a 12 GB card");
+        assert_eq!(mapped_cap(cap, Some(line), Some(16_384 * mib)), cap, "a 16 GB card");
+        assert_eq!(mapped_cap(cap, Some(line), Some(line)), cap, "exactly the line");
+        assert_eq!(mapped_cap(cap, Some(line), Some(line - 1)), 0, "a byte under it");
+        assert_eq!(mapped_cap(cap, Some(line), Some(0)), 0, "no memory of its own (a shared-memory adapter)");
+        assert_eq!(mapped_cap(cap, Some(6_144 * mib), Some(4_096 * mib)), 0, "under 6 GB on a smaller PC");
+        assert_eq!(mapped_cap(cap, Some(6_144 * mib), Some(8_192 * mib)), cap, "8 GB on a smaller PC");
+        assert_eq!(mapped_cap(cap, None, Some(8_192 * mib)), cap, "no line: the cap as typed");
+        assert_eq!(mapped_cap(cap, Some(line), None), cap, "card unknown: as before");
+        assert_eq!(mapped_cap(0, Some(line), Some(16_384 * mib)), 0, "no cap stays none");
+        // Under the line the windows are off: the card is not asked for memory the CPU maps.
+        let under = mapped_cap(cap, Some(line), Some(10_240 * mib));
+        assert_eq!(mapped_windows(under, || unreachable!("asked under the line")), MappedWindows::Off);
+    }
 
     #[test]
     fn a_cap_does_nothing_on_a_card_without_memory_the_cpu_maps() {

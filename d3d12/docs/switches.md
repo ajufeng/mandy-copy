@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+683 names; 643 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -621,6 +621,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_WIDE_SPIN` | see the code |  |  |  | `leonida-gpu/shadow.rs` +1 | Waits awake until `there` says so, `LEONIDA_WIDE_SPIN` microseconds at most (0, the default: not at all): asleep, a thread is woken in 50 us and more, 95 times a frame. |
 | `LEONIDA_WIDE_TEXTURES` | see the code |  |  |  | `leonida-gpu/host.rs` | Whether a submission's textures are brought up to date on several threads (`LEONIDA_WIDE_TEXTURES=0`: one after the other, where the lists name them, as before). |
 | `LEONIDA_WIDE_THREADS` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_WIDE_THREADS=&lt;n&gt;`: that many helper threads, whatever the PC has. |
+| `LEONIDA_WINDOWS_BAR_CARD_MIN_MB` | see the code |  | yes | yes | `leonida-gpu/shadow.rs` +1 | With `LEONIDA_WINDOWS_BAR_CARD_MIN_MB`, a card with less of its own memory (MiB) than that gets none, whatever the cap ([`mapped_cap`]): the launcher sets it with its own cap, 11,776 on PCs of 20 GB or more, where the te... |
 | `LEONIDA_WINDOWS_BAR_LINE` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_WINDOWS_BAR_LINE`, 80 unless set (to 50 to 97). |
 | `LEONIDA_WINDOWS_BAR_MB` | see the code |  | yes | yes | `leonida-gpu/shadow.rs` +1 | The most bytes of windows outside buffers that lie in the card's memory and are filled by the CPU through the bus (`LEONIDA_WINDOWS_BAR_MB`; 0, the default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side... |
 | `LEONIDA_WINDOWS_OWN` | see the code |  |  |  | `leonida-gpu/shadow.rs` | Whether windows outside buffers have two sides too, so that submissions in the air read the bytes they were prepared with (`LEONIDA_WINDOWS_OWN=1`; off by default: it takes the windows' bytes again, 3.3 GB in capture rep... |

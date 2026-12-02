@@ -1848,6 +1848,9 @@ the CPU maps, 2,054 MB, at that point. Textures then find the card at its line.
 So on this card the windows cost the textures half their room. The frame rate stays within the spread of the A runs
 (B at its low end, its p5 a little under), and the PC's memory takes 1.1 GB more. Without #3031 that would be about
 29 GB of a 32 GB PC, where the 2026-11-27 run that brought the windows to PCs of under 48 GB saw the page file read:
-this rests on #3031. The launcher keeps the windows in the PC's memory on cards of under 12 GB when the PC has 20 GB
-or more; under 20 GB the PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card.
+this rests on #3031. On PCs of 20 GB or more the launcher sets `LEONIDA_WINDOWS_BAR_CARD_MIN_MB=11776` with its cap,
+and the runtime keeps the windows in the PC's memory when the card it took has less of its own memory than that (the
+launcher cannot tell which card that is: `-Adapter` may name several, `#N` is the runtime's order); under 20 GB the
+PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card. With `-HardwareRT` (main
+`5b1fff821`) the 10 GB card stayed over its budget for 190 of 300 s with the windows, for none without them.
 Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).

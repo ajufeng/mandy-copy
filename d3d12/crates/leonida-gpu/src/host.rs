@@ -14466,6 +14466,12 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The card's own memory in bytes (`DedicatedVideoMemory` of the adapter kept with this device).
+    pub(crate) fn card_memory(&self) -> Option<u64> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.DedicatedVideoMemory as u64)
+    }
+
     /// PCI vendor ID of the adapter running the host device.
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
         // SAFETY: a plain query on the adapter kept with this device.

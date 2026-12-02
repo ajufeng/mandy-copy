@@ -562,10 +562,11 @@ What to expect:
   The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
   let eligible title memory windows use CPU-mapped VRAM while the card had room.
   The launcher sets it by itself on PCs with under 48 GB of RAM (Windows lets
-  the card share half the RAM), unless the card has under 6 GB, or under 12 GB
-  on a PC with 20 GB or more (there the card's memory is what the textures
-  lack: on an RTX 3080 10 GB with 32 GB, twice the textures stayed alive
-  without the windows, [docs/findings.md](docs/findings.md)), and leaves it
+  the card share half the RAM), unless the card the runtime takes has under
+  6 GB of its own, or under 11.5 GB on a PC with 20 GB or more (there the
+  card's memory is what the textures lack: on an RTX 3080 10 GB with 32 GB,
+  twice the textures stayed alive without the windows,
+  [docs/findings.md](docs/findings.md)), and leaves it
   off otherwise. It only takes effect where the card has GPU upload heaps
   (resizable BAR, and a Windows and driver that offer it): without them the
   runtime logs once that the cap does nothing. Pass a cap in

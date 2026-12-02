@@ -142,10 +142,11 @@ $options = @{
                 self.assertNotRegex(args, r"(?:^| )-MotionBlur(?: |$)")
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
-    def test_nvidia_windows_in_card_memory_by_ram_and_card(self) -> None:
-        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, or
-        under 12 GB on a PC of 20 GB or more (its memory is the textures'), by the PC's RAM and the card's memory
-        (both faked here, in MiB as Windows and drivers report them); a cap typed on the command line wins."""
+    def test_nvidia_windows_cap_and_card_line_by_ram(self) -> None:
+        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, by
+        the PC's RAM and the card's memory (both faked here, in MiB as Windows and drivers report them); on a PC of 20
+        GB or more with the line under which the runtime keeps them off its card (12 GB: the card's memory is the
+        textures'), which only the runtime can judge; a cap typed on the command line wins, with no line."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             scripts = root / "scripts"
@@ -164,76 +165,56 @@ function Get-CimInstance {
 }
 function Get-ChildItem {
     if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') {
-        # One card, or with TEST_OTHER_VRAM_MB a second, larger one beside it.
-        $cards = @([pscustomobject]@{ PSPath = 'fake-card' })
-        if ($env:TEST_OTHER_VRAM_MB) { $cards += [pscustomobject]@{ PSPath = 'fake-other' } }
-        return $cards
+        return @([pscustomobject]@{ PSPath = 'fake-card' })
     }
     Microsoft.PowerShell.Management\Get-ChildItem @args
 }
 function Get-ItemProperty {
     param($Path, $Name)
-    if ($Path -eq 'fake-card') {
-        return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB; DriverDesc = 'NVIDIA GeForce RTX 5060' }
-    }
-    if ($Path -eq 'fake-other') {
-        return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_OTHER_VRAM_MB * 1MB; DriverDesc = 'NVIDIA GeForce RTX 4080' }
-    }
+    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
     Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
 }
 $typed = @{}
 if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
-if ($env:TEST_ADAPTER) { $typed.Adapter = $env:TEST_ADAPTER }
 & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
 """
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
-            # (RAM MiB, VRAM MiB, typed cap, the cap set): as reported, a little under what was sold. With a second
-            # card of 16 GB: (RAM, VRAM, typed cap, -Adapter, the cap set) below.
+            # (RAM MiB, VRAM MiB, typed cap, the cap set, the runtime's card line): as reported, a little under what
+            # was sold. The largest card's memory feeds only the launcher's small-card rule (every card under 6 GB);
+            # the line is set here and judged by the runtime on the card it takes.
             cases = [
-                (16_062, 10_240, "", "3072"),   # a 16 GB PC: its memory runs out first
-                (32_606, 10_240, "", None),     # a 32 GB PC, a 10 GB card: the card's memory is the textures'
-                (32_606, 8_188, "", None),
-                (24_400, 10_240, "", None),     # 24 GB as reported
-                (32_606, 12_284, "", "3072"),   # a 12 GB card as reported
-                (32_606, 16_376, "", "3072"),
-                (32_606, 4_096, "", None),      # under 6 GB: never
-                (65_200, 16_376, "", None),     # 48 GB and more: never
-                (32_606, 10_240, "3072", "3072"),  # typed: it wins
+                (16_062, 10_240, "", "3072", "6144"),   # a 16 GB PC: its memory runs out first, the 6 GB line only
+                (19_000, 10_240, "", "3072", "6144"),   # under 19 GiB
+                (19_600, 10_240, "", "3072", "11776"),  # a PC sold as 20 GB
+                (32_606, 10_240, "", "3072", "11776"),  # a 32 GB PC: the runtime keeps the windows off a 10 GB card
+                (24_400, 8_188, "", "3072", "11776"),   # 24 GB as reported
+                (32_606, 16_376, "", "3072", "11776"),  # a 16 GB card: the runtime lets them on
+                (32_606, 6_144, "", "3072", "11776"),   # 6 GB exactly: not the small-card rule
+                (32_606, 4_096, "", None, None),        # every card under 6 GB: never
+                (49_151, 16_376, "", "3072", "11776"),  # just under 48 GiB
+                (49_152, 16_376, "", None, None),       # 48 GiB: never
+                (65_200, 16_376, "", None, None),       # 64 GB: never
+                (0, 10_240, "", None, None),            # RAM unknown: as on main, no cap
+                (32_606, 10_240, "3072", "3072", None),  # typed: it wins, no line
             ]
-            two_cards = [
-                (32_606, 8_188, "", "5060", None),     # the 8 GB card picked beside a 16 GB one: its own memory
-                (32_606, 8_188, "", "rtx 4080", "3072"),  # the 16 GB one picked
-                (32_606, 8_188, "", "nvidia", None),   # part of both names: the smaller card, which the rule protects
-                (32_606, 8_188, "", "", "3072"),       # none picked: the largest, as the runtime's own pick
-                (32_606, 8_188, "", "9999", "3072"),   # a name that is none of them: the largest
-                (32_606, 8_188, "", "[x", "3072"),     # not a pattern: matches none, no error
-                (32_606, 8_188, "", "#1", "3072"),     # the runtime's index: not mapped here, the largest
-            ]
-            runs = [(ram, vram, typed, "", cap, "") for ram, vram, typed, cap in cases]
-            runs += [(ram, vram, typed, adapter, cap, "16376") for ram, vram, typed, adapter, cap in two_cards]
-            for ram, vram, typed, adapter, cap, other in runs:
-                with self.subTest(ram=ram, vram=vram, typed=typed, adapter=adapter, other=other):
+            for ram, vram, typed, cap, line in cases:
+                with self.subTest(ram=ram, vram=vram, typed=typed):
                     result = subprocess.run(
                         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
-                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed,
-                             "TEST_ADAPTER": adapter, "TEST_OTHER_VRAM_MB": other},
+                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
                         check=True,
                         capture_output=True,
                         encoding="utf-8",
                         errors="replace",
                         timeout=30,
                     )
-                    lines = [line for line in result.stdout.splitlines() if line.startswith("LEONIDA_WINDOWS_BAR_MB=")]
-                    self.assertEqual(lines, [f"LEONIDA_WINDOWS_BAR_MB={cap}"] if cap else [], result.stdout)
-                    # One line about the windows where the rule chose, none where it did not apply.
-                    said = sum(
-                        result.stdout.count(text)
-                        for text in ("title memory windows in the card's memory", "title memory windows stay in the PC's")
-                    )
-                    # (Every card picked in the two-card runs has 8 GB or more.)
-                    small = not other and vram < 6_144
-                    self.assertEqual(said, 0 if typed or ram >= 48_000 or small else 1, result.stdout)
+                    for name, value in (("LEONIDA_WINDOWS_BAR_MB", cap), ("LEONIDA_WINDOWS_BAR_CARD_MIN_MB", line)):
+                        lines = [entry for entry in result.stdout.splitlines() if entry.startswith(f"{name}=")]
+                        self.assertEqual(lines, [f"{name}={value}"] if value else [], result.stdout)
+                    # One line about the windows where the launcher set the cap, none where it did not.
+                    said = result.stdout.count("title memory windows in the card's memory")
+                    self.assertEqual(said, 1 if cap and not typed else 0, result.stdout)
 
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")

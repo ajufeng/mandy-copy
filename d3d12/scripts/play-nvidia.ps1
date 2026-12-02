@@ -57,8 +57,9 @@
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
-#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, or under 12 GB on a PC with
-#                  20 GB or more, else 0; -WindowsBarMB 0 turns it off).
+#                  3072 on PCs with under 48 GB of RAM, unless every card has under 6 GB, else 0; the runtime keeps
+#                  them off the card it takes when that has under 6 GB of its own, or under 11.5 GB on a PC of 20 GB
+#                  or more; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
 # -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
 #                  instead of the built-in key caps
@@ -382,26 +383,16 @@ $settings = @{
     LEONIDA_SECTION_MB = '16'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
-# AdapterRAM stops at 4 GB): with -Adapter, the card whose name it is part of (as the runtime matches it, any case);
-# if it is part of several, the smallest of them: the runtime takes the first in Windows' order, which the driver keys
-# do not tell, and the smallest is the one the rules below must not miss (merzleckeier on #3035). Else, or if it names
-# none, the largest adapter's; 0 when unknown. (The largest alone left a PC with an 8 GB card picked beside a 16 GB
-# one with the 16 GB card's limits, ecox982745 on #3035.)
+# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown. Not the card -Adapter names: the driver keys do
+# not say which card the runtime takes, so the rules on the card's memory below are the runtime's
+# (LEONIDA_WINDOWS_BAR_CARD_MIN_MB); this one sizes what every card gets.
 $vram = 0
 try {
-    $named = [uint64]0
-    $want = if ($Adapter -and -not $Adapter.Trim().StartsWith('#')) { $Adapter.Trim() } else { '' }
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
         ForEach-Object {
-            $key = Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize', 'DriverDesc' -ErrorAction SilentlyContinue
-            $q = $key.'HardwareInformation.qwMemorySize'
+            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
             if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
-            # (Plain text, as the runtime's: no wildcards. `#N`, the runtime's N-th card, has no place here:
-            # the driver keys are not in its order, so it gets the largest.)
-            if ($q -and $want -and "$($key.DriverDesc)".IndexOf($want, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-                ($named -eq 0 -or [uint64]$q -lt $named)) { $named = [uint64]$q }
         }
-    if ($named -gt 0) { $vram = $named }
 } catch { }
 # Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
 # buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out
@@ -564,19 +555,21 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # passes turned down for room; without, 2.6-2.8 GB alive, 13,000 made again, 40-89 turned down; frames 23.8-23.9
     # against 23.5-25.2 a second, and the layer's private bytes 1.1 GB more (26.8-26.9 GB at most, with shared command
     # allocators, #3031). With -HardwareRT (main 5b1fff821) the card stayed over its budget for 190 of 300 s with the
-    # windows and for none without them. Measured on a 10 GB card only; the rule covers every card from 6 to 12 GB
-    # (under 6 GB: the small-card rule above), whose textures are shorter still of room on 6-8 GB cards. Under 20 GB
-    # the PC's memory runs out first, and the windows stay. (Cards and PCs report a little under what they are sold
-    # as, hence 11.5 GB and 20 GB.)
+    # windows and for none without them. Measured on a 10 GB card only; the rule covers every card from 6 to 11.5 GB,
+    # whose textures are shorter still of room on 6-8 GB cards. Under 20 GB the PC's memory runs out first, and the
+    # windows stay on cards of 6 GB or more (the small-card rule above). The card is judged by the runtime, on the card
+    # it takes (LEONIDA_WINDOWS_BAR_CARD_MIN_MB, MiB of its own memory): -Adapter may name several, `#N` is its own
+    # order, and Windows' default card is not always the largest; guessed here, the rules missed cards (ecox982745,
+    # merzleckeier on #3035). (Cards and PCs report a little under what they are sold as: a 12 GB card has some 12,280
+    # MiB, a PC sold as 20 GB some 19.6 GiB, hence 11,776 MiB and 19 GiB.)
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
-    $textureShort = $vram -gt 0 -and $vram -lt 11.5GB -and $ram -ge 20GB
-    if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard -and -not $textureShort) {
+    if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
+        $settings.LEONIDA_WINDOWS_BAR_CARD_MIN_MB = if ($ram -ge 19GB) { '11776' } else { '6144' }
         # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
         # without them the runtime says so once and the cap does nothing.
-        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
-    } elseif ($textureShort -and -not $smallCard -and $ram -lt 48GB) {
-        Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory and $([math]::Round($ram / 1GB)) GB of RAM: title memory windows stay in the PC's memory, the card's is for textures (-WindowsBarMB 3072 puts them on the card)"
+        $card = if ($ram -ge 19GB) { ' and 11.5 GB or more of its own memory' } else { ' and 6 GB or more of its own memory' }
+        Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR$card (-WindowsBarMB 0 turns this off)"
     }
 }
 
