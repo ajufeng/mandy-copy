@@ -561,8 +561,11 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # what the textures lack. With them, 1.3-1.4 GB of textures alive, 28,000-30,000 made again and 600-1,000 texture
     # passes turned down for room; without, 2.6-2.8 GB alive, 13,000 made again, 40-89 turned down; frames 23.8-23.9
     # against 23.5-25.2 a second, and the layer's private bytes 1.1 GB more (26.8-26.9 GB at most, with shared command
-    # allocators, #3031). Under 20 GB the PC's memory runs out first, and the windows stay. (Cards and PCs report a
-    # little under what they are sold as, hence 11.5 GB and 20 GB.)
+    # allocators, #3031). With -HardwareRT (main 5b1fff821) the card stayed over its budget for 190 of 300 s with the
+    # windows and for none without them. Measured on a 10 GB card only; the rule covers every card from 6 to 12 GB
+    # (under 6 GB: the small-card rule above), whose textures are shorter still of room on 6-8 GB cards. Under 20 GB
+    # the PC's memory runs out first, and the windows stay. (Cards and PCs report a little under what they are sold
+    # as, hence 11.5 GB and 20 GB.)
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
     $textureShort = $vram -gt 0 -and $vram -lt 11.5GB -and $ram -ge 20GB
     if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard -and -not $textureShort) {
