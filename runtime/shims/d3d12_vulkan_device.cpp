@@ -6904,8 +6904,7 @@ struct DeviceState {
         std::uint64_t refreshes = 0, fed = 0, dirty = 0, uploads = 0, batches = 0, binds = 0, arm_failures = 0;
         std::uint64_t resolved = 0, resolve_refused = 0, identity_mapped = 0, identity_released = 0, clipped = 0;
         std::uint64_t written_back = 0, buffers = 0;
-        std::uint64_t units_local = 0, units_host = 0;  // home units by memory, all so far
-        bool last_local = true;
+        leonida::MirrorUnitAccounting unit_accounting;
         std::uint64_t presents = 0;  // present serial at the last log line
         std::uint64_t faults_seen = 0, hot_seen = 0, cold_seen = 0;  // the tracking's counters at the last log line
         std::uint64_t uploaded_seen = 0, conflicts_seen = 0;           // the mirror's, likewise
@@ -7069,26 +7068,26 @@ struct DeviceState {
             }
             if (!local) requirements.memoryTypeBits = host_types;
             leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::mirror);
+            VkMemoryPropertyFlags chosen = 0;
             out = allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                           local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            if (out) {
-                ++(local ? page_mirror.units_local : page_mirror.units_host);
-                if (local != page_mirror.last_local) {
-                    page_mirror.last_local = local;
-                    std::fprintf(stderr, "[rt] d3d12: page mirror: homes go to %s from now on (%llu units in device-local "
-                                         "memory, %llu in host memory so far)\n",
-                                 local ? "device-local memory again: the budget has room"
-                                       : "host memory (the GPU reads them over the bus): device-local memory is near "
-                                         "its budget",
-                                 static_cast<unsigned long long>(page_mirror.units_local),
-                                 static_cast<unsigned long long>(page_mirror.units_host));
-                }
-            }
+                           local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &chosen);
+            if (!out) return false;
             void* mapped = nullptr;
-            if (!out || context->vk.vkMapMemory(info.device, out, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
-                if (out) context->vk.vkFreeMemory(info.device, out, nullptr);
+            const VkResult map_result = context->vk.vkMapMemory(info.device, out, 0, VK_WHOLE_SIZE, 0, &mapped);
+            const bool placement_changed = page_mirror.unit_accounting.record(chosen, map_result);
+            if (map_result != VK_SUCCESS) {
+                context->vk.vkFreeMemory(info.device, out, nullptr);
                 out = VK_NULL_HANDLE;
                 return false;
+            }
+            if (placement_changed) {
+                const auto& accounting = page_mirror.unit_accounting;
+                std::fprintf(stderr, "[rt] d3d12: page mirror: new homes in %s (policy prefers %s; %llu units in "
+                                     "device-local memory, %llu in host memory so far)\n",
+                             accounting.last_local ? "device-local memory" : "host memory (the GPU reads them over the bus)",
+                             local ? "device-local memory" : "host memory",
+                             static_cast<unsigned long long>(accounting.units_local),
+                             static_cast<unsigned long long>(accounting.units_host));
             }
             host = static_cast<std::uint8_t*>(mapped);
             return true;
@@ -8428,7 +8427,7 @@ struct DeviceState {
                          static_cast<unsigned long long>(m.identity_released), static_cast<unsigned long long>(m.clipped),
                          static_cast<unsigned long long>(m.buffers), static_cast<unsigned long long>(m.written_back >> 10),
                          static_cast<unsigned long long>(c.written_back_bytes >> 10),
-                         static_cast<unsigned long long>(m.units_local), static_cast<unsigned long long>(m.units_host),
+                         static_cast<unsigned long long>(m.unit_accounting.units_local), static_cast<unsigned long long>(m.unit_accounting.units_host),
                          policy.hot, policy.cold, static_cast<unsigned long long>(policy.faults - m.faults_seen),
                          static_cast<unsigned long long>(policy.hot_copies - m.hot_seen),
                          static_cast<unsigned long long>(policy.cold_copies - m.cold_seen),
@@ -23296,8 +23295,8 @@ public:
                     share.mirror_homes = c.homes;
                     share.mirror_pages = c.pages;
                     share.mirror_chunks = c.chunks;
-                    share.mirror_units_local = d.page_mirror.units_local;
-                    share.mirror_units_host = d.page_mirror.units_host;
+                    share.mirror_units_local = d.page_mirror.unit_accounting.units_local;
+                    share.mirror_units_host = d.page_mirror.unit_accounting.units_host;
                 }
                 std::lock_guard lock(d.descriptor_mutex);  // the bindless set's lock (ExecuteCommandLists' flush)
                 if (const auto* bindless = d.bindless.get()) share.bindless_table_bytes = bindless->table_buffer_bytes();

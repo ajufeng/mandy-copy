@@ -983,6 +983,25 @@ static int indirect_tests(bool bounded_only) {
 
 static int memory_tests() {
     using namespace leonida;
+    // A local preference may fall back to host memory. Count actual, successfully mapped units,
+    // and do not report a placement transition on a failed map.
+    {
+        MirrorUnitAccounting accounting;
+        constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr VkMemoryPropertyFlags local = host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        CHECK(!accounting.record(local, VK_SUCCESS));
+        CHECK(accounting.units_local == 1 && accounting.units_host == 0 && accounting.last_local);
+        CHECK(!accounting.record(host, VK_ERROR_MEMORY_MAP_FAILED));
+        CHECK(accounting.units_local == 1 && accounting.units_host == 0 && accounting.last_local);
+        CHECK(accounting.record(host, VK_SUCCESS));
+        CHECK(accounting.units_local == 1 && accounting.units_host == 1 && !accounting.last_local);
+        CHECK(!accounting.record(host, VK_SUCCESS));
+        CHECK(!accounting.record(local, VK_ERROR_MEMORY_MAP_FAILED));
+        CHECK(accounting.units_local == 1 && accounting.units_host == 2 && !accounting.last_local);
+        CHECK(accounting.record(local, VK_SUCCESS));
+        CHECK(accounting.units_local == 2 && accounting.units_host == 2 && accounting.last_local);
+    }
     // Resizable BAR detection (D3D-96) on the heap layouts real cards report.
     {
         constexpr VkDeviceSize mib = VkDeviceSize(1) << 20;

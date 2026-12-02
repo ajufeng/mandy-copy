@@ -76,6 +76,22 @@ inline std::vector<std::uint32_t> memory_type_order(const VkPhysicalDeviceMemory
     return order;
 }
 
+// Count successfully mapped mirror units by their actual allocation flags. A failed map leaves both
+// totals and the last successful placement unchanged. Units are retained until mirror destruction.
+struct MirrorUnitAccounting {
+    std::uint64_t units_local = 0, units_host = 0;
+    bool last_local = true;
+
+    bool record(VkMemoryPropertyFlags chosen, VkResult map_result) {
+        if (map_result != VK_SUCCESS) return false;
+        const bool local = (chosen & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        ++(local ? units_local : units_host);
+        const bool changed = local != last_local;
+        last_local = local;
+        return changed;
+    }
+};
+
 // The size of the blocks that textures share (image_memory.h): 64 MiB, or a sixteenth of a small heap, such as the BAR
 // window of a GPU without Resizable BAR. A texture larger than an eighth of a block has its own allocation.
 inline VkDeviceSize image_block_bytes(VkDeviceSize heap) {
