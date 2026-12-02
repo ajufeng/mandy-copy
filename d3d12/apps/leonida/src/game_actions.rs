@@ -668,6 +668,8 @@ impl Game {
                     unsafe { std::mem::transmute(spawn) };
                 // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
                 unsafe { call(key) };
+                // SAFETY: on the title's thread, from the deferred call.
+                unsafe { effects::spawned(self, frame) };
                 Ok(format!("vehicle {key:#018x} asked of the title's spawn (+{:#x})", spawn - self.base))
             }
             Request::God(on) => {
@@ -879,6 +881,8 @@ impl Game {
         }
         // SAFETY: forwarded from this function's contract.
         unsafe { effects::keep_up(self, frame) };
+        // SAFETY: forwarded from this function's contract.
+        unsafe { effects::tracker_after_spawn(self, frame) };
         if CLOCK_SYNC.load(Ordering::Relaxed) && self.sites.has(CLOCK_SITES) {
             let (hour, minute, second) = local_time();
             if self.clock().is_some_and(|(h, m, _)| (h, m) != (hour, minute)) {

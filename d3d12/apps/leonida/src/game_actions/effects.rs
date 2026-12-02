@@ -135,7 +135,12 @@ static TOGGLES: [Toggle; 11] = [
     },
 ];
 
-static ACTIONS: [Action; 6] = [
+static ACTIONS: [Action; 7] = [
+    Action {
+        id: "vehicle.tracker",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, TRACKER_QUERY, TRACKER_SET_A, TRACKER_SET_B],
+        run: tracker,
+    },
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
     Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
     Action { id: "player.cash", natives: &[], run: cash },
@@ -388,6 +393,95 @@ unsafe fn never_wanted(game: &Game, on: bool) -> Result<(), String> {
         unsafe { game.on_player(super::CLEAR_PLAYER_WANTED_LEVEL, &[]) }?;
     }
     Ok(())
+}
+
+/// Natives the title's scripts call with a vehicle and a tracker kind (`integrated_tracker`, `tracker`,
+/// `advanced_tracker`, `military_tracker`, joaat): unnamed in nativedb. `_0x5F92584040AFFA8B` returns an int (has
+/// it?), the two others are void (add / remove, which is which not known yet).
+const TRACKER_QUERY: u64 = 0x5F92_5840_40AF_FA8B;
+const TRACKER_SET_A: u64 = 0xBAF4_5734_DD93_7C4E;
+const TRACKER_SET_B: u64 = 0xF8D9_720A_B963_3C40;
+
+/// Remove tracker: the current vehicle's "tracker" slot (the query gave `advanced_tracker` for a spawned car), then each
+/// unnamed setter given the slot's kind and 0 (empty), then the kind and the tracker it holds, asking again after
+/// each and stopping at the first that changes the answer. Each step is logged.
+unsafe fn tracker(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }?;
+    let slot = u64::from(joaat("tracker"));
+    // SAFETY: as above; the vehicle's two slots, then an int.
+    let ask = || unsafe { game.native(TRACKER_QUERY, &[car[0], car[1], slot]) }.map(|r| r[0] as u32);
+    let before = ask()?;
+    let mut line = format!("tracker slot holds {before:#010x}");
+    if before == 0 {
+        return Ok(line + " (none)");
+    }
+    let held = u64::from(before);
+    let tries: [(u64, &[u64]); 6] = [
+        (TRACKER_SET_B, &[slot, 0]),
+        (TRACKER_SET_A, &[slot, 0]),
+        (TRACKER_SET_B, &[held]),
+        (TRACKER_SET_A, &[held]),
+        (TRACKER_SET_B, &[0]),
+        (TRACKER_SET_A, &[0]),
+    ];
+    for (setter, rest) in tries {
+        let args: Vec<u64> = [car[0], car[1]].into_iter().chain(rest.iter().copied()).collect();
+        // SAFETY: as above; each setter with the vehicle's two slots and ints after them.
+        unsafe { game.native(setter, &args) }?;
+        let after = ask()?;
+        line += &format!("; {setter:#018x}{rest:x?} -> {after:#010x}");
+        if after != before {
+            break;
+        }
+    }
+    Ok(line)
+}
+
+/// After a spawn: the update until which the next vehicle the player gets into has its tracker taken out (0: none),
+/// and the vehicle the player was in at the spawn (never that one).
+static TRACKER_AFTER_SPAWN: std::sync::Mutex<Option<(u64, Option<[u64; 2]>)>> = std::sync::Mutex::new(None);
+/// How many updates a spawned vehicle is waited for (some minutes at the title's rates here), and how often.
+const TRACKER_WAIT: u64 = 3_600;
+const TRACKER_EVERY: u64 = 15;
+
+/// A vehicle was spawned at `frame`: the next one the player gets into has its tracker taken out.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn spawned(game: &Game, frame: u64) {
+    // SAFETY: forwarded from this function's contract.
+    let was_in = unsafe { game.vehicle_ref() }.ok();
+    *TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame + TRACKER_WAIT, was_in));
+}
+
+/// Takes the tracker out of the spawned vehicle once the player is in it (see [`spawned`]).
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn tracker_after_spawn(game: &Game, frame: u64) {
+    let mut pending = TRACKER_AFTER_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((until, was_in)) = *pending else { return };
+    if frame > until {
+        *pending = None;
+        log(&format!("update {frame}: tracker after spawn: no new vehicle entered"));
+        return;
+    }
+    if !frame.is_multiple_of(TRACKER_EVERY) {
+        return;
+    }
+    // SAFETY: forwarded from this function's contract.
+    let Ok(car) = (unsafe { game.vehicle_ref() }) else { return };
+    if Some(car) == was_in {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    // SAFETY: as above.
+    match unsafe { tracker(game) } {
+        Ok(line) => log(&format!("update {frame}: tracker after spawn: {line}")),
+        Err(why) => log(&format!("update {frame}: tracker after spawn failed: {why}")),
+    }
 }
 
 unsafe fn repair(game: &Game) -> Result<String, String> {

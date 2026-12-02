@@ -164,6 +164,7 @@ pub fn pages() -> Vec<Page> {
             ),
             action("vehicle.repair", "Repair", "Fix the current vehicle."),
             action("vehicle.clean", "Clean", "Wash the current vehicle: dirt and marks (not worn paint)."),
+            action("vehicle.tracker", "Remove tracker", "Take the GPS tracker off the current vehicle (done by itself for a spawned one once you get in). Writes what it finds to the log."),
             action("vehicle.parts", "Vehicle parts", "Lists the items the current vehicle carries (its garage parts), as codes. Only reads."),
             action("vehicle.fix_tyres", "Fix tyres", "Mend the current vehicle's burst tyres."),
             toggle("vehicle.tyres", "Bulletproof tyres", "The current vehicle's tyres cannot burst."),
