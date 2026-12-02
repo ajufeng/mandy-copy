@@ -80,7 +80,7 @@
     Launch with the offline first-run UI profile instead of the generic runtime profile.
 
 .PARAMETER Python
-    Python 3.12+ used for tools/boot_trace.py. Default: python, else py -3.
+    Python 3.12+ used for tools/boot_trace.py. Default: python, else py -3, the first that starts and is 3.12+.
 
 .PARAMETER SummaryLines
     How many lines of the boot_trace.py report to print. Default 40; 0 prints none.
@@ -90,6 +90,9 @@
 
 .PARAMETER DryRun
     Print the environment and the command line, check the paths, launch nothing.
+
+.PARAMETER CrashDump
+    Run under the native Windows crash monitor. A crash dump and stack go into a fresh private folder under -OutDir.
 
 .PARAMETER DigestOnly
     Launch nothing; write the summary and digest again from an earlier run's files (-Name, -OutDir).
@@ -120,6 +123,7 @@ param(
     [string]$Stacks = "",
     [hashtable]$SetEnv = @{},
     [switch]$NoCapture,
+    [switch]$CrashDump,
     [switch]$NoInput,
     [string[]]$ExtraArgs = @(),
     [switch]$FirstRunUi,
@@ -141,6 +145,12 @@ $ExeName = "game_scarlett_master.exe"
 function Get-FirstValue {
     param([object[]]$Candidates)
     foreach ($c in $Candidates) { if ($c -and ([string]$c).Trim()) { return ([string]$c).Trim() } }
+    return ""
+}
+
+function Get-BootPath {
+    param([string]$Path)
+    if ($Path) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
     return ""
 }
 
@@ -179,11 +189,30 @@ function Test-InsideFolder {
     return $p.StartsWith($f, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-Python {
+    # Get-Command also finds the Microsoft Store's python.exe alias in WindowsApps, which only says how to install
+    # Python and exits 9009, and the repository needs 3.12+ (README.md): take a candidate that starts and is 3.12+,
+    # within 15 s, so that one that hangs cannot hold the script after the game has stopped.
+    param([string[]]$Command)
+    $ErrorActionPreference = "Continue"
+    $exe = Get-Command $Command[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $exe) { return $false }
+    $arguments = @($Command | Select-Object -Skip 1) + @("-I", "-c", '"import sys; sys.exit(sys.version_info < (3, 12))"')
+    try { $p = Start-Process -FilePath $exe.Source -ArgumentList $arguments -WindowStyle Hidden -PassThru } catch { return $false }
+    $null = $p.Handle  # Windows PowerShell 5.1 reports no ExitCode unless the handle was opened while it ran
+    if (-not $p.WaitForExit(15000)) {
+        & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+        return $false
+    }
+    return ($p.ExitCode -eq 0)
+}
+
 function Resolve-Python {
     param([string]$Requested)
     if ($Requested) { return @($Requested) }
-    if (Get-Command python -ErrorAction SilentlyContinue) { return @("python") }
-    if (Get-Command py -ErrorAction SilentlyContinue) { return @("py", "-3") }
+    foreach ($candidate in @(@("python"), @("py", "-3"))) {
+        if (Test-Python $candidate) { return $candidate }
+    }
     return @()
 }
 
@@ -193,14 +222,14 @@ if (-not $Name) { $Name = "boot-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
 if ($NoInput) { $InputScript = "" }
 if ($Name -notmatch '^[A-Za-z0-9._-]+$') { throw "-Name may hold letters, digits, '.', '_' and '-' only: $Name" }
 
-$Runtime = Get-FirstValue @($Runtime, $env:GTA6RT, (Join-Path $RepoRoot "runtime\build\RelWithDebInfo\gta6rt.exe"))
+$Runtime = Get-BootPath (Get-FirstValue @($Runtime, $env:GTA6RT, (Join-Path $RepoRoot "runtime\build\RelWithDebInfo\gta6rt.exe")))
 $RuntimeDir = Split-Path -Parent $Runtime
-$GameDir = Get-FirstValue @($GameDir, $env:LEONIDA_GAME_DIR, (Read-SideFile (Join-Path $RuntimeDir "game_path.txt")))
-$Exe = Get-FirstValue @($Exe, $env:LEONIDA_EXE, $(if ($GameDir) { Join-Path $GameDir $ExeName } else { "" }))
-$Shaders = Get-FirstValue @($Shaders, $env:LEONIDA_SHADERS)
-$OutDir = Get-FirstValue @($OutDir, $env:LEONIDA_RUNS, (Join-Path $HOME "leonida-runs"))
-$OutDir = [System.IO.Path]::GetFullPath($OutDir)
-$Overlay = Get-FirstValue @($Overlay, (Join-Path $OutDir "overlay"))
+$GameDir = Get-BootPath (Get-FirstValue @($GameDir, $env:LEONIDA_GAME_DIR, (Read-SideFile (Join-Path $RuntimeDir "game_path.txt"))))
+$Exe = Get-BootPath (Get-FirstValue @($Exe, $env:LEONIDA_EXE, $(if ($GameDir) { Join-Path $GameDir $ExeName } else { "" })))
+$Shaders = Get-BootPath (Get-FirstValue @($Shaders, $env:LEONIDA_SHADERS))
+$OutDir = Get-BootPath (Get-FirstValue @($OutDir, $env:LEONIDA_RUNS, (Join-Path $HOME "leonida-runs")))
+$Overlay = Get-BootPath (Get-FirstValue @($Overlay, (Join-Path $OutDir "overlay")))
+$RunDirectory = Join-Path $OutDir ("work_" + $Name)
 $Capture = Join-Path $OutDir ("cap_" + $Name)
 $LogFile = Join-Path $OutDir ($Name + ".log")
 $StdoutFile = Join-Path $OutDir ($Name + ".stdout.log")
@@ -213,6 +242,12 @@ if (Test-InsideFolder $OutDir $RepoRoot) { $problems.Add("-OutDir $OutDir is ins
 if (-not (Test-Path -LiteralPath $Runtime -PathType Leaf)) { $problems.Add("no gta6rt.exe at $Runtime (build it, or pass -Runtime / set GTA6RT)") }
 elseif (-not (Test-Path -LiteralPath (Join-Path $RuntimeDir "gta6rt_tls_host.dll") -PathType Leaf)) {
     $problems.Add("gta6rt_tls_host.dll is missing beside $Runtime (build the gta6rt target; without it the title exits at once)")
+}
+if ($CrashDump) {
+    $monitor = Join-Path $RuntimeDir "gta6rt_crash_monitor.exe"
+    if (-not (Test-Path -LiteralPath $monitor -PathType Leaf)) {
+        $problems.Add("-CrashDump needs the gta6rt_crash_monitor build target beside the runtime")
+    }
 }
 if (-not $GameDir) { $problems.Add("no game folder: pass -GameDir or set LEONIDA_GAME_DIR") }
 elseif (-not (Test-Path -LiteralPath (Join-Path $GameDir "MicrosoftGame.Config") -PathType Leaf)) {
@@ -231,7 +266,8 @@ if ($Shaders) {
 
 # ------------------------------------------------------------------------------------------ environment
 
-# Defaults: used only when this shell has not set the variable. They match the Linux harness (scripts/linux-boot/).
+# Defaults: used only when this shell has not set the variable. Some are the Linux harness's too (scripts/linux-boot/); it
+# does not set LEONIDA_DEVICE_FAULT.
 $defaults = [ordered]@{
     LEONIDA_D3D12                     = "vulkan"
     LEONIDA_DEVICE_TYPE               = "6"            # Series S identity; the runtime answers the ConsoleMode registry read with it
@@ -242,7 +278,10 @@ $defaults = [ordered]@{
     # LEONIDA_PEEK: the game-state and session-state RVAs (measured locally, not kept in the repository) when
     # LEONIDA_GAME_STATE_RVA and LEONIDA_SESSION_STATE_RVA name them; see below.
     LEONIDA_PEEK_SECONDS              = "5"
-    LEONIDA_DEVICE_FAULT              = "1"            # device-loss report (VK_EXT_device_fault, checkpoints)
+    # 2: the device-loss report and checkpoints without NVIDIA's diagnostics config. =1 adds that config, which is part
+    # of every compute journal file name, so a journal pre-compiled without it would not match. LEONIDA_AFTERMATH=1
+    # gets 1 (below).
+    LEONIDA_DEVICE_FAULT              = "2"            # device-loss report (VK_EXT_device_fault, checkpoints)
     LEONIDA_CAPTURE_EVERY             = "60"
     LEONIDA_CAPTURE_LIMIT             = "40"
     DISABLE_RTSS_LAYER                = "1"            # third-party Vulkan overlay layers off
@@ -266,21 +305,107 @@ if ($Shaders) { $perRun["LEONIDA_SHADERS"] = $Shaders }
 if ($Stacks) { $perRun["LEONIDA_STACKS"] = $Stacks }
 
 $bootEnv = [ordered]@{}
+$given = @{}   # the variables this shell, -SetEnv or KEY=VALUE set, as opposed to the defaults above
 foreach ($k in $defaults.Keys) {
     $cur = [Environment]::GetEnvironmentVariable($k)
-    if ($cur) { $bootEnv[$k] = $cur } else { $bootEnv[$k] = $defaults[$k] }
+    if ($cur) { $bootEnv[$k] = $cur; $given[$k] = $true } else { $bootEnv[$k] = $defaults[$k] }
 }
 foreach ($k in $perRun.Keys) { $bootEnv[$k] = $perRun[$k] }
 # Other LEONIDA_* switches already set in this shell are passed through as they are; they are listed below.
 foreach ($item in (Get-ChildItem Env: | Where-Object { $_.Name -like "LEONIDA_*" })) {
     if (-not $bootEnv.Contains($item.Name)) { $bootEnv[$item.Name] = $item.Value }
 }
-foreach ($k in $SetEnv.Keys) { $bootEnv[[string]$k] = [string]$SetEnv[$k] }
+foreach ($k in $SetEnv.Keys) { $bootEnv[[string]$k] = [string]$SetEnv[$k]; $given[[string]$k] = $true }
 foreach ($pair in $EnvPairs) {
     if ($pair -notmatch '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { throw "not a parameter and not KEY=VALUE: '$pair' (Get-Help $PSCommandPath -Full)" }
-    $bootEnv[$Matches[1]] = $Matches[2]
+    $bootEnv[$Matches[1]] = $Matches[2]; $given[$Matches[1]] = $true
 }
+# LEONIDA_AFTERMATH=1 wants NVIDIA's diagnostics config (shader debug info in the crash dump). The runtime reads
+# LEONIDA_DEVICE_FAULT first and leaves the config out for 2 (d3d12_vulkan_device.cpp), so the default becomes 1 then;
+# a value the user gave is kept.
+if ($bootEnv["LEONIDA_AFTERMATH"] -eq "1" -and -not $given["LEONIDA_DEVICE_FAULT"]) { $bootEnv["LEONIDA_DEVICE_FAULT"] = "1" }
 if ($bootEnv["LEONIDA_CAPTURE"]) { $Capture = $bootEnv["LEONIDA_CAPTURE"] }
+# The journal `gta6rt --precompile-pipelines` fills beside gta6rt.exe (when it runs without LEONIDA_PIPELINE_CACHE_DIR)
+# is read here as the runtime's read-only seed (LEONIDA_PIPELINE_JOURNAL_SEED_DIR, docs/d3d12_vulkan.md), so the pipelines
+# it holds are not compiled again in the boot's own cache folder. Only when this shell or -SetEnv/KEY= did not decide, and
+# when the two journals are distinct: the runtime turns its journal off for a seed that is, holds or sits in its writable
+# journal (pipeline_cache_journal.h, resolve_roots). A relative or unresolvable cache folder gets no automatic seed.
+if (-not $bootEnv.Contains("LEONIDA_PIPELINE_JOURNAL_SEED_DIR")) {
+    # Windows' final path of a folder (GetFinalPathNameByHandle) sees through junctions, symbolic links, substituted
+    # and mapped drives, short 8.3 names and the \\?\ and \\.\ prefixes, as the runtime's std::filesystem checks do.
+    # A folder that does not exist yet is named from its deepest existing parent. Without the helper (a compile error,
+    # a restricted session), the comparison falls back to the spelled paths.
+    function Get-FinalFolderPath([string]$path) {
+        $plain = ($path -replace '^\\\\[?.]\\UNC\\', '\\' -replace '^\\\\[?.]\\', '').TrimEnd('\', '/')
+        try {
+            if (-not ('LeonidaFinalPath' -as [type])) {
+                Add-Type -ErrorAction Stop -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text; using Microsoft.Win32.SafeHandles;
+public static class LeonidaFinalPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+    public static string Of(string path) {
+        // No access asked, all sharing, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (needed to open a folder).
+        using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) return null;
+            StringBuilder b = new StringBuilder(32768);
+            uint n = GetFinalPathNameByHandleW(h, b, (uint)b.Capacity, 0);
+            return (n == 0 || n >= b.Capacity) ? null : b.ToString();
+        }
+    }
+}
+'@
+            }
+            $existing = $path.TrimEnd('\', '/'); $tail = @()
+            while ($existing -and -not [System.IO.Directory]::Exists($existing)) {
+                $tail = @([System.IO.Path]::GetFileName($existing)) + $tail
+                $existing = [System.IO.Path]::GetDirectoryName($existing)
+            }
+            if (-not $existing) { return $plain }
+            $final = [LeonidaFinalPath]::Of($existing)
+            if (-not $final) { return $plain }
+            $final = $final -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+            foreach ($part in $tail) { $final = [System.IO.Path]::Combine($final, $part) }
+            return $final.TrimEnd('\', '/')
+        } catch { return $plain }
+    }
+    $seed = $null
+    try {
+        $runtimeFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RuntimeDir)
+        $precompiled = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($runtimeFull, "pipeline_cache.d")).TrimEnd('\', '/')
+        if (Test-Path -LiteralPath $precompiled -PathType Container) {
+            $cacheDir = $bootEnv["LEONIDA_PIPELINE_CACHE_DIR"]
+            $ownJournal = $null
+            if (-not $cacheDir) { $ownJournal = $precompiled }   # the runtime then keeps its journal beside gta6rt.exe
+            elseif ($cacheDir -match '^([A-Za-z]:[\\/]|[\\/]{2})') {
+                $ownJournal = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($cacheDir, "pipeline_cache.d")).TrimEnd('\', '/')
+            }
+            if ($ownJournal) {
+                $a = Get-FinalFolderPath $ownJournal
+                $b = Get-FinalFolderPath $precompiled
+                $c = [System.StringComparison]::OrdinalIgnoreCase
+                $overlap = $a.Equals($b, $c) -or $a.StartsWith($b + '\', $c) -or $b.StartsWith($a + '\', $c)
+                if (-not $overlap) { $seed = $precompiled }
+            }
+        }
+    } catch { $seed = $null }
+    if ($seed) { $bootEnv["LEONIDA_PIPELINE_JOURNAL_SEED_DIR"] = $seed }
+}
+
+foreach ($key in @("LEONIDA_SHADERS", "LEONIDA_PIPELINE_CACHE_DIR")) {
+    if ($bootEnv[$key]) { $bootEnv[$key] = Get-BootPath $bootEnv[$key] }
+}
+foreach ($key in @("LEONIDA_COMPAT_DIR", "LEONIDA_DSTORAGE_HISTORY", "LEONIDA_SAVE_DIR",
+                  "LEONIDA_WRITE_DIR", "LEONIDA_XMEM_BACKING_DIR")) {
+    $value = $bootEnv[$key]
+    if ($value -and -not [System.IO.Path]::IsPathRooted($value)) {
+        $bootEnv[$key] = Get-BootPath (Join-Path $RepoRoot $value)
+    }
+}
+$Capture = Get-BootPath $Capture
+if ($bootEnv["LEONIDA_CAPTURE"]) { $bootEnv["LEONIDA_CAPTURE"] = $Capture }
 
 $launchMode = if ($FirstRunUi) { "--first-run-ui" } else { "--run" }
 $gameArgs = @($launchMode, $Exe, "--game-dir", $GameDir, "--overlay", $Overlay, "--trace", $TraceFile, "--trace-d3d12") + $ExtraArgs
@@ -290,6 +415,7 @@ if (-not $DigestOnly) {
     Write-Output "[boot] $Name  ${Seconds}s  repo $RepoRoot"
     Write-Output "[boot] gta6rt  $Runtime"
     Write-Output "[boot] out     $OutDir"
+    Write-Output "[boot] cwd     $RunDirectory"
     foreach ($k in $bootEnv.Keys) { if ($bootEnv[$k] -ne "") { Write-Output ("[boot] env     {0}={1}" -f $k, $bootEnv[$k]) } }
     Write-Output "[boot] command $(ConvertTo-ProcessArgument $Runtime) $argLine"
 }
@@ -329,7 +455,7 @@ if (-not $DigestOnly) {
             }
         }
 
-        foreach ($d in @($OutDir, $Overlay)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        foreach ($d in @($OutDir, $Overlay, $RunDirectory)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
         if ($bootEnv["LEONIDA_PIPELINE_CACHE_DIR"]) {
             New-Item -ItemType Directory -Force -Path $bootEnv["LEONIDA_PIPELINE_CACHE_DIR"] | Out-Null
         }
@@ -351,11 +477,30 @@ if (-not $DigestOnly) {
 
         # ------------------------------------------------------------------------------------------- the boot
         $started = Get-Date
-        $proc = Start-Process -FilePath $Runtime -ArgumentList $argLine -WorkingDirectory $RepoRoot -NoNewWindow -PassThru `
+        $launchFile = $Runtime
+        $launchArgs = $argLine
+        if ($CrashDump) {
+            $crashDir = Join-Path $OutDir ("{0}-crash-{1}" -f $Name, [guid]::NewGuid().ToString("N"))
+            $runtimePath = (Get-Item -LiteralPath $Runtime).FullName
+            $childCommand = "$(ConvertTo-ProcessArgument $runtimePath) $argLine"
+            $launchFile = $monitor
+            $launchArgs = (@($RepoRoot, $crashDir, $Seconds, $runtimePath, $childCommand) |
+                ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
+        }
+        $proc = Start-Process -FilePath $launchFile -ArgumentList $launchArgs -WorkingDirectory $RunDirectory -NoNewWindow -PassThru `
             -RedirectStandardError $LogFile -RedirectStandardOutput $StdoutFile
         $handle = $proc.Handle   # keeps the exit code readable after the process ends
         $stopped = $false
-        if (-not $proc.WaitForExit($Seconds * 1000)) {
+        if ($CrashDump) {
+            # The monitor owns the deadline so a dump already in progress can finish.
+            $proc.WaitForExit()
+            $stopped = Test-Path -LiteralPath (Join-Path $crashDir "timed-out")
+            if (Test-Path -LiteralPath (Join-Path $crashDir "crash.dmp")) {
+                Write-Output "[boot] private crash diagnostics: $crashDir"
+            } elseif ($proc.ExitCode -ne 0) {
+                Write-Warning "No crash dump was saved. See the monitor diagnostics in $LogFile"
+            }
+        } elseif (-not $proc.WaitForExit($Seconds * 1000)) {
             $stopped = $true
             try { Stop-Process -Id $proc.Id -Force -Confirm:$false } catch { }
             [void]$proc.WaitForExit(20000)
@@ -375,6 +520,67 @@ if (-not $DigestOnly) {
 
 # -------------------------------------------------------------------------------------------- the digest
 
+function Get-FaultContext {
+    param([string]$Path)
+    $apis = @("vkAcquireNextImageKHR", "vkBeginCommandBuffer", "vkCreateSwapchainKHR", "vkDeviceWaitIdle",
+              "vkEndCommandBuffer", "vkGetFenceStatus", "vkGetQueryPoolResults", "vkGetSemaphoreCounterValue",
+              "vkQueueBindSparse", "vkQueuePresentKHR", "vkQueueSubmit", "vkQueueWaitIdle", "vkResetFences",
+              "vkSignalSemaphore", "vkWaitForFences", "vkWaitSemaphores")
+    $api = "not observed"
+    $query = "not observed"
+    $lost = $false
+    [long]$queues = 0
+    [long]$reported = 0
+    [long]$decoded = 0
+    [long]$unrecognized = 0
+
+    # Select-String streams matches, including a report that arrives after a long trace.
+    $prefix = '^\s*\[rt\] (device-fault: |vulkan: the device was lost \()'
+    Select-String -LiteralPath $Path -CaseSensitive -Pattern $prefix | ForEach-Object {
+        $tag = $_.Matches[0]
+        $record = $_.Line.Substring($tag.Length).TrimEnd()
+        if ($tag.Groups[1].Value -eq "vulkan: the device was lost (") {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                if ($record -cmatch '^(vkWaitSemaphores|vkGetSemaphoreCounterValue) in the fence dispatcher returned VK_ERROR_DEVICE_LOST\)') {
+                    $api = $Matches[1]
+                } elseif ($record.StartsWith("a fence's counter read UINT64_MAX and vkDeviceWaitIdle then returned VK_ERROR_DEVICE_LOST)")) {
+                    $api = "vkDeviceWaitIdle"
+                }
+            }
+        } elseif ($record.StartsWith("VK_ERROR_DEVICE_LOST from ")) {
+            $lost = $true
+            if ($api -in @("not observed", "other")) {
+                $api = "other"
+                if ($record -cmatch '^VK_ERROR_DEVICE_LOST from ([^\s(]+)' -and $apis -ccontains $Matches[1]) {
+                    $api = $Matches[1]
+                }
+            }
+        } elseif ($record -cmatch '^queue \S+ checkpoints=([0-9]+)$') {
+            [uint32]$count = 0
+            if ([uint32]::TryParse($Matches[1], [ref]$count)) {
+                $queues++
+                $reported += $count
+            }
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ submission=[0-9]+ list=[0-9]+ command=[0-9]+ kind=\S+$') {
+            $decoded++
+        } elseif ($record -cmatch '^stage=0x[0-9a-fA-F]+ marker=\S+ \(unrecognized\)$') {
+            $unrecognized++
+        } elseif ($query -eq "not observed") {
+            if ($record.StartsWith("description:")) {
+                $query = if ($record.EndsWith(" (partial report)")) { "partial" } else { "complete" }
+            } elseif ($record -cmatch '^vkGetDeviceFaultInfoEXT (counts|data) failed \(-?[0-9]+\)$') {
+                $query = "$($Matches[1]) failed"
+            } elseif ($record -ceq "fault info collection failed") {
+                $query = "collection failed"
+            }
+        }
+    }
+    if ($lost -or $query -ne "not observed" -or $queues -or $decoded -or $unrecognized) {
+        "fault context: api=$api, query=$query, queues=$queues, reported=$reported, decoded=$decoded, unrecognized=$unrecognized"
+    }
+}
+
 $py = @(Resolve-Python $Python)
 if ($py.Count) {
     $pyArgs = @()
@@ -385,7 +591,7 @@ if ($py.Count) {
     & $py[0] @pyArgs 2>&1 | ForEach-Object { "$_" } | Out-File -FilePath $SummaryFile -Encoding utf8
     $ErrorActionPreference = "Stop"
 } else {
-    "no python found for tools/boot_trace.py" | Out-File -FilePath $SummaryFile -Encoding utf8
+    "no usable Python 3.12+ found for tools/boot_trace.py (checked 'python' and 'py -3'; specify -Python to use another interpreter)" | Out-File -FilePath $SummaryFile -Encoding utf8
 }
 
 $peekRx = [regex]'\[rt\] peek t=(\d+)s:(.*)$'
@@ -393,10 +599,31 @@ $valRx = [regex]'0x([0-9a-f]+)=([0-9a-f?]+)'
 $states = New-Object System.Collections.Generic.List[string]
 $lastPeek = ""; $prevPair = ""
 $presentOk = 0; $presentFailed = 0; $presses = 0
-$shaderLine = ""; $faults = New-Object System.Collections.Generic.List[string]
+$shaderLine = ""
+$deviceLost = $false
+# VkDeviceFaultAddressTypeEXT, in enum order. Keep only counters, including one bucket for newer types.
+$faultNames = @("NONE", "READ_INVALID", "WRITE_INVALID", "EXECUTE_INVALID", "INSTRUCTION_POINTER_UNKNOWN",
+                "INSTRUCTION_POINTER_INVALID", "INSTRUCTION_POINTER_FAULT", "OTHER")
+$faultCounts = New-Object 'long[]' $faultNames.Length
+$faultAddressRx = [regex]'^\s*\[rt\] device-fault: address\[\d+\] type=(-?\d+)\s+address='
 $wrapped = 0
 if (Test-Path -LiteralPath $LogFile) {
     foreach ($line in [System.IO.File]::ReadLines($LogFile)) {
+        if ($line.Contains("[rt] device-fault:")) {
+            if ($line.Contains("[rt] device-fault: VK_ERROR_DEVICE_LOST from ")) { $deviceLost = $true }
+            $m = $faultAddressRx.Match($line)
+            if ($m.Success) {
+                $type = 0
+                if (-not [int]::TryParse($m.Groups[1].Value, [ref]$type) -or $type -lt 0 -or $type -ge ($faultNames.Length - 1)) {
+                    $type = $faultNames.Length - 1
+                }
+                $faultCounts[$type]++
+            }
+            continue
+        }
+        if ($line.Contains("[rt] vulkan: the device was lost (") -or $line.Contains("VK_ERROR_DEVICE_LOST")) {
+            $deviceLost = $true
+        }
         if ($line.Contains("XboxPresentation::PresentX")) {
             if ($line.EndsWith(" ok")) { $presentOk++ } elseif ($line.EndsWith(" failed")) { $presentFailed++ }
             continue
@@ -424,8 +651,6 @@ if (Test-Path -LiteralPath $LogFile) {
             if ($line -notmatch 'gameinput: press [lr]s') { $presses++ }
             continue
         }
-        if ($line.Contains("[rt] device-fault:") -and -not $line.Contains("device-fault: enabled")) { if ($faults.Count -lt 8) { $faults.Add($line.Trim()) }; continue }
-        if ($line.Contains("VK_ERROR_DEVICE_LOST") -and $faults.Count -lt 8) { $faults.Add($line.Trim()); continue }
         if (-not $shaderLine -and $line.Contains(" translated shaders (")) { $shaderLine = $line.Substring([Math]::Max(0, $line.IndexOf("[rt]"))).Trim() }
         if ($line.Contains("wrapped V#")) { $wrapped++ }
     }
@@ -457,9 +682,21 @@ $digest.Add("shaders:  $(if ($shaderLine) { $shaderLine } else { 'no translated-
 $digest.Add("states:   $(if ($states.Count) { $states -join ' | ' } else { 'no peek lines' })")
 $digest.Add("presents: PresentX ok $presentOk, failed $presentFailed")
 $digest.Add("input:    $presses presses logged")
-$digest.Add("faults:   $(if ($faults.Count) { $faults.Count.ToString() + ' device-fault lines' } else { 'none' })")
-foreach ($f in $faults) { $digest.Add("          $f") }
+$faultClasses = @(for ($i = 0; $i -lt $faultNames.Length; $i++) {
+    if ($faultCounts[$i]) { "$($faultNames[$i])=$($faultCounts[$i])" }
+})
+$faultText = "none"
+if ($deviceLost -or $faultClasses.Count) {
+    $loss = if ($deviceLost) { "device loss reported" } else { "no device-loss marker" }
+    $records = if ($faultClasses.Count) { $faultClasses -join ", " } else { "none" }
+    $faultText = "$loss, address records: $records"
+}
+$digest.Add("faults:   $faultText")
 if ($wrapped) { $digest.Add("wrapped:  $wrapped lines mention wrapped V#s") }
+if (Test-Path -LiteralPath $LogFile) {
+    $faultContext = Get-FaultContext $LogFile
+    if ($faultContext) { $digest.Add($faultContext) }
+}
 $digest.Add("frames:   $capText")
 $digest.Add("files:    $LogFile, $TraceFile, $SummaryFile")
 $digest | Out-File -FilePath $DigestFile -Encoding utf8

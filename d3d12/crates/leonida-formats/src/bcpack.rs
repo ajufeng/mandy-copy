@@ -1,0 +1,2619 @@
+//! BCPack: lossless packing of BC1-BC7 block streams, as the console's
+//! DirectStorage hardware unpacks them. Decode only; BC2 is left out (no
+//! title data uses it).
+//!
+//! A packed stream has no header. It is 12 or 16 interleaved rANS *lanes*;
+//! each lane is a run of fragments (header byte, length, payload) coded with
+//! one of 128 static models, and a fixed schedule decides which lane takes
+//! the next input byte. The lanes' symbols form one record per block: two
+//! back references (to one of the last 256 blocks, or to a per-format
+//! dictionary that stands in for blocks -1 to -255) and the residuals of the
+//! endpoints and indices against them. The models, the index rank tables,
+//! the BC7 control codes and the dictionaries are constants of the format,
+//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Error(pub &'static str);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BCPack: {}", self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+const MODELS: usize = 128;
+const BUCKETS: usize = 9;
+const HISTORY: usize = 256;
+const DICTIONARY: usize = 255;
+/// rANS: decode while the state is above this, read while below.
+const LOW: u32 = 1 << 24;
+/// Input bytes per schedule round.
+const ROUND_BYTES: usize = 8;
+
+/// Bytes of the table file (see [`Tables::parse`]).
+pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
+    + 256
+    + 64
+    + 256
+    + 64
+    + 64
+    + 512 * 2
+    + DICTIONARY * (6 + 16 + 8 + 32 + 2 + 16 + 4 + 32 + 25 + 33 + 50 + 66);
+
+/// Endpoints and indices of BC1, BC3, BC4 and BC5: small unsigned values,
+/// summed per element modulo the element's width.
+#[derive(Clone, Copy, Default)]
+struct Plain {
+    ep: [u8; 8],
+    ix: [u8; 32],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bc6Ep {
+    /// Endpoint 0 R G B, then endpoints 1-3, left-aligned and biased.
+    e: [[u16; 3]; 4],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bc6Ix {
+    mode: u8,
+    ix: [i16; 16],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bc7Ep {
+    ctrl: u16,
+    /// Per subset: R0 R1 G0 G1 B0 B1 A0 A1, left-aligned.
+    rows: [[u16; 8]; 3],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bc7Ix {
+    bits: [u8; 2],
+    ix: [[i16; 16]; 2],
+}
+
+/// Per-model precomputed rANS decode parameters packed for cache locality and
+/// branchless bucket + symbol decoding (`b == 0` uses `adj_start[0] = 1`,
+/// `adj_freq[0] = freq[0] - 1`, `adj_recip[0] = 0`, `base_sym[0] = 0`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Model {
+    /// `start[1..9]` as signed 32-bit integers (`0..=65536`) for single-register
+    /// AVX2 `vpcmpgtd` bucket lookup.
+    start_1_8: [i32; 8],
+    adj_start: [u32; BUCKETS],
+    adj_freq: [u32; BUCKETS],
+    base_sym: [u32; BUCKETS],
+    adj_recip: [u64; BUCKETS],
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            start_1_8: [0; 8],
+            adj_start: [0; BUCKETS],
+            adj_freq: [0; BUCKETS],
+            base_sym: [0; BUCKETS],
+            adj_recip: [0; BUCKETS],
+        }
+    }
+}
+
+/// The format's constant tables.
+pub struct Tables {
+    #[cfg(test)]
+    freq: [[u32; BUCKETS]; MODELS],
+    /// Each bucket's first slot; 65536 past the model's last, and one more
+    /// 65536 at the end so a bucket always has a next start.
+    start: [[u32; BUCKETS + 1]; MODELS],
+    /// Per model, the bucket of the first slot of each 256-slot window: the
+    /// search for a slot's bucket starts there and seldom moves on.
+    bucket: Box<[[u8; 256]; MODELS]>,
+    /// Precomputed per-model decode tables for branchless lane decoding.
+    models: Box<[Model; MODELS]>,
+    rank1: [u8; 256],
+    rank3a: [u8; 64],
+    rank3c: [u8; 256],
+    rank4: [u8; 64],
+    rank5: [u8; 64],
+    ctrl7: [u16; 512],
+    bc1: Vec<Plain>,
+    bc3: Vec<Plain>,
+    bc4: Vec<Plain>,
+    bc5: Vec<Plain>,
+    bc6: Vec<(Bc6Ep, Bc6Ix)>,
+    bc7: Vec<(Bc7Ep, Bc7Ix)>,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        let (head, rest) = self.0.split_at(N);
+        self.0 = rest;
+        head.try_into().unwrap_or([0; N])
+    }
+    fn u8(&mut self) -> u8 {
+        self.bytes::<1>()[0]
+    }
+    fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.bytes())
+    }
+}
+
+impl Tables {
+    /// The tables Leonida ships with.
+    pub fn builtin() -> Result<Tables, Error> {
+        Tables::parse(include_bytes!("bcpack-tables.bin"))
+    }
+
+    /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
+    /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
+    /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
+    /// words, then 255 dictionary entries per format in format order: BC1
+    /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 16 + 16 i16;
+    /// in every entry but the first the first i16 repeats the two widths, and
+    /// is pixel 0's index all the same, as Microsoft's decoder reads it).
+    /// Little-endian, no padding. Every model must tile 65536.
+    pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        if bytes.len() != TABLES_SIZE {
+            return Err(Error("table file has the wrong size"));
+        }
+        let mut r = Reader(bytes);
+        let mut freq = [[0u32; BUCKETS]; MODELS];
+        let mut start = [[0u32; BUCKETS + 1]; MODELS];
+        let mut bucket = Box::new([[0u8; 256]; MODELS]);
+        let mut models = Box::new([Model::default(); MODELS]);
+        for m in 0..MODELS {
+            for f in &mut freq[m] {
+                *f = u32::from(r.u16());
+            }
+            // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
+            let used = m / 16 + 2;
+            let mut at = 0u32;
+            for b in 0..used {
+                if freq[m][b] == 0 {
+                    return Err(Error("a model has an empty bucket"));
+                }
+                start[m][b] = at;
+                at += freq[m][b] << b.saturating_sub(1);
+            }
+            if at != 1 << 16 {
+                return Err(Error("a model does not tile 65536"));
+            }
+            start[m][used..].fill(1 << 16);
+            for (window, b) in bucket[m].iter_mut().enumerate() {
+                let first = (window as u32) << 8;
+                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            let md = &mut models[m];
+            for k in 0..8 {
+                md.start_1_8[k] = start[m][k + 1] as i32;
+            }
+            md.adj_start[0] = 1;
+            md.adj_freq[0] = freq[m][0] - 1;
+            md.base_sym[0] = 0;
+            md.adj_recip[0] = 0;
+            for b in 1..used {
+                md.adj_start[b] = start[m][b];
+                md.adj_freq[b] = freq[m][b];
+                md.base_sym[b] = 1u32 << (b - 1);
+                md.adj_recip[b] = (1u64 << 32).div_ceil(u64::from(freq[m][b]));
+            }
+        }
+        let rank1 = r.bytes();
+        let rank3a = r.bytes();
+        let rank3c = r.bytes();
+        let rank4 = r.bytes();
+        let rank5 = r.bytes();
+        let mut ctrl7 = [0u16; 512];
+        for c in &mut ctrl7 {
+            *c = r.u16();
+        }
+        let mut plain = |ep: usize, ix: usize| {
+            (0..DICTIONARY)
+                .map(|_| {
+                    let mut p = Plain::default();
+                    for v in &mut p.ep[..ep] {
+                        *v = r.u8();
+                    }
+                    for v in &mut p.ix[..ix] {
+                        *v = r.u8();
+                    }
+                    p
+                })
+                .collect::<Vec<_>>()
+        };
+        let bc1 = plain(6, 16);
+        let bc3 = plain(8, 32);
+        let bc4 = plain(2, 16);
+        let bc5 = plain(4, 32);
+        let bc6 = (0..DICTIONARY)
+            .map(|_| {
+                // The endpoint entry's mode byte plays no part in decoding.
+                r.u8();
+                let mut ep = Bc6Ep::default();
+                for v in ep.e.as_flattened_mut() {
+                    *v = r.u16();
+                }
+                let mut ix = Bc6Ix {
+                    mode: r.u8(),
+                    ..Default::default()
+                };
+                for v in &mut ix.ix {
+                    *v = r.u16() as i16;
+                }
+                (ep, ix)
+            })
+            .collect();
+        let bc7 = (0..DICTIONARY)
+            .map(|_| {
+                let mut ep = Bc7Ep {
+                    ctrl: r.u16(),
+                    ..Default::default()
+                };
+                for v in ep.rows.as_flattened_mut() {
+                    *v = r.u16();
+                }
+                let mut ix = Bc7Ix {
+                    bits: [r.u8(), r.u8()],
+                    ..Default::default()
+                };
+                // All 32 slots in order, as Microsoft's decoder reads them: in
+                // every entry but the first the word after the widths (the
+                // widths again) is pixel 0's index, so the stored indices land
+                // one pixel later, and the last one spills into set 1, which
+                // no entry uses (0 bits). Read the other way (that word
+                // skipped), 2,101,646 of the 2,866,176 blocks of 381 of the
+                // title's BC7 streams came out unlike that decoder's, and none
+                // this way (BC1-BC6 were alike either way). After
+                // trustno1-coder/VIctory-NVIDIA f9de61c5 (GPL-3.0, as this).
+                for v in ix.ix.as_flattened_mut() {
+                    *v = r.u16() as i16;
+                }
+                (ep, ix)
+            })
+            .collect();
+        Ok(Tables {
+            #[cfg(test)]
+            freq,
+            start,
+            bucket,
+            models,
+            rank1,
+            rank3a,
+            rank3c,
+            rank4,
+            rank5,
+            ctrl7,
+            bc1,
+            bc3,
+            bc4,
+            bc5,
+            bc6,
+            bc7,
+        })
+    }
+}
+
+/// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
+/// the block count. The stream carries no size: bytes after the last one the
+/// lanes need are ignored, a stream that runs out is an error.
+pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let block = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(Error("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let blocks = dst.len() / block;
+    let (widths, per): (&[u8], usize) = match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    };
+    let stride = widths.len() * per;
+    let mut records = vec![0u8; blocks * stride];
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let records = records.chunks_exact(stride);
+    let out = dst.chunks_exact_mut(block);
+    let t = tables;
+    match bc {
+        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        6 => bc6(records, out, &t.bc6),
+        _ => bc7(records, out, t),
+    }
+}
+
+// Lanes.
+
+#[derive(Clone, Copy, Default)]
+struct Lane {
+    /// Symbol bits - 1 at the full alphabet.
+    width: u8,
+    /// 0 header, 1 length (low byte), 2 length high byte, 3 payload.
+    phase: u8,
+    long: bool,
+    reset: bool,
+    model: u8,
+    need: bool,
+    latch: Option<u8>,
+    out: Option<u8>,
+    stalled: bool,
+    x: u32,
+    left: u32,
+}
+
+impl Lane {
+    /// One step: take the latched byte (header, length or payload) and
+    /// decode at most one symbol.
+    #[inline(always)]
+    fn step(&mut self, t: &Tables, bucket_fn: impl FnOnce(&Tables, u8, u32) -> usize) {
+        if self.phase != 3 {
+            let Some(b) = self.latch.take() else {
+                return;
+            };
+            self.need = true;
+            match self.phase {
+                0 => {
+                    // The top two bits shrink the alphabet; width >= 3.
+                    let group = self.width - (b >> 6);
+                    self.model = group * 16 + (b & 15);
+                    self.reset = b & 0x10 != 0;
+                    self.long = b & 0x20 != 0;
+                    self.left = 0;
+                    self.phase = 1;
+                }
+                1 if self.long => {
+                    self.left = b.into();
+                    self.phase = 2;
+                }
+                1 => {
+                    self.left = u32::from(b) + 1;
+                    self.phase = 3;
+                }
+                _ => {
+                    self.left = (u32::from(b) << 8 | self.left) + 257;
+                    self.phase = 3;
+                }
+            }
+            return;
+        }
+        let mut x = self.x;
+        if x < LOW
+            && let Some(b) = self.latch.take()
+        {
+            self.left = self.left.wrapping_sub(1);
+            x = x << 8 | u32::from(b);
+        }
+        self.need = self.left != 0 && self.latch.is_none();
+        if x > LOW {
+            let slot = x & 0xffff;
+            let b = bucket_fn(t, self.model, slot);
+            let md = &t.models[usize::from(self.model)];
+            let offset = slot.wrapping_sub(md.adj_start[b]);
+            let q = ((u64::from(offset) * md.adj_recip[b]) >> 32) as u32;
+            let f = md.adj_freq[b];
+            let sym = md.base_sym[b] + q;
+            let rem = offset.wrapping_sub(q.wrapping_mul(f));
+            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
+            self.out = Some(sym as u8);
+        } else if self.left != 0 {
+            // At exactly 2^24 the lane neither reads nor decodes again; only a
+            // lane that has delivered its symbols may end up there.
+            self.x = x;
+        } else {
+            // The fragment ends; a byte read in this step does not reach the carried state.
+            self.phase = 0;
+            self.need = self.latch.is_none();
+            if self.reset {
+                self.x = 0;
+            }
+        }
+    }
+}
+
+/// The bucket holding `slot` (below 65536): the last whose start is at or
+/// below it. The window table gives the bucket of the window's first slot;
+/// later buckets that start inside the window are stepped over.
+#[inline(always)]
+fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
+    let start = &t.start[usize::from(model)];
+    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
+    while start[b + 1] <= slot {
+        b += 1;
+    }
+    b
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bucket_of_avx2(t: &Tables, model: u8, slot: u32) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_set1_epi32,
+    };
+    let ptr = t.models[usize::from(model)].start_1_8.as_ptr() as *const __m256i;
+    // SAFETY: `start_1_8` is `[i32; 8]` (32 bytes), and all entries are in `0..=65536`.
+    let starts = unsafe { _mm256_loadu_si256(ptr) };
+    let cmp = _mm256_cmpgt_epi32(_mm256_set1_epi32((slot + 1) as i32), starts);
+    (_mm256_movemask_ps(_mm256_castsi256_ps(cmp)) as u32).count_ones() as usize
+}
+
+/// Decodes `per` symbols per block on every lane into `records` (one record
+/// of `widths.len() * per` symbols per block), taking input from `fetch`
+/// (given the lane that takes the byte) in the order of the schedule: each
+/// round the lanes step in order and take at most 8 bytes between them.
+fn lanes(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { lanes_avx2(t, widths, per, blocks, fetch, records) };
+    }
+    lanes_impl(t, widths, per, blocks, fetch, records, bucket_of)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lanes_avx2(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    lanes_impl(t, widths, per, blocks, fetch, records, |t, m, s| {
+        // SAFETY: inside `target_feature(enable = "avx2")`.
+        unsafe { bucket_of_avx2(t, m, s) }
+    })
+}
+
+#[inline(always)]
+fn lanes_impl(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    mut fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+    mut bucket_fn: impl FnMut(&Tables, u8, u32) -> usize,
+) -> Result<(), Error> {
+    let mut lanes = [Lane::default(); 16];
+    let lanes = &mut lanes[..widths.len()];
+    for (lane, &width) in lanes.iter_mut().zip(widths) {
+        lane.width = width;
+        lane.need = true;
+    }
+    let stride = widths.len() * per;
+    let full = (1u32 << widths.len()) - 1;
+    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
+    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
+    let mut at = 0;
+    let total = blocks * per;
+    while pos < total {
+        let (mut taken, mut moved) = (0, false);
+        for (j, lane) in lanes.iter_mut().enumerate() {
+            let bit = 1 << j;
+            let before = taken;
+            if !lane.stalled {
+                lane.step(t, &mut bucket_fn);
+            }
+            let waiting = lane.out.is_some() && done & bit != 0;
+            if lane.need && !waiting && taken < ROUND_BYTES {
+                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
+                if let Some(b) = fetch(j) {
+                    lane.latch = Some(b);
+                    taken += 1;
+                }
+            }
+            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+            if !lane.stalled
+                && let Some(sym) = lane.out.take()
+            {
+                records[at + j * per] = sym;
+                done |= bit;
+                moved = true;
+            }
+        }
+        if done == full {
+            pos += 1;
+            at += if pos.is_multiple_of(per) {
+                stride - per + 1
+            } else {
+                1
+            };
+            done = 0;
+            moved = true;
+        }
+        // Nothing read and nothing delivered for a few rounds: no lane can go on.
+        idle = if taken > 0 || moved { 0 } else { idle + 1 };
+        if idle > 3 {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+    }
+    Ok(())
+}
+
+// Blocks.
+
+/// The record's endpoint and index references.
+fn references(s: &[u8], paired: bool) -> (usize, usize) {
+    let (d, ix) = if paired {
+        (interleave(s[0], s[1]), interleave(s[2], s[3]))
+    } else {
+        (s[0], s[1])
+    };
+    let delta = (d >> 1) ^ (d & 1).wrapping_neg();
+    (usize::from(ix.wrapping_add(delta)), usize::from(ix))
+}
+
+/// Two 4-bit symbols, the first on the even bits.
+fn interleave(a: u8, b: u8) -> u8 {
+    SPREAD[usize::from(a & 15)] | SPREAD[usize::from(b & 15)] << 1
+}
+
+/// A nibble's bits on the even bits of a byte.
+const SPREAD: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut v = 0;
+    while v < 16 {
+        let mut k = 0;
+        while k < 4 {
+            t[v] |= ((v >> k & 1) << (2 * k)) as u8;
+            k += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
+/// block into the dictionary.
+fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
+    match r {
+        0 => zero,
+        r if r <= i => &history[(i - r) % HISTORY],
+        r => &dictionary[r - i - 1],
+    }
+}
+
+/// Zigzag residual (0, -1, 1, -2, ...) modulo 2^bits.
+fn zz(v: u8, bits: u32) -> u8 {
+    let mask = ((1u32 << bits) - 1) as u8;
+    ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
+}
+
+/// Element widths of the plain formats' endpoints and indices, as the masks
+/// of their bits: the eight endpoints' in a word, the 32 indices' in four
+/// (a byte each).
+struct Widths {
+    ep: u64,
+    ix: [u64; 4],
+    paired: bool,
+}
+
+const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
+    let mut mask = 0;
+    let mut k = 0;
+    while k < 8 {
+        mask |= (((1u16 << ep[k]) - 1) as u8 as u64) << (8 * k);
+        k += 1;
+    }
+    let mut ix = [0; 4];
+    let mut k = 0;
+    while k < ix3 + ix2 {
+        ix[k / 8] |= (if k < ix3 { 7u64 } else { 3 }) << (8 * (k % 8));
+        k += 1;
+    }
+    Widths {
+        ep: mask,
+        ix,
+        paired,
+    }
+}
+
+const BC1: Widths = widths([5, 6, 5, 5, 6, 5, 0, 0], 0, 16, false);
+const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
+const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
+const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
+
+fn plain<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[Plain],
+    w: &Widths,
+    residual: impl Fn(&[u8]) -> Plain,
+    pack: fn(&Plain, &mut [u8]),
+) -> Result<(), Error> {
+    let mut history = vec![Plain::default(); HISTORY];
+    let zero = Plain::default();
+    for (i, (s, block)) in records.zip(out).enumerate() {
+        let (ep_ref, ix_ref) = references(s, w.paired);
+        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let mut v = residual(s);
+        // Each element is summed with its reference modulo its width, eight
+        // bytes at a time (no carry leaves a byte: the top bits are added
+        // apart).
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let (a, b) = (u64::from_le_bytes(v.ep), u64::from_le_bytes(*ep_ref));
+        v.ep = ((((a & !HIGH) + (b & !HIGH)) ^ ((a ^ b) & HIGH)) & w.ep).to_le_bytes();
+        // (Indices are at most seven bits wide: the masked sums stay in
+        // their bytes.)
+        let (rows, _) = v.ix.as_chunks_mut::<8>();
+        let (refs, _) = ix_ref.as_chunks::<8>();
+        for ((row, r), m) in rows.iter_mut().zip(refs).zip(w.ix) {
+            let sum = (u64::from_le_bytes(*row) & m) + (u64::from_le_bytes(*r) & m);
+            *row = (sum & m).to_le_bytes();
+        }
+        history[i % HISTORY] = v;
+        pack(&v, block);
+    }
+    Ok(())
+}
+
+/// 2-bit index residuals: one symbol per 2x2 quad, four of them for the 16
+/// pixels of a block (`ix` takes all 16, a byte each).
+fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
+    // A row is four pixels, a word: a quad's top pair is the low half of its
+    // row's word if the quad is a left one, the high half if a right one;
+    // its bottom pair is the same in the row below.
+    let mut words = [0u32; 4];
+    for (q, &sym) in s.iter().take(4).enumerate() {
+        let pixels = QUAD_PIXELS[usize::from(rank[usize::from(sym)])];
+        let (row, shift) = ((q >> 1) * 2, 16 * (q & 1));
+        words[row] |= (pixels & 0xffff) << shift;
+        words[row + 1] |= (pixels >> 16) << shift;
+    }
+    let (rows, _) = ix.as_chunks_mut::<4>();
+    for (row, word) in rows.iter_mut().zip(words) {
+        *row = word.to_le_bytes();
+    }
+}
+
+/// A quad's symbol (2 bits for each of the quad's pixels 0, 1, 4 and 5) as
+/// the four bytes they are.
+const QUAD_PIXELS: [u32; 256] = {
+    let mut t = [0; 256];
+    let mut v = 0;
+    while v < 256 {
+        let mut k = 0;
+        while k < 4 {
+            t[v] |= ((v >> (2 * k) & 3) as u32) << (8 * k);
+            k += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// 3-bit index residuals: one symbol per two pixels in raster order (`ix`
+/// takes both, a byte each).
+fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
+    let (s, _) = s.as_chunks::<4>();
+    let (ix, _) = ix.as_chunks_mut::<8>();
+    for (s, ix) in s.iter().zip(ix) {
+        let mut word = 0u64;
+        for (k, &sym) in s.iter().enumerate() {
+            let v = u64::from(rank[usize::from(sym & 63)]);
+            word |= ((v & 7) | (v & 0x70) << 4) << (16 * k);
+        }
+        *ix = word.to_le_bytes();
+    }
+}
+
+fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
+    let mut v = Plain::default();
+    for (k, bits) in [5, 6, 5, 5, 6, 5].into_iter().enumerate() {
+        v.ep[k] = zz(s[2 + k], bits);
+    }
+    quads(&t.rank1, &s[8..12], &mut v.ix);
+    v
+}
+
+fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
+    // Colour lanes carry each channel's two endpoints together.
+    let mut v = Plain {
+        ep: [
+            zz(s[14], 5),
+            zz(s[16], 6),
+            zz(s[18], 5),
+            zz(s[15], 5),
+            zz(s[17], 6),
+            zz(s[19], 5),
+            zz(s[4], 8),
+            zz(s[5], 8),
+        ],
+        ..Default::default()
+    };
+    pairs(&t.rank3a, &s[6..14], &mut v.ix[..16]);
+    quads(&t.rank3c, &s[20..24], &mut v.ix[16..]);
+    v
+}
+
+fn bc4_residual(t: &Tables, s: &[u8]) -> Plain {
+    let mut v = Plain::default();
+    v.ep[..2].copy_from_slice(&[zz(s[2], 8), zz(s[3], 8)]);
+    pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
+    v
+}
+
+fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
+    let mut v = Plain::default();
+    for k in 0..4 {
+        v.ep[k] = zz(s[4 + k], 8);
+    }
+    pairs(&t.rank5, &s[8..24], &mut v.ix);
+    v
+}
+
+/// Indices along the endpoint line -> BC4 codes (`bc4_codes` is this, eight
+/// at a time).
+#[cfg(test)]
+const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
+
+/// Eight indices (a byte each, the low two bits count) as BC1 codes, which
+/// are 0, 2, 3, 1 for 0, 1, 2, 3: the high bit of a code is the index's bits
+/// xored, the low one the index's high bit.
+fn bc1_codes(ix: u64) -> u64 {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let (b0, b1) = (ix & LOW, ix >> 1 & LOW);
+    (b0 ^ b1) << 1 | b1
+}
+
+/// Eight indices (a byte each, the low three bits count) as BC4 codes,
+/// which are 0, 2, 3, 4, 5, 6, 7, 1: the index plus one, but for the two
+/// ends of the line (whose bits are all alike), which are 0 and 1.
+fn bc4_codes(ix: u64) -> u64 {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const THREE: u64 = 3 * LOW;
+    const SEVEN: u64 = 7 * LOW;
+    let x = ix & SEVEN;
+    let d = (x ^ x >> 1) & THREE;
+    let ends = !(d | d >> 1) & LOW;
+    ((x + LOW) & SEVEN) ^ ends
+}
+
+/// Eight bytes of two bits each (the rest must be zero) as 16 bits, the
+/// first byte lowest.
+fn pack2(x: u64) -> u64 {
+    let x = (x | x >> 6) & 0x000f_000f_000f_000f;
+    let x = (x | x >> 12) & 0x0000_00ff_0000_00ff;
+    (x | x >> 24) & 0xffff
+}
+
+/// Eight bytes of three bits each (the rest must be zero) as 24 bits, the
+/// first byte lowest.
+fn pack3(x: u64) -> u64 {
+    let x = (x | x >> 5) & 0x003f_003f_003f_003f;
+    let x = (x | x >> 10) & 0x0000_0fff_0000_0fff;
+    (x | x >> 20) & 0x00ff_ffff
+}
+
+fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
+    let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
+    let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
+    let (rows, _) = ix.as_chunks::<8>();
+    let codes = |row: &[u8; 8]| pack2(bc1_codes(u64::from_le_bytes(*row) & 0x0303_0303_0303_0303));
+    let bits = (codes(&rows[0]) | codes(&rows[1]) << 16) as u32;
+    out[..2].copy_from_slice(&c0.to_le_bytes());
+    out[2..4].copy_from_slice(&c1.to_le_bytes());
+    out[4..8].copy_from_slice(&bits.to_le_bytes());
+}
+
+/// BC4 half: endpoints are kept 128 below their stored value.
+fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
+    let (rows, _) = ix.as_chunks::<8>();
+    let codes = |row: &[u8; 8]| pack3(bc4_codes(u64::from_le_bytes(*row)));
+    let bits = codes(&rows[0]) | codes(&rows[1]) << 24;
+    let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits << 16;
+    out[..8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn bc1_pack(v: &Plain, out: &mut [u8]) {
+    bc1_color(&v.ep, &v.ix, out);
+}
+
+fn bc3_pack(v: &Plain, out: &mut [u8]) {
+    bc4_alpha(v.ep[6], v.ep[7], &v.ix[..16], &mut out[..8]);
+    bc1_color(&v.ep, &v.ix[16..], &mut out[8..]);
+}
+
+fn bc4_pack(v: &Plain, out: &mut [u8]) {
+    bc4_alpha(v.ep[0], v.ep[1], &v.ix, out);
+}
+
+fn bc5_pack(v: &Plain, out: &mut [u8]) {
+    bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut out[..8]);
+    bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
+}
+
+/// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
+    let [even, odd] = NIBBLES[usize::from(b)];
+    if odd_first { [odd, even] } else { [even, odd] }
+}
+
+/// A zigzag-coded residual (0, -1, 1, -2, ...) as a signed value.
+const fn unzigzag(u: u8) -> i16 {
+    (u >> 1) as i16 ^ -((u & 1) as i16)
+}
+
+/// [`nibbles`] of every byte, as `[even, odd]`.
+const NIBBLES: [[i16; 2]; 256] = {
+    let mut table = [[0i16; 2]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let (mut even, mut odd) = (0u8, 0u8);
+        let mut k = 0;
+        while k < 4 {
+            even |= ((b >> (2 * k) & 1) as u8) << k;
+            odd |= ((b >> (2 * k + 1) & 1) as u8) << k;
+            k += 1;
+        }
+        table[b] = [unzigzag(even), unzigzag(odd)];
+        b += 1;
+    }
+    table
+};
+
+/// Index residual plus reference, both left-aligned to 16 bits at their own
+/// widths, back to `bits` bits (signed).
+fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
+    let up = |v: i16, b: u8| {
+        if b == 0 || b > 16 {
+            0
+        } else {
+            (v as u16) << (16 - b)
+        }
+    };
+    let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
+    if bits == 0 { 0 } else { sum >> (16 - bits) }
+}
+
+/// Little-endian bit writer for one 128-bit block.
+#[derive(Default)]
+struct Bits {
+    v: u128,
+    at: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u64, n: u32) {
+        if n > 0 && self.at < 128 {
+            self.v |= (u128::from(value) & ((1u128 << n) - 1)) << self.at;
+        }
+        self.at += n;
+    }
+}
+
+// BC7.
+
+/// Public BC7 anchor indices: second subset of two; second and third of three.
+const ANCHOR2: [u8; 64] = [
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8,
+    2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2,
+    2, 15, 15, 15, 15, 15, 2, 2, 15,
+];
+const ANCHOR3A: [u8; 64] = [
+    3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5,
+    15, 15, 8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5,
+    10, 8, 13, 15, 12, 3, 3,
+];
+const ANCHOR3B: [u8; 64] = [
+    15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6,
+    10, 15, 15, 10, 8, 15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8,
+];
+
+/// Endpoint bits of R G B A per mode (public), before p-bits and rotation.
+const BC7_BITS: [[u8; 4]; 8] = [
+    [4, 4, 4, 0],
+    [6, 6, 6, 0],
+    [5, 5, 5, 0],
+    [7, 7, 7, 0],
+    [5, 5, 5, 6],
+    [7, 7, 7, 8],
+    [7, 7, 7, 7],
+    [5, 5, 5, 5],
+];
+/// Index bits of the primary and secondary sets per mode.
+const BC7_INDEX: [[u8; 2]; 8] = [
+    [3, 0],
+    [3, 0],
+    [2, 0],
+    [2, 0],
+    [3, 2],
+    [2, 2],
+    [4, 0],
+    [2, 0],
+];
+
+fn pbits(mode: u16) -> bool {
+    matches!(mode, 0 | 1 | 3 | 6 | 7)
+}
+
+/// The channel a block's alpha trades places with (0: none). Only modes 4 and 5 have the field;
+/// in the others control bits 4:3 mean nothing to it, and taken as a rotation they swapped two
+/// channels' precisions and dropped the p-bit. (After fxceless/victory-fork 06702fe8, as
+/// voidopcode/vilocity 4365d81 has it; GPL-3.0.)
+fn bc7_rotation(ctrl: u16) -> usize {
+    if matches!(ctrl & 7, 4 | 5) { usize::from(ctrl >> 3 & 3) } else { 0 }
+}
+
+/// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
+/// with the rotated channel.
+fn bc7_precision(ctrl: u16) -> [u8; 4] {
+    let (mode, rot) = (ctrl & 7, bc7_rotation(ctrl));
+    let mut p = BC7_BITS[usize::from(mode)];
+    if rot != 0 {
+        p.swap(3, rot - 1);
+    } else if pbits(mode) {
+        p[0] += 1;
+    }
+    p
+}
+
+fn bc7<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
+    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let zero = (Bc7Ep::default(), Bc7Ix::default());
+    for (i, (s, block)) in records.zip(out).enumerate() {
+        let (ep_ref, ix_ref) = references(s, true);
+        let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+        if ctrl == 0 {
+            return Err(Error("unused BC7 control code"));
+        }
+        let mode = usize::from(ctrl & 7);
+        let subsets = usize::from((ctrl & 0xff) >> 6);
+        let prec = bc7_precision(ctrl);
+        let three = subsets == 3;
+        let or0 = |v: u8| if three { 0 } else { v };
+        let if3 = |v: u8| if three { v } else { 0 };
+        let stored = [
+            [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+            [
+                s[12],
+                s[13],
+                s[14],
+                s[15],
+                s[16],
+                s[17],
+                or0(s[18]),
+                or0(s[19]),
+            ],
+            [
+                s[20],
+                s[21],
+                if3(s[10]),
+                if3(s[11]),
+                if3(s[18]),
+                if3(s[19]),
+                0,
+                0,
+            ],
+        ];
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let mut ep = Bc7Ep {
+            ctrl,
+            ..Default::default()
+        };
+        // Rows the reference lacks build on its first row.
+        let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+        // A column's residual sits in the top bits of its channel's precision:
+        // a multiplication moves it there and keeps the lanes of one row alike
+        // (a column of a channel with no bits, 0, stays 0).
+        let scale: [u16; 8] = std::array::from_fn(|c| match prec[c / 2] {
+            0 => 0,
+            p => 1 << (16 - p),
+        });
+        let keep = scale.map(|k| 0u16.wrapping_sub(k));
+        for (row, st) in stored.iter().enumerate().take(subsets) {
+            let base = &r.rows[if row < common { row } else { 0 }];
+            for c in 0..8 {
+                let v = st[c];
+                let residual = u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16;
+                ep.rows[row][c] = (base[c] & keep[c]).wrapping_add(residual.wrapping_mul(scale[c]));
+            }
+        }
+        let bits = BC7_INDEX[mode];
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let mut ix = Bc7Ix {
+            bits,
+            ..Default::default()
+        };
+        for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
+            if bits[set] != 0 {
+                ix.ix[set] = bc7_indices(s, offsets, bits[set], &rx.ix[set], rx.bits[set]);
+            }
+        }
+        history[i % HISTORY] = (ep, ix);
+        bc7_pack(&ep, &ix, prec, block);
+    }
+    Ok(())
+}
+
+/// One index set of a block: the residuals of the record's bytes at
+/// `offsets` (each and the next) plus the reference's indices, at `bits` bits
+/// (1 to 16) and the reference's `ref_bits`.
+#[inline(always)]
+fn bc7_indices(
+    s: &[u8],
+    offsets: [usize; 4],
+    bits: u8,
+    reference: &[i16; 16],
+    ref_bits: u8,
+) -> [i16; 16] {
+    debug_assert!((1..=16).contains(&bits));
+    let mut residual = [0i16; 16];
+    for (k, o) in offsets.into_iter().enumerate() {
+        for b in 0..2 {
+            let [even, odd] = NIBBLES[usize::from(s[o + b])];
+            let at = 4 * k + 2 * b;
+            [residual[at], residual[at + 1]] = if k < 3 { [odd, even] } else { [even, odd] };
+        }
+    }
+    let down = 16 - u32::from(bits);
+    // A reference of no bits, or of more than 16, adds nothing.
+    let (up, keep) = if (1..=16).contains(&ref_bits) {
+        (16 - u32::from(ref_bits), u16::MAX)
+    } else {
+        (0, 0)
+    };
+    std::array::from_fn(|p| {
+        let sum = ((residual[p] as u16) << down).wrapping_add(((reference[p] as u16) << up) & keep);
+        (sum as i16) >> down
+    })
+}
+
+fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+    let ctrl = ep.ctrl;
+    let mode = ctrl & 7;
+    let subsets = usize::from((ctrl & 0xff) >> 6);
+    let part = usize::from(ctrl >> 8 & 63);
+    let rot = bc7_rotation(ctrl);
+    let mut w = Bits::default();
+    w.put(1 << mode, u32::from(mode) + 1);
+    match mode {
+        0 => w.put(part as u64, 4),
+        1 | 2 | 3 | 7 => w.put(part as u64, 6),
+        4 => {
+            w.put(rot as u64, 2);
+            w.put(u64::from(ctrl >> 5 & 1), 1);
+        }
+        5 => w.put(rot as u64, 2),
+        _ => {}
+    }
+    let ends = 2 * subsets;
+    let field = |row: usize, col: usize, p: u8| u64::from(ep.rows[row][col] >> (16 - p));
+    let mut order = [0, 1, 2, 3];
+    if rot != 0 {
+        order.swap(3, rot - 1);
+    }
+    for ch in order {
+        let p = prec[ch];
+        if p == 0 {
+            continue;
+        }
+        let drop = u32::from(ch == 0 && pbits(mode));
+        // The channel's endpoints side by side (at most six of eight bits).
+        let n = u32::from(p) - drop;
+        let mut fields = 0u64;
+        for e in 0..ends {
+            fields |= (field(e / 2, 2 * ch + e % 2, p) >> drop & ((1 << n) - 1)) << (e as u32 * n);
+        }
+        w.put(fields, n * ends as u32);
+    }
+    // The p-bits: one per subset in mode 1, one per endpoint in the others that have them.
+    let mut shared = 0u64;
+    let shared_bits = match mode {
+        1 => {
+            for row in 0..subsets {
+                shared |= (field(row, 0, prec[0]) & 1) << row;
+            }
+            subsets
+        }
+        m if pbits(m) => {
+            for e in 0..ends {
+                shared |= (field(e / 2, e % 2, prec[0]) & 1) << e;
+            }
+            ends
+        }
+        _ => 0,
+    };
+    w.put(shared, shared_bits as u32);
+    // The anchors' indices have a bit less.
+    let anchors = 1u16
+        | match subsets {
+            2 => 1 << ANCHOR2[part],
+            3 => 1 << ANCHOR3A[part] | 1 << ANCHOR3B[part],
+            _ => 0,
+        };
+    let mut indices = |set: usize| {
+        let bits = u32::from(ix.bits[set]);
+        debug_assert!((1..=4).contains(&bits));
+        // All sixteen at the full width, then each anchor's top bit taken out,
+        // the highest first so that the others stay where they are.
+        let mask = (1u64 << bits) - 1;
+        let mut packed = 0u64;
+        for (p, &v) in ix.ix[set].iter().enumerate() {
+            packed |= (u64::from(v as u16) & mask) << (bits * p as u32);
+        }
+        let (mut left, mut at) = (anchors, 16 * bits);
+        while left != 0 {
+            let p = 15 - left.leading_zeros();
+            left ^= 1 << p;
+            let top = bits * p + bits - 1;
+            packed = packed & ((1u64 << top) - 1) | (packed >> top >> 1) << top;
+            at -= 1;
+        }
+        w.put(packed, at);
+    };
+    match mode {
+        4 => {
+            indices(1);
+            indices(0);
+        }
+        5 => {
+            indices(0);
+            indices(1);
+        }
+        _ => indices(0),
+    }
+    out.copy_from_slice(&w.v.to_le_bytes());
+}
+
+// BC6H.
+
+/// Bits of endpoint 0, then of the other endpoints' R, G, B, per mode 1-14.
+const BC6_BITS: [[u8; 4]; 15] = [
+    [0; 4],
+    [10, 5, 5, 5],
+    [7, 6, 6, 6],
+    [11, 5, 4, 4],
+    [11, 4, 5, 4],
+    [11, 4, 4, 5],
+    [9, 5, 5, 5],
+    [8, 6, 5, 5],
+    [8, 5, 6, 5],
+    [8, 5, 5, 6],
+    [6, 6, 6, 6],
+    [10, 10, 10, 10],
+    [11, 9, 9, 9],
+    [12, 8, 8, 8],
+    [16, 4, 4, 4],
+];
+/// Mode code and its width, modes 1-14.
+const BC6_CODE: [(u64, u32); 15] = [
+    (0, 0),
+    (0, 2),
+    (1, 2),
+    (2, 5),
+    (6, 5),
+    (10, 5),
+    (14, 5),
+    (18, 5),
+    (22, 5),
+    (26, 5),
+    (30, 5),
+    (3, 5),
+    (7, 5),
+    (11, 5),
+    (15, 5),
+];
+
+/// A run of the public BC6H layout: `len` bits of channel `ch` (0-2; 3 is
+/// the partition) of endpoint `ep`, from bit `first` up.
+#[derive(Clone, Copy)]
+struct Run {
+    ch: u8,
+    ep: u8,
+    first: u8,
+    len: u8,
+}
+
+const fn r(ch: u8, ep: u8, first: u8, len: u8) -> Run {
+    Run { ch, ep, first, len }
+}
+
+const R: u8 = 0;
+const G: u8 = 1;
+const B: u8 = 2;
+const D: Run = r(3, 0, 0, 5);
+
+/// The header after the mode bits, per mode 1-14. Modes 13 and 14 write the
+/// high base bits in ascending order (what the console's packer does).
+#[rustfmt::skip]
+const BC6_LAYOUT: [&[Run]; 15] = [
+    &[],
+    &[
+        r(G, 2, 4, 1), r(B, 2, 4, 1), r(B, 3, 4, 1), r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10),
+        r(R, 1, 0, 5), r(G, 3, 4, 1), r(G, 2, 0, 4), r(G, 1, 0, 5), r(B, 3, 0, 1), r(G, 3, 0, 4),
+        r(B, 1, 0, 5), r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 5), r(B, 3, 2, 1), r(R, 3, 0, 5),
+        r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(G, 2, 5, 1), r(G, 3, 4, 1), r(G, 3, 5, 1), r(R, 0, 0, 7), r(B, 3, 0, 1), r(B, 3, 1, 1),
+        r(B, 2, 4, 1), r(G, 0, 0, 7), r(B, 2, 5, 1), r(B, 3, 2, 1), r(G, 2, 4, 1), r(B, 0, 0, 7),
+        r(B, 3, 3, 1), r(B, 3, 5, 1), r(B, 3, 4, 1), r(R, 1, 0, 6), r(G, 2, 0, 4), r(G, 1, 0, 6),
+        r(G, 3, 0, 4), r(B, 1, 0, 6), r(B, 2, 0, 4), r(R, 2, 0, 6), r(R, 3, 0, 6), D,
+    ],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 5), r(R, 0, 10, 1), r(G, 2, 0, 4),
+        r(G, 1, 0, 4), r(G, 0, 10, 1), r(B, 3, 0, 1), r(G, 3, 0, 4), r(B, 1, 0, 4), r(B, 0, 10, 1),
+        r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 5), r(B, 3, 2, 1), r(R, 3, 0, 5), r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 4), r(R, 0, 10, 1), r(G, 3, 4, 1),
+        r(G, 2, 0, 4), r(G, 1, 0, 5), r(G, 0, 10, 1), r(G, 3, 0, 4), r(B, 1, 0, 4), r(B, 0, 10, 1),
+        r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 4), r(B, 3, 0, 1), r(B, 3, 2, 1), r(R, 3, 0, 4),
+        r(G, 2, 4, 1), r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 4), r(R, 0, 10, 1), r(B, 2, 4, 1),
+        r(G, 2, 0, 4), r(G, 1, 0, 4), r(G, 0, 10, 1), r(B, 3, 0, 1), r(G, 3, 0, 4), r(B, 1, 0, 5),
+        r(B, 0, 10, 1), r(B, 2, 0, 4), r(R, 2, 0, 4), r(B, 3, 1, 1), r(B, 3, 2, 1), r(R, 3, 0, 4),
+        r(B, 3, 4, 1), r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 9), r(B, 2, 4, 1), r(G, 0, 0, 9), r(G, 2, 4, 1), r(B, 0, 0, 9), r(B, 3, 4, 1),
+        r(R, 1, 0, 5), r(G, 3, 4, 1), r(G, 2, 0, 4), r(G, 1, 0, 5), r(B, 3, 0, 1), r(G, 3, 0, 4),
+        r(B, 1, 0, 5), r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 5), r(B, 3, 2, 1), r(R, 3, 0, 5),
+        r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 8), r(G, 3, 4, 1), r(B, 2, 4, 1), r(G, 0, 0, 8), r(B, 3, 2, 1), r(G, 2, 4, 1),
+        r(B, 0, 0, 8), r(B, 3, 3, 1), r(B, 3, 4, 1), r(R, 1, 0, 6), r(G, 2, 0, 4), r(G, 1, 0, 5),
+        r(B, 3, 0, 1), r(G, 3, 0, 4), r(B, 1, 0, 5), r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 6),
+        r(R, 3, 0, 6), D,
+    ],
+    &[
+        r(R, 0, 0, 8), r(B, 3, 0, 1), r(B, 2, 4, 1), r(G, 0, 0, 8), r(G, 2, 5, 1), r(G, 2, 4, 1),
+        r(B, 0, 0, 8), r(G, 3, 5, 1), r(B, 3, 4, 1), r(R, 1, 0, 5), r(G, 3, 4, 1), r(G, 2, 0, 4),
+        r(G, 1, 0, 6), r(G, 3, 0, 4), r(B, 1, 0, 5), r(B, 3, 1, 1), r(B, 2, 0, 4), r(R, 2, 0, 5),
+        r(B, 3, 2, 1), r(R, 3, 0, 5), r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 8), r(B, 3, 1, 1), r(B, 2, 4, 1), r(G, 0, 0, 8), r(B, 2, 5, 1), r(G, 2, 4, 1),
+        r(B, 0, 0, 8), r(B, 3, 5, 1), r(B, 3, 4, 1), r(R, 1, 0, 5), r(G, 3, 4, 1), r(G, 2, 0, 4),
+        r(G, 1, 0, 5), r(B, 3, 0, 1), r(G, 3, 0, 4), r(B, 1, 0, 6), r(B, 2, 0, 4), r(R, 2, 0, 5),
+        r(B, 3, 2, 1), r(R, 3, 0, 5), r(B, 3, 3, 1), D,
+    ],
+    &[
+        r(R, 0, 0, 6), r(G, 3, 4, 1), r(B, 3, 0, 1), r(B, 3, 1, 1), r(B, 2, 4, 1), r(G, 0, 0, 6),
+        r(G, 2, 5, 1), r(B, 2, 5, 1), r(B, 3, 2, 1), r(G, 2, 4, 1), r(B, 0, 0, 6), r(G, 3, 5, 1),
+        r(B, 3, 3, 1), r(B, 3, 5, 1), r(B, 3, 4, 1), r(R, 1, 0, 6), r(G, 2, 0, 4), r(G, 1, 0, 6),
+        r(G, 3, 0, 4), r(B, 1, 0, 6), r(B, 2, 0, 4), r(R, 2, 0, 6), r(R, 3, 0, 6), D,
+    ],
+    &[r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 10), r(G, 1, 0, 10), r(B, 1, 0, 10)],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 9), r(R, 0, 10, 1), r(G, 1, 0, 9),
+        r(G, 0, 10, 1), r(B, 1, 0, 9), r(B, 0, 10, 1),
+    ],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 8), r(R, 0, 10, 2), r(G, 1, 0, 8),
+        r(G, 0, 10, 2), r(B, 1, 0, 8), r(B, 0, 10, 2),
+    ],
+    &[
+        r(R, 0, 0, 10), r(G, 0, 0, 10), r(B, 0, 0, 10), r(R, 1, 0, 4), r(R, 0, 10, 6), r(G, 1, 0, 4),
+        r(G, 0, 10, 6), r(B, 1, 0, 4), r(B, 0, 10, 6),
+    ],
+];
+
+fn bc6_index_bits(mode: u8) -> u8 {
+    match mode {
+        1..=10 => 3,
+        11..=14 => 4,
+        _ => 0,
+    }
+}
+
+fn bc6<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
+    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let zero = (
+        Bc6Ep::default(),
+        Bc6Ix {
+            mode: 11,
+            ..Default::default()
+        },
+    );
+    let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
+    let wide = |a: u8, b: u8| {
+        (0..8).fold(0u16, |acc, k| {
+            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
+        })
+    };
+    for (i, (s, block)) in records.zip(out).enumerate() {
+        let (ep_ref, ix_ref) = references(s, true);
+        let mode = s[30].wrapping_add(1);
+        if !(1..=14).contains(&mode) {
+            return Err(Error("BC6H mode out of range"));
+        }
+        let two = mode < 11;
+        let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+        let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
+        let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
+        let (e2, e3) = if two {
+            (
+                [s[16], s[18], s[20]].map(|v| z(v.into())),
+                [s[17], s[19], s[21]].map(|v| z(v.into())),
+            )
+        } else {
+            (e0, e1)
+        };
+        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let mut ep = Bc6Ep::default();
+        // Endpoint 0 at the base precision, the others per channel; the
+        // reference is cut by the mask after the sum.
+        let mask = |sh: u32| 0xffffu16 << sh;
+        for ((e, &r), res) in ep.e[0].iter_mut().zip(&r.e[0]).zip(e0) {
+            *e = r.wrapping_add(res << shift[0]) & mask(shift[0]);
+        }
+        for (k, res) in [e1, e2, e3]
+            .iter()
+            .enumerate()
+            .take(if two { 3 } else { 1 })
+        {
+            for c in 0..3 {
+                ep.e[k + 1][c] =
+                    r.e[k + 1][c].wrapping_add(res[c] << shift[1 + c]) & mask(shift[1 + c]);
+            }
+        }
+        if !two {
+            for c in 0..3 {
+                ep.e[2][c] = (ep.e[0][c] >> shift[0]) << shift[1];
+            }
+            ep.e[3] = ep.e[1];
+        }
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let bits = bc6_index_bits(mode);
+        let mut ix = Bc6Ix {
+            mode,
+            ..Default::default()
+        };
+        for k in 0..8 {
+            for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
+                let p = 2 * k + h;
+                ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
+            }
+        }
+        history[i % HISTORY] = (ep, ix);
+        // Fields: the working value has its top bit flipped.
+        let field = |k: usize, c: usize| {
+            let sh = if k == 0 { shift[0] } else { shift[1 + c] };
+            u64::from((ep.e[k][c] ^ 0x8000) >> sh)
+        };
+        let mut w = Bits::default();
+        let (code, n) = BC6_CODE[usize::from(mode)];
+        w.put(code, n);
+        let part = s[31] & 31;
+        for run in BC6_LAYOUT[usize::from(mode)] {
+            if run.ch == 3 {
+                w.put(part.into(), 5);
+            } else {
+                w.put(
+                    field(run.ep.into(), run.ch.into()) >> run.first,
+                    run.len.into(),
+                );
+            }
+        }
+        let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
+        for (p, &v) in ix.ix.iter().enumerate() {
+            let short = p == 0 || p == usize::from(anchor);
+            let v = (v as u16).wrapping_add(1 << (bits - 1));
+            w.put(v.into(), u32::from(bits) - u32::from(short));
+        }
+        block.copy_from_slice(&w.v.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shipped_tables_parse() {
+        assert!(super::Tables::builtin().is_ok());
+    }
+
+    use super::*;
+
+    /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
+    /// empty dictionaries.
+    fn tables() -> Vec<u8> {
+        let mut t = Vec::new();
+        for m in 0..MODELS {
+            let g = m / 16;
+            for b in 0..BUCKETS {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                t.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        t.extend((0..=255u8).map(|v| v & 0x77)); // rank1 (unused by the tests beyond 2-bit fields)
+        t.extend(0..64u8); // rank3a
+        t.extend(0..=255u8); // rank3c
+        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4)); // rank4: low 3 bits, next 3 bits
+        t.extend(0..64u8); // rank5
+        for code in 0..512u16 {
+            // Code c: mode 6 (one subset), the only one the tests use.
+            let ctrl: u16 = if code == 0 { 0x46 } else { 0 };
+            t.extend_from_slice(&ctrl.to_le_bytes());
+        }
+        t.resize(TABLES_SIZE, 0);
+        t
+    }
+
+    /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
+    /// reset, so the lane keeps 2^24 when it ends.
+    fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
+        let f = 1u32 << (15 - width);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (freq, start) = if s == 0 {
+                (f - 1, 1)
+            } else {
+                (f, u32::from(s) * f)
+            };
+            while x >= (freq << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / freq) << 16) + x % freq + start;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        let mut out = vec![0];
+        if bytes.len() > 256 {
+            out[0] |= 0x20;
+            let n = bytes.len() - 257;
+            out.extend_from_slice(&[n as u8, (n >> 8) as u8]);
+        } else {
+            out.push((bytes.len() - 1) as u8);
+        }
+        out.extend(bytes);
+        out
+    }
+
+    /// Interleaves per-lane fragments the way the decoder takes bytes. A lane
+    /// that has finished still asks: a filler fragment (two payload bytes)
+    /// brings its state to 2^24 with a byte latched, which parks it for good.
+    fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        let stride = widths.len() * per;
+        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+            .map(|j| {
+                let syms: Vec<u8> = records
+                    .iter()
+                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .collect();
+                let mut bytes = fragment(widths[j], &syms);
+                bytes.extend([0, 1, 0, 0]);
+                bytes.into()
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut check = vec![0; records.len() * stride];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            out.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        assert_eq!(check, records.concat());
+        out
+    }
+
+    const BC4_LANES: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
+
+    fn zigzag(v: i32) -> u8 {
+        if v >= 0 {
+            (2 * v) as u8
+        } else {
+            (-2 * v - 1) as u8
+        }
+    }
+
+    #[test]
+    fn bc4_blocks_with_and_without_references() {
+        let t = Tables::parse(&tables()).unwrap();
+        // Block 0: endpoints 10, -3 (+128 stored), indices p -> p & 7.
+        let mut b0 = vec![0, 0, zigzag(10), zigzag(-3)];
+        b0.extend((0..8).map(|k| ((2 * k) & 7) | ((2 * k + 1) & 7) << 3));
+        // Block 1 refers to block 0 for both: residual endpoints +1, +1; indices +1.
+        let mut b1 = vec![0, 1, zigzag(1), zigzag(1)];
+        b1.extend((0..8).map(|_| 1 | 1 << 3));
+        let src = stream(&t, &BC4_LANES, 1, &[b0, b1]);
+        let mut dst = [0u8; 16];
+        decode(4, &src, &mut dst, &t).unwrap();
+        let block = |e0: u8, e1: u8, ix: &dyn Fn(usize) -> usize| {
+            let bits = (0..16).fold(0u64, |a, p| a | BC4_CODE[ix(p)] << (16 + 3 * p));
+            (u64::from(e0) | u64::from(e1) << 8 | bits).to_le_bytes()
+        };
+        assert_eq!(dst[..8], block(138, 125, &|p| p & 7));
+        assert_eq!(dst[8..], block(139, 126, &|p| (p + 1) & 7));
+    }
+
+    #[test]
+    fn lanes_take_bytes_in_schedule_order_and_long_fragments() {
+        let t = Tables::parse(&tables()).unwrap();
+        // Many blocks: long fragments (over 256 payload bytes) on the wide lanes.
+        let records: Vec<Vec<u8>> = (0..400u32)
+            .map(|i| {
+                let mut r = vec![0, 0, (i * 7) as u8, (i * 13) as u8];
+                r.extend((0..8).map(|k| ((i + k) * 5 % 64) as u8));
+                r
+            })
+            .collect();
+        let src = stream(&t, &BC4_LANES, 1, &records);
+        let mut got = vec![0u8; records.len() * 12];
+        let mut next = src.iter().copied();
+        lanes(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got).unwrap();
+        assert_eq!(got, records.concat());
+    }
+
+    #[test]
+    fn bc7_mode6_block() {
+        let t = Tables::parse(&tables()).unwrap();
+        // Control code 0 -> mode 6; endpoints R 8 bits (p-bit low), G B A 7 bits.
+        let mut s = vec![0u8; 32];
+        s[4] = zigzag(0x55); // R0 = 0x55: field 0x2a, p-bit 1
+        s[5] = zigzag(-1); // R1 = 0xff (8 bits)
+        s[6] = zigzag(3);
+        s[10] = zigzag(0x7f >> 1);
+        let src = stream(
+            &t,
+            &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4],
+            2,
+            &[s],
+        );
+        let mut dst = [0u8; 16];
+        decode(7, &src, &mut dst, &t).unwrap();
+        let mut w = Bits::default();
+        w.put(1 << 6, 7);
+        for (v, n) in [
+            (0x2a, 7),
+            (0x7f, 7),
+            (3, 7),
+            (0, 7),
+            (0, 7),
+            (0, 7),
+            (0x3f, 7),
+            (0, 7),
+        ] {
+            w.put(v, n);
+        }
+        w.put(1, 1);
+        w.put(1, 1);
+        assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    #[test]
+    fn malformed_input_is_an_error() {
+        let t = Tables::parse(&tables()).unwrap();
+        let records: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| vec![0, 0, i, i, 1, 2, 3, 4, 5, 6, 7, 8])
+            .collect();
+        let src = stream(&t, &BC4_LANES, 1, &records);
+        let mut dst = vec![0u8; 64 * 8];
+        decode(4, &src, &mut dst, &t).unwrap();
+        // Truncated.
+        assert!(decode(4, &src[..src.len() / 2], &mut dst, &t).is_err());
+        // Headers promising more payload than the stream holds. (Other corrupt
+        // headers decode to garbage: the format has no redundancy.)
+        let headers = [[0x30; 8], [0xff; 8]].concat();
+        assert!(decode(4, &headers, &mut dst[..8], &t).is_err());
+        assert!(decode(4, &[], &mut dst, &t).is_err());
+        // Destination not a whole number of blocks, empty, more blocks than coded.
+        assert!(decode(4, &src, &mut dst[..12], &t).is_err());
+        assert!(decode(4, &src, &mut [], &t).is_err());
+        assert!(decode(4, &src, &mut vec![0u8; 65 * 8], &t).is_err());
+        // Unsupported formats, bad tables.
+        assert!(decode(2, &src, &mut dst, &t).is_err());
+        assert!(Tables::parse(&[0; 16]).is_err());
+        let mut no_tiling = tables();
+        no_tiling[0] = 1;
+        assert!(Tables::parse(&no_tiling).is_err());
+    }
+
+    #[test]
+    fn noise_never_panics() {
+        let t = Tables::parse(&tables()).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..300 {
+            let len = round * 7 % 900;
+            let src: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in [1, 3, 4, 5, 6, 7] {
+                let mut dst = vec![0u8; 16 * (1 + round % 40)];
+                let _ = decode(bc, &src, &mut dst, &t);
+            }
+        }
+    }
+
+    /// The window table finds the bucket a scan of the starts finds, for
+    /// every slot of every model, in the shipped tables and in ours (whose
+    /// buckets are wide) and in tables whose buckets are one slot wide.
+    #[test]
+    fn bucket_lookup_matches_a_scan_of_the_starts() {
+        let mut narrow = tables();
+        for m in 0..MODELS {
+            // Buckets 1.. of one slot each where they fit; bucket 0 takes the rest.
+            let used = m / 16 + 2;
+            let rest = (1u32 << 16) - (1..used).map(|b| 1u32 << (b - 1)).sum::<u32>();
+            for b in 0..used {
+                let f = if b == 0 { rest } else { 1 };
+                narrow[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        for t in [
+            Tables::builtin().unwrap(),
+            Tables::parse(&tables()).unwrap(),
+            Tables::parse(&narrow).unwrap(),
+        ] {
+            for model in 0..MODELS as u8 {
+                let start = &t.start[usize::from(model)];
+                for slot in 0..1u32 << 16 {
+                    let scan = start[1..].iter().filter(|&&s| s <= slot).count();
+                    assert_eq!(
+                        bucket_of(&t, model, slot),
+                        scan,
+                        "model {model} slot {slot}"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if has_avx2 {
+                        // SAFETY: AVX2 support verified above.
+                        assert_eq!(
+                            unsafe { bucket_of_avx2(&t, model, slot) },
+                            scan,
+                            "avx2 model {model} slot {slot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One rANS decode as first written: scan for the bucket, divide for the
+    /// symbol, rebuild its frequency and start from the symbol.
+    fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
+        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+        let slot = x & 0xffff;
+        let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
+        let sym = match b {
+            0 => 0,
+            1 => 1,
+            _ => (1u32 << (b - 1)) + (slot - start[b]) / freq[b],
+        } as u8;
+        let (f, c) = if sym == 0 {
+            (freq[0] - 1, 1)
+        } else {
+            let k = (8 - sym.leading_zeros()) as usize;
+            let f = freq[k];
+            (
+                f,
+                ((u32::from(sym) - (1 << (k - 1))) * f + start[k]) & 0xffff,
+            )
+        };
+        (
+            sym,
+            (x >> 16).wrapping_mul(f).wrapping_sub(c).wrapping_add(slot),
+        )
+    }
+
+    /// A payload step decodes the symbol and state the first version did, for
+    /// every model and slot of the shipped tables and ours, at assorted states.
+    #[test]
+    fn payload_step_matches_the_reference_decode() {
+        for t in [
+            Tables::builtin().unwrap(),
+            Tables::parse(&tables()).unwrap(),
+        ] {
+            for model in 0..MODELS as u8 {
+                for high in [0x100u32, 0x1234, 0xffff] {
+                    for slot in 0..1u32 << 16 {
+                        let x = high << 16 | slot;
+                        if x <= LOW {
+                            continue;
+                        }
+                        let mut lane = Lane {
+                            phase: 3,
+                            model,
+                            x,
+                            left: 1,
+                            ..Default::default()
+                        };
+                        lane.step(&t, bucket_of);
+                        let (sym, next) = reference_decode(&t, model, x);
+                        assert_eq!(
+                            (lane.out, lane.x),
+                            (Some(sym), next),
+                            "model {model} x {x:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pseudo-random records that fit each lane's alphabet; BC7 keeps control
+    /// code 0 (mode 6), the only one the synthetic tables define.
+    fn random_records(widths: &[u8], per: usize, blocks: usize, bc7: bool) -> Vec<Vec<u8>> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        (0..blocks)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..widths.len() * per)
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let alphabet = 1u32 << (widths[k / per] + 1);
+                        (seed as u32 % alphabet) as u8
+                    })
+                    .collect();
+                if bc7 {
+                    r[30] = 0;
+                    r[31] = 0;
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// The fast paths decode exactly what one lane step at a time does, on
+    /// every format's lane layout, with short and long fragments.
+    #[test]
+    fn every_layout_round_trips_through_the_lanes() {
+        let t = Tables::parse(&tables()).unwrap();
+        let layouts: [(&[u8], usize); 6] = [
+            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            (&BC4_LANES, 1),
+            (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        for (widths, per) in layouts {
+            for blocks in [1, 2, 17, 300, 1000] {
+                let records = random_records(widths, per, blocks, false);
+                let src = stream(&t, widths, per, &records);
+                let mut got = vec![0u8; records.concat().len()];
+                let mut next = src.iter().copied();
+                lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
+                assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
+            }
+        }
+    }
+
+    /// Decode throughput on synthetic streams (no game data):
+    /// `cargo test --release -p leonida-formats bcpack_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_throughput() {
+        let t = Tables::parse(&tables()).unwrap();
+        let cases: [(u8, &[u8], usize, usize); 3] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            (4, &BC4_LANES, 1, 8),
+            (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
+        ];
+        for (bc, widths, per, block) in cases {
+            // One fragment per lane holds at most 65792 bytes.
+            let blocks = 1 << 14;
+            let records = random_records(widths, per, blocks, bc == 7);
+            let src = stream(&t, widths, per, &records);
+            let mut dst = vec![0u8; blocks * block];
+            decode(bc, &src, &mut dst, &t).unwrap();
+            let runs = 40;
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+            }
+            let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+            println!(
+                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                (blocks * block) as f64 / secs / 1e6,
+                secs * 1e9 / blocks as f64
+            );
+        }
+    }
+
+    /// The plain formats' (BC1, BC3, BC4, BC5) block loops as they were before
+    /// their masks, quads and packing were made cheaper.
+    mod reference_plain {
+        use super::*;
+
+        const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
+        const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
+
+        pub struct Widths {
+            ep: [u8; 8],
+            ix: [u8; 32],
+            paired: bool,
+        }
+
+        const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
+            let mut ix = [0; 32];
+            let mut k = 0;
+            while k < ix3 + ix2 {
+                ix[k] = if k < ix3 { 3 } else { 2 };
+                k += 1;
+            }
+            Widths { ep, ix, paired }
+        }
+
+        const BC1: Widths = widths([5, 6, 5, 5, 6, 5, 0, 0], 0, 16, false);
+        const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
+        const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
+        const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
+
+        fn interleave(a: u8, b: u8) -> u8 {
+            let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
+            spread(a) | spread(b) << 1
+        }
+
+        fn references(s: &[u8], paired: bool) -> (usize, usize) {
+            let (d, ix) = if paired {
+                (interleave(s[0], s[1]), interleave(s[2], s[3]))
+            } else {
+                (s[0], s[1])
+            };
+            let delta = (d >> 1) ^ (d & 1).wrapping_neg();
+            (usize::from(ix.wrapping_add(delta)), usize::from(ix))
+        }
+
+        fn zz(v: u8, bits: u32) -> u8 {
+            let mask = ((1u32 << bits) - 1) as u8;
+            ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
+        }
+
+        pub fn plain<'a>(
+            records: impl Iterator<Item = &'a [u8]>,
+            out: impl Iterator<Item = &'a mut [u8]>,
+            dictionary: &[Plain],
+            w: &Widths,
+            residual: impl Fn(&[u8]) -> Plain,
+            pack: fn(&Plain, &mut [u8]),
+        ) -> Result<(), Error> {
+            let mut history = vec![Plain::default(); HISTORY];
+            let zero = Plain::default();
+            for (i, (s, block)) in records.zip(out).enumerate() {
+                let (ep_ref, ix_ref) = references(s, w.paired);
+                let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
+                let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+                let mut v = residual(s);
+                for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
+                    *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+                }
+                for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
+                    *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+                }
+                history[i % HISTORY] = v;
+                pack(&v, block);
+            }
+            Ok(())
+        }
+
+        fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
+            for (q, &sym) in s.iter().enumerate() {
+                let v = rank[usize::from(sym)];
+                let base = (q >> 1) * 8 + (q & 1) * 2;
+                for (k, p) in [0, 1, 4, 5].into_iter().enumerate() {
+                    ix[base + p] = v >> (2 * k) & 3;
+                }
+            }
+        }
+
+        fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
+            for (k, &sym) in s.iter().enumerate() {
+                let v = rank[usize::from(sym & 63)];
+                ix[2 * k] = v & 7;
+                ix[2 * k + 1] = v >> 4 & 7;
+            }
+        }
+
+        pub fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
+            let mut v = Plain::default();
+            for (k, bits) in [5, 6, 5, 5, 6, 5].into_iter().enumerate() {
+                v.ep[k] = zz(s[2 + k], bits);
+            }
+            quads(&t.rank1, &s[8..12], &mut v.ix);
+            v
+        }
+
+        pub fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
+            let mut v = Plain {
+                ep: [
+                    zz(s[14], 5),
+                    zz(s[16], 6),
+                    zz(s[18], 5),
+                    zz(s[15], 5),
+                    zz(s[17], 6),
+                    zz(s[19], 5),
+                    zz(s[4], 8),
+                    zz(s[5], 8),
+                ],
+                ..Default::default()
+            };
+            pairs(&t.rank3a, &s[6..14], &mut v.ix[..16]);
+            quads(&t.rank3c, &s[20..24], &mut v.ix[16..]);
+            v
+        }
+
+        pub fn bc4_residual(t: &Tables, s: &[u8]) -> Plain {
+            let mut v = Plain::default();
+            v.ep[..2].copy_from_slice(&[zz(s[2], 8), zz(s[3], 8)]);
+            pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
+            v
+        }
+
+        pub fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
+            let mut v = Plain::default();
+            for k in 0..4 {
+                v.ep[k] = zz(s[4 + k], 8);
+            }
+            pairs(&t.rank5, &s[8..24], &mut v.ix);
+            v
+        }
+
+        fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
+            let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
+            let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
+            let bits = (0..16).fold(0, |acc, p| {
+                acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
+            });
+            out[..2].copy_from_slice(&c0.to_le_bytes());
+            out[2..4].copy_from_slice(&c1.to_le_bytes());
+            out[4..8].copy_from_slice(&bits.to_le_bytes());
+        }
+
+        fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
+            let bits = (0..16).fold(0u64, |acc, p| {
+                acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
+            });
+            let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits;
+            out[..8].copy_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn bc1_pack(v: &Plain, out: &mut [u8]) {
+            bc1_color(&v.ep, &v.ix, out);
+        }
+
+        pub fn bc3_pack(v: &Plain, out: &mut [u8]) {
+            bc4_alpha(v.ep[6], v.ep[7], &v.ix[..16], &mut out[..8]);
+            bc1_color(&v.ep, &v.ix[16..], &mut out[8..]);
+        }
+
+        pub fn bc4_pack(v: &Plain, out: &mut [u8]) {
+            bc4_alpha(v.ep[0], v.ep[1], &v.ix, out);
+        }
+
+        pub fn bc5_pack(v: &Plain, out: &mut [u8]) {
+            bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut out[..8]);
+            bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
+        }
+
+        /// What `decode` does after the lanes, for `bc` (1, 3, 4 or 5).
+        pub fn post(bc: u8, t: &Tables, records: &[u8], out: &mut [u8]) -> Result<(), Error> {
+            let (stride, block) = post_sizes(bc);
+            let records = records.chunks_exact(stride);
+            let out = out.chunks_exact_mut(block);
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                _ => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            }
+        }
+    }
+
+    /// Record and block sizes of the plain formats.
+    fn post_sizes(bc: u8) -> (usize, usize) {
+        match bc {
+            1 => (12, 8),
+            3 => (24, 16),
+            4 => (12, 8),
+            _ => (24, 16),
+        }
+    }
+
+    /// What `decode` does after the lanes, for `bc` (1, 3, 4 or 5), through the
+    /// code under test.
+    fn plain_post(bc: u8, t: &Tables, records: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let (stride, block) = post_sizes(bc);
+        let records = records.chunks_exact(stride);
+        let out = out.chunks_exact_mut(block);
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            _ => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        }
+    }
+
+    /// A small, fixed-seed generator for the block tests.
+    struct PostRng(u64);
+
+    impl PostRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// The shipped tables, or tables whose rank tables and dictionaries hold
+    /// any byte.
+    fn wild_plain_tables(rng: &mut PostRng) -> Tables {
+        let mut t = Tables::builtin().unwrap();
+        for v in t
+            .rank1
+            .iter_mut()
+            .chain(&mut t.rank3a)
+            .chain(&mut t.rank3c)
+            .chain(&mut t.rank4)
+            .chain(&mut t.rank5)
+        {
+            *v = rng.next() as u8;
+        }
+        for dictionary in [&mut t.bc1, &mut t.bc3, &mut t.bc4, &mut t.bc5] {
+            for p in dictionary.iter_mut() {
+                for v in p.ep.iter_mut().chain(&mut p.ix) {
+                    *v = rng.next() as u8;
+                }
+            }
+        }
+        t
+    }
+
+    /// The plain formats' block loops give the reference's bytes for the
+    /// shipped tables and for tables of arbitrary ranks and dictionaries
+    /// (history wraps: more blocks than the 256 it keeps).
+    #[test]
+    fn plain_blocks_match_the_reference() {
+        let mut rng = PostRng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..16 {
+            let t = if round == 0 {
+                Tables::builtin().unwrap()
+            } else {
+                wild_plain_tables(&mut rng)
+            };
+            for bc in [1, 3, 4, 5] {
+                let (stride, block) = post_sizes(bc);
+                let blocks = 700;
+                let records: Vec<u8> = (0..blocks * stride).map(|_| rng.next() as u8).collect();
+                let mut got = vec![0u8; blocks * block];
+                let mut want = vec![0u8; blocks * block];
+                plain_post(bc, &t, &records, &mut got).unwrap();
+                reference_plain::post(bc, &t, &records, &mut want).unwrap();
+                assert!(got == want, "BC{bc}, round {round}");
+            }
+        }
+    }
+
+    /// The plain formats' block loops against the reference on the shipped
+    /// tables:
+    /// `cargo test --release -p leonida-formats plain_post_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn plain_post_throughput() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = PostRng(0x1234_5678_9abc_def1);
+        let blocks = 1 << 14;
+        for bc in [1, 3, 4, 5] {
+            let (stride, block) = post_sizes(bc);
+            let random: Vec<u8> = (0..blocks * stride).map(|_| rng.next() as u8).collect();
+            // Random bytes pick random references: the branches that pick
+            // them are never right. Without references they always are.
+            let mut plain = random.clone();
+            for record in plain.chunks_exact_mut(stride) {
+                record[..if bc == 3 || bc == 5 { 4 } else { 2 }].fill(0);
+            }
+            for (what, records) in [("random references", &random), ("no references", &plain)] {
+                let mut dst = vec![0u8; blocks * block];
+                let mut want = vec![0u8; blocks * block];
+                reference_plain::post(bc, &t, records, &mut want).unwrap();
+                plain_post(bc, &t, records, &mut dst).unwrap();
+                assert!(dst == want, "BC{bc}, {what}");
+                // Alternating batches, the fastest of each (the machine is not ours alone).
+                let (mut old, mut new) = (f64::MAX, f64::MAX);
+                for _ in 0..40 {
+                    let started = std::time::Instant::now();
+                    for _ in 0..3 {
+                        reference_plain::post(bc, &t, std::hint::black_box(records), &mut dst)
+                            .unwrap();
+                    }
+                    old = old.min(started.elapsed().as_secs_f64() / 3.0);
+                    let started = std::time::Instant::now();
+                    for _ in 0..3 {
+                        plain_post(bc, &t, std::hint::black_box(records), &mut dst).unwrap();
+                    }
+                    new = new.min(started.elapsed().as_secs_f64() / 3.0);
+                }
+                let (old, new) = (old * 1e9 / blocks as f64, new * 1e9 / blocks as f64);
+                println!(
+                    "BC{bc} blocks, {what}: reference {old:.1} ns/block, now {new:.1} ns/block ({:.2}x)",
+                    old / new
+                );
+            }
+        }
+    }
+
+    /// The eight-at-a-time index codes are the code tables' entries, for
+    /// every byte at every position (the bytes beside it any).
+    #[test]
+    fn index_codes_are_the_tables() {
+        const BC1_CODE: [u8; 4] = [0, 2, 3, 1];
+        let mut rng = PostRng(0x0123_4567_89ab_cdef);
+        for x in 0..=255u8 {
+            for at in 0..8 {
+                let mut bytes = rng.next().to_le_bytes();
+                bytes[at] = x;
+                let word = u64::from_le_bytes(bytes);
+                let one = bc1_codes(word & 0x0303_0303_0303_0303).to_le_bytes();
+                let four = bc4_codes(word).to_le_bytes();
+                for k in 0..8 {
+                    assert_eq!(
+                        one[k],
+                        BC1_CODE[usize::from(bytes[k] & 3)],
+                        "BC1 {bytes:?} at {k}"
+                    );
+                    assert_eq!(
+                        u64::from(four[k]),
+                        BC4_CODE[usize::from(bytes[k] & 7)],
+                        "BC4 {bytes:?} at {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The packers put a byte's field where its position says.
+    #[test]
+    fn index_codes_pack_by_position() {
+        let mut rng = PostRng(0xfeed_face_cafe_beef);
+        for _ in 0..20_000 {
+            let word = rng.next();
+            let (two, three) = (word & 0x0303_0303_0303_0303, word & 0x0707_0707_0707_0707);
+            let bytes = word.to_le_bytes();
+            let want2: u64 = (0..8).map(|k| u64::from(bytes[k] & 3) << (2 * k)).sum();
+            let want3: u64 = (0..8).map(|k| u64::from(bytes[k] & 7) << (3 * k)).sum();
+            assert_eq!(pack2(two), want2);
+            assert_eq!(pack3(three), want3);
+        }
+        assert_eq!(pack2(0x0303_0303_0303_0303), 0xffff);
+        assert_eq!(pack3(0x0707_0707_0707_0707), 0xff_ffff);
+    }
+
+    /// Compares with reference outputs made outside the repository:
+    /// `LEONIDA_BCPACK_TABLES` (the table file) and `LEONIDA_BCPACK_CASES`, a
+    /// directory of `<name>.bc<n>` packed chunks with `<name>.out` beside them.
+    #[test]
+    #[ignore = "needs the format tables and reference chunks"]
+    fn reference_chunks() {
+        let tables = std::env::var_os("LEONIDA_BCPACK_TABLES").expect("LEONIDA_BCPACK_TABLES");
+        let cases = std::env::var_os("LEONIDA_BCPACK_CASES").expect("LEONIDA_BCPACK_CASES");
+        let t = Tables::parse(&std::fs::read(tables).unwrap()).unwrap();
+        let mut n = 0;
+        for entry in std::fs::read_dir(cases).unwrap() {
+            let path = entry.unwrap().path();
+            let Some(bc) = path
+                .extension()
+                .and_then(|e| e.to_str()?.strip_prefix("bc")?.parse().ok())
+            else {
+                continue;
+            };
+            let want = std::fs::read(path.with_extension("out")).unwrap();
+            let mut got = vec![0u8; want.len()];
+            decode(bc, &std::fs::read(&path).unwrap(), &mut got, &t).unwrap();
+            assert!(got == want, "{}", path.display());
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    /// The BC7 dictionary as Microsoft's decoder reads it: all 32 slots in
+    /// order, so in every entry but the first pixel 0 holds the word that
+    /// repeats the two index widths, and set 1 never has index bits.
+    /// (Checked against that decoder on 381 of the title's streams: every
+    /// block alike this way, 73 % unlike with that word skipped.)
+    #[test]
+    fn bc7_dictionary_indices_line_up() {
+        let t = Tables::builtin().unwrap();
+        // Entry 0 has no repeated widths: its indices start at once.
+        let (ep0, ix0) = &t.bc7[0];
+        assert_eq!(ep0.ctrl, 0);
+        assert_eq!(ix0.bits, [4, 0]);
+        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ix0.ix[1], [0; 16]);
+        for (k, (_, ix)) in t.bc7.iter().enumerate().skip(1) {
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(ix.bits[1] == 0 && ix.ix[0][0] == widths, "entry {k}: {:?}", ix.ix);
+        }
+    }
+
+    /// Control bits 4:3 rotate channels in modes 4 and 5 only: in the other modes the
+    /// precisions (and the p-bit) are the mode's whatever those bits hold.
+    #[test]
+    fn bc7_rotation_is_only_of_modes_4_and_5() {
+        for mode in [0u16, 1, 2, 3, 6, 7] {
+            for rot in 1..=3u16 {
+                assert_eq!(bc7_precision(mode | rot << 3), bc7_precision(mode), "mode {mode}, bits {rot}");
+            }
+        }
+        for mode in [4u16, 5] {
+            for rot in 1..=3u16 {
+                let mut want = BC7_BITS[usize::from(mode)];
+                want.swap(3, usize::from(rot) - 1);
+                assert_eq!(bc7_precision(mode | rot << 3), want, "mode {mode}, rotation {rot}");
+            }
+        }
+    }
+
+    /// The BC7 block loop as it was before its index tables and packing were
+    /// made cheaper: one index and one bit at a time.
+    mod reference {
+        use super::*;
+
+        pub fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
+            let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
+            let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
+            let (even, odd) = (z(half(b)), z(half(b >> 1)));
+            if odd_first { [odd, even] } else { [even, odd] }
+        }
+
+        pub fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
+            let up = |v: i16, b: u8| {
+                if b == 0 || b > 16 {
+                    0
+                } else {
+                    (v as u16) << (16 - b)
+                }
+            };
+            let sum = up(cur, bits).wrapping_add(up(refv, ref_bits)) as i16;
+            if bits == 0 { 0 } else { sum >> (16 - bits) }
+        }
+
+        pub fn pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+            let ctrl = ep.ctrl;
+            let mode = ctrl & 7;
+            let subsets = usize::from((ctrl & 0xff) >> 6);
+            let part = usize::from(ctrl >> 8 & 63);
+            let rot = bc7_rotation(ctrl);
+            let mut w = Bits::default();
+            w.put(1 << mode, u32::from(mode) + 1);
+            match mode {
+                0 => w.put(part as u64, 4),
+                1 | 2 | 3 | 7 => w.put(part as u64, 6),
+                4 => {
+                    w.put(rot as u64, 2);
+                    w.put(u64::from(ctrl >> 5 & 1), 1);
+                }
+                5 => w.put(rot as u64, 2),
+                _ => {}
+            }
+            let ends = 2 * subsets;
+            let field = |row: usize, col: usize, p: u8| u64::from(ep.rows[row][col] >> (16 - p));
+            let mut order = [0, 1, 2, 3];
+            if rot != 0 {
+                order.swap(3, rot - 1);
+            }
+            for ch in order {
+                let p = prec[ch];
+                if p == 0 {
+                    continue;
+                }
+                let drop = u32::from(ch == 0 && pbits(mode));
+                for e in 0..ends {
+                    w.put(field(e / 2, 2 * ch + e % 2, p) >> drop, u32::from(p) - drop);
+                }
+            }
+            match mode {
+                1 => (0..subsets).for_each(|row| w.put(field(row, 0, prec[0]) & 1, 1)),
+                m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
+                _ => {}
+            }
+            let anchors: &[u8] = match subsets {
+                2 => &[0, ANCHOR2[part]],
+                3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
+                _ => &[0],
+            };
+            let mut indices = |set: usize| {
+                let bits = ix.bits[set];
+                for (p, &v) in ix.ix[set].iter().enumerate() {
+                    let n = u32::from(bits) - u32::from(anchors.contains(&(p as u8)));
+                    w.put(u64::from(v as u16), n);
+                }
+            };
+            match mode {
+                4 => {
+                    indices(1);
+                    indices(0);
+                }
+                5 => {
+                    indices(0);
+                    indices(1);
+                }
+                _ => indices(0),
+            }
+            out.copy_from_slice(&w.v.to_le_bytes());
+        }
+
+        pub fn bc7<'a>(
+            records: impl Iterator<Item = &'a [u8]>,
+            out: impl Iterator<Item = &'a mut [u8]>,
+            t: &Tables,
+        ) -> Result<(), Error> {
+            let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+            let zero = (Bc7Ep::default(), Bc7Ix::default());
+            for (i, (s, block)) in records.zip(out).enumerate() {
+                let (ep_ref, ix_ref) = references(s, true);
+                let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+                if ctrl == 0 {
+                    return Err(Error("unused BC7 control code"));
+                }
+                let mode = usize::from(ctrl & 7);
+                let subsets = usize::from((ctrl & 0xff) >> 6);
+                let prec = bc7_precision(ctrl);
+                let three = subsets == 3;
+                let or0 = |v: u8| if three { 0 } else { v };
+                let if3 = |v: u8| if three { v } else { 0 };
+                let stored = [
+                    [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+                    [
+                        s[12],
+                        s[13],
+                        s[14],
+                        s[15],
+                        s[16],
+                        s[17],
+                        or0(s[18]),
+                        or0(s[19]),
+                    ],
+                    [
+                        s[20],
+                        s[21],
+                        if3(s[10]),
+                        if3(s[11]),
+                        if3(s[18]),
+                        if3(s[19]),
+                        0,
+                        0,
+                    ],
+                ];
+                let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+                let mut ep = Bc7Ep {
+                    ctrl,
+                    ..Default::default()
+                };
+                let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+                let columns = if prec[3] > 0 { 8 } else { 6 };
+                for c in 0..columns {
+                    let p = prec[c / 2];
+                    if p == 0 {
+                        continue;
+                    }
+                    let mask = 0xffffu16 << (16 - p);
+                    for (row, st) in stored.iter().enumerate().take(subsets) {
+                        let v = st[c];
+                        let residual =
+                            (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
+                        let base = r.rows[if row < common { row } else { 0 }][c] & mask;
+                        ep.rows[row][c] = base.wrapping_add(residual);
+                    }
+                }
+                let bits = BC7_INDEX[mode];
+                let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+                let mut ix = Bc7Ix {
+                    bits,
+                    ..Default::default()
+                };
+                for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
+                    if bits[set] == 0 {
+                        continue;
+                    }
+                    for (k, o) in offsets.into_iter().enumerate() {
+                        for (b, &byte) in s[o..o + 2].iter().enumerate() {
+                            let pair = nibbles(byte, k < 3);
+                            for (h, &v) in pair.iter().enumerate() {
+                                let p = 4 * k + 2 * b + h;
+                                ix.ix[set][p] =
+                                    add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+                            }
+                        }
+                    }
+                }
+                history[i % HISTORY] = (ep, ix);
+                pack(&ep, &ix, prec, block);
+            }
+            Ok(())
+        }
+    }
+
+    /// A small, fixed-seed generator for the block tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Tables whose BC7 control words and dictionary hold any value: every
+    /// mode, subset count, partition and rotation, and reference index widths
+    /// of 0 to 255.
+    fn wild_bc7_tables(rng: &mut Rng) -> Tables {
+        let mut t = Tables::builtin().unwrap();
+        for c in &mut t.ctrl7 {
+            *c = (rng.next() as u16).max(1);
+        }
+        for (ep, ix) in &mut t.bc7 {
+            ep.ctrl = rng.next() as u16;
+            for v in ep.rows.as_flattened_mut() {
+                *v = rng.next() as u16;
+            }
+            ix.bits = [rng.next() as u8, rng.next() as u8];
+            for v in ix.ix.as_flattened_mut() {
+                *v = rng.next() as i16;
+            }
+        }
+        t
+    }
+
+    fn random_bc7_records(rng: &mut Rng, blocks: usize) -> Vec<u8> {
+        (0..blocks * 32).map(|_| rng.next() as u8).collect()
+    }
+
+    /// The BC7 block loop and its packing give the reference's bytes for the
+    /// shipped tables and for tables of arbitrary control words, dictionaries
+    /// and references (history wraps: more blocks than the 256 it keeps).
+    #[test]
+    fn bc7_blocks_match_the_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..24 {
+            let t = if round == 0 {
+                Tables::builtin().unwrap()
+            } else {
+                wild_bc7_tables(&mut rng)
+            };
+            let blocks = 700;
+            let records = random_bc7_records(&mut rng, blocks);
+            let mut got = vec![0u8; blocks * 16];
+            let mut want = vec![0u8; blocks * 16];
+            let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t);
+            let b = reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t);
+            assert_eq!(a, b, "round {round}");
+            assert!(got == want, "round {round}");
+        }
+    }
+
+    /// A control code that no block may use stops the loop at that block, with
+    /// everything before it written as before.
+    #[test]
+    fn bc7_unused_control_code_stops_at_the_same_block() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut t = Tables::builtin().unwrap();
+        let blocks = 300;
+        let records = random_bc7_records(&mut rng, blocks);
+        let code = |s: &[u8]| usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31);
+        t.ctrl7[code(&records[200 * 32..])] = 0;
+        let mut got = vec![0xa5u8; blocks * 16];
+        let mut want = vec![0xa5u8; blocks * 16];
+        let a = bc7(records.chunks_exact(32), got.chunks_exact_mut(16), &t);
+        let b = reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t);
+        assert!(a.is_err());
+        assert_eq!(a, b);
+        assert!(got == want);
+    }
+
+    /// The BC7 block loop against the reference on the shipped tables, per
+    /// mode (every block of the mode's first control code, random references)
+    /// and for every control code the table has:
+    /// `cargo test --release -p leonida-formats bc7_post_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bc7_post_throughput() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let blocks = 1 << 14;
+        let mut dst = vec![0u8; blocks * 16];
+        let mut want = vec![0u8; blocks * 16];
+        let mut run = |name: String, records: &[u8]| {
+            reference::bc7(records.chunks_exact(32), want.chunks_exact_mut(16), &t).unwrap();
+            bc7(records.chunks_exact(32), dst.chunks_exact_mut(16), &t).unwrap();
+            assert!(dst == want, "{name}");
+            // Alternating batches, the fastest of each (the machine is not ours alone).
+            let (mut old, mut new) = (f64::MAX, f64::MAX);
+            for _ in 0..40 {
+                let started = std::time::Instant::now();
+                for _ in 0..3 {
+                    reference::bc7(
+                        std::hint::black_box(records).chunks_exact(32),
+                        dst.chunks_exact_mut(16),
+                        &t,
+                    )
+                    .unwrap();
+                }
+                old = old.min(started.elapsed().as_secs_f64() / 3.0);
+                let started = std::time::Instant::now();
+                for _ in 0..3 {
+                    bc7(
+                        std::hint::black_box(records).chunks_exact(32),
+                        dst.chunks_exact_mut(16),
+                        &t,
+                    )
+                    .unwrap();
+                }
+                new = new.min(started.elapsed().as_secs_f64() / 3.0);
+            }
+            let (old, new) = (old * 1e9 / blocks as f64, new * 1e9 / blocks as f64);
+            println!(
+                "BC7 {name}: reference {old:.1} ns/block, now {new:.1} ns/block ({:.2}x)",
+                old / new
+            );
+        };
+        let code_of = |s: &[u8]| usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31);
+        for mode in 0..8u16 {
+            let code = (0..512)
+                .find(|&c| t.ctrl7[c] != 0 && t.ctrl7[c] & 7 == mode)
+                .unwrap();
+            let mut records = random_bc7_records(&mut rng, blocks);
+            for s in records.chunks_exact_mut(32) {
+                s[30] = (code & 31) as u8;
+                s[31] = (code >> 5) as u8;
+                assert_eq!(code_of(s), code);
+            }
+            run(format!("mode {mode}"), &records);
+        }
+        let mut records = random_bc7_records(&mut rng, blocks);
+        for s in records.chunks_exact_mut(32) {
+            while t.ctrl7[code_of(s)] == 0 {
+                s[30] = rng.next() as u8;
+                s[31] = rng.next() as u8;
+            }
+        }
+        run("all control codes".to_string(), &records);
+    }
+}

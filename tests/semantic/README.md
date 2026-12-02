@@ -24,6 +24,19 @@ not a regression test. `tests/test_semantic_translator_use.py` enforces this; th
 files whose subject is hand-written SPIR-V are listed there with a reason. The guard checks that a file reaches the
 translator, not that every assertion depends on it.
 
+On CPython 3.12, 3.13.0 to 3.13.15 and 3.14.0 to 3.14.7 `support.py` loads the modules of `tools/` through
+`piecewise_parse.py`. There the tokenizer copies the rest of a source string at every f-string field (fixed in
+3.13.16, 3.14.8 and 3.15.0, gh-155525; CI runs 3.12, which keeps it), so a process that finds no valid `.pyc` of
+`tools/rdna2spirv.py` spends 7 s parsing it: after every edit of the translator (most files here set
+`sys.dont_write_bytecode`, so they do not leave a new one), for each mutant of `test_mutations.py`, and always where
+`PYTHONDONTWRITEBYTECODE` is set. `piecewise_parse.py` parses a source in pieces of 300 lines and joins them into the
+tree a whole-file parse gives: under 1 s for the translator, and the same code object.
+`tests/test_piecewise_parse.py` compares the trees for every Python file of the repository and the code objects for
+some. A file that imports `rdna2spirv` before `support`, or without it, still pays the 7 s. The tests under `tests/`
+that read the translator's syntax tree (`test_runtime_paths.py`, `test_isa_coverage.py`,
+`test_shader_stage_resume.py`, `test_cmake_translator_deps.py`, `test_resource_hygiene.py`) call
+`piecewise_parse.parse` where they would call `ast.parse`, for the same reason: no `.pyc` helps a parse.
+
 What they check (`tools/rdna2spirv.py` on pixel, vertex, compute and other stages, wave32 and wave64, mostly one
 instruction family per file; the list below describes some of them, not every file):
 
@@ -157,6 +170,11 @@ instruction family per file; the list below describes some of them, not every fi
   `ds_read2st64_b32`) and runs 32 lanes in lockstep; the 16 words come from a byte-level LDS model of the ISA rules
   and match what an RTX 4070 SUPER (driver 610.88) wrote. Three SPIR-V sabotages (zero-extending `_i8`/`_i16`, no
   high-half shift for `_d16_hi`, `st64` offset in dwords) must change the result.
+- `test_ds_permute_eager.py` (SHADER-PERMUTE-EAGER) checks that `ds_permute_b32` stores both subgroup shuffles of each
+  source lane before a select reads them, in a wave32 and a wave64 compute shader and a pixel shader, with
+  `test_dpp_eager_subgroup.py`'s model of SPIRV-Cross's single-use forwarding; the module with the stores taken out
+  again has all 64 shuffles in a ternary's arm. It also runs the stored form against `test_ds_permute.py`'s ISA
+  model with EXEC narrowed, sources that are off and a collision.
 - `test_negative_controls.py` sabotages the translated SPIR-V text and requires the result to change.
 - `test_mutations.py` sabotages a temporary copy of `tools/` (13 regressions across SDWA, min3/max3, `v_bfe_i32`,
   `v_pk_fma_f16`, `v_fma_f16 op_sel`, `v_subrev_co_ci_u32`, `v_cmpx_eq_u64`, `v_mul_i32_i24`, `v_ffbh_i32`,
@@ -176,12 +194,24 @@ instruction family per file; the list below describes some of them, not every fi
   modifiers on `v_cvt_f32_ubyte*`/`u32`/`f16` and `v_rcp_iflag_f32`), found by `tools/f32_fuzz.py` (FUZZ-3), and
   tests the interpreter's float operations against GLSL.std.450 (signed zeros, undefined inputs, a single-rounding
   `Fma`).
+- `test_fma_fused_fixture.py` (TEST-FMA-FUSED-F16-RUNTIME) runs the GPU test `cs_fma_fused` in the interpreter with
+  the four operand words of its header and expects the header's eight words, and checks that every register one of
+  its multiply-adds reads comes from `s4..s7`: with three literal operands the f16 one was a compile-time constant,
+  which MoltenVK 1.4.2 gets wrong (`docs/testing.md`, Known problems).
+- `test_valu_div_fixup.py` runs hand-written `v_div_fixup_f32` listings through the translator and asserts the
+  pure-integer lowering's op order, classification constants and NaN priority (`NaN(S2)` above `NaN(S1)` above
+  `0/0`, read off the dataflow) on the emitted SPIR-V, then one word per measured rule through
+  `spirv_mini_interp` (TEST-545: it replaces a hand-written Python model of the fixup that never ran the
+  translator, so it passed whatever the translator did).
 - `test_fixtures.py` checks `tests/semantic/fixtures/disasm/*.s` equals what `regen_fixtures.py` makes from
   `runtime/test/shaders/*.asm` (`python tests/semantic/regen_fixtures.py` rewrites them).
 - `test_dpp_eager_subgroup.py` (SHADER-529) checks that no DPP ballot or shuffle is left where SPIRV-Cross
   (MoltenVK) would inline it into a short-circuiting `&&`/`||` or a ternary's arm, for 11 DPP16/DPP8 forms with
   and without a lane off in EXEC, using a model of SPIRV-Cross's single-use forwarding (its own tests cover the
   model). It also runs the same programs in `spirv_wave_interp.py` against a plain-Python DPP reference.
+- `test_wave_mask_eager.py` (SHADER-WAVEMASK-EAGER) does the same for the whole-wave mask gather: `v_mbcnt`,
+  `s_bcnt1` and `s_ff1` of a compare mask, of VCC and of EXEC, read while EXEC is narrowed, leave no subgroup op in
+  a ternary's arm, in a compute, a vertex and a pixel shader, and `v_mbcnt` counts the lanes that are off.
 
 Limits: single lane (or lanes in lockstep, one instruction per lane per round, that exchange values only through
 `OpGroupNonUniformShuffle`, `Ballot`, `Any`, `All` and `BitwiseOr` Reduce), control flow followed one branch at a time (the fragment-exit discard test, the compute

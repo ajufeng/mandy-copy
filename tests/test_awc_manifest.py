@@ -91,6 +91,23 @@ class ManifestTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", TOOL, *args], capture_output=True,
                               text=True, errors="replace", timeout=60)
 
+    def test_music_id_collisions_keep_every_channel_and_manifest_row(self):
+        regular = entries(with_music=False)[-1]
+        desc, audio = music_blob([0x30, 0x30], 960, 48000)
+        audio = bytearray(audio)
+        audio[2050] = 0x78
+        audio[4098] = 0x7C
+        bank = Path(self.tmp.name) / "mix.awc"
+        bank.write_bytes(build_bank([regular, (0x50, [(0x48, desc), (0x55, audio)])]))
+        awc_manifest.awc_opus.export_bank(bank, self.tmp.name)
+        files = sorted((bank.parent / "mix").glob("*.ogg"))
+        self.assertEqual([p.stem for p in files], ["00000030", "00000030~2", "00000030~3"])
+        self.assertEqual([p.read_bytes()[-1] for p in files], [0xF8, 0x78, 0x7C])
+        rows = awc_manifest._bank_rows(bank, bank.name)
+        self.assertEqual([row["streamed_music"] for row in rows], [False, True, True])
+        for path, row in zip(files[1:], rows[1:]):
+            self.assertIn(path.stem, row["notes"])
+
     def test_csv_rows_codecs_and_bad_bank_skip(self):
         bank = self.write_bank()
         with open(os.path.join(self.tmp.name, "bad.awc"), "wb") as f:
@@ -372,24 +389,29 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(f.read(), previous)
         self.assertEqual(os.listdir(self.tmp.name), ["manifest.json"])
 
-    def test_failed_replace_removes_the_staging_file_and_keeps_the_manifest(self):
+    def test_failed_replace_of_read_only_staged_manifest_removes_writable_temp(self):
         out = os.path.join(self.tmp.name, "manifest.json")
         previous = '{"previous": true}\n'
         with open(out, "w", encoding="utf-8") as f:
             f.write(previous)
-        made_writable = []
+        staged_modes = []
         real_chmod = os.chmod
 
         def chmod(path, mode, *args, **kwargs):
-            if isinstance(path, str) and os.path.basename(path).startswith(".awc_manifest-") and mode == 0o600:
-                made_writable.append(path)
+            if isinstance(path, str) and os.path.basename(path).startswith(".awc_manifest-"):
+                staged_modes.append((path, mode))
             return real_chmod(path, mode, *args, **kwargs)
 
-        with mock.patch.object(awc_manifest, "replace_retry", side_effect=OSError("replace denied")), \
+        def denied_replace(staged, _destination):
+            os.chmod(staged, 0o444)
+            raise OSError("replace denied")
+
+        with mock.patch.object(awc_manifest, "replace_retry", side_effect=denied_replace), \
                 mock.patch.object(awc_manifest.os, "chmod", chmod):
             with self.assertRaises(OSError):
                 awc_manifest.write_manifest([], 0, 0, "json", out)
-        self.assertEqual(len(made_writable), 1)
+        self.assertEqual([mode for _, mode in staged_modes[-2:]], [0o444, 0o600])
+        self.assertEqual(staged_modes[-2][0], staged_modes[-1][0])
         with open(out, encoding="utf-8") as f:
             self.assertEqual(f.read(), previous)
         self.assertEqual(os.listdir(self.tmp.name), ["manifest.json"])
@@ -438,6 +460,43 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("0 banks, 0 streams, 0 streamed-music channels", p.stderr)
         self.assertEqual(p.stdout.splitlines()[0], ",".join(HEADER))
+
+    def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        path = os.path.join(self.tmp.name, "manifest.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"initial": 1}\n')
+        os.chmod(path, 0o444)
+
+        real_unlink = os.unlink
+
+        def windows_strict_unlink(p):
+            mode = os.stat(p).st_mode
+            if not (mode & 0o200):
+                raise PermissionError(13, f"Access is denied: {p}")
+            return real_unlink(p)
+
+        with mock.patch.object(awc_manifest, "replace_retry", side_effect=OSError(13, "Permission denied")), \
+             mock.patch("os.unlink", side_effect=windows_strict_unlink):
+            with self.assertRaises(OSError):
+                awc_manifest.write_manifest([], 0, 0, "json", path)
+
+        leftover = [f for f in os.listdir(self.tmp.name) if f.startswith(".awc_manifest-")]
+        self.assertEqual(leftover, [])
+
+    def test_publish_applies_published_mode_on_windows(self):
+        path = os.path.join(self.tmp.name, "manifest_win.json")
+        chmod_calls = []
+        real_chmod = os.chmod
+
+        def track_chmod(p, mode):
+            chmod_calls.append((str(p), mode))
+            real_chmod(p, mode)
+
+        with mock.patch("os.name", "nt"), \
+             mock.patch.object(awc_manifest, "published_mode", return_value=0o640), \
+             mock.patch("os.chmod", side_effect=track_chmod):
+            awc_manifest.write_manifest([], 0, 0, "json", path)
+        self.assertTrue(any(".awc_manifest-" in p and mode == 0o640 for p, mode in chmod_calls), chmod_calls)
 
 
 if __name__ == "__main__":

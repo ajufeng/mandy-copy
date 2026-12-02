@@ -130,15 +130,17 @@ def put(state, a, k, wave64=True):
 
 def _maskable_b32(x):
     return x["k"] in ("sgpr", "imm") or (
-        x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") == "null")
+        x["k"] == "special" and (x.get("t", "").startswith(("exec", "vcc")) or x.get("t") in ("null", "m0", "scc", "src_scc"))
     )
 
 
-def lane_slot(vgpr, lane):
+def lane_slot(vgpr, lane, wave64=True):
     """State key for a mask parked in one lane of a VGPR, or None unless both operands are plain."""
-    if vgpr["k"] != "vgpr" or lane["k"] != "imm":
+    if vgpr["k"] != "vgpr" or vgpr.get("n", 1) != 1 or lane["k"] != "imm":
         return None
-    return ("lane", vgpr["r"], lane["v"] & 63)
+    if vgpr.get("abs") or vgpr.get("neg") or lane.get("abs") or lane.get("neg"):
+        return None
+    return ("lane", vgpr["r"], lane["v"] & (63 if wave64 else 31))
 
 
 def wave32_vcc_pair_op(op, args):
@@ -159,6 +161,9 @@ def step(state, ins, wave64=True):
     op, a = base_op(ins["op"]), ins["args"]
     if not a or op.startswith(NO_DESTINATION):
         return
+    if op == TO_DATA:                                   # the wave's bits of a mask: data, the same in every lane
+        put(state, a[0], None, wave64)
+        return
     if ins.get("vcc_data_pair"):
         # Gen materializes both scalar words (including a source mask's lane bits).
         put(state, a[0], None, wave64)
@@ -176,16 +181,18 @@ def step(state, ins, wave64=True):
     if op == "v_readfirstlane_b32" and len(a) == 2:                             # sD = vS, the same in every lane
         put(state, a[0], kind(state, a[1], wave64), wave64)
         return
-    if op == "v_writelane_b32" and len(a) == 3 and lane_slot(a[0], a[2]):       # vD[lane] = sS
-        state.pop(("v", a[0]["r"]), None)
-        k = kind(state, a[1], wave64)
-        if k is None:
-            state.pop(lane_slot(a[0], a[2]), None)
-        else:
-            state[lane_slot(a[0], a[2])] = k
-        return
+    if op == "v_writelane_b32" and len(a) == 3:                                 # vD[lane] = sS
+        slot = lane_slot(a[0], a[2], wave64)
+        if slot is not None:
+            state.pop(("v", a[0]["r"]), None)
+            k = kind(state, a[1], wave64)
+            if k is None:
+                state.pop(slot, None)
+            else:
+                state[slot] = k
+            return
     if op == "v_readlane_b32" and len(a) == 3:                                  # sD = vS[lane]
-        put(state, a[0], state.get(lane_slot(a[1], a[2])), wave64)
+        put(state, a[0], state.get(lane_slot(a[1], a[2], wave64)), wave64)
         return
     if op.startswith("v_cmp"):
         # Handle v_cmp before VGPR clobber (defensive for 2-operand forms with implicit vcc).
@@ -268,6 +275,15 @@ def step(state, ins, wave64=True):
             return
         else:
             put(state, a[0], None, wave64)
+    elif op in ("s_bitset0_b32", "s_bitset1_b32"):
+        dk = kind(state, a[0], wave64)
+        dst_t = a[0].get("t") if a[0]["k"] == "special" else None
+        if dk in MASK_KINDS:
+            if wave64 and dst_t in ("vcc_lo", "vcc_hi") and state.get("vcc") in MASK_KINDS:
+                return
+            put(state, a[0], dk, wave64)
+        else:
+            put(state, a[0], None, wave64)
     else:
         put(state, a[0], None, wave64)
         if ((op.startswith("v_") and "_co_" in op)
@@ -275,17 +291,401 @@ def step(state, ins, wave64=True):
             put(state, a[1], MASK, wave64)                      # carry/sign/scale lane mask of VOP3b ops
 
 
-def parked(blocks, masks):
+def parked(blocks, masks, wave64=True):
     """The (vgpr, lane) slots some v_readlane_b32 fetches a mask from, given analyse()'s result."""
     found = set()
     for blk in blocks:
         for ins in blk:
             a = ins["args"]
             if base_op(ins["op"]) == "v_readlane_b32" and len(a) == 3:
-                slot = lane_slot(a[1], a[2])
+                slot = lane_slot(a[1], a[2], wave64)
                 if slot in masks.get(id(ins), ()):
                     found.add(slot[1:])
     return sorted(found)
+
+
+VGPR_MOVREL = ("v_movrels_b32", "v_movreld_b32", "v_movrelsd_b32", "v_movrelsd_2_b32", "v_swaprel_b32")
+
+
+def scalar_spills(blocks, succ=None, wave64=True):
+    """The (vgpr, lane) slots of pure scalar-spill VGPRs: VGPRs touched only by constant-lane v_writelane_b32
+    (non-VGPR source) and constant-lane v_readlane_b32, never read or written as a vector operand, never aliased by
+    v_movrel*/v_swaprel_b32, and with every v_readlane_b32 lane definitely written on all paths before it is read.
+
+    On RDNA2 hardware v_writelane_b32 / v_readlane_b32 ignore EXEC and access physical lane K even when lane K is
+    inactive (e.g. a small triangle launching fewer than 32 fragment lanes or after a dither/alpha discard). In
+    Vulkan SPIR-V, OpGroupNonUniformShuffle from an inactive invocation is undefined and reads stale VGPR bits.
+    Parking these slots in the %sgpr array makes every wave32/wave64 stage exact regardless of active lanes."""
+    mask = 63 if wave64 else 31
+    written = {}
+    disqualified = set()
+    movrel_min = None
+    for blk in blocks:
+        for ins in blk:
+            op = base_op(ins["op"])
+            a = ins["args"]
+            if op in VGPR_MOVREL:
+                for x in a:
+                    if x.get("k") == "vgpr":
+                        movrel_min = x["r"] if movrel_min is None else min(movrel_min, x["r"])
+            if (op == "v_writelane_b32" and len(a) == 3
+                    and a[0].get("k") == "vgpr" and a[0].get("n", 1) == 1
+                    and a[2].get("k") == "imm" and not (a[2].get("neg") or a[2].get("abs"))
+                    and a[1].get("k") != "vgpr"):
+                written.setdefault(a[0]["r"], set()).add(a[2]["v"] & mask)
+                continue
+            if (op == "v_readlane_b32" and len(a) == 3
+                    and a[0].get("k") != "vgpr"
+                    and a[1].get("k") == "vgpr" and a[1].get("n", 1) == 1
+                    and a[2].get("k") == "imm" and not (a[2].get("neg") or a[2].get("abs"))):
+                continue
+            for x in a:
+                k = x.get("k")
+                if k == "vgpr":
+                    disqualified.update(range(x["r"], x["r"] + x.get("n", 1)))
+                elif k == "vlist":
+                    disqualified.update(x["r"])
+    candidates = {vr for vr in written if vr not in disqualified and (movrel_min is None or vr < movrel_min)}
+    if not candidates:
+        return []
+    # Must-def check over CFG: every v_readlane_b32 of (vr, lane) must be dominated by v_writelane_b32 of (vr, lane)
+    # on every path from entry, so entry-populated input VGPRs read before write are never misclassified.
+    if succ is None:
+        succ = [[i + 1] if i + 1 < len(blocks) else [] for i in range(len(blocks))]
+    entry = [None] * len(blocks)
+    if blocks:
+        entry[0] = set()
+    work = [0] if blocks else []
+    while work:
+        n = work.pop()
+        st = set(entry[n])
+        for ins in blocks[n]:
+            op, a = base_op(ins["op"]), ins["args"]
+            if op == "v_writelane_b32" and len(a) == 3 and a[0].get("k") == "vgpr" and a[0]["r"] in candidates:
+                st.add((a[0]["r"], a[2]["v"] & mask))
+        for s in succ[n]:
+            merged = set(st) if entry[s] is None else (entry[s] & st)
+            if entry[s] is None or merged != entry[s]:
+                entry[s] = merged
+                work.append(s)
+    for n, blk in enumerate(blocks):
+        if entry[n] is None:
+            continue
+        st = set(entry[n])
+        for ins in blk:
+            op, a = base_op(ins["op"]), ins["args"]
+            if op == "v_writelane_b32" and len(a) == 3 and a[0].get("k") == "vgpr" and a[0]["r"] in candidates:
+                st.add((a[0]["r"], a[2]["v"] & mask))
+            elif op == "v_readlane_b32" and len(a) == 3 and a[1].get("k") == "vgpr" and a[1]["r"] in candidates:
+                if (a[1]["r"], a[2]["v"] & mask) not in st:
+                    candidates.discard(a[1]["r"])
+    return sorted((vr, lane) for vr in candidates for lane in written[vr])
+
+
+def definite_spill_reads(blocks, succ=None, wave64=True):
+    """Per-instruction definite constant-lane scalar spill reloads (works on mixed VGPRs too).
+
+    Returns (read_ins_ids, slots) where `read_ins_ids` is the set of `id(ins)` for every constant-lane
+    `v_readlane_b32 sD, vR, K` where `(vR, K)` was definitely written by a constant-lane `v_writelane_b32 vR, sS, K`
+    (non-VGPR source) on every path from entry with no intervening write to `vR` (other than constant-lane
+    `v_writelane_b32` to a different lane). `slots` is the sorted list of `(vR, K)` slots needed by those reads.
+
+    Parking those slots in `%sgpr` avoids `OpGroupNonUniformShuffle` on lanes that may be absent (partial fragment
+    waves, discards, or wave64 lanes >= 32 on 32-wide subgroups) even when the VGPR is reused as a vector register
+    elsewhere in the shader.
+    """
+    mask = 63 if wave64 else 31
+
+    def _const_lane(a):
+        return a.get("k") == "imm" and not (a.get("neg") or a.get("abs"))
+
+    def _kill_vgprs(st, regs):
+        if not regs or not st:
+            return
+        for key in [k for k in st if k[0] in regs]:
+            st.discard(key)
+
+    def _step_spills(st, ins):
+        op, a = base_op(ins["op"]), ins["args"]
+        if op in ("s_swappc_b64", "s_setpc_b64", "s_call_b64"):
+            st.clear()
+            return
+        if not a or op.startswith(NO_DESTINATION):
+            return
+        mods = ins.get("mods", ())
+        if op.startswith(("buffer_load", "tbuffer_load")) and "lds" in mods:
+            return
+        if op.startswith(("buffer_atomic", "global_atomic", "flat_atomic", "image_atomic",
+                          "s_atomic", "s_buffer_atomic")) and "glc" not in mods:
+            return
+        if op.startswith("ds_") and not op.startswith(DS_HAS_DST) and "_rtn" not in op:
+            return
+        if op.startswith("v_cmp") or op == "v_readlane_b32":
+            return
+        if op == "v_writelane_b32" and len(a) == 3 and a[0].get("k") == "vgpr":
+            vr = a[0]["r"]
+            if a[0].get("n", 1) == 1 and _const_lane(a[2]) and a[1].get("k") != "vgpr":
+                st.add((vr, a[2]["v"] & mask))
+            else:
+                _kill_vgprs(st, range(vr, vr + a[0].get("n", 1)))
+            return
+        if op == "v_swap_b32":
+            written = set()
+            for x in a[:2]:
+                if x.get("k") == "vgpr":
+                    written.update(range(x["r"], x["r"] + x.get("n", 1)))
+            _kill_vgprs(st, written)
+            return
+        if op in VGPR_REL_DST:
+            bases = [x["r"] for x in (a[:2] if op == "v_swaprel_b32" else a[:1]) if x.get("k") == "vgpr"]
+            if bases:
+                lo = min(bases)
+                for key in [k for k in st if k[0] >= lo]:
+                    st.discard(key)
+            return
+        k0 = a[0].get("k")
+        if k0 == "vgpr":
+            _kill_vgprs(st, range(a[0]["r"], a[0]["r"] + a[0].get("n", 1)))
+        elif k0 == "vlist":
+            _kill_vgprs(st, set(a[0]["r"]))
+
+    if not blocks:
+        return set(), []
+    if succ is None:
+        succ = [[i + 1] if i + 1 < len(blocks) else [] for i in range(len(blocks))]
+    entry = [None] * len(blocks)
+    entry[0] = set()
+    work = [0]
+    while work:
+        n = work.pop()
+        st = set(entry[n])
+        for ins in blocks[n]:
+            _step_spills(st, ins)
+        for s in succ[n]:
+            merged = set(st) if entry[s] is None else (entry[s] & st)
+            if entry[s] is None or merged != entry[s]:
+                entry[s] = merged
+                work.append(s)
+    read_ids = set()
+    slots = set()
+    for n, blk in enumerate(blocks):
+        if entry[n] is None:
+            continue
+        st = set(entry[n])
+        for ins in blk:
+            op, a = base_op(ins["op"]), ins["args"]
+            if (op == "v_readlane_b32" and len(a) == 3
+                    and a[0].get("k") != "vgpr"
+                    and a[1].get("k") == "vgpr" and a[1].get("n", 1) == 1
+                    and _const_lane(a[2])):
+                slot = (a[1]["r"], a[2]["v"] & mask)
+                if slot in st:
+                    read_ids.add(id(ins))
+                    slots.add(slot)
+            _step_spills(st, ins)
+    return read_ids, sorted(slots)
+
+
+TO_DATA = "s_mask_to_data_b32"   # the translator's own: sD = the real bits of the lane-mask word in sD
+
+
+def _fixpoint(blocks, succ, wave64):
+    """Each block's state on entry (None where it is not reached), as analyse() works it out."""
+    entry = [None] * len(blocks)
+    if blocks:
+        entry[0] = {}
+    work = [0] if blocks else []
+    while work:
+        n = work.pop()
+        state = dict(entry[n])
+        for ins in blocks[n]:
+            step(state, ins, wave64)
+        for s in succ[n]:
+            merged = dict(state) if entry[s] is None else _merge(entry[s], state)
+            if merged != entry[s]:
+                entry[s] = merged
+                work.append(s)
+    return entry
+
+
+def _merge(a, b):
+    """A mask on both paths, or a mask on one and 0 / -1 on the other; anything else is data (left out)."""
+    merged = {}
+    for r in a.keys() & b.keys():
+        a_k, b_k = a[r], b[r]
+        if a_k == b_k:
+            merged[r] = a_k
+        elif a_k == EITHER:
+            merged[r] = b_k
+        elif b_k == EITHER:
+            merged[r] = a_k
+        else:
+            merged[r] = MASK
+    return merged
+
+
+ALL = "all"     # an instruction that may read any SGPR (s_movrels / s_movrelsd: the register comes from M0)
+
+
+def _sgprs(x):
+    if x.get("k") == "sgpr":
+        return set(range(x["r"], x["r"] + x.get("n", 1)))
+    if x.get("k") == "slist":
+        return {r for r in x["r"] if isinstance(r, int)}
+    return set()
+
+
+def _reads_writes(ins):
+    """The SGPR numbers `ins` reads and the ones it surely writes (a destination it may leave alone is read too)."""
+    op, a = base_op(ins["op"]), ins["args"]
+    if op.startswith(("s_movrels", "s_movreld", "s_swappc", "s_setpc", "s_call", "s_cbranch_g_fork")):
+        return ALL, set()
+    if not a:
+        return set(), set()
+    if op.startswith(NO_DESTINATION):
+        reads = set()
+        for x in a:
+            if x is not None:
+                reads |= _sgprs(x)
+        return reads, set()
+    reads = set()
+    for x in a[1:]:
+        if x is not None:
+            reads |= _sgprs(x)
+    # A SOPK read-modify-write, a 16-bit or SDWA/DPP partial write, or a VOP3b carry-out pair: the first operand is
+    # taken as read too, which only ever keeps a register live. (A compare writes its whole mask in any encoding.)
+    if op in ("s_addk_i32", "s_mulk_i32", "s_cmovk_i32") or op.startswith("s_cmov") or "_co_" in op or \
+            (ins["op"].endswith(("_sdwa", "_dpp", "_dpp8")) and not op.startswith("v_cmp")):
+        reads |= _sgprs(a[0])
+        return reads, set()
+    return reads, _sgprs(a[0])
+
+
+def _is_mask_operand(x, masks):
+    if x is None:
+        return False
+    if x.get("k") == "special":
+        return x.get("t", "").startswith(("exec", "vcc"))
+    return x.get("k") == "sgpr" and any(x["r"] + i in masks for i in range(x.get("n", 1)))
+
+
+# The scalar ops that read a register as a whole word of lane bits: the first or last set bit, or how many there are.
+WORD_SCANS = ("s_ff0_i32_b", "s_ff1_i32_b", "s_bcnt0_i32_b", "s_bcnt1_i32_b", "s_flbit_i32")
+
+
+def _numeric_reads(ins, masks):
+    """(reads, through) for insert_data_merges: the SGPR numbers `ins` scans as a whole word of lane bits
+    (WORD_SCANS), which a register taken as data must hold the wave's bits for. `through`: a scalar copy or
+    bitwise op of data, whose sources count only where its result is scanned in turn (`s_xor_b32 s35, s32, s26`
+    then `s_mov_b32 s26, s35`). Other reads are left out. As a mask (EXEC, a bitwise op with a mask, v_cndmask)
+    this lane's 0 / ~0 is exact: the translator takes bit L of a data register there (rdna2spirv's mask_src).
+    `masks`: the registers holding a mask before `ins` (analyse())."""
+    reads, _ = _reads_writes(ins)
+    if reads is ALL:
+        return ALL, False
+    op, a = base_op(ins["op"]), ins["args"]
+    if not a:
+        return set(), False
+    if op.startswith(WORD_SCANS):
+        return reads, False
+    if op.startswith(("s_mov_b", "s_not_b") + BITWISE) and a[0].get("k") == "sgpr" and             not any(_is_mask_operand(x, masks) for x in a[1:]):
+        return reads, True
+    return set(), False
+
+
+def _numeric_live_in(blocks, succ, masks_before):
+    """The SGPR numbers each block may read as a number before writing them (ALL for every one), following scalar
+    copies and bitwise ops of data to where their results are read (_numeric_reads)."""
+    info = [[(_reads_writes(ins)[1], *_numeric_reads(ins, masks_before.get(id(ins), {}))) for ins in blk]
+            for blk in blocks]
+
+    def through(n, live):
+        for w, reads, via in reversed(info[n]):
+            if reads is ALL:
+                return ALL
+            needed = not via or bool(w & live)
+            live = live - w
+            if needed:
+                live = live | reads
+        return live
+
+    live = [set() for _ in blocks]
+    changed = True
+    while changed:
+        changed = False
+        for n in range(len(blocks) - 1, -1, -1):
+            if live[n] is ALL:
+                continue
+            out = set()
+            for s in succ[n]:
+                if live[s] is ALL:
+                    out = ALL
+                    break
+                out |= live[s]
+            new = ALL if out is ALL else through(n, out)
+            if new != live[n]:
+                live[n] = new
+                changed = True
+    return live
+
+
+def insert_data_merges(blocks, succ, branches, wave64=True):
+    """In place: where an SGPR holds a lane mask at the end of a block but is data where a successor begins (a
+    mask on one path to it, a number on another), insert a TO_DATA instruction for it before the block's branch.
+
+    The two kinds of value are kept differently: a mask as this lane's bit (all ones or zero), data as the same
+    number in every lane. Where they meet the register is taken as data, which the path that wrote the mask does
+    not hold. The compiler makes such a merge when it walks the lanes of a ballot with a scalar loop:
+    `s_and_b64 s[26:27], vcc, exec`, then s_ff1_i32_b32 / s_xor_b32 of s26 and `s_mov_b32 s26, sN` on the back
+    edge. The loop's s26 was this lane's 0 / ~0 on the first pass, so each lane found its own first bit and took
+    its own number of passes, where the wave takes one. TO_DATA gathers the wave's real bits into the register
+    (rdna2spirv's lane_mask_word), so the loop sees on every path what the hardware has.
+
+    A register is converted only when every successor takes it as data (one that still reads it as a mask keeps
+    this lane's bit) and some successor may scan its lane bits before writing it (s_ff0 / s_ff1 / s_bcnt0 /
+    s_bcnt1 / s_flbit, also through scalar copies of it: _numeric_reads). The gather is a cross-lane step (a
+    barrier round under --wave64-emulate), and most such merges are only ever read as masks again (written back to
+    EXEC, ANDed with it), where this lane's 0 / ~0 is already exact: the translator takes bit L of a data register
+    for lane L there (rdna2spirv's mask_src). Other number reads of such a merge (an add, a compare) would need the
+    gather too; none is known in a shader, and they are left as they were to keep the change to the lane loops.
+    TO_DATA itself writes data (step), so a second run finds nothing left to insert.
+
+    Under --wave64-emulate the gather is an exchange round that both halves of the wave must join, so it relies on
+    its block being reached by the whole wave, through scalar (wave-uniform) branches, as the compiler's lane loops
+    are; wave64_emulate_opt keeps it out of lane-local regions (_MASK_WORD_READERS).
+    `branches`: the opcodes that end a block. Returns how many instructions were inserted."""
+    inserted = 0
+    before, _ = analyse(blocks, succ, wave64=wave64)
+    live = _numeric_live_in(blocks, succ, before)
+    for _ in range(len(blocks) + 1):                    # each round only takes masks away, so this ends
+        entry = _fixpoint(blocks, succ, wave64)
+        added = 0
+        for n, blk in enumerate(blocks):
+            if entry[n] is None or not succ[n]:
+                continue
+            state = dict(entry[n])
+            for ins in blk:
+                step(state, ins, wave64)
+            regs = []
+            for r, k in sorted((r, k) for r, k in state.items() if isinstance(r, int) and k in MASK_KINDS):
+                if all(entry[s] is not None and r not in entry[s] for s in succ[n]) and \
+                        any(live[s] is ALL or r in live[s] for s in succ[n]):
+                    regs.append(r)
+            if not regs:
+                continue
+            last = blk[-1] if blk else None
+            at = len(blk) - 1 if last is not None and (base_op(last["op"]) in branches) else len(blk)
+            pc = last.get("pc", 0) if last is not None else 0
+            for r in regs:
+                reg = {"k": "sgpr", "r": r, "n": 1}
+                blk.insert(at, {"op": TO_DATA, "args": [dict(reg), dict(reg)], "mods": [], "pc": pc, "enc": "",
+                                "synthetic": True})
+                at += 1
+                added += 1
+        inserted += added
+        if not added:
+            break
+    return inserted
 
 
 def analyse(blocks, succ, *, include_either=False, wave64=True):

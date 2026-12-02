@@ -9,6 +9,8 @@ The pointer is a virtual offset into the logical resource after subtracting 0x50
 and not necessarily an offset inside this zlib stream. If the table or a payload crosses the inflated stream
 end, the next zlib stream in archive order continues the same resource. This tool concatenates only as many
 continuation streams as the declared table and entry ranges require, then reports exact virtual boundaries.
+A continuation can be shorter than the carver's 64-byte cutoff; in an archive such a stream is taken only as a
+continuation (a carved directory holds none).
 
 The header has no key: what earlier reports called a 64-bit key at +0x60 is the first payload byte on
 29,297 of 29,298 measured pages. This tool reports `payload_at_0x60` instead.
@@ -38,16 +40,20 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zlib
 
 # -I omits the script directory from sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from file_mode import published_mode  # noqa: E402
+from replace_retry import replace as replace_file  # noqa: E402
 from report_paths import same_report_path  # noqa: E402
 
 # zlib stream start. Kept in step with rpf9_carve.py.
 ZHDR = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
 BASE = 0x50000000
 HEADER_SIZE = 0x60
+MIN_STREAM = 64       # the carver's cutoff: a shorter inflated stream is taken only as a continuation
 PAGE_UNIT = 0x10000   # 64 KiB: the unit a resource's declared +0x20 count is compared against
 MAX_CONTINUATIONS = 16
 Q28_UNREAD = "q28 table ends past the streams read for q38"
@@ -87,6 +93,8 @@ def is_page(data):
 
 def scan_rpf(path, start=None, limit=None):
     """Yield (archive_offset, stored_bytes, inflated_bytes) for each zlib stream."""
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1")
     with open(path, "rb") as fh:
         if os.fstat(fh.fileno()).st_size < 8:   # no header word; mmap also refuses an empty file
             return
@@ -97,7 +105,7 @@ def scan_rpf(path, start=None, limit=None):
         if not 0 <= pos <= size:
             m.close()
             raise ValueError("start offset is outside the archive")
-        end = min(size, pos + limit) if limit else size
+        end = min(size, pos + limit) if limit is not None else size
         try:
             while pos < end:
                 match = ZHDR.search(m, pos, end)
@@ -119,7 +127,7 @@ def scan_rpf(path, start=None, limit=None):
                 except zlib.error:
                     pos = s + 1
                     continue
-                if not d.eof or len(out) < 64:
+                if not d.eof or not out:
                     pos = s + 1
                     continue
                 used = p - s - len(d.unused_data)
@@ -300,11 +308,27 @@ def index_streams(streams, progress=None):
         return (page, data, [])
 
     for offset, stored, data in streams:
-        streams_seen += 1
+        if len(data) < MIN_STREAM:
+            # Below the carver's cutoff a stream is only ever a continuation, as in tools/navmesh_decode.py
+            # (docs/navmesh.md recovers 16-48 byte 0DRP continuations), and is not counted as a stream.
+            if waiting is None:
+                continue
+        else:
+            streams_seen += 1
         if progress and streams_seen % 2000 == 0:
             progress(streams_seen, len(pages))
         if waiting is not None:
             page, base, cont = waiting
+            if is_page(data):
+                # A directory stream opens a resource of its own and is never a continuation, even when its
+                # bytes would cover what the previous page still needs. That page ended before its declared
+                # table/entries did: report it as parsed with the continuations it had (waiting holds that
+                # parse), then index this stream as the new directory page.
+                page["complete"] = False
+                page["error"] = page["error"] or "resource ended before q38 was complete"
+                add(page)
+                waiting = start(offset, stored, data)
+                continue
             cont.append((offset, stored, data))
             page, complete = parse_page(base, cont)
             page["offset"] = waiting[0]["offset"]
@@ -312,16 +336,6 @@ def index_streams(streams, progress=None):
             if complete:
                 add(page)
                 waiting = None
-                continue
-            if is_page(data):
-                # The previous resource ended before its declared table/entries did. Report it, then
-                # treat this stream as the new directory page instead of swallowing it as a continuation.
-                # Report the page re-parsed with this stream: waiting[0] is the parse before the last
-                # continuation was appended and would lose it from the reported continuations/records.
-                page["complete"] = False
-                page["error"] = page["error"] or "resource ended before q38 was complete"
-                add(page)
-                waiting = start(offset, stored, data)
                 continue
             if len(cont) >= MAX_CONTINUATIONS:
                 page["complete"] = False
@@ -343,6 +357,7 @@ def index_streams(streams, progress=None):
 
 def summarise(pages, mode, source):
     complete = sum(1 for p in pages if p["complete"])
+    versions = Counter(p["version"] for p in pages)
     return {
         "mode": mode,
         "source": source,
@@ -363,20 +378,45 @@ def summarise(pages, mode, source):
         "declared_matches_units": sum(1 for p in pages if p["resource"]["declared_matches_units"]),
         "declared_differs_from_units": sum(1 for p in pages
                                            if p["resource"]["declared_matches_units"] is False),
-        "versions": {str(v): sum(1 for p in pages if p["version"] == v)
-                     for v in sorted({p["version"] for p in pages})},
+        "versions": {str(v): versions[v]
+                     for v in sorted(versions, key=lambda v: (v is None, 0 if v is None else v))},
         "page_counts": {str(v): n for v, n in sorted(Counter(
             p["page_count"] for p in pages if p["page_count"] is not None).items())},
     }
 
 
+def _atomic_write(path, newline, writer):
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline=newline, dir=parent,
+            prefix=".page-index-", suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
+            writer(f)
+        os.chmod(tmp_path, published_mode(abs_path))
+        replace_file(tmp_path, abs_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def write_json(path, pages, summary):
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"summary": summary, "pages": pages}, f, indent=1)
+    def _dump(f):
+        json.dump({"summary": summary, "pages": pages}, f, indent=1, allow_nan=False)
+        f.write("\n")
+
+    _atomic_write(path, "\n", _dump)
 
 
 def write_csv(path, pages):
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    def _dump(f):
         w = csv.DictWriter(f, fieldnames=COLUMNS, lineterminator="\n")
         w.writeheader()
         for page in pages:
@@ -399,6 +439,8 @@ def write_csv(path, pages):
             for i, r in enumerate(records):
                 w.writerow(dict(base, record_index=i, hash="0x%08x" % r["hash"], size=r["size"],
                                 target="0x%x" % r["target"], target_stream=r["target_stream"]))
+
+    _atomic_write(path, "", _dump)
 
 
 def byte_count(text):
@@ -445,7 +487,12 @@ def main(argv=None):
         if same_report_path(manifest, a.out):
             ap.error(f"output would overwrite the carve manifest: {a.out}")
         if os.path.isfile(a.out):
-            for name in os.listdir(a.source):
+            try:
+                names = os.listdir(a.source)
+            except OSError as e:
+                print(f"{a.source}: {e}", file=sys.stderr)
+                return 2
+            for name in names:
                 inp = os.path.join(a.source, name)
                 if os.path.isfile(inp) and not name.lower().endswith((".json", ".csv")):
                     if same_report_path(inp, a.out):

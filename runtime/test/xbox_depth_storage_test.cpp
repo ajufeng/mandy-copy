@@ -422,7 +422,7 @@ int main() {
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, layers};
     VERIFY(SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsv.p))));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = layers + 1;
+    hd.NumDescriptors = 2 * layers + 2;
     VERIFY(SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&uav.p))));
     const auto slot = [&](ID3D12DescriptorHeap* h, D3D12_DESCRIPTOR_HEAP_TYPE t, UINT i) {
         auto handle = h->GetCPUDescriptorHandleForHeapStart();
@@ -462,9 +462,24 @@ int main() {
         uv.Texture2DArray.FirstArraySlice = i;
         uv.Texture2DArray.ArraySize = 1;
         dev->CreateUnorderedAccessView(depth.p, nullptr, &uv, slot(uav.p, hd.Type, i));
+        uv.Format = DXGI_FORMAT_R16_UNORM;
+        dev->CreateUnorderedAccessView(depth.p, nullptr, &uv, slot(uav.p, hd.Type, layers + 1 + i));
+    }
+    // A typeless UAV format must be rejected (empty descriptor) on both native D16S8 and R16_TYPELESS depth textures.
+    {
+        const auto bad_slot = slot(uav.p, hd.Type, 2 * layers + 1);
+        std::memset(reinterpret_cast<void*>(bad_slot.ptr), 0x55, sizeof(leonida::gfx10::ImageWords));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bad{};
+        bad.Format = DXGI_FORMAT_R16_TYPELESS;
+        bad.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        bad.Texture2DArray = {0, 0, 1, 0};
+        dev->CreateUnorderedAccessView(depth.p, nullptr, &bad, bad_slot);
+        leonida::gfx10::ImageWords words{};
+        std::memcpy(words.data(), reinterpret_cast<const void*>(bad_slot.ptr), sizeof(words));
+        VERIFY(words == leonida::gfx10::ImageWords{});
     }
     // Mix legacy and enhanced transitions. Leave slice five entirely on the depth image.
-    D3D12_RECT rect{3, 4, 19, 26};
+    D3D12_RECT rect{3, 4, 19, 26}, rect_unorm{20, 6, 29, 22};
     for (UINT i = 0; i < layers - 1; ++i) {
         D3D12_TEXTURE_BARRIER enhanced{};
         enhanced.SyncBefore = D3D12_BARRIER_SYNC_DEPTH_STENCIL;
@@ -482,6 +497,12 @@ int main() {
         if (i % 2) list->Barrier(1, &group); else list->ResourceBarrier(1, &legacy);
         const UINT values[4]{0x8040u + i};
         list->ClearUnorderedAccessViewUint({}, slot(uav.p, hd.Type, i), depth.p, values, 1, &rect);
+        D3D12_RESOURCE_BARRIER uav_bar{};
+        uav_bar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav_bar.UAV.pResource = depth.p;
+        list->ResourceBarrier(1, &uav_bar);
+        const FLOAT fvalues[4]{float(0x4010u + i) / 65535.f};
+        list->ClearUnorderedAccessViewFloat({}, slot(uav.p, hd.Type, layers + 1 + i), depth.p, fvalues, 1, &rect_unorm);
         std::swap(legacy.Transition.StateBefore, legacy.Transition.StateAfter);
         std::swap(enhanced.SyncBefore, enhanced.SyncAfter);
         std::swap(enhanced.AccessBefore, enhanced.AccessAfter);
@@ -505,7 +526,8 @@ int main() {
         };
         raw_depth = inspected_plane(0);
         raw_stencil = inspected_plane(layers);
-        VERIFY(raw_depth && raw_stencil && raw_depth != depth.p && raw_stencil != raw_depth);
+        VERIFY(raw_depth && raw_stencil && raw_depth != depth.p && raw_stencil != raw_depth &&
+               inspected_plane(layers + 1) == raw_depth);
     }
     auto ready = transition(depth.p, D3D12_RESOURCE_STATE_DEPTH_WRITE,
                              with_stencil ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -529,8 +551,10 @@ int main() {
     for (UINT i = 0; i < layers; ++i) for (int y = 0; y < width; ++y) for (int x = 0; x < width; ++x) {
         const auto offset = footprints[i].Offset + y * footprints[i].Footprint.RowPitch + x * 2;
         const auto value = *reinterpret_cast<const UINT16*>(bytes + offset);
-        const bool changed = i < layers-1 && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
-        const UINT expected = changed ? 0x8040u+i : original[i];
+        const bool in_uint = i < layers-1 && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+        const bool in_unorm = i < layers-1 && x >= rect_unorm.left && x < rect_unorm.right &&
+                              y >= rect_unorm.top && y < rect_unorm.bottom;
+        const UINT expected = in_uint ? 0x8040u + i : in_unorm ? 0x4010u + i : original[i];
         if (value != expected) {
             std::fprintf(stderr, "slice %u pixel (%d,%d) expected %04x got %04x\n", i, x, y, expected, value);
             return 1;
@@ -546,6 +570,6 @@ int main() {
     if (with_stencil && d16s8_mode && std::strcmp(d16s8_mode, "d24") == 0)
         VERIFY(check_d16s8_d24_uav(dev, proxy.p) == 0);
     VERIFY(gpu.validation_errors() == 0);
-    std::printf("Depth D16 / storage R16_UINT, six layers and %u exact texels\n", width * width * layers);
+    std::printf("Depth D16 / storage R16_UINT + R16_UNORM, six layers and %u exact texels\n", width * width * layers);
     return 0;
 }

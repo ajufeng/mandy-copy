@@ -172,6 +172,19 @@ class TestRules(unittest.TestCase):
         self.assertNotIn("horn_qqq", d.bases(A.MIN_TOKEN))
         self.assertIn("horn_qqq", d.bases(1))
 
+    def test_a_digit_that_ends_the_base_is_not_a_member_number(self):
+        # "2 with adjacent numbers" counts the members' numbered suffixes. The unsuffixed member of a base that ends
+        # in a digit has no suffix number either: amb_1 + amb_1_02 is no family, as horn + horn_02 is none.
+        d = A.Dictionary(["amb_1_02", "horn_02"])
+        for base, names in (("amb_1", ["amb_1", "amb_1_02"]), ("horn", ["horn", "horn_02"])):
+            with self.subTest(base):
+                self.assertEqual(A.attack(d, [base], self.index({"b": names}), ""), {})
+        # Two adjacent suffixes, or three members, still make a family on such a base.
+        for names in (["amb_1_01", "amb_1_02"], ["amb_1", "amb_1_02", "amb_1_05"]):
+            with self.subTest(names):
+                found = A.attack(d, ["amb_1"], self.index({"b": names}), "")
+                self.assertEqual(sorted(v[0] for v in found.values()), sorted(names))
+
     def test_family_ok(self):
         self.assertTrue(A.family_ok(["a_01", "a_02"]))
         self.assertFalse(A.family_ok(["a_01", "a_03"]))
@@ -268,6 +281,26 @@ class TestConversations(unittest.TestCase):
 
 
 class TestCli(unittest.TestCase):
+    def test_incomplete_bank_walk_preserves_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            banks = os.path.join(tmp, "banks")
+            os.mkdir(banks)
+            write(os.path.join(banks, "ok.awc"), make_bank(["sample_name"]))
+            words = write(os.path.join(tmp, "words.txt"), "sample_name\n")
+            out = write(os.path.join(tmp, "report.json"), "previous report")
+            def partial_walk(path, *, onerror=None):
+                yield banks, [], ["ok.awc"]
+                if onerror:
+                    onerror(PermissionError("blocked subtree"))
+            err = io.StringIO()
+            with mock.patch.object(A.os, "walk", partial_walk), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = A.main([banks, "--words", words, "--out", out])
+            self.assertEqual(rc, 2)
+            self.assertIn("blocked subtree", err.getvalue())
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "previous report")
+
     def test_sources_with_same_basename_keep_separate_summaries_and_streams(self):
         with tempfile.TemporaryDirectory() as tmp:
             sources = []
@@ -475,6 +508,18 @@ class TestCli(unittest.TestCase):
                     self.assertIn("awc_names: error: cannot read", err.getvalue())
                     self.assertFalse(os.path.exists(out))
 
+    def test_word_dictionary_preambles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ("hashdict", "\ufeff" + " " * 8192 + '\n{"123": "voice_a"}', ["voice_a"]),
+                ("words.json", '\ufeff ["voice_b"]', ["voice_b"]),
+                ("words.txt", "\ufeffvoice_c\nvoice_d\n", ["voice_c", "voice_d"]),
+            ]
+            for filename, contents, expected in cases:
+                with self.subTest(filename=filename):
+                    path = write(os.path.join(tmp, filename), contents.encode("utf-8"))
+                    self.assertEqual(A.read_words(path), expected)
+
     def test_json_word_list_still_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write(os.path.join(tmp, "words.json"), json.dumps(["a_word", 2]))
@@ -503,6 +548,43 @@ class TestCli(unittest.TestCase):
                     A.write_csv_report(path, [])
             with open(path, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), previous)
+
+    def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "names.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"initial": 1}\n')
+            os.chmod(path, 0o444)
+
+            real_unlink = os.unlink
+
+            def windows_strict_unlink(p):
+                mode = os.stat(p).st_mode
+                if not (mode & 0o200):
+                    raise PermissionError(13, f"Access is denied: {p}")
+                return real_unlink(p)
+
+            with mock.patch.object(A, "replace_retry", side_effect=OSError(13, "Permission denied")), \
+                 mock.patch("os.unlink", side_effect=windows_strict_unlink):
+                with self.assertRaises(OSError):
+                    A.write_json_report(path, {"summary": {}, "streams": []})
+
+            leftover = [f for f in os.listdir(tmp) if f.startswith(".awc_names-")]
+            self.assertEqual(leftover, [])
+
+    def test_publish_applies_published_mode_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "names_win.json")
+            chmod_calls = []
+            real_chmod = os.chmod
+
+            def track_chmod(p, mode):
+                chmod_calls.append((p, mode))
+                real_chmod(p, mode)
+
+            with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+                A.write_json_report(path, {"summary": {}, "streams": []})
+            self.assertTrue(len(chmod_calls) > 0)
 
 
 if __name__ == "__main__":

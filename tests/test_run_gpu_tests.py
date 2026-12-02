@@ -63,6 +63,62 @@ class BarycentricFallbackSelection(unittest.TestCase):
                 self.assertIs(rgt.bary_fallback(), False)
 
 
+class NoFtz32Selection(unittest.TestCase):
+    def setUp(self):
+        rgt._DENORM_FTZ_F32.clear()
+
+    def test_probe_false_selects_no_ftz32(self):
+        proc = SimpleNamespace(stdout='{"denorm_flush_to_zero_f32": false}\n')
+        with patch.object(rgt.subprocess, "run", return_value=proc) as run:
+            self.assertIs(rgt.no_ftz32(), True)
+            self.assertIs(rgt.no_ftz32(), True)
+        run.assert_called_once()
+
+    def test_probe_true_missing_or_error_leaves_ftz32_enabled(self):
+        for payload in ('{"denorm_flush_to_zero_f32": true}\n', '{"denorm_flush_to_zero_f32": null}\n',
+                        '{"denorm_flush_to_zero_f32": 0}\n', '{}\n', ''):
+            with self.subTest(payload=payload):
+                rgt._DENORM_FTZ_F32.clear()
+                proc = SimpleNamespace(stdout=payload)
+                with patch.object(rgt.subprocess, "run", return_value=proc):
+                    self.assertIs(rgt.no_ftz32(), False)
+        rgt._DENORM_FTZ_F32.clear()
+        with patch.object(rgt.subprocess, "run", side_effect=OSError("no Vulkan")):
+            self.assertIs(rgt.no_ftz32(), False)
+
+    def test_run_suite_passes_no_ftz32_from_probe_or_cli_override(self):
+        for cli_flag, probe_json, expect_flag in (
+            (False, '{"denorm_flush_to_zero_f32": false}\n', True),
+            (False, '{"denorm_flush_to_zero_f32": true}\n', False),
+            (True, '{"denorm_flush_to_zero_f32": true}\n', True),
+        ):
+            with self.subTest(cli_flag=cli_flag, expect_flag=expect_flag), tempfile.TemporaryDirectory() as tmp:
+                rgt._DENORM_FTZ_F32.clear()
+                args = SimpleNamespace(filter="cs_store.asm", build=tmp, llvm_mc="unused", no_ftz32=cli_flag)
+                seen_cmds = []
+
+                def fake_run_cmd(cmd, env=None, gpu=True):
+                    seen_cmds.append(list(cmd))
+                    return 1, "stop after recording translator command"
+
+                proc = SimpleNamespace(stdout=probe_json)
+                output = io.StringIO()
+                with (patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
+                      patch.object(rgt, "bary_fallback", return_value=False),
+                      patch.object(rgt, "f16_interp_fallback", return_value=False),
+                      patch.object(rgt.subprocess, "run", return_value=proc) as probe,
+                      patch.object(rgt, "run_cmd", side_effect=fake_run_cmd),
+                      contextlib.redirect_stdout(output)):
+                    self.assertEqual(rgt.run_suite(args, tmp), 1)
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertIn(rgt.TRANSLATOR, seen_cmds[0])
+                self.assertEqual("--no-ftz32" in seen_cmds[0], expect_flag)
+                if cli_flag:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once()
+
+
 def dump(words, pad=8):
     return "out[0..7] = " + " ".join(str(w) for w in (list(words) + [0] * pad)[:8]) + "\n"
 
@@ -431,11 +487,17 @@ class ComputeFeatureUnsupported(unittest.TestCase):
 
 
 class FilterWithoutRunnableCases(unittest.TestCase):
-    """A filter selecting only an input shader (cs_bench_mix) must not report 0/0 passed with exit 0."""
+    """Selecting only an input shader (cs_bench_mix) must not report 0/0 passed with exit 0."""
 
-    def run_filter(self, name, translate_rc=0, spv=True):
+    def run_filter(self, name, translate_rc=0, spv=True, *, replay=False):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(filter=name, build=tmp, llvm_mc="unused")
+            if replay:
+                listings = Path(tmp) / "listings"
+                listings.mkdir()
+                (listings / f"{name}.s").write_text("; synthetic\n", encoding="utf-8", newline="\n")
+                args.filter = ""
+                args.disasm_dir = str(listings)
 
             def translate(_cmd, env=None, gpu=True):
                 if spv:
@@ -459,6 +521,15 @@ class FilterWithoutRunnableCases(unittest.TestCase):
         self.assertIn("benchmark tool", err)
         self.assertIn("=== rdna2spirv.py ===", out)
         self.assertNotIn("0/0 passed", out)
+
+    def test_disassembly_replay_of_benchmark_input_reports_no_runnable_cases(self):
+        rc, out, err, assemble, run = self.run_filter("cs_bench_mix", replay=True)
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("--disasm-dir", err)
+        self.assertIn("selected cs_bench_mix but no runnable GPU test cases", err)
+        self.assertNotIn("0/0 passed", out)
+        assemble.assert_not_called()
+        run.assert_called_once()
 
     def test_translation_failure_stays_a_failure(self):
         rc, out, err, _, _ = self.run_filter("cs_bench_mix", translate_rc=1)
@@ -694,9 +765,10 @@ class SubgroupPinSkip(unittest.TestCase):
 
 
 class ComputedIJWithoutPerVertexInputs(unittest.TestCase):
-    """ps_ij_computed (SHADER-177): without PerVertexKHR inputs (--bary-fallback, --f16-interp-fallback, the latter on
-    by default on MoltenVK) the translator refuses the computed I/J pair, so there is no .spv. Both runners SKIP it
-    there, before their missing-.spv check; a missing .spv without a fallback stays a translation failure."""
+    """ps_ij_computed (SHADER-177): under --bary-fallback (neither PerVertexKHR inputs nor BaryCoordKHR) the translator
+    refuses the computed I/J pair, so there is no .spv; --f16-interp-fallback alone lowers it via DerivativeControl +
+    BaryCoordKHR. Both runners SKIP it under --bary-fallback before their missing-.spv check; a missing .spv without
+    --bary-fallback stays a translation failure."""
     NAME = "ps_ij_computed"
 
     def run_suite(self, bary, f16):
@@ -712,29 +784,34 @@ class ComputedIJWithoutPerVertexInputs(unittest.TestCase):
                 rc = rgt.run_suite(args, tmp)
             return rc, out.getvalue()
 
-    def test_run_gpu_tests_skips_under_either_fallback(self):
-        for bary, f16 in ((True, False), (False, True)):
-            with self.subTest(bary=bary, f16=f16):
-                rc, out = self.run_suite(bary, f16)
-                self.assertIn("SKIP (computed I/J pairs need PerVertexKHR inputs", out)
+    def test_run_gpu_tests_skips_under_bary_fallback(self):
+        for f16 in (False, True):
+            with self.subTest(f16=f16):
+                rc, out = self.run_suite(True, f16)
+                self.assertIn("SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                              "unsupported under --bary-fallback)", out)
                 self.assertIn("0/1 passed, 1 skipped", out)
                 self.assertNotIn("missing .spv", out)
                 self.assertEqual(rc, 0, out)
 
-    def test_run_gpu_tests_missing_spv_without_fallback_still_fails(self):
-        rc, out = self.run_suite(False, False)
-        self.assertIn("missing .spv (translation failed)", out)
-        self.assertEqual(rc, 1, out)
+    def test_run_gpu_tests_missing_spv_without_bary_fallback_fails(self):
+        for f16 in (False, True):
+            with self.subTest(f16=f16):
+                rc, out = self.run_suite(False, f16)
+                self.assertIn("missing .spv (translation failed)", out)
+                self.assertEqual(rc, 1, out)
 
     def test_check_py_skips_before_its_spv_check(self):
         import check
         with tempfile.TemporaryDirectory() as tmp:
-            for bary, f16 in ((True, False), (False, True)):
-                with self.subTest(bary=bary, f16=f16), \
-                        patch.object(check, "BARY_FALLBACK", bary), patch.object(check, "F16_HALVES", f16):
+            for f16 in (False, True):
+                with self.subTest(bary=True, f16=f16), \
+                        patch.object(check, "BARY_FALLBACK", True), patch.object(check, "F16_HALVES", f16):
                     self.assertIsInstance(check.pixel_test("unused", tmp, self.NAME), check.Skip)
-            with patch.object(check, "BARY_FALLBACK", False), patch.object(check, "F16_HALVES", False):
-                self.assertEqual(check.pixel_test("unused", tmp, self.NAME), f"missing {self.NAME}.spv")
+            for f16 in (False, True):
+                with self.subTest(bary=False, f16=f16), \
+                        patch.object(check, "BARY_FALLBACK", False), patch.object(check, "F16_HALVES", f16):
+                    self.assertEqual(check.pixel_test("unused", tmp, self.NAME), f"missing {self.NAME}.spv")
 
 
 class F16InterpUnderBaryFallback(unittest.TestCase):
@@ -870,6 +947,56 @@ class TestProgramThatDiesBeforeItsVerdict(unittest.TestCase):
         rc, rows, out = self.run_one("cs_imgstore", 0, "device: X\ncs_imgstore: 64 texels match\n")
         self.assertEqual((rc, rows), (0, []), out)
         self.assertIn("PASS  cs_imgstore           cs_imgstore: 64 texels match", out)
+
+
+class DumpRowThatExitsNonZero(unittest.TestCase):
+    """A "dump" row whose program printed the right words and then exited non-zero (validation errors, under the
+    validation layer) fails with the program's output, not with the words alone (TEST-GPU-OOB-AND-HARNESS-MSG)."""
+    ERROR = "validation: vkCmdDispatch(): Out of bounds: trying to write 4 bytes"
+
+    def run_one(self, name, code, printed):
+        envs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(filter=name + ".asm", build=tmp, llvm_mc="unused", require_pass=False)
+
+            def launch(cmd, **kwargs):
+                if cmd[:3] == [sys.executable, "-I", rgt.TRANSLATOR]:
+                    (Path(tmp) / "spirv" / f"{name}.spv").touch()
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                envs.append(kwargs.get("env") or {})
+                return SimpleNamespace(returncode=code, stdout=printed, stderr="")
+
+            output = io.StringIO()
+            with (patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
+                  patch.object(rgt, "spirv_as"),
+                  patch.object(rgt.subprocess, "run", side_effect=launch),
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+                rc = rgt.run_suite(args, tmp)
+        return rc, output.getvalue(), envs
+
+    def test_the_fail_line_keeps_the_message(self):
+        words = "out[0..7] = " + " ".join(map(str, check.PK_MUL_LO_WORDS)) + "\n"
+        for name, printed in (("cs_pk_mul_lo_const", words), ("cs_user_sgprs", "out[0..7] = "
+                              + " ".join(map(str, check.USER_SGPRS_WORDS)) + "\n")):
+            with self.subTest(name=name):
+                rc, out, _ = self.run_one(name, 1, printed + self.ERROR + "\n")
+                self.assertEqual(rc, 1, out)
+                fail = [ln for ln in out.splitlines() if ln.startswith("  FAIL")]
+                self.assertEqual(len(fail), 1, out)
+                self.assertIn("exit 1:", fail[0], out)
+                self.assertIn(self.ERROR, out)
+
+    def test_the_words_alone_still_pass(self):
+        rc, out, _ = self.run_one("cs_pk_mul_lo_const", 0,
+                                  "out[0..7] = " + " ".join(map(str, check.PK_MUL_LO_WORDS)) + "\n")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS  cs_pk_mul_lo_const", out)
+
+    def test_pk_mul_lo_const_gets_its_128_words(self):
+        # 32 lanes store 16 bytes each: the default 64-word buffer let lanes 16-31 write past its end (GPU-AV).
+        _rc, out, envs = self.run_one("cs_pk_mul_lo_const", 0,
+                                      "out[0..7] = " + " ".join(map(str, check.PK_MUL_LO_WORDS)) + "\n")
+        self.assertEqual([e.get("VKC_OUT_WORDS") for e in envs], ["128"], out)
 
 
 class FmaFusedSuite(unittest.TestCase):

@@ -121,6 +121,44 @@ class InlineScanTests(unittest.TestCase):
         self.assertTrue(site["checked"])
         self.assertEqual(site["limit"], 0x30)
 
+    def test_list_copied_before_the_cursor_load_is_still_unchecked(self):
+        # The UNGUARDED write with `this` copied to rbx first and the cursor loaded through rcx. The walk back from
+        # the store-back meets the load before the copy, so it took the load for another structure's +18h and
+        # called the write unrelated: "UNCHECKED 0" for a write that never checks. The copy after the load was
+        # already followed.
+        write = (
+            "mov rax,qword ptr [rcx+18h]",
+            "mov dword ptr [rax],4002C400h",
+            "mov dword ptr [rax+4],edx",
+            "add rax,10h",
+            "mov qword ptr [rbx+18h],rax",
+            "mov byte ptr [rbx+0000000000000140h],0",
+        )
+        for name, rows in (("copy before the load", ("mov rbx,rcx",) + write),
+                           ("copy after the load", write[:1] + ("mov rbx,rcx",) + write[1:])):
+            with self.subTest(name):
+                (site,) = sites(rows)
+                self.assertFalse(site["checked"])
+                self.assertTrue(site["list"])
+                self.assertTrue(site["load_traced"])
+                self.assertEqual(site["size"], 0x10)
+                self.assertIn("UNCHECKED 1", inline_scan.summarize([site]))
+
+    def test_cursor_loaded_from_another_structure_is_not_a_list(self):
+        # rsi is never a copy of the list, so its +18h is not the list's cursor, wherever the copy into rbx is.
+        rows = (
+            "mov rbx,rcx",
+            "mov rax,qword ptr [rsi+18h]",
+            "mov dword ptr [rax],4002C400h",
+            "add rax,10h",
+            "mov qword ptr [rbx+18h],rax",
+            "mov byte ptr [rbx+0000000000000140h],0",
+        )
+        (site,) = sites(rows)
+        self.assertFalse(site["list"])
+        self.assertFalse(site["load_traced"])
+        self.assertIsNone(site["load"])
+
     def test_stack_frame_slot_is_not_a_list(self):
         rows = (
             "mov qword ptr [rbp+0000000000000140h],rcx",
@@ -185,6 +223,87 @@ class InlineScanCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("instructions scanned: 2", proc.stdout)
         self.assertIn("checked 0, UNCHECKED 0", proc.stdout)
+
+    def test_utf8_bom_on_line_1_is_scanned(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bom.txt")
+            text = "".join(listing("ret"))
+            with open(path, "wb") as f:
+                f.write(b"\xef\xbb\xbf" + text.encode("utf-8"))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = inline_scan.main([path])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("instructions scanned: 1", out.getvalue())
+            self.assertEqual([ln.strip() for ln in inline_scan.read_lines(Path(path))], [text.strip()])
+
+    def test_dumpbin_early_close_terminates_process_and_uses_utf8(self):
+        import io
+        from pathlib import Path
+        from unittest import mock
+
+        events = []
+
+        class FakeStdout(io.StringIO):
+            def close(self):
+                events.append("stdout.close")
+                super().close()
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = FakeStdout("line1\nline2\n")
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                events.append("proc.terminate")
+                self.returncode = -15
+
+            def wait(self):
+                events.append("proc.wait")
+                return self.returncode or 0
+
+        fake_proc = FakeProc()
+        with mock.patch.object(inline_scan.shutil, "which", return_value="dumpbin.exe"), \
+                mock.patch.object(inline_scan.subprocess, "Popen", return_value=fake_proc) as mpopen:
+            gen = inline_scan.read_lines(Path("sample.dll"))
+            self.assertEqual(next(gen), "line1\n")
+            gen.close()
+        self.assertEqual(mpopen.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertIn("stdout.close", events)
+        self.assertIn("proc.terminate", events)
+        self.assertIn("proc.wait", events)
+
+    def test_negative_base_and_oserror_return_2(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ok.txt")
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("".join(listing("ret")))
+            for bad_args in ([path, "--base=-0x1000"], [path, "--base", "-16"]):
+                with self.subTest(args=bad_args):
+                    err = io.StringIO()
+                    with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                        inline_scan.main(bad_args)
+                    self.assertEqual(ctx.exception.code, 2)
+                    self.assertIn("non-negative", err.getvalue())
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(inline_scan, "read_lines", side_effect=PermissionError("denied")), \
+                    redirect_stdout(out), redirect_stderr(err):
+                rc = inline_scan.main([path])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("denied", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -189,6 +189,7 @@ class SaluMinMax32Tests(unittest.TestCase):
                 buf_spv = translate_salu([
                     "s_mov_b32 s1, 0",
                     "s_mov_b32 s2, 256",
+                    "s_mov_b32 s3, 0",
                     f"s_mov_b32 s4, {a_tok}",
                     f"s_mov_b32 s5, {b_tok}",
                     f"{op} s6, s4, s5",

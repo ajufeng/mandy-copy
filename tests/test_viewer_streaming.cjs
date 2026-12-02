@@ -14,12 +14,12 @@ const worldSource = html.slice(worldBegin, worldEnd);
 
 function loadWorld(fetch, search = '', timers = { setTimeout, clearTimeout }) {
     return vm.runInNewContext(worldSource + '\nloadWorld()', {
-        fetch, location: { search }, URLSearchParams, AbortController, ...timers,
+        fetch, location: { search }, URLSearchParams, AbortController, JSON, ...timers,
     });
 }
 
 function manifestResponse(manifest) {
-    return async () => ({ ok: true, json: async () => manifest });
+    return async () => ({ ok: true, text: async () => JSON.stringify(manifest) });
 }
 
 const worldChunk = { id: 'cell', url: 'world/chunks/cell.glb', bounds: [-1, -2, -3, 1, 2, 3] };
@@ -68,7 +68,7 @@ test('test mode, a missing manifest, and an unreadable manifest have distinct me
     const explicit = await loadWorld(async () => assert.fail('test mode must not fetch'), '?test');
     const missing = await loadWorld(async () => ({ ok: false, status: 404 }));
     const unavailable = await loadWorld(async () => ({ ok: false, status: 503 }));
-    const invalid = await loadWorld(async () => ({ ok: true, json: async () => { throw new SyntaxError(); } }));
+    const invalid = await loadWorld(async () => ({ ok: true, text: async () => '{ "spawn": ' }));
     const unreachable = await loadWorld(async () => { throw new TypeError(); });
     for (const world of [explicit, missing, unavailable, invalid, unreachable]) assert.equal(world.test, true);
     assert.match(explicit.reason, /requested/);
@@ -76,6 +76,21 @@ test('test mode, a missing manifest, and an unreadable manifest have distinct me
     assert.match(unavailable.reason, /HTTP 503/);
     assert.match(invalid.reason, /valid JSON/);
     assert.match(unreachable.reason, /could not be loaded/);
+});
+
+test('a body read that fails after a 200 response is reported as a read failure, not as invalid JSON', async () => {
+    const dropped = await loadWorld(async () => ({ ok: true, status: 200, text: async () => { throw new TypeError('network drop'); } }));
+    assert.equal(dropped.test, true);
+    assert.match(dropped.reason, /could not be read\./);
+    assert.doesNotMatch(dropped.reason, /valid JSON/);
+    const genericRead = await loadWorld(async () => ({ ok: true, status: 200, text: async () => { throw new Error('io error'); } }));
+    assert.match(genericRead.reason, /could not be read\./);
+});
+
+test('a valid manifest body still loads after the read and parse are split', async () => {
+    const world = await loadWorld(async () => ({ ok: true, status: 200, text: async () => '{"spawn":[1,2,3],"chunks":[]}' }));
+    assert.equal(world.test, false);
+    assert.equal(world.spawn.join(','), '1,2,3');
 });
 
 test('a stalled world manifest falls back to generated terrain at the startup deadline', async t => {
@@ -92,7 +107,7 @@ test('a stalled world manifest falls back to generated terrain at the startup de
                     signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
                 });
                 if (phase === 'headers') return stall();
-                return Promise.resolve({ ok: true, json() { readingBody = true; return stall(); } });
+                return Promise.resolve({ ok: true, text() { readingBody = true; return stall(); } });
             }, '', timers);
             await new Promise(setImmediate);
             assert.equal(readingBody, phase === 'body');
@@ -374,7 +389,11 @@ test('the bounds overlay creates helpers on the first G press and reuses them', 
     helpers.forEach((helper, i) => assert.equal(boundsGroup.children[i], helper));
 });
 
-test('Shift speeds the camera up and Ctrl slows it down, on either side of the keyboard', async () => {
+test('Shift (either side) speeds the camera up and C slows it down; Ctrl does not, and the help says so', async () => {
+    // With a movement key held, Ctrl makes browser shortcuts a page cannot all cancel: Ctrl+W closes the tab.
+    const help = html.match(/<div id="help">([\s\S]*?)<\/div>/)[1];
+    assert.match(help, /<kbd>C<\/kbd> slow/);
+    assert.doesNotMatch(help, /Ctrl/);
     class Vector3 {
         constructor(x = 0, y = 0, z = 0) { Object.assign(this, { x, y, z }); }
         set(x, y, z) { return Object.assign(this, { x, y, z }); }
@@ -432,8 +451,10 @@ test('Shift speeds the camera up and Ctrl slows it down, on either side of the k
     close(climb(), 4);
     close(climb('ShiftLeft'), 20);
     close(climb('ShiftRight'), 20);
-    close(climb('ControlLeft'), 0.8);
-    close(climb('ControlRight'), 0.8);
+    close(climb('KeyC'), 0.8);
+    close(climb('ShiftLeft', 'KeyC'), 4);
+    close(climb('ControlLeft'), 4);
+    close(climb('ControlRight'), 4);
     // A wheel changes the speed by 1.15 per notch; a sideways scroll (a trackpad pan, deltaX only) must not.
     // A wheel changes the speed by 1.15 per notch; a sideways scroll (a trackpad pan, deltaX only) must not.
     const wheel = handlers.get('wheel');
@@ -456,7 +477,7 @@ assert(begin >= 0 && end > begin, 'viewer streaming section must exist');
 const source = html.slice(begin, end);
 const settle = () => new Promise(setImmediate);
 function fixture(count = 1) {
-    const requests = [], added = [], disposed = [];
+    const requests = [], added = [], disposed = [], parses = [];
     const timers = new Map();
     let now = 0, nextTimer = 0;
     class Group { add() {} }
@@ -477,12 +498,65 @@ function fixture(count = 1) {
                 request.completeBody = () => body(request);
                 signal.addEventListener('abort', () => fail(signal.reason), { once: true });
             }) });
+            request.streamHeaders = (responseHeaders = {}, url = '') => {
+                const normalized = new Map(
+                    Object.entries(responseHeaders).map(([k, v]) => [k.toLowerCase(), String(v)]),
+                );
+                const queue = [];
+                let waiting = null, ended = false, canceled = false, released = false, locked = false;
+                const stream = {
+                    push(chunk) {
+                        if (ended || canceled) return;
+                        if (waiting) { const w = waiting; waiting = null; w.resolve({ done: false, value: chunk }); }
+                        else queue.push({ done: false, value: chunk });
+                    },
+                    end() {
+                        if (ended || canceled) return;
+                        ended = true;
+                        if (waiting) { const w = waiting; waiting = null; w.resolve({ done: true, value: undefined }); }
+                    },
+                    get canceled() { return canceled; },
+                    get released() { return released; },
+                };
+                request.stream = stream;
+                resolve({
+                    ok: true,
+                    url,
+                    headers: { get: k => normalized.get(String(k).toLowerCase()) ?? null },
+                    body: {
+                        getReader() {
+                            assert.equal(locked, false, 'reader lock must not be acquired twice');
+                            locked = true;
+                            return {
+                                read() {
+                                    if (queue.length > 0) return Promise.resolve(queue.shift());
+                                    if (ended || canceled) return Promise.resolve({ done: true, value: undefined });
+                                    return new Promise((res, rej) => { waiting = { resolve: res, reject: rej }; });
+                                },
+                                cancel() {
+                                    canceled = true;
+                                    if (waiting) {
+                                        const w = waiting; waiting = null; w.resolve({ done: true, value: undefined });
+                                    }
+                                    return Promise.resolve();
+                                },
+                                releaseLock() { locked = false; released = true; },
+                            };
+                        },
+                    },
+                });
+                return stream;
+            };
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
             requests.push(request);
         }),
         GLTFLoader: class {
-            parseAsync(request, resourcePath) {
-                return new Promise((resolve, reject) => { request.parse = { resolve, reject, resourcePath }; });
+            parseAsync(bytes, resourcePath) {
+                return new Promise((resolve, reject) => {
+                    const entry = { bytes, resolve, reject, resourcePath };
+                    parses.push(entry);
+                    if (bytes && typeof bytes === 'object' && 'url' in bytes) bytes.parse = entry;
+                });
             }
         },
         scene: { add: obj => added.push(obj), remove() {} },
@@ -497,7 +571,7 @@ function fixture(count = 1) {
     vm.runInContext(`globalThis.state = { live, stream, drop,
         get inflight() { return inflight; }, get failed() { return failed; } }`, context);
     const object = () => ({ traverse(fn) { fn({ geometry: { dispose() { disposed.push(this); } } }); } });
-    return { context, requests, added, disposed, state: context.state, object,
+    return { context, requests, parses, added, disposed, state: context.state, object,
         frame(time = now) { now = time; context.state.stream(); },
         async advanceTimers(time) {
             now = time;
@@ -607,6 +681,122 @@ test('a completed download clears its deadline before GLB parsing finishes', asy
     const obj = f.object();
     await f.finish(0, obj);
     assert.deepEqual(f.added, [obj]);
+    assert.equal(f.state.inflight, 0);
+    assert.equal(f.state.failed, 0);
+});
+
+test('streamed chunk downloads reset the idle deadline on each non-empty body chunk', async t => {
+    for (const [label, headers] of [['with Content-Length', { 'Content-Length': '6' }], ['without Content-Length', {}]]) {
+        await t.test(label, async () => {
+            const f = fixture();
+            f.frame();
+            const stream = f.requests[0].streamHeaders(headers);
+            await settle();
+            await f.advanceTimers(20000);
+            stream.push(new Uint8Array([1, 2]));
+            await settle();
+            await f.advanceTimers(40000);
+            assert.equal(f.requests[0].signal.aborted, false);
+            stream.push(new Uint8Array([3, 4]));
+            await settle();
+            await f.advanceTimers(65000);
+            assert.equal(f.requests[0].signal.aborted, false);
+            stream.push(new Uint8Array([5, 6]));
+            stream.end();
+            await settle();
+            assert.equal(f.requests[0].signal.aborted, false);
+            assert.equal(stream.released, true);
+            assert.equal(f.parses.length, 1);
+            assert.deepEqual(Array.from(new Uint8Array(f.parses[0].bytes)), [1, 2, 3, 4, 5, 6]);
+            const obj = f.object();
+            f.parses[0].resolve({ scene: obj });
+            await settle();
+            assert.deepEqual(f.added, [obj]);
+            assert.equal(f.state.failed, 0);
+            assert.equal(f.state.inflight, 0);
+        });
+    }
+});
+
+test('streamed chunk headers alone do not reset the download deadline', async () => {
+    const f = fixture();
+    f.frame();
+    await f.advanceTimers(20000);
+    const stream = f.requests[0].streamHeaders({ 'Content-Length': '8' });
+    await settle();
+    await f.advanceTimers(29999);
+    assert.equal(f.requests[0].signal.aborted, false);
+    await f.advanceTimers(30000);
+    assert.equal(f.requests[0].signal.aborted, true);
+    assert.equal(stream.canceled, true);
+    assert.equal(stream.released, true);
+    assert.equal(f.parses.length, 0);
+    assert.equal(f.state.failed, 1);
+    assert.equal(f.state.inflight, 0);
+});
+
+test('empty body chunks do not reset the streamed download deadline', async () => {
+    const f = fixture();
+    f.frame();
+    const stream = f.requests[0].streamHeaders({});
+    await settle();
+    await f.advanceTimers(10000);
+    stream.push(new Uint8Array([9]));
+    await settle();
+    await f.advanceTimers(25000);
+    stream.push(new Uint8Array(0));
+    await settle();
+    await f.advanceTimers(39999);
+    assert.equal(f.requests[0].signal.aborted, false);
+    await f.advanceTimers(40000);
+    assert.equal(f.requests[0].signal.aborted, true);
+    assert.equal(stream.canceled, true);
+    assert.equal(stream.released, true);
+    assert.equal(f.state.failed, 1);
+    assert.equal(f.state.inflight, 0);
+});
+
+test('streamed chunk assembly handles Content-Length mismatches and encoded bodies', async t => {
+    const cases = [
+        ['shorter than Content-Length', { 'Content-Length': '10' },
+            [new Uint8Array([1, 2, 3]), new Uint8Array([4])], [1, 2, 3, 4]],
+        ['longer than Content-Length', { 'Content-Length': '3' },
+            [new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])], [1, 2, 3, 4, 5]],
+        ['Content-Encoding ignores Content-Length preallocation', { 'Content-Length': '2', 'Content-Encoding': 'gzip' },
+            [new Uint8Array([7, 8, 9])], [7, 8, 9]],
+    ];
+    for (const [label, headers, chunks, expected] of cases) {
+        await t.test(label, async () => {
+            const f = fixture();
+            f.frame();
+            const stream = f.requests[0].streamHeaders(headers);
+            await settle();
+            for (const chunk of chunks) stream.push(chunk);
+            stream.end();
+            await settle();
+            assert.equal(f.parses.length, 1);
+            assert.deepEqual(Array.from(new Uint8Array(f.parses[0].bytes)), expected);
+            f.parses[0].resolve({ scene: f.object() });
+            await settle();
+            assert.equal(f.state.failed, 0);
+            assert.equal(f.state.inflight, 0);
+        });
+    }
+});
+
+test('dropping a streamed chunk mid-transfer cancels its reader and releases the lock', async () => {
+    const f = fixture();
+    f.frame();
+    const stream = f.requests[0].streamHeaders({ 'Content-Length': '16' });
+    await settle();
+    stream.push(new Uint8Array([1, 2, 3, 4]));
+    await settle();
+    f.state.drop('chunk_0');
+    await settle();
+    assert.equal(f.requests[0].signal.aborted, true);
+    assert.equal(stream.canceled, true);
+    assert.equal(stream.released, true);
+    assert.equal(f.parses.length, 0);
     assert.equal(f.state.inflight, 0);
     assert.equal(f.state.failed, 0);
 });
@@ -948,5 +1138,53 @@ test('camera hash round-trips and malformed hashes are ignored', () => {
     for (const bad of ['', '#', '#cam=', '#cam=1,2,3', '#cam=1,2,3,4,x', '#cam=1,2,3,4,Infinity',
                        '#cam=1,2,,4,5', '#cam=1,2,3,4,5,6', '#other=1,2,3,4,5', undefined, null]) {
         assert.equal(camHelpers.parseCamHash(bad), null, String(bad));
+    }
+});
+
+test('an open viewer follows a camera link that changes only the hash, and ignores a malformed one', async () => {
+    class Vector3 {
+        constructor(x = 0, y = 0, z = 0) { Object.assign(this, { x, y, z }); }
+        set(x, y, z) { return Object.assign(this, { x, y, z }); }
+        fromArray([x, y, z]) { return this.set(x, y, z); }
+        toArray() { return [this.x, this.y, this.z]; }
+    }
+    const handlers = new Map();
+    const location = { search: '', hash: '#cam=10,20,30,0.5,-0.5' };
+    const state = await vm.runInNewContext(`(async () => { ${viewerModule}
+        return { position: () => camera.position.toArray(), look: () => [yaw, pitch] }; })()`, {
+        THREE: {
+            WebGLRenderer: class {
+                domElement = { addEventListener() {} };
+                setPixelRatio() {} setSize() {} setAnimationLoop() {}
+            },
+            Scene: class { add() {} },
+            PerspectiveCamera: class { position = new Vector3(); },
+            DirectionalLight: class { position = { set() {} }; },
+            Clock: class {}, Color: class {}, Fog: class {}, HemisphereLight: class {}, MeshStandardMaterial: class {},
+            Group: class { add() {} },
+            Vector3,
+            MathUtils: { clamp: (v, low, high) => Math.min(high, Math.max(low, v)) },
+        },
+        document: { body: { prepend() {} }, getElementById: () => ({}), addEventListener() {} },
+        addEventListener: (type, handler) => handlers.set(type, handler),
+        devicePixelRatio: 1, innerWidth: 800, innerHeight: 600, URLSearchParams, location,
+        AbortController, setTimeout: () => 1, clearTimeout() {},
+        fetch: manifestResponse({ spawn: [0, 0, 0], chunks: [] }), GLTFLoader: class {},
+    });
+    // Arrays from the sandbox have its prototypes; copy them for deepEqual.
+    const view = { position: () => Array.from(state.position()), look: () => Array.from(state.look()) };
+    // The link the page was opened with still places the camera.
+    assert.deepEqual(view.position(), [10, 20, 30]);
+    assert.deepEqual(view.look(), [0.5, -0.5]);
+    // A link pasted into the address bar of the open page, or Back/Forward between two links, fires hashchange.
+    const follow = hash => { location.hash = hash; handlers.get('hashchange')(); };
+    follow('#cam=-300.5,150,-200,3.000,-2.000');
+    assert.deepEqual(view.position(), [-300.5, 150, -200]);
+    assert.deepEqual(view.look(), [3, -1.55]);
+    // A hash that is not a camera link leaves the view where it is.
+    for (const hash of ['', '#', '#cam=1,2,3', '#cam=1,2,3,4,NaN', '#section']) {
+        follow(hash);
+        assert.deepEqual(view.position(), [-300.5, 150, -200], hash);
+        assert.deepEqual(view.look(), [3, -1.55], hash);
     }
 });

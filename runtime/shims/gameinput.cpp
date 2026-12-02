@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "gameinput.h"
+#include "gameinput_clip.h"
 #include "gameinput_abi.h"
 #include "gameinput_script.h"
 #include "keyboard_pad_connection.h"
@@ -84,6 +85,7 @@ constexpr size_t kHistoryCap = 512;       // readings per pad, whatever the poll
 constexpr float kMaxAcceleration = 19.6133f;     // 2 g in m/s^2
 constexpr float kMaxAngularVelocity = 34.9066f;  // 2000 deg/s in rad/s
 constexpr float kMotionSensorRate = 250.0f;      // requested sample rate; the device clamps to what it has
+constexpr uint64_t kSlowReaderUs = 50'000;  // a title reading a pad less often than this gets presses it would miss
 constexpr uint64_t kMotionReadingUs = 8'000;     // a motion pad streams readings at ~125 Hz so the history stays sane
 
 uint64_t now_us() {
@@ -187,12 +189,15 @@ rt::gameinput::Config read_config() {
     }
     if (env("LEONIDA_RUMBLE") == "0") c.rumble = false;
     if (env("LEONIDA_GAMEINPUT_THREAD") == "0") c.background_thread = false;
+    // On by default in the focused mode: the title reads gamepads only, so without it a player with no pad has no
+    // input at all. Keys and the mouse count only while this process's window has focus (docs/gameinput.md).
     const std::string k = env("LEONIDA_KEYBOARD_PAD");
-    if (k == "1" || k == "on" || k == "focus") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Focused;
+    if (k.empty() || k == "1" || k == "on" || k == "focus") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Focused;
     else if (k == "always") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
-    else if (!k.empty() && k != "0" && k != "off")
-        std::fprintf(stderr, "[rt] gameinput: LEONIDA_KEYBOARD_PAD=%s unknown (1, always or off), keyboard pad off\n",
-                     k.c_str());
+    else if (k == "0" || k == "off") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Off;
+    else
+        std::fprintf(stderr, "[rt] gameinput: LEONIDA_KEYBOARD_PAD=%s unknown (1, focus, always or off), keyboard pad "
+                             "off\n", k.c_str());
     using leonida::InputFamily;
     const std::string p = env("LEONIDA_PROMPTS");
     if (p == "xbox") c.prompts = InputFamily::Xbox;
@@ -270,13 +275,13 @@ public:
     uint32_t STDMETHODCALLTYPE GetControllerAxisCount() override { return kAxisCount; }
     uint32_t STDMETHODCALLTYPE GetControllerAxisState(uint32_t count, float* out) override {
         const uint32_t n = out ? std::min(count, kAxisCount) : 0;
-        std::memcpy(out, s_.axes, n * sizeof(float));
+        if (n) std::memcpy(out, s_.axes, n * sizeof(float));  // never with a null buffer, even for 0 bytes
         return n;
     }
     uint32_t STDMETHODCALLTYPE GetControllerButtonCount() override { return kButtonCount; }
     uint32_t STDMETHODCALLTYPE GetControllerButtonState(uint32_t count, bool* out) override {
         const uint32_t n = out ? std::min(count, kButtonCount) : 0;
-        std::memcpy(out, s_.buttons, n * sizeof(bool));
+        if (n) std::memcpy(out, s_.buttons, n * sizeof(bool));
         return n;
     }
     uint32_t STDMETHODCALLTYPE GetControllerSwitchCount() override { return 0; }
@@ -538,6 +543,9 @@ public:
     std::atomic<uint32_t> status{GameInputDeviceNoStatus};
     std::deque<Reading*> history;  // one reference each, oldest first; the newest is the current reading
     uint64_t evicted_order = 0;    // order of the newest reading dropped from history
+    Reading* missed = nullptr;     // one reference: a press since the title's last GetCurrentReading here
+    uint32_t read_buttons = 0;     // the buttons that call answered, and when
+    uint64_t read_us = 0;
     Reading* latest() const { return history.empty() ? nullptr : history.back(); }
     uint64_t seq = 0;
     Rumble wanted;
@@ -864,10 +872,19 @@ State& g() {
     return *s;
 }
 
+bool matches(const Callback& c, const Event& e);
+
+// Under g().mu. Queues an event only when a registered callback wants it: GameInput dispatches callbacks, and with
+// none listening there is no work. Otherwise every reading (a pad's moving stick, a sensor pad's 125 Hz stream) would
+// queue an item nobody hears, and a title holding a dispatcher that runs one item a frame (Dispatch(0)) would fall
+// further behind every frame: a pad plugged in after start would have its connect event stuck behind that backlog and
+// never reach the title (RT-GAMEINPUT-LATE-PAD).
 void queue_event(const Event& e) {
+    State& s = g();
+    if (std::none_of(s.callbacks.begin(), s.callbacks.end(), [&e](const Callback& c) { return matches(c, e); })) return;
     if (e.device) e.device->AddRef();
     if (e.reading) e.reading->AddRef();
-    g().queue.push_back(e);
+    s.queue.push_back(e);
 }
 
 bool matches(const Callback& c, const Event& e) {
@@ -885,7 +902,19 @@ bool matches(const Callback& c, const Event& e) {
     }
 }
 
+// The token of the callback running on this thread, for kCurrentCallbackToken; 0 outside a callback.
+thread_local GameInputCallbackToken t_running_token = kInvalidCallbackToken;
+
+GameInputCallbackToken resolve_token(GameInputCallbackToken token) {
+    return token == kCurrentCallbackToken ? t_running_token : token;
+}
+
 void call(const Callback& c, const Event& e) {
+    struct Running {  // restored on return, so a callback that drives another delivery keeps its own token
+        GameInputCallbackToken saved = t_running_token;
+        explicit Running(GameInputCallbackToken t) { t_running_token = t; }
+        ~Running() { t_running_token = saved; }
+    } running(c.token);
     switch (c.type) {
         case CbType::Device:
             reinterpret_cast<GameInputDeviceCallback>(c.fn)(c.token, c.context, e.device, e.timestamp, e.current, e.previous);
@@ -975,8 +1004,6 @@ bool deliver_within(uint64_t quota_us) {
 
 uint16_t to_u16(float v) { return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f)); }
 
-float axis(SDL_Gamepad* p, SDL_GamepadAxis a) { return std::max(-1.0f, SDL_GetGamepadAxis(p, a) / 32767.0f); }
-
 float norm(float v, float max) { return std::clamp(v / max, -1.0f, 1.0f); }
 
 bool is_keyboard_pad(SDL_JoystickID jid);  // with the keyboard pad below
@@ -1055,10 +1082,23 @@ void apply_prompt_config() {
                      leonida::input_family_name(g_tracker.active()));
 }
 
-Snapshot read_pad(Device* d) {
-    SDL_Gamepad* p = d->pad;
-    Snapshot s;
-    auto down = [p](SDL_GamepadButton b) { return SDL_GetGamepadButton(p, b); };
+void set_pad_axis(Snapshot& s, SDL_GamepadAxis axis, Sint16 value) {
+    static constexpr float GameInputGamepadState::* kFields[] = {
+        &GameInputGamepadState::leftThumbstickX, &GameInputGamepadState::leftThumbstickY,
+        &GameInputGamepadState::rightThumbstickX, &GameInputGamepadState::rightThumbstickY,
+        &GameInputGamepadState::leftTrigger, &GameInputGamepadState::rightTrigger,
+    };
+    static_assert(SDL_GAMEPAD_AXIS_COUNT == kAxisCount && SDL_GAMEPAD_AXIS_RIGHT_TRIGGER == kAxisCount - 1);
+    // GameInput sticks use +Y up; the controller-axis view puts stick rest at 0.5. Triggers use 0..1 in both views.
+    float v = std::max(-1.0f, value / 32767.0f);
+    if (axis == SDL_GAMEPAD_AXIS_LEFTY || axis == SDL_GAMEPAD_AXIS_RIGHTY) v = -v;
+    const bool trigger = axis >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+    if (trigger) v = std::max(0.0f, v);
+    s.gamepad.*kFields[axis] = v;
+    s.axes[axis] = trigger ? v : (v + 1) * 0.5f;
+}
+
+void map_pad_buttons_and_navigation(Snapshot& s) {
     struct Map { SDL_GamepadButton sdl; uint32_t gi; };
     static const Map kMap[] = {
         {SDL_GAMEPAD_BUTTON_START, GameInputGamepadMenu},
@@ -1076,30 +1116,25 @@ Snapshot read_pad(Device* d) {
         {SDL_GAMEPAD_BUTTON_LEFT_STICK, GameInputGamepadLeftThumbstick},
         {SDL_GAMEPAD_BUTTON_RIGHT_STICK, GameInputGamepadRightThumbstick},
     };
+    s.gamepad.buttons = 0;
     for (const Map& m : kMap)
-        if (down(m.sdl)) s.gamepad.buttons |= m.gi;
-    // GameInput: sticks in -1..1 with +Y up, triggers in 0..1. SDL: +Y down, -32768..32767, triggers 0..32767.
-    s.gamepad.leftThumbstickX = axis(p, SDL_GAMEPAD_AXIS_LEFTX);
-    s.gamepad.leftThumbstickY = -axis(p, SDL_GAMEPAD_AXIS_LEFTY);
-    s.gamepad.rightThumbstickX = axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
-    s.gamepad.rightThumbstickY = -axis(p, SDL_GAMEPAD_AXIS_RIGHTY);
-    s.gamepad.leftTrigger = std::max(0.0f, axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
-    s.gamepad.rightTrigger = std::max(0.0f, axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+        if (s.buttons[m.sdl]) s.gamepad.buttons |= m.gi;
+    s.guide = s.buttons[SDL_GAMEPAD_BUTTON_GUIDE];
 
-    // Controller axes, 0..1 with 0.5 at rest for the sticks (VERIFY: the raw-axis convention of a GameInput gamepad).
-    s.axes[0] = (s.gamepad.leftThumbstickX + 1) * 0.5f;
-    s.axes[1] = (s.gamepad.leftThumbstickY + 1) * 0.5f;
-    s.axes[2] = (s.gamepad.rightThumbstickX + 1) * 0.5f;
-    s.axes[3] = (s.gamepad.rightThumbstickY + 1) * 0.5f;
-    s.axes[4] = s.gamepad.leftTrigger;
-    s.axes[5] = s.gamepad.rightTrigger;
-    for (uint32_t i = 0; i < kButtonCount; ++i) s.buttons[i] = down(static_cast<SDL_GamepadButton>(i));
-    s.guide = down(SDL_GAMEPAD_BUTTON_GUIDE);
+    s.ui = rt::gameinput::script::ui_navigation(s.gamepad);
+}
 
-    // Motion, normalised against the maxima motionInfo reports (the ABI's fraction convention). Sensors were enabled
-    // when the pad was opened; a pad whose sensor read fails just reports no motion this poll. SDL answers reads
-    // with zeros before the device's first sample arrives, and gravity makes a real accelerometer never read
-    // exactly zero, so all-zero accel means "no sample yet" and the reading carries no motion at all.
+Snapshot read_pad(Device* d) {
+    SDL_Gamepad* p = d->pad;
+    Snapshot s;
+    for (uint32_t i = 0; i < kAxisCount; ++i) {
+        const auto axis = static_cast<SDL_GamepadAxis>(i);
+        set_pad_axis(s, axis, SDL_GetGamepadAxis(p, axis));
+    }
+    for (uint32_t i = 0; i < kButtonCount; ++i) s.buttons[i] = SDL_GetGamepadButton(p, static_cast<SDL_GamepadButton>(i));
+    map_pad_buttons_and_navigation(s);
+
+    // SDL supplies zeros before the first sensor sample. Use nonzero acceleration to detect the first sample.
     if (d->has_motion) {
         float accel[3], gyro[3];
         if (SDL_GetGamepadSensorData(p, SDL_SENSOR_ACCEL, accel, 3) &&
@@ -1112,16 +1147,13 @@ Snapshot read_pad(Device* d) {
             s.motion.angularVelocityX = norm(gyro[0], kMaxAngularVelocity);
             s.motion.angularVelocityY = norm(gyro[1], kMaxAngularVelocity);
             s.motion.angularVelocityZ = norm(gyro[2], kMaxAngularVelocity);
-            // SDL's gamepad API has no compass and the shim synthesises no orientation, so those stay zero and
-            // unknown rather than a made-up value.
+            // SDL supplies neither compass nor orientation data.
             s.motion.accelerometerAccuracy = GameInputMotionAccuracyHigh;
             s.motion.gyroscopeAccuracy = GameInputMotionAccuracyHigh;
             s.motion.magnetometerAccuracy = GameInputMotionAccuracyUnknown;
             s.motion.orientationAccuracy = GameInputMotionAccuracyUnknown;
         }
     }
-
-    s.ui = rt::gameinput::script::ui_navigation(s.gamepad);
     return s;
 }
 
@@ -1249,6 +1281,11 @@ Reading* push_reading(Device* d, const Snapshot& snap, uint64_t ts) {
     std::deque<Reading*>& h = d->history;
     d->last_reading_us = ts;
     h.push_back(new Reading(d, snap, ++d->seq, ts, ++g().last_order));
+    if (d->read_us && (snap.gamepad.buttons & ~d->read_buttons)) {
+        if (d->missed) d->missed->Release();
+        d->missed = h.back();
+        d->missed->AddRef();
+    }
     while (h.size() > kHistoryCap || (h.size() > 1 && h[1]->GetTimestamp() + kHistoryUs < ts)) {
         d->evicted_order = h.front()->order();
         h.front()->Release();
@@ -1509,6 +1546,10 @@ void close_pad(Device* d, uint64_t ts) {
     if (!d->history.empty()) d->evicted_order = d->history.back()->order();  // the history ends with the session
     for (Reading* r : d->history) r->Release();
     d->history.clear();
+    if (d->missed) d->missed->Release();
+    d->missed = nullptr;
+    d->read_buttons = 0;
+    d->read_us = 0;
     s.connected.erase(std::remove(s.connected.begin(), s.connected.end(), d), s.connected.end());
     queue_event({CbType::Device, d, nullptr, ts, GameInputDeviceNoStatus, old, false, 0});
     std::fprintf(stderr, "[rt] gameinput: disconnected %s\n", d->name.c_str());
@@ -1688,10 +1729,10 @@ bool async_key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 //
 // The cursor stops at the edge of the screen, so cursor deltas stop too. Raw input reports what the mouse itself
 // moved, with no edge and no pointer acceleration. A message-only window (never shown) on its own thread receives
-// WM_INPUT and adds each movement to a running total; system_cursor_pos then returns that total as an edgeless
+// WM_INPUT and adds each movement to a running total; raw_cursor_pos then returns that total as an edgeless
 // "cursor", and update_keyboard_pad takes the difference between polls exactly as it did with the real cursor.
 std::atomic<long long> g_raw_x{0}, g_raw_y{0};  // total raw movement since the thread started, mouse counts
-std::atomic<bool> g_raw_ready{false};           // registration worked; system_cursor_pos uses the totals
+std::atomic<bool> g_raw_ready{false};           // registration worked; the pad can use the totals
 std::atomic<bool> g_raw_started{false};         // the thread is started once per process
 
 LRESULT CALLBACK raw_mouse_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1748,12 +1789,13 @@ void start_raw_mouse() {
     if (!g_raw_started.exchange(true)) std::thread(raw_mouse_thread).detach();
 }
 
+bool raw_cursor_pos(int* x, int* y) {
+    *x = static_cast<int>(g_raw_x.load());
+    *y = static_cast<int>(g_raw_y.load());
+    return true;
+}
+
 bool system_cursor_pos(int* x, int* y) {
-    if (g_raw_ready) {  // the edgeless total; it wraps only after ±2^31 counts, and the poll uses differences
-        *x = static_cast<int>(g_raw_x.load());
-        *y = static_cast<int>(g_raw_y.load());
-        return true;
-    }
     POINT p;
     if (!GetCursorPos(&p)) return false;
     *x = p.x;
@@ -1774,6 +1816,7 @@ std::atomic<rt::gameinput::CursorPosFn> g_cursor_pos{system_cursor_pos};
 struct KeyboardPad : rt::gameinput::detail::KeyboardPadConnection<SDL_JoystickID, SDL_Joystick*> {
     int right_x = 0, right_y = 0;    // the mouse's right stick, SDL axis units (+Y down)
     int cursor_x = 0, cursor_y = 0;  // the cursor at the last poll
+    rt::gameinput::CursorPosFn cursor_source = nullptr;
     bool have_cursor = false;        // cursor_x/y are valid; false after focus loss, so the first poll moves nothing
 };
 KeyboardPad g_keyboard;
@@ -1783,11 +1826,29 @@ bool is_keyboard_pad(SDL_JoystickID jid) { return jid != 0 && jid == g_keyboard.
 // Keeps the cursor inside the game window while it has focus, so a click cannot land on another window, and releases
 // it on focus loss. Only with raw input (a clipped plain cursor would stop the stick at the window edge) and only for
 // a real foreground window of this process: not KeyboardPadMode::Always over a terminal, nor a test's fake focus.
-// Re-applied every 100 ms, because Windows drops the clip on some focus and resize changes.
+// Re-applied every 100 ms, because Windows drops the clip on some focus and resize changes. Never while the window is
+// dragged or sized, or a press that began on its title bar or border is held (gameinput_clip.h has why).
 bool g_clipped = false;
 uint64_t g_clip_at = 0;
+rt::gameinput::detail::CursorClipGate g_clip_gate;
 
 void clip_cursor(bool want) {
+    const HWND w = want ? GetForegroundWindow() : nullptr;
+    if (w) {
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(gui);
+        const bool modal_loop = GetGUIThreadInfo(GetWindowThreadProcessId(w, nullptr), &gui) &&
+                                (gui.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE));
+        const bool button_down = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+                                   GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+        POINT cursor;
+        RECT client;
+        const bool in_client = GetCursorPos(&cursor) && ScreenToClient(w, &cursor) && GetClientRect(w, &client) &&
+                               PtInRect(&client, cursor);
+        want = g_clip_gate.update(true, modal_loop, button_down, in_client);
+    } else {
+        want = g_clip_gate.update(false, false, false, false);
+    }
     if (!want) {
         if (g_clipped) ClipCursor(nullptr);
         g_clipped = false;
@@ -1795,9 +1856,8 @@ void clip_cursor(bool want) {
     }
     const uint64_t now = now_us();
     if (g_clipped && now - g_clip_at < 100'000) return;
-    const HWND w = GetForegroundWindow();
     RECT r;
-    if (!w || !GetClientRect(w, &r)) return;
+    if (!GetClientRect(w, &r)) return;
     POINT top_left{r.left, r.top}, bottom_right{r.right, r.bottom};
     if (!ClientToScreen(w, &top_left) || !ClientToScreen(w, &bottom_right)) return;
     const RECT screen{top_left.x, top_left.y, bottom_right.x, bottom_right.y};
@@ -1857,6 +1917,7 @@ void update_keyboard_pad() {
     bool down[SDL_GAMEPAD_BUTTON_COUNT] = {};
     int lx = 0, ly = 0;
     bool aim = false, fire = false;
+    bool raw_mouse = false;
     // Focus gates physical keyboard and mouse input. Read the cursor afresh on return to avoid a jump.
     // Scripted presses still run while the window is unfocused.
     const bool active = mode == rt::gameinput::KeyboardPadMode::Always || g_has_focus.load()();
@@ -1869,22 +1930,34 @@ void update_keyboard_pad() {
         fire = key_down(VK_LBUTTON);
 
         int x = 0, y = 0;
-        const bool have = g_cursor_pos.load()(&x, &y);
+        auto cursor_source = g_cursor_pos.load();
+        raw_mouse = cursor_source == system_cursor_pos && g_raw_ready;
+        if (raw_mouse) cursor_source = raw_cursor_pos;
+        // The first sample from a new coordinate source establishes its baseline.
+        if (cursor_source != g_keyboard.cursor_source) {
+            g_keyboard.cursor_source = cursor_source;
+            g_keyboard.have_cursor = false;
+        }
+        const bool have = cursor_source(&x, &y);
         const bool moved = have && g_keyboard.have_cursor;
+        // Raw input exposes the low bits of a running total. Keep subtraction modular across a wrap.
+        auto delta = [](int current, int previous) {
+            return static_cast<int>(static_cast<unsigned>(current) - static_cast<unsigned>(previous));
+        };
         auto step = [sens](int v, int pixels) {
             const long long n = static_cast<long long>(v) * kMouseDecayNum / kMouseDecayDen +
-                                std::lround(static_cast<long long>(pixels) * kMouseAxisPerPixel * sens);
+                                std::llround(static_cast<long long>(pixels) * kMouseAxisPerPixel * sens);
             return static_cast<int>(std::clamp<long long>(n, -kStickFull, kStickFull));
         };
-        g_keyboard.right_x = step(g_keyboard.right_x, moved ? x - g_keyboard.cursor_x : 0);
-        g_keyboard.right_y = step(g_keyboard.right_y, moved ? y - g_keyboard.cursor_y : 0);
+        g_keyboard.right_x = step(g_keyboard.right_x, moved ? delta(x, g_keyboard.cursor_x) : 0);
+        g_keyboard.right_y = step(g_keyboard.right_y, moved ? delta(y, g_keyboard.cursor_y) : 0);
         if (have) g_keyboard.cursor_x = x, g_keyboard.cursor_y = y;
         g_keyboard.have_cursor = have;
     } else {
         g_keyboard.right_x = g_keyboard.right_y = 0;
         g_keyboard.have_cursor = false;
     }
-    clip_cursor(active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos && foreground_is_ours());
+    clip_cursor(raw_mouse && foreground_is_ours());
     for (const auto& b : kKeyBindings) SDL_SetJoystickVirtualButton(g_keyboard.js, b.sdl_button, down[b.sdl_button]);
     // LEONIDA_INPUT_SCRIPT="a@70,a@85,start@120" (with LEONIDA_KEYBOARD_PAD=always): timed presses on the keyboard
     // pad, in seconds since the pad's first update, each held 300 ms or its own button@seconds:hold, and then until the
@@ -2004,18 +2077,86 @@ bool init_sdl() {
 #ifdef SDL_HINT_JOYSTICK_GAMEINPUT
     SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, "0");
 #endif
-    SDL_SetGamepadEventsEnabled(false);  // the shim reads state directly; nothing drains an event queue
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "[rt] gameinput: SDL gamepad init failed: %s; no controllers\n", SDL_GetError());
         s.sdl_failed = true;
         return false;
     }
     SDL_SetGamepadEventsEnabled(false);
+    SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_AXIS_MOTION, true);
+    SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_BUTTON_DOWN, true);
+    SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_BUTTON_UP, true);
     s.sdl_ready = true;
     const int v = SDL_GetVersion();
     std::fprintf(stderr, "[rt] gameinput: SDL %d.%d.%d gamepads\n", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
                  SDL_VERSIONNUM_MICRO(v));
     return true;
+}
+
+std::vector<SDL_Event> take_pad_events() {
+    // SDL translates joystick events into gamepad events synchronously. Drain the underlying joystick queue
+    // as well so this headless input loop cannot fill SDL's queue with events it has already handled.
+    SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_UPDATE_COMPLETE);
+    SDL_FlushEvents(SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+    constexpr auto first = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+    constexpr auto last = SDL_EVENT_GAMEPAD_BUTTON_UP;
+    const int count = SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, first, last);
+    if (count <= 0) return {};
+    std::vector<SDL_Event> events(count);
+    const int taken = SDL_PeepEvents(events.data(), count, SDL_GETEVENT, first, last);
+    events.resize(std::max(taken, 0));
+    return events;
+}
+
+void publish_pad_sample(Device* d, const Snapshot& snap, uint64_t now, bool motion_tick = false) {
+    const bool guide_changed = d->last_snap.guide != snap.guide;
+    const bool changed = !(d->last_snap == snap);
+    // Every press is logged in LEONIDA_INPUT_SCRIPT's own form (name@seconds), so a session played by hand can
+    // be replayed unattended: join the logged items with commas. The right stick's vertical throws (what scrolls
+    // a page) are logged as rsup/rsdown. LEONIDA_INPUT_LOG=0 turns the lines off.
+    {
+        static const bool log_presses = env("LEONIDA_INPUT_LOG") != "0";
+        static const ULONGLONG log_origin = GetTickCount64();
+        if (log_presses)
+            rt::gameinput::script::log_presses(snap.gamepad.buttons & ~d->last_snap.gamepad.buttons,
+                                               d->last_snap.gamepad.rightThumbstickY, snap.gamepad.rightThumbstickY,
+                                               (GetTickCount64() - log_origin) / 1000.0, d->name.c_str());
+    }
+    d->last_snap = snap;
+    // The first observation of a newly opened pad is a baseline, even if a button is held.
+    if (const leonida::InputEdge edge = g_tracker.observe(d->id, d->family, sample_of(snap), now);
+        edge != leonida::InputEdge::None) {
+        publish_active();
+        if (!g_tracker.forced())
+            std::fprintf(stderr, "[rt] gameinput: input in use: %s (%s, %s)\n",
+                         leonida::input_family_name(d->family), d->name.c_str(), leonida::input_edge_name(edge));
+    }
+    if (!changed && !motion_tick) return;
+    std::lock_guard lock(g().mu);
+    queue_event({CbType::Reading, d, push_reading(d, snap, now), now, 0, 0, false, 0});
+    if (guide_changed) queue_event({CbType::Guide, d, nullptr, now, 0, 0, snap.guide, 0});
+}
+
+void replay_pad_events(Device* d, const std::vector<SDL_Event>& events, uint64_t now) {
+    std::optional<Snapshot> pending;
+    Uint64 timestamp = 0;
+    for (const SDL_Event& e : events) {
+        const bool axis = e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        const SDL_JoystickID id = axis ? e.gaxis.which : e.gbutton.which;
+        const uint32_t index = axis ? e.gaxis.axis : e.gbutton.button;
+        if (id != d->id || index >= (axis ? kAxisCount : kButtonCount)) continue;
+
+        if (!pending) {
+            pending = d->last_snap;
+        } else if (timestamp != e.common.timestamp) {
+            map_pad_buttons_and_navigation(*pending);
+            publish_pad_sample(d, *pending, now);
+        }
+        timestamp = e.common.timestamp;
+        if (axis) set_pad_axis(*pending, static_cast<SDL_GamepadAxis>(index), e.gaxis.value);
+        else pending->buttons[index] = e.gbutton.down;
+    }
+    // The final group is represented by the fresh snapshot, which also picks up motion and raw HID state.
 }
 
 void poll_once() {
@@ -2026,6 +2167,7 @@ void poll_once() {
     update_keyboard_pad();
     SDL_UpdateGamepads();
     const uint64_t now = now_us();
+    const auto events = take_pad_events();
 
     int count = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&count);
@@ -2044,6 +2186,11 @@ void poll_once() {
     for (Device* d : connected)
         if (std::find(present.begin(), present.end(), d->id) == present.end() || !SDL_GamepadConnected(d->pad))
             close_pad(d, now);
+    size_t previously_open;
+    {
+        std::lock_guard lock(s.mu);
+        previously_open = s.connected.size();
+    }
     for (SDL_JoystickID jid : present) {
         bool known = false;
         {
@@ -2057,44 +2204,15 @@ void poll_once() {
         std::lock_guard lock(s.mu);
         connected = s.connected;
     }
-    for (Device* d : connected) {
+    for (size_t i = 0; i < connected.size(); ++i) {
+        Device* d = connected[i];
+        const uint64_t last_reading_us = d->last_reading_us;
+        if (i < previously_open) replay_pad_events(d, events, now);
         Snapshot snap = read_pad(d);
         read_raw(d, &snap);
-        const bool guide_changed = d->last_snap.guide != snap.guide;
-        const bool changed = !(d->last_snap == snap);
-        // Every press is logged in LEONIDA_INPUT_SCRIPT's own form (name@seconds), so a session played by hand can
-        // be replayed unattended: join the logged items with commas. The right stick's vertical throws (what scrolls
-        // a page) are logged as rsup/rsdown. LEONIDA_INPUT_LOG=0 turns the lines off.
-        {
-            static const bool log_presses = env("LEONIDA_INPUT_LOG") != "0";
-            static const ULONGLONG log_origin = GetTickCount64();
-            if (log_presses)
-                rt::gameinput::script::log_presses(snap.gamepad.buttons & ~d->last_snap.gamepad.buttons,
-                                                   d->last_snap.gamepad.rightThumbstickY, snap.gamepad.rightThumbstickY,
-                                                   (GetTickCount64() - log_origin) / 1000.0, d->name.c_str());
-        }
-        d->last_snap = snap;
-        // A newly opened pad's first sample here is its baseline (active_input.h), so connecting a pad with a button
-        // held changes nothing.
-        if (const leonida::InputEdge edge = g_tracker.observe(d->id, d->family, sample_of(snap), now);
-            edge != leonida::InputEdge::None) {
-            publish_active();
-            if (!g_tracker.forced())
-                std::fprintf(stderr, "[rt] gameinput: input in use: %s (%s, %s)\n",
-                             leonida::input_family_name(d->family), d->name.c_str(), leonida::input_edge_name(edge));
-        }
-        // A pad with sensors streams readings at ~125 Hz even when nothing else changes, so motion the title reads
-        // between its frames is never stuck at the last button event; pads without sensors only read on change, as
-        // before. push_reading stamps last_reading_us, so the cadence follows the actual history.
-        const bool motion_tick = snap.has_motion && now - d->last_reading_us >= kMotionReadingUs;
-        if (changed || motion_tick) {
-            std::lock_guard lock(s.mu);
-            queue_event({CbType::Reading, d, push_reading(d, snap, now), now, 0, 0, false, 0});
-        }
-        if (guide_changed) {
-            std::lock_guard lock(s.mu);
-            queue_event({CbType::Guide, d, nullptr, now, 0, 0, snap.guide, 0});
-        }
+        // A pad with sensors still streams readings at ~125 Hz when the controls stay idle.
+        const bool motion_tick = snap.has_motion && now - last_reading_us >= kMotionReadingUs;
+        publish_pad_sample(d, snap, now, motion_tick);
         refresh_battery(d, now);
         apply_output(d, now);
     }
@@ -2157,16 +2275,22 @@ void Device::SetRumbleState(const GameInputRumbleParams* params) {
 HRESULT Device::CreateForceFeedbackEffect(uint32_t motorIndex, const void* params, void** effect) {
     if (!effect) return E_POINTER;
     *effect = nullptr;
-    if (!params || motorIndex >= info.forceFeedbackMotorCount) return E_INVALIDARG;
+    if (!params) return E_INVALIDARG;
     const auto* p = static_cast<const GameInputForceFeedbackParams*>(params);
-    // Only what the motor reported. SDL is not asked here: this is a title call, so the cached feature mask decides,
-    // and the poll thread is what finds out if SDL refuses the effect anyway.
-    if (!valid_kind(p->kind) || !(ff_features & kind_feature(p->kind))) return E_INVALIDARG;
+    {
+        // The motor count and features are the poll thread's (open_pad, close_pad), written under g().mu.
+        std::lock_guard lock(g().mu);
+        if (motorIndex >= info.forceFeedbackMotorCount) return E_INVALIDARG;
+        // Only what the motor reported. SDL is not asked here: this is a title call, so the cached feature mask
+        // decides, and the poll thread is what finds out if SDL refuses the effect anyway.
+        if (!valid_kind(p->kind) || !(ff_features & kind_feature(p->kind))) return E_INVALIDARG;
+    }
     *effect = new ForceFeedbackEffect(this, motorIndex, *p);
     return S_OK;
 }
 
 bool Device::IsForceFeedbackMotorPoweredOn(uint32_t motorIndex) {
+    std::lock_guard lock(g().mu);  // haptic and the motor count change on the poll thread
     return motorIndex < info.forceFeedbackMotorCount && haptic != nullptr && status.load() != GameInputDeviceNoStatus;
 }
 
@@ -2269,6 +2393,10 @@ void STDMETHODCALLTYPE ForceFeedbackEffect::GetParams(GameInputForceFeedbackPara
 bool STDMETHODCALLTYPE ForceFeedbackEffect::SetParams(const GameInputForceFeedbackParams* params) {
     if (!params || !valid_kind(params->kind)) return false;
     std::lock_guard lock(g().mu);
+    // The kind is the effect's for life: SetParams changes the parameters of that kind only, and another kind is
+    // refused with the effect left as it was (a title makes a second effect for it). The motor reported this kind
+    // when the effect was created, so SDL's effect keeps its type and is only ever updated.
+    if (params->kind != params_.kind) return false;
     params_ = *params;
     ++version_;
     return true;
@@ -2402,7 +2530,13 @@ public:
         return r;
     }
     // Runs the queued callbacks on the caller's thread within the quota (see deliver_within).
-    bool STDMETHODCALLTYPE Dispatch(uint64_t quotaInMicroseconds) override { return deliver_within(quotaInMicroseconds); }
+    bool STDMETHODCALLTYPE Dispatch(uint64_t quotaInMicroseconds) override {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true))
+            std::fprintf(stderr, "[rt] gameinput: Dispatch first call (quota %llu us)\n",
+                         static_cast<unsigned long long>(quotaInMicroseconds));
+        return deliver_within(quotaInMicroseconds);
+    }
     HRESULT STDMETHODCALLTYPE OpenWaitHandle(HANDLE* handle) override {
         if (!handle) return E_POINTER;
         *handle = nullptr;
@@ -2581,6 +2715,25 @@ public:
                 if (kind != GameInputKindUnknown && !(kind & d->info.supportedInput))
                     return GAMEINPUT_E_READING_NOT_FOUND;  // the device does not do this kind (motion on a plain pad)
                 best = d->latest();
+                // A title that reads a pad once a frame, at a few frames a second, would never see a press that came and
+                // went between two reads: it gets the press once, the pad's real state on the next read.
+                GameInputGamepadState now_state{}, press{};
+                if (best) best->GetGamepadState(&now_state);
+                const uint64_t now = now_us();
+                if (best && d->missed && now - d->read_us > kSlowReaderUs && d->missed->GetGamepadState(&press) &&
+                    (press.buttons & ~now_state.buttons)) {
+                    best = d->missed;
+                    now_state = press;
+                }
+                d->read_buttons = now_state.buttons;
+                d->read_us = now;
+                if (best) {
+                    best->AddRef();
+                    *out = best;
+                }
+                if (d->missed) d->missed->Release();
+                d->missed = nullptr;
+                return *out ? S_OK : GAMEINPUT_E_READING_NOT_FOUND;
             }
         } else {
             for (Device* d : g().connected)  // the most recent reading from any gamepad
@@ -2626,6 +2779,15 @@ public:
         if (token) *token = kInvalidCallbackToken;
         if (!fn) return E_INVALIDARG;
         if (device && as_device(device)->info.deviceFamily == GameInputFamilyAggregate) return E_NOTIMPL;
+        // How a title learns of its pads decides whether one plugged in later reaches it, so the first few
+        // registrations are logged.
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1) < 8)
+            std::fprintf(stderr, "[rt] gameinput: RegisterDeviceCallback(%s, kind 0x%x, status 0x%x, %s enumeration)\n",
+                         device ? "one device" : "all devices", kind, status_filter,
+                         enumeration == GameInputBlockingEnumeration ? "blocking"
+                         : enumeration == GameInputAsyncEnumeration  ? "async"
+                                                                     : "no");
         State& s = g();
         GameInputCallbackToken t;
         std::vector<Event> now;
@@ -2671,6 +2833,8 @@ public:
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken token) override {
+        token = resolve_token(token);
+        if (token == kInvalidCallbackToken) return;
         std::lock_guard lock(g().mu);
         for (Callback& c : g().callbacks)
             if (c.token == token) c.active = false;
@@ -2679,6 +2843,8 @@ public:
     // Removes the callback and, unless called from inside a callback, waits for one that is running to return.
     // VERIFY: the timeout is not honoured; the wait is for at most one callback.
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken token, uint64_t) override {
+        token = resolve_token(token);
+        if (token == kInvalidCallbackToken) return false;
         State& s = g();
         bool found = false;
         {
@@ -2695,6 +2861,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE CreateDispatcher(IGameInputDispatcher** out) override {
         if (!out) return E_POINTER;
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true))
+            std::fprintf(stderr, "[rt] gameinput: CreateDispatcher first call (callbacks now run in Dispatch)\n");
         *out = new Dispatcher;
         return S_OK;
     }

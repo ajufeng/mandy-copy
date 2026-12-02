@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <map>
 #include <condition_variable>
@@ -38,6 +39,7 @@
 #include "../src/bcpack.h"
 #include "../src/guarded_copy.h"
 #include "../src/shader_directory.h"
+#include "io_trace.h"  // LEONIDA_IO_TRACE
 #include "../src/dstorage_swizzle.h"
 #include "../src/dstorage_trace.h"
 #include "../src/dstorage_hold.h"
@@ -686,6 +688,20 @@ public:
                 if (!e.file) e.enqueue_error = E_DSTORAGE_INVALID_FILE_HANDLE;
             }
             e.counted = true;  // TotalRequestCount is "submitted requests" (DSTORAGE_PRIORITY_STATS): see submit_locked
+            if (rt::io_trace::enabled()) {
+                const bool from_file = options::source_type(o) == DSTORAGE_REQUEST_SOURCE_FILE;
+                std::string path = "<memory>";
+                if (from_file && e.file) {
+                    const std::wstring& w = e.file->path();
+                    const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr);
+                    path.assign(size_t(len), ' ');
+                    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), path.data(), len, nullptr, nullptr);
+                }
+                rt::io_trace::line("ds %s off=0x%llx src=%u dst=%u zlib=%d bcpack=%llu name=%s", path.c_str(),
+                                   from_file ? (unsigned long long)e.request.FileOffset : 0ull, e.request.SourceSize,
+                                   e.request.DestinationSize, int(options::zlib(o)),
+                                   (unsigned long long)options::bcpack(o), rt::io_trace::safe_name(e.request.Name).c_str());
+            }
         }
         enqueue(std::move(e));
     }
@@ -1279,13 +1295,42 @@ private:
                 char value[2]{};
                 return GetEnvironmentVariableA("LEONIDA_DSTORAGE_FAST_BCPACK", value, sizeof value) != 1 || value[0] != '0';
             }();
+            // LEONIDA_DSTORAGE_LOST_DIVISOR=N: a fitted BC6H/BC7 request may rebuild up to 1 in N of its blocks from
+            // a predictor the profile lacks (default 32; 1024 is the reference decoder's limit). Past it the request
+            // fails, as before. A few approximate blocks cost a few wrong 4x4 texels; a failed request leaves the
+            // whole destination untouched.
+            static const std::size_t lost_divisor = [] {
+                char value[16]{};
+                const DWORD n = GetEnvironmentVariableA("LEONIDA_DSTORAGE_LOST_DIVISOR", value, sizeof value);
+                if (n == 0 || n >= sizeof value) return std::size_t(32);
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(value, &end, 10);
+                if (end == value || *end || v < 1) {
+                    log_once("lost-divisor", std::string("LEONIDA_DSTORAGE_LOST_DIVISOR=") + value +
+                                                 " is not a positive number: using 32");
+                    return std::size_t(32);
+                }
+                return std::size_t(v);
+            }();
             const char* failure = nullptr;
-            const auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, bc >= 6 ? bcpack_history() : nullptr, &failure, fast_entropy);
+            leonida::bcpack::Report report;
+            const auto quality = leonida::bcpack::decode(bc, data, scratch, allow_fitted, bc >= 6 ? bcpack_history() : nullptr,
+                                                         &failure, fast_entropy, lost_divisor, &report);
             e.timing.bcpack = Timing::elapsed(begin);
             if (quality == leonida::bcpack::Quality::failed) { e.reason = failure; return E_DSTORAGE_DECOMPRESSION_ERROR; }
             if (quality == leonida::bcpack::Quality::fitted) {
                 static const bool reported = (log_once("fitted", "using fitted BCPack predictors"), true);
                 (void)reported;
+                if (report.lost) {
+                    static std::atomic<std::uint64_t> requests{0}, blocks{0};
+                    const auto n = requests.fetch_add(1) + 1;
+                    const auto total = blocks.fetch_add(report.lost) + report.lost;
+                    if (n <= 8 || (n & (n - 1)) == 0)   // the first eight, then at powers of two
+                        std::fprintf(stderr, "[rt] dstorage: BC%u request approximated %zu of %zu blocks from predictors the "
+                                     "profile lacks (%llu requests, %llu blocks so far; LEONIDA_DSTORAGE_LOST_DIVISOR=%zu)\n",
+                                     bc, report.lost, report.blocks, static_cast<unsigned long long>(n),
+                                     static_cast<unsigned long long>(total), lost_divisor);
+                }
                 if (leonida::dstorage::trace_enabled())
                     std::fprintf(stderr, "[rt] ds-fitted bc=%u bytes=%u\n", bc, r.DestinationSize);
             }

@@ -27,6 +27,12 @@ try:
 except ImportError:
     HAVE_NUMPY = False
 
+# The CLI tests launch the tool with `python -I`, which does not see a --user install of numpy; ask the way it runs.
+# HAVE_NUMPY (this process) stays for the tests that call numpy directly.
+NUMPY_VISIBLE_TO_TOOL = subprocess.run([sys.executable, "-I", "-c", "import numpy"],
+                                       capture_output=True, check=False).returncode == 0
+PIL_VISIBLE_TO_TOOL = subprocess.run([sys.executable, "-I", "-c", "from PIL import Image"],
+                                     capture_output=True, check=False).returncode == 0
 try:
     from PIL import Image
     HAVE_PIL = True
@@ -368,7 +374,7 @@ class TestSwizzleSearchPermutationMatching(unittest.TestCase):
 
 
 class TestSwizzleSearchCliAndRender(unittest.TestCase):
-    @unittest.skipUnless(HAVE_NUMPY and HAVE_PIL, "numpy and PIL required")
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL and PIL_VISIBLE_TO_TOOL and HAVE_PIL, "isolated numpy and PIL required")
     def test_default_tile_target_previews_a_short_complete_row(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             blob = Path(td) / "two_tiles.bin"
@@ -388,7 +394,6 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
                 expected_row = bytes((255, 0, 0)) * 32 + bytes((0, 255, 0)) * 32
                 self.assertEqual(image.tobytes(), expected_row * 32)
 
-    @unittest.skipUnless(HAVE_NUMPY, "numpy required")   # the tool imports numpy before it parses arguments
     def test_cli_bad_numeric_arguments_are_usage_errors(self):
         """Bad --bpe/--tile/--widths/--tiles must be usage errors, not arithmetic tracebacks."""
         cases = [
@@ -415,7 +420,6 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
                     self.assertIn(expected, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
 
-    @unittest.skipUnless(HAVE_NUMPY, "numpy required")
     def test_cli_missing_input_is_an_error_not_a_traceback(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = os.path.join(tmp, "definitely_missing_path")
@@ -427,7 +431,7 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
         self.assertIn("definitely_missing_path", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    @unittest.skipUnless(HAVE_NUMPY, "numpy required")   # the tool imports numpy before it parses arguments
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "numpy required")   # the tool imports numpy before it parses arguments
     def test_preview_with_no_fitting_layout_reports_the_problem(self):
         """CLI with tiny blob and --out must exit 1, report 'no layout', and not create file."""
         with tempfile.TemporaryDirectory() as td:
@@ -444,7 +448,7 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(preview.exists())
 
-    @unittest.skipUnless(HAVE_NUMPY, "numpy required")
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "numpy required")
     def test_cli_successful_search_output(self):
         """CLI on valid synthetic buffer must exit 0 and print formatted scores and bit sequences."""
         with tempfile.TemporaryDirectory() as td:
@@ -473,7 +477,6 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
             self.assertIn("bits(low->high)", result.stdout)
             self.assertNotIn("Traceback", result.stderr)
 
-    @unittest.skipUnless(HAVE_NUMPY and HAVE_PIL, "numpy and PIL required")
     def test_preview_rejects_input_and_hardlink_alias(self):
         """A preview must not overwrite the input or a hard link to it."""
         for hardlink in (False, True):
@@ -508,7 +511,7 @@ class TestSwizzleSearchCliAndRender(unittest.TestCase):
                     self.assertEqual(blob.read_bytes(), original)
                     self.assertEqual(output.read_bytes(), original)
 
-    @unittest.skipUnless(HAVE_NUMPY and HAVE_PIL, "numpy and PIL required")
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL and PIL_VISIBLE_TO_TOOL and HAVE_PIL, "isolated numpy and PIL required")
     def test_preview_ranks_thin_candidates_by_their_existing_edges(self) -> None:
         from PIL import Image
 
@@ -666,6 +669,7 @@ class TestSwizzleSearchOutGuard(unittest.TestCase):
             self.assertNotIn("Traceback", err.getvalue())
 
 
+@unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "the tool runs with -I, which cannot see this numpy")
 def test_preview_with_no_fitting_layout_reports_the_problem(tmp_path=None):
     """Module-level compatibility wrapper for pytest with tmp_path fixture."""
     if not HAVE_NUMPY:
@@ -690,6 +694,36 @@ def test_preview_with_no_fitting_layout_reports_the_problem(tmp_path=None):
     finally:
         if td is not None:
             td.cleanup()
+
+
+# `import numpy` raises ImportError in the child, as on a Python without numpy (CI's standard-library job)
+WITHOUT_NUMPY = ("import runpy, sys; sys.modules['numpy'] = None; sys.argv = sys.argv[1:]; "
+                 "runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+class SwizzleSearchWithoutNumpyTest(unittest.TestCase):
+    """The argument checks need no numpy, and the missing numpy itself is one line, not a traceback."""
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, "-I", "-c", WITHOUT_NUMPY, str(TOOL), *args],
+                              capture_output=True, text=True, timeout=120)
+
+    def test_missing_file_is_a_usage_error_without_numpy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self.run_tool(os.path.join(tmp, "missing.bin"))
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("missing.bin", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_missing_numpy_is_one_error_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blob = os.path.join(tmp, "blob.bin")
+            with open(blob, "wb") as f:
+                f.write(bytes(range(256)) * 64)
+            p = self.run_tool(blob)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(p.stderr.strip().splitlines(),
+                         ["ERROR: swizzle_search.py needs numpy (python -m pip install numpy)"])
 
 
 if __name__ == "__main__":

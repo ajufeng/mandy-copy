@@ -6,12 +6,15 @@ shader was reported "clean" (and make_game.py translated nothing). The probe now
 
     python -I tests/test_shader_disasm.py
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "shader_disasm.py")
@@ -500,6 +503,113 @@ class DisasmOutputCollisionTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assert_unchanged(inp, data)
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "foo.s")))
+
+    def test_stage_cleanup_restores_write_mode_on_replace_failure(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import shader_disasm
+        chmod_calls = []
+        real_chmod = os.chmod
+
+        def track_chmod(path, mode, *args, **kwargs):
+            chmod_calls.append((str(path), mode))
+            return real_chmod(path, mode, *args, **kwargs)
+
+        inp = os.path.join(self.src, "sample.fssm")
+        self.write(inp)
+        out_dir = os.path.join(self.dir, "out_test")
+        os.makedirs(out_dir, exist_ok=True)
+
+        with mock.patch("os.replace", side_effect=OSError("replace failed")), \
+             mock.patch("os.chmod", side_effect=track_chmod):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                shader_disasm.one(inp, out_dir, "gfx1013", backend="python")
+
+        self.assertTrue(any(mode == 0o600 for _, mode in chmod_calls), chmod_calls)
+
+
+class DisasmAutoBackendTest(unittest.TestCase):
+    @staticmethod
+    def _import_shader_disasm():
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        try:
+            import shader_disasm
+            return shader_disasm
+        finally:
+            sys.path.pop(0)
+
+    def test_auto_backend_falls_back_to_python_on_invalid_words(self):
+        shader_disasm = self._import_shader_disasm()
+        code = bytes.fromhex("02 1a 28 f4 00 00 00 fa") + b"\x00\x00\x81\xbf"
+        with mock.patch.object(
+            shader_disasm,
+            "run_mc",
+            return_value=("\ts_endpgm\n", 2, "<stdin>:1:1: warning: invalid instruction encoding\n"),
+        ):
+            asm, bad, err = shader_disasm.disasm(code, "gfx1013", backend="auto", wave32=True)
+        self.assertEqual(bad, 0)
+        self.assertEqual(err, "")
+        self.assertIn("[s104,s105,vcc_lo,vcc_hi]", asm)
+        self.assertIn("s_endpgm", asm)
+
+    def test_auto_backend_preserves_clean_llvm_mc_output(self):
+        shader_disasm = self._import_shader_disasm()
+        with mock.patch.object(shader_disasm, "run_mc", return_value=(ASM, 0, "")), \
+             mock.patch.object(shader_disasm.rdna2_decode, "disasm_bytes") as py_disasm:
+            asm, bad, err = shader_disasm.disasm(CODE, "gfx1013", backend="auto", wave32=True)
+        self.assertEqual((asm, bad, err), (ASM, 0, ""))
+        py_disasm.assert_not_called()
+
+    def test_auto_backend_keeps_llvm_mc_when_python_not_better(self):
+        shader_disasm = self._import_shader_disasm()
+        mc_result = ("\ts_nop 0\n", 1, "warning: invalid instruction encoding\n")
+        with mock.patch.object(shader_disasm, "run_mc", return_value=mc_result), \
+             mock.patch.object(shader_disasm.rdna2_decode, "disasm_bytes", return_value=("\ts_nop 0\n", 1)):
+            asm, bad, err = shader_disasm.disasm(CODE, "gfx1013", backend="auto", wave32=True)
+        self.assertEqual((asm, bad, err), mc_result)
+
+
+class FailedStateAndReadErrorTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import shader_disasm
+        self.shader_disasm = shader_disasm
+        self.addCleanup(shader_disasm.FAILED.clear)
+        self.addCleanup(sys.path.remove, os.path.join(ROOT, "tools"))
+
+    def test_main_ignores_module_failed_state_between_calls(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "fssm")
+            out = os.path.join(d, "disasm")
+            os.makedirs(src)
+            with open(os.path.join(src, "ok.fssm"), "wb") as f:
+                f.write(b"\x00" * 0x100 + CODE)
+            self.shader_disasm.FAILED.append(("stale.fssm", "old failure"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = self.shader_disasm.main([src, "--out", out, "--backend", "python", "--jobs", "1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.shader_disasm.FAILED, [("stale.fssm", "old failure")])
+
+    def test_unreadable_fssm_reports_clean_error_without_leaking_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "fssm")
+            out = os.path.join(d, "disasm")
+            os.makedirs(src)
+            bad = os.path.join(src, "bad.fssm")
+            with open(bad, "wb") as f:
+                f.write(b"\x00" * 0x100 + CODE)
+            real_open = open
+            def fake_open(path, mode="r", *args, **kwargs):
+                if os.path.abspath(path) == os.path.abspath(bad) and "r" in mode:
+                    raise PermissionError(13, "Permission denied", path)
+                return real_open(path, mode, *args, **kwargs)
+            err = io.StringIO()
+            with mock.patch("builtins.open", side_effect=fake_open),                  contextlib.redirect_stdout(io.StringIO()),                  contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as stop:
+                    self.shader_disasm.main([src, "--out", out, "--backend", "python", "--jobs", "1"])
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn("bad.fssm", err.getvalue())
+        self.assertIn("Permission denied", err.getvalue())
+        self.assertEqual(self.shader_disasm.FAILED, [])
 
 
 if __name__ == "__main__":

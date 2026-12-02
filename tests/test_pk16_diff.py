@@ -14,6 +14,7 @@ sys.path.insert(0, str(TOOL.parent))
 import pk16_diff as d  # noqa: E402
 
 M = d.M32
+PK_SHIFT_OPS = ("v_pk_lshlrev_b16", "v_pk_lshrrev_b16", "v_pk_ashrrev_i16")
 
 
 def prefix(v=None, s=None):
@@ -24,6 +25,21 @@ def prefix(v=None, s=None):
 def run(*body, v=None, s=None, regs=(1, 2, 3, 4)):
     """The reference's four exported words; v / s map register -> seed value (others are 0)."""
     return d.reference(prefix(v, s) + list(body) + d.observe(list(regs)))
+
+
+def const_hi_line(line, skip=()):
+    """True when the line reads the high half of a constant source. A constant is its 32-bit dword and
+    op_sel / op_sel_hi index that dword, so the default op_sel_hi [1,..] already reads bits [31:16]. This is the
+    form that raised Unsupported until 2026-11-22 (`pk-const-hi`, docs/design.md); `skip` drops ops that took
+    constants before that (the packed shifts)."""
+    op, _, rest = line.partition(" ")
+    if op not in d.OPS_PK or op in skip:
+        return False
+    args, mods = d.parse(rest)
+    srcs = args[1:]
+    n = len(srcs)
+    sel, hi = mods.get("op_sel", [0] * n), mods.get("op_sel_hi", [1] * n)
+    return any(d.is_const(x) and (sel[i] or hi[i]) for i, x in enumerate(srcs))
 
 
 class Reference(unittest.TestCase):
@@ -115,19 +131,20 @@ class Generator(unittest.TestCase):
                 self.assertTrue(all(int(x, 16) <= 0xFFFF for x in lits), line)
         self.assertFalse(any("0x" in line for line in self.lines(literals=False)))
 
-    def test_known_divergences_are_left_out_by_default(self):
-        def const_hi(lines):
-            for line in lines:
-                op, srcs, mods = self.split(line)
-                if op not in d.OPS_PK or op in d.PK_SHIFTS:
-                    continue
-                n = len(srcs)
-                sel, hi = mods.get("op_sel", [0] * n), mods.get("op_sel_hi", [1] * n)
-                if any(d.is_const(x) and (sel[i] or hi[i]) for i, x in enumerate(srcs)):
-                    return True
-            return False
-        self.assertFalse(const_hi(self.lines()))
-        self.assertTrue(const_hi(self.lines(known=True)))
+    def test_the_high_half_constant_read_is_not_left_out(self):
+        # the packed high-half constant read is handled (docs/design.md), so it is not a known divergence any more:
+        # every packed op may take a constant, not only the three shifts that did while it raised Unsupported
+        self.assertEqual(d.KNOWN_DIVERGENCES, {})
+        self.assertTrue(any(const_hi_line(line, PK_SHIFT_OPS) for line in self.lines()))
+
+    def test_generated_high_half_constant_reads_match_the_translator(self):
+        rng = d.random.Random(7)
+        programs = [d.generate(rng, 5, d.ALL_OPS) for _ in range(200)]
+        hits = [prog for prog in programs if any(const_hi_line(line, PK_SHIFT_OPS) for line in prog)]
+        self.assertGreaterEqual(len(hits), 5)
+        for prog in hits[:20]:
+            with self.subTest(program=prog[0]):
+                self.assertIsNone(d.check(prog))
 
 
 class Translated(unittest.TestCase):
@@ -224,6 +241,100 @@ class Cli(unittest.TestCase):
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 77, r.stdout + r.stderr)
         self.assertIn("unavailable", r.stdout)
+
+    def test_main_restores_globals_and_rejects_empty_string_options(self):
+        self.assertFalse(d.KNOWN)
+        self.assertTrue(d.LITERALS)
+        rc, _ = self.main("--known", "--no-literals", "--list-ops")
+        self.assertEqual(rc, 0)
+        self.assertFalse(d.KNOWN)
+        self.assertTrue(d.LITERALS)
+
+        rc, _ = self.main("--known", "--no-literals", "--programs", "2", "--seed", "1", "--ops", "v_pk_max_u16")
+        self.assertEqual(rc, 0)
+        self.assertFalse(d.KNOWN)
+        self.assertTrue(d.LITERALS)
+
+        for flag in ("--hw-arch", "--build", "--work"):
+            for bad in ("", "   "):
+                with self.subTest(flag=flag, bad=bad):
+                    rc, _ = self.main(flag, bad, "--list-ops")
+                    self.assertEqual(rc, 2)
+
+    def test_hw_oracle_result_count_word_length_and_shrink_guards(self):
+        from unittest import mock
+        from hw_oracle import runner
+
+        with self.assertRaisesRegex(RuntimeError, "hardware oracle required"):
+            d.hw_run(None, [["v_mov_b32_e32 v1, 0"]])
+
+        class StubOracle:
+            device = "stub-rdna2"
+
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.closed = False
+
+            def run(self, kernels):
+                return self._responses.pop(0)
+
+            def close(self):
+                self.closed = True
+
+        stub_short = StubOracle([[[0, 0, 0, 0]]])
+        with mock.patch.object(runner, "open_oracle", return_value=stub_short):
+            rc, out = self.main("--oracle", "hw", "--programs", "2", "--ops", "v_pk_max_u16")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("harness error", out)
+        self.assertTrue(stub_short.closed)
+
+        stub_words = StubOracle([[[0, 1]]])
+        with mock.patch.object(runner, "open_oracle", return_value=stub_words):
+            rc, out = self.main("--oracle", "hw", "--programs", "1", "--ops", "v_pk_max_u16")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("expected 4 words", out)
+        self.assertTrue(stub_words.closed)
+
+        stub_shrink = StubOracle([[[0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]], []])
+        with mock.patch.object(runner, "open_oracle", return_value=stub_shrink):
+            rc, out = self.main("--oracle", "hw", "--programs", "1", "--max-ops", "1", "--ops", "v_pk_max_u16")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("harness error", out)
+        self.assertTrue(stub_shrink.closed)
+
+    def test_shrink_final_recheck_skip_falls_back_to_original_problem(self):
+        from unittest import mock
+
+        calls = {"n": 0}
+
+        def flaky_translated(lines):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [w ^ 1 for w in d.reference(lines)]
+            raise d.Skip("transient skip during shrink recheck")
+
+        with mock.patch.object(d, "translated", flaky_translated):
+            rc, out = self.main("--programs", "1", "--seed", "1", "--max-ops", "1", "--ops", "v_pk_max_u16")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MISMATCH program 0:", out)
+
+    def test_reference_rejects_bad_operands_and_modifiers(self):
+        bad_lines = (
+            "v_pk_mul_lo_u16 v1, v2, v3 clamp",
+            "v_min_u16_e64 v1, v2, v3 clamp",
+            "v_add_nc_u16 v1, v2, v3 op_sel_hi:[1,1]",
+            "v_pk_add_u16 v1, v2, v3 op_sel:[0]",
+            "v_pk_add_u16 v1, v2, v3 op_sel_hi:[1,1,1]",
+            "v_add_nc_u16 v1, v2, v3 op_sel:[0,0]",
+            "v_pk_add_u16 s1, v2, v3",
+            "v_pk_add_u16 v1, bogus, v3",
+            "v_pk_add_u16 v1, v2",
+            "s_mov_b32 v1, 0",
+        )
+        for bad in bad_lines:
+            with self.subTest(line=bad):
+                with self.assertRaises(d.RefError):
+                    run(bad)
 
 
 if __name__ == "__main__":

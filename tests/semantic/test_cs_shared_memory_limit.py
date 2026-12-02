@@ -150,8 +150,8 @@ class SharedMemoryLimitTests(unittest.TestCase):
         exact = 32768 + X_BUF
         spv = translate(64, limit=exact)
         self.assertEqual(sum(workgroup_bytes(spv).values()), exact)
-        self.assertEqual(lds_index_ops(spv), {"OpBitwiseAnd"})
-        self.assertEqual(bounds_checks(spv), 0)
+        self.assertEqual(lds_index_ops(spv), set())
+        self.assertEqual(bounds_checks(spv), 2)
         # ... and one dword under it: the need no longer fits, so there is nothing to shrink to
         with self.assertRaises(rdna2spirv.Unsupported):
             translate(64, limit=exact - 4)
@@ -179,17 +179,21 @@ class SharedMemoryLimitTests(unittest.TestCase):
 
     def test_constant_offset_at_the_end_of_64k_is_counted_exactly(self):
         # A b32 access at offset 65,532 ends at byte 65,536: the need is exactly 16,384 dwords (the estimate used
-        # to add 4 dwords of slack and overcount it), so a 64 KiB allocation is in range and emits no check
+        # to add 4 dwords of slack and overcount it). With LDS_BOUNDS=True every declared LDS allocation is
+        # bounds-checked; with --no-lds-bounds (LDS_BOUNDS=False) the in-range allocation emits no check.
         prog = [ln.replace("ds_write_b32 v1, v0", "ds_write_b32 v1, v0 offset:65532") for ln in PROGRAM]
-        prev = rdna2spirv.WAVE64_EMULATE
+        prev = rdna2spirv.WAVE64_EMULATE, rdna2spirv.LDS_BOUNDS
         rdna2spirv.WAVE64_EMULATE = False
         try:
             spv = support.translate_lines("cs_shared_limit", prog, fssm=fssm(128))
+            self.assertEqual(rdna2spirv.translate.last_gen.lds_need, 16384)
+            self.assertEqual(workgroup_bytes(spv), {"%lds": 65536})
+            self.assertEqual(bounds_checks(spv), 2)
+            rdna2spirv.LDS_BOUNDS = False
+            spv_unbounded = support.translate_lines("cs_shared_limit", prog, fssm=fssm(128))
+            self.assertEqual(bounds_checks(spv_unbounded), 0)
         finally:
-            rdna2spirv.WAVE64_EMULATE = prev
-        self.assertEqual(rdna2spirv.translate.last_gen.lds_need, 16384)
-        self.assertEqual(workgroup_bytes(spv), {"%lds": 65536})
-        self.assertEqual(bounds_checks(spv), 0)
+            rdna2spirv.WAVE64_EMULATE, rdna2spirv.LDS_BOUNDS = prev
 
     def test_constant_offset_past_the_allocation_is_bounds_checked(self):
         # 512 B allocated (LDS_SIZE 1), a write at offset 65,524: on RDNA2 it is out of range. The array is the
@@ -253,15 +257,27 @@ class SharedMemoryLimitTests(unittest.TestCase):
                           "s_waitcnt lgkmcnt(0)", "ds_read_b32 v7, v1", "s_waitcnt lgkmcnt(0)"] + out(5, 7), 1)
         self.assertEqual((mem.get(0), mem.get(4)), (0, 7))
 
-    def test_in_range_shader_emits_no_bounds_check(self):
-        # The same accesses inside a 4 KiB allocation: the wrapped power-of-two path, no check (main's SPIR-V)
-        spv, mem = run_one(["v_mov_b32_e32 v1, 0", "v_mov_b32_e32 v2, 0x5e17", "ds_write_b32 v1, v2",
-                            "s_waitcnt lgkmcnt(0)", "ds_read_b32 v5, v1 offset:1020", "ds_read_b32 v6, v1",
-                            "s_waitcnt lgkmcnt(0)"] + out(6), 8)
-        self.assertEqual(bounds_checks(spv), 0)
-        self.assertIsNone(rdna2spirv.translate.last_gen.lds_bound)
-        self.assertEqual(lds_index_ops(spv), {"OpBitwiseAnd"})
+    def test_in_range_shader_bounds_checked_by_default_and_unbounded_when_disabled(self):
+        # Default (LDS_BOUNDS=True): every declared LDS allocation is bounds-checked (no wrap).
+        prog = ["v_mov_b32_e32 v1, 0", "v_mov_b32_e32 v2, 0x5e17", "ds_write_b32 v1, v2",
+                "s_waitcnt lgkmcnt(0)", "ds_read_b32 v5, v1 offset:1020", "ds_read_b32 v6, v1",
+                "s_waitcnt lgkmcnt(0)"] + out(6)
+        spv, mem = run_one(prog, 8)
+        self.assertEqual(bounds_checks(spv), 3)
+        self.assertEqual(rdna2spirv.translate.last_gen.lds_bound, 1024)
+        self.assertEqual(lds_index_ops(spv), set())
         self.assertEqual(mem.get(0), 0x5E17)
+        # Opt-out (--no-lds-bounds): restores the wrapped power-of-two path when constant offsets stay inside.
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            spv_off, mem_off = run_one(prog, 8)
+            self.assertEqual(bounds_checks(spv_off), 0)
+            self.assertIsNone(rdna2spirv.translate.last_gen.lds_bound)
+            self.assertEqual(lds_index_ops(spv_off), {"OpBitwiseAnd"})
+            self.assertEqual(mem_off.get(0), 0x5E17)
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
 
     def test_native_wave64_full_64k_lds_still_translates(self):
         # without the flag there is no %x_buf: a 64 KiB LDS is exactly the limit

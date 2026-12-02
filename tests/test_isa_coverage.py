@@ -23,11 +23,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(ROOT, "tools")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
+sys.path.append(os.path.join(ROOT, "tests", "semantic"))
 
 import isa_coverage as ic  # noqa: E402
+import piecewise_parse  # noqa: E402
 
 TRANSLATOR = os.path.join(TOOLS_DIR, "rdna2spirv.py")
 REAL_XML = os.environ.get(ic.ENV_XML)
+
+
+def in_pieces():
+    """While this is entered, the tool's `ast.parse` of the real translator is tests/semantic/piecewise_parse.py's:
+    the same tree in 1 s, where parsing the 1.2 MB file whole takes 7 s on CPython 3.12 (twice per scan pair)."""
+    return patch.object(ic.ast, "parse", lambda source, filename="<unknown>": piecewise_parse.parse(source, filename))
 
 
 def _ins(name, *encodings):
@@ -273,13 +281,91 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(ic.main(["--isa", self.xml, "--translator", self.src, "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["instructions"], 15)
 
+    def test_utf8_bom_translator_is_scanned(self):
+        f = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8-sig", newline="\n")
+        f.write(FIXTURE_SRC)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        scan = ic.scan_translator(f.name)
+        accepted = ic.accepted_names(f.name)
+        self.assertIn("s_mov_b32", scan["exact"])
+        self.assertIn("s_mov_b32", accepted)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ic.main(["--isa", self.xml, "--translator", f.name, "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["instructions"], 15)
+
+    def test_syntax_error_or_nul_in_translator_is_usage_error(self):
+        for bad in ("def broken(:\n", "x = 1\x00\n"):
+            with self.subTest(bad=bad):
+                src = _fixture(bad, ".py")
+                self.addCleanup(os.unlink, src)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    ic.main(["--isa", self.xml, "--translator", src])
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("invalid Python", err.getvalue())
+
+    def test_markdown_handles_zero_instructions_without_zerodivision(self):
+        empty_rep = {
+            "architecture": "AMD RDNA 2",
+            "schema": "1.1.1",
+            "license": "MIT",
+            "instructions": 0,
+            "totals": {c: 0 for c in ic.CLASSES},
+            "groups": {},
+            "class": {},
+            "unknown_by_group": {},
+            "refused": [],
+            "partial": [],
+            "not_in_rdna2": [],
+            "prefixes": {},
+            "prefixes_without_rdna2_match": [],
+            "suffixes": {},
+        }
+        md = ic.markdown(empty_rep)
+        self.assertIn("| unknown | 0 | 0.0% |", md)
+
+    def test_empty_or_whitespace_encoding_name_maps_to_other_question(self):
+        xml_text = (
+            "<Spec><Document><License>MIT</License><SchemaVersion>1.1.1</SchemaVersion></Document>"
+            "<ISA><Architecture><ArchitectureName>AMD RDNA 2</ArchitectureName></Architecture><Instructions>"
+            "<Instruction><InstructionName>S_EMPTY_ENC</InstructionName>"
+            "<InstructionEncodings><InstructionEncoding><EncodingName/></InstructionEncoding></InstructionEncodings>"
+            "</Instruction>"
+            "<Instruction><InstructionName>S_WS_ENC</InstructionName>"
+            "<InstructionEncodings><InstructionEncoding><EncodingName>   </EncodingName></InstructionEncoding></InstructionEncodings>"
+            "</Instruction>"
+            "</Instructions></ISA></Spec>"
+        )
+        xml = _fixture(xml_text, ".xml")
+        self.addCleanup(os.unlink, xml)
+        ins = ic.read_isa(xml)["instructions"]
+        self.assertEqual(ins["s_empty_enc"], ["OTHER:?"])
+        self.assertEqual(ins["s_ws_enc"], ["OTHER:?"])
+
+    def test_probe_llvm_mc_uses_utf8_replace_encoding(self):
+        seen_kwargs = []
+
+        def fake_run(*_args, **kwargs):
+            seen_kwargs.append(kwargs)
+            return subprocess.CompletedProcess(["llvm-mc"], 0, "", "")
+
+        with patch.object(ic.subprocess, "run", side_effect=fake_run):
+            out = ic.probe_llvm_mc("llvm-mc", ["s_endpgm"])
+        self.assertEqual(out, {"s_endpgm": "LLVM: valid on gfx1013"})
+        self.assertEqual(seen_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs[0].get("errors"), "replace")
+
 
 class TranslatorScanTests(unittest.TestCase):
     """The real translator: facts that must keep holding for the scan to mean anything. No XML needed."""
 
     @classmethod
     def setUpClass(cls):
-        cls.scan = ic.scan_translator(TRANSLATOR)
+        with in_pieces():
+            cls.scan = ic.scan_translator(TRANSLATOR)
 
     def test_finds_well_known_rules(self):
         for name in ("v_mov_b32", "s_mov_b32", "v_cndmask_b32", "v_add_f32", "s_endpgm", "exp"):
@@ -292,7 +378,8 @@ class TranslatorScanTests(unittest.TestCase):
         self.assertGreater(len(self.scan["exact"]), 300)
 
     def test_accepted_names_matches_non_refused_exact(self):
-        accepted = ic.accepted_names(TRANSLATOR)
+        with in_pieces():
+            accepted = ic.accepted_names(TRANSLATOR)
         self.assertEqual(set(self.scan["exact"]) - accepted, set(self.scan["refused"]))
 
 
@@ -319,8 +406,9 @@ class RealIsaTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.rep = ic.build_report(ic.read_isa(REAL_XML), ic.scan_translator(TRANSLATOR),
-                                  ic.accepted_names(TRANSLATOR))
+        with in_pieces():
+            cls.rep = ic.build_report(ic.read_isa(REAL_XML), ic.scan_translator(TRANSLATOR),
+                                      ic.accepted_names(TRANSLATOR))
 
     def test_translator_names_exist_in_rdna2(self):
         stray = sorted(e["name"] for e in self.rep["not_in_rdna2"] if e["name"] not in self.KNOWN_NOT_IN_XML)

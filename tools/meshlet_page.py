@@ -76,6 +76,11 @@ import struct
 import sys
 import zlib
 
+ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from report_paths import same_report_path  # noqa: E402
+
 BLOCK_MAGIC = 0x3063
 OTHER_BLOCK_MAGIC = 0x4042
 HEADER_SIZE = 0x60
@@ -746,12 +751,16 @@ def summarise_page(data, name, faces=False, centres=False, normals=False, cones=
 def iter_archive(path):
     """Yield (name, inflated bytes) for every zlib stream in an RPF9 data area that is_mesh_page accepts."""
     with open(path, "rb") as fh:
-        if not os.fstat(fh.fileno()).st_size:
-            return
+        if os.fstat(fh.fileno()).st_size < 8:
+            raise PageError(f"{path}: not an RPF9 archive")
         m = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             size = len(m)
-            pos = struct.unpack_from("<I", m, 4)[0] if size >= 8 else size
+            if size < 8 or m[:4] not in (b"RPF9", b"9FPR"):
+                raise PageError(f"{path}: not an RPF9 archive")
+            pos = struct.unpack_from("<I", m, 4)[0]
+            if not 8 <= pos <= size:
+                raise PageError(f"{path}: RPF9 data start is outside the archive")
             while pos < size:
                 match = ZHDR.search(m, pos)
                 if not match:
@@ -915,13 +924,7 @@ def draw_binding(system, graphics, geometry):
     return {"vertex_block": vertex, "meshlet_group": index, "vertices": count}
 
 
-def same_output_path(first, second):
-    if os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second)):
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
+same_output_path = same_report_path  # True when writing the second would truncate the first
 
 
 def is_scanned_input(path, input_path):

@@ -63,12 +63,22 @@ def read_lines(source: Path):
         if not dumpbin:
             sys.exit("dumpbin.exe not found: run from a VS developer shell or install the MSVC build tools")
         proc = subprocess.Popen([str(dumpbin), "/nologo", "/disasm:nobytes", str(source)],
-                                stdout=subprocess.PIPE, text=True, errors="replace")
-        yield from proc.stdout
-        if proc.wait():
+                                stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        completed = False
+        try:
+            if proc.stdout is not None:
+                yield from proc.stdout
+            completed = True
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if not completed and proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+        if completed and proc.wait():
             sys.exit(f"dumpbin failed with exit code {proc.returncode}")
         return
-    with open(source, encoding="utf-8", errors="replace") as f:
+    with open(source, encoding="utf-8-sig", errors="replace") as f:
         yield from f
 
 
@@ -81,7 +91,7 @@ def instructions(lines):
 
 def classify(window, base, stored):
     """Look back from a store-back of `stored` into [base+18h]. Return a site dict or None."""
-    chain, size, load, bases, broken = {stored}, 0, None, {base}, False
+    chain, size, load, load_base, bases, broken = {stored}, 0, None, None, {base}, False
     touched = {stored}  # every register the cursor passed through, for counting stores
     span = []
     for addr, mnem, ops in reversed(window):
@@ -91,8 +101,8 @@ def classify(window, base, stored):
         if mnem == "mov" and (cp := COPY.match(ops)) and cp.group(1) in bases:
             bases.add(cp.group(2))  # `mov rbx,rcx`: the list is in both
         if load is None and not broken:
-            if mnem == "mov" and (lm := LOAD.match(ops)) and lm.group(1) in chain and lm.group(2) in bases:
-                load = addr
+            if mnem == "mov" and (lm := LOAD.match(ops)) and lm.group(1) in chain:
+                load, load_base = addr, lm.group(2)  # its base is checked after the walk, below
             elif mnem == "lea" and (le := LEA.match(ops)) and le.group(1) in chain:
                 chain.discard(le.group(1))  # defined here; older values of it are not the cursor
                 chain.add(le.group(2))
@@ -102,6 +112,10 @@ def classify(window, base, stored):
                 size += int(am.group(2), 16)
             elif ops.split(",", 1)[0] in chain and mnem not in ("cmp", "test") and not mnem.startswith("j"):
                 broken = True  # the stored value was computed from something other than the cursor
+    # The walk runs backwards, so a copy `mov rbx,rcx` that comes before a load through rcx is only seen after the
+    # load: check the load's base against every register the list was copied through.
+    if load is not None and load_base not in bases:
+        load, broken = None, True  # the cursor came from another structure's +18h
     span.reverse()
     stores, header, limit, target, evidence = 0, None, None, None, False
     limit_regs = {}  # register -> limit offset, for `mov rdx,[list+30h]` ... `cmp rcx,rdx`
@@ -204,17 +218,31 @@ def summarize(sites, instructions=None):
     return "\n".join(out)
 
 
-def main() -> int:
+def _parse_base(s: str) -> int:
+    try:
+        val = int(s, 16)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid hex image base: {s!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError("image base must be non-negative")
+    return val
+
+
+def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("source", type=Path)
-    p.add_argument("--base", type=lambda s: int(s, 16), help="image base (default: inferred from the first site)")
+    p.add_argument("--base", type=_parse_base, help="image base (default: inferred from the first site)")
     p.add_argument("--sites", action="store_true", help="print every site")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not args.source.is_file():
         print(f"{args.source} not found", file=sys.stderr)
         return 2
     stats = {}
-    sites = list(scan(read_lines(args.source), stats))
+    try:
+        sites = list(scan(read_lines(args.source), stats))
+    except OSError as exc:
+        print(f"{args.source}: {exc.strerror or exc}", file=sys.stderr)
+        return 2
     if not stats["instructions"]:
         print(f"{args.source}: no instructions found (not a dumpbin listing, or an image without code)",
               file=sys.stderr)

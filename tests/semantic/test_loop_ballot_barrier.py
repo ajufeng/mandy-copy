@@ -238,6 +238,7 @@ def run_compute_workgroup(asm, threads, subgroup_size, push_constants=None, memo
     consts = mod["consts"]
     types = mod["types"]
     gvars = mod["gvars"]
+    ptr_elem = mod["ptr_elem"]
     blocks = mod["blocks"]
     make_zero = mod["make_zero"]
     mem = {} if memory is None else memory
@@ -447,7 +448,13 @@ def run_compute_workgroup(asm, threads, subgroup_size, push_constants=None, memo
             elif op == "OpCopyObject":
                 inv.ssa[res] = val_of(inv, args[1])
             elif op == "OpBitcast":
-                inv.ssa[res] = val_of(inv, args[1])
+                if args[0] in ptr_elem and ptr_elem[args[0]][0] == "PhysicalStorageBuffer":
+                    # A (low, high) uint pair bitcast to a buffer pointer (rdna2spirv.lower_addr64): the address
+                    # OpConvertUToPtr of the 64-bit value would give.
+                    lo, hi = val_of(inv, args[1])
+                    inv.ssa[res] = ("phys", (lo & M32) | ((hi & M32) << 32))
+                else:
+                    inv.ssa[res] = val_of(inv, args[1])
             elif op == "OpCompositeExtract":
                 inv.ssa[res] = val_of(inv, args[1])[int(args[2])]
             elif op == "OpCompositeConstruct":
@@ -1399,7 +1406,7 @@ class BarrierInLoopsTests(unittest.TestCase):
         """
         prog = self._ring_shift_loop_cs(wave64=True, threads=128, iters=5)
         spv, gen = _translate_cs("cs_bar_loop_w64_emulate", prog, threads=128, lds_bytes=512, emulate=True)
-        self.assertEqual(gen.control_flow, "emulated wave64 rounds")
+        self.assertEqual(gen.control_flow, "emulated wave64 structured")  # the loop is in the tail scheduler
         for rev in (False, True):
             with self.subTest(reverse_subgroups=rev):
                 mem = run_compute_workgroup(spv, 128, 32, push_constants=VSHARP, reverse_subgroups=rev)
@@ -1472,7 +1479,7 @@ class BarrierInLoopsTests(unittest.TestCase):
         spv_em, gen_em = _translate_cs(
             "cs_div_bar_em", self._wave_divergent_barrier_loop_cs(True), threads=128, lds_bytes=512, emulate=True
         )
-        self.assertEqual(gen_em.control_flow, "emulated wave64 rounds")
+        self.assertEqual(gen_em.control_flow, "emulated wave64 structured")  # the loop is in the tail scheduler
         mem_em = run_compute_workgroup(spv_em, 128, 32, push_constants=VSHARP)
         self.assertEqual([mem_em[4 * t] for t in range(128)], [2] * 64 + [4] * 64)
 

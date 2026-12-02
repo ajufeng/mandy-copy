@@ -43,6 +43,7 @@
 #include "file_system.h"
 #include "shims.h"
 #include "startup_trace.h"
+#include "io_trace.h"  // LEONIDA_IO_TRACE
 #include "../src/title_page_watch.h"
 
 namespace rt::fs {
@@ -528,7 +529,7 @@ Target write_target(const std::wstring& path, bool copy_up) {
 
     const Roots r = roots();
     if (r.overlay.empty()) return fail(ERROR_PATH_NOT_FOUND);
-    if (parts.empty()) return fail(ERROR_INVALID_NAME);  // "GAME:" is a folder, not a file
+    if (drive_root(path, parts)) return fail(ERROR_INVALID_NAME);  // "GAME:" and "T:" are folders, not files
 
     // The folder has to exist in the title's view, as CreateDirectory, MoveFile and CopyFile require: without the
     // check a failed open left the missing folders behind, and a create succeeded in a folder that was never made,
@@ -1133,7 +1134,7 @@ BOOL WINAPI delete_file_w(LPCWSTR name) {
     }
 
     const Roots r = roots();
-    if (r.overlay.empty() || parts.empty()) {
+    if (r.overlay.empty() || drive_root(name, parts)) {
         SetLastError(ERROR_INVALID_NAME);
         return FALSE;
     }
@@ -1212,7 +1213,7 @@ BOOL create_directory(LPCWSTR template_name, LPCWSTR name, LPSECURITY_ATTRIBUTES
                                        : ::CreateDirectoryW(target.c_str(), security);
     if (created) {
         // Keep markers for deleted children, which must remain hidden after the folder is recreated.
-        std::filesystem::remove(marker(r.overlay, parts) / kRemovedDirMarker, ec);
+        std::filesystem::remove(win32_io_path(marker(r.overlay, parts) / kRemovedDirMarker), ec);
         if (ec) {
             const DWORD error = static_cast<DWORD>(ec.value());
             ::RemoveDirectoryW(target.c_str());
@@ -1316,6 +1317,9 @@ BOOL WINAPI move_file_ex_w(LPCWSTR from, LPCWSTR to, DWORD flags) {
         return TRUE;
     }
 
+    // From the destination folder's check to the host move: a RemoveDirectory of that folder comes wholly before or
+    // after (g_folder_locks), as for a write-open or CreateDirectory.
+    std::lock_guard folder(folder_lock(parent_of(dst)));
     const View to_view = view(r, dst);
     if (to_view.kind == Kind::Directory) return fail_bool(ERROR_ACCESS_DENIED);
     if (to_view.kind == Kind::File && (flags & MOVEFILE_REPLACE_EXISTING) == 0) return fail_bool(ERROR_ALREADY_EXISTS);
@@ -1371,8 +1375,12 @@ BOOL WINAPI move_file_a(LPCSTR from, LPCSTR to) {
 namespace {
 
 // Where a copy writes: a host path as given; a GAME: path is checked against the title's view (an existing name
-// counts even when only the package has it) and then means its overlay copy.
-bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& out, DWORD& error) {
+// counts even when only the package has it) and then means its overlay copy. `folder`, when given, receives the lock
+// of the destination's folder, taken before the checks, for the caller to hold through its host copy so a
+// RemoveDirectory of that folder comes wholly before or after (g_folder_locks). A copy with a progress routine passes
+// null: the routine is the title's code, and nothing holding a folder lock calls back into the title.
+bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& out, DWORD& error,
+                      std::unique_lock<std::mutex>* folder) {
     std::vector<std::wstring> parts;
     const Parsed parsed = parse_console(to, parts);
     if (parsed == Parsed::Host) {
@@ -1380,10 +1388,12 @@ bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& ou
         return true;
     }
     error = ERROR_INVALID_NAME;
-    if (parsed == Parsed::Refused || parts.empty()) return false;
+    if (parsed == Parsed::Refused || drive_root(to, parts)) return false;
     const Roots r = roots();
     error = ERROR_PATH_NOT_FOUND;
     if (r.game.empty() || r.overlay.empty()) return false;
+    std::unique_lock lock(folder_lock(parent_of(parts)), std::defer_lock);
+    if (folder) lock.lock();
     const View v = view(r, parts);
     error = ERROR_ACCESS_DENIED;
     if (v.kind == Kind::Directory) return false;
@@ -1399,12 +1409,13 @@ bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& ou
         return false;
     }
     error = 0;
+    if (folder) *folder = std::move(lock);
     return true;
 }
 
-// The source and destination a copy opens, or the error it fails with.
+// The source and destination a copy opens, or the error it fails with. `folder`: as for copy_destination.
 bool copy_paths(LPCWSTR from, LPCWSTR to, bool fail_if_exists, std::filesystem::path& source,
-                std::filesystem::path& destination, DWORD& error) {
+                std::filesystem::path& destination, DWORD& error, std::unique_lock<std::mutex>* folder) {
     if (!from || !to) {
         error = ERROR_INVALID_PARAMETER;
         return false;
@@ -1415,7 +1426,7 @@ bool copy_paths(LPCWSTR from, LPCWSTR to, bool fail_if_exists, std::filesystem::
         return false;
     }
     source = t.path;
-    return copy_destination(to, fail_if_exists, destination, error);
+    return copy_destination(to, fail_if_exists, destination, error, folder);
 }
 
 }  // namespace
@@ -1423,7 +1434,8 @@ bool copy_paths(LPCWSTR from, LPCWSTR to, bool fail_if_exists, std::filesystem::
 BOOL WINAPI copy_file_w(LPCWSTR from, LPCWSTR to, BOOL fail_if_exists) {
     std::filesystem::path source, destination;
     DWORD error = 0;
-    if (!copy_paths(from, to, fail_if_exists != FALSE, source, destination, error)) return fail_bool(error);
+    std::unique_lock<std::mutex> folder;
+    if (!copy_paths(from, to, fail_if_exists != FALSE, source, destination, error, &folder)) return fail_bool(error);
     return ::CopyFileW(source.c_str(), destination.c_str(), fail_if_exists);
 }
 
@@ -1437,7 +1449,9 @@ BOOL WINAPI copy_file_ex_w(LPCWSTR from, LPCWSTR to, LPPROGRESS_ROUTINE progress
                            DWORD flags) {
     std::filesystem::path source, destination;
     DWORD error = 0;
-    if (!copy_paths(from, to, (flags & COPY_FILE_FAIL_IF_EXISTS) != 0, source, destination, error))
+    std::unique_lock<std::mutex> folder;
+    if (!copy_paths(from, to, (flags & COPY_FILE_FAIL_IF_EXISTS) != 0, source, destination, error,
+                    progress ? nullptr : &folder))
         return fail_bool(error);
     return ::CopyFileExW(source.c_str(), destination.c_str(), progress, data, cancel, flags);
 }
@@ -1530,7 +1544,10 @@ HRESULT WINAPI copy_file2(PCWSTR from, PCWSTR to, COPYFILE2_EXTENDED_PARAMETERS*
     const bool fail_if_exists = parameters && (parameters->dwCopyFlags & COPY_FILE_FAIL_IF_EXISTS) != 0;
     std::filesystem::path source, destination;
     DWORD error = 0;
-    if (!copy_paths(from, to, fail_if_exists, source, destination, error)) return HRESULT_FROM_WIN32(error);
+    std::unique_lock<std::mutex> folder;
+    const bool calls_back = parameters && parameters->pProgressRoutine;
+    if (!copy_paths(from, to, fail_if_exists, source, destination, error, calls_back ? nullptr : &folder))
+        return HRESULT_FROM_WIN32(error);
     if (host) return host(source.c_str(), destination.c_str(), parameters);
     return copy_file2_fallback(source.c_str(), destination.c_str(), parameters);
 }
@@ -1544,7 +1561,7 @@ BOOL WINAPI set_file_attributes_w(LPCWSTR name, DWORD attributes) {
 
     const Roots r = roots();
     if (r.game.empty() || r.overlay.empty()) return fail_bool(ERROR_PATH_NOT_FOUND);
-    if (parts.empty()) return fail_bool(ERROR_ACCESS_DENIED);
+    if (drive_root(name, parts)) return fail_bool(ERROR_ACCESS_DENIED);  // "GAME:" and "T:" themselves stay
     const View v = view(r, parts);
     if (v.kind == Kind::None) return fail_bool(missing_error(r, parts));
 
@@ -1570,6 +1587,135 @@ BOOL WINAPI set_file_attributes_a(LPCSTR name, DWORD attributes) {
     return set_file_attributes_w(wide.c_str(), attributes);
 }
 
+BOOL WINAPI get_disk_free_space_ex_w(LPCWSTR directory_name,
+                                     PULARGE_INTEGER free_bytes_available_to_caller,
+                                     PULARGE_INTEGER total_number_of_bytes,
+                                     PULARGE_INTEGER total_number_of_free_bytes) {
+    if (!directory_name) {
+        return ::GetDiskFreeSpaceExW(nullptr, free_bytes_available_to_caller, total_number_of_bytes,
+                                     total_number_of_free_bytes);
+    }
+
+    std::vector<std::wstring> parts;
+    const Parsed parsed = parse_console(directory_name, parts);
+    if (parsed == Parsed::Host) {
+        return ::GetDiskFreeSpaceExW(directory_name, free_bytes_available_to_caller, total_number_of_bytes,
+                                     total_number_of_free_bytes);
+    }
+    if (parsed == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
+
+    const Roots r = roots();
+    size_t prefix_length = 0;
+    const Drive drive = console_drive(directory_name, prefix_length);
+
+    if (!r.game.empty() || !r.overlay.empty()) {
+        const View v = view(r, parts);
+        if (v.kind != Kind::Directory) {
+            return fail_bool(ERROR_PATH_NOT_FOUND);
+        }
+        std::filesystem::path host_dir;
+        if (drive == Drive::Scratch || v.in_overlay) {
+            host_dir = disk_path(r.overlay, parts);
+        } else {
+            host_dir = disk_path(r.game, parts);
+        }
+        return ::GetDiskFreeSpaceExW(win32_io_path(host_dir).c_str(), free_bytes_available_to_caller,
+                                     total_number_of_bytes, total_number_of_free_bytes);
+    }
+
+    if (!drive_root(directory_name, parts)) {
+        return fail_bool(ERROR_PATH_NOT_FOUND);
+    }
+
+    constexpr ULONGLONG kDefaultFree = 500ULL * 1024 * 1024 * 1024;
+    constexpr ULONGLONG kDefaultTotal = 1000ULL * 1024 * 1024 * 1024;
+    if (free_bytes_available_to_caller) free_bytes_available_to_caller->QuadPart = kDefaultFree;
+    if (total_number_of_bytes) total_number_of_bytes->QuadPart = kDefaultTotal;
+    if (total_number_of_free_bytes) total_number_of_free_bytes->QuadPart = kDefaultFree;
+    return TRUE;
+}
+
+BOOL WINAPI get_disk_free_space_ex_a(LPCSTR directory_name,
+                                     PULARGE_INTEGER free_bytes_available_to_caller,
+                                     PULARGE_INTEGER total_number_of_bytes,
+                                     PULARGE_INTEGER total_number_of_free_bytes) {
+    if (!directory_name) {
+        return get_disk_free_space_ex_w(nullptr, free_bytes_available_to_caller, total_number_of_bytes,
+                                        total_number_of_free_bytes);
+    }
+    const std::wstring wide = widen_ansi(directory_name);
+    return get_disk_free_space_ex_w(wide.c_str(), free_bytes_available_to_caller, total_number_of_bytes,
+                                    total_number_of_free_bytes);
+}
+
+BOOL WINAPI get_disk_free_space_w(LPCWSTR root_path_name,
+                                  LPDWORD sectors_per_cluster,
+                                  LPDWORD bytes_per_sector,
+                                  LPDWORD number_of_free_clusters,
+                                  LPDWORD total_number_of_clusters) {
+    if (!root_path_name) {
+        return ::GetDiskFreeSpaceW(nullptr, sectors_per_cluster, bytes_per_sector,
+                                   number_of_free_clusters, total_number_of_clusters);
+    }
+
+    std::vector<std::wstring> parts;
+    const Parsed parsed = parse_console(root_path_name, parts);
+    if (parsed == Parsed::Host) {
+        return ::GetDiskFreeSpaceW(root_path_name, sectors_per_cluster, bytes_per_sector,
+                                   number_of_free_clusters, total_number_of_clusters);
+    }
+    if (parsed == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
+
+    const Roots r = roots();
+    size_t prefix_length = 0;
+    const Drive drive = console_drive(root_path_name, prefix_length);
+
+    if (!r.game.empty() || !r.overlay.empty()) {
+        const View v = view(r, parts);
+        if (v.kind != Kind::Directory) {
+            return fail_bool(ERROR_PATH_NOT_FOUND);
+        }
+        std::filesystem::path host_dir;
+        if (drive == Drive::Scratch || v.in_overlay) {
+            host_dir = disk_path(r.overlay, parts);
+        } else {
+            host_dir = disk_path(r.game, parts);
+        }
+        std::filesystem::path root_path = host_dir.root_path();
+        if (root_path.empty()) root_path = host_dir;
+        std::wstring root_str = root_path.wstring();
+        if (!root_str.empty() && root_str.back() != L'\\' && root_str.back() != L'/') {
+            root_str += L'\\';
+        }
+        return ::GetDiskFreeSpaceW(win32_io_path(root_str).c_str(), sectors_per_cluster, bytes_per_sector,
+                                   number_of_free_clusters, total_number_of_clusters);
+    }
+
+    if (!drive_root(root_path_name, parts)) {
+        return fail_bool(ERROR_PATH_NOT_FOUND);
+    }
+
+    if (sectors_per_cluster) *sectors_per_cluster = 8;
+    if (bytes_per_sector) *bytes_per_sector = 512;
+    if (number_of_free_clusters) *number_of_free_clusters = 500ULL * 1024 * 1024 / 4;
+    if (total_number_of_clusters) *total_number_of_clusters = 1000ULL * 1024 * 1024 / 4;
+    return TRUE;
+}
+
+BOOL WINAPI get_disk_free_space_a(LPCSTR root_path_name,
+                                  LPDWORD sectors_per_cluster,
+                                  LPDWORD bytes_per_sector,
+                                  LPDWORD number_of_free_clusters,
+                                  LPDWORD total_number_of_clusters) {
+    if (!root_path_name) {
+        return get_disk_free_space_w(nullptr, sectors_per_cluster, bytes_per_sector,
+                                     number_of_free_clusters, total_number_of_clusters);
+    }
+    const std::wstring wide = widen_ansi(root_path_name);
+    return get_disk_free_space_w(wide.c_str(), sectors_per_cluster, bytes_per_sector,
+                                 number_of_free_clusters, total_number_of_clusters);
+}
+
 }  // namespace rt::fs
 
 namespace {
@@ -1584,6 +1730,7 @@ using namespace rt::fs;
 // fails with ERROR_NOACCESS (998), and the title's read loop sleeps 1 ms and retries forever (measured on 1.0.2.1,
 // native Windows). Touching the pages from user mode commits them; the read is then retried once.
 BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPOVERLAPPED overlapped) {
+    rt::io_trace::note_read_file(file, bytes, overlapped);
     if (leonida::kernel_writes::read_file(file, buffer, bytes, read, overlapped)) return TRUE;
     if (GetLastError() != ERROR_NOACCESS || !buffer || !bytes) return FALSE;
     static std::atomic<bool> logged{false};
@@ -1595,10 +1742,12 @@ BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
 }
 BOOL WINAPI read_file_ex(HANDLE file, LPVOID buffer, DWORD bytes, LPOVERLAPPED overlapped,
                          LPOVERLAPPED_COMPLETION_ROUTINE routine) {
+    rt::io_trace::note_read_file(file, bytes, overlapped);
     return leonida::kernel_writes::read_file_ex(file, buffer, bytes, overlapped, routine);
 }
 BOOL WINAPI read_file_scatter(HANDLE file, FILE_SEGMENT_ELEMENT segments[], DWORD bytes, LPDWORD reserved,
                               LPOVERLAPPED overlapped) {
+    rt::io_trace::note_read_file(file, bytes, overlapped);
     return leonida::kernel_writes::read_file_scatter(file, segments, bytes, reserved, overlapped);
 }
 
@@ -1639,6 +1788,10 @@ BOOL WINAPI read_file_scatter(HANDLE file, FILE_SEGMENT_ELEMENT segments[], DWOR
         {dll, "CopyFile2", reinterpret_cast<void*>(&copy_file2)},                                        \
         {dll, "SetFileAttributesA", reinterpret_cast<void*>(&set_file_attributes_a)},                    \
         {dll, "SetFileAttributesW", reinterpret_cast<void*>(&set_file_attributes_w)},                    \
+        {dll, "GetDiskFreeSpaceA", reinterpret_cast<void*>(&get_disk_free_space_a)},                      \
+        {dll, "GetDiskFreeSpaceW", reinterpret_cast<void*>(&get_disk_free_space_w)},                      \
+        {dll, "GetDiskFreeSpaceExA", reinterpret_cast<void*>(&get_disk_free_space_ex_a)},                \
+        {dll, "GetDiskFreeSpaceExW", reinterpret_cast<void*>(&get_disk_free_space_ex_w)},                \
         {dll, "ReadFile", reinterpret_cast<void*>(&read_file)},                                          \
         {dll, "ReadFileEx", reinterpret_cast<void*>(&read_file_ex)},                                     \
         {dll, "ReadFileScatter", reinterpret_cast<void*>(&read_file_scatter)}

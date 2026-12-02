@@ -14,7 +14,6 @@ The qemu tests skip cleanly when qemu-system-aarch64 is not installed.
     python -I tests/test_x64_recomp.py
 """
 import os
-import shutil
 import sys
 import unittest
 
@@ -27,12 +26,8 @@ if TOOLS_DIR not in sys.path:
 
 import x64_recomp as x  # noqa: E402
 
-QEMU = os.environ.get(
-    "QEMU_AARCH64",
-    "/home/nolan/.nix-profile/bin/qemu-system-aarch64"
-    if os.path.exists("/home/nolan/.nix-profile/bin/qemu-system-aarch64")
-    else shutil.which("qemu-system-aarch64") or "")
-HAS_QEMU = bool(QEMU) and os.path.exists(QEMU)
+# The binary x64_recomp.run_kernel will start: QEMU_AARCH64, else qemu-system-aarch64 on PATH.
+HAS_QEMU = os.path.isfile(x.QEMU_BIN)
 
 GUEST_VA = 0x46000000
 SCRATCH = 0x47100000  # inside the kernel image's RW RAM window, away from ctx/stack
@@ -87,7 +82,11 @@ class DecodeTests(unittest.TestCase):
 
         ins = self.one(asm("41 90"))
         self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
-                         ("xchg", (("r", 8, 8, False), ("r", 0, 8, False)), 2, False))
+                         ("xchg", (("r", 8, 4, False), ("r", 0, 4)), 2, False))
+
+        ins = self.one(asm("49 90"))
+        self.assertEqual((ins.mnem, ins.ops, ins.size, ins.unknown),
+                         ("xchg", (("r", 8, 8, False), ("r", 0, 8)), 2, False))
 
     def test_modrm_mem(self):
         ins = self.one(asm("48 8b 44 24 08"))   # mov rax,[rsp+8]
@@ -170,6 +169,44 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(ins.size, 4)
 
 
+    def test_vzeroupper_and_vzeroall_have_no_modrm(self):
+        # VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no
+        # ModRM byte. Reading one behind the three-byte instruction swallowed the byte that
+        # followed it, so a function's decode fell out of step from its first vzeroupper on.
+        # tools/gdk_runtime_calls.py already makes this exception for the same opcode.
+        for code in (asm("c5 f8 77"), asm("c5 fc 77")):
+            ins = self.one(code)
+            self.assertEqual(ins.mnem, "v77", code.hex())
+            self.assertEqual(ins.size, 3, code.hex())
+            self.assertEqual(ins.ops, ())
+
+    def test_vzeroupper_does_not_swallow_the_next_instruction(self):
+        # vzeroupper; ret: with the extra ModRM byte the ret's 0xc3 was consumed as an
+        # operand and the walk then ran into the bytes after the function (rva 0xa4ab00).
+        insns = list(x.disasm(asm("c5 f8 77 c3"), 0x1000))
+        self.assertEqual([(i.mnem, i.size) for i in insns], [("v77", 3), ("ret", 1)])
+
+    def test_group7_0f01_carries_modrm(self):
+        # 0F 01 /r is the system-instruction group. Every form has a ModRM byte, so
+        # reading only the two opcode bytes stops the walk one byte early.
+        for code, mnem in (("0f 01 fc", "clzero"), ("0f 01 d0", "xgetbv"),
+                           ("0f 01 fa", "monitorx"), ("0f 01 fb", "mwaitx"),
+                           ("0f 01 c8", "monitor"), ("0f 01 f9", "rdtscp"),
+                           ("0f 01 f8", "swapgs"), ("0f 01 e0", "smsw")):
+            ins = self.one(asm(code))
+            self.assertEqual(ins.size, 3, code)
+            self.assertEqual(ins.mnem, mnem, code)
+            self.assertEqual(ins.kind, "sys", code)
+
+        # the memory forms keep their ModRM/SIB/displacement length
+        ins = self.one(asm("0f 01 00"))              # sgdt [rax]
+        self.assertEqual((ins.mnem, ins.size), ("sgdt", 3))
+        ins = self.one(asm("0f 01 44 24 10"))        # sgdt [rsp+0x10]
+        self.assertEqual((ins.mnem, ins.size), ("sgdt", 5))
+        ins = self.one(asm("0f 01 7c 24 10"))        # invlpg [rsp+0x10]
+        self.assertEqual((ins.mnem, ins.size), ("invlpg", 5))
+
+
 class ShiftCarryAnalysisTests(unittest.TestCase):
     def test_imm_shift_zero_preserves_reaching_producer(self):
         # cmp r8d, 2; shl eax, 0; setc dl; ret
@@ -209,7 +246,6 @@ class ShiftCarryAnalysisTests(unittest.TestCase):
         tr.translate()
         cmp_ins = next(i for i in insns if i.mnem == "cmp")
         self.assertIn(cmp_ins.addr, tr.mat)
-
 
 def run(code):
     return x.run_result(code, GUEST_VA)
@@ -360,6 +396,42 @@ class ExecTests(unittest.TestCase):
             "89 c7",
             "c3"))
         self.assertEqual(r, 42)
+
+    def test_unaligned_memory_access(self):
+        # x86 reads and writes at any address. With the harness MMU off these were Device-memory
+        # accesses and each one took an alignment fault, which hung the run until the timeout.
+        s = SCRATCH
+        setup = ("48 bb " + s.to_bytes(8, "little").hex(),    # mov rbx,scratch
+                 "c7 03 41 42 43 44",                         # mov dword [rbx],0x44434241
+                 "c7 43 04 45 46 47 48")                      # mov dword [rbx+4],0x48474645
+        for tail, want in (
+                ("8b 7b 01", 0x45444342),                     # mov edi,[rbx+1]
+                ("8b 7b 02", 0x46454443),                     # mov edi,[rbx+2]
+                ("0f b7 7b 01", 0x4342),                      # movzx edi,word [rbx+1]
+                ("48 8b 7b 01 48 c1 ef 20", 0x00484746),      # mov rdi,[rbx+1]; shr rdi,32
+                ("66 b8 ef be 66 89 43 03 8b 3b", 0xEF434241),        # mov [rbx+3],ax; mov edi,[rbx]
+                ("b8 44 33 22 11 89 43 02 8b 3b", 0x33444241),        # mov [rbx+2],eax; mov edi,[rbx]
+                ("48 b8 88 77 66 55 44 33 22 11 48 89 43 01 8b 7b 04", 0x22334455)):  # mov [rbx+1],rax
+            with self.subTest(tail=tail):
+                r, tr = run(asm(*setup, tail, "c3"))
+                self.assertEqual(tr.stats["unhandled"], [])
+                self.assertEqual(r, want)
+
+    def test_call_and_ret_at_any_code_length(self):
+        # The pc table follows the translated code, so it is only 4-byte aligned. With the harness
+        # MMU off, rt_dispatch's 8-byte loads from a table at 4 mod 8 took an alignment fault, and
+        # a guest ret hung for every function whose translation had the wrong number of words.
+        for pad in range(4):
+            with self.subTest(pad=pad):
+                r, tr = run(asm(
+                    *(["31 c0"] * pad),     # xor eax,eax: shifts where the pc table lands
+                    "e8 06 00 00 00",       # call helper
+                    "bf 01 00 00 00",       # mov edi,1   (return lands here)
+                    "c3",
+                    "b8 07 00 00 00",       # helper: mov eax,7
+                    "c3"))
+                self.assertEqual(tr.stats["unhandled"], [])
+                self.assertEqual(r, 1)
 
     def test_lea_and_indexed_mem(self):
         s = SCRATCH

@@ -28,8 +28,8 @@ from build import CLIP_CASES, clip_container, shader_source
 from check import (Skip, clip_test, fmt_1010102_test, fmt_d16_xyz_test, fmt_int_narrow_test,
                    fmt_sint32_test, fmt_xy_xyz_test, tbuffer_store_test, compute_unsupported)
 from compute_fixture import compute_header
-from check import SAMPLER_CASES, sampler_test   # ps_ssharp: the S#/T# mip fields (vk_sampler_test)
-from check import (CS_SMEM_VCC, CMPX_CLASS_WORDS, CVT_F32_SAT_CASES, CVT_PK_U8_WORDS, PK_MUL_LO_WORDS, GRADIENT_TESTS, TEST_PROGRAMS, TEXTURE_MIP_DEPENDENCIES,
+from check import SAMPLER_CASES, SAMPLER_FIXTURES, sampler_test   # ps_ssharp*: the S#/T# mip fields (vk_sampler_test)
+from check import (CS_SMEM_VCC, CMPX_CLASS_WORDS, CVT_F32_SAT_CASES, CVT_PK_U8_WORDS, PK_MUL_LO_WORDS, PK_MUL_LO_ENV, GRADIENT_TESTS, TEST_PROGRAMS, TEXTURE_MIP_DEPENDENCIES,
                    TEXTURE_MIP_TEST, GATHER_LOD_TEST, MIP_TEST_PASSES, TEXTURE_CONSTANTS, USER_SGPRS_ENV, USER_SGPRS_WORDS, Skip, mesh_v5_test, not_found_message,
                    pick_build_dir, start_failure, table_fetch_test, texture_gradient_a16_test, texture_mip_test)
 from check import SIGNED_MIP_TEST, UINT_MIP_TEST
@@ -37,6 +37,7 @@ from check import cbv_modulate_test
 from check import IMAGE_STORE_CASES, texture_uav_test
 from check import salu_ext_test   # 38 scalar ALU ops on operands seeded through VKC_SGPRS
 from check import HEAP_INIT_EXPECTED, heap_init_env   # cs_heap_init: vk_compute_test's VKC_HEAP_INIT
+from check import CVT_F16_MODS_WORDS
 from check import shift64_test   # dynamic 64-bit vector shifts and overlapping destinations
 from check import cmp_f64_test   # the 32 binary64 vector compares on memory-fed operands
 from check import round_f64_test   # the four binary64 roundings on memory-fed inputs
@@ -50,11 +51,12 @@ from check import run_readback
 from check import MESH_COMPUTE, mesh_env   # LEONIDA_MESH_COMPUTE=1: mesh shaders as compute + a generated VS
 from check import (WAVE32_LANE_DUMPS, WAVE32_LANE_ENV, bitmask_perm_narrow_skip, narrow_subgroup_skip,
                    unpinned_subgroup_skip, vcmpx_forms_narrow_skip, wave32_lane_skip)   # as in check.py
-from check import PIXEL_VERTEX, VINT_ENV, interp_f16_high_problem, ij_computed_problem, mandelbrot_problem   # pixel producers and checks
+from check import PIXEL_VERTEX, VINT_ENV, interp_f16_high_problem, ij_computed_problem, mandelbrot_problem, exp_f32_denorm_problem   # pixel producers and checks
 from check import barycentric_problem
 from check import NAN_PAYLOAD_TEST, nan_payload_problem
 from check import GET_LOD_TESTS, STORE_WORDS, get_lod_test, store_words_problem   # TEST-184: image atomics and queries
 from check import wide_pixel_skip   # ps_w64x_readlane: judged only where the fragment stage was required 64-wide
+from check import paravirtual_exp2_skip   # ps_exp_f32_denorm_rt: judged only where OpExp2 is exact on 2^-125
 from check import FMA_FUSED_ENV, judge_fma_fused   # cs_fma_fused: strict under LEONIDA_FMA=khr, fused/split under glsl
 from check import bary_persp_problem   # ps_persp_bary's perspective-correct reference
 
@@ -102,7 +104,7 @@ def make_ms_psv0(threads_x: int, maxv: int, maxp: int, topology: int = 2, group_
 TEXT_ONLY_MARK = "; run_gpu_tests: text only, llvm-mc has no gfx1013 encoding for an instruction here"
 
 
-def assemble_to_s(llvm_mc: str, asm_path: str, s_path: str, name: str) -> None:
+def assemble_to_s(llvm_mc: str | None, asm_path: str, s_path: str, name: str) -> None:
     """Assemble raw RDNA2 .asm with llvm-mc -show-encoding into .s format for rdna2spirv.py."""
     with open(asm_path, encoding="utf-8") as source:
         raw = source.read()
@@ -169,7 +171,7 @@ def spirv_as(asm_text: str, out_spv: str, assembler: str = "spirv-as") -> None:
         return
     try:
         p = subprocess.run(["spirv-as", "--target-env", "vulkan1.2", "-o", out_spv, "-"],
-                           input=asm_text, capture_output=True, text=True)
+                           input=asm_text, capture_output=True, encoding="utf-8", errors="backslashreplace")
     except FileNotFoundError:
         raise RuntimeError("spirv-as not found on PATH (use --assembler python to assemble with tools/spirv_asm.py)") from None
     except OSError as exc:
@@ -316,13 +318,27 @@ def compute_result(rc: int, msg: str, ok: bool, detail: str) -> tuple[bool | Non
     return (None, skip) if skip else (ok, detail)
 
 
+def dump_result(rc: int, msg: str, want: list[int]) -> tuple[bool | None, str]:
+    """(ok, detail) for a vk_compute_test "dump" run whose first len(want) words must be exact. A non-zero exit fails
+    with the program's output even when it printed the words: validation errors come with the right words."""
+    words = dump_words(msg)
+    vals = words[:len(want)] if words else []
+    if rc != 0:
+        detail = f"exit {rc}: {msg or 'no test output'}"
+    else:
+        detail = " ".join(hex(x) for x in vals) if vals else msg
+    return compute_result(rc, msg, rc == 0 and vals == want, detail)
+
+
 def run_cmd(cmd: list[str], env: dict | None = None, gpu: bool = True, *,
             cwd: str | None = None) -> tuple[int, str]:
     # A hung GPU test program fails its test instead of stalling the suite (check.py, LEONIDA_GPU_TEST_TIMEOUT).
     # gpu=False (the translator over the whole suite) runs without a limit.
     limit = gpu_test_timeout() if gpu else None
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit, cwd=cwd)
+        # Keep the exit status and the rest of the log if a tool emits bytes outside the host encoding.
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace",
+                           env=env, timeout=limit, cwd=cwd)
     except subprocess.TimeoutExpired:
         return 1, timed_out(cmd[0], limit)
     except OSError as e:   # e.g. Smart App Control blocked a fresh build: fail this test, keep running the others
@@ -354,8 +370,16 @@ def f16_interp_fallback() -> bool:
     return _device_per_vertex() is False
 
 
+def no_ftz32() -> bool:
+    """Translate with --no-ftz32 when tools/vk_subgroup_info.py reports denorm_flush_to_zero_f32: false
+    (drivers such as NVIDIA Vulkan that do not advertise DenormFlushToZero 32)."""
+    return _device_denorm_ftz_f32() is False
+
+
 _PER_VERTEX = []
 _BARYCENTRIC_FALLBACK = []
+_EXPLICIT_LOD_BIAS = []
+_DENORM_FTZ_F32 = []
 
 
 def _device_per_vertex():
@@ -365,7 +389,9 @@ def _device_per_vertex():
         try:
             r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "vk_subgroup_info.py")],
                                capture_output=True, text=True, timeout=60)
-            answer = json.loads(r.stdout.strip().splitlines()[-1]).get("per_vertex_inputs")
+            report = json.loads(r.stdout.strip().splitlines()[-1])
+            if isinstance(report, dict):
+                answer = report.get("per_vertex_inputs")
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             pass
         _PER_VERTEX.append(answer)
@@ -380,11 +406,56 @@ def _device_barycentric_fallback():
         try:
             r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "vk_subgroup_info.py")],
                                capture_output=True, text=True, timeout=60)
-            answer = json.loads(r.stdout.strip().splitlines()[-1]).get("barycentric_fallback")
+            report = json.loads(r.stdout.strip().splitlines()[-1])
+            if isinstance(report, dict):
+                answer = report.get("barycentric_fallback")
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             pass
         _BARYCENTRIC_FALLBACK.append(answer)
     return _BARYCENTRIC_FALLBACK[0]
+
+
+def _device_explicit_lod_bias(build: str | None):
+    """tools/lod_bias_probe.py's answer for the device the tests run on (cached per suite), or None: vk_subgroup_info.py
+    --lod-bias's compute measurement, else (with the test programs) ps_ssharp drawn without the flag."""
+    if not _EXPLICIT_LOD_BIAS:
+        answer = None
+        try:
+            r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "lod_bias_probe.py"),
+                                *(["--build", build] if build else [])], capture_output=True, text=True, timeout=300)
+            answer = json.loads(r.stdout.strip().splitlines()[-1]).get("explicit_lod_bias")
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass
+        _EXPLICIT_LOD_BIAS.append(answer)
+    return _EXPLICIT_LOD_BIAS[0]
+
+
+def explicit_lod_bias(build: str | None) -> bool:
+    """LEONIDA_EXPLICIT_LOD_BIAS=1 (or 0): translate with --explicit-lod-bias, so samples take the S# LOD_BIAS in the
+    shader. Unset, it is on where tools/lod_bias_probe.py measures that the sampler drops mipLodBias (MoltenVK on an
+    Apple M3, not on an M5 Pro: a driver ID can't tell); a probe without an answer leaves it off."""
+    v = (os.environ.get("LEONIDA_EXPLICIT_LOD_BIAS") or "").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return _device_explicit_lod_bias(build) is True
+
+
+def _device_denorm_ftz_f32():
+    """denorm_flush_to_zero_f32 from tools/vk_subgroup_info.py for the device the tests run on (cached), or None."""
+    if not _DENORM_FTZ_F32:
+        answer = None
+        try:
+            r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "vk_subgroup_info.py")],
+                               capture_output=True, text=True, timeout=60)
+            report = json.loads(r.stdout.strip().splitlines()[-1])
+            if isinstance(report, dict) and isinstance(report.get("denorm_flush_to_zero_f32"), bool):
+                answer = report["denorm_flush_to_zero_f32"]
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            pass
+        _DENORM_FTZ_F32.append(answer)
+    return _DENORM_FTZ_F32[0]
 
 
 def w64_emulated() -> bool:
@@ -431,6 +502,157 @@ def subgroup_pin_skip(msg: str, cs_env: dict | None) -> Skip | None:
 # cs_barrier_loop's trip count is 4 waves of 32, so at 64 lanes it writes a different pattern and the words would
 # report a failure that is really an unpinnable wave size (GCN3/GCN4 expose 64..64 only).
 WAVE32_PIN_DUMPS = ("cs_barrier_loop",)
+
+# Compute dump fixtures (sorted one entry per line to avoid horizontal-tuple merge conflicts).
+# Adding a fixture edits only CS_DUMP_WANTS (and CS_DUMP_NON_WAVE64 / CS_DUMP_HEXWORDS if applicable).
+CS_DUMP_WANTS: dict[str, list[int]] = {
+    "cs_barrier_divergent": [127, 126, 125, 124, 123, 122, 121, 120],
+    "cs_barrier_early_end": [127, 126, 125, 124, 123, 122, 121, 120],
+    "cs_barrier_loop": [128, 96, 64, 32, 128, 96, 64, 0xEEEEEEEE],
+    "cs_bpermute32": [0, 50, 162, 99, 36, 218, 183, 15],
+    "cs_dpp": [1, 0, 3, 2, 5, 4, 7, 6],
+    "cs_dpp8": [7, 6, 5, 4, 3, 2, 1, 0],
+    "cs_dpp_bank": [0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, 7, 7, 7, 7],
+    "cs_dpp_bound": [10, 10, 11, 12, 13, 14, 15, 16],
+    "cs_dpp_cmp": [3, 2, 3, 2, 1, 0, 1, 0],
+    "cs_dpp_cmpx": [1, 1, 0, 0, 3, 3, 2, 2],
+    "cs_dpp_fi": [1, 2, 3, 0x7777, 5, 6, 7, 0x7777],
+    "cs_dpp_mask": [1, 0, 3, 2, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE],
+    "cs_dpp_ops": [100, 10, 11, 12, 13, 14, 15, 16],
+    "cs_dpp_row": [0, 0, 1, 2, 3, 4, 5, 6],
+    "cs_dpp_w64": [1, 0, 3, 2, 5, 4, 7, 6],
+    "cs_exec_const": [16, 8, 2, 16, 0, 16],
+    "cs_exec_copy": [0xAAAAAAAA, 0xFFFFFFFF, 0xAAAAAAAA, 0, 0xAAAAAAAA, 0xFFFFFFFF, 0xAAAAAAAA, 1],
+    "cs_lds_atomics_ext": [0xF0F11234, 0xAB34CD78, 0x12345678, 0xF0F00F0F, 0xA5A55A5A, 0x00AA00AA, 0x7FB00000, 0xFE090700],
+    "cs_lds_b64_cmpst": [0x11110001, 0x22220002, 0x33330003, 0x44440004, 0xCCCC000C, 0x44440004, 0xBBBB000B, 0x3579BADC],
+    "cs_lds_xchg64_ext": [0x11110003, 0x33333333, 0xF00FF000, 0x04030201, 0x40302010, 0x70500705, 0x3FC00000, 0x80000000],
+    "cs_mask_vgpr_exec": [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF],
+    "cs_movrelsd_2": [11, 33, 33, 55, 1717, 77, 1515, 1717],
+    "cs_signed_zero_nan": [0x80000000, 0x80000000, 0x80008000, 0x00008000, 1, 1, 1, 0x00007C00],
+    "cs_smem_soffset_imm": [0x5EED0024, 0x5EED0028, 0x5EED002C, 0x5EED0030, 0x5EED0010, 0x5EED0014, 0x5EED0018, 0x5EED001C],
+    "cs_smem_vcc_base": CS_SMEM_VCC,
+    "cs_store": [0x400080FF, 0xE00003FF, 0x3C004000, 0xEEEEEEEE, 0x40003C00, 0xBC003800, 0x40FF8000, 0x3FF00000],
+    "cs_w32_andn2_exec": [1, 8, 16, 2064, 2068, 3, 20, 1544],
+    "cs_w32_buffer_store_sub": [0x1122AB44, 0xCDEF7788, 0x34AABBCC, 0xDDDDDD12, 0x0102035A, 0x05061234, 0xAB, 0xFFFFCDEF],
+    "cs_w32_buffer_sub16": [0xBEEF00AA, 0x00AA1234, 0xBEEFFFAA, 0xFFAA1234, 0xBEEF8899, 0x88991234, 0x1122CD44, 0xABCD7788],
+    "cs_w32_cvt_f16_mods": CVT_F16_MODS_WORDS,
+    "cs_w32_exec_computed": [259, 1028, 3088, 7682, 512, 4100, 0, 3],
+    "cs_w32_fcmpswap": [0, 0x3F800000, 0x7FC00000, 0x3F800000, 0x80000000, 0x40400000, 0x3F800000, 0x7FC00000],
+    "cs_w32_int_ext": [1, 27, 1, 0x33332222, 0xC0000000, 0x4000, 18, 0x20304050],
+    "cs_w32_lane_wrap": [25, 16, 777, 777],
+    "cs_w32_lds_subdword": [0x11B2D444, 0xA1B2C3D4, 0xFFFFFFB2, 0x000000B2, 0x00000011, 0xFFFFA1B2, 0x0000A1B2, 0xFFFFC3D4],
+    "cs_w32_lds_u8_d16": [0xBEEF00FF, 0x00FF1234, 0xBEEFFF80, 0xFF801234, 0xBEEF007F, 0x007F1234, 0xBEEF0080, 0xFFFF1234],
+    "cs_w32_lds_wide": [0xCAFEF00D, 0xFEEDFACE, 0x600DD00D, 0x00000000, 0x8BADF00D, 0xDEADC0DE, 0x12345678, 0x9ABCDEF0],
+    "cs_w32_mask_imm": [2056, 20, 2, 6152, 2050, 4112, 258, 32],
+    "cs_w32_misc_ext": [0x0FFF0FFF, 0xE2C4A688, 0x0007FFFF, 0x7FFF8000, 0xFFFE0002, 0xFFFF0005, 0x509, 0xCAFEF00D],
+    "cs_w32_new_ops": [0x55, 0x8001, 0xC0000000, 0x80014000, 0x4000FFFF, 0x77, 0x99, 0x1234],
+    "cs_w32_partial_permute": [0, 29, 127, 0, 1, 0, 134, 113],
+    "cs_w32_partial_scmp": [0, 1, 1, 0, 1, 1, 1, 1],
+    "cs_w32_permlane_fi": [1000, 0, 4, 1, 1000, 0, 52, 49],
+    "cs_w32_permute": [218, 29, 8, 211, 0, 15, 99, 15],
+    "cs_w32_salu64": [0x1E6A2C48, 0x1234, 0xFFFFFFFF, 0x100, 47, 48, 0xFFFF8000, 0xFFFFFFFE],
+    "cs_w32_sincos": [1, 1, 1, 1, 1, 1],
+    "cs_w32_wrxchg2_ext": [0x77777777, 0x88880008, 0x99990009, 0xDEADBEEF, 0xAAAAAAAA, 0xBBBBBBBB, 0x12341234, 0x56785678],
+    "cs_w32_wrxchg2st64": [0x33333333, 0x44444444, 0x55550005, 0x66660006, 0xB0B00084, 0xB0B00088, 0xB0B00140, 0xB0B002C0],
+    "cs_w64_exec_computed": [291, 1028, 11264, 771, 8192, 4132, 0, 3],
+    "cs_w64_mask_detect": [48],
+    "cs_w64_mask_imm": [2056, 1084, 828, 2052, 319, 2104, 516, 2064],
+    "cs_w64x_andn2_exec": [1, 16, 32, 4144, 2052, 3, 8, 1544],
+    "cs_w64x_ballot": [2053, 2061, 2069, 2077, 2085, 2093, 2101, 2109],
+    "cs_w64x_bpermute": [36, 316, 253, 218, 435, 225, 0, 442],
+    "cs_w64x_branch": [0, 0, 0, 0, 5, 5, 9, 9],
+    "cs_w64x_chain_barrier": [564, 563, 500, 627],
+    "cs_w64x_cmp_sdst": [10240, 6144, 2053, 8224, 7714, 6184, 4144, 5],
+    "cs_w64x_lds_raw": [132, 137, 100, 108, 131, 101, 149, 118],
+    "cs_w64x_lds_war": [1032, 1063, 1000, 1031, 2032, 2063, 2000, 2031],
+    "cs_w64x_load_ballot_load": [43, 74, 75, 42, 42, 18, 41, 32],
+    "cs_w64x_mask_reuse": [8, 40, 8, 40, 2, 20, 10, 64],
+    "cs_w64x_mask_reuse2": [10, 20, 8, 8, 5, 2, 132, 131],
+    "cs_w64x_partial": [40, 40, 528, 0, 0, 532, 539, 524820],
+    "cs_w64x_partial_scmp": [0, 1, 0, 1, 1, 1, 1, 0],
+    "cs_w64x_partial_swizzle": [508, 523, 0, 0, 528, 0, 531, 0],
+    "cs_w64x_permute": [218, 442, 435, 239, 0, 99, 239, 232],
+    "cs_w64x_readfirstlane": [140, 140, 163, 132, 100, 105, 133, 48],
+    "cs_w64x_readlane": [121, 121, 16, 97, 16, 100, 100, 121],
+    "cs_w64x_saveexec_b64": [6160, 12304, 5120, 2088, 6168, 8192, 7176, 1837171],
+    "cs_w64x_sbarrier": [605, 605, 686, 686, 3032, 3013, 3032, 3031],
+    "cs_w64x_wg128_branches": [121, 121, 343, 343, 14, 31, 19812, 22728],
+    "cs_w64x_writelane": [4660, 77, 99, 2748, 0, 0, 4660, 99],
+    "cs_wave64_ballot": [32, 16, 24, 40, 8, 48],
+    "cs_wm_bfm64": [16, 8, 8, 40],
+    "cs_wm_half_cmp": [1, 0, 1, 1],
+    "cs_wm_half_ops": [32, 16, 16, 0, 16],
+    "cs_wm_scc_rfl": [55, 48],
+    "cs_wqm_w32": [12, 1, 4, 0, 8, 15728880, 4, 32],
+    "cs_wqm_w64": [20, 4, 12, 8, 1, 0, 15728895, 20],
+    "cs_wqm_w64_half": [11, 14, 0, 1, 6, 8, 12, 2],
+}
+
+# Fixtures in CS_DUMP_WANTS that run without --require-wave64 (wave32, scalar, barrier, and DPP tests).
+CS_DUMP_NON_WAVE64: frozenset[str] = frozenset({
+    "cs_barrier_divergent",
+    "cs_barrier_early_end",
+    "cs_barrier_loop",
+    "cs_bpermute32",
+    "cs_dpp",
+    "cs_dpp8",
+    "cs_dpp_bank",
+    "cs_dpp_bound",
+    "cs_dpp_cmp",
+    "cs_dpp_cmpx",
+    "cs_dpp_fi",
+    "cs_dpp_mask",
+    "cs_dpp_ops",
+    "cs_dpp_row",
+    "cs_exec_const",
+    "cs_exec_copy",
+    "cs_lds_atomics_ext",
+    "cs_lds_b64_cmpst",
+    "cs_lds_xchg64_ext",
+    "cs_mask_vgpr_exec",
+    "cs_movrelsd_2",
+    "cs_signed_zero_nan",
+    "cs_smem_soffset_imm",
+    "cs_store",
+    "cs_w32_andn2_exec",
+    "cs_w32_buffer_store_sub",
+    "cs_w32_buffer_sub16",
+    "cs_w32_cvt_f16_mods",
+    "cs_w32_exec_computed",
+    "cs_w32_fcmpswap",
+    "cs_w32_int_ext",
+    "cs_w32_lane_wrap",
+    "cs_w32_lds_subdword",
+    "cs_w32_lds_u8_d16",
+    "cs_w32_lds_wide",
+    "cs_w32_mask_imm",
+    "cs_w32_misc_ext",
+    "cs_w32_new_ops",
+    "cs_w32_partial_permute",
+    "cs_w32_partial_scmp",
+    "cs_w32_permlane_fi",
+    "cs_w32_permute",
+    "cs_w32_salu64",
+    "cs_w32_sincos",
+    "cs_w32_wrxchg2_ext",
+    "cs_w32_wrxchg2st64",
+    "cs_wqm_w32",
+})
+
+# Fixtures in CS_DUMP_WANTS whose mismatch diagnostics format output words in hex.
+CS_DUMP_HEXWORDS: frozenset[str] = frozenset({
+    "cs_lds_atomics_ext",
+    "cs_lds_b64_cmpst",
+    "cs_lds_xchg64_ext",
+    "cs_signed_zero_nan",
+    "cs_smem_soffset_imm",
+    "cs_store",
+    "cs_w32_lds_subdword",
+    "cs_w32_lds_u8_d16",
+    "cs_w32_lds_wide",
+    "cs_w32_wrxchg2_ext",
+    "cs_w32_wrxchg2st64",
+})
 
 
 def judge_cs_dump(rc: int, msg: str, want: list[int], *, wave64: bool, partial: bool, emulated: bool,
@@ -695,7 +917,7 @@ OTHER_HARNESS = {"ps_m15": "d3d12_translated_draw_test", "ps_m15_dual": "d3d12_t
 DRAWN_WITH = {GATHER_LOD_TEST: "vs_ids.asm", "ps_flat": "vs_ids.asm", "ps_persp_bary": "vs_persp.asm", "ps_texture_sample": "vs_ids.asm", "ps_cube_sample": "vs_ids.asm",
               "ps_texture_sample_d16": "vs_ids.asm", "ps_sample_c_lz": "vs_ids.asm", "ps_sample_c_lz_a16": "vs_ids.asm",
               "ps_table_fetch": "vs_ids.asm", "ps_sample_c": "vs_ids.asm", "ps_sample_c_b": "vs_ids.asm",
-              **{name: "vs_ids.asm" for name in TEXTURE_CONSTANTS}, "ps_ssharp": "vs_ids.asm", "ps_imgatomic": "vs_ids.asm",
+              **{name: "vs_ids.asm" for name in TEXTURE_CONSTANTS}, **{name: "vs_ids.asm" for name in SAMPLER_FIXTURES}, "ps_imgatomic": "vs_ids.asm",
               **{name: "vs_ids.asm" for name in GRADIENT_TESTS}, "vs_clip": "ps_clip_color.asm",
               "ps_interp_f16_high": "vs_f16_pack.asm", "ms_f16_pack": "ps_interp_f16_high.asm",
               "ps_interp_f32_mods": "vs_interp_consts.asm", "ps_interp_mov_mods": "vs_interp_consts.asm",
@@ -762,8 +984,11 @@ def native_folder(path: str, ansi: str = "mbcs") -> str | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--llvm-mc", default=os.environ.get("LLVM_MC", "llvm-mc"),
-                    help="llvm-mc path, or a whole command such as 'wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc'")
+    # No literal default: unset, mc_command() reads LLVM_MC and then finds llvm-mc on PATH or a versioned
+    # Debian/Ubuntu install (llvm-mc-21, /usr/lib/llvm-21/bin/llvm-mc), as the not-found message promises.
+    ap.add_argument("--llvm-mc", default=None,
+                    help="llvm-mc path, or a whole command such as 'wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc' "
+                         "(default: LLVM_MC, then llvm-mc on PATH, then the newest llvm-mc-<N>)")
     ap.add_argument("--build", default=os.path.join(ROOT, "runtime", "build"),
                     help="CMake build folder; with the Visual Studio generator the RelWithDebInfo/Release/... "
                          "subfolder that has the test programs is found by itself")
@@ -776,6 +1001,9 @@ def main() -> int:
     ap.add_argument("--no-validate", action="store_true",
                     help="skip spirv-val during translation (automatic when --assembler resolves to python "
                          "and spirv-val is not on PATH)")
+    ap.add_argument("--no-ftz32", action="store_true",
+                    help="translate shaders with --no-ftz32 (automatic when tools/vk_subgroup_info.py reports "
+                         "denorm_flush_to_zero_f32: false)")
     ap.add_argument("--disasm-dir", default=None,
                     help="folder of pre-disassembled <name>.s listings (e.g. tests/semantic/fixtures/disasm); "
                          "skips llvm-mc and runs only fixtures present there")
@@ -815,13 +1043,21 @@ def main() -> int:
                  "Vulkan headers (vulkan-headers on Arch) and configure again.")
     a.build = resolved_build
 
-    work = a.work or tempfile.mkdtemp(prefix="leonida_gpu_tests_")
+    work = a.work
     try:
-        try:
+        if work is None:
+            work = tempfile.mkdtemp(prefix="leonida_gpu_tests_")
+        else:
             os.makedirs(work, exist_ok=True)
-        except OSError as exc:      # the same report run_suite gives for its own folders (#4544)
+    except OSError as exc:
+        if work is None:
+            print(f"error: cannot create a temporary GPU test directory: {exc}. "
+                  "Pass --work with a writable directory.", file=sys.stderr)
+        else:
             print(f"error: cannot prepare GPU test directory {work}: {exc.strerror or exc}", file=sys.stderr)
-            return 2
+        return 2
+
+    try:
         native = native_folder(work)
         if native is None:
             print(f"error: the work folder {ascii(work)} has characters outside this PC's ANSI code page and no 8.3 "
@@ -895,6 +1131,8 @@ def run_suite(a, work: str) -> int:
             ])
         elif name in ("ms_tri", "ms_w64x_ballot", "ms_wave_info_s3", "ms_f16_pack"):
             dxbc = make_dxbc([(b"PSV0", make_ms_psv0(128, 64, 64, 2))])
+        elif name in ("ms_w64x_wave_votes", "ms_w64x_wave_loops"):      # vertex 64 comes from the second wave: 128 output vertices
+            dxbc = make_dxbc([(b"PSV0", make_ms_psv0(128, 128, 64, 2))])
         elif name == "ms_v5_workgroup":
             dxbc = make_dxbc([(b"PSV0", make_ms_psv0(32, 3, 1, group_shared=128))])
         elif name == "ms_clip":
@@ -925,9 +1163,18 @@ def run_suite(a, work: str) -> int:
         Path(spirv_dir, f"{name}.spv").unlink(missing_ok=True)
 
     # 2. Translate this run's inputs only. The translator looks for metadata one level above the input directory.
-    with tempfile.TemporaryDirectory(prefix="disasm-", dir=work) as selected_disasm:
-        for path in disasm_files:
-            shutil.copyfile(path, os.path.join(selected_disasm, os.path.basename(path)))
+    try:
+        staging = tempfile.TemporaryDirectory(prefix="disasm-", dir=work)
+    except OSError as exc:
+        print(f"error: cannot create a disassembly staging directory in {work}: {exc}", file=sys.stderr)
+        return 2
+    with staging as selected_disasm:
+        try:
+            for path in disasm_files:
+                shutil.copyfile(path, os.path.join(selected_disasm, os.path.basename(path)))
+        except OSError as exc:
+            print(f"error: cannot stage disassembly for translation: {exc}", file=sys.stderr)
+            return 2
         cmd = [sys.executable, "-I", TRANSLATOR, selected_disasm, "--out", spirv_dir]
         if assembler == "python":
             cmd += ["--assembler", "python"]
@@ -941,10 +1188,16 @@ def run_suite(a, work: str) -> int:
             cmd.append("--bary-fallback")
         if f16_interp_fallback():   # *_f16 interps from decoded-half inputs, no PerVertexKHR (MoltenVK)
             cmd.append("--f16-interp-fallback")
+        if getattr(a, "no_ftz32", False) or no_ftz32():   # no DenormFlushToZero 32 (e.g. NVIDIA Vulkan)
+            cmd.append("--no-ftz32")
         if TEXOFF_FALLBACK:   # image_sample*_o: offset folded into the coordinate, no VK_KHR_maintenance8
             cmd.append("--texel-offset-fallback")
+        if explicit_lod_bias(getattr(a, "build", None)):   # the S# LOD bias in the shader, where the sampler drops it (measured)
+            cmd.append("--explicit-lod-bias")
         if MESH_COMPUTE:   # mesh shaders as compute writing to a buffer, drawn by tools/mesh_compute_vs.py
             cmd.append("--mesh-compute")
+        if os.environ.get("LEONIDA_MESH_SERIAL_WAVES") == "1":   # with --wave64-emulate: one pass per wave
+            cmd.append("--mesh-serial-waves")
         if pc_tail_ubo():   # 128 push-constant bytes; heap base and code base from a uniform block at set 1
             cmd.append("--pc-tail-ubo")
         if os.environ.get("LEONIDA_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
@@ -988,11 +1241,11 @@ def run_suite(a, work: str) -> int:
     for fname in asm_files:
         name = os.path.splitext(fname)[0]
         spv = os.path.join(spirv_dir, f"{name}.spv")
-        if name == "ps_ij_computed" and (bary_fallback() or f16_interp_fallback()):
-            # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair, so there
-            # is no .spv (the f16 fallback is on by default where PerVertexKHR doesn't compile: MoltenVK).
-            results.append((name, None, "SKIP (computed I/J pairs need PerVertexKHR inputs: "
-                                        "no --bary-fallback / --f16-interp-fallback)"))
+        if name == "ps_ij_computed" and bary_fallback():
+            # Before the .spv check: under --bary-fallback the translator refuses a computed I/J pair, so there
+            # is no .spv (--f16-interp-fallback alone lowers it via DerivativeControl + BaryCoordKHR).
+            results.append((name, None, "SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                                        "unsupported under --bary-fallback)"))
             continue
         if not os.path.isfile(spv):
             results.append((name, False, "missing .spv (translation failed)"))
@@ -1057,7 +1310,8 @@ def run_suite(a, work: str) -> int:
             # load reads 0, so thread 0's four output words are fixed. One thread, no wave64 requirement.
             # cs_cmpx_class_f32 and cs_cvt_pk_u8 are per-lane and need no particular subgroup width either.
             # The other four pin the SMEM and raw MUBUF rules measured on an RX 6800 (derivations in each .asm).
-            rc, msg = run_cmd([vk_compute, spv, "1", "dump"], env=cs_env)
+            env = dict(cs_env or os.environ, **PK_MUL_LO_ENV) if name == "cs_pk_mul_lo_const" else cs_env
+            rc, msg = run_cmd([vk_compute, spv, "1", "dump"], env=env)
             want = {
                 "cs_bounds": [0x12345678, 0x12345678, 0, 0xEEEEEEEE],
                 "cs_smem_bounds": [0, 0x5EED0010, 0x5EED000C, 0, 0x5EED000C, 0x5EED0010, 0, 0],
@@ -1081,10 +1335,25 @@ def run_suite(a, work: str) -> int:
                 "cs_buf_load_sub": [0x80, 0xFFFFFF80, 0x1FF, 0xFFFF807F, 0xAB01, 0xCD, 0, 0],
                 "cs_buf_fmt8": [0x7F, 0x80, 0xFF, 0x01, 0, 0, 0xFF, 1],
             }[name]
-            words = dump_words(msg)
-            vals = words[:len(want)] if words else []
-            results.append((name,) + compute_result(rc, msg, rc == 0 and vals == want,
-                                                    " ".join(hex(x) for x in vals) if vals else msg))
+            results.append((name,) + dump_result(rc, msg, want))
+        elif name == "cs_w64x_dynamic_r32_uint":
+            word = 0x8A600250
+            descriptor_at, value_at = 0x100, 0x180
+            with tempfile.TemporaryDirectory(prefix="dynamic-r32-", dir=work) as scratch:
+                heap = os.path.join(scratch, "heap.bin")
+                with open(heap, "wb") as stream:
+                    descriptor = struct.pack("<4I", value_at, 4 << 16, 1, (2 << 28) | (20 << 12) | 4)
+                    stream.write(descriptor)
+                    stream.write(bytes(value_at - descriptor_at - len(descriptor)))
+                    stream.write(struct.pack("<I", word))
+                env = dict(cs_env or os.environ, VKC_SGPRS=f"0,{descriptor_at}",
+                           VKC_HEAP_FILE=f"{heap}@{descriptor_at}")
+                command = [vk_compute, spv, "1", "dump"]
+                if not w64_emulated():
+                    command.append("--require-wave64")
+                rc, msg = run_cmd(command, env=env)
+            results.append((name,) + judge_cs_dump(rc, msg, [word] * 8, wave64=not w64_emulated(),
+                                                   partial=False, emulated=w64_emulated()))
         elif name == "cs_fmt_1010102":
             problem = fmt_1010102_test(a.build, spirv_dir, cs_env)
             results.append((name, not problem, problem or "64/64 dumped words exact"))
@@ -1119,17 +1388,11 @@ def run_suite(a, work: str) -> int:
         elif name == "cs_heap_init":
             # vk_compute_test copies VKC_HEAP_INIT's file into the heap; the shader copies its words at 0x100 to 0.
             rc, msg = run_cmd([vk_compute, spv, "1", "dump"], env=dict(cs_env or os.environ, **heap_init_env()))
-            words = dump_words(msg)
-            vals = words[:len(HEAP_INIT_EXPECTED)] if words else []
-            results.append((name,) + compute_result(rc, msg, rc == 0 and vals == HEAP_INIT_EXPECTED,
-                                                    " ".join(hex(x) for x in vals) if vals else msg))
+            results.append((name,) + dump_result(rc, msg, HEAP_INIT_EXPECTED))
         elif name == "cs_user_sgprs":
             # vk_compute_test seeds s4..s7 from VKC_SGPRS; the shader stores them back.
             rc, msg = run_cmd([vk_compute, spv, "1", "dump"], env=dict(cs_env or os.environ, **USER_SGPRS_ENV))
-            words = dump_words(msg)
-            vals = words[:len(USER_SGPRS_WORDS)] if words else []
-            results.append((name,) + compute_result(rc, msg, rc == 0 and vals == USER_SGPRS_WORDS,
-                                                    " ".join(hex(x) for x in vals) if vals else msg))
+            results.append((name,) + dump_result(rc, msg, USER_SGPRS_WORDS))
         elif name == "cs_w32_salu_ext":
             detail = salu_ext_test(a.build, spirv_dir, cs_env)
             results.append((name, None if isinstance(detail, Skip) else not detail,
@@ -1139,7 +1402,7 @@ def run_suite(a, work: str) -> int:
             if rc == 77:   # Float64, or Int64 where the module declares both: quote whichever it names
                 results.append((name, None, compute_unsupported(rc, msg) or "SKIP (no shaderFloat64 on this device)"))
             else:
-                ok, detail = judge_cs_dump(rc, msg, [0, 0x40040000], wave64=False, partial=False, emulated=False,
+                ok, detail = judge_cs_dump(rc, msg, [0, 0x3FF40000], wave64=False, partial=False, emulated=False,
                                            hexwords=True)
                 results.append((name, ok, detail))
         elif name in ("cs_div_fmas_f64", "cs_div_fmas_f64_rt"):
@@ -1203,158 +1466,18 @@ def run_suite(a, work: str) -> int:
             # Whole-wave mask test, as in check.py: needs a 64-wide subgroup, skipped where the device has none.
             # With LEONIDA_W64_EMULATE=1 it was translated with --wave64-emulate and runs on any subgroup size.
             results.append((name,) + wavemask_check(vk_compute, spv, cs_env, w64_emulated()))
-        elif name in ("cs_smem_vcc_base", "cs_store", "cs_signed_zero_nan", "cs_smem_soffset_imm", "cs_w32_lane_wrap", "cs_movrelsd_2", "cs_w32_permute", "cs_w32_sincos", "cs_w32_buffer_sub16", "cs_w32_buffer_store_sub", "cs_w32_fcmpswap", "cs_w32_permlane_fi", "cs_exec_const", "cs_w32_mask_imm", "cs_w64_mask_imm", "cs_w32_lds_u8_d16", "cs_w32_lds_subdword", "cs_w32_lds_wide", "cs_w32_int_ext", "cs_w32_salu64", "cs_w32_misc_ext", "cs_w32_new_ops", "cs_wave64_ballot", "cs_wm_half_ops", "cs_wm_half_cmp", "cs_wm_bfm64", "cs_wm_scc_rfl", "cs_wqm_w64", "cs_wqm_w32", "cs_wqm_w64_half",
-                      "cs_dpp", "cs_dpp_row", "cs_dpp_mask", "cs_dpp8", "cs_dpp_ops", "cs_dpp_bank", "cs_dpp_fi",
-                      "cs_dpp_bound", "cs_dpp_cmp", "cs_dpp_cmpx", "cs_dpp_w64",
-                      "cs_w64_mask_detect",
-                      "cs_w64x_readlane", "cs_w64x_writelane", "cs_w64x_readfirstlane", "cs_w64x_bpermute", "cs_w64x_permute",
-                      "cs_w64x_branch", "cs_w64x_ballot", "cs_w64x_wg128_branches", "cs_w64x_lds_raw",
-                      "cs_w64x_lds_war", "cs_w64x_partial", "cs_w64x_sbarrier", "cs_w64x_load_ballot_load",
-                      "cs_w64x_mask_reuse", "cs_w64x_mask_reuse2", "cs_w64x_chain_barrier", "cs_barrier_divergent",
-                      "cs_bpermute32", "cs_w64x_partial_scmp", "cs_w64x_partial_swizzle", "cs_w32_partial_scmp", "cs_w32_partial_permute", "cs_barrier_early_end",
-"cs_barrier_loop", "cs_w64x_andn2_exec", "cs_w64x_saveexec_b64", "cs_w64x_cmp_sdst", "cs_lds_b64_cmpst", "cs_lds_xchg64_ext", "cs_lds_atomics_ext", "cs_w32_wrxchg2_ext", "cs_w32_wrxchg2st64", "cs_w32_andn2_exec",
-                      "cs_mask_vgpr_exec", "cs_w32_exec_computed", "cs_w64_exec_computed"):
-            cs_dump_wants = {
-                "cs_store": [0x400080FF, 0xE00003FF, 0x3C004000, 0xEEEEEEEE, 0x40003C00, 0xBC003800, 0x40FF8000, 0x3FF00000],
-                # base + soffset + imm (cs_smem_soffset_imm.asm); out[4..7] are seeds the shader leaves alone
-                "cs_smem_vcc_base": CS_SMEM_VCC,
-                "cs_smem_soffset_imm": [0x5EED0024, 0x5EED0028, 0x5EED002C, 0x5EED0030,
-                                        0x5EED0010, 0x5EED0014, 0x5EED0018, 0x5EED001C],
-                # SHADER-52: wave32 lane select & 31 (40 → 8)
-                "cs_w32_lane_wrap": [25, 16, 777, 777],
-                # v_movrelsd_2_b32: VGPR[D + M0[25:16]] = VGPR[S0 + M0[9:0]] (cs_movrelsd_2.asm)
-                "cs_movrelsd_2": [11, 33, 33, 55, 1717, 77, 1515, 1717],
-                # SHADER-90: ds_permute_b32 (cs_w32_permute.asm): scatter, unwritten lane = 0, EXEC gates the write
-                "cs_w32_permute": [218, 29, 8, 211, 0, 15, 99, 15],
-                # integer ops with CPU-only checks until now (cs_w32_int_ext.asm)
-                "cs_w32_int_ext": [1, 27, 1, 0x33332222, 0xC0000000, 0x4000, 18, 0x20304050],
-                # 64-bit scalar data ops and v_mad_u64_u32 (cs_w32_salu64.asm)
-                # more ops with CPU-only checks until now (cs_w32_misc_ext.asm)
-                # ops merged on 2026-11-22 with CPU-only checks (cs_w32_new_ops.asm)
-                # plain 8/16-bit MUBUF stores, one crossing a dword (cs_w32_buffer_store_sub.asm)
-                "cs_w32_buffer_store_sub": [0x1122AB44, 0xCDEF7788, 0x34AABBCC, 0xDDDDDD12, 0x0102035A, 0x05061234, 0xAB, 0xFFFFCDEF],
-                # 8/16-bit MUBUF d16 loads and stores (cs_w32_buffer_sub16.asm)
-                "cs_w32_buffer_sub16": [0xBEEF00AA, 0x00AA1234, 0xBEEFFFAA, 0xFFAA1234, 0xBEEF8899, 0x88991234, 0x1122CD44, 0xABCD7788],
-                # ds_cmpst_f32 and buffer_atomic_fcmpswap: float compare (cs_w32_fcmpswap.asm)
-                "cs_w32_fcmpswap": [0, 0x3F800000, 0x7FC00000, 0x3F800000, 0x80000000, 0x40400000, 0x3F800000, 0x7FC00000],
-                "cs_w32_new_ops": [0x55, 0x8001, 0xC0000000, 0x80014000, 0x4000FFFF, 0x77, 0x99, 0x1234],
-                "cs_w32_misc_ext": [0x0FFF0FFF, 0xE2C4A688, 0x0007FFFF, 0x7FFF8000, 0xFFFE0002, 0xFFFF0005, 0x509, 0xCAFEF00D],
-                "cs_w32_salu64": [0x1E6A2C48, 0x1234, 0xFFFFFFFF, 0x100, 47, 48, 0xFFFF8000, 0xFFFFFFFE],
-                # SHADER-85: ds_read_u8/i8_d16[_hi] (cs_w32_lds_u8_d16.asm header)
-                "cs_w32_lds_u8_d16": [0xBEEF00FF, 0x00FF1234, 0xBEEFFF80, 0xFF801234, 0xBEEF007F, 0x007F1234, 0xBEEF0080, 0xFFFF1234],
-                # 8/16-bit and 64/96/128-bit LDS accesses (cs_w32_lds_subdword.asm / cs_w32_lds_wide.asm headers)
-                "cs_w32_lds_subdword": [0x11B2D444, 0xA1B2C3D4, 0xFFFFFFB2, 0x000000B2, 0x00000011, 0xFFFFA1B2, 0x0000A1B2, 0xFFFFC3D4],
-                "cs_w32_lds_wide": [0xCAFEF00D, 0xFEEDFACE, 0x600DD00D, 0x00000000, 0x8BADF00D, 0xDEADC0DE, 0x12345678, 0x9ABCDEF0],
-                # ds_cmpst_b32 and the b64 2-address forms (cs_lds_b64_cmpst.asm header)
-                "cs_lds_b64_cmpst": [0x11110001, 0x22220002, 0x33330003, 0x44440004,
-                                     0xCCCC000C, 0x44440004, 0xBBBB000B, 0x3579BADC],
-                # ds_wrxchg*_rtn_b64, ds_or_rtn_b64, ds_min_f32, ds_max_rtn_f32 (cs_lds_xchg64_ext.asm header)
-                "cs_lds_xchg64_ext": [0x11110003, 0x33333333, 0xF00FF000, 0x04030201,
-                                    0x40302010, 0x70500705, 0x3FC00000, 0x80000000],
-                # ds_wrxchg2_rtn_b32's pair cases and ds_wrxchg2st64_rtn_b32
-                # (cs_w32_wrxchg2_ext.asm / cs_w32_wrxchg2st64.asm headers)
-                "cs_w32_wrxchg2_ext": [0x77777777, 0x88880008, 0x99990009, 0xDEADBEEF,
-                                      0xAAAAAAAA, 0xBBBBBBBB, 0x12341234, 0x56785678],
-                "cs_w32_wrxchg2st64": [0x33333333, 0x44444444, 0x55550005, 0x66660006,
-                                      0xB0B00084, 0xB0B00088, 0xB0B00140, 0xB0B002C0],
-                # ds_mskor, ds_and/xor_b64, ds_add_rtn_f32, ds_inc/dec/rsub_u32 (cs_lds_atomics_ext.asm header)
-                "cs_lds_atomics_ext": [0xF0F11234, 0xAB34CD78, 0x12345678, 0xF0F00F0F,
-                                       0xA5A55A5A, 0x00AA00AA, 0x7FB00000, 0xFE090700],
-                # constant EXEC masks (cs_exec_const.asm): each lane takes its own bit of the constant
-                "cs_exec_const": [16, 8, 2, 16, 0, 16],
-                # constant lane masks: lane L takes bit L (cs_w32_mask_imm.asm / cs_w64_mask_imm.asm headers)
-                "cs_w32_mask_imm": [2056, 20, 2, 6152, 2050, 4112, 258, 32],
-                "cs_w64_mask_imm": [2056, 1084, 828, 2052, 319, 2104, 516, 2064],
-                "cs_dpp": [1, 0, 3, 2, 5, 4, 7, 6],
-                "cs_dpp_row": [0, 0, 1, 2, 3, 4, 5, 6],
-                "cs_dpp_mask": [1, 0, 3, 2, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE, 0xEEEEEEEE],
-                "cs_dpp8": [7, 6, 5, 4, 3, 2, 1, 0],
-                "cs_dpp_ops": [100, 10, 11, 12, 13, 14, 15, 16],
-                "cs_dpp_bound": [10, 10, 11, 12, 13, 14, 15, 16],
-                "cs_dpp_bank": [0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, 7, 7, 7, 7],
-                "cs_dpp_fi": [1, 2, 3, 0x7777, 5, 6, 7, 0x7777],
-                "cs_dpp_cmp": [3, 2, 3, 2, 1, 0, 1, 0],
-                "cs_dpp_cmpx": [1, 1, 0, 0, 3, 3, 2, 2],
-                "cs_dpp_w64": [1, 0, 3, 2, 5, 4, 7, 6],
-                # SHADER-99: -0 and NaN survive (SignedZeroInfNanPreserve, cs_signed_zero_nan.asm); 0 in out[4..7]
-                # without it
-                "cs_signed_zero_nan": [0x80000000, 0x80000000, 0x80008000, 0x00008000, 1, 1, 1, 0x00007C00],
-                "cs_wave64_ballot": [32, 16, 24, 40, 8, 48],
-                "cs_wm_half_ops": [32, 16, 16, 0, 16],
-                "cs_wm_half_cmp": [1, 0, 1, 1],
-                "cs_wm_bfm64": [16, 8, 8, 40],
-                "cs_wm_scc_rfl": [55, 48],
-                "cs_w64_mask_detect": [48],
-                "cs_wqm_w64": [20, 4, 12, 8, 1, 0, 15728895, 20],       # cs_wqm_w64.asm / cs_wqm_w32.asm headers
-                "cs_wqm_w32": [12, 1, 4, 0, 8, 15728880, 4, 32],
-                "cs_wqm_w64_half": [11, 14, 0, 1, 6, 8, 12, 2],
-                # cross-half tests (derivations in each .asm); need exact wave64 or its emulation
-                "cs_w64x_readlane": [121, 121, 16, 97, 16, 100, 100, 121],
-                "cs_w64x_writelane": [4660, 77, 99, 2748, 0, 0, 4660, 99],
-                "cs_w64x_readfirstlane": [140, 140, 163, 132, 100, 105, 133, 48],
-                "cs_w64x_bpermute": [36, 316, 253, 218, 435, 225, 0, 442],
-                "cs_w64x_permute": [218, 442, 435, 239, 0, 99, 239, 232],      # SHADER-90, cs_w64x_permute.asm
-                "cs_w64x_branch": [0, 0, 0, 0, 5, 5, 9, 9],
-                "cs_w64x_mask_reuse": [8, 40, 8, 40, 2, 20, 10, 64],
-                "cs_w64x_mask_reuse2": [10, 20, 8, 8, 5, 2, 132, 131],
-                "cs_w64x_chain_barrier": [564, 563, 500, 627],
-                "cs_w64x_ballot": [2053, 2061, 2069, 2077, 2085, 2093, 2101, 2109],
-                "cs_w64x_wg128_branches": [121, 121, 343, 343, 14, 31, 19812, 22728],
-                "cs_w64x_lds_raw": [132, 137, 100, 108, 131, 101, 149, 118],
-                "cs_w64x_lds_war": [1032, 1063, 1000, 1031, 2032, 2063, 2000, 2031],
-                "cs_w64x_partial": [40, 40, 528, 0, 0, 532, 539, 524820],
-                "cs_w64x_partial_scmp": [0, 1, 0, 1, 1, 1, 1, 0],     # s_cmp mask, -1 in a partial wave
-                "cs_w64x_partial_swizzle": [508, 523, 0, 0, 528, 0, 531, 0],   # swizzle from a missing lane: 0
-                "cs_w32_partial_scmp": [0, 1, 1, 0, 1, 1, 1, 1],      # the same in a 20-thread wave32
-                # ds_permute_b32 in a 20-thread wave32: a never-launched source lane sends nothing (.asm header)
-                "cs_w32_partial_permute": [0, 29, 127, 0, 1, 0, 134, 113],
-                "cs_w32_andn2_exec": [1, 8, 16, 2064, 2068, 3, 20, 1544],   # s_andn2_saveexec/wrexec_b32 (.asm header)
-                # SHADER-1264: a computed value written to exec_lo / exec_hi gives each lane its own bit
-                # (cs_w32_exec_computed.asm / cs_w64_exec_computed.asm headers)
-                "cs_w32_exec_computed": [259, 1028, 3088, 7682, 512, 4100, 0, 3],
-                "cs_w64_exec_computed": [291, 1028, 11264, 771, 8192, 4132, 0, 3],
-                "cs_w32_sincos": [1, 1, 1, 1, 1, 1],                  # SHADER-88 (cs_w32_sincos.asm): angles in turns
-                # SHADER-74: v_permlane16/x16 FI / BOUND_CTRL with the source lane off in EXEC (cs_w32_permlane_fi.asm)
-                "cs_w32_permlane_fi": [1000, 0, 4, 1, 1000, 0, 52, 49],
-                "cs_w64x_sbarrier": [605, 605, 686, 686, 3032, 3013, 3032, 3031],
-                "cs_w64x_load_ballot_load": [43, 74, 75, 42, 42, 18, 41, 32],
-                "cs_w64x_andn2_exec": [1, 16, 32, 4144, 2052, 3, 8, 1544],   # s_andn2_saveexec/wrexec_b64 (.asm header)
-                "cs_w64x_saveexec_b64": [6160, 12304, 5120, 2088, 6168, 8192, 7176, 1837171],   # .asm header
-                "cs_w64x_cmp_sdst": [10240, 6144, 2053, 8224, 7714, 6184, 4144, 5],             # .asm header
-                "cs_bpermute32": [0, 50, 162, 99, 36, 218, 183, 15],     # wave32: needs 32 lanes
-                # SHADER-91: s_barrier sites in different wave-uniform branches meet (cs_barrier_divergent.asm)
-                "cs_barrier_divergent": [127, 126, 125, 124, 123, 122, 121, 120],
-                # SHADER-91: other waves end without s_barrier (cs_barrier_early_end.asm); a loop whose trip count
-                # differs per wave (cs_barrier_loop.asm)
-                "cs_barrier_early_end": [127, 126, 125, 124, 123, 122, 121, 120],
-                "cs_barrier_loop": [128, 96, 64, 32, 128, 96, 64, 0xEEEEEEEE],
-                # SHADER-21 part 2: a mask copied to a VGPR with v_mov_b32 respects EXEC —
-                # inactive lanes keep the old VGPR (cs_mask_vgpr_exec.asm)
-                "cs_mask_vgpr_exec": [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
-                                      0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF],
-            }
-            want = cs_dump_wants[name]
-            # Every dump but cs_store / cs_smem_soffset_imm / cs_w32_lane_wrap / cs_movrelsd_2 / cs_w32_permute /
-            # cs_w32_lds_u8_d16 / cs_w32_sincos / cs_w32_int_ext / cs_w32_salu64 / cs_w32_misc_ext / cs_w32_new_ops / cs_signed_zero_nan, the wave32
-            # cs_wqm_w32 / cs_bpermute32 and the DPP tests is a whole-wave (wave64) mask test: ask for a 64-wide subgroup and skip,
-            # as check.py does, where the device has none
-            # (vk_compute_test exits 77) instead of reporting a failure. With LEONIDA_W64_EMULATE=1 they were
-            # translated with --wave64-emulate and run on any subgroup size.
+        elif name in CS_DUMP_WANTS:
+            want = CS_DUMP_WANTS[name]
+            # Every dump outside CS_DUMP_NON_WAVE64 is a whole-wave (wave64) test: ask for a 64-wide subgroup and
+            # skip, as check.py does, where the device has none (vk_compute_test exits 77). With
+            # LEONIDA_W64_EMULATE=1 they were translated with --wave64-emulate and run on any subgroup size.
             # cs_w64x_partial, cs_w64x_partial_scmp and cs_w64x_partial_swizzle (40-thread groups) can't have full
             # subgroups: they ask for size 64 without them. With LEONIDA_W64_EMULATE=1 they ask for 32, the width the
             # emulation is for, as check.py's partial_wave_test does. RADV defaults compute to 64, and there
             # cs_w64x_partial_swizzle came out right even before its missing-lane reads were fixed; at 32 it did not.
             emulated = w64_emulated()
             partial = name in ("cs_w64x_partial", "cs_w64x_partial_scmp", "cs_w64x_partial_swizzle")
-            wave64 = name not in ("cs_store", "cs_signed_zero_nan", "cs_smem_soffset_imm", "cs_wqm_w32", "cs_w32_lane_wrap", "cs_movrelsd_2",
-                                  "cs_w32_permute", "cs_barrier_divergent", "cs_barrier_early_end", "cs_barrier_loop",
-                                  "cs_w32_lds_u8_d16", "cs_w32_int_ext", "cs_w32_salu64", "cs_w32_misc_ext", "cs_w32_new_ops",
-                                  "cs_w32_lds_subdword", "cs_w32_lds_wide",
-                                  "cs_bpermute32", "cs_w32_partial_scmp", "cs_w32_partial_permute", "cs_w32_permlane_fi", "cs_w32_sincos", "cs_w32_buffer_sub16", "cs_w32_buffer_store_sub", "cs_w32_fcmpswap",
-                                  "cs_lds_b64_cmpst", "cs_lds_xchg64_ext", "cs_lds_atomics_ext", "cs_w32_wrxchg2_ext", "cs_w32_wrxchg2st64", "cs_exec_const", "cs_w32_mask_imm", "cs_mask_vgpr_exec",
-                                  "cs_dpp", "cs_dpp_row", "cs_dpp_mask", "cs_dpp8",
-                                  "cs_dpp_ops", "cs_dpp_bound", "cs_dpp_bank", "cs_dpp_fi", "cs_dpp_cmp", "cs_dpp_cmpx", "cs_w32_andn2_exec",
-                                  "cs_w32_exec_computed") and not emulated and not partial
+            wave64 = name not in CS_DUMP_NON_WAVE64 and not emulated and not partial
             if partial:
                 cs_env = dict(os.environ, VKC_SUBGROUP_SIZE="32" if emulated else "64")
             if name in WAVE32_LANE_DUMPS:   # 32 lanes even without index.json, as check.py requests (#774)
@@ -1376,9 +1499,7 @@ def run_suite(a, work: str) -> int:
             else:
                 want = judged_words(name, msg, want)   # cs_signed_zero_nan on Apple and llvmpipe (check.py)
                 ok, detail = judge_cs_dump(rc, msg, want, wave64=wave64, partial=partial, emulated=emulated,
-                                           hexwords=name in ("cs_store", "cs_smem_soffset_imm", "cs_w32_lds_u8_d16",
-                                                             "cs_w32_lds_subdword", "cs_w32_lds_wide",
-                                                             "cs_lds_b64_cmpst", "cs_lds_xchg64_ext", "cs_lds_atomics_ext", "cs_w32_wrxchg2_ext", "cs_w32_wrxchg2st64", "cs_signed_zero_nan"))
+                                           hexwords=name in CS_DUMP_HEXWORDS)
                 if ok and None in want:
                     unjudged = ", ".join(str(i) for i, w in enumerate(want) if w is None)
                     detail += f" (words {unjudged} not judged on this device: UNJUDGED_WORDS in check.py)"
@@ -1455,9 +1576,9 @@ def run_suite(a, work: str) -> int:
                 results.append((name, None, f"SKIP ({reason})"))
             else:
                 results.append((name, rc == 0, verdict_line(rc, msg)))
-        elif name == "ps_ssharp":
+        elif name in SAMPLER_FIXTURES:
             # The S#/T# mip fields through vulkan_sampler() and the view range (check.py's SAMPLER_CASES).
-            problem = sampler_test(a.build, spirv_dir)
+            problem = sampler_test(a.build, spirv_dir, name)
             results.append((name, None if isinstance(problem, Skip) else not problem,
                             problem or f"{len(SAMPLER_CASES)} S#/T# cases, 4096 pixels each exact"))
         elif name in ("ps_texoff", "ps_texoff_implicit", "ps_texoff_forms"):
@@ -1515,6 +1636,7 @@ def run_suite(a, work: str) -> int:
                 "ps_ops7": (0x00FF8077, 0xFF0000FF, 0x89ABCDEF, 0x00070003),
                 "ps_ops8": (0x80000000, 0xBFFFFFFF, 0x000F100E, 0x0F0F0F1F),
                 "ps_f32_mods": (0xC0256A01, 0x3F800000, 0x41E00000, 0x3FC00000),
+                "ps_exp_f32_denorm": (0x01000000, 0x00800000, 0x00000000, 0x00000000),
                 "ps_vcc_x2": (0x11223344, 0x55667788, 0, 0),
                 "ps_vcmpx_forms": (0xF05B2A48, 0xF05E8A12, 0xB174BE18, 0x15550000),   # 14 v_cmpx forms (.asm header)
                 "ps_vcmp_int32": (0x963E52E8, 0x984DCEE8, 0xB9458EE8, 0xB73612E8),   # u32/i32 compares (.asm header)
@@ -1523,7 +1645,7 @@ def run_suite(a, work: str) -> int:
                 "ps_scc_logic32": (0x0fff0fff, 0x000f000f, 0xf00ff00f, 0x36),
                 "ps_scc_logic64": (0x0fff0fff, 0xff000000, 0xff0000ff, 0x16),
                 "ps_fma_literal": (0x41B80000, 0x41800000, 0x40E00000, 0x41A40000),
-                "ps_f64_mods": (0x40040000, 0x3FF00000, 0x3FE40000, 0x3FF00000),   # needs shaderFloat64
+                "ps_f64_mods": (0x3FF40000, 0x3FF00000, 0x3FF00000, 0x3FD00000),   # needs shaderFloat64
                 "ps_f64_round": (0xC12AF665, 0x3FE7FFFF, 0xBFFFFFFF, 0xC12AF666),  # needs shaderFloat64
                 "ps_outmods_f16": (0xAAAA3C00, 0xAAAA3E00, 0x7C000000, 0x3C000000),
                 # f16 op_sel / partial writes / inline constants: RDNA2 hardware words (see the .asm headers)
@@ -1547,6 +1669,7 @@ def run_suite(a, work: str) -> int:
                 # TEST-175: docs/design.md rules that were checked on the CPU only (derivations in the .asm headers)
                 "ps_cmp_nlg": (0x40000037, 0x40000007, 0x40000001, 0x3F800000),
                 "ps_far_branch": (0x00000007, 0x00000013, 0x00000051, 0x0000000B),   # far branches (.asm header)
+                "ps_pops_wait_loop": (0x00000001, 0x00000000, 0x3F800000, 0x3F800000),   # POPS wait loop (.asm header)
                 "ps_vcmp_f16": (0x48A12080, 0x4CE9B1A2, 0x4BA72C98, 0x4FEFBDBA),   # 16-bit float v_cmp e32 (.asm header)
                 "ps_vcmp_f16_e64": (0x44C11100, 0x4CF171C1, 0x47C71D18, 0x4FF77DD9),   # same, e64 with swapped operands
                 "ps_vcmpx_f16": (0x68A12080, 0x6CE9B1A2, 0x6BA72C98, 0x6FEFBDBA),   # 16-bit float v_cmpx e32 (.asm header)
@@ -1572,6 +1695,9 @@ def run_suite(a, work: str) -> int:
                 "ps_w64x_readlane": (0x40000079, 0x40000010, 0x40000064, 0x400000BE),   # same expectation as check.py
             }
             if skip := wide_pixel_skip(name, msg):   # a 64-wide pixel stage the device could not give: nothing to judge
+                results.append((name, None, str(skip)))
+                continue
+            if skip := paravirtual_exp2_skip(name, msg):   # Apple Paravirtual: OpExp2 is two ulps low on 2^-125
                 results.append((name, None, str(skip)))
                 continue
             if name in const_wants:
@@ -1606,6 +1732,9 @@ def run_suite(a, work: str) -> int:
             elif name == "ps_ij_computed":
                 problem = ij_computed_problem(read_raw_u32(raw) if os.path.isfile(raw) else [])
                 ok, detail = not problem, problem or "computed I/J pair words and v/2 within 1e-6"
+            elif name == "ps_exp_f32_denorm_rt":
+                problem = exp_f32_denorm_problem(read_raw_u32(raw) if os.path.isfile(raw) else [])
+                ok, detail = not problem, problem or "4096 pixels exact across 64 runtime-dependent inputs"
             elif name == "ps_mandelbrot":
                 px = read_raw_u32(raw) if os.path.isfile(raw) else []
                 problem = frame_problem(px) or mandelbrot_problem(px)
@@ -1632,13 +1761,13 @@ def run_suite(a, work: str) -> int:
             problem = mesh_v5_test(a.build, spirv_dir, Path(raw_dir) / f"{name}.raw")
             results.append((name, None if isinstance(problem, Skip) else not problem,
                             problem or "24/24 workgroup coordinates exact (2 x 3 x 4)"))
-        elif name in ("ms_tri", "ms_w64x_ballot", "ms_wave_info_s3"):
+        elif name in ("ms_tri", "ms_w64x_ballot", "ms_wave_info_s3", "ms_w64x_wave_votes", "ms_w64x_wave_loops"):
             raw = os.path.join(raw_dir, f"{name}.raw")
             env = mesh_env(spirv_dir, name, gfx_env)
             rc, msg = run_readback(raw, run_cmd, [vk_harness, spv, fs_passthru, raw], env=env)
             # ms_w64x_ballot needs exact wave64 (a 64-wide subgroup, or --wave64-emulate): skip it elsewhere, as
             # the wave64 compute dumps are.
-            no64 = (name == "ms_w64x_ballot" and not w64_emulated() and
+            no64 = (name in ("ms_w64x_ballot", "ms_w64x_wave_votes", "ms_w64x_wave_loops") and not w64_emulated() and
                     not any(int(x) >= 64 for x in re.findall(r"subgroup \d+\.\.(\d+)", msg)))
             if rc == UNSUPPORTED:
                 results.append((name, None, unsupported_skip(msg)))
@@ -1690,14 +1819,15 @@ def run_suite(a, work: str) -> int:
                 ok, detail = check_flat(raw)
                 results.append((name, ok, detail))
 
-    if a.filter and not results:   # the filter matched only inputs/partners: say so rather than "0/0 passed"
+    if (a.filter or disasm_src is not None) and not results:
         names = [os.path.splitext(f)[0] for f in asm_files]
         partners = {os.path.splitext(f)[0] for f in DRAWN_WITH.values()} | set(TEXTURE_MIP_DEPENDENCIES)
         shown = ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
         role = "partners built for other tests" if partners.issuperset(names) else "inputs without a GPU test row"
         hint = ("; cs_bench_* shaders are benchmark inputs, run them with the benchmark tool"
                 if all(n.startswith("cs_bench_") for n in names) else "")
-        print(f"error: --filter {a.filter!r} selected {shown} but no runnable GPU test cases ({role}){hint}",
+        selected_by = f"--filter {a.filter!r}" if a.filter else f"--disasm-dir {disasm_src!r}"
+        print(f"error: {selected_by} selected {shown} but no runnable GPU test cases ({role}){hint}",
               file=sys.stderr)
         return 2
 

@@ -82,6 +82,12 @@ CODE_OFFSET = 0xC0
 CODE_SIZE = 0xC8
 WAVE_FLAGS_OFFSET = 0xD4
 FLAG_WAVE32 = 0x20
+FSSM_PAYLOAD_OFFSET = 0x10
+PS_SLOT_OFFSET = FSSM_PAYLOAD_OFFSET + 0x30  # u64 payload-relative PS record offset (0xB0 on corpus)
+RECORD_HEADER_SIZE = 0x54
+PS_DB_SHADER_CONTROL_REL = 0x138             # u32 DB_SHADER_CONTROL from stage-data base E = 0x10 + rec + 0x54 (= 0x24C when rec = 0xB0)
+DB_DEPTH_BEFORE_SHADER = 1 << 12             # DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER (HLSL [earlydepthstencil])
+DB_DEPTH_STENCIL_EXPORT = 0x7                # Z_EXPORT_ENABLE | STENCIL_TEST_VAL_EXPORT_ENABLE | STENCIL_OP_VAL_EXPORT_ENABLE
 CODE_END = 0xE8
 CODE_END_UNSET = 0xDEADBEEFDEADBEEF
 TAIL_FILLER = 0xBF9F0000
@@ -164,6 +170,25 @@ def wave_size(blob):
     return 32 if (_u32(blob, WAVE_FLAGS_OFFSET) & FLAG_WAVE32) else 64
 
 
+def db_shader_control(blob):
+    """Return the pixel shader's DB_SHADER_CONTROL register word, or None.
+
+    In an FSSM blob, payload+0x30 (file offset 0x40) holds the payload-relative u64 offset of the PS
+    stage record (0xB0 across all 12,101 corpus PS blobs). Stage data starts at E = 0x10 + rec + 0x54,
+    and DB_SHADER_CONTROL is the u32 at E + 0x138 (file offset 0x24C when rec == 0xB0). Bit 12 (0x1000)
+    is DEPTH_BEFORE_SHADER (HLSL [earlydepthstencil]); bits 0..2 mark depth/stencil exports.
+    """
+    if len(blob) < PS_SLOT_OFFSET + 8 or blob[:4] != MAGIC:
+        return None
+    rec = _u64(blob, PS_SLOT_OFFSET)
+    if rec < 0x38 or rec == CODE_END_UNSET:
+        return None
+    at = FSSM_PAYLOAD_OFFSET + rec + RECORD_HEADER_SIZE + PS_DB_SHADER_CONTROL_REL
+    if at + 4 > len(blob):
+        return None
+    return _u32(blob, at)
+
+
 def binding_table(blob):
     """Return the post-code binding table, or None when the tail does not match the layout.
 
@@ -226,10 +251,15 @@ def stage_index(path):
     Prefer the local index when it has stage rows.
     """
     base = path if os.path.isdir(path) else (os.path.dirname(path) or ".")
+    seen = set()
     for candidate in (os.path.join(base, "index.json"), os.path.join(base, "..", "index.json")):
+        key = os.path.normcase(os.path.realpath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
         if os.path.isfile(candidate):
             try:
-                with open(candidate, encoding="utf-8") as f:
+                with open(candidate, encoding="utf-8-sig") as f:
                     rows = json.load(f)
             except (OSError, ValueError):
                 continue
@@ -265,7 +295,7 @@ def files_of(path):
     return [
         full
         for name in sorted(os.listdir(path))
-        if name.endswith(".fssm") and os.path.isfile(full := os.path.join(path, name))
+        if name.lower().endswith(".fssm") and os.path.isfile(full := os.path.join(path, name))
     ]
 
 
@@ -343,6 +373,9 @@ def main(argv=None):
 
     if not os.path.exists(args.path):
         print(f"ERROR: {args.path} does not exist", file=sys.stderr)
+        return 2
+    if not (os.path.isfile(args.path) or os.path.isdir(args.path)):
+        print(f"ERROR: {args.path} is not a file or directory", file=sys.stderr)
         return 2
     try:
         paths = files_of(args.path)

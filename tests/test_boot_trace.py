@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -186,6 +187,18 @@ class BootTraceTests(unittest.TestCase):
         self.assertIn("debug strings: 1", text)
         self.assertNotIn("secret game text", text)
 
+    def test_last_startup_record_survives_a_torn_tail(self):
+        self.write(self.startup, [{"kind": "map", "module": "a"},
+                                  {"kind": "debug_string", "text": "private text", "seq": 8, "t": 1.25}])
+        with open(self.startup, "ab") as tail:
+            tail.write(b'{"kind":')
+        report = bt.summarize(bt.parse_startup(self.startup, limit=0), None)
+        self.assertEqual(report["startup"]["last_event"], {"kind": "debug_string", "seq": 8, "t": 1.25})
+        text = bt.format_text(report, 0)
+        self.assertIn("last startup event: debug_string #8 at 1.25 s", text)
+        self.assertNotIn("private text", text)
+        self.assertNotIn("last_event", bt.counts_only(report)["startup"])
+
     def test_truncated_line_is_counted_not_fatal(self):
         self.write(self.startup, STARTUP)
         with open(self.startup, "a", encoding="utf-8", newline="\n") as f:
@@ -194,6 +207,37 @@ class BootTraceTests(unittest.TestCase):
         self.assertEqual(trace["events"], len(STARTUP))
         self.assertEqual(trace["bad_lines"], 1)
         self.assertEqual(trace["bad_line_numbers"], [len(STARTUP) + 1])
+
+    def test_json_decoder_limits_do_not_hide_later_events(self):
+        digit_limit = sys.int_info.str_digits_check_threshold
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(digit_limit)
+        nested_record = '{"kind":"fixture","value":[[0]]}'
+        decode = json.loads
+
+        def decode_row(line):
+            # The nesting depth that triggers an error varies across Python builds.
+            if line == nested_record:
+                raise RecursionError("synthetic decoder nesting limit")
+            return decode(line)
+
+        records = (
+            ("integer digits", '{"kind":"fixture","value":' + "1" * (digit_limit + 1) + '}'),
+            ("nesting", nested_record),
+        )
+        for decoder_limit, record in records:
+            with self.subTest(decoder_limit=decoder_limit):
+                self.write_lines(self.startup, [
+                    '{"kind":"trace_open","pid":7}',
+                    record,
+                    '{"kind":"exit","code":0}',
+                ])
+                with mock.patch.object(bt.json, "loads", side_effect=decode_row):
+                    trace = bt.parse_startup(self.startup)
+                self.assertEqual(trace["events"], 2)
+                self.assertEqual(trace["bad_lines"], 1)
+                self.assertEqual(trace["bad_line_numbers"], [2])
+                self.assertEqual(trace["exit"], 0)
 
     def test_crlf_and_non_object_lines_are_counted(self):
         self.write(
@@ -352,6 +396,7 @@ class BootTraceTests(unittest.TestCase):
         self.assertIn("refused: #6 MapTiles", text)
         self.assertIn("#5 SetMarker/BeginEvent with unknown metadata", text)
         self.assertIn("ID3D12CommandQueue::ExecuteCommandLists", text)
+        self.assertIn("1 other line(s)", text)
         self.assertIn("[rt] diagnostics are not summarized", text)
         self.assertNotIn("sequence breaks", text)
 
@@ -412,6 +457,53 @@ class BootTraceTests(unittest.TestCase):
         self.assertEqual(data["startup"]["events"], 4)
         self.assertEqual(data["d3d12"]["outcomes"], {"failed": 1, "other": 1})
         self.assertEqual(data["d3d12"]["calls"], 2)
+
+    def test_render_log_without_call_tracing(self):
+        capture = "[rt] present: capture frame_00001.ppm (128x96, mean rgb "
+        self.write_lines(self.d3d12, [
+            capture + "0.00 0.00 0.00, nonzero_rgb_pixels 0)",
+            capture + "0.00 0.00 0.00, nonzero_rgb_pixels 1)",
+            capture + "0.00 0.00 0.00)",
+            capture + "0.00 255.00 0.00)",
+            capture + "0.00 0.00 0.00, nonzero_rgb_pixels 12289)",
+            capture + "0.00 0.00 0.00, nonzero_rgb_pixels 0",  # truncated
+        ])
+        trace = bt.parse_d3d12(self.d3d12)
+        self.assertEqual(trace["calls"], 0)
+        self.assertNotIn("last_call", trace)
+        self.assertEqual(trace["ignored_lines"], 2)
+        self.assertEqual(trace["render"], {
+            "black_captures": 1, "nonblack_captures": 2, "inconclusive_captures": 1,
+        })
+
+    def test_shader_diagnostics_and_calls_share_a_log(self):
+        stub = "[rt] d3d12: LEONIDA_STUB_PIPELINES: {} pipeline without a translated shader is a no-op stub ({} so far)"
+        digest = "abc0" * 16
+        with open(self.d3d12, "w", encoding="utf-16", newline="\r\n") as log:
+            log.write("\n".join([
+                "private.exe : [rt] d3d12: no translated shaders: set LEONIDA_SHADERS to <work>/shaders/spirv",
+                f"[rt] d3d12: no translated vs for FSSM sha256 {digest}",
+                f"[rt] d3d12: no translated compute shader for FSPX kind-6 and kind-0 sha256 {digest}",
+                f"[rt] d3d12: no translated compute shader for FSSM sha256 {digest}",
+                stub.format("graphics", 1), stub.format("compute", 8), stub.format("graphics", 4),
+                f"[rt] d3d12: no translated private-stage for FSSM sha256 {digest}",
+                "[d3d12-trace] #1 PresentX ok",
+            ]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bt.main(["--d3d12", self.d3d12, "--counts-only"]), 0)
+        counters = json.loads(out.getvalue())["d3d12"]
+        self.assertEqual(counters["calls"], 1)
+        self.assertEqual(counters["ignored_lines"], 1)
+        self.assertEqual(counters["render"], {
+            "shader_directory_unset_messages": 1, "missing_vs_messages": 1, "missing_cs_messages": 2,
+            "stub_pipelines_at_least": 8,
+        })
+        self.assertNotIn(digest, out.getvalue())
+        self.assertNotIn("private", out.getvalue())
+        text = bt.format_text(bt.summarize(None, bt.parse_d3d12(self.d3d12)), 10)
+        self.assertIn("at least 8 stub pipelines created", text)
+        self.assertIn("last recorded call: #1 PresentX ok", text)
 
     def test_counts_only_redacts_missing_input_paths_from_stderr(self):
         err = io.StringIO()
@@ -553,6 +645,17 @@ class BootTraceTests(unittest.TestCase):
         ):
             self.assertIn(needle, text)
 
+    def test_file_open_error_histogram_counts_beyond_the_sample_limit(self):
+        self.write(self.startup, [{"kind": "file_open_failed", "error": code, "path": "private-path"}
+                                  for code in (5, 2, 2, 2, True, -1, 2**32, "private-error")])
+        for limit in (0, 1):
+            report = bt.summarize(bt.parse_startup(self.startup, limit), None)
+            counters = bt.counts_only(report)["startup"]
+            self.assertEqual(counters["file_open_errors"], {"5": 1, "2": 3, "unknown": 4})
+            self.assertEqual(sum(counters["file_open_errors"].values()), counters["file_open_failed_count"])
+            self.assertNotIn("private", json.dumps(counters))
+            self.assertEqual(len(report["startup"]["file_open_failed"]), limit)
+
     def test_failed_file_opens_and_skipped_int3_are_listed(self):
         self.write(
             self.startup,
@@ -614,6 +717,21 @@ class BootTraceTests(unittest.TestCase):
         self.assertEqual(startup["kinds"]["xmem_physical_pages"], len(observations))
         self.assertIn(f"  XMem physical page observations: {len(observations)}", text.getvalue())
         return text.getvalue(), startup["xmem_physical_pages"]
+
+    def test_xmem_attribute_samples_and_private_counts(self):
+        self.write(self.startup, [
+            {"kind": "xmem_attributes", "attributes": "0x10", "size": 0, "api": "XMemAlloc", "caller": "private"},
+            {"kind": "xmem_attributes", "attributes": "0x20", "api": "XMemFree"},
+            {"kind": "xmem_attributes", "size": True},
+        ])
+        report = bt.summarize(bt.parse_startup(self.startup, 2), None)
+        samples = report["startup"]["xmem_attributes"]
+        self.assertEqual([r["size"] for r in samples], [0, None])
+        self.assertIn("XMemAlloc attributes 0x10 size 0", bt.format_text(report, 2))
+        counts = bt.counts_only(report)
+        self.assertEqual(counts["startup"]["xmem_attributes_count"], 3)
+        self.assertNotIn("private", json.dumps(counts))
+        self.assertEqual(bt.parse_startup(self.startup, 0)["xmem_attributes"], [])
 
     def test_single_xmem_physical_pages_observation(self):
         observation = {
@@ -678,6 +796,37 @@ class BootTraceTests(unittest.TestCase):
         self.assertEqual(text.count("    ? attributes ? requested ? pages from ?\n"), 2)
         self.assertIn("    XMemAllocatePhysicalPages attributes 0x10 requested ? pages from fixture.dll+0x50\n", text)
         self.assertIn(f"    XMemAllocatePhysicalPages attributes 0x20 requested 4 pages from {nbsp_caller}\n", text)
+
+    def test_pipeline_timing_counts_overlapping_compiles_and_waits(self):
+        self.write_lines(self.d3d12, [
+            D3D12[1],
+            "fixture.exe : [rt] pipeline-compile-begin trigger=draw tid=7 bytes=512 "
+            "variant=0 begin_ms=100 key=synthetic-key shaders=private_vs,private_ps",
+            "[rt] pipeline-compile-begin trigger=draw tid=8 bytes=512 "
+            "variant=0 begin_ms=101 key=synthetic-key shaders=private_vs,private_ps",
+            "[rt] pipeline-compile trigger=draw tid=8 start_us=1500 us=800 hit=1 bytes=512 "
+            "variant=0 result=0 end_ms=102 key=synthetic-key shaders=private_vs,private_ps",
+            "[rt] pipeline-compile trigger=dispatch tid=9 start_us=1600 us=5000 hit=-1 bytes=512 "
+            "variant=0 result=-4 end_ms=106 key=other-key shaders=private_cs",
+            "[rt] pipeline-use trigger=draw tid=10 us=6000 ready=0 end_ms=107",
+            "[rt] pipeline-use trigger=draw tid=11 us=1000 ready=1 end_ms=107",
+        ])
+        trace = bt.parse_d3d12(self.d3d12)
+        self.assertEqual(trace["ignored_lines"], 0)
+        self.assertEqual(trace["pipeline_timing"], {
+            "started": 2, "completed": 2, "completions_without_start": 1, "non_success_results": 1,
+            "cache_hits": 1, "max_compile_us": 5000, "logged_waits": 2, "waits_not_ready": 1,
+            "max_wait_us": 6000, "starts_without_completion": 1,
+        })
+        summary = bt.summarize(None, trace)
+        text = bt.format_text(summary, 10)
+        safe_json = json.dumps(bt.counts_only(summary))
+        self.assertIn("1 without a recorded completion", text)
+        self.assertIn("longest 6000 us", text)
+        self.assertEqual(bt.counts_only(summary)["d3d12"]["pipeline_timing"], trace["pipeline_timing"])
+        for raw in ("private_", "synthetic-key", "other-key"):
+            self.assertNotIn(raw, text)
+            self.assertNotIn(raw, safe_json)
 
     def test_frame_pacing_summary_parsed_formatted_and_kept_in_counts_only(self):
         self.write_lines(self.d3d12, [

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -168,6 +169,17 @@ DWORD g_reading_sleep_ms = 0;  // makes on_reading slow, for the Dispatch quota 
 SDL_Joystick* g_requeue_pad = nullptr;  // set: on_reading queues one more reading from inside the callback
 bool g_requeue_down = false;
 
+// A reading callback that cancels itself with GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE on its first call.
+IGameInput* g_self_input = nullptr;
+bool g_self_stop = false;    // StopCallback instead of UnregisterCallback
+bool g_self_result = false;  // what UnregisterCallback returned inside the callback
+int g_self_calls = 0;
+void CALLBACK on_self_cancel(GameInputCallbackToken, void*, IGameInputReading*, bool) {
+    if (++g_self_calls != 1) return;
+    if (g_self_stop) g_self_input->StopCallback(kCurrentCallbackToken);
+    else g_self_result = g_self_input->UnregisterCallback(kCurrentCallbackToken, 0);
+}
+
 void CALLBACK on_reading(GameInputCallbackToken, void*, IGameInputReading* reading, bool) {
     if (reading) ++g_reading_events;
     if (g_reading_sleep_ms) Sleep(g_reading_sleep_ms);
@@ -231,6 +243,11 @@ bool fake_focus() { return g_focus; }
 int g_cursor_x = 0, g_cursor_y = 0;
 bool fake_cursor(int* x, int* y) {
     *x = g_cursor_x;
+    *y = g_cursor_y;
+    return true;
+}
+bool fake_cursor_with_offset(int* x, int* y) {
+    *x = g_cursor_x + 4096;
     *y = g_cursor_y;
     return true;
 }
@@ -777,6 +794,27 @@ void test_keyboard_pad_sticks(IGameInput* input, IGameInputDevice* kb) {
     check(rt::gameinput::config().mouse_sensitivity == 1.0f && rt::gameinput::config().ds_trigger_gain == 1.0f,
           "keyboard pad: mouse sensitivity defaults to 1 and leaves the trigger gain alone");
 
+    g_cursor_x += 3'000'000;
+    rt::gameinput::poll();
+    check(approx(pad_state(input, kb).rightThumbstickX, 1),
+          "keyboard pad: a positive jump beyond LONG_MAX axis units stays full right");
+    g_cursor_x -= 3'000'000;
+    rt::gameinput::poll();
+    check(approx(pad_state(input, kb).rightThumbstickX, -1),
+          "keyboard pad: a negative jump beyond LONG_MIN axis units stays full left");
+
+    const int prior_x = g_cursor_x;
+    g_cursor_x = std::numeric_limits<int>::max() - 1;
+    rt::gameinput::poll();
+    settle();
+    g_cursor_x = std::numeric_limits<int>::min() + 2;
+    rt::gameinput::poll();
+    check(approx(pad_state(input, kb).rightThumbstickX, 4096 / 32767.0f),
+          "keyboard pad: the raw cursor counter wrap moves four counts right");
+    g_cursor_x = prior_x;
+    rt::gameinput::poll();
+    settle();
+
     g_keys[VK_RBUTTON] = true;
     rt::gameinput::poll();
     st = pad_state(input, kb);
@@ -805,6 +843,19 @@ void test_keyboard_pad_sticks(IGameInput* input, IGameInputDevice* kb) {
     g_focus = true;
     rt::gameinput::poll();
     check(sticks_at_rest(pad_state(input, kb)), "keyboard pad: no mouse jump when focus returns");
+
+    rt::gameinput::set_cursor_source(fake_cursor_with_offset);
+    rt::gameinput::poll();
+    check(sticks_at_rest(pad_state(input, kb)), "keyboard pad: a new cursor source sets a baseline");
+    g_cursor_x += 4;
+    rt::gameinput::poll();
+    check(approx(pad_state(input, kb).rightThumbstickX, 4096 / 32767.0f),
+          "keyboard pad: motion from the new cursor source reaches the stick");
+    rt::gameinput::set_cursor_source(fake_cursor);
+    rt::gameinput::poll();
+    check(approx(pad_state(input, kb).rightThumbstickX, 3584 / 32767.0f),
+          "keyboard pad: changing cursor source lets previous motion decay without a jump");
+    settle();
 }
 
 // Runs with no other pad connected and the device callback from main still registered.
@@ -812,10 +863,15 @@ void test_keyboard_pad(IGameInput* input) {
     rt::gameinput::set_keyboard_source(fake_key_down, fake_focus);
     rt::gameinput::set_cursor_source(fake_cursor);
 
+    // On by default (focused): a player without a pad still has the keyboard and mouse.
     set_env("LEONIDA_KEYBOARD_PAD", nullptr);
     rt::gameinput::reload_config();
+    check(rt::gameinput::config().keyboard_pad == rt::gameinput::KeyboardPadMode::Focused,
+          "keyboard pad: the focused mode by default");
+    set_env("LEONIDA_KEYBOARD_PAD", "off");
+    rt::gameinput::reload_config();
     rt::gameinput::poll();
-    check(rt::gameinput::connected_count() == 0, "keyboard pad: off by default");
+    check(rt::gameinput::connected_count() == 0, "keyboard pad: off with LEONIDA_KEYBOARD_PAD=off");
 
     set_env("LEONIDA_KEYBOARD_PAD", "1");
     rt::gameinput::reload_config();
@@ -916,7 +972,7 @@ void test_keyboard_pad(IGameInput* input) {
               (kb->GetDeviceStatus() & GameInputDeviceConnected),
           "keyboard pad: on again is the same device object");
 
-    set_env("LEONIDA_KEYBOARD_PAD", nullptr);
+    set_env("LEONIDA_KEYBOARD_PAD", "off");
     rt::gameinput::reload_config();
     rt::gameinput::poll();
     check(rt::gameinput::connected_count() == 0, "keyboard pad: removed at the end");
@@ -1063,7 +1119,7 @@ void test_active_input() {
     // Clean up: everything off and unplugged.
     set_env("LEONIDA_PROMPTS", nullptr);
     set_env("LEONIDA_PROMPTS_SWITCH_MS", nullptr);
-    set_env("LEONIDA_KEYBOARD_PAD", nullptr);
+    set_env("LEONIDA_KEYBOARD_PAD", "off");
     rt::gameinput::reload_config();
     detach(ds);
     detach(ds4);
@@ -1272,17 +1328,19 @@ void test_twins(IGameInput* input) {
 
 // ---- force feedback and haptic motors: a fake SDL haptic backend ----
 // SDL's virtual joysticks report no haptics, so the shim's haptic calls go through this table instead. It records what
-// the shim asked SDL to do and reports the capabilities a force-feedback wheel has.
+// the shim asked SDL to do and reports the capabilities a force-feedback wheel has: every effect kind but inertia,
+// so that a kind the motor lacks can be refused.
 struct FakeHaptic {
     uint32_t features = SDL_HAPTIC_CONSTANT | SDL_HAPTIC_SINE | SDL_HAPTIC_SQUARE | SDL_HAPTIC_TRIANGLE |
                         SDL_HAPTIC_SAWTOOTHUP | SDL_HAPTIC_SAWTOOTHDOWN | SDL_HAPTIC_RAMP | SDL_HAPTIC_SPRING |
-                        SDL_HAPTIC_FRICTION | SDL_HAPTIC_DAMPER | SDL_HAPTIC_INERTIA;
+                        SDL_HAPTIC_FRICTION | SDL_HAPTIC_DAMPER;
     int max_effects = 8;
     int create_result = 1;  // what create returns; negative is SDL refusing the effect
     int opens = 0, closes = 0, creates = 0, updates = 0, runs = 0, stops = 0, destroys = 0;
     int gain_calls = 0, last_gain = -1;
     uint32_t last_iterations = 0;
     SDL_HapticEffect last{};
+    uint16_t created_type = 0;  // the type of the effect create made; update refuses another, as SDL does
 };
 FakeHaptic g_fake;
 bool g_fake_open = false;  // pads attached while this is set are opened as haptic devices
@@ -1303,12 +1361,18 @@ int fake_create(void* h, const void* e) {
         return -1;
     }
     f->last = *static_cast<const SDL_HapticEffect*>(e);
+    f->created_type = f->last.type;
     return f->create_result;
 }
 bool fake_update(void* h, int, const void* e) {
     FakeHaptic* f = static_cast<FakeHaptic*>(h);
     ++f->updates;
-    f->last = *static_cast<const SDL_HapticEffect*>(e);
+    const auto* effect = static_cast<const SDL_HapticEffect*>(e);
+    if (effect->type != f->created_type) {  // SDL_UpdateHapticEffect: "Haptic: Updating effect type is illegal"
+        SDL_SetError("fake: updating effect type is illegal");
+        return false;
+    }
+    f->last = *effect;
     return true;
 }
 bool fake_run(void* h, int, uint32_t iterations) {
@@ -1379,6 +1443,10 @@ void test_force_feedback(IGameInput* input) {
     unknown.kind = static_cast<GameInputForceFeedbackEffectKind>(11);
     check(dev->CreateForceFeedbackEffect(0, &unknown, reinterpret_cast<void**>(&effect)) == E_INVALIDARG,
           "force feedback: an effect kind outside the enum is E_INVALIDARG");
+    GameInputForceFeedbackParams inertia{};
+    inertia.kind = GameInputForceFeedbackInertia;
+    check(dev->CreateForceFeedbackEffect(0, &inertia, reinterpret_cast<void**>(&effect)) == E_INVALIDARG && !effect,
+          "force feedback: a kind the motor does not report is E_INVALIDARG");
     check(dev->CreateForceFeedbackEffect(0, &params, reinterpret_cast<void**>(&effect)) == S_OK && effect,
           "force feedback: CreateForceFeedbackEffect");
     if (!effect) {  // leave nothing behind for the next test
@@ -1459,8 +1527,26 @@ void test_force_feedback(IGameInput* input) {
     wave.data.sineWave.magnitude.linearX = 1.0f;
     wave.data.sineWave.frequency = 50.0f;
     wave.data.sineWave.phase = 90.0f;
-    check(effect->SetParams(&wave), "force feedback: SetParams for a sine wave");
+    // SetParams keeps the effect's kind (timbot103's review on #2497): another kind is refused, whether the motor
+    // lacks it or reports it, and the effect keeps what it had. The fake refuses a type change in an update, as
+    // SDL_UpdateHapticEffect does, so nothing may reach SDL as one either.
+    check(!effect->SetParams(&inertia), "force feedback: SetParams refuses a kind the motor does not report");
+    const int creates_before_wave = g_fake.creates, destroys_before_wave = g_fake.destroys;
+    check(!effect->SetParams(&wave), "force feedback: SetParams refuses another kind the motor does report");
+    effect->GetParams(&read);
+    check(read.kind == GameInputForceFeedbackConstant, "force feedback: a refused SetParams changes nothing");
     rt::gameinput::poll();
+    check(g_fake.creates == creates_before_wave && g_fake.destroys == destroys_before_wave,
+          "force feedback: a refused SetParams leaves the SDL effect alone");
+    // The sine is an effect of its own.
+    IGameInputForceFeedbackEffect* sine = nullptr;
+    check(dev->CreateForceFeedbackEffect(0, &wave, reinterpret_cast<void**>(&sine)) == S_OK && sine,
+          "force feedback: a sine wave is a second effect");
+    rt::gameinput::poll();
+    rt::gameinput::OutputState wave_out{};
+    check(g_fake.creates == creates_before_wave + 1 && rt::gameinput::output_state(0, &wave_out) &&
+              wave_out.effect_ran && !wave_out.effect_error[0],
+          "force feedback: the second effect makes an SDL effect of its own");
     check(g_fake.last.type == SDL_HAPTIC_SINE && g_fake.last.periodic.period == 20 &&
               g_fake.last.periodic.magnitude == 32767 && g_fake.last.periodic.phase == 9000,
           "force feedback: a 50 Hz sine with a 90 degree phase becomes SDL's period and hundredths of a degree");
@@ -1468,8 +1554,10 @@ void test_force_feedback(IGameInput* input) {
           "force feedback: the envelope's 100 ms is SDL's length and its playCount the iteration count");
     Sleep(130);
     rt::gameinput::poll();
-    check(effect->GetState() == GameInputFeedbackStopped && g_fake.stops >= 1,
+    check(sine && sine->GetState() == GameInputFeedbackStopped && g_fake.stops >= 1,
           "force feedback: an effect that ran its duration reports stopped");
+    if (sine) sine->Release();
+    rt::gameinput::poll();
 
     // A condition effect: coefficients, saturations, dead zone and centre.
     GameInputForceFeedbackParams spring{};
@@ -1480,7 +1568,14 @@ void test_force_feedback(IGameInput* input) {
     spring.data.spring.maxPositiveMagnitude = 1.0f;
     spring.data.spring.maxNegativeMagnitude = 0.5f;
     spring.data.spring.deadZone = 0.1f;
-    check(effect->SetParams(&spring), "force feedback: SetParams for a spring");
+    // Its own effect too; the rest of the checks run on it, and the constant effect goes.
+    IGameInputForceFeedbackEffect* spring_effect = nullptr;
+    check(dev->CreateForceFeedbackEffect(0, &spring, reinterpret_cast<void**>(&spring_effect)) == S_OK && spring_effect,
+          "force feedback: a spring is an effect of its own");
+    if (spring_effect) {
+        effect->Release();
+        effect = spring_effect;
+    }
     effect->SetState(GameInputFeedbackRunning);
     rt::gameinput::poll();
     check(g_fake.last.type == SDL_HAPTIC_SPRING && g_fake.last.condition.right_coeff[0] == 16384 &&
@@ -1509,9 +1604,10 @@ void test_force_feedback(IGameInput* input) {
     rt::gameinput::poll();
     check(g_fake.runs == runs1 + 1, "force feedback: and it runs again once the mute is lifted");
 
+    const int destroys_before_release = g_fake.destroys;
     check(effect->Release() == 0, "force feedback: the effect is freed once the title releases it");
     rt::gameinput::poll();
-    check(g_fake.destroys == 1, "force feedback: its SDL effect is destroyed on the poll thread");
+    check(g_fake.destroys == destroys_before_release + 1, "force feedback: its SDL effect is destroyed on the poll thread");
 
     // RT-262: the title releases effects while the poll thread applies them. The poll thread used to AddRef an effect
     // whose count had already reached 0 (its destructor waiting for the lock), use it after it was freed, and free it
@@ -1691,7 +1787,107 @@ void test_haptic_motors(IGameInput* input) {
     dev->Release();
 }
 
+void test_buffered_gamepad_input(IGameInput* input) {
+    Pad pad;
+    attach(pad, "Leonida buffered input pad", 0x045E, 0x0B12, true);
+    rt::gameinput::poll();
+    IGameInputReading* idle = current(input, nullptr);
+    IGameInputDevice* dev = device_of(idle);
+
+    GameInputCallbackToken token = 0;
+    const int callbacks_before = g_reading_events;
+    check(dev && input->RegisterReadingCallback(dev, GameInputKindGamepad, 0.0f, nullptr, on_reading, &token) == S_OK,
+          "buffered input: register a reading callback for the virtual pad");
+
+    // SDL sees two hardware samples before the shim's next poll. Both end states are neutral again.
+    SDL_SetJoystickVirtualButton(pad.js, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    SDL_SetJoystickVirtualAxis(pad.js, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);
+    SDL_UpdateGamepads();
+    SDL_SetJoystickVirtualButton(pad.js, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    SDL_SetJoystickVirtualAxis(pad.js, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+    rt::gameinput::poll();
+
+    HRESULT end = S_OK;
+    auto readings = walk(input, idle, dev, true, 8, &end);
+    GameInputGamepadState pressed{}, released{};
+    check(readings.size() == 2 && end == GAMEINPUT_E_READING_NOT_FOUND &&
+              readings[0]->GetGamepadState(&pressed) && pressed.buttons == GameInputGamepadA &&
+              approx(pressed.leftTrigger, 1.0f) && readings[1]->GetGamepadState(&released) &&
+              released.buttons == 0 && approx(released.leftTrigger, 0.0f),
+          "buffered input: history delivers both the short A/trigger press and its release");
+    IGameInputReading* latest = current(input, dev);
+    check(latest && readings.size() == 2 && latest == readings.back() &&
+              g_reading_events - callbacks_before == 2,
+          "buffered input: two callbacks fire and the current reading stays released");
+
+    if (token) input->UnregisterCallback(token, 0);
+    if (latest) latest->Release();
+    release_all(readings);
+    if (idle) idle->Release();
+    detach(pad);
+    rt::gameinput::poll();
+}
+
 }  // namespace
+
+// A pad plugged in after the title started, with the title holding a dispatcher (RT-GAMEINPUT-LATE-PAD). The title
+// registers its device callback with no pad present, a first pad arrives and is moved on every poll (the keyboard pad's
+// mouse stick), and the title runs one queued item a frame (Dispatch(0)). No reading callback is registered, so those
+// readings are work no callback wants: they must not queue ahead of the second pad's connect event.
+void test_late_pad_behind_dispatcher(IGameInput* input) {
+    check(rt::gameinput::connected_count() == 0, "late pad: nothing connected at the start");
+    IGameInputDispatcher* dispatcher = nullptr;
+    check(input->CreateDispatcher(&dispatcher) == S_OK && dispatcher, "late pad: CreateDispatcher");
+    if (!dispatcher) return;
+    GameInputCallbackToken token = 0;
+    check(input->RegisterDeviceCallback(nullptr, GameInputKindGamepad, GameInputDeviceConnected,
+                                        GameInputBlockingEnumeration, nullptr, on_device, &token) == S_OK,
+          "late pad: RegisterDeviceCallback with no pad present");
+    const auto connects_to_us = [&](IGameInputDevice** last) {
+        size_t n = 0;
+        for (const DeviceEvent& e : g_device_events)
+            if (e.token == token && e.previous == GameInputDeviceNoStatus && (e.current & GameInputDeviceConnected)) {
+                ++n;
+                if (last) *last = e.device;
+            }
+        return n;
+    };
+    Pad first, late;
+    attach(first, "Leonida virtual Xbox pad", 0x045E, 0x0B12, true);
+    rt::gameinput::poll();
+    while (dispatcher->Dispatch(0)) {}
+    check(connects_to_us(nullptr) == 1, "late pad: the first pad's connect reaches the callback");
+
+    int16_t x = 0;
+    const auto frame = [&] {  // four polls with the first pad's stick moving, then one item dispatched
+        for (int i = 0; i < 4; ++i) {
+            x = static_cast<int16_t>(x == 8000 ? -8000 : 8000);
+            SDL_SetJoystickVirtualAxis(first.js, SDL_GAMEPAD_AXIS_RIGHTX, x);
+            rt::gameinput::poll();
+        }
+        dispatcher->Dispatch(0);
+    };
+    for (int f = 0; f < 50; ++f) frame();
+    attach(late, "Leonida virtual DualSense", 0x054C, 0x0CE6, false, true);
+    for (int f = 0; f < 10 && connects_to_us(nullptr) < 2; ++f) frame();
+    IGameInputDevice* late_dev = nullptr;
+    check(connects_to_us(&late_dev) == 2 && late_dev && late_dev->GetDeviceInfo()->vendorId == 0x054C,
+          "late pad: a pad connected later reaches the callback within a few frames");
+    if (late_dev && late.js) {
+        SDL_SetJoystickVirtualButton(late.js, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        rt::gameinput::poll();
+        IGameInputReading* r = current(input, late_dev);
+        check(buttons_of(r) & GameInputGamepadA, "late pad: its A press reads through the device it was handed");
+        if (r) r->Release();
+    }
+    input->UnregisterCallback(token, 0);
+    while (dispatcher->Dispatch(UINT64_MAX)) {}
+    dispatcher->Release();
+    detach(first);
+    detach(late);
+    rt::gameinput::poll();
+    check(rt::gameinput::connected_count() == 0, "late pad: both pads closed");
+}
 
 int main(int argc, char** argv) {
     // Only virtual pads: no real controller on the test machine may show up.
@@ -1699,7 +1895,8 @@ int main(int argc, char** argv) {
                              SDL_HINT_JOYSTICK_GAMEINPUT, SDL_HINT_XINPUT_ENABLED, SDL_HINT_JOYSTICK_DIRECTINPUT})
         SDL_SetHintWithPriority(hint, "0", SDL_HINT_OVERRIDE);
     set_env("LEONIDA_GAMEINPUT_THREAD", "0");
-    set_env("LEONIDA_KEYBOARD_PAD", nullptr);
+    // The keyboard pad is on by default; the other tests count only their own virtual pads.
+    set_env("LEONIDA_KEYBOARD_PAD", "off");
     set_env("LEONIDA_INPUT_SCRIPT", nullptr);
     set_env("LEONIDA_DS_TRIGGERS", nullptr);
     set_env("LEONIDA_DS_LIGHTBAR", nullptr);
@@ -1914,6 +2111,8 @@ int main(int argc, char** argv) {
         check(reading->GetControllerButtonState(64, buttons) == SDL_GAMEPAD_BUTTON_COUNT && buttons[SDL_GAMEPAD_BUTTON_SOUTH] &&
                   !buttons[SDL_GAMEPAD_BUTTON_EAST],
               "controller buttons");
+        check(reading->GetControllerAxisState(8, nullptr) == 0 && reading->GetControllerButtonState(64, nullptr) == 0,
+              "controller axes and buttons with no buffer: none written");
         check(!reading->GetMotionState(nullptr) && !reading->GetMouseState(nullptr), "no motion or mouse state");
         IGameInputReading* none = nullptr;
         check(input->GetNextReading(reading, GameInputKindGamepad, nullptr, &none) == GAMEINPUT_E_READING_NOT_FOUND && !none,
@@ -2104,6 +2303,32 @@ int main(int argc, char** argv) {
     if (wait) CloseHandle(wait);
     if (dispatcher) dispatcher->Release();
 
+    // ---- GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE: the running callback inside one, nothing outside ----
+    // Measured on the host's GameInput (0.2309, Windows 11): UnregisterCallback(CURRENT) inside a callback returns
+    // true and removes it; outside a callback it returns false.
+    check(!input->UnregisterCallback(kCurrentCallbackToken, 0), "current token: UnregisterCallback outside a callback is false");
+    input->StopCallback(kCurrentCallbackToken);  // outside a callback: names nothing, stops nothing
+    g_self_input = input;
+    for (bool stop : {false, true}) {
+        g_self_stop = stop;
+        g_self_calls = 0;
+        g_self_result = false;
+        GameInputCallbackToken self_token = 0;
+        check(input->RegisterReadingCallback(dev, GameInputKindGamepad, 0.0f, nullptr, on_self_cancel, &self_token) == S_OK,
+              "current token: register the self-cancelling callback");
+        for (bool down : {true, false, true, false}) {  // four changes: without the token a callback sees several
+            SDL_SetJoystickVirtualButton(xbox.js, SDL_GAMEPAD_BUTTON_NORTH, down);
+            rt::gameinput::poll();
+        }
+        check(g_self_calls == 1, stop ? "current token: StopCallback inside the callback stops it (one call for four changes)"
+                                      : "current token: UnregisterCallback inside the callback removes it (one call for four changes)");
+        if (stop)
+            check(input->UnregisterCallback(self_token, 0), "current token: the stopped callback stays registered");
+        else
+            check(g_self_result && !input->UnregisterCallback(self_token, 0),
+                  "current token: UnregisterCallback returned true and the real token is gone");
+    }
+
     // ---- unplug and replug ----
     const size_t events_before_unplug = g_device_events.size();
     detach(xbox);
@@ -2243,6 +2468,52 @@ int main(int argc, char** argv) {
     release_all(seen);
     if (pair_ref) pair_ref->Release();
 
+    // A slow reader: a press that came and went between two reads of a pad is answered once, then the real state.
+    // Sleeps are 150 ms, three times kSlowReaderUs (50 ms), so a loaded CI machine cannot make the reader look fast.
+    if (IGameInputReading* r = current(input, dev)) r->Release();
+    Sleep(150);
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, true);
+    rt::gameinput::poll();
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, false);
+    rt::gameinput::poll();
+    {
+        IGameInputReading* first = current(input, dev);
+        IGameInputReading* second = current(input, dev);
+        check(first && second && (buttons_of(first) & GameInputGamepadX) && !(buttons_of(second) & GameInputGamepadX),
+              "a slow reader sees a missed press once");
+        if (first) first->Release();
+        if (second) second->Release();
+    }
+
+    // Two slow-read pads: each one's missed press comes back on its own pad only.
+    if (IGameInputReading* r = current(input, dev)) r->Release();
+    if (IGameInputReading* r = current(input, dsdev)) r->Release();
+    Sleep(150);
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, true);
+    rt::gameinput::poll();
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, false);
+    rt::gameinput::poll();
+    SDL_SetJoystickVirtualButton(ds.js, SDL_GAMEPAD_BUTTON_NORTH, true);
+    rt::gameinput::poll();
+    SDL_SetJoystickVirtualButton(ds.js, SDL_GAMEPAD_BUTTON_NORTH, false);
+    rt::gameinput::poll();
+    {
+        IGameInputReading* ds_first = current(input, dsdev);
+        IGameInputReading* x_first = current(input, dev);
+        IGameInputReading* ds_second = current(input, dsdev);
+        IGameInputReading* x_second = current(input, dev);
+        check(ds_first && device_of(ds_first) == dsdev && (buttons_of(ds_first) & GameInputGamepadY) &&
+                  !(buttons_of(ds_first) & GameInputGamepadX),
+              "two slow-read pads: the DualSense gets its own missed press, not the Xbox pad's");
+        check(x_first && device_of(x_first) == dev && (buttons_of(x_first) & GameInputGamepadX) &&
+                  !(buttons_of(x_first) & GameInputGamepadY),
+              "two slow-read pads: the Xbox pad gets its own missed press, not the DualSense's");
+        check(ds_second && x_second && !(buttons_of(ds_second) & GameInputGamepadY) && !(buttons_of(x_second) & GameInputGamepadX),
+              "two slow-read pads: each missed press comes once");
+        for (IGameInputReading* r : {ds_first, x_first, ds_second, x_second})
+            if (r) r->Release();
+    }
+
     // Ageing: a reading leaves the history once the reading after it is more than half a second old.
     IGameInputReading* aged = current(input, dev);
     SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
@@ -2292,6 +2563,25 @@ int main(int argc, char** argv) {
     check(idle && aged && fresh && idle->Release() == 0 && aged->Release() == 0 && fresh->Release() == 0,
           "history: dropped readings are freed once the title releases them");
 
+    // Unplugging drops a pending missed press: the first slow read after replugging is the pad's real state.
+    if (IGameInputReading* r = current(input, dev)) r->Release();
+    Sleep(150);
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, true);
+    rt::gameinput::poll();
+    SDL_SetJoystickVirtualButton(xbox2.js, SDL_GAMEPAD_BUTTON_WEST, false);
+    rt::gameinput::poll();
+    detach(xbox2);
+    rt::gameinput::poll();
+    attach(xbox2, "Leonida virtual Xbox pad", 0x045E, 0x0B12, true);
+    rt::gameinput::poll();
+    Sleep(150);
+    {
+        IGameInputReading* after = current(input, dev);
+        check(after && device_of(after) == dev && !(buttons_of(after) & GameInputGamepadX),
+              "close_pad drops a pending missed press: no stale press after replugging");
+        if (after) after->Release();
+    }
+
     if (reading) reading->Release();
     dev->Release();
     detach(xbox2);
@@ -2308,6 +2598,8 @@ int main(int argc, char** argv) {
     test_haptic_motors(input);
     test_raw_hid(input);
     test_raw_report_during_reconnect(input);
+    test_buffered_gamepad_input(input);
+    test_late_pad_behind_dispatcher(input);
     input->Release();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

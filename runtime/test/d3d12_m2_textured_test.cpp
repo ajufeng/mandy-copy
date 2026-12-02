@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
         device->CreateSampler(&sampler_desc, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(sampler_cpu)});
         // Slot 1: the same sampler, wrapping in U (the control pass picks between the two).
         const UINT sampler_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        EXPECT(sampler_step >= 16);
+        EXPECT(step == 32 && sampler_step == 16);
         sampler_desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         device->CreateSampler(&sampler_desc, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(sampler_cpu + sampler_step)});
         sampler_desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;

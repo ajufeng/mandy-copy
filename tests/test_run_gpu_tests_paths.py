@@ -50,6 +50,33 @@ class DrawShaders(unittest.TestCase):
 
 
 class FilterSelection(unittest.TestCase):
+    def test_cannot_create_disassembly_staging_directory(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("sys.stderr", err), \
+                patch.object(run_gpu_tests, "assemble_to_s"), \
+                patch.object(run_gpu_tests.tempfile, "TemporaryDirectory", side_effect=PermissionError("access denied")), \
+                patch.object(run_gpu_tests, "run_cmd") as run:
+            args = SimpleNamespace(filter="cs_lds", llvm_mc="unused")
+            self.assertEqual(run_gpu_tests.run_suite(args, tmp), 2)
+        self.assertIn("cannot create a disassembly staging directory", err.getvalue())
+        self.assertIn("access denied", err.getvalue())
+        run.assert_not_called()
+
+    def test_cannot_copy_disassembly_into_staging_directory(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("sys.stderr", err), \
+                patch.object(run_gpu_tests, "assemble_to_s"), \
+                patch.object(run_gpu_tests.shutil, "copyfile", side_effect=PermissionError("access denied")), \
+                patch.object(run_gpu_tests, "run_cmd") as run:
+            args = SimpleNamespace(filter="cs_lds", llvm_mc="unused")
+            self.assertEqual(run_gpu_tests.run_suite(args, tmp), 2)
+            self.assertEqual(list(Path(tmp).glob("disasm-*")), [])
+        self.assertIn("cannot stage disassembly for translation", err.getvalue())
+        self.assertIn("access denied", err.getvalue())
+        run.assert_not_called()
+
     def test_reused_work_translates_only_selected_shaders_and_dependencies(self):
         passes = []
 
@@ -136,10 +163,12 @@ class WorkDirectory(unittest.TestCase):
                 blocker.parent.mkdir(exist_ok=True)
                 blocker.write_text("keep me", encoding="utf-8")
 
+                # The error quotes a localized OS message. -I ignores PYTHONUTF8, so without -X utf8 the child
+                # writes it in the ANSI code page, which a UTF-8 parent cannot decode (stderr comes back None).
                 result = subprocess.run(
-                    [sys.executable, "-I", run_gpu_tests.__file__, "--build", str(build),
+                    [sys.executable, "-I", "-X", "utf8", run_gpu_tests.__file__, "--build", str(build),
                      "--work", str(work), "--filter", "cs_lds"],
-                    capture_output=True, text=True, timeout=10,
+                    capture_output=True, encoding="utf-8", timeout=10,
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("error: cannot prepare GPU test directory", result.stderr)

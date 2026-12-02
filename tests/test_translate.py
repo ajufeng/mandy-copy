@@ -142,7 +142,7 @@ def test_translation_is_deterministic(make_shader):
 
 def test_unsupported_instruction_is_reported_not_guessed(make_shader):
     """Anything outside the supported set must raise Unsupported rather than emit a wrong program."""
-    shader = make_shader(program("v_mov_b32 v1, 1.0\nv_sat_pk_u8_i16 v0, v1"))
+    shader = make_shader(program("v_mov_b32 v1, 1.0\nv_mullit_f32 v0, v1, v1, v1"))
     with pytest.raises(rdna2spirv.Unsupported):
         shader.translate()
 
@@ -313,7 +313,9 @@ def test_cs_store_packed_atomic_pointers(make_shader):
         access = defs[ptr].split()
         assert access[:2] == ["OpAccessChain", "%_ptr_PSB_uint"]
         _, _, base, index = access
-        assert defs[base].startswith("OpConvertUToPtr %_ptr_PSB_arr ")
+        # The array pointer is the address bitcast from a (low, high) uint pair (lower_addr64), or, with
+        # --int64-addresses, OpConvertUToPtr of the 64-bit value.
+        assert defs[base].startswith(("OpBitcast %_ptr_PSB_arr ", "OpConvertUToPtr %_ptr_PSB_arr "))
         assert defs[index] == "OpConstant %uint 0"
 
 
@@ -829,15 +831,18 @@ def test_wave32_bpermute_zeroes_inactive_and_missing_source_lanes(make_shader):
     assert not rdna2spirv.translate.last_gen.wave64
     shuffle = re.search(
         r"(%t\d+) = OpSelect %uint (%t\d+) %t\d+ %c0\n\s*"
+        r"(?:(?P<self>%t\d+) = OpLoad %uint %sg_lane\n\s*)?"
         r"(%t\d+) = OpGroupNonUniformBallot %v4uint_bal %c3 %true\n\s*"
-        r"(%t\d+) = OpGroupNonUniformBallotBitExtract %bool %c3 \3 (%t\d+)\n\s*"
-        r"(%t\d+) = OpSelect %uint \4 \5 %t\d+\n\s*"
-        r"(%t\d+) = OpGroupNonUniformShuffle %uint %c3 \1 \6\n\s*"
-        r"(%t\d+) = OpSelect %uint \4 %cffffffff %c0\n\s*"
-        r"(?P<result>%t\d+) = OpBitwiseAnd %uint \7 \8\n",
+        r"(%t\d+) = OpGroupNonUniformBallotBitExtract %bool %c3 \4 (%t\d+)\n\s*"
+        r"(%t\d+) = OpSelect %uint \5 \6 (%t\d+)\n\s*"
+        r"(%t\d+) = OpGroupNonUniformShuffle %uint %c3 \1 \7\n\s*"
+        r"(%t\d+) = OpSelect %uint \5 %cffffffff %c0\n\s*"
+        r"(?P<result>%t\d+) = OpBitwiseAnd %uint \9 \10\n",
         asm,
     )
     assert shuffle, "wave32 ds_bpermute must mask inactive and missing source lanes"
+    if shuffle.group("self") is not None:
+        assert shuffle.group(8) == shuffle.group("self"), "absent source lane must redirect to own subgroup lane"
     active_id = shuffle.group(2)
     assert (f"{active_id} = OpLoad %bool %active" in asm or f"OpStore %active {active_id}" in asm), \
         "source mask must read the active lane predicate"
@@ -848,14 +853,16 @@ WQM_DATA = "s_mov_b32 s20, 0x00800010\ns_mov_b32 s21, 1\ns_wqm_b64 s[22:23], s[2
 
 
 def test_wqm_on_a_lane_mask_gathers_the_quad_and_votes_scc(make_shader, monkeypatch):
-    """s_wqm on a lane mask ORs the lane's bit with its quad's (two OpGroupNonUniformQuadSwap, horizontal then
-    vertical) and SCC is the wave-wide any. Emulated, the four lanes of the quad come through %x_buf instead."""
+    """s_wqm on a lane mask in compute gathers the lane's 4-bit quad nibble via ballot (safe on partial subgroups
+    without GroupNonUniformQuad or absent-lane shuffles) and SCC is the wave-wide any. Emulated, the four lanes
+    of the quad come through %x_buf instead."""
     shader = make_shader(WQM_MASK, name="cs_wqm_mask_ci")
     asm = shader.translate()
     shader.validate(asm)
-    assert "OpCapability GroupNonUniformQuad" in asm
-    assert asm.count("OpGroupNonUniformQuadSwap %uint %c3") == 2
-    assert re.search(r"OpGroupNonUniformQuadSwap %uint %c3 %t\d+ %c0\n(?:.*\n)*?.*OpGroupNonUniformQuadSwap %uint %c3 %t\d+ %c1\n", asm)
+    assert "OpCapability GroupNonUniformBallot" in asm
+    assert "QuadSwap" not in asm and "GroupNonUniformQuad" not in asm
+    assert "OpGroupNonUniformShuffle" not in asm
+    assert re.search(r"OpGroupNonUniformBallot %v4uint_bal %c3 %t\d+\n(?:.*\n)*?.*OpBitwiseAnd %uint %t\d+ %cf\n", asm)
     assert "OpGroupNonUniformAny" in asm                   # SCC: any bit of the result in the wave
     monkeypatch.setattr(rdna2spirv, "WAVE64_EMULATE", True)
     emulated = shader.translate()
@@ -878,14 +885,15 @@ def test_wqm_on_data_is_a_bit_operation(make_shader):
 
 
 def test_wqm_without_quad_operations_outside_fragment_and_compute(make_shader):
-    """Quad operations are only guaranteed in fragment and compute shaders: a vertex shader shuffles from the four
-    lanes of the quad instead."""
+    """Quad operations are only guaranteed in fragment shaders (with guaranteed 2x2 helper quads): a vertex shader
+    gathers the four lanes of its quad via ballot nibble extraction instead, avoiding absent-lane shuffles."""
     shader = make_shader("v_cmp_gt_u32_e32 vcc_lo, 1, v0\ns_wqm_b32 s8, vcc_lo\nv_cndmask_b32_e64 v6, 0, 1, s8\n"
                          "exp pos0 v6, v6, v6, v6 done\ns_endpgm\n", name="vs_wqm_ci")
     asm = shader.translate()
     shader.validate(asm)
     assert "QuadSwap" not in asm and "GroupNonUniformQuad" not in asm
-    assert asm.count("OpGroupNonUniformShuffle") == 4
+    assert "OpGroupNonUniformShuffle" not in asm
+    assert re.search(r"OpGroupNonUniformBallot %v4uint_bal %c3 %t\d+\n(?:.*\n)*?.*OpBitwiseAnd %uint %t\d+ %cf\n", asm)
 
 
 def test_wave64_wqm_b32_changes_and_votes_only_its_half(make_shader):
@@ -931,8 +939,14 @@ def test_float_controls_declared(stage, make_shader):
     assert "OpExecutionMode %main SignedZeroInfNanPreserve 32" in spv
     assert "OpCapability DenormPreserve" in spv
     assert "OpExecutionMode %main DenormPreserve 16" in spv
+    assert "OpCapability DenormFlushToZero" in spv
+    assert "OpExecutionMode %main DenormFlushToZero 32" in spv
     meta = rdna2spirv.shader_meta(rdna2spirv.translate.last_gen, spv)
-    assert meta["float_controls"] == ["shaderSignedZeroInfNanPreserveFloat32", "shaderDenormPreserveFloat16"]
+    assert meta["float_controls"] == [
+        "shaderSignedZeroInfNanPreserveFloat32",
+        "shaderDenormPreserveFloat16",
+        "shaderDenormFlushToZeroFloat32",
+    ]
 
 
 def test_no_float_controls_leaves_them_out(make_shader, monkeypatch):
@@ -944,6 +958,7 @@ def test_no_float_controls_leaves_them_out(make_shader, monkeypatch):
     shader.validate(spv)
     assert "SignedZeroInfNanPreserve" not in spv
     assert "DenormPreserve" not in spv
+    assert "DenormFlushToZero" not in spv
     meta = rdna2spirv.shader_meta(rdna2spirv.translate.last_gen, spv)
     assert "float_controls" not in meta
 
@@ -1104,9 +1119,9 @@ def test_gather4_l_literal_lod_bounds_feed_mip_selection(make_shader):
     clamp = defs[_gather_rounded_lod(defs)].split()
     assert clamp[:4] == ["OpExtInst", "%float", "%glsl", "FClamp"]
     for limit, bits in zip(clamp[-2:], (0x3e800000, 0x3f400000)):
-        cast, scalar, value = defs[limit].split()
-        assert (cast, scalar) == ("OpBitcast", "%float")
-        assert defs[value] == f"OpConstant %uint {bits}"
+        # Gen.fconst: the float constant with those bits, not a bitcast of the uint constant
+        assert limit == f"%fc{bits:x}"
+        assert defs[limit] == f"OpConstant %float {struct.unpack('<f', struct.pack('<I', bits))[0]!r}"
 
 
 def test_gather4_l_run_time_lod_bounds_clamp_without_fclamp(make_shader):
@@ -1694,7 +1709,9 @@ def test_gather_d16_avoids_packhalf2x16(make_shader, suffix, last_addr):
     sh2.validate(asm2)
     assert "PackHalf2x16" not in asm2
     assert "OpBitwiseOr %uint" in asm2 and "OpSelect %uint" in asm2
-    for ty in ("%v4float", "%v4uint_st", "%v4int_st"):
+    uvec4 = re.search(r"(%\S+) = OpTypeVector %uint 4\b", asm2)
+    uvec4_ty = uvec4.group(1) if uvec4 else "%v4uint_st"
+    for ty in ("%v4float", uvec4_ty, "%v4int_st"):
         assert asm2.count(f"OpImageFetch {ty} ") == (0 if suffix == "lz" else 4)
 
 

@@ -17,11 +17,13 @@ and half of it for stereo in all 7,451 measured streams).
 
 Streamed music (tag 0x48 descriptor: u32 blocks, u32 chunk size, u32 channels, then 16 bytes per channel: id,
 samples, rate at +10, codec at +12) is split into one Ogg Opus per descriptor channel: each chunk starts with a
-24-byte record per channel (subblock count at +4, repeated-prefix samples to skip at +8), the channel data are
-its run of 2048-byte subblocks after the 2048-aligned header, and the first `skip` samples of a chunk repeat the
-previous chunk's tail and are dropped (whole packets). The descriptor's `channels` is the number of channel
-groups, not necessarily the packet channel count: an Opus packet's TOC stereo bit gives the real channel count,
-and the descriptor's `samples` counts interleaved samples across those packet channels.
+24-byte record per channel (subblock count at +4, repeated-prefix samples to skip at +8, block sample budget at
++12), the channel data are its run of 2048-byte subblocks after the 2048-aligned header, trailing subblock padding
+packets past `block_samples` are trimmed, and the leading `skip` samples (interleaved across packet channels, with
+deficit continuation when the prior chunk stopped short of `block_samples`) are dropped on packet boundaries. The
+descriptor's `channels` is the number of channel groups, not necessarily the packet channel count: an Opus packet's
+TOC stereo bit gives the real channel count, and the descriptor's `samples` counts interleaved samples across those
+packet channels.
 
 Output: <out>/<bank>/<stream id>.ogg (or .wav). Directory input preserves each bank's relative path.
 
@@ -32,6 +34,7 @@ import argparse
 import functools
 import json
 from collections import Counter
+from collections.abc import Iterable
 import os
 import struct
 import sys
@@ -77,7 +80,7 @@ def ogg_page(serial: int, seq: int, granule: int, packets: list, flags: int) -> 
     return bytes(page)
 
 
-def opus_samples(packet: bytes) -> int:
+def opus_samples(packet: bytes | memoryview) -> int:
     """Samples at 48 kHz in one Opus packet (RFC 6716 TOC)."""
     toc = packet[0]
     config = toc >> 3
@@ -102,6 +105,22 @@ def opus_samples(packet: bytes) -> int:
 OPUS_PRE_SKIP = 312
 
 
+def ogg_last_granule(path: str):
+    """The granule of the last Ogg page in `path`, or None when the file has no complete page header.
+
+    `--skip-existing` keeps an Ogg written by an earlier run, so that file's own EOS granule is the authority for
+    the cue-sheet limit: recomputing the limit from this run's packets would describe a file that was not written."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    at = data.rfind(b"OggS")
+    if at < 0 or at + 14 > len(data):
+        return None
+    return struct.unpack_from("<q", data, at + 6)[0]
+
+
 def write_ogg_opus(path: str, packets: list, channels: int, serial: int, length: int = 0,
                    pre_skip: int = OPUS_PRE_SKIP) -> int:
     """length: the stream's declared per-channel sample count at 48 kHz; the EOS page's granule position is
@@ -121,30 +140,30 @@ def write_ogg_opus(path: str, packets: list, channels: int, serial: int, length:
         pre_skip = total          # a granule below the pre-skip makes the stream undecodable
     head = b"OpusHead" + struct.pack("<BBHIhB", 1, channels, pre_skip, 48000, 0, 0)
     tags = b"OpusTags" + struct.pack("<I", 8) + b"leonida " + struct.pack("<I", 0)
-    out = [ogg_page(serial, 0, 0, [head], 0x02), ogg_page(serial, 1, 0, [tags], 0x00)]
-    seq, granule, pending, size = 2, 0, [], 0
     target = pre_skip + length if length > 0 else None
-    written = 0
-    if not packets:
-        out.append(ogg_page(serial, 2, pre_skip, [], 0x04))
-        write_file(path, b"".join(out))
-        return pre_skip
-    for i, p in enumerate(packets):
-        pending.append(p)
-        granule += opus_samples(p)
-        size += len(p)
-        reach = target is not None and granule >= target
-        last = i == len(packets) - 1
-        if reach or size > 4000 or len(pending) >= 50 or last:
-            g = target if reach else granule
-            out.append(ogg_page(serial, seq, g, pending, 0x04 if (reach or last) else 0x00))
-            written = g
-            seq += 1
-            pending, size = [], 0
-            if reach or last:
-                break
-    write_file(path, b"".join(out))
-    return written
+
+    def pages():
+        yield ogg_page(serial, 0, 0, [head], 0x02)
+        yield ogg_page(serial, 1, 0, [tags], 0x00)
+        if not packets:
+            yield ogg_page(serial, 2, pre_skip, [], 0x04)
+            return
+        seq, granule, pending, size = 2, 0, [], 0
+        for i, p in enumerate(packets):
+            pending.append(p)
+            granule += opus_samples(p)
+            size += len(p)
+            reach = target is not None and granule >= target
+            last = reach or i == len(packets) - 1
+            if size > 4000 or len(pending) >= 50 or last:
+                yield ogg_page(serial, seq, target if reach else granule, pending, 0x04 if last else 0x00)
+                if last:
+                    return
+                seq += 1
+                pending, size = [], 0
+
+    _write_file_parts(path, pages())
+    return min(total, target) if target is not None else total
 
 
 @functools.cache
@@ -157,7 +176,7 @@ def write_file(path: str, data: bytes) -> None:
     _write_file_parts(path, (data,))
 
 
-def _write_file_parts(path: str, parts: tuple[bytes | memoryview, ...]) -> None:
+def _write_file_parts(path: str, parts: Iterable[bytes | memoryview]) -> None:
     """Write under a private temporary name and rename into place: a stopped run or a full disk never leaves a
     short file under the final name, where a later run would keep it. The staging file is created in the
     destination directory (the same volume), so concurrent writers each publish a complete file (last wins)
@@ -251,7 +270,8 @@ def parse_awc(d: bytes):
     return streams, music
 
 
-def repeated_prefix_packets(packets: list[bytes], previous: list[bytes], samples: int) -> int | None:
+def repeated_prefix_packets(packets: list[bytes] | list[memoryview], previous: list[bytes] | list[memoryview],
+                            samples: int) -> int | None:
     """Count whole leading packets that repeat the previous chunk's tail, or reject a bad skip."""
     for count, packet in enumerate(packets, 1):
         duration = opus_samples(packet)
@@ -260,6 +280,36 @@ def repeated_prefix_packets(packets: list[bytes], previous: list[bytes], samples
         samples -= duration
         if samples == 0:
             return count if packets[:count] == previous[-count:] else None
+    return None
+
+
+def _trim_packets_to_budget(packets: list[bytes] | list[memoryview],
+                            target_frames: int) -> tuple[list[bytes] | list[memoryview], int]:
+    """Trim trailing subblock padding packets past a chunk's declared per-channel frame budget.
+
+    Returns (kept_packets, deficit_frames) where deficit_frames > 0 if the chunk's packets
+    stopped short of target_frames.
+    """
+    total = 0
+    for end, packet in enumerate(packets, 1):
+        total += opus_samples(packet)
+        if total >= target_frames:
+            return packets[:end], 0
+    return packets, target_frames - total
+
+
+def _drop_exact_prefix_packets(packets: list[bytes] | list[memoryview], frames: int) -> int | None:
+    """Count leading whole packets whose duration sums exactly to `frames`, or None."""
+    if frames == 0:
+        return 0
+    acc = 0
+    for count, packet in enumerate(packets, 1):
+        duration = opus_samples(packet)
+        if not 0 < duration <= frames - acc:
+            return None
+        acc += duration
+        if acc == frames:
+            return count
     return None
 
 
@@ -272,9 +322,12 @@ def music_channels(d: bytes, mus, data, collect_packets: bool = True):
 
     collect_packets=False keeps the packet lists empty for metadata-only callers (awc_manifest.py).
     The chunk size is the stride between blocks. The last block may be shorter, but each channel table and
-    subblock run must fit in its own block. A declared repeat must match whole packets from the same channel's
-    previous data. Channel rates outside 1000..192000 and non-Opus codecs are rejected as AwcRecovery.cs does.
-    Reject malformed descriptors without hiding other bank streams."""
+    subblock run must fit in its own block. Each 24-byte per-channel header carries `(subblocks, skip_samples,
+    block_samples)` at `+4..+16` where both sample counts are interleaved across packet channels: trailing
+    subblock padding packets past `block_samples` are trimmed, and `skip_samples` drops verified repeated
+    prefix packets (or applies exact-boundary deficit continuation when the previous chunk stopped short of
+    its `block_samples` budget). Channel rates outside 1000..192000 and non-Opus codecs are rejected as
+    AwcRecovery.cs does. Reject malformed descriptors without hiding other bank streams."""
     (m_at, m_size), (d_at, d_size) = mus, data
     if m_size < 12:
         return []
@@ -295,32 +348,72 @@ def music_channels(d: bytes, mus, data, collect_packets: bool = True):
         if not (1000 <= rate <= 192000) or codec != 0x0B:
             return []
         info.append([cid, samples, rate, codec, [], 0])
-    previous = [[] for _ in range(channels)]
+    block_data = [[] for _ in range(channels)]
     for b in range(blocks):
         offset = b * chunk
         at = d_at + offset
         block_size = min(chunk, d_size - offset)
         if channels * 24 > block_size:
             return []
-        recs = [struct.unpack_from("<II", d, at + 24 * c + 4) for c in range(channels)]   # (count, skip)
+        recs = [struct.unpack_from("<III", d, at + 24 * c + 4) for c in range(channels)]   # (count, skip, block_samples)
         total = sum(r[0] for r in recs)
         header = (channels * 24 + total * 4 + 2047) & ~2047
         if header + total * 2048 > block_size:
             return []
         before = 0
-        for c, (count, skip) in enumerate(recs):
+        for c, (count, skip, block_samples) in enumerate(recs):
             start = at + header + before * 2048
             before += count
-            packets = opus_packets(d, start, count * 2048)
-            repeated = repeated_prefix_packets(packets, previous[c], skip) if skip else 0
-            if repeated is None:
-                return []
-            if packets:
-                previous[c] = packets
-            if packets and info[c][5] < 2:
-                info[c][5] = 2 if any(p[0] & 0x04 for p in packets) else 1
-            if collect_packets:
-                info[c][4].extend(packets[repeated:] if repeated else packets)
+            size = count * 2048
+            if info[c][5] < 2:
+                for packet_start, _ in opus_packet_ranges(d, start, size):
+                    info[c][5] = 2 if d[packet_start] & 0x04 else 1
+                    if info[c][5] == 2:
+                        break
+            block_data[c].append((skip, block_samples, start, size))
+    packet_data = memoryview(d)
+    for c in range(channels):
+        pch = max(1, info[c][5])
+        previous = []
+        prev_deficit = 0
+        for skip, block_samples, start, size in block_data[c]:
+            packets = (opus_packets(d, start, size) if collect_packets else
+                       [packet_data[a:b] for a, b in opus_packet_ranges(d, start, size)])
+            kept = packets
+            deficit = 0
+            if block_samples > 0:
+                if block_samples % pch != 0:
+                    return []
+                kept, deficit = _trim_packets_to_budget(packets, block_samples // pch)
+            repeated = 0
+            if skip > 0:
+                if not kept:
+                    return []
+                candidates = ((skip // pch, skip) if pch > 1 and skip % pch == 0 else (skip,))
+                matched = None
+                for cand in candidates:
+                    if cand > 0:
+                        rep = repeated_prefix_packets(kept, previous, cand)
+                        if rep is not None:
+                            matched = rep
+                            break
+                if matched is not None:
+                    repeated = matched
+                elif prev_deficit > 0 and skip % pch == 0:
+                    skip_frames = skip // pch
+                    if skip_frames < prev_deficit:
+                        return []
+                    drop = _drop_exact_prefix_packets(kept, skip_frames - prev_deficit)
+                    if drop is None:
+                        return []
+                    repeated = drop
+                else:
+                    return []
+            if kept or block_samples:
+                previous = kept
+                prev_deficit = deficit
+            if collect_packets and kept:
+                info[c][4].extend(kept[repeated:] if repeated else kept)
     for x in info:
         if x[3] == 0x0B and x[5] > 1:
             x[1] //= x[5]
@@ -328,7 +421,10 @@ def music_channels(d: bytes, mus, data, collect_packets: bool = True):
 
 
 def opus_packets(d: bytes, at: int, size: int):
-    out = []
+    return [bytes(d[start:end]) for start, end in opus_packet_ranges(d, at, size)]
+
+
+def opus_packet_ranges(d: bytes, at: int, size: int):
     for b in range(at, at + size, 2048):
         p = b
         end = b + 2048
@@ -336,20 +432,21 @@ def opus_packets(d: bytes, at: int, size: int):
             n, = struct.unpack_from("<H", d, p)
             if n == 0 or p + 2 + n > end:
                 break
-            out.append(bytes(d[p + 2:p + 2 + n]))
+            yield p + 2, p + 2 + n
             p += 2 + n
-    return out
+
+
+def next_export_stem(sid, seen):
+    seen[sid] += 1
+    return f"{sid:08X}" if seen[sid] == 1 else f"{sid:08X}~{seen[sid]}"
 
 
 def export_stems(ids):
     """The file stem for each stream, in stream-table order: `<id>` (8 hex digits) for the first stream with an
     id and `<id>~2`, `<id>~3`, ... for later ones. A bank can hold two streams with the same 29-bit id; naming
     them apart keeps the second from overwriting the first. awc_manifest notes the same stems."""
-    seen, out = {}, []
-    for sid in ids:
-        seen[sid] = seen.get(sid, 0) + 1
-        out.append(f"{sid:08X}" if seen[sid] == 1 else f"{sid:08X}~{seen[sid]}")
-    return out
+    seen = Counter()
+    return [next_export_stem(sid, seen) for sid in ids]
 
 
 def bank_output_dir(path, out_dir):
@@ -388,10 +485,11 @@ def write_cue_sheet(sheet, rows):
     write_file(sheet, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
 
 
-def export_bank(path: str, out_dir: str, pre_skip: int = OPUS_PRE_SKIP, cue_sheet: bool = False):
+def export_bank(path: str, out_dir: str, pre_skip: int = OPUS_PRE_SKIP, cue_sheet: bool = False,
+                skip_existing: bool = False):
     od = bank_output_dir(path, out_dir)
-    if cue_sheet:
-        sheet = os.path.join(od, "cue_regions.json")
+    sheet = os.path.join(od, "cue_regions.json")
+    if cue_sheet and not skip_existing:
         if os.path.exists(sheet):
             # A skipped bank or interrupted channel write must not leave last run's regions current.
             write_cue_sheet(sheet, [])
@@ -401,14 +499,30 @@ def export_bank(path: str, out_dir: str, pre_skip: int = OPUS_PRE_SKIP, cue_shee
     os.makedirs(od, exist_ok=True)
     counts = {"opus": 0, "pcm": 0, "other": 0, "music": 0}
     channel_counts = Counter()
+    # Keep existing standalone stream names, even though music is written first.
+    used_stems = Counter(s["id"] for s in streams)
     frame_limits = {}
     for mus, data in music:
         for cid, samples, rate, codec, pk, packet_channels in music_channels(d, mus, data):
+            stem = next_export_stem(cid, used_stems)
             if cue_sheet:
                 channel_counts[cid] += 1
             if pk:
+                # The write below uses the de-duplicated stem, so the skip has to look at the same name: a bank
+                # whose streams share an id exports XXXXXXXX.ogg and XXXXXXXX~2.ogg, and only the first would have
+                # been seen under the raw id.
+                target = os.path.join(od, stem + ".ogg")
+                # Kept from an earlier run: its own EOS granule is the only authority for the cue-sheet
+                # limit. Recomputing it from this run's packets would describe a file that was not written.
+                if skip_existing and os.path.exists(target):
+                    counts["music"] += 1
+                    if cue_sheet and rate == 48000 and samples > 0:
+                        kept = ogg_last_granule(target)
+                        if kept is not None:
+                            frame_limits[cid] = min(samples, max(0, kept - pre_skip))
+                    continue
                 n48 = samples * 48000 // rate if rate else 0
-                granule = write_ogg_opus(os.path.join(od, f"{cid:08X}.ogg"), pk, packet_channels, cid, n48,
+                granule = write_ogg_opus(target, pk, packet_channels, cid, n48,
                                          pre_skip=pre_skip)
                 if cue_sheet and rate == 48000 and samples > 0:
                     frame_limits[cid] = min(samples, max(0, granule - pre_skip))
@@ -416,6 +530,10 @@ def export_bank(path: str, out_dir: str, pre_skip: int = OPUS_PRE_SKIP, cue_shee
     for s, stem in zip(streams, export_stems([s["id"] for s in streams])):
         at, size = s["data"]
         if s["codec"] == 0x0B and size % 2048 == 0 and s["channels"] in (1, 2):
+            ogg = os.path.join(od, stem + ".ogg")
+            if skip_existing and os.path.exists(ogg):
+                counts["opus"] += 1
+                continue
             pk = opus_packets(d, at, size)
             if pk:
                 # +0x0C is the per-channel Opus frame count: equal to the +0 count for mono and
@@ -425,17 +543,25 @@ def export_bank(path: str, out_dir: str, pre_skip: int = OPUS_PRE_SKIP, cue_shee
                 frames = s["frames"]
                 if not frames or frames * s["channels"] != s["samples"]:
                     frames = s["samples"] // max(1, s["channels"])
-                write_ogg_opus(os.path.join(od, stem + ".ogg"), pk, s["channels"], s["id"], frames,
+                write_ogg_opus(ogg, pk, s["channels"], s["id"], frames,
                                pre_skip=pre_skip)
                 counts["opus"] += 1
                 continue
         if s["codec"] == 2 and s["channels"] in (1, 2) and size == s["samples"] * s["channels"] * 4:
             # codec 2: 32-bit float PCM (4 bytes per sample; values can exceed +-1, e.g. impulse responses)
-            write_wav(os.path.join(od, stem + ".wav"), memoryview(d)[at:at + size], s["rate"], s["channels"], True)
+            wav = os.path.join(od, stem + ".wav")
+            if skip_existing and os.path.exists(wav):
+                counts["pcm"] += 1
+                continue
+            write_wav(wav, memoryview(d)[at:at + size], s["rate"], s["channels"], True)
             counts["pcm"] += 1
             continue
         if s["codec"] == 0 and s["channels"] in (1, 2) and size == s["samples"] * s["channels"] * 2:
-            write_wav(os.path.join(od, stem + ".wav"), memoryview(d)[at:at + size], s["rate"], s["channels"])
+            wav = os.path.join(od, stem + ".wav")
+            if skip_existing and os.path.exists(wav):
+                counts["pcm"] += 1
+                continue
+            write_wav(wav, memoryview(d)[at:at + size], s["rate"], s["channels"])
             counts["pcm"] += 1
             continue
         counts["other"] += 1
@@ -454,6 +580,9 @@ def main(argv=None) -> int:
     ap.add_argument("src")
     ap.add_argument("out")
     ap.add_argument("--cue-sheet", action="store_true", help="write paired music cues beside their Ogg files")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="leave outputs that already exist alone, so a stopped export resumes instead of "
+                         "rewriting every file")
     ap.add_argument("--limit", type=int, help="maximum number of banks to export (default: all)")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                     help="banks to export at once (default: half the CPU count)")
@@ -517,7 +646,7 @@ def main(argv=None) -> int:
     if jobs == 1:
         for i, (b, output_parent) in enumerate(banks):
             try:
-                add(export_bank(b, output_parent, a.pre_skip, a.cue_sheet))
+                add(export_bank(b, output_parent, a.pre_skip, a.cue_sheet, a.skip_existing))
             except (ValueError, struct.error, IndexError, OSError) as e:
                 skipped(b, e)
                 continue
@@ -525,7 +654,7 @@ def main(argv=None) -> int:
                 print(f"  {i + 1}/{len(banks)} banks: {tot}", flush=True)
     else:
         with ProcessPoolExecutor(max_workers=process_workers(jobs)) as ex:
-            futures = {ex.submit(export_bank, b, output_parent, a.pre_skip, a.cue_sheet): b for b, output_parent in banks}
+            futures = {ex.submit(export_bank, b, output_parent, a.pre_skip, a.cue_sheet, a.skip_existing): b for b, output_parent in banks}
             for i, fut in enumerate(as_completed(futures), 1):
                 b = futures[fut]
                 try:

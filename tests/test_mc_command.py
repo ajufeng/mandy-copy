@@ -2,7 +2,7 @@
 
 Windows runs llvm-mc through WSL (the official Windows LLVM build has no AMDGPU target):
 
-    set LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc
+    set LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-23/bin/llvm-mc
 
     python -I tests/test_mc_command.py
 """
@@ -83,6 +83,16 @@ class SplitCommandTest(unittest.TestCase):
         raw = "C:\\Program Files\\LLVM\\bin\\llvm-mc"
         with mock.patch.object(mc_command.os, "name", "nt"), \
                 mock.patch.object(mc_command.shutil, "which", return_value=raw + ".EXE") as which:
+            self.assertEqual(mc_command.split_command(raw), [raw])
+            which.assert_called_once_with(raw)
+
+    def test_pathext_fallback_when_which_misses(self):
+        raw = "C:\\Program Files\\LLVM\\bin\\llvm-mc"
+        with mock.patch.object(mc_command.os, "name", "nt"), \
+                mock.patch.object(mc_command.os, "pathsep", ";"), \
+                mock.patch.dict(mc_command.os.environ, {"PATHEXT": ".COM;.EXE"}, clear=False), \
+                mock.patch.object(mc_command.shutil, "which", return_value=None) as which, \
+                mock.patch.object(mc_command.os.path, "isfile", side_effect=lambda p: p == raw + ".EXE"):
             self.assertEqual(mc_command.split_command(raw), [raw])
             which.assert_called_once_with(raw)
 
@@ -198,9 +208,24 @@ class VersionedLlvmMcTest(unittest.TestCase):
     def test_the_message_names_the_distribution_package_off_windows(self):
         with mock.patch.object(mc_command.sys, "platform", "linux"):
             message = mc_command.not_found("llvm-mc", FileNotFoundError(2, "No such file"))
-        self.assertIn("apt install llvm-21", message)
+        self.assertIn("apt install llvm-23", message)
         self.assertNotIn("build_llvm_mc.ps1", message)
 
+
+    def test_no_tool_pins_the_plain_name_as_its_default(self):
+        # run_gpu_tests.py once defaulted --llvm-mc to os.environ.get("LLVM_MC", "llvm-mc"), so with only
+        # Ubuntu's llvm-21 installed it never reached versioned_llvm_mc() and failed with the very message that
+        # says /usr/lib/llvm-21/bin/llvm-mc is found without further setup.
+        import re
+        pinned = re.compile(r"""get\(\s*["']LLVM_MC["']\s*,\s*["']llvm-mc["']\s*\)""")
+        found = []
+        for folder in ("scripts", "tools", os.path.join("runtime", "test", "shaders")):
+            for name in sorted(os.listdir(os.path.join(ROOT, folder))):
+                if name.endswith(".py"):
+                    with open(os.path.join(ROOT, folder, name), encoding="utf-8") as f:
+                        if pinned.search(f.read()):
+                            found.append(f"{folder}/{name}")
+        self.assertEqual(found, [], "use mc_command.mc_command() (or an empty LLVM_MC) instead of a literal llvm-mc")
 
 class MissingLlvmMcTest(unittest.TestCase):
     """An llvm-mc that can't be started ends each tool with one line, not a FileNotFoundError traceback."""
@@ -230,7 +255,7 @@ class MissingLlvmMcTest(unittest.TestCase):
         with mock.patch.object(mc_command.os, "name", "nt"):
             hint = mc_command.install_hint()
         self.assertIn("build_llvm_mc.ps1", hint)
-        self.assertIn("LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc", hint)
+        self.assertIn("LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-23/bin/llvm-mc", hint)
 
     def test_run_names_the_tools_own_option(self):
         with self.assertRaises(SystemExit) as cm:

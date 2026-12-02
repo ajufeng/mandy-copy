@@ -17,7 +17,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_mode import published_mode  # noqa: E402
 from report_paths import same_report_path  # noqa: E402
-from spirv_interface import (Address, Declaration, InterfaceError, NumericType,  # noqa: E402
+from spirv_interface import (Address, InterfaceError, NumericType,  # noqa: E402
                              StageInterface, reflect_module)
 
 
@@ -227,9 +227,17 @@ def write_report(path: Path, doc):
             target.write("\n")
         os.chmod(temporary, published_mode(path))
         os.replace(temporary, path)
+        temporary = None
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError:
+                pass
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def ensure_report_is_separate(output, inputs):

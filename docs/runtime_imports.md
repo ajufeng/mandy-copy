@@ -569,7 +569,16 @@ trio (23-25). What the slots must answer is still **not measured**; that is the 
   and `XGameSaveGetContainerInfo` of a missing container returns `S_OK` without a callback. `syncOnDemand` is
   ignored: nothing syncs offline.
 
-`xgameruntime_gamesave_test` drives every slot against a temporary `LEONIDA_SAVE_DIR`.
+`LEONIDA_TRACE_XGAMESAVE=1` logs every call of these slots as one `[rt] xgamesave:` line on stderr, with the
+milliseconds since the process started and the thread: the handles, container and blob names, sizes and
+HRESULT, never the blob contents. An async call (`InitializeProvider`, `GetRemainingQuota`, `DeleteContainer`,
+`ReadBlobData`, `SubmitUpdate`, `FilesGetFolderWithUi`) logs four more lines: `schedule` when `XAsyncSchedule` is
+called, `run` when the work starts on the title's queue (`waited=` is the gap), `complete` with its HRESULT and
+the `...Result` call that collects it. A job that waits behind a stalled queue, or a result the title never
+collects, then shows in a run's log. Unset, nothing is logged beyond the one line when the provider opens.
+
+`xgameruntime_gamesave_test` drives every slot against a temporary `LEONIDA_SAVE_DIR`. With the trace on, it
+checks the lines of a write and a read.
 
 `XStoreImpl` (`runtime/shims/xgameruntime_store.cpp`), from the same layout; the game-license struct is measured
 on the executable, the rest is not:
@@ -831,6 +840,14 @@ works for loopback traffic:
   `MCAST_JOIN_GROUP`, `MCAST_JOIN_SOURCE_GROUP`, and `wsock32.dll`'s Winsock 1.1 `IP_ADD_MEMBERSHIP` = 5) fail with
   `WSAEADDRNOTAVAIL`; other options pass through. `WSAJoinLeaf` gets the same loopback check as `connect`, so a group
   address is refused with `WSAENETUNREACH`.
+- An empty name (`""`), and a null one for `gethostbyname` and `WSAAsyncGetHostByName`, names the local computer,
+  whose answer is every address it has (its LAN and external adapters): it is refused with `WSAHOST_NOT_FOUND`. A
+  null `getaddrinfo` node (a service-only lookup) is still answered. Forward lookups of `localhost` hand the host a
+  loopback literal (`::1` for an `AF_INET6` lookup, else `127.0.0.1`; not under `AI_NUMERICHOST`, which refuses the
+  name), so its hosts file cannot map the name off loopback. `WSAIoctl`'s extension-pointer lookup for `ConnectEx` and
+  `WSASendMsg` is answered by the host with the caller's overlapped and completion routine (so a completion port,
+  event or routine is told as Winsock tells it, and a socket without `WSA_FLAG_OVERLAPPED` ignores them), but the host
+  writes its own pointer into the shim's storage; the caller's buffer holds the wrapper before the call.
 - Forward lookups refuse external names with `WSAHOST_NOT_FOUND` without sending DNS traffic. A dotted octet with a
   leading zero (`0127.0.0.1`) is refused too: Windows reads it as octal, so it is not the loopback address it looks
   like. `getnameinfo` / `GetNameInfoW` force `NI_NUMERICHOST` (or return `WSAHOST_NOT_FOUND` under `NI_NAMEREQD`) for

@@ -23,8 +23,13 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 import zlib
 from dataclasses import dataclass
+
+# Isolated mode leaves the shared tools directory off sys.path.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from report_paths import find_report_path_collision  # noqa: E402
 
 EXIT_PASSED = 0
 EXIT_FAILED = 1
@@ -60,6 +65,11 @@ MAX_SANE_COORDINATE = 1_000_000
 # Heatmaps are written as "<scene>.diff.png", so a scene name must be usable as
 # a file name. These are Windows' forbidden characters; the tool runs on Windows.
 UNSAFE_FILE_NAME_CHARACTERS = '<>:"/\\|?*'
+
+
+def escaped_path(path):
+    """A path printable even when it contains a lone surrogate or non-ASCII text."""
+    return ascii(str(path))[1:-1]
 
 
 class ToolError(Exception):
@@ -129,6 +139,11 @@ def read_file_bytes(path, description):
     try:
         with open(path, "rb") as file_handle:
             return file_handle.read()
+    except UnicodeEncodeError as error:
+        raise ToolError(
+            f"cannot read {description} '{escaped_path(path)}': the filesystem encoding cannot represent "
+            f"the path ({error}). Check the file name"
+        )
     except OSError as error:
         raise ToolError(
             f"cannot read {description} '{path}': {error.strerror or error}. "
@@ -279,6 +294,26 @@ def read_png(path):
     file_bytes = read_file_bytes(path, "PNG image")
     chunks = split_png_chunks(file_bytes, path)
     width, height, colour_type = parse_image_header(chunks, path)
+    # PNG sections 5.6 and 11.2 define the critical chunk ordering and lengths.
+    seen = set()
+    idat_finished = False
+    for kind, data in chunks:
+        if not kind.isalpha():
+            raise ToolError(f"'{path}': invalid PNG chunk type {kind!r}; expected four ASCII letters")
+        if not (kind[0] & 32) and kind not in (b"IHDR", b"PLTE", b"IDAT", b"IEND"):
+            raise ToolError(f"'{path}': unknown critical chunk {kind!r}")
+        if kind in (b"IHDR", b"PLTE") and kind in seen:
+            raise ToolError(f"'{path}': duplicate {kind.decode('ascii')} chunk")
+        if kind == b"PLTE" and (b"IDAT" in seen or not 0 < len(data) <= 768 or len(data) % 3):
+            raise ToolError(f"'{path}': invalid PLTE length or position")
+        if kind == b"IDAT":
+            if idat_finished:
+                raise ToolError(f"'{path}': IDAT chunks must be consecutive")
+        elif b"IDAT" in seen:
+            idat_finished = True
+        if kind == b"IEND" and data:
+            raise ToolError(f"'{path}': IEND must be empty")
+        seen.add(kind)
     if any(chunk_type == b"tRNS" for chunk_type, _ in chunks):
         if colour_type == PNG_COLOUR_TYPE_RGBA:
             raise ToolError(f"'{path}': tRNS is forbidden in an RGBA PNG; re-export a valid RGBA image")
@@ -819,7 +854,10 @@ def command_expect(arguments):
     scene_outcomes = [
         verify_scene(scene, image_directory) for scene in manifest.scenes
     ]
-    return EXIT_PASSED if print_expect_report(scene_outcomes) else EXIT_FAILED
+    passed = print_expect_report(scene_outcomes)
+    if any(outcome.image_problem for outcome in scene_outcomes):
+        return EXIT_ERROR
+    return EXIT_PASSED if passed else EXIT_FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -1009,6 +1047,17 @@ def match_manifest_scenes(reference, candidate):
         )
 
 
+def check_heatmap_paths(input_paths, heatmap_paths):
+    """Reject collisions before writing any of the heatmaps."""
+    collision = find_report_path_collision(input_paths, heatmap_paths)
+    if collision is None:
+        return
+    output, other, is_input = collision
+    if is_input:
+        raise ToolError(f"heatmap '{output}' would overwrite comparison input '{other}'")
+    raise ToolError(f"heatmap '{output}' shares its destination with heatmap '{other}'")
+
+
 def command_diff(arguments):
     """Run the diff mode: metrics, heatmaps, thresholds and exit code."""
     reference = load_manifest(arguments.reference)
@@ -1016,6 +1065,18 @@ def command_diff(arguments):
     reference_directory = resolve_image_directory(reference, arguments.reference_dir)
     candidate_directory = resolve_image_directory(candidate, arguments.candidate_dir)
     match_manifest_scenes(reference, candidate)
+
+    # Each manifest names its own files. Plan every scene's paths before opening any output.
+    candidate_scenes_by_name = {scene.name: scene for scene in candidate.scenes}
+    input_paths = [reference.manifest_path, candidate.manifest_path]
+    scene_paths = []
+    for scene in reference.scenes:
+        reference_path = scene_image_path(reference_directory, scene.png_name)
+        candidate_path = scene_image_path(candidate_directory, candidate_scenes_by_name[scene.name].png_name)
+        heatmap_path = os.path.join(candidate_directory, f"{scene.name}.diff.png")
+        input_paths.extend((reference_path, candidate_path))
+        scene_paths.append((scene.name, reference_path, candidate_path, heatmap_path))
+    check_heatmap_paths(input_paths, [output for _, _, _, output in scene_paths])
 
     print(f"reference: {reference.manifest_path}")
     print(f"  renderer '{reference.renderer}', adapter '{reference.adapter}'")
@@ -1026,31 +1087,24 @@ def command_diff(arguments):
     # printed above the header it belongs to when output is redirected.
     sys.stdout.flush()
 
-    # Each manifest names its own files, so look up the candidate scene itself
-    # rather than assuming both renderers wrote the same PNG file name.
-    candidate_scenes_by_name = {scene.name: scene for scene in candidate.scenes}
     scene_column_width = max(len(scene.name) for scene in reference.scenes)
     failing_scenes = []
-    for scene in reference.scenes:
-        candidate_scene = candidate_scenes_by_name[scene.name]
-        reference_image = read_png(scene_image_path(reference_directory, scene.png_name))
-        candidate_image = read_png(
-            scene_image_path(candidate_directory, candidate_scene.png_name)
-        )
+    for name, reference_path, candidate_path, heatmap_path in scene_paths:
+        reference_image = read_png(reference_path)
+        candidate_image = read_png(candidate_path)
         stats = compare_rasters(reference_image, candidate_image)
         heatmap = build_heatmap(reference_image, candidate_image)
-        heatmap_path = os.path.join(candidate_directory, f"{scene.name}.diff.png")
         write_png(heatmap_path, heatmap)
 
         violation = threshold_violation(
             stats, arguments.max_differing_percent, arguments.max_mean_delta
         )
-        print(format_diff_line(scene.name, stats, scene_column_width, violation))
-        whole_frame_note = whole_frame_difference_note(scene.name, stats)
+        print(format_diff_line(name, stats, scene_column_width, violation))
+        whole_frame_note = whole_frame_difference_note(name, stats)
         if whole_frame_note:
             print(f"      {whole_frame_note}")
         if violation:
-            failing_scenes.append(scene.name)
+            failing_scenes.append(name)
 
     print()
     scene_count = len(reference.scenes)
@@ -1480,7 +1534,7 @@ def step_expect_missing_and_invalid(directory):
     exit_code, output = run_and_capture(
         command_expect, argparse.Namespace(manifest=missing_manifest_path, dir=None)
     )
-    require_equal("expect exit code for a missing image", exit_code, EXIT_FAILED)
+    require_equal("expect exit code for a missing image", exit_code, EXIT_ERROR)
     require_true("missing image message names the file", "absent.png" in output)
     require_true(
         "missing image message says what to check",
@@ -1695,21 +1749,27 @@ def command_selftest(arguments):
             f"selftest cannot create a temporary directory: {error}. "
             f"Check that %TEMP% is writable"
         )
-    print(f"selftest: fixtures in {working_directory}")
+    keep_fixtures = False
     try:
-        run_selftest_steps(working_directory)
-    except SelftestMismatch as mismatch:
-        print(f"FAIL  {mismatch}")
-        print(f"fixtures kept for inspection: {working_directory}")
-        return EXIT_FAILED
-    except ToolError as error:
-        # A broken fixture is a failed selftest, not a usage error: the tool ran.
-        print(f"FAIL  selftest could not complete: {error}")
-        print(f"fixtures kept for inspection: {working_directory}")
-        return EXIT_FAILED
-    shutil.rmtree(working_directory, ignore_errors=True)
-    print("selftest passed")
-    return EXIT_PASSED
+        print(f"selftest: fixtures in {working_directory}")
+        try:
+            run_selftest_steps(working_directory)
+        except SelftestMismatch as mismatch:
+            keep_fixtures = True
+            print(f"FAIL  {mismatch}")
+            print(f"fixtures kept for inspection: {working_directory}")
+            return EXIT_FAILED
+        except ToolError as error:
+            # A broken fixture is a failed selftest, not a usage error: the tool ran.
+            keep_fixtures = True
+            print(f"FAIL  selftest could not complete: {error}")
+            print(f"fixtures kept for inspection: {working_directory}")
+            return EXIT_FAILED
+        print("selftest passed")
+        return EXIT_PASSED
+    finally:
+        if not keep_fixtures:
+            shutil.rmtree(working_directory, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1850,6 +1910,29 @@ def build_argument_parser():
     return parser
 
 
+def sanitized_traceback_text():
+    """Format the active traceback with checkout paths shortened and its summary on one line."""
+    text = traceback.format_exc()
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    roots = {root, root.replace(os.sep, "/"), root.replace(os.sep, "\\")}
+    for prefix in roots:
+        text = text.replace(prefix + os.sep, "<repo>" + os.sep)
+        text = text.replace(prefix + "/", "<repo>/")
+        text = text.replace(prefix + "\\", "<repo>\\")
+    lines = text.rstrip().splitlines()
+    if lines:
+        lines[-1] = " ".join(lines[-1].split())
+    return "\n".join(lines) + "\n"
+
+
+def print_unexpected_traceback():
+    """Print a traceback, sanitized by default and raw when explicitly requested."""
+    if os.environ.get("LEONIDA_COMPARE_RAW_TRACEBACK"):
+        traceback.print_exc()
+    else:
+        print(sanitized_traceback_text(), end="", file=sys.stderr)
+
+
 def main(argv=None):
     """Parse arguments, run one mode and translate failures into exit codes.
 
@@ -1864,7 +1947,7 @@ def main(argv=None):
         print(f"error: {error}", file=sys.stderr)
         return EXIT_ERROR
     except Exception:  # noqa: BLE001 - deliberate: report and exit 2, never mask as a mismatch
-        traceback.print_exc()
+        print_unexpected_traceback()
         print("error: unexpected failure; this is a bug in compare.py, not a pixel mismatch",
               file=sys.stderr)
         return EXIT_ERROR

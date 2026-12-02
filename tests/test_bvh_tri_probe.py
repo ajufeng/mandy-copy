@@ -5,6 +5,7 @@ stand-in oracle. No GPU, no assembler.
 """
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -161,6 +162,24 @@ class KernelText(unittest.TestCase):
         with unittest.mock.patch.object(k, "lines", return_value=lines), self.assertRaises(ValueError):
             probe.check_kernel(k)
 
+    def test_check_kernel_rejects_empty_cases_and_bad_stores(self):
+        empty = probe.Kernel("empty")
+        empty.add_node(probe.leaf())
+        with self.assertRaises(ValueError):
+            probe.check_kernel(empty)
+
+        base = kernels()["tri_g1a"]
+        good_lines = base.lines()
+        for label, bad_line in (
+            ("negative offset", "global_store_dwordx4 v13, v[16:19], s[20:21] offset:-16"),
+            ("ctl dwordx4 overflow", "global_store_dwordx4 v13, v[16:19], s[24:25] offset:4"),
+            ("no-offset unknown base", "global_store_dwordx4 v13, v[16:19], s[0:1]"),
+        ):
+            with self.subTest(case=label):
+                patched = good_lines[:-1] + [bad_line, good_lines[-1]]
+                with unittest.mock.patch.object(base, "lines", return_value=patched), self.assertRaises(ValueError):
+                    probe.check_kernel(base)
+
 
 class HardwarePath(unittest.TestCase):
     def test_measured_outputs_match(self):
@@ -192,12 +211,137 @@ class HardwarePath(unittest.TestCase):
         self.assertIn("skipped", hw["tri_lanes_w32"])
         self.assertEqual(o.calls, [1])
 
+    def test_skipped_hw_kernel_is_not_reported_ok_and_all_skipped_exits_77(self):
+        ks = kernels()
+        lane_k = ks["tri_lanes_w32"]
+        with redirect_stdout(io.StringIO()):
+            rows, bad = probe.compare([lane_k], None, {lane_k.label: "skipped: too big"})
+        self.assertEqual(bad, 0)
+        self.assertEqual(len(rows), 7 * 64)
+        self.assertTrue(all(r["status"] == "SKIP" for r in rows))
+
+        class CloseableOracle(FakeOracle):
+            max_words = 4096
+
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = os.path.join(tmp, "skipped.json")
+            o1 = CloseableOracle(ks)
+            buf = io.StringIO()
+            with unittest.mock.patch.object(hw_runner, "open_oracle", return_value=o1), redirect_stdout(buf):
+                rc = probe.main(["--oracle", "hw", "--kernel", "tri_lanes_w32", "--json", out_json])
+            self.assertEqual(rc, 77)
+            self.assertTrue(o1.closed)
+            self.assertIn("0 match, 0 mismatch, 448 skipped", buf.getvalue())
+            with open(out_json, "rb") as f:
+                raw = f.read()
+            self.assertTrue(raw.endswith(b"\n"))
+            self.assertNotIn(b"\r\n", raw)
+            doc = json.loads(raw.decode("utf-8"))
+            self.assertTrue(all(r["status"] == "SKIP" for r in doc["rows"]))
+
+            o2 = CloseableOracle(ks)
+            buf2 = io.StringIO()
+            with unittest.mock.patch.object(hw_runner, "open_oracle", return_value=o2), redirect_stdout(buf2):
+                rc2 = probe.main(["--oracle", "hw", "--kernel", "tri_g1a", "--kernel", "tri_lanes_w32"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(o2.closed)
+            self.assertIn(f"{len(ks['tri_g1a'].cases)} match, 0 mismatch, 448 skipped", buf2.getvalue())
+
+    def test_unsupported_arch_exits_77_cleanly(self):
+        class OldArchOracle:
+            arch = "gfx900"
+
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        o = OldArchOracle()
+        err = io.StringIO()
+        with unittest.mock.patch.object(hw_runner, "open_oracle", return_value=o), redirect_stderr(err):
+            rc = probe.main(["--oracle", "hw", "--kernel", "tri_g1a"])
+        self.assertEqual(rc, 77)
+        self.assertTrue(o.closed)
+        self.assertIn("SKIP: gfx900 is not GFX10", err.getvalue())
+
     def test_missing_oracle_exits_77(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_HW_") and k != "LEONIDA_AMD_CLANG"}
         env["LEONIDA_AMD_CLANG"] = os.path.join(REPO, "does_not_exist_clang")
         proc = subprocess.run([sys.executable, "-I", PROBE, "--oracle", "hw", "--kernel", "tri_g1a"], env=env,
                               capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 77, proc.stderr or proc.stdout)
+
+    def test_empty_oracle_output_raises_runtime_error(self):
+        class EmptyOracle:
+            arch = "gfx1030"
+
+            def run(self, programs, words):
+                return []
+
+        ks = kernels()
+        with self.assertRaises(RuntimeError) as cm:
+            probe.run_hw([ks["tri_g1a"]], EmptyOracle(), hw_asm)
+        self.assertIn("empty or missing oracle output", str(cm.exception))
+
+    def test_non_gfx10_oracle_skips(self):
+        class Gfx11Oracle:
+            arch = "gfx1100"
+            device = "Radeon RX 7900"
+
+            def close(self):
+                pass
+
+        with unittest.mock.patch.object(hw_runner, "open_oracle", return_value=Gfx11Oracle()):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                ret = probe.main(["--oracle", "hw", "--kernel", "tri_g1a"])
+            self.assertEqual(ret, 77)
+            self.assertIn("SKIP: gfx1100 is not GFX10", err.getvalue())
+
+    def test_unknown_arch_oracle_skips(self):
+        class UnknownArchOracle:
+            arch = "mystery_gpu"
+            device = "Mystery GPU"
+
+            def close(self):
+                pass
+
+        with unittest.mock.patch.object(hw_runner, "open_oracle", return_value=UnknownArchOracle()), \
+                unittest.mock.patch.object(hw_asm, "family", side_effect=ValueError("unknown arch")):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                ret = probe.main(["--oracle", "hw", "--kernel", "tri_g1a"])
+            self.assertEqual(ret, 77)
+            self.assertIn("SKIP: mystery_gpu is not GFX10", err.getvalue())
+
+    def test_hw_arch_plumbed_to_open_oracle(self):
+        calls = []
+
+        class DummyOracle:
+            arch = "gfx1030"
+            device = "RX 6800"
+
+            def close(self):
+                pass
+
+        def fake_open(arch=None):
+            calls.append(arch)
+            return DummyOracle()
+
+        with unittest.mock.patch.object(hw_runner, "open_oracle", side_effect=fake_open), \
+                unittest.mock.patch.object(probe, "run_hw", return_value={}):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                probe.main(["--oracle", "hw", "--hw-arch", "gfx1036", "--kernel", "tri_g1a"])
+        self.assertEqual(calls, ["gfx1036"])
 
 
 class CommandLine(unittest.TestCase):
@@ -210,6 +354,40 @@ class CommandLine(unittest.TestCase):
                         redirect_stderr(err):
                     self.assertEqual(probe.main(argv), 2)
                 self.assertIn("error:", err.getvalue())
+
+    def test_oracle_cli_validation(self):
+        for bad in ("", "   ", "translator,", ",hw", "translator,,hw", "vulkan", "hw,invalid"):
+            with self.subTest(bad=bad):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(probe.main(["--oracle", bad]), 2)
+                self.assertIn("error: --oracle takes translator, hw or translator,hw", err.getvalue())
+
+    def test_hw_arch_cli_validation(self):
+        for bad in ("", "   "):
+            with self.subTest(bad=bad):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(probe.main(["--hw-arch", bad]), 2)
+                self.assertIn("error: --hw-arch cannot be empty or whitespace", err.getvalue())
+
+    def test_kernel_cli_validation(self):
+        for argv in (["--kernel", ""], ["--kernel", "  "], ["--kernel", "tri_g1a,"],
+                     ["--kernel", ",tri_g1a"], ["--kernel", "tri_g1a,,tri_g1b"],
+                     ["--kernel", "tri_g1a,unknown_kernel"]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(probe.main(argv), 2)
+                self.assertIn("error:", err.getvalue())
+
+    def test_kernel_comma_separated_and_repeated(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ret = probe.main(["--list", "--kernel", "tri_g1a,tri_g1b", "--kernel", "tri_g2a"])
+        self.assertEqual(ret, 0)
+        lines = [line.split()[0] for line in out.getvalue().strip().splitlines() if not line.startswith(" ")]
+        self.assertEqual(lines, ["tri_g1a", "tri_g1b", "tri_g2a"])
 
     def test_json_directory_is_named_as_typed(self):
         # every other diagnostic in this tool prints the path the user typed; repr() doubled each backslash
@@ -226,6 +404,49 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(probe.main(["--json", "  "]), 2)
         self.assertEqual(err.getvalue(), "error: --json (empty) is not a file path\n")
 
+    def test_json_path_validation(self):
+        self.assertIn("(empty)", probe.validate_json_path("") or "")
+        self.assertIn("(empty)", probe.validate_json_path("   ") or "")
+        self.assertIn("directory separator", probe.validate_json_path("report.json/") or "")
+        self.assertIn("directory separator", probe.validate_json_path("report.json\\") or "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("is not a file path", probe.validate_json_path(tmp) or "")
+            file_as_parent = os.path.join(tmp, "file.txt")
+            with open(file_as_parent, "w", encoding="utf-8") as f:
+                f.write("text")
+            bad_child = os.path.join(file_as_parent, "report.json")
+            self.assertIn("is not a directory", probe.validate_json_path(bad_child) or "")
+            self.assertIsNone(probe.validate_json_path(os.path.join(tmp, "out.json")))
+
+    def test_write_report_and_json_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_dest = os.path.join(tmp, "nested", "dir", "report.json")
+            err = probe.write_report(valid_dest, {"device": "test", "rows": [1, 2, 3]})
+            self.assertIsNone(err)
+            self.assertTrue(os.path.isfile(valid_dest))
+            with open(valid_dest, "rb") as f:
+                raw_bytes = f.read()
+            self.assertNotIn(b"\r\n", raw_bytes)
+            with open(valid_dest, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data, {"device": "test", "rows": [1, 2, 3]})
+
+            # Test JSON write via CLI with mocked run_translator and compare
+            cli_dest = os.path.join(tmp, "cli_report.json")
+            with unittest.mock.patch.object(probe, "run_translator", return_value={}), \
+                    unittest.mock.patch.object(probe, "compare", return_value=([{"case": "test", "lane": None}], 0)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    ret = probe.main(["--kernel", "tri_g1a", "--json", cli_dest])
+                self.assertEqual(ret, 0)
+                self.assertTrue(os.path.isfile(cli_dest))
+                with open(cli_dest, "rb") as f:
+                    cli_bytes = f.read()
+                self.assertNotIn(b"\r\n", cli_bytes)
+                with open(cli_dest, "r", encoding="utf-8") as f:
+                    cli_data = json.load(f)
+                self.assertEqual(cli_data["rows"], [{"case": "test", "lane": None}])
+
     def test_write_kernels(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             self.assertEqual(probe.main(["--write-kernels", tmp, "--kernel", "tri_g4b"]), 0)
@@ -233,7 +454,41 @@ class CommandLine(unittest.TestCase):
                 data = f.read()
             self.assertNotIn(b"\r\n", data)
             self.assertEqual(data.decode("utf-8"), "\n".join(kernels()["tri_g4b"].lines()) + "\n")
-            self.assertTrue(os.path.isfile(os.path.join(tmp, "tri_g4b.json")))
+            with open(os.path.join(tmp, "tri_g4b.json"), "rb") as f:
+                jdata = f.read()
+            self.assertTrue(jdata.endswith(b"\n"))
+            self.assertNotIn(b"\r\n", jdata)
+            self.assertEqual(json.loads(jdata.decode("utf-8"))["label"], "tri_g4b")
+
+    def test_write_kernels_rejects_empty_and_existing_file(self):
+        for bad in ("", "  "):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(probe.main(["--write-kernels", bad]), 2)
+            self.assertEqual(err.getvalue(), "error: --write-kernels (empty) is not a directory path\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = os.path.join(tmp, "not_a_dir")
+            with open(fp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("x\n")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(probe.main(["--write-kernels", fp]), 2)
+            self.assertEqual(err.getvalue(), f"error: --write-kernels {fp} is not a directory path\n")
+
+    def test_json_atomic_write_preserves_existing_file_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = os.path.join(tmp, "report.json")
+            with open(out_json, "w", encoding="utf-8", newline="\n") as f:
+                f.write("keep-me\n")
+            err = io.StringIO()
+            with unittest.mock.patch.object(probe.replace_retry, "replace", side_effect=OSError("disk full")), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(err):
+                rc = probe.main(["--kernel", "tri_g4a", "--json", out_json])
+            self.assertEqual(rc, 2)
+            self.assertIn("cannot write --json", err.getvalue())
+            with open(out_json, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep-me\n")
+            self.assertEqual(os.listdir(tmp), ["report.json"])
 
 
 if __name__ == "__main__":

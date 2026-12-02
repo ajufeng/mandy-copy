@@ -5,6 +5,7 @@
 // work runs on the thread pool and whose completions the game loop dispatches by hand, run async work on it and on
 // the process queue, drive a custom XAsyncBegin provider to a result, then uninitialize. No game data; nothing
 // online.
+#include "test_temp_dir.h"
 #include <windows.h>
 
 #include <atomic>
@@ -539,7 +540,29 @@ void check_run_time_load() {
                                   unregister_hint(n, late_hint, false) && unregister_port(n, late_port, false);
         while (XTaskQueueDispatch(manual, XTaskQueuePort::Completion, 0)) {}
         check(unregistered && late.calls == 0, "a registration ended before its queue is dispatched sends nothing");
-        XTaskQueueCloseHandle(manual);
+        // An initial notification whose callback unregisters itself, waiting, on the callback's own thread (kevincommits'
+        // Finding 19 in #1608, item 5): the wait was for its own return, so it never ended. Dispatched on a thread of
+        // its own so a hang is a failed check, not a stuck test.
+        static void* s_net = nullptr;
+        static Unregister s_unregister = nullptr;
+        static XTaskQueueRegistrationToken s_self{};
+        static bool s_self_result = false;
+        s_net = n;
+        s_unregister = unregister_port;
+        const PortCallback on_port_self = [](void*, uint16_t) { s_self_result = s_unregister(s_net, s_self, true); };
+        const bool self_registered = register_port(n, manual, nullptr, on_port_self, &s_self) == S_OK;
+        HANDLE dispatcher = CreateThread(
+            nullptr, 0,
+            [](void* q) -> DWORD {
+                while (XTaskQueueDispatch(static_cast<XTaskQueueHandle>(q), XTaskQueuePort::Completion, 0)) {}
+                return 0;
+            },
+            manual, 0, nullptr);
+        const bool returned = dispatcher && WaitForSingleObject(dispatcher, 3000) == WAIT_OBJECT_0;
+        check(self_registered && returned && s_self_result,
+              "a callback that unregisters itself with wait=true returns instead of waiting on itself");
+        if (dispatcher) CloseHandle(dispatcher);
+        if (returned) XTaskQueueCloseHandle(manual);
         uint16_t port = 7;
         using QueryPort = HRESULT(STDMETHODCALLTYPE*)(void*, uint16_t*);
         using NotImpl = HRESULT(STDMETHODCALLTYPE*)(void*);
@@ -554,7 +577,7 @@ void check_run_time_load() {
     const GUID pls_class = {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}};
     const GUID pls3 = {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}};
     const std::filesystem::path scratch =
-        std::filesystem::temp_directory_path() / (L"gta6rt_pls_test_" + std::to_wstring(GetCurrentProcessId()));
+        testfiles::temp_dir() / (L"gta6rt_pls_test_" + std::to_wstring(GetCurrentProcessId()));
     std::error_code scratch_ec;
     std::filesystem::remove_all(scratch, scratch_ec);
     rt::fs::configure(scratch / L"game", scratch / L"overlay");
@@ -743,7 +766,7 @@ void check_run_time_load() {
         // string (with S_OK) when the package declares none.
         using Locale = HRESULT(STDMETHODCALLTYPE*)(void*, size_t, char*);
         char tmp[MAX_PATH] = {};
-        GetTempPathA(sizeof(tmp), tmp);
+        strcpy_s(tmp, testfiles::temp_dir().string().c_str());
         const std::string game = std::string(tmp) + "leonida_xpackage_locale_test";
         CreateDirectoryA(game.c_str(), nullptr);
         SetEnvironmentVariableA("LEONIDA_GAME_DIR", game.c_str());
@@ -780,7 +803,7 @@ void check_run_time_load() {
         {
             // A game folder outside every ANSI code page (U+16A0, a runic letter) reaches MicrosoftGame.Config intact.
             wchar_t wtmp[MAX_PATH] = {};
-            GetTempPathW(MAX_PATH, wtmp);
+            wcscpy_s(wtmp, testfiles::temp_dir().c_str());
             const std::wstring wide = std::wstring(wtmp) + L"leonida_xpackage_\u16a0ocale";
             CreateDirectoryW(wide.c_str(), nullptr);
             SetEnvironmentVariableW(L"LEONIDA_GAME_DIR", wide.c_str());
@@ -822,26 +845,99 @@ void check_run_time_load() {
               "slot 26 (XPackageCloseMountHandle) closes the handle");
         SetEnvironmentVariableA("LEONIDA_CONTENT_PACKAGES", nullptr);
         using Stub = HRESULT(STDMETHODCALLTYPE*)(void*);
-        check(reinterpret_cast<Stub>(slot(pk, 20))(pk) == E_NOTIMPL && reinterpret_cast<Stub>(slot(pk, 40))(pk) == E_NOTIMPL &&
+        check(reinterpret_cast<Stub>(slot(pk, 20))(pk) == E_NOTIMPL && reinterpret_cast<Stub>(slot(pk, 30))(pk) == E_NOTIMPL &&
                   reinterpret_cast<Stub>(slot(pk, 41))(pk) == E_NOTIMPL,
-              "the slots without an offline answer (20, 40, 41) are E_NOTIMPL");
-        // Slot 39, XPackageEnumeratePackages(kind, scope, context, callback): the title enumerates content packages
-        // (kind 1); there are none offline, so S_OK and the callback never runs. No callback is E_INVALIDARG.
+              "the slots without an offline answer (20, 30, 41) are E_NOTIMPL");
+        // Slots 28/35/39, XPackageEnumeratePackages(kind, scope, context, callback): the title enumerates content
+        // packages (kind 1); there are none offline, so S_OK and the callback never runs. No callback is E_INVALIDARG.
         {
             using PackageCallback = bool(CALLBACK*)(void*, const void*);
             using EnumeratePackages = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t, uint32_t, void*, PackageCallback);
-            const auto enumerate_packages = reinterpret_cast<EnumeratePackages>(slot(pk, 39));
             int listed = 0;
             const PackageCallback count_package = [](void* ctx, const void*) -> bool {
                 ++*static_cast<int*>(ctx);
                 return true;
             };
-            check(enumerate_packages(pk, 1, 0, &listed, count_package) == S_OK &&
-                      enumerate_packages(pk, 1, 1, &listed, count_package) == S_OK &&
-                      enumerate_packages(pk, 0, 0, &listed, count_package) == S_OK && listed == 0 &&
-                      enumerate_packages(pk, 1, 0, &listed, nullptr) == E_INVALIDARG,
-                  "slot 39 (XPackageEnumeratePackages): S_OK and no callback (no content packages offline); "
+            bool all_ok = true;
+            for (const int s : {28, 35, 39}) {
+                const auto enumerate_packages = reinterpret_cast<EnumeratePackages>(slot(pk, s));
+                all_ok = all_ok && enumerate_packages(pk, 1, 0, &listed, count_package) == S_OK &&
+                         enumerate_packages(pk, 1, 1, &listed, count_package) == S_OK &&
+                         enumerate_packages(pk, 0, 0, &listed, count_package) == S_OK &&
+                         enumerate_packages(pk, 1, 0, &listed, nullptr) == E_INVALIDARG;
+            }
+            check(all_ok && listed == 0,
+                  "slots 28/35/39 (XPackageEnumeratePackages): S_OK and no callback (no content packages offline); "
                   "a null callback is E_INVALIDARG");
+        }
+        // Slots 29/36/40, XPackageRegisterPackageInstalled(queue, context, callback, token): returns S_OK and a fresh
+        // non-zero registration token accepted by slot 22; callback never runs offline.
+        {
+            using RegisterInstalled = HRESULT(STDMETHODCALLTYPE*)(void*, XTaskQueueHandle, void*, void*,
+                                                                  XTaskQueueRegistrationToken*);
+            using InstalledCallback = void(CALLBACK*)(void*, const void*);
+            static std::atomic<int> s_installed_calls{0};
+            const InstalledCallback on_installed = [](void*, const void*) { s_installed_calls.fetch_add(1); };
+            XTaskQueueRegistrationToken prev{0};
+            bool reg_ok = true;
+            for (const int s : {29, 36, 40}) {
+                const auto register_installed = reinterpret_cast<RegisterInstalled>(slot(pk, s));
+                XTaskQueueRegistrationToken tok{0};
+                reg_ok = reg_ok &&
+                         register_installed(pk, nullptr, nullptr, reinterpret_cast<void*>(on_installed), &tok) == S_OK &&
+                         tok.token != 0 && tok.token != prev.token &&
+                         register_installed(pk, nullptr, nullptr, nullptr, &tok) == E_INVALIDARG && tok.token == 0 &&
+                         register_installed(pk, nullptr, nullptr, reinterpret_cast<void*>(on_installed), nullptr) ==
+                             E_POINTER;
+                prev = tok;
+            }
+            check(reg_ok && s_installed_calls.load() == 0,
+                  "slots 29/36/40 (XPackageRegisterPackageInstalled): S_OK, distinct non-zero tokens, no callback");
+        }
+        // Flat C XPackage exports in xgameruntime.dll forward to the same offline implementation.
+        {
+            using FlatEnumFn = HRESULT(__stdcall*)(uint32_t, uint32_t, void*, void*);
+            using FlatCreateMonFn = HRESULT(__stdcall*)(const char*, uint32_t, const void*, uint32_t, XTaskQueueHandle,
+                                                        void**);
+            using FlatCloseMonFn = void(__stdcall*)(void*);
+            using FlatProgressFn = void(__stdcall*)(void*, void*);
+            using FlatUpdateFn = bool(__stdcall*)(void*);
+            using FlatRegProgFn = HRESULT(__stdcall*)(void*, void*, void*, XTaskQueueRegistrationToken*);
+            using FlatUnregProgFn = bool(__stdcall*)(void*, XTaskQueueRegistrationToken, bool);
+            using FlatRegInstFn = HRESULT(__stdcall*)(XTaskQueueHandle, void*, void*, XTaskQueueRegistrationToken*);
+            using FlatUnregInstFn = bool(__stdcall*)(XTaskQueueRegistrationToken, bool);
+            const auto find_xgr = [](const char* name) { return rt::shims::find("xgameruntime.dll", name); };
+            const auto flat_enum = reinterpret_cast<FlatEnumFn>(find_xgr("XPackageEnumeratePackages"));
+            const auto flat_create = reinterpret_cast<FlatCreateMonFn>(find_xgr("XPackageCreateInstallationMonitor"));
+            const auto flat_close = reinterpret_cast<FlatCloseMonFn>(find_xgr("XPackageCloseInstallationMonitorHandle"));
+            const auto flat_progress = reinterpret_cast<FlatProgressFn>(find_xgr("XPackageGetInstallationProgress"));
+            const auto flat_update = reinterpret_cast<FlatUpdateFn>(find_xgr("XPackageUpdateInstallationMonitor"));
+            const auto flat_reg_prog =
+                reinterpret_cast<FlatRegProgFn>(find_xgr("XPackageRegisterInstallationProgressChanged"));
+            const auto flat_unreg_prog =
+                reinterpret_cast<FlatUnregProgFn>(find_xgr("XPackageUnregisterInstallationProgressChanged"));
+            const auto flat_reg_inst = reinterpret_cast<FlatRegInstFn>(find_xgr("XPackageRegisterPackageInstalled"));
+            const auto flat_unreg_inst =
+                reinterpret_cast<FlatUnregInstFn>(find_xgr("XPackageUnregisterPackageInstalled"));
+            char own_id[64] = {};
+            reinterpret_cast<Ident>(slot(pk, 3))(pk, sizeof(own_id), own_id);
+            void* mon = nullptr;
+            struct FlatProg {
+                uint64_t total, installed, launch;
+                bool launchable, completed;
+            } fp{};
+            const auto dummy_cb = reinterpret_cast<void*>(+[](void*, const void*) -> bool { return true; });
+            XTaskQueueRegistrationToken tp{0}, ti{0};
+            check(flat_enum && flat_create && flat_close && flat_progress && flat_update && flat_reg_prog &&
+                      flat_unreg_prog && flat_reg_inst && flat_unreg_inst &&
+                      flat_enum(1, 0, nullptr, dummy_cb) == S_OK && flat_enum(1, 0, nullptr, nullptr) == E_INVALIDARG &&
+                      flat_create(own_id, 0, nullptr, 0, nullptr, &mon) == S_OK && mon != nullptr &&
+                      (flat_progress(mon, &fp), fp.completed && fp.launchable && fp.total != 0 && fp.installed == fp.total) &&
+                      !flat_update(mon) && flat_reg_prog(mon, nullptr, dummy_cb, &tp) == S_OK && tp.token != 0 &&
+                      flat_unreg_prog(mon, tp, true) && flat_reg_inst(nullptr, nullptr, dummy_cb, &ti) == S_OK &&
+                      ti.token != 0 && flat_unreg_inst(ti, true),
+                  "flat C XPackage enumeration, monitor, and install-registration exports resolve and work offline");
+            if (flat_close && mon) flat_close(mon);
         }
         struct Progress {
             uint64_t total, installed, launch;
@@ -945,7 +1041,7 @@ void check_run_time_load() {
             };
             const auto enumerate = reinterpret_cast<Enumerate>(slot(pk, 13));
             char tmp2[MAX_PATH] = {};
-            GetTempPathA(sizeof(tmp2), tmp2);
+            strcpy_s(tmp2, testfiles::temp_dir().string().c_str());
             const std::string chunk_game = std::string(tmp2) + "leonida_xpackage_chunk_test";
             CreateDirectoryA(chunk_game.c_str(), nullptr);
             SetEnvironmentVariableA("LEONIDA_GAME_DIR", chunk_game.c_str());
@@ -1029,7 +1125,28 @@ void check_run_time_load() {
                       ui_need == std::strlen("C:\\LeonidaUiDLC") + 1,
                   "slots 37/38 mount a mapped content package and hand out its mount handle");
             reinterpret_cast<CloseMount>(slot(pk, 26))(pk, ui_mount);
+            // A block used again before its result was read: the earlier mount's handle is closed, not leaked.
+            XAsyncBlock reused{};
+            uint64_t second = 0;
+            check(mount_ui(pk, "UIDLC_1234567890123456789012345", &reused) == S_OK &&
+                      XAsyncGetStatus(&reused, true) == S_OK,
+                  "slot 37 mounts the package; its result is not read");
+            check(mount_ui(pk, "UIDLC_1234567890123456789012345", &reused) == S_OK &&
+                      XAsyncGetStatus(&reused, true) == S_OK &&
+                      mount_ui_result(pk, &reused, &second) == S_OK && second != 0,
+                  "slot 37 on the same block mounts it again and slot 38 hands out the new handle");
+            size_t earlier_need = 0;  // mount handles are numbered in order: the earlier one is second - 1
+            check(reinterpret_cast<MountPathSize>(slot(pk, 24))(pk, second - 1, &earlier_need) ==
+                      HRESULT_FROM_WIN32(ERROR_NOT_FOUND),
+                  "the earlier mount the block held was closed, not leaked");
+            reinterpret_cast<CloseMount>(slot(pk, 26))(pk, second);
             SetEnvironmentVariableA("LEONIDA_CONTENT_PACKAGES", nullptr);
+            // The game's own package is refused as slot 23 refuses it, not reported as missing.
+            XAsyncBlock own_block{};
+            uint64_t own_mount = 7;
+            check(mount_ui(pk, own, &own_block) == S_OK && XAsyncGetStatus(&own_block, true) == E_ACCESSDENIED &&
+                      mount_ui_result(pk, &own_block, &own_mount) == E_ACCESSDENIED && own_mount == 0,
+                  "slots 37/38 for the game's own package complete with E_ACCESSDENIED");
             XAsyncBlock ui_missing{};
             uint64_t ui_none = 7;
             check(mount_ui(pk, "NotInstalled_0000000000000000000", &ui_missing) == S_OK &&
@@ -1074,7 +1191,7 @@ void check_run_time_load() {
             using LaunchNew = void(STDMETHODCALLTYPE*)(void*, const char*, const char*, void*);
             using Restart = HRESULT(STDMETHODCALLTYPE*)(void*, const char*, uint32_t);
             char tmp[MAX_PATH] = {};
-            GetTempPathA(sizeof(tmp), tmp);
+            strcpy_s(tmp, testfiles::temp_dir().string().c_str());
             const std::string game = std::string(tmp) + "leonida_xgame_title_test";
             CreateDirectoryA(game.c_str(), nullptr);
             SetEnvironmentVariableA("LEONIDA_GAME_DIR", game.c_str());
@@ -1100,6 +1217,9 @@ void check_run_time_load() {
                   "slot 3 refuses a <TitleId> that is not hex");
             write_config("<Game><TitleId>123456789</TitleId></Game>");
             check(reinterpret_cast<TitleId>(slot(g, 3))(g, &id) == E_FAIL, "slot 3 refuses more than 8 hex digits");
+            write_config("<!-- <TitleId>DEADBEEF</TitleId> --><Game><TitleId>12345678</TitleId></Game>");
+            check(reinterpret_cast<TitleId>(slot(g, 3))(g, &id) == S_OK && id == 0x12345678u,
+                  "slot 3 skips a <TitleId> inside an XML comment");
             DeleteFileA(config.c_str());
             RemoveDirectoryA(game.c_str());
             SetEnvironmentVariableA("LEONIDA_GAME_DIR", nullptr);
@@ -1259,7 +1379,7 @@ int main() {
     }
     {
         namespace fs = std::filesystem;
-        const auto folder = fs::temp_directory_path() /
+        const auto folder = testfiles::temp_dir() /
             (L"leonida_content_\u16a0_\U0001F680_" + std::to_wstring(GetCurrentProcessId()));
         std::error_code ec;
         const bool created = fs::create_directory(folder, ec);

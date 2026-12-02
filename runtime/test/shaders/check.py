@@ -49,9 +49,34 @@ def barycentric_fallback():
     try:
         tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
         r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
+                           capture_output=True, text=True, errors="backslashreplace", timeout=60)
+        answer = json.loads(r.stdout.strip().splitlines()[-1])
+        return isinstance(answer, dict) and answer.get("barycentric_fallback") is True
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+def f16_interp_fallback_override():
+    v = (os.environ.get("LEONIDA_F16_INTERP_FALLBACK") or "").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def f16_interp_fallback():
+    """As build.py decides it, so that both look at shaders translated the same way: LEONIDA_F16_INTERP_FALLBACK=1 (or
+    0), else on where tools/vk_subgroup_info.py reports per_vertex_inputs false (MoltenVK). No answer leaves it off."""
+    override = f16_interp_fallback_override()
+    if override is not None:
+        return override
+    try:
+        tools = os.path.abspath(os.path.join(HERE, "..", "..", "..", "tools"))
+        r = subprocess.run([sys.executable, "-I", os.path.join(tools, "vk_subgroup_info.py")],
                            capture_output=True, text=True, timeout=60)
         answer = json.loads(r.stdout.strip().splitlines()[-1])
-        return answer.get("barycentric_fallback") is True
+        return answer.get("per_vertex_inputs") is False
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
 
@@ -104,21 +129,24 @@ CS_SMEM_VCC = list(range(0x7210, 0x7218))
 CS_SMEM = [0x5eed0024, 0x5eed0028, 0x5eed002c, 0x5eed0030, 0x5eed0010, 0x5eed0014, 0x5eed0018, 0x5eed001c]
 # -0, and NaN checks that need SignedZeroInfNanPreserve (cs_signed_zero_nan.asm); 0 in out[4..7] means it's missing
 SIGNED_ZERO_NAN = [0x80000000, 0x80000000, 0x80008000, 0x00008000, 1, 1, 1, 0x00007c00]
+CVT_F16_MODS_WORDS = [0xFFC4A000, 0x33800000, 0x36800000, 0xAAAA0001, 0xAAAA03FF, 0xAAAA0000, 0xAAAA0000, 0xAAAA0001]
 WAVE32_DUMPS = ("cs_store", "cs_signed_zero_nan", "cs_smem_soffset_imm", "cs_wqm_w32", "cs_w32_lane_wrap", "cs_movrelsd_2", "cs_w32_permute",
+                "cs_w32_cvt_f16_mods",
                 "cs_barrier_divergent", "cs_barrier_early_end", "cs_barrier_loop", "cs_w32_lds_u8_d16", "cs_bpermute32",
                 "cs_w32_lds_subdword", "cs_w32_lds_wide",
                 "cs_w32_partial_scmp", "cs_w32_partial_permute", "cs_exec_const", "cs_w32_mask_imm", "cs_w32_int_ext",
                 "cs_w32_salu64", "cs_w32_misc_ext", "cs_w32_new_ops", "cs_w32_sincos", "cs_lds_b64_cmpst", "cs_lds_xchg64_ext", "cs_lds_atomics_ext", "cs_w32_wrxchg2_ext", "cs_w32_wrxchg2st64", "cs_w32_andn2_exec",
                 "cs_mask_vgpr_exec", "cs_w32_buffer_sub16", "cs_w32_buffer_store_sub", "cs_w32_fcmpswap", "cs_w32_permlane_fi",
-                "cs_w32_exec_computed")
+                "cs_w32_exec_computed", "cs_exec_copy")
 # Wave32 lane-mask dumps: their EXEC/VCC masks and lane selects cover 32 lanes, so a device whose widest subgroup is
 # narrower (Mesa llvmpipe: 8) can't produce their words. They are skipped there, as ps_bitmask_perm is. They run with
 # 32 lanes requested (WAVE32_LANE_ENV), as run_gpu_tests.py does: a device with a range like 8..32 (Intel ANV) may
 # otherwise pick a narrower size and return different words (#774).
 WAVE32_LANE_ENV = {"VKC_SUBGROUP_SIZE": "32"}
 WAVE32_LANE_DUMPS = ("cs_wqm_w32", "cs_w32_lane_wrap", "cs_w32_permute", "cs_bpermute32", "cs_w32_partial_scmp", "cs_w32_partial_permute", "cs_exec_const",
+                     "cs_w32_cvt_f16_mods",
                      "cs_w32_mask_imm", "cs_lds_b64_cmpst", "cs_lds_xchg64_ext", "cs_lds_atomics_ext", "cs_w32_wrxchg2_ext", "cs_w32_wrxchg2st64", "cs_w32_andn2_exec", "cs_mask_vgpr_exec", "cs_w32_permlane_fi",
-                     "cs_w32_exec_computed")
+                     "cs_w32_exec_computed", "cs_exec_copy")
 CS_DPP = [("cs_dpp", [1, 0, 3, 2, 5, 4, 7, 6]),
           ("cs_dpp_row", [0, 0, 1, 2, 3, 4, 5, 6]),
           ("cs_dpp_mask", [1, 0, 3, 2, 0xeeeeeeee, 0xeeeeeeee, 0xeeeeeeee, 0xeeeeeeee]),
@@ -134,6 +162,7 @@ CS_DPP = [("cs_dpp", [1, 0, 3, 2, 5, 4, 7, 6]),
 WAVE32_DUMPS += tuple(n for n, _ in CS_DPP)
 WAVE32_LANE_DUMPS += tuple(n for n, _ in CS_DPP)
 CS_DUMPS = [*CS_DPP, ("cs_smem_vcc_base", CS_SMEM_VCC), ("cs_store", CS_STORE), ("cs_smem_soffset_imm", CS_SMEM),
+            ("cs_w32_cvt_f16_mods", CVT_F16_MODS_WORDS),
             # SHADER-52: wave32 lane select is & 31; lane 40 wraps to 8
             ("cs_w32_lane_wrap", [25, 16, 777, 777]),
             # v_movrelsd_2_b32: VGPR[D + M0[25:16]] = VGPR[S0 + M0[9:0]]
@@ -212,7 +241,11 @@ CS_DUMPS = [*CS_DPP, ("cs_smem_vcc_base", CS_SMEM_VCC), ("cs_store", CS_STORE), 
             ("cs_barrier_loop", [128, 96, 64, 32, 128, 96, 64, 0xEEEEEEEE]),
             # SHADER-21 part 2: a mask copied to a VGPR with v_mov_b32 respects EXEC (inactive lanes keep the old VGPR)
             ("cs_mask_vgpr_exec", [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
-                                   0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF])]
+                                   0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF]),
+            # EXEC restored through an SGPR copy keeps the narrowing's identity: the mask word still
+            # gathers (cs_exec_copy.asm header); out[1] is exec_lo's own word, 0xFFFFFFFF
+            ("cs_exec_copy", [0xAAAAAAAA, 0xFFFFFFFF, 0xAAAAAAAA, 0,
+                              0xAAAAAAAA, 0xFFFFFFFF, 0xAAAAAAAA, 1])]
 # num_records bounds check (cs_bounds.asm): one thread, so no 64-wide subgroup requirement.
 # The SMEM and raw MUBUF rules measured on an RX 6800 (derivations in each .asm header): one thread too.
 # Never run cs_smem_sload_neg with a translator that zero-extends the s_load immediate: it reads 4 GiB past the heap.
@@ -751,14 +784,17 @@ CVT_F32_SAT_CASES = (
 CVT_PK_U8_WORDS = [0x1122330C, 0x11220E44, 0x11003344, 0xFE223344, 0x1122330D, 0x11220044, 0x11FF3344, 0x00223344]
 # v_pk_mul_lo_u16 with a constant operand (cs_pk_mul_lo_const.asm), measured natively on RDNA2 (gfx1036); lanes 0 and 1.
 PK_MUL_LO_WORDS = [0x00009E88, 0x03675433, 0x00230000, 0x00077F6C] * 2
+# Its 32 lanes store 16 bytes each, 128 words: more than the 64 vk_compute_test gives one group by default, so lanes
+# 16-31 wrote past the buffer through its device address (VUID-RuntimeSpirv-PhysicalStorageBuffer64-11819, GPU-AV).
+PK_MUL_LO_ENV = {"VKC_OUT_WORDS": "128"}
 # Wave64-only dump tests (mostly the x = cross-half checks): exact results need 64 lanes, or an emulation of them
 # on narrower subgroups. cs_dpp_w64 is not cross-half, but its lane id needs both halves.
 W64_EMULATED = os.environ.get("LEONIDA_W64_EMULATE") == "1"
 # LEONIDA_BARY_FALLBACK=1/0 overrides the device probe for raw barycentrics. Unset, Mesa ANV selects the fallback.
 BARY_FALLBACK = barycentric_fallback()
-# LEONIDA_F16_INTERP_FALLBACK=1 (as build.py reads it): *_f16 interps were translated from decoded-half inputs, with no
-# PerVertexKHR inputs at all, so the translator refuses a computed I/J pair (ps_ij_computed) there.
-F16_HALVES = os.environ.get("LEONIDA_F16_INTERP_FALLBACK") == "1"
+# LEONIDA_F16_INTERP_FALLBACK=1/0, or the device probe when it is unset (as build.py reads it): *_f16 interps were
+# translated from decoded-half inputs, with no PerVertexKHR inputs (computed I/J pairs use DerivativeControl instead).
+F16_HALVES = f16_interp_fallback()
 W64X_DUMPS = [("cs_dpp_w64", [1, 0, 3, 2, 5, 4, 7, 6]),
               ("cs_w64x_readlane", [121, 121, 16, 97, 16, 100, 100, 121]),
               ("cs_w64x_writelane", [4660, 77, 99, 2748, 0, 0, 4660, 99]),
@@ -799,6 +835,7 @@ PIXEL_BITS = {"ps_clip_color": (0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000),
               "ps_ops7": (0x00ff8077, 0xff0000ff, 0x89abcdef, 0x00070003),
               "ps_ops8": (0x80000000, 0xbfffffff, 0x000f100e, 0x0f0f0f1f),
               "ps_f32_mods": (0xc0256a01, 0x3f800000, 0x41e00000, 0x3fc00000),
+              "ps_exp_f32_denorm": (0x01000000, 0x00800000, 0x00000000, 0x00000000),
               "ps_scc": (1, 1, 3, 0x80000000), "ps_sdwa": (0x000000f1, 0xbffefff2, 0x3c003344, 0xbff70000),
               # 16-bit SDWA results with dst_sel:DWORD zero the high half (.asm header, measured on gfx1036)
               "ps_sdwa_dword_hi": (0x00004000, 0x00000003, 0x00004700, 0x0000c000),
@@ -812,7 +849,7 @@ PIXEL_BITS = {"ps_clip_color": (0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000),
               "ps_scc_logic32": (0x0fff0fff, 0x000f000f, 0xf00ff00f, 0x36),
               "ps_scc_logic64": (0x0fff0fff, 0xff000000, 0xff0000ff, 0x16),
               "ps_fma_literal": (0x41b80000, 0x41800000, 0x40e00000, 0x41a40000),
-              "ps_f64_mods": (0x40040000, 0x3ff00000, 0x3fe40000, 0x3ff00000),
+              "ps_f64_mods": (0x3ff40000, 0x3ff00000, 0x3ff00000, 0x3fd00000),
               "ps_f64_round": (0xc12af665, 0x3fe7ffff, 0xbfffffff, 0xc12af666),
               "ps_outmods_f16": (0xaaaa3c00, 0xaaaa3e00, 0x7c000000, 0x3c000000),
               # f16 op_sel, partial writes, inline constants: words measured on RDNA2 hardware (.asm headers)
@@ -839,6 +876,8 @@ PIXEL_BITS = {"ps_clip_color": (0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000),
               "ps_cmp_nlg": (0x40000037, 0x40000007, 0x40000001, 0x3f800000),
               # far branches: s_getpc/s_add|s_sub/s_addc|s_subb/s_setpc forward, backward loops, conditional (.asm header)
               "ps_far_branch": (0x00000007, 0x00000013, 0x00000051, 0x0000000b),
+              # POPS wait loop: rounds with EXEC off (1, not the loop guard) and on (0) (.asm header)
+              "ps_pops_wait_loop": (0x00000001, 0x00000000, 0x3f800000, 0x3f800000),
               # 16-bit float v_cmp, all 16 predicates, e32 and e64 with swapped operands (.asm headers)
               "ps_vcmp_f16": (0x48a12080, 0x4ce9b1a2, 0x4ba72c98, 0x4fefbdba),
               "ps_vcmp_f16_e64": (0x44c11100, 0x4cf171c1, 0x47c71d18, 0x4ff77dd9),
@@ -1045,7 +1084,8 @@ def timed_out(name, limit):
 def run(*cmd, env=None, cwd=None):
     limit = gpu_test_timeout()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit, cwd=cwd)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace",
+                           env=env, timeout=limit, cwd=cwd)
     except subprocess.TimeoutExpired:
         return 1, timed_out(cmd[0], limit)
     except OSError as e:
@@ -1227,6 +1267,8 @@ def partial_wave_test(tools, spirv, name, expected_words):
             os.environ.pop("VKC_SUBGROUP_SIZE", None)
         else:
             os.environ["VKC_SUBGROUP_SIZE"] = old
+    if skip := compute_unsupported(code, out):   # the module needs a feature the device lacks (e.g. shaderInt64)
+        return skip
     if code != 0:
         return failure(code, out, 2)
     if not W64_EMULATED and not any(int(x) >= 64 for x in re.findall(r"subgroup \d+\.\.(\d+)", out)):
@@ -1480,7 +1522,8 @@ def mesh_w64x_test(tools, spirv, name):
         harness = os.path.join(tools, "vk_harness" + EXE)
         limit = gpu_test_timeout()
         try:
-            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True, env=env, timeout=limit)
+            r = subprocess.run([harness, shader, fs, raw], capture_output=True, text=True,
+                               errors="backslashreplace", env=env, timeout=limit)
         except subprocess.TimeoutExpired:
             return timed_out(harness, limit)
         except OSError as e:
@@ -1545,8 +1588,9 @@ def table_fetch_test(tools, spirv):
         for mode in ("fetch-sint", "fetch-uint", "fetch-miss"):
             raw = os.path.join(tmp, mode + ".raw")
             code, output = run_readback(raw, run, tool, mode, raw, cwd=spirv)
-            if code == UNSUPPORTED:
-                return Skip(output.strip())
+            if code == UNSUPPORTED:   # vk_texture_test: the device lacks a feature this test needs
+                m = re.search(r"unsupported: .*", output)
+                return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
             if code or f"{mode}: 4096 exact pixels" not in output:
                 return failure(code, output, 3)
     return ""
@@ -1602,6 +1646,10 @@ SAMPLER_CASES = [("point", ssharp_words(1), (0, 1)),                       # 0 /
                  ("point min_lod 1", ssharp_words(1, min_lod=1), (0, 1)),  # 1 / 1: MIN_LOD clamps an explicit LOD too
                  ("point bias +1", ssharp_words(1, bias=1), (0, 1)),       # 1 / 1: the S# bias applies to an explicit LOD
                  ("point bias -1", ssharp_words(1, bias=-1), (0, 1)),      # 0 / 0
+                 # +-0.26 keeps LOD 0 / 1 on levels 0 / 1; the bias counted twice (+-0.52) moves one of them.
+                 # Not +-0.3: NVIDIA moves NEAREST to level 1 at about +0.289 (Vulkan allows 0.25..0.5)
+                 ("point bias +0.26", ssharp_words(1, bias=0.26), (0, 1)),   # 0 / 1
+                 ("point bias -0.26", ssharp_words(1, bias=-0.26), (0, 1)),  # 0 / 1
                  ("none", ssharp_words(0), (0, 1)),                        # 0 / 0: MIP_FILTER_NONE reads the base level
                  ("none min_lod 1", ssharp_words(0, min_lod=1), (0, 1)),   # 0 / 0: and ignores the LOD clamp
                  ("point base 1", ssharp_words(1), (1, 1))]                # 1 / 1: the T#'s BASE_LEVEL starts the view
@@ -1644,10 +1692,40 @@ def sampler_mismatch(data, words, view):
     return ""
 
 
-def sampler_test(tools, spirv):
-    """ps_ssharp: every SAMPLER_CASES S#/T# pair drawn with vk_sampler_test and judged per pixel by sampler_level.
-    A grey level-1 texel differs from every level-0 texel in both channels, so a wrong level fails at each pixel."""
-    shaders = [os.path.join(spirv, name + ".spv") for name in ("vs_ids", "ps_ssharp")]
+def sampler_compare_mismatch(data, words, view):
+    """ps_ssharp_c: the first pixel whose (c_lz, c_lz, c, c) is not the compare result of the level the S# and T#
+    select (vk_sampler_test --dref: depth 0.25 in level 0 and 0.75 in level 1, reference 0.5, LESS_EQUAL), or ""."""
+    if len(data) != SAMPLER_SIZE ** 2 * 16:
+        return f"expected {SAMPLER_SIZE ** 2} RGBA32F pixels, got {len(data)} bytes"
+    explicit, implicit = (float(sampler_level(words, view, lod) == 1) for lod in (0, 1))
+    want = (explicit, explicit, implicit, implicit)
+    for i, got in enumerate(struct.iter_unpack("<4f", data)):
+        if any(not math.isclose(g, w, rel_tol=0, abs_tol=1e-6) for g, w in zip(got, want)):
+            y, x = divmod(i, SAMPLER_SIZE)
+            return f"({x},{y}): {tuple(round(g, 4) for g in got)} != {want}"
+    return ""
+
+
+# The pixel shaders judged by sampler_test and the vk_sampler_test mode each needs. Each writes an explicit-LOD-0 sample
+# and an LOD-1 sample, so the same SAMPLER_CASES expectations hold for all: ps_ssharp (image_sample_lz and
+# image_sample), ps_ssharp_ld (image_sample_l and image_sample_d), ps_ssharp_b (image_sample_lz and image_sample_b),
+# ps_ssharp_cube and ps_ssharp_3d (image_sample_lz and image_sample on a cube and a volume) and ps_ssharp_c
+# (image_sample_c_lz and image_sample_c on a depth texture, judged as compare results); ps_ssharp_o (image_sample_lz_o
+# and image_sample_o) runs only under LEONIDA_TEXOFF_FALLBACK=1, its Grad derivatives being what it checks.
+SAMPLER_FIXTURES = {"ps_ssharp": (), "ps_ssharp_ld": (), "ps_ssharp_b": (), "ps_ssharp_cube": ("--cube",),
+                    "ps_ssharp_3d": ("--3d",), "ps_ssharp_c": ("--dref",), "ps_ssharp_o": ()}
+SSHARP_LESS_EQUAL = 3 << 12   # S# word 0 DEPTH_COMPARE_FUNC [14:12] = LESS_EQUAL (Vulkan's VK_COMPARE_OP_LESS_OR_EQUAL)
+
+
+def sampler_test(tools, spirv, ps="ps_ssharp"):
+    """A SAMPLER_FIXTURES shader: every SAMPLER_CASES S#/T# pair drawn with vk_sampler_test and judged per pixel by
+    sampler_level. A grey level-1 texel differs from every level-0 texel in both channels, so a wrong level fails at
+    each pixel; ps_ssharp_c's compare reads 0 on level 0 and 1 on level 1."""
+    mode = SAMPLER_FIXTURES[ps]
+    dref = "--dref" in mode
+    if ps == "ps_ssharp_o" and os.environ.get("LEONIDA_TEXOFF_FALLBACK") != "1":
+        return Skip("SKIP (needs LEONIDA_TEXOFF_FALLBACK=1: vk_sampler_test enables no VK_KHR_maintenance8)")
+    shaders = [os.path.join(spirv, name + ".spv") for name in ("vs_ids", ps)]
     for path in shaders:
         if not os.path.isfile(path):
             return f"missing {os.path.basename(path)}"
@@ -1655,14 +1733,16 @@ def sampler_test(tools, spirv):
         for name, words, view in SAMPLER_CASES:
             raw = Path(tmp) / "pixels.raw"
             raw.unlink(missing_ok=True)
-            code, out = run(os.path.join(tools, "vk_sampler_test" + EXE), *shaders, raw,
+            if dref:
+                words = (words[0] | SSHARP_LESS_EQUAL, *words[1:])
+            code, out = run(os.path.join(tools, "vk_sampler_test" + EXE), *mode, *shaders, raw,
                             *(f"{w:x}" for w in words), *(str(v) for v in view))
             if code == UNSUPPORTED:
                 m = re.search(r"unsupported: .*", out)
                 return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
             if code or not raw.is_file():
                 return f"{name}: {failure(code, out, 3)}"
-            problem = sampler_mismatch(raw.read_bytes(), words, view)
+            problem = (sampler_compare_mismatch if dref else sampler_mismatch)(raw.read_bytes(), words, view)
             if problem:
                 return f"{name}: {problem}"
     return ""
@@ -1767,6 +1847,9 @@ def texture_constant_test(tools, spirv, name):
         code, out = run(os.path.join(tools, "vk_texture_test" + EXE), os.path.join(spirv, "vs_ids.spv"), shader, raw,
                         "0", "92", "c00000", "14500000", "0")
         data = raw.read_bytes() if code == 0 and raw.is_file() else b""
+    if code == UNSUPPORTED:   # vk_texture_test: the device lacks a feature this test needs (e.g. shaderInt64)
+        m = re.search(r"unsupported: .*", out)
+        return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
     if len(data) != 64 * 64 * 16:
         return failure(code, out, 3)
     wrong = sum(p != expected for p in struct.iter_unpack("<4f", data))
@@ -2021,6 +2104,21 @@ def wide_pixel_skip(name, out):
     return Skip(f"SKIP (this device cannot require a {want}-wide fragment subgroup{seen})")
 
 
+def paravirtual_exp2_skip(name, out):
+    """A Skip for the exact-power-of-two exp2 case on Apple's Paravirtual device, else None.
+
+    That device's OpExp2 lands two ulps low on 2^-125 (measured on the CI runner), while real Apple hardware returns the
+    exact pattern (measured on an M5 Max with MoltenVK 1.4.2). So the case is judged wherever the device can be exact and
+    skipped where it cannot, rather than given a tolerance that would weaken it everywhere.
+    """
+    if name != "ps_exp_f32_denorm_rt":
+        return None
+    m = re.search(r"^device: (.*)$", out, re.MULTILINE)
+    if not m or "Paravirtual" not in m.group(1):
+        return None
+    return Skip("SKIP (Apple Paravirtual: OpExp2 lands two ulps low on 2^-125, real Apple hardware is exact)")
+
+
 def f32(x):
     """x rounded to the nearest float32. One double add or multiply of two float32 values, then this, is the exact
     IEEE float32 result, so a model built from it matches the GPU bit for bit."""
@@ -2045,6 +2143,20 @@ def mandelbrot_counts(w):
                 n += 1
             counts.append(n)
     return counts
+
+
+def exp_f32_denorm_problem(px):
+    if len(px) != 4096:
+        return f"expected 4096 pixels, got {len(px)}"
+    for i, pixel in enumerate(px):
+        x = i % 64
+        result = (0x01000000, 0x00800000)[x] if x < 2 else 0
+        exponent = struct.unpack('<I', struct.pack('<f', -125.0 - x))[0]
+        column = struct.unpack('<I', struct.pack('<f', float(x)))[0]
+        expected = (result, exponent, column, result)
+        if tuple(pixel) != expected:
+            return f"pixel {i}: got {pixel}, expected {expected}"
+    return ''
 
 
 def mandelbrot_problem(px):
@@ -2094,9 +2206,10 @@ def nan_payload_problem(px, out):
 
 def pixel_test(tools, spirv, name):
     path = os.path.join(spirv, name + ".spv")
-    if name == "ps_ij_computed" and (BARY_FALLBACK or F16_HALVES):
-        # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair (no .spv).
-        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs: no --bary-fallback / --f16-interp-fallback)")
+    if name == "ps_ij_computed" and BARY_FALLBACK:
+        # Before the .spv check: under --bary-fallback the translator refuses a computed I/J pair (no .spv).
+        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs or BaryCoordKHR; "
+                    "unsupported under --bary-fallback)")
     if not os.path.isfile(path):
         return f"missing {name}.spv"
     if name == "ps_cbv_modulate":
@@ -2160,6 +2273,8 @@ def pixel_test(tools, spirv, name):
         c = collections.Counter((a, b) for a, b, _, _ in px)
         fine = c[(8, 1)] and c[(8, 0)] and c[(7, 0)] and set(c) <= {(8, 1), (8, 0), (7, 0)}
         return "" if fine else f"(s5, bit) counts {dict(c)}"
+    if name == "ps_exp_f32_denorm_rt":
+        return exp_f32_denorm_problem(px)
     if name == "ps_mandelbrot":
         return mandelbrot_problem(px)
     return "no check written for this shader"
@@ -2264,7 +2379,7 @@ def main():
     results.append(("cs_cvt_pk_u8", compute_test(tools, spirv, "cs_cvt_pk_u8", "1", "dump",
                                                  expected_words=CVT_PK_U8_WORDS)))
     results.append(("cs_pk_mul_lo_const", compute_test(tools, spirv, "cs_pk_mul_lo_const", "1", "dump",
-                                                       expected_words=PK_MUL_LO_WORDS)))
+                                                       expected_words=PK_MUL_LO_WORDS, env=PK_MUL_LO_ENV)))
     for name, want in W64X_DUMPS:   # without --require-wave64 when LEONIDA_W64_EMULATE=1
         results.append((name, compute_test(tools, spirv, name, "1", "dump", require_wave64=not W64_EMULATED,
                                            expected_words=want)))
@@ -2297,7 +2412,8 @@ def main():
         results.append((name, texture_constant_test(tools, spirv, name)))
     results.append(("vs_base_ids", base_ids_test(tools, spirv)))
     results.append(("ps_tex", bindless_test(tools, spirv)))
-    results.append(("ps_ssharp", sampler_test(tools, spirv)))
+    for name in SAMPLER_FIXTURES:
+        results.append((name, sampler_test(tools, spirv, name)))
     results.append(("ps_imgatomic", bindless_test(tools, spirv, "ps_imgatomic")))
     for name in MIP_TEST_PASSES:
         results.append((name, texture_mip_test(tools, spirv, name)))

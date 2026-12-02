@@ -54,13 +54,16 @@ def _lines(path):
     except OSError:
         return
     encoding = "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-    with open(path, encoding=encoding, errors="replace") as f:
-        yield from f
+    try:
+        with open(path, encoding=encoding, errors="replace") as f:
+            yield from f
+    except OSError:
+        return
 
 
 def _read_int(path):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return int(f.read().strip())
     except (OSError, ValueError):
         return None
@@ -113,7 +116,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
             continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             bad_lines += 1
             continue
         if not isinstance(event, dict) or "kind" not in event:
@@ -131,9 +134,12 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
             exit_event = kind, event.get("code") if type(event.get("code")) is int else None
 
     code = _read_int(os.path.join(run, "exit_code"))
+    seconds = _read_int(os.path.join(run, "seconds"))
+    # GNU timeout also forwards a child's exit status and can report a SIGKILL before its deadline.
+    finished_before_limit = limit_seconds is not None and seconds is not None and 0 <= seconds < limit_seconds
     if code is None:
         end = "no exit code recorded: the run did not start or the session ended first"
-    elif code in TIMEOUT_CODES:
+    elif code in TIMEOUT_CODES and not finished_before_limit:
         end = f"time limit{f' ({limit_seconds} s)' if limit_seconds else ''} reached, stopped (exit {code})"
     elif exit_event and exit_event[0] == "exit":
         end = f"guest returned {exit_event[1]} (process exit {code})"
@@ -143,7 +149,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
         end = f"process exit {code} (0x{code & 0xFFFFFFFF:08x}), no exit event in the startup trace"
 
     return {
-        "seconds": _read_int(os.path.join(run, "seconds")),
+        "seconds": seconds,
         "exit_code": code,
         "end": end,
         "exceptions": sum(exception_codes.values()),
@@ -214,6 +220,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if not os.path.isdir(args.run):
         parser.error(f"no run folder: {args.run}")
+    if args.limit_seconds is not None and args.limit_seconds < 1:
+        parser.error("--limit-seconds must be 1 or more")
     if args.top < 1:
         parser.error("--top must be 1 or more")
     s = summarize(args.run, args.limit_seconds, args.top)

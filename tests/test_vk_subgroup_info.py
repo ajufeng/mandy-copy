@@ -58,6 +58,7 @@ class FakeDevice:
     separate_depth_stencil_layouts: bool = True
     buffer_device_address: bool = True
     subgroup_size_control: bool = True
+    integer_dot_product: bool = True    # shaderIntegerDotProduct, required by Vulkan 1.3
     queue_flags: tuple[int, ...] = (vk_info.VK_QUEUE_GRAPHICS_BIT,)
     subgroup_size: int = 32
     subgroup_supported_stages: int = (
@@ -70,10 +71,12 @@ class FakeDevice:
         vk_info.VK_SHADER_STAGE_COMPUTE_BIT | vk_info.VK_SHADER_STAGE_MESH_BIT_EXT
     )
     fragment_shader_barycentric: bool = True
+    denorm_flush_to_zero_f32: bool = True
     max_push_constants_size: int = 256
     driver_id: int = 1      # VK_DRIVER_ID_AMD_PROPRIETARY
     vendor_id: int = 0
     device_id: int = 0
+    driver_version: int = 0  # VkPhysicalDeviceProperties.driverVersion; 0 = not reported
 
 
 class FakeVulkan:
@@ -189,6 +192,7 @@ class FakeVulkan:
         ctypes.c_uint32.from_address(base + vk_info.PROPS_DEVICE_TYPE).value = dev.device_type
         ctypes.c_uint32.from_address(base + vk_info.PROPS_VENDOR_ID).value = dev.vendor_id
         ctypes.c_uint32.from_address(base + vk_info.PROPS_DEVICE_ID).value = dev.device_id
+        ctypes.c_uint32.from_address(base + vk_info.PROPS_DRIVER_VERSION).value = dev.driver_version
         ctypes.c_uint32.from_address(base + vk_info.PROPS_MAX_PUSH_CONSTANTS_SIZE).value = dev.max_push_constants_size
         raw_name = dev.name.encode("utf-8") if isinstance(dev.name, str) else dev.name
         name_bytes = raw_name[:256].ljust(256, b"\x00")
@@ -211,6 +215,10 @@ class FakeVulkan:
                 sg.requiredSubgroupSizeStages = dev.required_subgroup_size_stages
             elif stype == vk_info.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES:
                 ctypes.c_uint32.from_address(node_addr + 16).value = dev.driver_id
+            elif stype == vk_info.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES:
+                ctypes.c_uint32.from_address(node_addr + vk_info.FLOAT_CONTROLS_DENORM_FTZ_F32).value = (
+                    1 if dev.denorm_flush_to_zero_f32 else 0
+                )
         if not found_subgroup:
             raise AssertionError("SubgroupProperties missing from vkGetPhysicalDeviceProperties2 pNext chain")
         if not found_sg:
@@ -247,6 +255,9 @@ class FakeVulkan:
                 ctypes.c_uint32.from_address(
                     node_addr + vk_info.F13_DYNAMIC_RENDERING
                 ).value = int(dev.dynamic_rendering)
+                ctypes.c_uint32.from_address(
+                    node_addr + vk_info.F13_SHADER_INTEGER_DOT_PRODUCT
+                ).value = int(dev.integer_dot_product)
             elif stype == 1000044003:  # VkPhysicalDeviceDynamicRenderingFeaturesKHR
                 ctypes.c_uint32.from_address(node_addr + 16).value = int(dev.dynamic_rendering)
             elif stype == 1000314007:  # VkPhysicalDeviceSynchronization2FeaturesKHR
@@ -372,7 +383,9 @@ class ConstantsAndLayoutTest(unittest.TestCase):
         self.assertEqual(vk_info.F13_SUBGROUP_SIZE_CONTROL, 16 + 4 * 7)
         self.assertEqual(vk_info.F13_SYNCHRONIZATION2, 16 + 4 * 9)
         self.assertEqual(vk_info.F13_DYNAMIC_RENDERING, 16 + 4 * 12)
+        self.assertEqual(vk_info.F13_SHADER_INTEGER_DOT_PRODUCT, 16 + 4 * 13)
         self.assertEqual(vk_info.PROPS_API_VERSION, 0)
+        self.assertEqual(vk_info.PROPS_DRIVER_VERSION, 4)
         self.assertEqual(vk_info.PROPS_VENDOR_ID, 8)
         self.assertEqual(vk_info.PROPS_DEVICE_ID, 12)
         self.assertEqual(vk_info.PROPS_DEVICE_TYPE, 16)
@@ -819,12 +832,21 @@ class QueryTest(unittest.TestCase):
                     "per_vertex_inputs": True,
                     "barycentric_fallback": False,
                     "max_push_constants_size": 256,
+                    "integer_dot_product": True,
+                    "denorm_flush_to_zero_f32": True,
                     "vendor_id": 0,
                     "device_id": 0,
                     "driver_id": 1,
                     "rdna1_amd_windows": False,
                     "rdna2_amd_windows": False,
                 })
+
+    def test_integer_dot_product(self):
+        """shaderIntegerDotProduct of a Vulkan 1.3 device (offset 68); a Vulkan 1.2 device never has it."""
+        for have in (True, False):
+            with self.subTest(have=have):
+                res, _vk = self._run_query(FakeDevice(integer_dot_product=have))
+                self.assertIs(res["integer_dot_product"], have)
 
     def test_max_push_constants_size(self):
         """limits.maxPushConstantsSize is read from VkPhysicalDeviceProperties (offset 328 on 64-bit)."""
@@ -880,6 +902,29 @@ class QueryTest(unittest.TestCase):
                 self.assertIs(res["barycentric_fallback"], want)
         self.assertEqual(vk_info.VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, 6)
 
+    def test_lod_bias_is_measured_only_when_asked(self):
+        """--lod-bias adds tools/vk_lod_bias.py's answer for the chosen device; without it nothing runs on the GPU."""
+        import vk_lod_bias
+        with mock.patch.object(vk_lod_bias, "measure", return_value=(True, "drops")) as measure:
+            res, _vk = self._run_query(FakeDevice())
+            self.assertNotIn("explicit_lod_bias", res)
+            measure.assert_not_called()
+            vk = FakeVulkan(devices=(FakeDevice(),))
+            with mock.patch.object(vk_info, "load_vulkan", return_value=vk):
+                res = vk_info.query(lod_bias=True)
+        self.assertIs(res["explicit_lod_bias"], True)
+        self.assertEqual(res["explicit_lod_bias_reason"], "drops")
+        self.assertEqual(measure.call_args.args[1].value, 0x20000001)   # the chosen device's handle
+
+    def test_a_lod_bias_measurement_that_fails_is_unknown(self):
+        import vk_lod_bias
+        vk = FakeVulkan(devices=(FakeDevice(),))
+        with mock.patch.object(vk_lod_bias, "measure", side_effect=OSError("device lost")), \
+                mock.patch.object(vk_info, "load_vulkan", return_value=vk):
+            res = vk_info.query(lod_bias=True)
+        self.assertIsNone(res["explicit_lod_bias"])
+        self.assertIn("device lost", res["explicit_lod_bias_reason"])
+
     def test_barycentric_fallback_rejects_an_intel_windows_fake(self):
         """Intel Windows uses its Windows driver ID, not ANV; the fake must carry Intel's vendor ID."""
         res, _vk = self._run_query(FakeDevice(name="Intel Arc", vendor_id=0x8086, device_id=0xE20B,
@@ -905,6 +950,40 @@ class QueryTest(unittest.TestCase):
                 self.assertIs(vk_info.gfx90c_amd_windows(vendor, device, driver), want and driver == 1)
                 res, _vk = self._run_query(FakeDevice(vendor_id=vendor, device_id=device, driver_id=driver))
                 self.assertEqual((res["vendor_id"], res["device_id"], res["driver_id"]), (vendor, device, driver))
+                self.assertIs(res["barycentric_fallback"], want)
+
+    def test_barycentric_fallback_raphael_old_amd_driver(self):
+        """Raphael iGPU (PCI 1002:164E) under AMD's proprietary driver up to driverVersion 2.0.283 (31.0.22044.1,
+        compiler 23.20.44) returns a wrong third BaryCoordKHR. The bound is inclusive; unknown (None or 0) is no
+        fallback from this rule. Literal IDs, so a changed constant or table fails here."""
+        ver = vk_info.RAPHAEL_OLD_AMD_DRIVER_VERSION
+        self.assertEqual(ver, (2 << 22) | (0 << 12) | 283)
+        amd, prop, anv = vk_info.AMD_VENDOR_ID, vk_info.VK_DRIVER_ID_AMD_PROPRIETARY, vk_info.VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+        cases = (("exact_2.0.283", amd, 0x164E, prop, ver, True),
+                 ("one_patch_lower_2.0.282", amd, 0x164E, prop, ver - 1, True),
+                 ("patch_2.0.284", amd, 0x164E, prop, ver + 1, False),
+                 ("unknown_none", amd, 0x164E, prop, None, False),
+                 ("unreported_zero", amd, 0x164E, prop, 0, False),
+                 ("other_rdna2_0x13C0_same_version", amd, 0x13C0, prop, ver, False),
+                 ("radv", amd, 0x164E, 3, ver, False),
+                 ("amdvlk_open", amd, 0x164E, 2, ver, False),
+                 ("other_vendor_same_id", 0x10DE, 0x164E, prop, ver, False),
+                 ("gfx90c_unchanged_old", amd, 0x15E7, prop, ver, True),
+                 ("gfx90c_unchanged_newer", amd, 0x15E7, prop, ver + 1, True),
+                 ("anv_unchanged", 0x8086, 0xE20B, anv, None, True))
+        for label, vendor, device, driver, version, want in cases:
+            with self.subTest(case=label):
+                self.assertIs(vk_info.barycentric_fallback(vendor, device, driver, version), want)
+
+    def test_barycentric_fallback_raphael_old_amd_driver_reaches_the_query(self):
+        """The real device path passes the driverVersion read from VkPhysicalDeviceProperties."""
+        ver = vk_info.RAPHAEL_OLD_AMD_DRIVER_VERSION
+        for label, version, want in (("2.0.283", ver, True), ("2.0.282", ver - 1, True),
+                                     ("2.0.284", ver + 1, False), ("unreported", 0, False)):
+            with self.subTest(case=label):
+                res, _vk = self._run_query(FakeDevice(name="AMD Radeon(TM) Graphics", vendor_id=0x1002,
+                                                       device_id=0x164E, driver_id=1, driver_version=version))
+                self.assertEqual(res["device_id"], 0x164E)
                 self.assertIs(res["barycentric_fallback"], want)
 
     def test_barycentric_fallback_answer_is_for_the_runtime_gpu(self):
@@ -1018,6 +1097,12 @@ class QueryTest(unittest.TestCase):
 
         res_bad_utf8, _ = self._run_query(FakeDevice(name=b"GPU-\xff-Test\x00"))
         self.assertEqual(res_bad_utf8["device"], "GPU-\ufffd-Test")
+
+    def test_denorm_flush_to_zero_f32_property(self):
+        res_true, _ = self._run_query(FakeDevice(denorm_flush_to_zero_f32=True))
+        self.assertTrue(res_true["denorm_flush_to_zero_f32"])
+        res_false, _ = self._run_query(FakeDevice(denorm_flush_to_zero_f32=False))
+        self.assertFalse(res_false["denorm_flush_to_zero_f32"])
 
     def test_query_integrates_with_load_vulkan_cdll(self):
         vk = FakeVulkan(devices=(FakeDevice(name="Via CDLL"),))

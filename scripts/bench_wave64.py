@@ -15,7 +15,6 @@ native 64-wide subgroup, such as Apple Silicon. Every process must complete the 
 output hash; there is deliberately no claim that the hash was compared with a native Wave64 device.
 """
 import argparse
-import json
 import os
 import re
 import statistics
@@ -97,7 +96,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", default=os.path.join(ROOT, "runtime", "build"),
                     help="CMake build directory or a configuration directory such as RelWithDebInfo")
-    ap.add_argument("--llvm-mc", default=os.environ.get("LLVM_MC", "llvm-mc"))
+    # Empty means unset to build.py: mc_command() then finds llvm-mc on PATH or a versioned llvm-mc-<N>.
+    ap.add_argument("--llvm-mc", default=os.environ.get("LLVM_MC", ""))
     # Vulkan guarantees support for at least 65,535 groups along X in one dispatch.
     ap.add_argument("--groups", type=positive_int, default=65535)
     ap.add_argument("--reps", type=positive_int, default=30)

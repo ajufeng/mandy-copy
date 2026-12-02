@@ -135,6 +135,38 @@ class Classification(unittest.TestCase):
             "v_cmp_eq_u32_e32 vcc, 2, v0", "s_cbranch_vccz 3", "s_and_saveexec_b64 s[16:17], vcc",
             "v_add_nc_u32_e32 v6, 9, v6", "s_or_b64 exec, exec, s[16:17]"]), "A", [], [])
 
+    def test_a_uvote_under_nonzero_exec(self):
+        self.tier("ps_a_uvote_nz", ps([
+            "s_mov_b64 s[16:17], exec", "v_cmpx_lt_f32_e32 s0, v0", "s_cbranch_execz 5",
+            "v_cmp_eq_f32_e64 s[0:1], s4, -1.0", "s_and_b64 vcc, exec, s[0:1]", "s_cbranch_vccnz 1",
+            "v_add_f32_e32 v6, 1.0, v6", "s_mov_b64 exec, s[16:17]"]), "A", [], [])
+
+    def test_c_uvote_under_narrowed_exec_without_execz_guard(self):
+        self.tier("ps_c_uvote_no_guard", ps([
+            "s_mov_b64 s[16:17], exec", "v_cmpx_lt_f32_e32 s0, v0",
+            "v_cmp_eq_f32_e64 s[0:1], s4, -1.0", "s_and_b64 vcc, exec, s[0:1]", "s_cbranch_vccnz 1",
+            "v_add_f32_e32 v6, 1.0, v6", "s_mov_b64 exec, s[16:17]"]), "C", contains=["unsafe-vote-branch"])
+
+    def test_a_uvote_and_or_combine(self):
+        self.tier("ps_a_uvote_comb", ps([
+            "v_cmp_le_f32_e64 s[14:15], s12, 0", "v_cmp_le_f32_e64 s[16:17], s13, 0",
+            "s_and_b64 s[14:15], s[14:15], s[16:17]", "s_and_b64 vcc, exec, s[14:15]",
+            "s_cbranch_vccnz 1", "v_add_f32_e32 v6, 1.0, v6"]), "A", [], [])
+
+    def test_a_uvote_cselect_from_uniform_scc(self):
+        self.tier("ps_a_uvote_csel", ps([
+            "s_cmp_eq_u32 s17, 0", "s_cselect_b64 s[24:25], exec, 0",
+            "v_cmp_eq_f32_e64 s[18:19], s4, 0", "s_or_b64 s[24:25], s[18:19], s[24:25]",
+            "s_and_b64 vcc, exec, s[24:25]", "s_cbranch_vccnz 1",
+            "v_add_f32_e32 v6, 1.0, v6"]), "A", [], [])
+
+    def test_a_wqm_restore_keeps_uvote(self):
+        self.tier("ps_a_wqm_restore", ps([
+            "s_mov_b64 s[12:13], exec", "s_wqm_b64 exec, exec",
+            "s_and_b64 exec, exec, s[12:13]",
+            "v_cmp_lt_f32_e64 s[14:15], 0.5, s4", "s_and_b64 vcc, exec, s[14:15]",
+            "s_cbranch_vccz 1", "v_add_f32_e32 v6, 1.0, v6"]), "A", [], [])
+
     def test_a_loop_execnz_no_scalar_state(self):
         self.tier("ps_a_loop", ps([
             "v_and_b32_e32 v4, 3, v0", "v_add_nc_u32_e32 v10, 1, v4", "v_mov_b32_e32 v9, 0",
@@ -1330,22 +1362,38 @@ class PixelShaders(unittest.TestCase):
                     for c in range(4):
                         if exp[c] is not None:
                             self.assertEqual(w64[lane][c], exp[c], f"{name} wave64 lane {lane} c{c}")
-                if name == "ps_w64_c_readlane":
-                    with self.assertRaises(wi.UnsupportedConstruct):
-                        _run_ps_cut(asm, 32, push=push)
-                    continue
                 w32 = _run_ps_cut(asm, 32, push=push, memory=mem32)
                 if tier in ("A", "B"):
                     self.assertEqual(w32, w64)
                 else:
-                    self.assertNotEqual(w32, w64)
+                    none_diff = False
+                    for lane in range(64):
+                        x, y = _ps_xy(lane)
+                        exp = ref_fn(y * 64 + x)
+                        if w32[lane] is None:
+                            self.assertEqual(exp, (wg.CLEAR,) * 4, f"{name} wave32 lane {lane} was killed")
+                            continue
+                        for c in range(4):
+                            if exp[c] is not None:
+                                self.assertEqual(w32[lane][c], exp[c], f"{name} wave32 lane {lane} c{c}")
+                            elif w64[lane] is None or w32[lane][c] != w64[lane][c]:
+                                none_diff = True
+                    self.assertTrue(none_diff, f"{name}: tier C did not differ in any partition-dependent channel")
                 if "VKH_HEAP" in env:
-                    self.assertEqual(mem64[0], 16)
-                    self.assertEqual(mem32[0], 16)
-                    slots64 = {mem64[0x100 + 4 * k] for k in range(16)}
-                    slots32 = {mem32[0x100 + 4 * k] for k in range(16)}
-                    self.assertEqual(len(slots64), 16)
-                    self.assertEqual(slots64, slots32)
+                    expected_slots = {
+                        _ps_xy(lane)[1] * 64 + _ps_xy(lane)[0] + 1
+                        for lane in range(64)
+                        if _ps_xy(lane)[0] % 4 == 1
+                    }
+                    n_slots = len(expected_slots)
+                    self.assertEqual(mem64[0], n_slots)
+                    self.assertEqual(mem32[0], n_slots)
+                    slots64 = {mem64[0x100 + 4 * k] for k in range(n_slots)}
+                    slots32 = {mem32[0x100 + 4 * k] for k in range(n_slots)}
+                    self.assertEqual(slots64, expected_slots)
+                    self.assertEqual(slots32, expected_slots)
+                    self.assertNotIn(0x100 + 4 * n_slots, mem64)
+                    self.assertNotIn(0x100 + 4 * n_slots, mem32)
 
 
 class VcmpxDppExec(unittest.TestCase):
@@ -1366,6 +1414,108 @@ class VcmpxDppExec(unittest.TestCase):
         self.assertEqual(e32, ("C", ["cross-lane"], []))
         self.assertEqual(dpp, e32)
         self.assertNotIn("readlane-uniform", dpp[2])
+
+
+class ImageAtomics(unittest.TestCase):
+    def _tier(self, name, lines, tier, reasons=None, idioms=None):
+        (t, r, i), _ = meta_of(name, lines)
+        self.assertEqual(t, tier, f"{name}: tier {t}, reasons {r}, idioms {i}")
+        if reasons is not None:
+            self.assertEqual(sorted(r), sorted(reasons), name)
+        if idioms is not None:
+            self.assertEqual(sorted(i), sorted(idioms), name)
+
+    def test_operands_glc_and_non_glc(self):
+        import wave64_halves
+        v10_11 = {"k": "vgpr", "r": 10, "n": 2}
+        v11 = {"k": "vgpr", "r": 11, "n": 1}
+        v12_13 = {"k": "vgpr", "r": 12, "n": 2}
+        nsa = {"k": "vlist", "regs": [("v", 12), ("v", 13)]}
+        rsrc = {"k": "sgpr", "r": 0, "n": 8}
+
+        dests, srcs, defs, uses = wave64_halves.operands({
+            "op": "image_atomic_add", "args": [v11, v12_13, rsrc], "mods": ["dmask:0x1", "unorm"],
+        })
+        self.assertEqual(dests, [])
+        self.assertEqual(srcs, [v11, v12_13, rsrc])
+        self.assertEqual((defs, uses), ([], []))
+
+        dests, srcs, _, _ = wave64_halves.operands({
+            "op": "image_atomic_cmpswap", "args": [v10_11, nsa, rsrc], "mods": ["dmask:0x3", "glc"],
+        })
+        self.assertEqual(dests, [v10_11])
+        self.assertEqual(srcs, [v10_11, nsa, rsrc])
+
+    def test_a_uniform_image_atomic(self):
+        self._tier("ps_img_a", ps([
+            "v_mov_b32_e32 v11, s18", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            "v_mov_b32_e32 v6, v11"]), "A", [], [])
+
+    def test_c_lane_id_data(self):
+        self._tier("ps_img_c_data", ps([
+            *LANE_ID, "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v10, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm"]),
+            "C", ["lane-id"], [])
+
+    def test_c_lane_id_coord_vgpr_and_nsa(self):
+        self._tier("ps_img_c_coord_vec", ps([
+            *LANE_ID, "v_mov_b32_e32 v11, s18", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, v10",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm"]),
+            "C", ["lane-id"], [])
+        self._tier("ps_img_c_coord_nsa", ps([
+            *LANE_ID, "v_mov_b32_e32 v11, s18", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, v10",
+            "image_atomic_add v11, [v12, v13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm"]),
+            "C", ["lane-id"], [])
+
+    def test_c_lane_count_data(self):
+        self._tier("ps_img_c_cnt", ps([
+            "s_bcnt1_i32_b64 s20, exec", "v_mov_b32_e32 v11, s20", "v_mov_b32_e32 v12, s18",
+            "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm"]),
+            "C", ["lane-count"], [])
+
+    def test_c_glc_allocation_order_to_export(self):
+        self._tier("ps_img_c_glc", ps([
+            "v_mov_b32_e32 v11, 1", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc",
+            "v_mov_b32_e32 v6, v11"]), "C", ["allocation-order"], [])
+
+    def test_c_elected_constant_side_effect(self):
+        self._tier("ps_img_c_elect_const", ps([
+            "v_mbcnt_lo_u32_b32 v10, exec_lo, 0", "v_mbcnt_hi_u32_b32 v10, exec_hi, v10",
+            "v_cmp_eq_u32_e32 vcc, 0, v10", "s_and_saveexec_b64 s[14:15], vcc",
+            "v_mov_b32_e32 v11, 1", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            "s_or_b64 exec, exec, s[14:15]"]), "C", ["elected-side-effect"], ["elected-lane"])
+
+    def test_c_elected_aggregated_nonuniform_nsa_coord(self):
+        self._tier("ps_img_c_elect_nsa", ps([
+            "s_bcnt1_i32_b64 s20, exec", "v_mbcnt_lo_u32_b32 v10, exec_lo, 0",
+            "v_mbcnt_hi_u32_b32 v10, exec_hi, v10", "v_cmp_eq_u32_e32 vcc, 0, v10",
+            "s_and_saveexec_b64 s[14:15], vcc", "v_mov_b32_e32 v11, s20", "v_mov_b32_e32 v12, s18",
+            "v_mov_b32_e32 v13, v0",
+            "image_atomic_add v11, [v12, v13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            "s_or_b64 exec, exec, s[14:15]"]), "C", ["elected-lane"], ["aggregated-atomic", "elected-lane"])
+
+    def test_b_aggregated_image_atomic(self):
+        self._tier("ps_img_b_agg", ps([
+            "v_and_b32_e32 v4, 3, v0", "v_cmp_eq_u32_e32 vcc, 1, v4", "s_and_saveexec_b64 s[12:13], vcc",
+            "s_bcnt1_i32_b64 s20, exec", "v_mbcnt_lo_u32_b32 v10, exec_lo, 0", "v_mbcnt_hi_u32_b32 v10, exec_hi, v10",
+            "v_cmp_eq_u32_e32 vcc, 0, v10", "s_and_saveexec_b64 s[14:15], vcc", "v_mov_b32_e32 v11, s20",
+            "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc",
+            "s_or_b64 exec, exec, s[14:15]", "v_readfirstlane_b32 s21, v11", "v_add_nc_u32_e32 v14, s21, v10",
+            "v_lshlrev_b32_e32 v14, 2, v14", "buffer_store_dword v0, v14, s[0:3], 0 offen offset:256",
+            "s_mov_b64 exec, s[10:11]"]), "B", [], ["aggregated-atomic", "elected-lane"])
+
+    def test_c_stale_scalar_descriptor(self):
+        self._tier("ps_img_c_stale", ps([
+            "s_mov_b32 s2, 0", "v_cmp_gt_u32_e32 vcc, 40, v0", "s_cbranch_vccz 3",
+            "s_and_saveexec_b64 s[12:13], vcc", "s_mov_b32 s2, 1", "s_or_b64 exec, exec, s[12:13]",
+            "v_mov_b32_e32 v11, s18", "v_mov_b32_e32 v12, s18", "v_mov_b32_e32 v13, s19",
+            "image_atomic_add v11, v[12:13], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm"]),
+            "C", ["stale-scalar"], [])
 
 
 if __name__ == "__main__":

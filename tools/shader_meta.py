@@ -37,6 +37,15 @@ SGPR_RMW = (
 # Image instructions whose fourth operand a[3] is a 4-dword sampler descriptor (S#).
 SAMPLER_IMAGE_OPS = ("image_sample", "image_gather4", "image_get_lod")
 
+# Buffer/BDA/global/flat store and atomic ops that mutate GPU buffer memory (not image_store/image_atomic/ds_write).
+BUFFER_WRITE_PREFIXES = (
+    "buffer_store", "tbuffer_store", "buffer_atomic",
+    "global_store", "global_atomic",
+    "flat_store", "flat_atomic",
+    "s_store_", "s_buffer_store_",
+    "s_atomic", "s_buffer_atomic",
+)
+
 # Scalar shift-add instructions: s_lshlK_add_u32 sD, sIdx, sBase -> sD = (sIdx << K) + sBase.
 LSHL_ADD_SHIFT = {
     "s_lshl1_add_u32": 1,
@@ -165,11 +174,17 @@ def _split_operands(ins):
     if op in SGPR_RMW:
         reads = [r for x in a for r in _sgpr_regs(x)]
         return reads, _sgpr_regs(a[0])
-    if (op.startswith("v_") and "_co_" in op) or op in (
+    if op.startswith(("s_atomic_", "s_buffer_atomic_")):
+        # SMEM atomics always read a[0] (operand data) and only write a[0] back when glc is set.
+        reads = [r for x in a for r in _sgpr_regs(x)]
+        writes = _sgpr_regs(a[0]) if "glc" in ins.get("mods", ()) else []
+        return reads, writes
+    if ((op.startswith("v_") and "_co_" in op) or op in (
         "v_mad_u64_u32", "v_mad_i64_i32", "v_div_scale_f32", "v_div_scale_f64",
-    ):
+    )) and len(a) >= 4:
         # vdst in a[0], scalar carry/scale-out dst in a[1], sources in a[2:].
-        writes = _sgpr_regs(a[0]) + (_sgpr_regs(a[1]) if len(a) > 1 else [])
+        # (3-operand short forms like `v_add_co_ci_u32 vD, src0, src1` use implicit VCC and fall through.)
+        writes = _sgpr_regs(a[0]) + _sgpr_regs(a[1])
         reads = [r for x in a[2:] for r in _sgpr_regs(x)]
         return reads, writes
     reads = [r for x in a[1:] for r in _sgpr_regs(x)]
@@ -215,15 +230,82 @@ def _fold_scalar_alu(op, x, y):
         offset = y & 31
         width = min((y >> 16) & 0x7F, 32 - offset)
         return ((x & 0xFFFFFFFF) >> offset) & ((1 << width) - 1)
+    if op == "s_bfe_i32":
+        offset = y & 31
+        width = min((y >> 16) & 0x7F, 32 - offset)
+        if width == 0:
+            return 0
+        raw = ((x & 0xFFFFFFFF) >> offset) & ((1 << width) - 1)
+        sign_bit = 1 << (width - 1)
+        return ((raw ^ sign_bit) - sign_bit) & 0xFFFFFFFF
     if op == "s_min_u32":
         return min(x & 0xFFFFFFFF, y & 0xFFFFFFFF)
     if op == "s_max_u32":
         return max(x & 0xFFFFFFFF, y & 0xFFFFFFFF)
+    if op in ("s_min_i32", "s_max_i32"):
+        xu, yu = x & 0xFFFFFFFF, y & 0xFFFFFFFF
+        sx = xu - 0x100000000 if xu & 0x80000000 else xu
+        sy = yu - 0x100000000 if yu & 0x80000000 else yu
+        return (min(sx, sy) if op == "s_min_i32" else max(sx, sy)) & 0xFFFFFFFF
+    if op == "s_pack_ll_b32_b16":
+        return ((x & 0xFFFF) | ((y & 0xFFFF) << 16)) & 0xFFFFFFFF
+    if op == "s_pack_lh_b32_b16":
+        return ((x & 0xFFFF) | (y & 0xFFFF0000)) & 0xFFFFFFFF
+    if op == "s_pack_hh_b32_b16":
+        return (((x & 0xFFFFFFFF) >> 16) | (y & 0xFFFF0000)) & 0xFFFFFFFF
     return None
 
 
 def _valid_stride(n):
     return isinstance(n, int) and 4 <= n <= 4096 and n % 4 == 0
+
+
+def _trace_vsharp_write_slot(sym, a_op):
+    """Return integer root/table descriptor slot offset if V# operand `a_op` is statically traceable, else None."""
+    slots = _sgpr_slots(a_op, 4)
+    if slots is None:
+        return None
+    tags = [_slot_tag(sym, s) for s in slots]
+    if all(t is not None and t[0] == "user" for t in tags):
+        u0 = tags[0][1]
+        if all(tags[i][1] == u0 + i for i in range(4)):
+            return u0
+    if all(t is not None and t[0] == "table_desc" for t in tags):
+        base_u, off0 = tags[0][1], tags[0][2]
+        if all(tags[i][1] == base_u and tags[i][2] == off0 + 4 * i for i in range(4)):
+            return off0
+    return None
+
+
+def _trace_ptr_write_slot(sym, a_op):
+    """Return integer root SGPR offset if a 64-bit BDA pointer operand is a direct user SGPR pair, else None."""
+    slots = _sgpr_slots(a_op, 2)
+    if slots is None:
+        return None
+    t0, t1 = _slot_tag(sym, slots[0]), _slot_tag(sym, slots[1])
+    if t0 is not None and t0[0] == "user" and ((t1 is not None and t1[0] == "user") or t1 == ("const", 0)):
+        return t0[1]
+    return None
+
+
+def _sload_const_offset(sym, ins):
+    """Constant byte offset of an s_load_dword* instruction, or None if dynamic."""
+    a = ins["args"]
+    off = 0
+    for m in ins.get("mods", ()):
+        if m.startswith("offset:"):
+            try:
+                off += int(m.split(":", 1)[1], 0)
+            except ValueError:
+                return None
+    if len(a) >= 3:
+        c = _const_of(sym, a[2])
+        if c is None or c >= 0x100000:
+            return None
+        off += c
+    if off < 0 or off >= 0x100000:
+        return None
+    return off & ~3
 
 
 def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
@@ -233,9 +315,28 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
     if not a:
         return
 
-    # Record pointer, descriptor, stride and literal-sampler observations BEFORE writes clobber operands.
+    # Record pointer, descriptor, stride, buffer-write and literal-sampler observations BEFORE writes clobber operands.
     if events is not None:
-        if op.startswith(("s_load_dword", "s_store_dword")) and len(a) >= 2:
+        if op.startswith(BUFFER_WRITE_PREFIXES):
+            events["writes_buffer"] = True
+            slot = None
+            if op.startswith(("buffer_store", "tbuffer_store", "buffer_atomic")) and len(a) >= 3:
+                slot = _trace_vsharp_write_slot(sym, a[2])
+            elif op.startswith(("s_buffer_store_", "s_buffer_atomic")) and len(a) >= 2:
+                slot = _trace_vsharp_write_slot(sym, a[1])
+            elif op.startswith(("s_store_", "s_atomic")) and len(a) >= 2:
+                slot = _trace_ptr_write_slot(sym, a[1])
+            elif op.startswith("global_store") and len(a) >= 3:
+                slot = _trace_ptr_write_slot(sym, a[2])
+            elif op.startswith("global_atomic_"):
+                saddr_idx = 3 if "glc" in ins.get("mods", ()) else 2
+                if len(a) > saddr_idx:
+                    slot = _trace_ptr_write_slot(sym, a[saddr_idx])
+            if slot is not None:
+                events["buffer_write_slots"].add(slot)
+            else:
+                events["buffer_write_dynamic"] = True
+        if op.startswith(("s_load_dword", "s_store_dword", "s_atomic_")) and len(a) >= 2:
             slots = _sgpr_slots(a[1], 2)
             if slots is not None:
                 is_desc_width = op in ("s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16")
@@ -245,7 +346,7 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
                         events["strides"].update(ptr_stride.get(slots[0], ()))
                     if len(a) >= 3 and a[2]["k"] == "sgpr" and a[2].get("n", 1) == 1:
                         events["strides"].update(scale.get(a[2]["r"], ()))
-        elif op.startswith(("s_buffer_load_dword", "s_buffer_store_dword")) and len(a) >= 2:
+        elif op.startswith(("s_buffer_load_dword", "s_buffer_store_dword", "s_buffer_atomic_")) and len(a) >= 2:
             slots = _sgpr_slots(a[1], 4)
             if slots is not None:
                 tags = [_slot_tag(sym, s) for s in slots]
@@ -265,13 +366,16 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
                 slots = _sgpr_slots(a[saddr_idx], 2)
                 if slots is not None:
                     _record_ptr_pair(events, sym, slots, is_desc_width=False)
-        elif op.startswith(("buffer_load", "buffer_store", "buffer_atomic", "tbuffer_")) and len(a) >= 3:
-            slots = _sgpr_slots(a[2], 4)
-            if slots is not None:
-                tags = [_slot_tag(sym, s) for s in slots]
-                if all(t is not None and t[0] == "user" for t in tags):
-                    for t in tags:
-                        events["vsharp"].add(t[1])
+        elif op.startswith(("buffer_load", "buffer_store", "buffer_atomic", "tbuffer_")):
+            # buffer_load_* / tbuffer_load_* with `lds` omit vdata: operands are (vaddr, srsrc, soffset).
+            srsrc_idx = 1 if (op.startswith(("buffer_load", "tbuffer_load")) and "lds" in ins.get("mods", ())) else 2
+            if len(a) > srsrc_idx:
+                slots = _sgpr_slots(a[srsrc_idx], 4)
+                if slots is not None:
+                    tags = [_slot_tag(sym, s) for s in slots]
+                    if all(t is not None and t[0] == "user" for t in tags):
+                        for t in tags:
+                            events["vsharp"].add(t[1])
         elif op.startswith("image_") and len(a) >= 3:
             slots = _sgpr_slots(a[2], 8, exact=False)
             if slots is not None:
@@ -284,13 +388,32 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
                 if s_slots is not None:
                     tags = [_slot_tag(sym, s) for s in s_slots]
                     if all(t is not None and t[0] == "const" for t in tags):
-                        events["literal_samplers"].add(tuple(t[1] for t in tags))
+                        words = tuple(t[1] for t in tags)
+                        events["literal_samplers"].add(words)
+                        events["literal_sampler_sites"][id(ins)] = words
                     elif all(t is not None and t[0] == "user" for t in tags):
                         for t in tags:
                             events["ssharp"].add(t[1])
 
     # Track VGPR index scaling (e.g. v_lshlrev_b32 -> v_readfirstlane_b32 -> s_load_dwordx8).
-    if a[0]["k"] == "vgpr" and not op.startswith(NO_SGPR_DST) and not op.startswith("v_cmp"):
+    if op == "v_swap_b32" and len(a) >= 2 and a[0]["k"] == "vgpr" and a[1]["k"] == "vgpr":
+        r0, r1 = a[0]["r"], a[1]["r"]
+        s0, s1 = vscale.get(r0), vscale.get(r1)
+        if s1:
+            vscale[r0] = s1
+        else:
+            vscale.pop(r0, None)
+        if s0:
+            vscale[r1] = s0
+        else:
+            vscale.pop(r1, None)
+    elif op in ("v_movreld_b32", "v_movrelsd_b32", "v_movrelsd_2_b32", "v_swaprel_b32"):
+        bases = [x["r"] for x in (a[:2] if op == "v_swaprel_b32" else a[:1]) if x["k"] == "vgpr"]
+        if bases:
+            lo = min(bases)
+            for r in [r for r in vscale if r >= lo]:
+                vscale.pop(r, None)
+    elif a[0]["k"] == "vgpr" and not op.startswith(NO_SGPR_DST) and not op.startswith("v_cmp"):
         vd = a[0]["r"]
         vn = a[0].get("n", 1)
         new_vs = frozenset()
@@ -326,7 +449,17 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
     new_scale = {}
     new_pstride = {}
 
-    if op == "s_mov_b32" and len(a) >= 2 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
+    if op.startswith("s_load_dword") and len(a) >= 2:
+        ptr_slots = _sgpr_slots(a[1], 2)
+        if ptr_slots is not None:
+            t0, t1 = _slot_tag(sym, ptr_slots[0]), _slot_tag(sym, ptr_slots[1])
+            if t0 is not None and t0[0] == "user" and ((t1 is not None and t1[0] == "user") or t1 == ("const", 0)):
+                off = _sload_const_offset(sym, ins)
+                if off is not None:
+                    dst_slots = _sgpr_regs(a[0])
+                    for i, dr in enumerate(dst_slots):
+                        new_sym[dr] = ("table_desc", t0[1], off + 4 * i)
+    elif op == "s_mov_b32" and len(a) >= 2 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
         d = a[0]["r"]
         c = _const_of(sym, a[1])
         if c is not None:
@@ -371,6 +504,16 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
         if c is not None:
             signed = c - 0x100000000 if c & 0x80000000 else c
             new_sym[a[0]["r"]] = ("const", abs(signed) & 0xFFFFFFFF)  # abs(0x80000000) stays 0x80000000
+    elif op in ("s_sext_i32_i8", "s_sext_i32_i16") and len(a) >= 2 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
+        c = _const_of(sym, a[1])
+        if c is not None:
+            if op == "s_sext_i32_i8":
+                b = c & 0xFF
+                val = ((b ^ 0x80) - 0x80) & 0xFFFFFFFF
+            else:
+                h = c & 0xFFFF
+                val = ((h ^ 0x8000) - 0x8000) & 0xFFFFFFFF
+            new_sym[a[0]["r"]] = ("const", val)
     elif op == "v_readfirstlane_b32" and len(a) >= 2 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
         if a[1]["k"] == "vgpr" and a[1].get("n", 1) == 1 and a[1]["r"] in vscale:
             new_scale[a[0]["r"]] = vscale[a[1]["r"]]
@@ -387,7 +530,7 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             cx, cy = _const_of(sym, a[1]), _const_of(sym, a[2])
             if cx is not None and cy is not None:
                 new_sym[d] = ("const", ((cx << LSHL_ADD_SHIFT[op]) + cy) & 0xFFFFFFFF)
-    elif op in ("s_add_u32", "s_add_i32", "s_sub_u32", "s_sub_i32") and len(a) >= 3 and a[0]["k"] == "sgpr":
+    elif op in ("s_add_u32", "s_add_i32", "s_sub_u32", "s_sub_i32") and len(a) >= 3 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
         d = a[0]["r"]
         cx, cy = _const_of(sym, a[1]), _const_of(sym, a[2])
         if cx is not None and cy is not None:
@@ -396,10 +539,10 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             tx = sym.get(a[1]["r"]) if a[1]["k"] == "sgpr" and a[1].get("n", 1) == 1 else None
             ty = sym.get(a[2]["r"]) if a[2]["k"] == "sgpr" and a[2].get("n", 1) == 1 else None
             ux, uy = _user_of(tx), _user_of(ty)
-            sx = scale.get(a[1]["r"], frozenset()) if a[1]["k"] == "sgpr" else frozenset()
-            sy = scale.get(a[2]["r"], frozenset()) if a[2]["k"] == "sgpr" else frozenset()
-            psx = ptr_stride.get(a[1]["r"], frozenset()) if a[1]["k"] == "sgpr" else frozenset()
-            psy = ptr_stride.get(a[2]["r"], frozenset()) if a[2]["k"] == "sgpr" else frozenset()
+            sx = scale.get(a[1]["r"], frozenset()) if a[1]["k"] == "sgpr" and a[1].get("n", 1) == 1 else frozenset()
+            sy = scale.get(a[2]["r"], frozenset()) if a[2]["k"] == "sgpr" and a[2].get("n", 1) == 1 else frozenset()
+            psx = ptr_stride.get(a[1]["r"], frozenset()) if a[1]["k"] == "sgpr" and a[1].get("n", 1) == 1 else frozenset()
+            psy = ptr_stride.get(a[2]["r"], frozenset()) if a[2]["k"] == "sgpr" and a[2].get("n", 1) == 1 else frozenset()
             if ux is not None and uy is None:
                 new_sym[d] = ("user_off", ux)
                 if psx or sy:
@@ -412,7 +555,7 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
                 new_scale[d] = sx
             elif op.startswith("s_add") and sy and cx is not None:
                 new_scale[d] = sy
-    elif op in ("s_addc_u32", "s_subb_u32") and len(a) >= 3 and a[0]["k"] == "sgpr":
+    elif op in ("s_addc_u32", "s_subb_u32") and len(a) >= 3 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
         d = a[0]["r"]
         tx = sym.get(a[1]["r"]) if a[1]["k"] == "sgpr" and a[1].get("n", 1) == 1 else None
         ty = sym.get(a[2]["r"]) if a[2]["k"] == "sgpr" and a[2].get("n", 1) == 1 else None
@@ -426,7 +569,9 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             new_sym[d] = ("const", 0)
     elif op in ("s_lshl_b32", "s_lshr_b32", "s_mul_i32", "s_and_b32", "s_or_b32", "s_xor_b32",
                 "s_andn2_b32", "s_orn2_b32", "s_nand_b32", "s_nor_b32", "s_xnor_b32", "s_ashr_i32",
-                "s_bfm_b32", "s_bfe_u32", "s_min_u32", "s_max_u32") and len(a) >= 3 and a[0]["k"] == "sgpr":
+                "s_bfm_b32", "s_bfe_u32", "s_bfe_i32", "s_min_u32", "s_max_u32",
+                "s_min_i32", "s_max_i32", "s_pack_ll_b32_b16", "s_pack_lh_b32_b16",
+                "s_pack_hh_b32_b16") and len(a) >= 3 and a[0]["k"] == "sgpr" and a[0].get("n", 1) == 1:
         d = a[0]["r"]
         cx, cy = _const_of(sym, a[1]), _const_of(sym, a[2])
         if cx is not None and cy is not None:
@@ -477,7 +622,7 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             ptr_stride.pop(r, None)
 
 
-def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
+def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=(), extra=None):
     """Analyse reachable RDNA2 basic blocks for user-SGPR reads/kinds, descriptor strides and literal samplers.
 
     Returns a dict with:
@@ -490,7 +635,8 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
     nblk = len(blocks)
     if nblk == 0:
         return {"user_sgpr_reads": [], "descriptor_strides": [], "literal_samplers": [],
-                "table_loads": False, "truncates_high": False}
+                "table_loads": False, "truncates_high": False,
+                "writes_buffer": False, "buffer_write_slots": []}
     sys_set = frozenset(system_sgprs)
     user_range = {r for r in range(user_sgpr_limit) if r not in sys_set}
 
@@ -564,8 +710,12 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
         "ssharp": set(),
         "strides": set(),
         "literal_samplers": set(),
+        "literal_sampler_sites": {},
         "table_loads": False,
         "truncates_high": False,
+        "writes_buffer": False,
+        "buffer_write_slots": set(),
+        "buffer_write_dynamic": False,
     }
     for b in range(nblk):
         if entry_written[b] is None:
@@ -614,12 +764,25 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
             row["pair"] = pairs[r]
         user_reads.append(row)
 
+    if extra is not None:
+        extra["literal_sampler_sites"] = events["literal_sampler_sites"]
+
+    writes_buffer = bool(events["writes_buffer"])
+    if not writes_buffer:
+        write_slots = []
+    elif events["buffer_write_dynamic"]:
+        write_slots = "dynamic"
+    else:
+        write_slots = sorted(events["buffer_write_slots"])
+
     return {
         "user_sgpr_reads": user_reads,
         "descriptor_strides": sorted(events["strides"]),
         "literal_samplers": [list(s) for s in sorted(events["literal_samplers"])],
         "table_loads": events["table_loads"],
         "truncates_high": events["truncates_high"],
+        "writes_buffer": writes_buffer,
+        "buffer_write_slots": write_slots,
     }
 
 
@@ -714,7 +877,7 @@ def fspx_state_sha256_file(disasm_path, name):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def collect(disasm_path, name, blocks, succ, user_sgpr_limit=32, system_sgprs=()):
+def collect(disasm_path, name, blocks, succ, user_sgpr_limit=32, system_sgprs=(), extra=None):
     """Collect all build-time runtime metadata for one translated shader."""
     meta = {}
     digest = fssm_sha256_file(disasm_path, name)
@@ -737,13 +900,15 @@ def collect(disasm_path, name, blocks, succ, user_sgpr_limit=32, system_sgprs=()
     if "input_signature" in dxbc_info:
         meta["input_signature"] = dxbc_info["input_signature"]
 
-    ins_info = analyse_instructions(blocks, succ, user_sgpr_limit=user_sgpr_limit, system_sgprs=system_sgprs)
+    ins_info = analyse_instructions(blocks, succ, user_sgpr_limit=user_sgpr_limit, system_sgprs=system_sgprs, extra=extra)
     if ins_info["user_sgpr_reads"]:
         meta["user_sgpr_reads"] = ins_info["user_sgpr_reads"]
     if ins_info["descriptor_strides"]:
         meta["descriptor_strides"] = ins_info["descriptor_strides"]
     if ins_info["literal_samplers"]:
         meta["literal_samplers"] = ins_info["literal_samplers"]
+    meta["writes_buffer"] = ins_info["writes_buffer"]
+    meta["buffer_write_slots"] = ins_info["buffer_write_slots"]
 
     has_sfi0 = "sfi0_resource_heap_directly_indexed" in dxbc_info
     if has_sfi0 or ins_info["table_loads"] or ins_info["truncates_high"]:

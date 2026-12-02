@@ -1092,6 +1092,7 @@ int main(int argc, char** argv) {
     LOADI(vkEnumeratePhysicalDevices); LOADI(vkGetPhysicalDeviceProperties); LOADI(vkCreateDevice);
     LOADI(vkGetPhysicalDeviceProperties2);
     LOADI(vkGetDeviceProcAddr); LOADI(vkEnumerateDeviceExtensionProperties); LOADI(vkGetPhysicalDeviceFeatures2);
+    LOADI(vkGetPhysicalDeviceFormatProperties);
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, nullptr);
     if (n == 0) { std::fprintf(stderr, "no Vulkan physical devices found\n"); return 1; }
@@ -1167,6 +1168,10 @@ int main(int argc, char** argv) {
 #endif
     VkPhysicalDeviceShaderClockFeaturesKHR clock{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
     const bool ext_clock = link(&clock, reinterpret_cast<VkBaseOutStructure*>(&clock), VK_KHR_SHADER_CLOCK_EXTENSION_NAME, want_clock);
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    const bool ext_i64_img = link(&image_atomic_int64, reinterpret_cast<VkBaseOutStructure*>(&image_atomic_int64),
+                                  VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME, true);
     VkPhysicalDeviceDiagnosticsConfigFeaturesNV diag_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
     const bool ext_diag = link(&diag_features, reinterpret_cast<VkBaseOutStructure*>(&diag_features),
                                VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME, nv_diagnostics);
@@ -1198,6 +1203,19 @@ int main(int argc, char** argv) {
     // robustImageAccess where supported (for 1D and 3D storage views), so its queried value is kept.
     f2.features.robustBufferAccess = VK_FALSE;
     f12.scalarBlockLayout = VK_FALSE;
+    bool r64ui_atomics = false;
+    if (ext_i64_img) {
+        image_atomic_int64.sparseImageInt64Atomics = VK_FALSE;
+        VkFormatProperties r64{};
+        if (vkGetPhysicalDeviceFormatProperties)
+            vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R64_UINT, &r64);
+        constexpr VkFormatFeatureFlags kR64AtomicFeatures =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+        r64ui_atomics = f2.features.shaderInt64 == VK_TRUE &&
+                        image_atomic_int64.shaderImageInt64Atomics == VK_TRUE &&
+                        (r64.optimalTilingFeatures & kR64AtomicFeatures) == kR64AtomicFeatures;
+        if (!r64ui_atomics) image_atomic_int64.shaderImageInt64Atomics = VK_FALSE;
+    }
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
     if (ext_mesh && mesh.meshShader) {
         VkPhysicalDeviceProperties2 mesh_device_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -1286,6 +1304,8 @@ int main(int argc, char** argv) {
                 return "no " + feat;
             if (feat == "shaderStorageImageArrayDynamicIndexing" && !f2.features.shaderStorageImageArrayDynamicIndexing)
                 return "no " + feat;
+            if (feat == "shaderImageInt64Atomics" && !r64ui_atomics)
+                return "no VK_EXT_shader_image_atomic_int64 (shaderImageInt64Atomics)";
             // A device without the OpFmaKHR width can reject the module itself, so skip before vkCreateShaderModule.
             if (feat == "shaderFmaFloat32") {
 #ifdef VK_KHR_SHADER_FMA_EXTENSION_NAME
@@ -1324,7 +1344,7 @@ int main(int argc, char** argv) {
 #endif
         }
         // Execution modes the translator declares (SignedZeroInfNanPreserve 32, and 64 with Float64;
-        // DenormPreserve 16) need a device property, not a feature.
+        // DenormPreserve 16; DenormFlushToZero 32) need a device property, not a feature.
         for (const auto& fc : meta.float_controls) {
             if (fc == "shaderSignedZeroInfNanPreserveFloat32") {
                 if (!indexed.shaderSignedZeroInfNanPreserveFloat32) return "no " + fc;
@@ -1332,6 +1352,8 @@ int main(int argc, char** argv) {
                 if (!indexed.shaderSignedZeroInfNanPreserveFloat64) return "no " + fc;
             } else if (fc == "shaderDenormPreserveFloat16") {
                 if (!indexed.shaderDenormPreserveFloat16) return "no " + fc;
+            } else if (fc == "shaderDenormFlushToZeroFloat32") {
+                if (!indexed.shaderDenormFlushToZeroFloat32) return "no " + fc;
             } else {
                 return "unknown float control " + fc;
             }
@@ -1349,8 +1371,15 @@ int main(int argc, char** argv) {
             if (feat == "shaderDrawParameters" && !f11.shaderDrawParameters) return "no shaderDrawParameters";
             if (feat == "bufferDeviceAddress" && !f12.bufferDeviceAddress) return "no bufferDeviceAddress";
             if (feat == "runtimeDescriptorArray" && !f12.runtimeDescriptorArray) return "no runtimeDescriptorArray";
+            if (feat == "vulkanMemoryModel" && !f12.vulkanMemoryModel) return "no vulkanMemoryModel";
+            if (feat == "vulkanMemoryModelDeviceScope" &&
+                !(f12.vulkanMemoryModel && f12.vulkanMemoryModelDeviceScope))
+                return "no vulkanMemoryModelDeviceScope";
             if (feat == "shaderImageGatherExtended" && !f2.features.shaderImageGatherExtended) return "no shaderImageGatherExtended";
             if (feat == "shaderResourceMinLod" && !f2.features.shaderResourceMinLod) return "no shaderResourceMinLod";
+            if (feat == "shaderIntegerDotProduct" &&
+                !(props.apiVersion >= VK_API_VERSION_1_3 && f13.shaderIntegerDotProduct))
+                return "no shaderIntegerDotProduct";
             if (props.apiVersion < VK_API_VERSION_1_3) {
                 if (feat == "shaderStorageImageWriteWithoutFormat" && !f2.features.shaderStorageImageWriteWithoutFormat)
                     return "no shaderStorageImageWriteWithoutFormat";
@@ -1363,6 +1392,7 @@ int main(int argc, char** argv) {
 
     // Use the runtime's set-0 layout and sizing rules. The translator does not declare the runtime-only MS SRVs.
     leonida::BindlessFeatures bindless{};
+    bindless.shader_image_int64_atomics = r64ui_atomics;
     std::function<bool(const leonida::BindlessFeatures&)> layout_supported;
     if (vkGetDescriptorSetLayoutSupport)
         layout_supported = [&](const leonida::BindlessFeatures& candidate) {
@@ -1479,6 +1509,7 @@ int main(int argc, char** argv) {
     leonida::LargeModuleGate large_gate(
         large_parallel == 0 ? available_memory / 4 * 3 : UINT64_MAX,
         large_parallel == 0 ? jobs : std::min<unsigned>(large_parallel, jobs));
+    leonida::LargeModuleQueue work_queue(large_gate, work.size());   // a large module that must wait frees its thread
     if (large_module_bytes) {
         if (large_exclusive)
             std::fprintf(stderr, "large modules (over %zu bytes): one at a time, the other threads waiting\n",
@@ -1494,7 +1525,7 @@ int main(int argc, char** argv) {
     std::map<std::string, uint32_t> modules_ok, modules_bad, big_skipped;
     std::map<std::string, StageStats> stats;
     std::map<std::string, VkShaderModule> stub_cache;
-    std::atomic<size_t> next{0}, done{0};
+    std::atomic<size_t> done{0};
     std::atomic<uint32_t> total_pipes_done{0};
     // What each worker is doing in the driver: creating the shader module, then creating its pipeline.
     struct InFlight {
@@ -1622,7 +1653,8 @@ int main(int argc, char** argv) {
     };
 
     auto worker = [&] {
-        for (size_t k; (k = next++) < work.size();) {
+        while (auto claim = work_queue.take()) {   // its ticket is left after the module and its pipeline are gone
+            const size_t k = claim->index;
             const std::string& name = *work[k].first;
             const ShaderMeta& meta = *work[k].second;
             const std::string& stage = meta.stage;
@@ -1673,13 +1705,11 @@ int main(int argc, char** argv) {
             const bool isolated = large_module_bytes && std::cmp_greater(file_size, large_module_bytes);
             std::unique_lock exclusive(compile_gate, std::defer_lock);
             std::shared_lock parallel(compile_gate, std::defer_lock);
-            leonida::LargeModuleGate::Ticket large_ticket;   // left after the module and its pipeline are gone
             if (large_exclusive) {
                 if (isolated) exclusive.lock();
                 else if (large_module_bytes) parallel.lock();
-            } else if (isolated) {
-                large_ticket = leonida::LargeModuleGate::Ticket(large_gate,
-                                                                leonida::large_module_estimate(file_size));
+            } else if (isolated && !work_queue.admit(*claim, leonida::large_module_estimate(file_size))) {
+                continue;   // not within the budget yet: put back, and this thread takes the next module
             }
             {   // in flight from here: vkCreateShaderModule can also take long or die in the driver
                 std::lock_guard<std::mutex> g(mu);

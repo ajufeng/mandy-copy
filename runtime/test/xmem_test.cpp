@@ -8,6 +8,7 @@
 // nothing committed, and one trace event per distinct (type, size). XMemVirtualAlloc accepts attribute words and console
 // graphics protection bits and commits 2 MiB guest pages; the placeholder flags pass through; physical pages keep their
 // contents across unmap and remap, alias when mapped twice, and scatter-map per address.
+#include "test_temp_dir.h"
 #include "xmem_section_state.h"
 #include <windows.h>
 #include <malloc.h>
@@ -31,6 +32,8 @@
 #include "startup_trace.h"
 #include "xmem.h"
 #include "../src/title_page_watch.h"
+#include "../src/title_mirror_space.h"
+#include <memory>
 
 // The process heap as test_heap_lock_faults needs it (the same gate as d3d12_existing_heap_test's): an allocation that
 // waits while a thread holds the heap's lock. The NT heap's low-fragmentation front end serves most small sizes
@@ -693,10 +696,32 @@ bool access_faults(volatile uint32_t* address, bool write);
 
 // The same hook on a GPU-only destination: the title reserves a CPU-mappable range and a GPU-only one of the same size
 // right after it (title_gpu_views), and the D3D12 layer reads the GPU-only range's memory at the CPU range's address.
-// A batch copy onto the GPU-only range maps the same pages at the CPU range too, so that memory becomes readable there.
+// A batch copy onto the GPU-only range gives both its pages and the paired CPU pages their physical pages in xmem's
+// table alone: no host view at either, as on the console, where the call edits GPU page tables only. The host reads
+// and writes them through their frames (src/title_frames.h), and guards them at their physical pages' host views. No
+// host map at all for a paired range (rt::xmem::slot31_mapping_counts).
 void test_copy_page_mappings_cpu_view(const PhysicalApi& api) {
     const auto copy = rt::xmem::copy_page_mappings_fn;
     if (!copy) return;  // test_copy_page_mappings reports it
+    rt::xmem::Slot31Counts base{};
+    rt::xmem::slot31_mapping_counts(base);
+    const auto counted = [&](uint64_t gpu_pages, uint64_t twin_pages, uint64_t kept, uint64_t unpaired,
+                             uint64_t replaced) {
+        rt::xmem::Slot31Counts c{};
+        rt::xmem::slot31_mapping_counts(c);
+        const bool ok = c.gpu_pages - base.gpu_pages == gpu_pages && c.twin_pages - base.twin_pages == twin_pages &&
+                        c.twins_kept - base.twins_kept == kept && c.unpaired_pages - base.unpaired_pages == unpaired &&
+                        c.views_replaced - base.views_replaced == replaced;
+        if (!ok)
+            std::fprintf(stderr, "  slot-31 pages so far: %llu GPU-only and %llu twins by table, %llu twins kept, %llu "
+                                 "unpaired and %llu views replaced by host\n",
+                         static_cast<unsigned long long>(c.gpu_pages - base.gpu_pages),
+                         static_cast<unsigned long long>(c.twin_pages - base.twin_pages),
+                         static_cast<unsigned long long>(c.twins_kept - base.twins_kept),
+                         static_cast<unsigned long long>(c.unpaired_pages - base.unpaired_pages),
+                         static_cast<unsigned long long>(c.views_replaced - base.views_replaced));
+        return ok;
+    };
     constexpr uint64_t kPool = 2, kPair = 3;
     auto* const pool = static_cast<uint8_t*>(api.virtual_alloc(
         nullptr, kPool * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
@@ -717,50 +742,228 @@ void test_copy_page_mappings_cpu_view(const PhysicalApi& api) {
     check(api.map(pool, kPool, pages) == pool, "the pool maps its pages");
     for (uint64_t i = 0; i < kPool; ++i) fill_page(pool + i * kPage64k, 0x7300u + static_cast<uint32_t>(i));
 
-    // A run onto the GPU-only range: its CPU range shows the same bytes. Each page is read under a guard first, so a
-    // page left reserved fails its check instead of faulting the test (Wine's VirtualQuery does not report a view
-    // mapped into a placeholder as committed, so the state is not asked for).
+    // Each page is read under a guard first, so a page left reserved fails its check instead of faulting the test
+    // (Wine's VirtualQuery does not report a view mapped into a placeholder as committed, so the state is not asked
+    // for). A table page is read through its frame.
     const auto readable = [](const uint8_t* page) {
         return !access_faults(reinterpret_cast<volatile uint32_t*>(const_cast<uint8_t*>(page)), false);
     };
-    check(copy(gpu, pool, kPool, false), "a run of pool pages maps onto the GPU-only range");
-    check(readable(gpu) && page_holds(gpu, 0x7300u), "the GPU-only range shows the pool pages");
-    check(readable(cpu) && readable(cpu + kPage64k), "the paired CPU range is readable after the copy");
-    check(readable(cpu) && readable(cpu + kPage64k) && page_holds(cpu, 0x7300u) && page_holds(cpu + kPage64k, 0x7301u),
-          "the paired CPU range shows the same bytes as the pool");
-    check(!readable(cpu + 2 * kPage64k), "a CPU page past the copied run stays unmapped");
-    if (readable(cpu + kPage64k)) {
-        static_cast<volatile uint32_t*>(static_cast<void*>(cpu + kPage64k))[1] = 0xc0ffee32;
-        check(read_u32(pool + kPage64k, 4) == 0xc0ffee32 && read_u32(gpu + kPage64k, 4) == 0xc0ffee32,
-              "a write at the CPU range is seen in the pool and the GPU-only range: one memory");
-    }
+    const auto frame_holds = [](const uint8_t* page, uint32_t tag) {
+        leonida::title_frames::Frame frame;
+        return leonida::title_frames::find(reinterpret_cast<uintptr_t>(page), frame) && page_holds(frame.bytes, tag);
+    };
+    const auto backed = [](const uint8_t* page) { return leonida::title_frames::backed(reinterpret_cast<uintptr_t>(page)); };
+    const auto frame_word = [](const uint8_t* at) {
+        leonida::title_frames::Frame frame;
+        return leonida::title_frames::find(reinterpret_cast<uintptr_t>(at), frame) ? read_u32(frame.bytes, 0) : 0u;
+    };
 
-    // A GPU-only source whose page is mapped only at its CPU range is found there.
+    // A run onto the GPU-only range: no host call at all. Both ranges are table pages, holding the pool's pages.
+    check(copy(gpu, pool, kPool, false), "a run of pool pages maps onto the GPU-only range");
+    check(!readable(gpu) && !readable(gpu + kPage64k), "the GPU-only range has no host view: a table entry only");
+    check(!readable(cpu) && !readable(cpu + kPage64k), "the paired CPU range has no host view either");
+    check(counted(kPool, kPool, 0, 0, 0), "no host remap: the GPU-only pages and their CPU twins by table");
+    check(frame_holds(cpu, 0x7300u) && frame_holds(cpu + kPage64k, 0x7301u) && frame_holds(gpu, 0x7300u),
+          "the paired CPU range reads the pool's bytes through the frame table");
+    check(!backed(cpu + 2 * kPage64k) && !readable(cpu + 2 * kPage64k), "a CPU page past the copied run stays unmapped");
+    // The title's CPU still writes the page through its own mapping (the pool): the table page shows it, and names
+    // that mapping as its other address, where the D3D12 layer's shadows and watches guard it.
+    static_cast<volatile uint32_t*>(static_cast<void*>(pool + kPage64k))[1] = 0xc0ffee32;
+    check(frame_word(cpu + kPage64k + 4) == 0xc0ffee32, "a write through the title's own mapping is seen at the twin");
+    std::vector<std::uintptr_t> peers;
+    rt::xmem::geometry_aliases(reinterpret_cast<uintptr_t>(cpu + kPage64k), peers);
+    check(peers.size() == 1 && peers[0] == reinterpret_cast<uintptr_t>(pool + kPage64k),
+          "the twin's other address is the title's own mapping of its page");
+    bool aliased = false;
+    leonida::title_page_aliases::for_each_in(reinterpret_cast<uintptr_t>(cpu), reinterpret_cast<uintptr_t>(cpu) + 1,
+                                             [&](uintptr_t) { aliased = true; });
+    check(aliased, "a table page is aliased: written only through other addresses");
+    // A host writer (DirectStorage's copy into a request's destination) writes the frame, seen at the pool.
+    const uint32_t value = 0x5eed0031;
+    check(leonida::kernel_writes::write(cpu + 8, &value, sizeof(value)) && read_u32(pool, 8) == value,
+          "a host write into a table page lands in its physical page");
+    check(leonida::kernel_writes::store(cpu + kPage64k + 16, 0x5eed0032, 4) && read_u32(pool + kPage64k, 16) == 0x5eed0032,
+          "a value store into a table page lands in its physical page");
+
+    // A remap of a table page is a table update too: the next read through it sees the new page, and no host call.
+    check(copy(gpu, pool + kPage64k, 1, false), "a remap of a GPU-only page");
+    check(counted(kPool + 1, kPool + 1, 0, 0, 0), "the remap took no host call");
+    check(frame_word(cpu + 4) == 0xc0ffee32 && frame_word(gpu + 4) == 0xc0ffee32,
+          "a read after the remap sees the new page at the GPU-only page and its twin");
+    check(copy(gpu, pool, 1, false) && frame_word(cpu + 8) == value, "and the page before it after a remap back");
+
+    // A GPU-only source page is found in the table; one mapped only at its CPU range is found there.
     check(api.map(cpu + 2 * kPage64k, 1, &pages[0]) == cpu + 2 * kPage64k, "a page maps at the CPU range alone");
     check(copy(other, gpu + 2 * kPage64k, 1, false), "a copy from the GPU-only range maps");
-    check(readable(other) && page_holds(other, 0x7300u),
+    check(counted(kPool + 2, kPool + 2, 0, 1, 0), "a destination with no CPU pair is mapped on the host");
+    check(readable(other) && read_u32(other, 8) == value,
           "a GPU-only source page unmapped there is looked up at its CPU range");
 
     // A CPU page the title mapped itself is the title's: a copy onto its GPU-only page, or an unmap of it, changes the
     // GPU-only page alone (the console's CopyPageMappingsBatchX edits only that range's page table).
     check(copy(gpu + 2 * kPage64k, pool + kPage64k, 1, false), "a copy onto a GPU-only page whose CPU page is the title's");
-    check(readable(gpu + 2 * kPage64k) && page_holds(gpu + 2 * kPage64k, 0x7301u),
-          "the GPU-only page shows the copied pool page");
-    check(readable(cpu + 2 * kPage64k) && page_holds(cpu + 2 * kPage64k, 0x7300u),
+    check(counted(kPool + 3, kPool + 2, 1, 1, 0), "the GPU-only page took the pool page by table, the twin was kept");
+    // The table is what later copies read: a copy from that GPU-only page brings the pool page it was given.
+    check(copy(other, gpu + 2 * kPage64k, 1, false) && readable(other) && read_u32(other, 4) == 0xc0ffee32,
+          "a copy from the GPU-only page finds the page its table entry holds");
+    check(readable(cpu + 2 * kPage64k) && !backed(cpu + 2 * kPage64k) && read_u32(cpu + 2 * kPage64k, 8) == value,
           "the title's own mapping at the paired CPU page is kept, not replaced by the copy");
     check(copy(gpu + 2 * kPage64k, nullptr, 1, false), "a null source unmaps a GPU-only page whose CPU page is the title's");
-    check(!readable(gpu + 2 * kPage64k), "the GPU-only page is unmapped");
-    check(readable(cpu + 2 * kPage64k) && page_holds(cpu + 2 * kPage64k, 0x7300u),
+    check(!readable(gpu + 2 * kPage64k) && !backed(gpu + 2 * kPage64k), "the GPU-only page is unmapped");
+    check(readable(cpu + 2 * kPage64k) && read_u32(cpu + 2 * kPage64k, 8) == value,
           "the title's own mapping at the paired CPU page survives the unmap");
 
-    // A null source unmaps both ranges where the CPU pages are the copy's own.
+    // A null source empties both ranges' table entries where the CPU pages are the copy's own.
     check(copy(gpu, nullptr, kPool, false), "a null source unmaps the GPU-only range");
-    check(!readable(gpu) && !readable(cpu) && !readable(cpu + kPage64k), "the paired CPU range is unmapped with it");
+    check(!backed(gpu) && !backed(cpu) && !backed(cpu + kPage64k) && !readable(cpu),
+          "the paired CPU range leaves the table with it");
+    check(copy(other, gpu, 1, false) && !readable(other), "the GPU-only page's table entry is gone: a copy of it is a hole");
+
+    // A page the title mapped itself into the GPU-only range (XMemMapPhysicalPages) is a host view: a copy onto it
+    // unmaps that view once and keeps the page in the table; the title's own unmap of the range clears the table too.
+    check(api.map(gpu, 1, &pages[1]) == gpu && readable(gpu) && read_u32(gpu, 4) == 0xc0ffee32,
+          "the title maps a page into the GPU-only range itself");
+    rt::xmem::Slot31Counts before{};
+    rt::xmem::slot31_mapping_counts(before);
+    check(copy(gpu, pool, 1, false) && !readable(gpu) && backed(gpu), "a copy onto it replaces the host view by a table entry");
+    rt::xmem::Slot31Counts after{};
+    rt::xmem::slot31_mapping_counts(after);
+    check(after.views_replaced - before.views_replaced == 1, "the title's view there was unmapped once");
+    check(copy(other, gpu, 1, false) && readable(other) && read_u32(other, 8) == value, "the table entry holds the copied page");
+    // The title maps a page of its own at the twin the copy gave a table entry: the host view replaces the entry.
+    check(backed(cpu) && api.map(cpu, 1, &pages[1]) == cpu && !backed(cpu) && readable(cpu) &&
+              read_u32(cpu, 4) == 0xc0ffee32,
+          "the title's own mapping at a table twin replaces the table entry");
+    check(api.map(gpu, 1, nullptr) == gpu && api.map(cpu, 1, nullptr) == cpu, "the title unmaps both pages");
+    check(!backed(gpu) && copy(other, gpu, 1, false) && !readable(other), "after the title's unmap the table entry is gone");
 
     api.map(other, 1, nullptr);
     api.map(cpu, kPair, nullptr);
     api.map(pool, kPool, nullptr);
     check(api.free_pages(kPool, pages) == TRUE, "the pool's pages are freed");
+}
+
+// A physical page number the title frees comes back with its next allocation (the free slots are reused last in, first
+// out), now naming another page of memory. A slot-31 copy of that number onto a table page that still holds the freed
+// page's number must give it the new page: the table's frame is the memory behind the number now, not the one it was
+// given before (the readers of a stream pool's pages read through it: a stale frame showed them the freed page's
+// bytes).
+void test_copy_page_mappings_reused_number(const PhysicalApi& api) {
+    const auto copy = rt::xmem::copy_page_mappings_fn;
+    if (!copy) return;  // test_copy_page_mappings reports it
+    auto* const pool = static_cast<uint8_t*>(api.virtual_alloc(
+        nullptr, kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    auto* const cpu = static_cast<uint8_t*>(api.virtual_alloc(
+        nullptr, kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    auto* const gpu = static_cast<uint8_t*>(
+        api.virtual_alloc(nullptr, kPage64k, MEM_RESERVE | kXmem64kPages, 0x3, 0x801));
+    check(pool && cpu && gpu, "XMemVirtualAlloc reserves a pool and a CPU + GPU-only pair");
+    if (!pool || !cpu || !gpu) return;
+    const auto frame_word = [](const uint8_t* at) {
+        leonida::title_frames::Frame frame;
+        return leonida::title_frames::find(reinterpret_cast<uintptr_t>(at), frame) ? read_u32(frame.bytes, 0) : 0u;
+    };
+    uint64_t first = 0, count = 1;
+    check(api.allocate(0x280, &count, &first) == TRUE && count == 1 && api.map(pool, 1, &first) == pool,
+          "a page for the pool");
+    fill_page(pool, 0x7500u);
+    check(copy(gpu, pool, 1, false) && frame_word(gpu) == 0x7500u && frame_word(cpu) == 0x7500u,
+          "the GPU-only page and its twin take the pool's page");
+    // The title lets the page go and allocates again: the same number, another page of memory.
+    check(api.map(pool, 1, nullptr) == pool && api.free_pages(1, &first) == TRUE, "the title frees the page");
+    uint64_t second = 0;
+    count = 1;
+    check(api.allocate(0x280, &count, &second) == TRUE && count == 1 && second == first,
+          "the next allocation reuses the freed page's number");
+    check(api.map(pool, 1, &second) == pool, "the pool maps the new page");
+    fill_page(pool, 0x7600u);
+    check(copy(gpu, pool, 1, false), "a copy of the reused number onto the table pages");
+    check(frame_word(gpu) == 0x7600u && frame_word(cpu) == 0x7600u,
+          "the table pages read the new page behind the number, not the freed one");
+    check(copy(gpu, nullptr, 1, false) && api.map(pool, 1, nullptr) == pool && api.free_pages(1, &second) == TRUE,
+          "the pages are unmapped and freed");
+}
+
+// The page mirror's side of xmem (src/title_mirror_space.h, src/title_frames.h Feed): a reservation the title lets
+// xmem place lands in the mirror's range, below the address RADV's sparse range allows at heap_base + it; and every change
+// of what a page there shows (a host view mapped or unmapped, a slot-31 copy onto a GPU-only page and its twin) reaches
+// the feed in order, with the physical page's bytes, and the pages mapped before the feed was attached come first.
+struct MirrorFeedLog {
+    struct Entry {
+        uintptr_t page;
+        uint8_t* frame;
+    };
+    std::vector<Entry> entries;
+    static void feed(void* context, uintptr_t page, uint8_t* frame, const std::shared_ptr<void>&) {
+        static_cast<MirrorFeedLog*>(context)->entries.push_back({page, frame});
+    }
+    // The last entry for `page`: its frame (null: unmapped), or false when there is none.
+    bool last(uintptr_t page, uint8_t*& frame) const {
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+            if (it->page == page) {
+                frame = it->frame;
+                return true;
+            }
+        return false;
+    }
+};
+
+void test_mirror_space_and_feed(const PhysicalApi& api) {
+    const auto copy = rt::xmem::copy_page_mappings_fn;
+    const auto attach = leonida::title_frames::attach_fn.load();
+    check(attach != nullptr, "xmem sets the page mirror's attach hook");
+    if (!copy || !attach) return;
+    namespace space = leonida::title_mirror_space;
+    auto* const pool = static_cast<uint8_t*>(api.virtual_alloc(
+        nullptr, 2 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    auto* const cpu = static_cast<uint8_t*>(api.virtual_alloc(
+        nullptr, 2 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x23, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    auto* const gpu = static_cast<uint8_t*>(
+        api.virtual_alloc(nullptr, 2 * kPage64k, MEM_RESERVE | kXmem64kPages, 0x3, 0x801));
+    auto* const plain = static_cast<uint8_t*>(api.virtual_alloc(nullptr, kPage64k, MEM_RESERVE | MEM_COMMIT, 0x23,
+                                                                 PAGE_READWRITE));
+    check(pool && cpu && gpu && plain, "XMemVirtualAlloc reserves windows, a pair and committed memory");
+    if (!pool || !cpu || !gpu || !plain) return;
+    if (!space::enabled()) {
+        std::puts("SKIP mirror space: LEONIDA_PAGE_MIRROR=0");
+        return;
+    }
+    check(space::contains(uintptr_t(pool)) && space::contains(uintptr_t(cpu)) && space::contains(uintptr_t(gpu)) &&
+              space::contains(uintptr_t(plain)),
+          "reservations xmem places lie in the page mirror's range");
+    check(uintptr_t(cpu) < uintptr_t(gpu) && leonida::title_gpu_views::other_view(uintptr_t(gpu)) == uintptr_t(cpu),
+          "the pair is still made: the GPU-only reservation pairs with the CPU one before it");
+    plain[0] = 7;
+    check(plain[0] == 7, "committed memory placed there is usable");
+    uint64_t pages[2]{}, count = 2;
+    check(api.allocate(0x280, &count, pages) == TRUE && count == 2, "pages for the mirror test");
+    check(api.map(pool, 1, &pages[0]) == pool, "a page mapped before the feed is attached");
+    fill_page(pool, 0x7700u);
+
+    MirrorFeedLog log;
+    attach(&log, &MirrorFeedLog::feed);
+    uint8_t* frame = nullptr;
+    check(log.last(uintptr_t(pool), frame) && frame && page_holds(frame, 0x7700u),
+          "attaching feeds the pages mapped now, with their bytes");
+    const std::size_t at_attach = log.entries.size();
+    check(api.map(pool + kPage64k, 1, &pages[1]) == pool + kPage64k && log.last(uintptr_t(pool + kPage64k), frame) && frame,
+          "a host view mapped later is fed");
+    check(copy(gpu, pool, 2, false), "a slot-31 copy onto the GPU-only pair");
+    uint8_t* gpu_frame = nullptr;
+    uint8_t* twin_frame = nullptr;
+    check(log.last(uintptr_t(gpu), gpu_frame) && log.last(uintptr_t(cpu), twin_frame) && gpu_frame &&
+              gpu_frame == twin_frame && page_holds(gpu_frame, 0x7700u),
+          "the GPU-only page and its twin are fed the copied page (table updates)");
+    check(log.entries.size() > at_attach + 2, "each change is its own entry");
+    check(copy(gpu, nullptr, 2, false) && log.last(uintptr_t(gpu), gpu_frame) && !gpu_frame &&
+              log.last(uintptr_t(cpu), twin_frame) && !twin_frame,
+          "an unmap is fed as nothing shown");
+    check(api.map(pool, 2, nullptr) == pool && log.last(uintptr_t(pool), frame) && !frame, "a host unmap is fed");
+    attach(nullptr, nullptr);
+    const std::size_t detached = log.entries.size();
+    check(api.map(pool, 1, &pages[0]) == pool && log.entries.size() == detached, "nothing is fed once detached");
+    api.map(pool, 1, nullptr);
+    check(api.free_pages(2, pages) == TRUE, "the mirror test's pages are freed");
 }
 
 bool access_faults(volatile uint32_t* address, bool write) {
@@ -1534,7 +1737,7 @@ void test_physical_pages_commit_on_touch(const PhysicalApi& api) {
     wchar_t directory[MAX_PATH]{};
     wchar_t path[MAX_PATH]{};
     bool read_ok = false;
-    if (GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"xpg", 0, path)) {
+    if (wcscpy_s(directory, testfiles::temp_dir().c_str()) == 0 && GetTempFileNameW(directory, L"xpg", 0, path)) {
         std::vector<uint32_t> pattern(kPage64k / sizeof(uint32_t));
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = 0x7e570000u + static_cast<uint32_t>(i);
         const HANDLE out =
@@ -1601,7 +1804,10 @@ void test_commit_physical_pages(const PhysicalApi& api) {
     check(!rt::xmem::commit_physical_pages(nullptr, 1), "committing from a null page array fails");
     const uint64_t unknown = 0x1fffff0;
     check(!rt::xmem::commit_physical_pages(&unknown, 1), "committing a page number that was never allocated fails");
+    const auto gen_before_unmapped = leonida::title_memory_map::generation();
     check(rt::xmem::commit_physical_pages(pages, 2), "commit_physical_pages commits two pages that were never mapped");
+    check(leonida::title_memory_map::generation() == gen_before_unmapped,
+          "committing unmapped physical pages does not broadcast title_memory_map::changed()");
 
     auto* const window = static_cast<uint8_t*>(
         api.virtual_alloc(nullptr, kPages * kPage64k, MEM_RESERVE | kXmem64kPages, 0x21, PAGE_READWRITE));
@@ -1618,6 +1824,28 @@ void test_commit_physical_pages(const PhysicalApi& api) {
               "the two committed by number are committed in the window and the third retains its initial state");
         check(read_u32(window, 0) == 0 && read_u32(window + kPage64k, 0) == 0,
               "pages committed by number read as zero");
+        // Committing a mapped physical page notifies only its mapped VA (never a full-space broadcast), and repeating
+        // commit_physical_pages on an already-committed page emits zero title_memory_map changes.
+        const auto gen_before_mapped = leonida::title_memory_map::generation();
+        check(rt::xmem::commit_physical_pages(&pages[2], 1), "commit_physical_pages commits mapped page 2");
+        const auto page2_va = reinterpret_cast<std::uintptr_t>(window + 2 * kPage64k);
+        const std::uintptr_t unrelated_va = page2_va >= 0x1000000 ? page2_va - 0x1000000 : page2_va + 0x1000000;
+        std::uint64_t map_now = 0;
+        bool hit_page2 = false, hit_unrelated = false;
+        const bool ok_p2 = leonida::title_memory_map::changes_since(
+            gen_before_mapped, map_now, page2_va, page2_va + kPage64k,
+            [&](std::uintptr_t from, std::uintptr_t to) { if (from < to) hit_page2 = true; });
+        const bool ok_un = leonida::title_memory_map::changes_since(
+            gen_before_mapped, map_now, unrelated_va, unrelated_va + kPage64k,
+            [&](std::uintptr_t from, std::uintptr_t to) { if (from < to) hit_unrelated = true; });
+        check(ok_p2 && ok_un && !hit_unrelated,
+              "committing a mapped physical page never invalidates unrelated title VAs");
+        if (info[2].State == MEM_RESERVE)
+            check(hit_page2, "committing a newly committed mapped page notifies its exact VA");
+        const auto gen_after_first = leonida::title_memory_map::generation();
+        check(rt::xmem::commit_physical_pages(&pages[2], 1), "repeat commit_physical_pages succeeds");
+        check(leonida::title_memory_map::generation() == gen_after_first,
+              "repeat commit_physical_pages on an already-committed page emits no map change");
         api.map(window, kPages, nullptr);
     }
     check(api.free_pages(kPages, pages) == TRUE, "XMemFreePhysicalPages frees them");
@@ -2110,7 +2338,7 @@ void test_heap_lock_faults(const PhysicalApi& api) {
 // gta6rt --trace: one "xmem_attributes" event per distinct raw attribute word and API, none with the trace off.
 void test_attribute_trace(XMemAllocFn alloc, XMemFreeFn free_mem, XMemVirtualAllocFn virtual_alloc) {
     wchar_t temp[MAX_PATH];
-    GetTempPathW(MAX_PATH, temp);
+    wcscpy_s(temp, testfiles::temp_dir().c_str());
     const std::wstring path =
         std::wstring(temp) + L"xmem_trace_test_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";
     DeleteFileW(path.c_str());
@@ -2203,7 +2431,7 @@ void test_transfer_memory(XMemTransferMemoryFn transfer) {
 // gta6rt --trace: one "xmem_transfer" event per distinct (type, size), none with the trace off.
 void test_transfer_trace(XMemTransferMemoryFn transfer) {
     wchar_t temp[MAX_PATH];
-    GetTempPathW(MAX_PATH, temp);
+    wcscpy_s(temp, testfiles::temp_dir().c_str());
     const std::wstring path =
         std::wstring(temp) + L"xmem_transfer_trace_test_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";
     DeleteFileW(path.c_str());
@@ -2509,7 +2737,7 @@ void test_unowned_guards(const PhysicalApi& api) {
     check(wrote && std::memcmp(b + 0x3400, source.data(), source.size()) == 0,
           "a host thread's write into it lands (and B shows it: one memory)");
     wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, dir);
+    wcscpy_s(dir, testfiles::temp_dir().c_str());
     GetTempFileNameW(dir, L"xug", 0, path);
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -2706,6 +2934,8 @@ int main(int argc, char** argv) {
         }
         test_copy_page_mappings(physical);
         test_copy_page_mappings_cpu_view(physical);
+        test_copy_page_mappings_reused_number(physical);
+        test_mirror_space_and_feed(physical);
         test_stream_cpu_twin(physical);
         test_unowned_guards(physical);
         test_physical_pages_commit_on_touch(physical);

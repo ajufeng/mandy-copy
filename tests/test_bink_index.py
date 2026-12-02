@@ -47,6 +47,55 @@ def make_stream(revision="n", frames=4, width=320, height=240, audio=0, body=256
     return bytes(header) + extra + audio_blob + bytes(4 * frames) + bytes(body)
 
 
+def indexed_stream(revision="n", frames=3, audio=0):
+    """A synthetic stream with eight bytes per frame and alternating keyframe flags."""
+    data = bytearray(make_stream(revision, frames=frames, audio=audio, body=8 * frames))
+    payload = len(data) - 8 * frames
+    table = payload - 4 * frames
+    for i in range(frames):
+        struct.pack_into("<I", data, table + 4 * i, (payload + 8 * i) | int(i % 2 == 0))
+    return data
+
+
+class TestFrameIndex(unittest.TestCase):
+    def check(self, stream, suffix=b""):
+        prefix = bytes(77)  # embedded at a deliberately unaligned offset
+        data = prefix + stream + suffix
+        row = bink.parse_header(data, len(prefix))
+        self.assertIsNotNone(row)
+        return bink.frame_index_error(data, row)
+
+    def test_layouts_and_keyframe_flags(self):
+        for rev in "adfghijkn":
+            for tracks in (0, 2):
+                for frames in (1, 3):
+                    with self.subTest(revision=rev, tracks=tracks, frames=frames):
+                        self.assertIsNone(self.check(indexed_stream(rev, frames, tracks)))
+
+    def test_masked_offsets_must_increase_and_stay_inside_stream(self):
+        # Three frames, table at 48, first payload byte at 60, stream ends at 84.
+        for frame, entry, reason in [(0, 59, "outside"), (1, 60, "predecessor"),
+                                     (2, 65, "predecessor"), (2, 84, "outside"),
+                                     (2, 100, "outside")]:
+            with self.subTest(frame=frame, entry=entry):
+                stream = indexed_stream()
+                struct.pack_into("<I", stream, 48 + frame * 4, entry)
+                self.assertIn(reason, self.check(stream, bytes(64)))
+
+    def test_truncated_table_cannot_read_into_following_stream(self):
+        stream = indexed_stream()
+        struct.pack_into("<I", stream, 4, 56 - 8)  # third index word lies past this stream
+        self.assertIn("exceeds stored stream size", self.check(stream))
+
+    def test_unknown_revision_is_reported_only_by_validation(self):
+        self.assertIn("unsupported", self.check(indexed_stream("z")))
+
+    def test_first_frame_can_start_after_a_gap(self):
+        stream = indexed_stream(frames=1)
+        struct.pack_into("<I", stream, 48, 56)
+        self.assertIsNone(self.check(stream))
+
+
 class TestHeader(unittest.TestCase):
     def test_fields(self):
         row = bink.parse_header(make_stream(), 0)
@@ -183,6 +232,19 @@ class TestScanAndWrite(unittest.TestCase):
              (60000, 1001, 59.94, 2.002)],
         )
 
+    def test_probe_skips_stream_truncated_after_indexing(self):
+        path = self.rpf(0, b"")
+        rows, _ = bink.scan_target(path)
+        row = rows[0]
+        with open(path, "rb+") as source:
+            source.truncate(row["offset"] + row["size"] - 1)
+        proc = subprocess.CompletedProcess(["ffprobe"], 0, '{"streams":[{"codec_type":"video","codec_name":"bink2"}]}')
+        with mock.patch.object(tempfile, "tempdir", self.dir), mock.patch.object(bink.subprocess, "run", return_value=proc) as run:
+            probed = bink.probe_row(row, "ffprobe")
+        self.assertEqual((probed["decodes"], probed["codec"], probed["probe_duration_s"]), ("no", "", ""))
+        run.assert_not_called()
+        self.assertFalse(any(name.startswith("bink_index_") for name in os.listdir(self.dir)))
+
     def test_probe_handles_failed_or_malformed_results(self):
         rows, _ = bink.scan_target(self.dir)
         valid_info = {"streams": [{"codec_type": "video", "codec_name": "bink2"}],
@@ -239,6 +301,63 @@ class TestScanAndWrite(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), previous)
 
+    def test_temp_stream_closes_fd_and_unlinks_on_fdopen_error(self):
+        src = os.path.join(self.dir, "one.bk2")
+        closed = []
+        real_close = os.close
+
+        def track_close(fd):
+            closed.append(fd)
+            real_close(fd)
+
+        with mock.patch("os.fdopen", side_effect=OSError("fdopen failure")), \
+             mock.patch("os.close", side_effect=track_close):
+            with self.assertRaises(OSError):
+                bink._temp_stream(src, 0, 100)
+        self.assertTrue(len(closed) > 0)
+
+    def test_temp_stream_cleanup_removes_file(self):
+        src = os.path.join(self.dir, "one.bk2")
+        name, cleanup = bink._temp_stream(src, 0, 100)
+        self.assertTrue(os.path.exists(name))
+        cleanup()
+        self.assertFalse(os.path.exists(name))
+
+    def test_publish_text_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        path = os.path.join(self.dir, "report.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"initial": 1}\n')
+        os.chmod(path, 0o444)
+
+        real_unlink = os.unlink
+
+        def windows_strict_unlink(p):
+            mode = os.stat(p).st_mode
+            if not (mode & 0o200):
+                raise PermissionError(13, f"Access is denied: {p}")
+            return real_unlink(p)
+
+        with mock.patch.object(bink, "replace_retry", side_effect=OSError(13, "Permission denied")), \
+             mock.patch("os.unlink", side_effect=windows_strict_unlink):
+            with self.assertRaises(OSError):
+                bink.write_json(path, self.dir, [], {"streams": 0}, probe=False)
+
+        leftover = [f for f in os.listdir(self.dir) if f.startswith(".bink_index-")]
+        self.assertEqual(leftover, [])
+
+    def test_publish_text_applies_published_mode_on_windows(self):
+        path = os.path.join(self.dir, "report.csv")
+        chmod_calls = []
+        real_chmod = os.chmod
+
+        def track_chmod(p, mode):
+            chmod_calls.append((p, mode))
+            real_chmod(p, mode)
+
+        with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+            bink.write_csv(path, [], probe=False)
+        self.assertTrue(len(chmod_calls) > 0)
+
 
 class TestCommandLine(unittest.TestCase):
     def setUp(self):
@@ -249,6 +368,37 @@ class TestCommandLine(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_validated_stream_produces_same_report(self):
+        with open(self.path, "wb") as fh:
+            fh.write(indexed_stream(audio=2))
+        for fmt in ("json", "csv"):
+            outputs = []
+            for options in ([], ["--validate-frames"]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(bink.main([self.path, "--format", fmt] + options), 0)
+                self.assertEqual("Frame offsets validated: 3 (streams: 1)" in err.getvalue(),
+                                 bool(options))
+                outputs.append(out.getvalue())
+            self.assertEqual(outputs[0], outputs[1])
+
+    def test_invalid_index_in_directory_preserves_existing_report(self):
+        # The first stream is valid. The second has an all-zero index.
+        first = indexed_stream()
+        with open(self.path, "wb") as fh:
+            fh.write(first)
+            fh.write(make_stream())
+        report = os.path.join(self.tmp.name, "result.json")
+        with open(report, "wb") as fh:
+            fh.write(b"existing report")
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            self.assertEqual(bink.main([self.tmp.name, "--validate-frames", "--out", report]), 2)
+        self.assertIn(f"one.bk2 at {len(first)}: frame 0", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        with open(report, "rb") as fh:
+            self.assertEqual(fh.read(), b"existing report")
 
     def test_csv_on_stdout_has_one_line_end_per_row(self):
         # A text stream that writes "\n" as "\r\n", as Windows' stdout does, on any platform.

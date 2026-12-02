@@ -5554,7 +5554,19 @@ int main() {
         EXPECT(rule_mismatches <= 0);
 
         // D3D-46: copies against the host runtime (d3d12_copy_compare.h).
-        const int copy_mismatches = copycmp::compare_copies(device.p, d.bc);
+        // LEONIDA_COPY_CLIP defaults to on for game compatibility; disable it around the host-D3D12 copy comparison so
+        // it verifies raw parity (d3d12_state_map_test covers LEONIDA_COPY_CLIP=1).
+        const int copy_mismatches = [&] {
+            struct CopyClipGuard {
+                int prev;
+                CopyClipGuard()
+                    : prev(leonida::detail::copy_clip_override().exchange(0, std::memory_order_acq_rel)) {}
+                ~CopyClipGuard() {
+                    leonida::detail::copy_clip_override().store(prev, std::memory_order_release);
+                }
+            } copy_clip_guard;
+            return copycmp::compare_copies(device.p, d.bc);
+        }();
         if (copy_mismatches < 0) std::printf("Copies: no host D3D12 device to compare with, skipped\n");
         EXPECT(copy_mismatches <= 0);
         const int depth24_mismatches = copycmp::compare_depth24(device.p, d.depth_format_usable(VK_FORMAT_D24_UNORM_S8_UINT));
@@ -6386,8 +6398,8 @@ int main() {
             queue->ExecuteCommandLists(1, lists);
             EXPECT(rt::d3d12::last_execute_result(queue.p) == leonida::ReplayResult::invalid_subresource);
 
-            // Nothing on main gives a buffer a GPU virtual address yet (GetGPUVirtualAddress, #157/#291), so an
-            // immediate write has no target: the list is refused and nothing is submitted.
+            // No buffer holds VA 0x10000 (the GPU address arena hands out offsets from kArenaReserved up), so the
+            // immediate write has no target: the list is refused at execution.
             EXPECT(SUCCEEDED(list->Reset(allocator.p, nullptr)));
             const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER write{0x10000, 1};
             const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;

@@ -63,6 +63,22 @@ class Contract(unittest.TestCase):
 
 
 class Tests(unittest.TestCase):
+    def test_junit_rejects_unrelated_xml_but_accepts_empty_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for tag in ("coverage", "testsuite", "testsuites"):
+                path = os.path.join(root, tag + ".xml")
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(f"<{tag}/>\n")
+                paths.append(path)
+            col = pd.Collector()
+            with mock.patch.object(pd, "ROOT", root), mock.patch.object(pd, "last_commit_time", return_value=None):
+                pd.collect_ctest(col, SimpleNamespace(junit=paths))
+        sources = [s for s in col.sources if s["id"] == "junit"]
+        self.assertEqual([(s["status"], s.get("records")) for s in sources],
+                         [("invalid", None), ("ok", 0), ("ok", 0)])
+        self.assertIn("expected a JUnit report", sources[0]["note"])
+
     def test_junit_honors_each_reports_encoding(self):
         xml = '<?xml version="1.0" encoding="{}"?><testsuite><testcase name="{}"><failure/></testcase></testsuite>'
         with tempfile.TemporaryDirectory() as root:
@@ -106,9 +122,24 @@ class Tests(unittest.TestCase):
                  '<testcase classname="tests.a" name="t[1_2]"><skipped/></testcase></testsuite></testsuites>'
         self.assertEqual([(n, r) for n, r, _, _ in pd.parse_junit(pytest)], [("tests.a::t[1-2]", "pass"), ("tests.a::t[1_2]", "skip")])
 
+    def test_junit_omits_invalid_durations_without_losing_verdicts(self):
+        reports = '<testsuite>' + ''.join(
+            f'<testcase name="test{i}" time="{value}"/>'
+            for i, value in enumerate(("NaN", "Infinity", "1e999", "-1", "0", "0.08"))
+        ) + '</testsuite>'
+        rows = pd.parse_junit(reports)
+        self.assertEqual([row[1] for row in rows], ["pass"] * 6)
+        self.assertEqual([row[2] for row in rows], [None, None, None, None, 0.0, 0.08])
+        json.dumps(rows, allow_nan=False)
+
     def test_lasttest_log(self):
         log = "Start testing: Nov 22 10:00 X\n1/2 Test: loader\nTest time =   0.91 sec\nTest Passed.\n2/2 Test: xmem\nTest Failed.\n"
         self.assertEqual(pd.parse_lasttest(log), [("loader", "pass", 0.91), ("xmem", "fail", None)])
+
+    def test_lasttest_retains_verdicts_after_an_invalid_duration(self):
+        log = ("1/2 Test: invalid_time\nTest time = 1..5 sec\nTest Failed.\n"
+               "2/2 Test: next\nTest time = 0.02 sec\nTest Passed.\n")
+        self.assertEqual(pd.parse_lasttest(log), [("invalid_time", "fail", None), ("next", "pass", 0.02)])
 
     def test_lasttest_uses_ctest_verdicts_after_captured_output(self) -> None:
         cases = (
@@ -141,6 +172,132 @@ class Tests(unittest.TestCase):
             "Test time =   0.02 sec\nTest Passed.\n"
         )
         self.assertEqual(pd.parse_lasttest(log), [("outer", "fail", 0.23), ("next", "pass", 0.02)])
+
+    def test_lasttest_recovers_when_nested_log_omits_end_testing(self) -> None:
+        # Mirrors the real CTest 3.31.10 fixture where outer `wrapper` (1/2, fails) prints an inner
+        # log containing `wrapper` (1/2, passes) and `child_2` (2/2, passes) with identical ordinal
+        # and timestamps, but without the inner `End testing:` trailer, followed by outer `later` (2/2).
+        sep = "-" * 58
+        ts = "Nov 24 20:47 UTC"
+        inner_no_end = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Testing: wrapper\n1/2 Test: wrapper\nOutput:\n{sep}\ninner ok\n<end of output>\n"
+            f'Test time =   0.01 sec\n{sep}\nTest Passed.\n"wrapper" end time: {ts}\n'
+            f'"wrapper" time elapsed: 00:00:00\n{sep}\n\n'
+            f"2/2 Testing: child_2\n2/2 Test: child_2\nOutput:\n{sep}\nchild ok\n<end of output>\n"
+            f'Test time =   0.01 sec\n{sep}\nTest Passed.\n"child_2" end time: {ts}\n'
+            f'"child_2" time elapsed: 00:00:00\n{sep}'
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Testing: wrapper\n1/2 Test: wrapper\nOutput:\n{sep}\n{inner_no_end}\n<end of output>\n"
+            f'Test time =   0.25 sec\n{sep}\nTest Failed.\n"wrapper" end time: {ts}\n'
+            f'"wrapper" time elapsed: 00:00:00\n{sep}\n\n'
+            f"2/2 Testing: later\n2/2 Test: later\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.02 sec\n{sep}\nTest Passed.\n"later" end time: {ts}\n'
+            f'"later" time elapsed: 00:00:00\n{sep}\n\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 0.25), ("later", "pass", 0.02)])
+
+    def test_lasttest_recovers_from_empty_incomplete_nested_log(self) -> None:
+        sep = "-" * 58
+        log = (
+            f"Start testing: Nov 24 20:47 UTC\n{sep}\n"
+            f"1/1 Testing: wrapper\n1/1 Test: wrapper\nOutput:\n{sep}\n"
+            f"Start testing: Nov 24 20:47 UTC\n{sep}\n"
+            f"<end of output>\nTest time =  10.00 sec\n{sep}\nTest Failed.\n"
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 10.0)])
+
+    def test_lasttest_handles_three_level_nested_log_missing_innermost_end_testing(self) -> None:
+        sep = "-" * 58
+        ts = "Nov 24 20:47 UTC"
+        leaf = (
+            f"Start testing: {ts}\n{sep}\n1/1 Test: leaf\nOutput:\n{sep}\nleaf\n<end of output>\n"
+            f'Test time =   0.01 sec\n{sep}\nTest Passed.\n"leaf" end time: {ts}\n{sep}'
+        )
+        mid = (
+            f"Start testing: {ts}\n{sep}\n1/1 Test: mid\nOutput:\n{sep}\n{leaf}\n<end of output>\n"
+            f'Test time =   0.05 sec\n{sep}\nTest Passed.\n"mid" end time: {ts}\n{sep}\n\nEnd testing: {ts}'
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n1/2 Test: wrapper\nOutput:\n{sep}\n{mid}\n<end of output>\n"
+            f'Test time =   0.30 sec\n{sep}\nTest Failed.\n"wrapper" end time: {ts}\n{sep}\n\n'
+            f"2/2 Test: later\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.02 sec\n{sep}\nTest Passed.\n"later" end time: {ts}\n{sep}\n\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 0.3), ("later", "pass", 0.02)])
+
+    def test_lasttest_recovers_when_inner_test_output_is_truncated_mid_stream(self) -> None:
+        sep = "-" * 58
+        ts = "Nov 24 20:47 UTC"
+        inner_truncated = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Test: wrapper\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.01 sec\n{sep}\nTest Passed.\n"wrapper" end time: {ts}\n{sep}\n'
+            f"2/2 Test: child_2\nOutput:\n{sep}\npartial output before kill"
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Test: wrapper\nOutput:\n{sep}\n{inner_truncated}\n<end of output>\n"
+            f'Test time =   0.40 sec\n{sep}\nTest Failed.\n"wrapper" end time: {ts}\n{sep}\n\n'
+            f"2/2 Test: later\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.03 sec\n{sep}\nTest Passed.\n"later" end time: {ts}\n{sep}\n\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 0.4), ("later", "pass", 0.03)])
+
+    def test_lasttest_recovers_when_multi_level_nested_output_is_truncated_mid_leaf(self) -> None:
+        sep = "-" * 58
+        ts = "Nov 24 21:40 UTC"
+        middle_truncated_in_leaf = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/1 Test: middle\nOutput:\n{sep}\n"
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/1 Test: leaf\nOutput:\n{sep}\n"
+            f"leaf payload"
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Test: wrapper\nOutput:\n{sep}\n{middle_truncated_in_leaf}\n<end of output>\n"
+            f'Test time =   0.25 sec\n{sep}\nTest Failed.\n"wrapper" end time: {ts}\n{sep}\n\n'
+            f"2/2 Test: later\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.04 sec\n{sep}\nTest Passed.\n"later" end time: {ts}\n{sep}\n\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 0.25), ("later", "pass", 0.04)])
+
+    def test_lasttest_recovers_when_middle_finishes_after_truncated_leaf(self) -> None:
+        sep = "-" * 58
+        ts = "Nov 24 21:40 UTC"
+        middle_with_truncated_leaf = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/1 Test: middle\nOutput:\n{sep}\n"
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/1 Test: leaf\nOutput:\n{sep}\n"
+            f"leaf payload\n<end of output>\n"
+            f'Test time =   0.10 sec\n{sep}\nTest Failed.\n"middle" end time: {ts}\n{sep}\nEnd testing: {ts}'
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n"
+            f"1/2 Test: wrapper\nOutput:\n{sep}\n{middle_with_truncated_leaf}\n<end of output>\n"
+            f'Test time =   0.35 sec\n{sep}\nTest Passed.\n"wrapper" end time: {ts}\n{sep}\n\n'
+            f"2/2 Test: later\nOutput:\n{sep}\nok\n<end of output>\n"
+            f'Test time =   0.05 sec\n{sep}\nTest Passed.\n"later" end time: {ts}\n{sep}\n\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "pass", 0.35), ("later", "pass", 0.05)])
+
+    def test_lasttest_ignores_spurious_end_testing_inside_nested_test_output(self) -> None:
+        sep = "-" * 58
+        ts = "Nov 24 20:47 UTC"
+        inner = (
+            f"Start testing: {ts}\n{sep}\n1/1 Test: inner\nOutput:\n{sep}\n"
+            f"End testing: spurious line in child output\n<end of output>\n"
+            f'Test time =   0.01 sec\n{sep}\nTest Passed.\n"inner" end time: {ts}\n{sep}\nEnd testing: {ts}'
+        )
+        log = (
+            f"Start testing: {ts}\n{sep}\n1/1 Test: wrapper\nOutput:\n{sep}\n{inner}\n<end of output>\n"
+            f'Test time =   0.15 sec\n{sep}\nTest Failed.\n"wrapper" end time: {ts}\n{sep}\nEnd testing: {ts}\n'
+        )
+        self.assertEqual(pd.parse_lasttest(log), [("wrapper", "fail", 0.15)])
 
     def test_ci_selection_matches_the_workflow_rule(self):
         files = pd.ci_test_files()
@@ -517,6 +674,34 @@ class Scrub(unittest.TestCase):
         self.assertEqual(pd.scrub("in " + os.path.join(pd.HOME, "work", f"{SENTINEL}.fssm")), "in <path>")
         self.assertEqual(pd.scrub(f"C:{sep}work{sep}{SENTINEL}_a.fssm, C:{sep}{SENTINEL}_b.fssm"), "<path> <path>")
 
+    def test_drive_paths_with_spaces_lose_their_whole_name(self):
+        for line, want in (
+            (rf"FAIL: cannot read D:\My work\shaders\{SENTINEL}.fssm", "FAIL: cannot read <path>"),
+            (rf"D:\My work\a b c\{SENTINEL}.fssm line 3", "<path> line 3"),
+            (rf"D:\My work\{SENTINEL}_a.fssm, D:\Other work\{SENTINEL}_b.fssm", "<path> <path>"),
+            (f"FAIL: cannot read D:/My work/shaders/{SENTINEL}.fssm", "FAIL: cannot read <path>"),
+            (rf"cannot read D:/My work\fixtures\{SENTINEL}.txt", "cannot read <path>"),
+            (rf"cannot read D:\My work/stubs/{SENTINEL}.spv", "cannot read <path>"),
+            (rf"D:\My own work/sub dir\a b/{SENTINEL}.fssm line 3", "<path> line 3"),
+            (rf"D:\My work/{SENTINEL}_a.fssm, D:/Other work\{SENTINEL}_b.fssm", "<path> <path>"),
+            (rf"Permission denied: 'D:\\My work\\{SENTINEL} one.fssm'", "Permission denied: '<path>'"),
+            (rf'File "D:\My work\{SENTINEL} one.py", line 3', 'File "<path>", line 3'),
+            (r"D:\work\a.txt is not a folder", "<path> is not a folder"),
+            (r"D:\work\a.txt, then tests/test_x.py failed", "<path> then tests/test_x.py failed"),
+            (r"D:\work\a.txt and tests/test_x.py failed", "<path> and tests/test_x.py failed"),
+            (r"D:\work\a.txt is 3/4 done", "<path> is 3/4 done"),
+            # The same separator, after a file name: the prose stays too.
+            ("D:/work/a.txt and tests/test_x.py failed", "<path> and tests/test_x.py failed"),
+            (r"D:\work\a.txt and tests\test_x.py failed", r"<path> and tests\test_x.py failed"),
+            ("D:/work/a.txt is 3/4 done", "<path> is 3/4 done"),
+            (f"D:/My work/Python 3.12 x/{SENTINEL}.fssm line 3", "<path> line 3"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(pd.scrub(line), want)
+        if os.name == "nt":
+            sibling = os.path.join(ROOT + " work", f"{SENTINEL} one.fssm")
+            self.assertEqual(pd.scrub(f"cannot read '{sibling}' now"), "cannot read '<path>' now")
+
     def test_paths_inside_the_repository_become_relative(self):
         line = "Error: " + os.path.join(ROOT, "tools", "text_tables.py") + " line 3"
         self.assertEqual(pd.scrub(line), "Error: tools/text_tables.py line 3")
@@ -670,6 +855,97 @@ class Outputs(unittest.TestCase):
                 rc = pd.main(["--out", file_out])
             self.assertEqual(rc, 2)
             self.assertIn("is not a directory", err.getvalue())
+
+
+class Hardening(unittest.TestCase):
+    @staticmethod
+    def _minimal_snap():
+        return {
+            "schema": pd.SCHEMA, "generated_at": "2026-11-24T10:00:00Z", "git": {},
+            "panels": [], "counts": {}, "components": [], "metrics": [],
+            "sources": [], "notes": [], "github": {}, "content_hash": "0" * 64,
+        }
+
+    def test_github_login_skips_null_author_and_null_body(self):
+        def fake_gh(args, timeout=60):
+            if args[:2] == ["issue", "list"] and "Coordinating" in args[args.index("--search") + 1]:
+                return [{"number": 14, "title": "Coordinating who works on what", "updatedAt": "2026-11-24T00:00:00Z"}]
+            if args[:2] == ["issue", "view"] and args[2] == "14":
+                fields = args[args.index("--json") + 1]
+                if fields == "body":
+                    return {"body": "### Up for grabs\n| X-1 |\n"}
+                if fields == "comments":
+                    return {"comments": [
+                        {"author": None, "body": "claiming: X", "createdAt": "2026-11-24T01:00:00Z"},
+                        {"author": {"login": "alice"}, "body": None, "createdAt": "2026-11-24T01:01:00Z"},
+                        {"author": {"login": "alice"}, "body": "claiming: Y", "createdAt": "2026-11-24T01:02:00Z"},
+                    ]}
+            return []
+
+        col = pd.Collector()
+        with mock.patch.object(pd, "gh_json", fake_gh), mock.patch.object(pd.shutil, "which", lambda _: "/usr/bin/gh"):
+            summary = pd.collect_github(col, "o/r", "alice")
+        self.assertEqual(summary["mine"]["claims"],
+                         [{"at": "2026-11-24T01:02:00Z", "issue": 14, "text": "claiming: Y"}])
+
+    def test_tests_flag_requires_run_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                pd.main(["--out", os.path.join(tmp, "out"), "--tests", "foo"])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--tests requires --run-tests", err.getvalue())
+
+    def test_ci_test_files_oserror_exits_2_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with mock.patch.object(pd, "ci_test_files", side_effect=PermissionError(13, "denied", "tests/blocked")), \
+                    contextlib.redirect_stderr(err):
+                rc = pd.main(["--out", os.path.join(tmp, "out"), "--run-tests"])
+            self.assertEqual(rc, 2)
+            self.assertIn("denied", err.getvalue())
+
+    def test_corrupt_non_list_and_bom_history_json(self):
+        snap = self._minimal_snap()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            hist = Path(out, "history.json")
+            for bad in (
+                b"{bad",
+                b"{}",
+                b'[{"content_hash":"old"}]',
+                b'[{"content_hash":"old","metrics":null}]',
+                b'[{"content_hash":"old","metrics":[]}]',
+                b'[{"content_hash":null,"metrics":{}}]',
+            ):
+                hist.write_bytes(bad)
+                err = io.StringIO()
+                with mock.patch.object(pd, "build", return_value=snap), contextlib.redirect_stderr(err):
+                    rc = pd.main(["--out", out])
+                self.assertEqual(rc, 2)
+                self.assertIn("error:", err.getvalue())
+                self.assertEqual(hist.read_bytes(), bad)
+                self.assertFalse(Path(out, "progress.html").exists())
+
+            valid = [{"generated_at": "2026-11-24T09:00:00Z", "head": "abc", "content_hash": "0" * 16, "metrics": {}}]
+            hist.write_bytes(b"\xef\xbb\xbf" + json.dumps(valid).encode("utf-8"))
+            out_s, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(pd, "build", return_value=snap), \
+                    contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err):
+                rc = pd.main(["--out", out])
+            self.assertEqual(rc, 0, err.getvalue())
+
+    def test_write_outputs_oserror_exits_2_cleanly(self):
+        snap = self._minimal_snap()
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with mock.patch.object(pd, "build", return_value=snap), \
+                    mock.patch.object(pd, "write_outputs", side_effect=PermissionError(13, "read-only", "progress.html")), \
+                    contextlib.redirect_stderr(err):
+                rc = pd.main(["--out", os.path.join(tmp, "out")])
+            self.assertEqual(rc, 2)
+            self.assertIn("read-only", err.getvalue())
 
 
 if __name__ == "__main__":

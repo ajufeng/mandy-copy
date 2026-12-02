@@ -274,9 +274,12 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
                 mime = "application/json"
             else:
                 pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=True,
-                                                 max_num_fields=5)
+                                                 max_num_fields=6)
                 selection = {}
                 for key, value in pairs:
+                    if key == "face" and key not in selection and value:
+                        selection[key] = value
+                        continue
                     if (key not in ("mip", "layer", "z", "x", "y") or key in selection or
                             not value.isascii() or not value.isdecimal()):
                         raise ValueError("Expected a single unsigned index per selector")
@@ -484,6 +487,9 @@ def start_server(
 
     addr = ("127.0.0.1", port)
     class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        # On Windows SO_REUSEADDR lets a second gallery bind an already-listening port instead of
+        # failing and falling back to port + 1 (or reporting an occupied port).
+        allow_reuse_address = os.name != "nt"
         daemon_threads = True
 
     try:
@@ -497,23 +503,24 @@ def start_server(
     except OSError as error:
         raise GalleryListenError(f"can't listen on port {addr[1]}: {error}") from error
 
-    url = f"http://localhost:{addr[1]}"
-    print(f"======================================================")
-    print(f"       LEONIDA 3D ASSET STUDIO (VICE CITY EDITION)    ")
-    print(f"======================================================")
-    print(f"Web Studio URL:     {url}")
-    print(f"Models Directory:   {StudioHandler.models_dir}")
-    print(f"Textures Directory: {StudioHandler.textures_dir}")
-    print(f"Viewer Directory:   {StudioHandler.viewer_dir}")
-    print(f"Press Ctrl+C to stop.")
-
-    if open_browser:
-        webbrowser.open(url)
-
     try:
+        url = f"http://localhost:{httpd.server_port}"
+        print(f"======================================================")
+        print(f"       LEONIDA 3D ASSET STUDIO (VICE CITY EDITION)    ")
+        print(f"======================================================")
+        print(f"Web Studio URL:     {url}")
+        print(f"Models Directory:   {StudioHandler.models_dir}")
+        print(f"Textures Directory: {StudioHandler.textures_dir}")
+        print(f"Viewer Directory:   {StudioHandler.viewer_dir}")
+        print(f"Press Ctrl+C to stop.")
+
+        if open_browser:
+            webbrowser.open(url)
+
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping server...")
+    finally:
         httpd.server_close()
 
 

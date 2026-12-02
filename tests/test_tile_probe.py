@@ -15,6 +15,11 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "tile_probe.py")
 HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
+
+# The probe tests launch the tool with `python -I`, which does not see a --user install of numpy; ask the way it runs,
+# as HAVE_PIL_ISOLATED below already does. Without this the gate opens and the child dies on a missing module.
+NUMPY_VISIBLE_TO_TOOL = subprocess.run([sys.executable, "-I", "-c", "import numpy"],
+                                       capture_output=True, check=False).returncode == 0
 # the tool is documented as `python -I`, which does not see a --user install of Pillow
 HAVE_PIL_ISOLATED = subprocess.run([sys.executable, "-I", "-c", "import PIL"],
                                    capture_output=True, check=False).returncode == 0
@@ -40,22 +45,40 @@ class TileProbeInputTest(unittest.TestCase):
         self.assertIn("missing.bin", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
 
-    def test_offset_outside_the_file_is_an_error(self):
-        # Before: -5 quietly probed the last five bytes, the file size and more printed nothing, and both exited 0.
-        for offset in ("-5", "16384", "99999"):
+    def test_negative_offset_is_a_usage_error(self):
+        # Before: -5 quietly probed the file's tail, then exited 1 via a bare SystemExit instead of 2.
+        p = self.run_tool(self.blob, "--offset", "-5")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(p.stderr.strip(), "ERROR: --offset must not be negative")
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(p.stdout, "")
+
+    def test_offset_at_or_past_the_end_is_a_usage_error(self):
+        # Before: the file size and beyond printed nothing and exited 1, indistinguishable from a failed probe.
+        for offset in ("16384", "99999"):
             with self.subTest(offset=offset):
                 p = self.run_tool(self.blob, "--offset", offset)
-                self.assertEqual(p.returncode, 1, p.stderr)
-                self.assertIn("outside", p.stderr)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn(f"--offset {offset} is past the end of blob", p.stderr)
+                self.assertIn("(16384 bytes)", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
                 self.assertEqual(p.stdout, "")
 
-    def test_empty_file_is_an_error(self):
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "the tool runs with -I, which cannot see this numpy")
+    def test_empty_file_is_a_short_sample_not_a_bad_offset(self):
         empty = os.path.join(self.tmp.name, "empty.bin")
         open(empty, "wb").close()
         p = self.run_tool(empty)
         self.assertEqual(p.returncode, 1, p.stderr)
-        self.assertIn("0 bytes", p.stderr)
+        self.assertIn("no layout fits", p.stderr)
+        self.assertNotIn("past the end", p.stderr)
+        # offset 0 on an empty blob is fine, offset 5 is not: that one is past the end, exit 2
+        p = self.run_tool(empty, "--offset", "5")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("is past the end of blob", p.stderr)
+        self.assertIn("(0 bytes)", p.stderr)
 
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "the tool runs with -I, which cannot see this numpy")
     def test_a_sample_with_no_candidate_layout_is_an_error(self):
         # Before: an 8-byte or 4 KiB blob printed nothing, wrote no preview and exited 0.
         tiny = os.path.join(self.tmp.name, "tiny.bin")
@@ -104,6 +127,7 @@ class TileProbeInputTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.dirname(preview)), "the preview's folder is created")
 
     @unittest.skipIf(HAVE_PIL_ISOLATED, "this interpreter's -I can import Pillow")
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "the tool runs with -I, which cannot see this numpy")
     def test_preview_without_pillow_is_a_message_not_a_traceback(self):
         # Before: the probe ran, then render()'s lazy PIL import raised after all the work was done.
         p = self.run_tool(self.blob, "--out", os.path.join(self.tmp.name, "preview.png"))
@@ -111,6 +135,7 @@ class TileProbeInputTest(unittest.TestCase):
         self.assertIn("Pillow", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
 
+    @unittest.skipUnless(NUMPY_VISIBLE_TO_TOOL, "the tool runs with -I, which cannot see this numpy")
     def test_offset_inside_the_file_still_probes(self):
         p = self.run_tool(self.blob, "--offset", "0")
         self.assertEqual(p.returncode, 0, p.stderr)

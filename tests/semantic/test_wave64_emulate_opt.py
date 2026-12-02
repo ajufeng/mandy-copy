@@ -32,6 +32,11 @@ rdna2spirv = support.rdna2spirv
 wave64_emulate_opt = rdna2spirv.wave64_emulate_opt
 
 MASK32 = 0xFFFFFFFF
+
+
+def _buffer_pointer_in(text):
+    """A buffer address becoming a pointer: the uint-pair bitcast (rdna2spirv.lower_addr64) or OpConvertUToPtr."""
+    return "OpBitcast %_ptr_PSB" in text or "OpConvertUToPtr" in text
 VSHARP = [0, 0, 0xFFFFFFFF, 0x31016FAC]  # raw buffer covering all offsets
 
 
@@ -399,7 +404,11 @@ def run_emulated_workgroup(spvasm, local_size, push_constants=None, memory=None,
                     vals[res] = push_constants[w] if 0 <= w < len(push_constants) else 0
                 elif p[0] == "psb":
                     assert p[1] % 4 == 0, f"unaligned PSB load {p[1]:#x}"
-                    vals[res] = memory.get(p[1], 0)
+                    kind = types.get(a[0], ("",))
+                    if kind[0] == "vec":      # a uvecN: scalar_load's wide loads read N consecutive words
+                        vals[res] = [memory.get(p[1] + 4 * i, 0) for i in range(kind[2])]
+                    else:
+                        vals[res] = memory.get(p[1], 0)
                 else:
                     v = p[0][p[1]]
                     vals[res] = list(v) if isinstance(v, list) else v
@@ -438,6 +447,28 @@ def run_emulated_workgroup(spvasm, local_size, push_constants=None, memory=None,
                 else:
                     p[0][p[1]] = new & MASK32
                 vals[res] = old
+            elif op in ("OpAtomicUMin", "OpAtomicUMax", "OpAtomicSMin", "OpAtomicSMax", "OpAtomicISub"):
+                # ds_min_u32 / ds_max_u32 / ds_min_i32 / ds_max_i32 / ds_sub_u32 and their buffer_atomic forms.
+                p = ptrs[a[1]]
+                old = (memory.get(p[1], 0) if p[0] == "psb" else p[0][p[1]]) & MASK32
+                v = vals[a[4]] & MASK32
+                s_old = old - (1 << 32) if old >> 31 else old
+                s_v = v - (1 << 32) if v >> 31 else v
+                if op == "OpAtomicUMin":
+                    new = min(old, v)
+                elif op == "OpAtomicUMax":
+                    new = max(old, v)
+                elif op == "OpAtomicSMin":
+                    new = old if s_old <= s_v else v
+                elif op == "OpAtomicSMax":
+                    new = old if s_old >= s_v else v
+                else:
+                    new = (old - v) & MASK32
+                if p[0] == "psb":
+                    memory[p[1]] = new
+                else:
+                    p[0][p[1]] = new
+                vals[res] = old
             elif op == "OpSelect":
                 vals[res] = vals[a[2]] if vals[a[1]] else vals[a[3]]
             elif op == "OpCopyObject":
@@ -455,6 +486,12 @@ def run_emulated_workgroup(spvasm, local_size, push_constants=None, memory=None,
             elif op == "OpUConvert":
                 bits = types[a[0]][1]
                 vals[res] = vals[a[1]] & ((1 << bits) - 1)
+            elif op == "OpBitcast" and a[0] in ptr_types:
+                # A (low, high) uint pair bitcast to a PhysicalStorageBuffer pointer (rdna2spirv.lower_addr64): the
+                # address OpConvertUToPtr of the 64-bit value would give.
+                lo, hi = vals[a[1]]
+                ptrs[res] = ("psb", (lo & MASK32) | ((hi & MASK32) << 32))
+                vals[res] = ptrs[res]
             elif op == "OpBitcast":
                 k = types[a[0]]
                 v = vals[a[1]]
@@ -797,6 +834,71 @@ class LocalExecFoldTests(unittest.TestCase):
         mem, _ = run_emulated_workgroup(spv, (64, 1, 1), push_constants=VSHARP + [0] * 28)
         for lane in range(64):
             self.assertEqual(mem[lane * 4], 5, f"lane {lane}: stale scalar s9 after s_cbranch_execz")
+
+    def test_bitset_rmw_keeps_scalar_live_out_of_lane_local_execz_fold(self):
+        # s_bitset0/1_b32/b64 preserve all untouched bits of their destination SGPR(s) and do not write SCC.
+        sgpr = lambda r, n=1: {"k": "sgpr", "r": r, "n": n}
+        imm = lambda v: {"k": "imm", "v": v}
+        for op, nregs, bit in (
+            ("s_bitset0_b32", 1, 0),
+            ("s_bitset1_b32", 1, 3),
+            ("s_bitset0_b64", 2, 0),
+            ("s_bitset1_b64", 2, 33),
+        ):
+            ins = {"op": op, "args": [sgpr(4, nregs), imm(bit)], "mods": ()}
+            rd, mw, mk = wave64_emulate_opt._scalar_rw(ins)
+            want = ((1 << nregs) - 1) << 4
+            self.assertEqual((rd, mw, mk), (want, want, want), op)
+            self.assertFalse(wave64_emulate_opt.writes_scc(ins), op)
+
+        import spirv_asm
+
+        insns_b32 = [
+            ("s_mov_b32 s4, 0", 4),
+            ("v_cmp_eq_u32_e64 s[12:13], 0, v0", 8),
+            ("s_and_saveexec_b64 s[10:11], s[12:13]", 4),
+            ("s_cbranch_execz 1", 4),
+            ("s_mov_b32 s4, -1", 4),
+            ("s_mov_b64 exec, s[10:11]", 4),
+            ("s_bitset0_b32 s4, 0", 4),
+            ("v_mov_b32_e32 v1, s4", 4),
+            ("v_lshlrev_b32_e32 v2, 2, v0", 4),
+            ("buffer_store_dword v1, v2, s[0:3], 0 offen", 8),
+            ("s_endpgm", 4),
+        ]
+        for wg in ((64, 1, 1), (128, 1, 1)):
+            with self.subTest(op="s_bitset0_b32", wg=wg):
+                spv, _ = _translate_encoded(f"cs_bitset0_b32_{wg[0]}", insns_b32, wg, emulate=True)
+                self.assertGreaterEqual(spv.count("OpAtomicOr"), 1)
+                self.assertEqual(spirv_asm.assemble(spv, target_env="vulkan1.2")[:4], struct.pack("<I", 0x07230203))
+                mem, _ = run_emulated_workgroup(spv, wg, push_constants=VSHARP + [0] * 28)
+                for lane in range(wg[0]):
+                    want = 0xFFFFFFFE if lane < 64 else 0
+                    self.assertEqual(mem[lane * 4], want, f"wg={wg} lane={lane}")
+
+        insns_b64 = [
+            ("s_mov_b64 s[4:5], 0", 4),
+            ("v_cmp_eq_u32_e64 s[12:13], 0, v0", 8),
+            ("s_and_saveexec_b64 s[10:11], s[12:13]", 4),
+            ("s_cbranch_execz 1", 4),
+            ("s_mov_b64 s[4:5], 4", 4),
+            ("s_mov_b64 exec, s[10:11]", 4),
+            ("s_bitset1_b64 s[4:5], 0", 4),
+            ("s_bitset1_b64 s[4:5], 33", 4),
+            ("v_mov_b32_e32 v1, s4", 4),
+            ("v_mov_b32_e32 v2, s5", 4),
+            ("v_lshlrev_b32_e32 v3, 3, v0", 4),
+            ("buffer_store_dword v1, v3, s[0:3], 0 offen", 8),
+            ("buffer_store_dword v2, v3, s[0:3], 0 offen offset:4", 8),
+            ("s_endpgm", 4),
+        ]
+        spv64, _ = _translate_encoded("cs_bitset1_b64_64", insns_b64, (64, 1, 1), emulate=True)
+        self.assertGreaterEqual(spv64.count("OpAtomicOr"), 1)
+        self.assertEqual(spirv_asm.assemble(spv64, target_env="vulkan1.2")[:4], struct.pack("<I", 0x07230203))
+        mem64, _ = run_emulated_workgroup(spv64, (64, 1, 1), push_constants=VSHARP + [0] * 28)
+        for lane in range(64):
+            self.assertEqual(mem64[lane * 8], 5, f"lo lane {lane}")
+            self.assertEqual(mem64[lane * 8 + 4], 2, f"hi lane {lane}")
 
     def test_negative_store_and_crosslane_and_exec_widen_not_folded(self):
         cases = [
@@ -1337,6 +1439,33 @@ class StructuredEmulationTests(unittest.TestCase):
                     for l in range(threads):
                         self.assertEqual(mem[512 + l * 4], v4[l] & 0xFFFFFFFF, f"lane {l} rev={rev}")
 
+    def test_append_consume_in_one_wave_branch_keeps_workgroup_barriers(self):
+        # Wave 0 enters the SCC branch, wave 1 skips it. The wave-wide LDS counter and its exchange still need an
+        # isolated scheduler with real workgroup barriers. Removing either op from _ALWAYS_BARRIER_OPS previously
+        # let every existing test pass even though this shape reaches the sync-free-block assertion in rdna2spirv.
+        for op in ("ds_append", "ds_consume"):
+            with self.subTest(op=op):
+                insns = [
+                    ("v_and_b32_e32 v1, 63, v0", 4),
+                    ("v_lshlrev_b32_e32 v6, 2, v0", 4),
+                    ("v_readfirstlane_b32 s20, v0", 4),
+                    ("s_cmp_eq_u32 s20, 0", 4),
+                    ("s_cbranch_scc0 4", 4),                  # Wave 0 enters; wave 1 skips all three instructions.
+                    ("v_mov_b32_e32 v8, 0xdead", 4),
+                    (f"{op} v8", 4),
+                    ("buffer_store_dword v8, v6, s[0:3], 0 offen", 8),
+                    ("s_mov_b64 exec, -1", 4),
+                    ("s_endpgm", 4),
+                ]
+                spv, gen = _translate_encoded(f"cs_{op}_one_wave_branch", insns, (128, 1, 1), emulate=True)
+                self.assertEqual(gen.emulate_plan["mode"], "structured_hybrid")
+                self.assertIn("mini_scheduler", [step[0] for step in gen.emulate_plan["steps"]])
+                self.assertGreaterEqual(spv.count("OpControlBarrier"), 3)
+                if op == "ds_append":
+                    self.assertIn("OpAtomicIAdd", spv)
+                else:
+                    self.assertIn("OpAtomicISub", spv)
+
     def test_mask_flbit_is_synchronized_in_a_branch_taken_by_only_one_wave(self):
         # One wave takes the SCC branch body. Its bit scan still needs a workgroup exchange.
         for op, ext_inst in (("s_flbit_i32_b32", "FindUMsb"), ("s_flbit_i32", "FindSMsb")):
@@ -1433,8 +1562,8 @@ class StructuredEmulationTests(unittest.TestCase):
                 want = isa_v4_before_sbar(l) + isa_v4_before_sbar(l ^ 64)
                 self.assertEqual(mem_new[1024 + l * 4], want, f"lane {l} rev={rev}")
 
-    def test_multiwave_divergent_sbarrier_falls_back_to_rounds(self):
-        # Wave 0 hits s_barrier in one arm while Wave 1 hits s_barrier in another -> MUST keep global rounds.
+    def test_multiwave_divergent_sbarrier_stays_in_tail_rounds(self):
+        # Wave 0 hits s_barrier in one arm while Wave 1 hits s_barrier in another -> both arms MUST keep the rounds.
         insns = [
             ("s_mov_b64 exec, -1", 4),
             ("v_lshlrev_b32_e32 v2, 2, v0", 4),
@@ -1452,11 +1581,49 @@ class StructuredEmulationTests(unittest.TestCase):
             ("s_endpgm", 4),
         ]
         spv, gen = _translate_encoded("cs_div_sbar_w64", insns, (128, 1, 1), emulate=True, rsrc2=0x20088)
-        self.assertEqual(gen.control_flow, "emulated wave64 rounds")
-        self.assertIsNone(gen.emulate_plan)
-        mem, _ = run_emulated_workgroup(spv, (128, 1, 1), push_constants=VSHARP + [0] * 28)
-        for lane in range(64):
-            self.assertEqual(mem[lane * 4], lane + 64, f"lane {lane}")
+        self.assertEqual(gen.control_flow, "emulated wave64 structured")
+        plan = gen.emulate_plan
+        self.assertEqual(plan["inline_blocks"], {0})
+        self.assertEqual(plan["tail_blocks"], {1, 2})  # both s_barrier arms
+        for rev in (False, True):
+            mem, _ = run_emulated_workgroup(spv, (128, 1, 1), push_constants=VSHARP + [0] * 28, reverse_order=rev)
+            for lane in range(64):
+                self.assertEqual(mem[lane * 4], lane + 64, f"lane {lane}, reverse={rev}")
+
+    def test_multiwave_guarded_sbarrier_epilogue_keeps_body_structured(self):
+        # The shape of an NGG mesh epilogue: a body with a wave vote, then a guarded s_barrier both waves skip or
+        # reach (s_cbranch_vccnz), then a top-level s_barrier. Only the part from the guard on stays in rounds.
+        def insns(vcc):
+            return [
+                ("s_mov_b64 exec, -1", 4),
+                ("v_lshlrev_b32_e32 v2, 2, v0", 4),
+                ("v_add_nc_u32_e32 v5, 7, v0", 4),
+                ("v_readfirstlane_b32 s5, v0", 4),
+                ("v_add_nc_u32_e32 v5, s5, v5", 4),
+                ("ds_write_b32 v2, v5", 8),
+                (f"s_mov_b64 vcc, {vcc}", 4),
+                ("s_cbranch_vccnz 1", 4),
+                ("s_barrier", 4),
+                ("s_barrier", 4),
+                ("v_xor_b32_e32 v3, 64, v0", 4),
+                ("v_lshlrev_b32_e32 v3, 2, v3", 4),
+                ("ds_read_b32 v4, v3", 8),
+                ("buffer_store_dword v4, v2, s[0:3], 0 offen", 8),
+                ("s_endpgm", 4),
+            ]
+        for vcc in ("0", "-1"):
+            spv, gen = _translate_encoded("cs_sbar_epilogue_w64", insns(vcc), (128, 1, 1), emulate=True,
+                                          rsrc2=0x20088)
+            self.assertEqual(gen.control_flow, "emulated wave64 structured")
+            plan = gen.emulate_plan
+            self.assertEqual(plan["inline_blocks"], {0})
+            self.assertEqual(plan["tail_blocks"], {1, 2})
+            for rev in (False, True):
+                mem, _ = run_emulated_workgroup(spv, (128, 1, 1), push_constants=VSHARP + [0] * 28,
+                                                reverse_order=rev)
+                for lane in range(128):
+                    other = lane ^ 64
+                    self.assertEqual(mem[lane * 4], other + 7 + (other & 64), f"lane {lane}, vcc={vcc}, rev={rev}")
 
     def test_monotone_dirty_transfer_no_phantom_clear_after_x_round(self):
         # Regression: an x_round (v_readlane_b32) clears g.x_dirty in codegen before a subsequent
@@ -1494,10 +1661,10 @@ class StructuredEmulationTests(unittest.TestCase):
             i3 = next(i for i, l in enumerate(lines) if l.strip().startswith("%blk3 = OpLabel"))
             blk2_to_end = lines[i2:]
             store_idx = next(i for i, l in enumerate(blk2_to_end)
-                             if "OpStore" in l and "OpConvertUToPtr" in "\n".join(blk2_to_end[max(0, i - 15):i]))
+                             if "OpStore" in l and _buffer_pointer_in("\n".join(blk2_to_end[max(0, i - 15):i])))
             i3_rel = i3 - i2
             load_idx = next(i for i, l in enumerate(blk2_to_end[i3_rel:], i3_rel)
-                            if "OpLoad %uint" in l and "OpConvertUToPtr" in "\n".join(blk2_to_end[max(0, i - 15):i]))
+                            if "OpLoad %uint" in l and _buffer_pointer_in("\n".join(blk2_to_end[max(0, i - 15):i])))
             self.assertTrue(any("OpControlBarrier" in l for l in blk2_to_end[store_idx:load_idx]),
                             f"missing OpControlBarrier between blk2 buffer_store and blk3 buffer_load ({expected_mode})")
             for rev in (False, True):
