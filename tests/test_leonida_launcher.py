@@ -130,11 +130,14 @@ class CommandTests(unittest.TestCase):
         self.assertIn("$Data", text)
 
     def test_precompile_all_only_with_the_precompile(self):
-        self.assertIn("-PrecompileAll", launcher.switch_args(settings(precompile_all=True)))
-        off = launcher.switch_args(settings(precompile=False, precompile_all=True))
-        self.assertIn("-NoPrecompile", off)
-        self.assertNotIn("-PrecompileAll", off)
-        self.assertNotIn("-PrecompileAll", launcher.switch_args(settings()))
+        defaults = launcher.normalise({})
+        self.assertTrue(defaults["precompile_all"])
+        self.assertEqual(launcher.switch_args(defaults), [])
+        saved = launcher.normalise({"precompile_all": False})
+        self.assertEqual(launcher.switch_args(saved), ["-PrecompileUsed"])
+        off = launcher.normalise({"precompile": False})
+        self.assertFalse(off["precompile_all"])
+        self.assertEqual(launcher.switch_args(off), ["-NoPrecompile"])
 
     def test_linux_command(self):
         command = launcher.play_command(settings(game_dir="/g", series_x=True, dlss=False), repo="/r",
