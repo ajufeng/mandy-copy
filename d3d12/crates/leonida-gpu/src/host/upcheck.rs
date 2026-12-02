@@ -904,8 +904,8 @@ mod tests {
     }
 
     /// What nobody declared: a shader writes a piece through a view that was
-    /// not known. The title writes another byte of the piece: it goes up
-    /// whole, with title memory's older bytes, and the check says so.
+    /// not known. The title writes another byte of the same 4 KiB block: it
+    /// goes up whole, with title memory's older bytes, and the check says so.
     #[test]
     #[ignore = "wants LEONIDA_RELAY=2 LEONIDA_RELAY_COPY=1 LEONIDA_UPCOPY_CHECK=1 and a process of its own"]
     fn the_check_finds_an_undeclared_write_undone() {
@@ -924,7 +924,9 @@ mod tests {
         assert_eq!(card(host, &shadow)[(5 << 16) + 512], 0x77);
         assert!(title[(5 << 16) + 512] == 0, "it never comes back");
         assert_eq!(look(host), Some(16), "the look at rest finds it");
-        title[(5 << 16) + 9000] = 1;
+        // Write inside the same 4 KiB block as `+512` so `LEONIDA_TAKE_BLOCKS`
+        // (on by default) uploads this block rather than skipping it.
+        title[(5 << 16) + 1000] = 1;
         let b = host.new_list().unwrap();
         shadow.refresh(&b, start as u64, LEN as u64);
         b.close();

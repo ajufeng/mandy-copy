@@ -319,8 +319,10 @@ class Launcher:
             self.log.extend(lines)
         self._send("log", list(lines))
 
-    def set_state(self, text: str) -> None:
+    def set_state(self, process: subprocess.Popen, text: str) -> None:
         with self.lock:
+            if self.process is not process:
+                return
             changed = text != self.job_state
             self.job_state = text
         if changed:
@@ -341,15 +343,16 @@ class Launcher:
                 self.say("Preview (--no-run): nothing was started. This would run:", "  " + shown)
                 return "Preview: nothing was started. The command is in the log on the Play page."
             try:
-                self.process = core.spawn(command, cwd=self.repo)
+                process = core.spawn(command, cwd=self.repo)
             except OSError as err:
                 self.say(f"Could not start: {err}")
                 return f"Could not start: {err}"
+            self.process = process
             self.kind = kind
             self.job_state = "Starting"
         self.say("> " + shown)
         self._send("state", None)
-        threading.Thread(target=self._follow, args=(self.process, kind), daemon=True).start()
+        threading.Thread(target=self._follow, args=(process, kind), daemon=True).start()
         return ""
 
     def _follow(self, process: subprocess.Popen, kind: str) -> None:
@@ -361,12 +364,14 @@ class Launcher:
                 new = core.state_for_line(state, line + "\n")
                 if new != state:
                     state = new
-                    self.set_state(state)
+                    self.set_state(process, state)
         code = process.wait()
         self.say(f"Exited with code {code}.")
         with self.lock:
+            if self.process is not process:
+                return
             self.kind = ""
-        self.set_state("Ready" if code == 0 else f"Exited with code {code}")
+            self.job_state = "Ready" if code == 0 else f"Exited with code {code}"
         self._send("state", None)
 
     def play(self) -> str:

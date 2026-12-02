@@ -166,7 +166,7 @@ fn rig_with(mods: &[(&str, &str)], config: Config) -> (tempfile::TempDir, Rc<Fak
     let all: Vec<(&str, &str, &str)> = mods.iter().map(|(n, c)| (*n, JSON, *c)).collect();
     let dir = folder(&all);
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), config).unwrap();
+    let mut rt = Runtime::new(fake.clone(), config);
     rt.load_dir(dir.path());
     (dir, fake, rt)
 }
@@ -200,6 +200,7 @@ fn what_is_forbidden_is_gone_and_what_is_safe_is_there() {
         local function chk(name, v) if v ~= nil then gone[#gone + 1] = name end end
         chk("io", io); chk("debug", debug); chk("package", package)
         chk("dofile", dofile); chk("loadfile", loadfile); chk("string.dump", string.dump)
+        chk("string.dump through a string", ("x").dump)
         chk("os.execute", os.execute); chk("os.remove", os.remove); chk("os.rename", os.rename)
         chk("os.exit", os.exit); chk("os.getenv", os.getenv); chk("os.tmpname", os.tmpname)
         chk("os.setlocale", os.setlocale); chk("socket", socket); chk("require_c", package and package.loadlib)
@@ -258,6 +259,20 @@ fn a_mod_cannot_change_what_another_mod_sees() {
     "#;
     let (_d, fake, _rt) = rig(&[("a", a), ("b", b)]);
     assert_eq!(fake.of("b"), ["function 1 nil nil function"]);
+}
+
+#[test]
+fn a_mod_that_holds_memory_does_not_starve_another() {
+    // A holds nearly the whole limit; B's ordinary allocation still succeeds,
+    // and B's count is its own memory, not A's.
+    let a = "Held = {} for i = 1, 120 do Held[i] = string.rep('a', 1 << 20) end";
+    let b = r#"
+        local ok, s = pcall(string.rep, "b", 40 << 20)
+        leonida.log(ok, ok and #s, collectgarbage("count") < 64 * 1024)
+    "#;
+    let (_d, fake, rt) = rig(&[("a", a), ("b", b)]);
+    assert_eq!(fake.of("b"), ["true 41943040 true"]);
+    assert_eq!(status(&rt, "a"), Status::Running);
 }
 
 #[test]
@@ -325,7 +340,7 @@ fn input_is_read_by_name() {
         lx: -1.0,
         ..Pad::default()
     });
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert_eq!(log[0], "keys true false false");
@@ -589,6 +604,51 @@ fn memory_is_read_and_written_through_the_checked_path() {
     drop(mem);
     // And a mod that has no memory to touch (no title) just gets nil and false.
     let _ = &mut rt;
+}
+
+#[test]
+fn a_scan_covers_a_bounded_range_and_its_options_are_checked() {
+    let (_d, fake, _rt) = rig(&[(
+        "a",
+        r#"
+        local m = leonida.memory
+        local base = m.base()
+        m.write_bytes(base + 100, "\x48\x8B")
+        -- A scan may not cover the whole address space: it is refused.
+        local far, why = m.scan("48 8B", {start = base, size = 0x20000000, max = 1})
+        leonida.log("far", far, why)
+        -- A bad option is refused, not turned into something else.
+        leonida.log("neg", m.scan("48 8B", {start = -1}))
+        leonida.log("typ", m.scan("48 8B", {size = "x"}))
+        leonida.log("small", m.scan("48 8B", {size = -16}))
+        leonida.log("many", m.scan("48 8B", {max = -1}))
+    "#,
+    )]);
+    assert_eq!(
+        fake.of("a"),
+        [
+            "far nil a scan covers at most 268435456 bytes",
+            "neg nil `start` is negative",
+            "typ nil `size` is not a whole number",
+            "small nil `size` is negative",
+            "many nil `max` is negative",
+        ]
+    );
+}
+
+#[test]
+fn a_scan_without_a_size_reaches_the_end_of_the_image() {
+    let (_d, fake, _rt) = rig(&[(
+        "a",
+        r#"
+        local m = leonida.memory
+        local base, size = m.base()
+        -- A marker near the top of the image.
+        m.write_bytes(base + size - 100, "\xDE\xAD\xBE\xEF")
+        leonida.log("tail", #m.scan("DE AD BE EF"), #m.scan("DE AD BE EF", {start = base - 100}))
+    "#,
+    )]);
+    assert_eq!(fake.of("a"), ["tail 1 1"]);
 }
 
 #[test]
@@ -925,7 +985,7 @@ fn require_loads_the_mods_own_modules_once() {
     std::fs::write(at.join("pkg/sub.lua"), "return 'sub:' .. (...)").unwrap();
     std::fs::write(at.join("loop.lua"), "require('loop')").unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert_eq!(log[0], "m 43 true sub:pkg.sub", "{log:?}");
@@ -939,6 +999,205 @@ fn require_loads_the_mods_own_modules_once() {
         "{}",
         log[2]
     );
+}
+
+#[test]
+fn a_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
+    // A link that leads out of the mod's folder: the file it names is read
+    // and run by the old code.
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        leonida.log("req", pcall(require, "helper"))
+    "#,
+    )]);
+    let at = dir.path().join("a");
+    let outside = dir.path().join("outside.lua");
+    std::fs::write(&outside, "return {answer = function() return 42 end}").unwrap();
+    if !link(&outside, &at.join("helper.lua")) {
+        // No rights to make a link here: nothing to check.
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    assert!(
+        log[0].starts_with("req false ") && log[0].contains("leads out of the mod's folder"),
+        "{log:?}"
+    );
+
+    // The same for the script the manifest names. The mod is made by hand: the script the manifest
+    // names is the link, so there is no file of that name to write first.
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("b");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("mod.json"), JSON).unwrap();
+    let script = dir.path().join("script.lua");
+    std::fs::write(&script, "leonida.log('ran')").unwrap();
+    if !link(&script, &at.join("main.lua")) {
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("b");
+    assert!(
+        log.len() == 1 && log[0].contains("`main.lua` leads out of the mod's folder"),
+        "{log:?}"
+    );
+    assert_eq!(
+        status(&rt, "b"),
+        crate::runtime::Status::Failed("`main.lua` leads out of the mod's folder".to_owned())
+    );
+}
+
+#[test]
+fn a_directory_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
+    // A directory link that leads out of the mod's folder (a symlink to a folder on Unix, a junction on
+    // Windows): the module under it is read and run by the old code. A junction needs no rights on
+    // Windows, where a file symlink does, so this case runs there too.
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        leonida.log("req", pcall(require, "lib.helper"))
+    "#,
+    )]);
+    let at = dir.path().join("a");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("helper.lua"),
+        "return {answer = function() return 42 end}",
+    )
+    .unwrap();
+    if !dir_link(&outside, &at.join("lib")) {
+        // No rights to make a link here: nothing to check.
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    assert!(
+        log[0].starts_with("req false ") && log[0].contains("leads out of the mod's folder"),
+        "{log:?}"
+    );
+
+    // The same for the script the manifest names.
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("b");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("mod.json"), r#"{"script": "lib/main.lua"}"#).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("main.lua"), "leonida.log('ran')").unwrap();
+    if !dir_link(&outside, &at.join("lib")) {
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("b");
+    assert!(
+        log.len() == 1 && log[0].contains("`lib/main.lua` leads out of the mod's folder"),
+        "{log:?}"
+    );
+    assert_eq!(
+        status(&rt, "b"),
+        crate::runtime::Status::Failed("`lib/main.lua` leads out of the mod's folder".to_owned())
+    );
+}
+
+#[test]
+fn a_link_to_nothing_is_not_written_through() {
+    // A link inside the mod's folder whose target is missing: the old check walked past it to the
+    // folder that holds it, and `write_file` then made the target, out of the mod's folder. The
+    // file link is the case that escaped; it needs rights on Windows, so it runs only where links
+    // can be made. The junction (to a missing folder, no rights needed) never escaped (the write
+    // failed later, in `create_dir_all`): it pins that `inside()` itself refuses it.
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        leonida.log("file", leonida.write_file("out.txt", "x"))
+        leonida.log("dir", leonida.write_file("lib/x.txt", "x"))
+    "#,
+    )]);
+    let at = dir.path().join("a");
+    let outside = dir.path().join("outside.txt");
+    let made_file = link(&outside, &at.join("out.txt"));
+    let gone = dir.path().join("gone");
+    let made_dir = dir_link(&gone, &at.join("lib"));
+    if !made_file && !made_dir {
+        // No rights to make a link here: nothing to check.
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    for (i, (made, key, name)) in [
+        (made_file, "file", "out.txt"),
+        (made_dir, "dir", "lib/x.txt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if made {
+            assert!(
+                log[i].starts_with(&format!(
+                    "{key} false `{name}` cannot be resolved inside the mod's folder"
+                )),
+                "{log:?}"
+            );
+        }
+    }
+    assert!(!outside.exists() && !gone.exists());
+}
+
+/// A link from `link` to `target`, when this machine allows one.
+fn link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+/// A link from `link` to the folder `target`, when this machine allows one. On Windows a junction
+/// (`mklink /J`), which needs no rights; on Unix a symlink to the folder.
+fn dir_link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
 }
 
 #[test]
@@ -970,7 +1229,7 @@ fn only_enabled_lua_mods_are_loaded() {
     std::fs::create_dir_all(dir.path().join("nojson")).unwrap();
     std::fs::write(dir.path().join("nojson/main.lua"), "").unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     let get = |n: &str| {
         report
@@ -1028,7 +1287,7 @@ fn the_example_mod_ships_disabled_and_runs_when_enabled() {
     std::fs::write(at.join("mod.json"), manifest.replace("false", "true")).unwrap();
     std::fs::copy(source.join("main.lua"), at.join("main.lua")).unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     assert_eq!(report, [("Example Lua mod".to_owned(), Status::Running)]);
     // Its page: a toggle, a number and two actions.
@@ -1124,7 +1383,7 @@ fn gate_driver_logs(scenario: &str) -> Vec<String> {
     .unwrap();
     std::fs::write(at.join("main.lua"), format!("{GATE_HARNESS}\n{scenario}\n")).unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     assert_eq!(
         report,
@@ -1273,7 +1532,7 @@ fn the_gate_driver_ships_disabled_and_loads_when_enabled() {
     )
     .unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     assert_eq!(
         rt.load_dir(dir.path()),
         [("Gate driver".to_owned(), Status::Running)]
