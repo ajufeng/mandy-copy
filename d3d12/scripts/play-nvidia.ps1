@@ -388,12 +388,16 @@ $settings = @{
 $vram = 0
 try {
     $named = [uint64]0
+    $want = if ($Adapter -and -not $Adapter.Trim().StartsWith('#')) { $Adapter.Trim() } else { '' }
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
         ForEach-Object {
             $key = Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize', 'DriverDesc' -ErrorAction SilentlyContinue
             $q = $key.'HardwareInformation.qwMemorySize'
             if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
-            if ($q -and $Adapter -and "$($key.DriverDesc)" -like "*$Adapter*" -and [uint64]$q -gt $named) { $named = [uint64]$q }
+            # (Plain text, as the runtime's: no wildcards. `#N`, the runtime's N-th card, has no place here:
+            # the driver keys are not in its order, so it gets the largest.)
+            if ($q -and $want -and "$($key.DriverDesc)".IndexOf($want, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+                [uint64]$q -gt $named) { $named = [uint64]$q }
         }
     if ($named -gt 0) { $vram = $named }
 } catch { }

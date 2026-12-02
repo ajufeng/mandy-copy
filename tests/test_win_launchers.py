@@ -206,6 +206,8 @@ if ($env:TEST_ADAPTER) { $typed.Adapter = $env:TEST_ADAPTER }
                 (32_606, 8_188, "", "rtx 4080", "3072"),  # the 16 GB one picked
                 (32_606, 8_188, "", "", "3072"),       # none picked: the largest, as the runtime's own pick
                 (32_606, 8_188, "", "9999", "3072"),   # a name that is none of them: the largest
+                (32_606, 8_188, "", "[x", "3072"),     # not a pattern: matches none, no error
+                (32_606, 8_188, "", "#1", "3072"),     # the runtime's index: not mapped here, the largest
             ]
             runs = [(ram, vram, typed, "", cap, "") for ram, vram, typed, cap in cases]
             runs += [(ram, vram, typed, adapter, cap, "16376") for ram, vram, typed, adapter, cap in two_cards]
