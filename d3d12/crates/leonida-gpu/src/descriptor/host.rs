@@ -7207,6 +7207,24 @@ mod tests {
 
 
 
+
+    fn descriptor_write_fixture() -> (Spans, Vec<(u64, u64)>) {
+        let mut spans = Spans::default();
+        for i in 0..24_000u32 {
+            let at = u64::from(i) * 0x4000;
+            spans.by_start.insert(at, (at + 0x6000, [2 * i, 2 * i + 1].into()));
+            if i % 3 == 0 {
+                spans.shows(2 * i, 1, at + 0x2800);
+            }
+        }
+        let writes: Vec<_> = (0..5_000).map(|i| {
+            let at = (i * 131 % 26_000) * 0x4000;
+            let start = at + [0, 0x1000, 0x3000, 0x7000][i as usize % 4];
+            (start, start + [0x800, 0x1000, 0xa000][i as usize % 3])
+        }).collect();
+        (spans, writes)
+    }
+
     #[test]
     #[ignore = "CPU benchmark"]
     fn bench_descriptor_write_ranges() {
@@ -7241,19 +7259,7 @@ mod tests {
             println!("{name}: {before:.2} -> {after:.2} us ({:.2}x)", before / after);
         }
 
-        let mut spans = Spans::default();
-        for i in 0..24_000u32 {
-            let at = u64::from(i) * 0x4000;
-            spans.by_start.insert(at, (at + 0x6000, [2 * i, 2 * i + 1].into()));
-            if i % 3 == 0 {
-                spans.shows(2 * i, 1, at + 0x2800);
-            }
-        }
-        let writes: Vec<_> = (0..5_000).map(|i| {
-            let at = (i * 131 % 26_000) * 0x4000;
-            let start = at + [0, 0x1000, 0x3000, 0x7000][i as usize % 4];
-            (start, start + [0x800, 0x1000, 0xa000][i as usize % 3])
-        }).collect();
+        let (spans, writes) = descriptor_write_fixture();
         for n in [1, 32, writes.len()] {
             measure(&format!("placed writes / count {n}"),
                 || &writes[..n],
@@ -7280,6 +7286,112 @@ mod tests {
                 kept
             },
         );
+    }
+
+
+    #[test]
+    #[ignore = "CPU contention benchmark"]
+    fn bench_descriptor_write_lock_contention() {
+        use std::hint::{black_box, spin_loop};
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        const SAMPLES: usize = 160;
+
+        struct Samples {
+            held: Vec<Duration>,
+            waits: Vec<Duration>,
+            outputs: Vec<Vec<u32>>,
+        }
+
+        fn sample(lookup: impl Fn(&Spans, &[(u64, u64)]) -> Vec<u32>) -> Samples {
+            let (spans, ranges) = descriptor_write_fixture();
+            let placed = Mutex::new(spans);
+            let rendezvous = Barrier::new(2);
+            let writer_ready = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let mut waits = Vec::with_capacity(SAMPLES);
+                    for i in 0..SAMPLES {
+                        rendezvous.wait();
+                        let begin = Instant::now();
+                        writer_ready.store(true, Ordering::Release);
+                        let mut spans = placed.lock().unwrap();
+                        waits.push(begin.elapsed());
+                        // Write 2 starts 0x3000 bytes into this view, so
+                        // alternating its mip end changes the slot set.
+                        let view_start = 262 * 0x4000;
+                        let mip_end = view_start + if i % 2 == 0 { 0x2800 } else { 0x3800 };
+                        spans.shows(524, 1, mip_end);
+                        drop(spans);
+                        rendezvous.wait();
+                    }
+                    waits
+                });
+
+                let mut held = Vec::with_capacity(SAMPLES);
+                let mut outputs = Vec::with_capacity(SAMPLES);
+                for _ in 0..SAMPLES {
+                    let spans = placed.lock().unwrap();
+                    rendezvous.wait();
+                    // The reader holds the lock while the writer tries to
+                    // acquire it. Keep coordination outside lookup timing.
+                    while !writer_ready.load(Ordering::Acquire) {
+                        spin_loop();
+                    }
+                    writer_ready.store(false, Ordering::Relaxed);
+                    let begin = Instant::now();
+                    let slots = lookup(black_box(&spans), black_box(&ranges));
+                    held.push(begin.elapsed());
+                    drop(spans);
+                    outputs.push(sorted_slots(slots));
+                    rendezvous.wait();
+                }
+                Samples { held, waits: writer.join().unwrap(), outputs }
+            })
+        }
+
+        fn percentiles(values: &mut [Duration]) -> [f64; 2] {
+            values.sort_unstable();
+            [50, 95].map(|p| values[(values.len() * p).div_ceil(100) - 1].as_secs_f64() * 1e6)
+        }
+
+        let mut held = [Vec::new(), Vec::new()];
+        let mut waits = [Vec::new(), Vec::new()];
+        let mut expected = None;
+        // Interleave both versions to reduce scheduling and warm-up bias.
+        for variant in [0, 1, 1, 0, 1, 0, 0, 1] {
+            let Samples {
+                held: holding,
+                waits: waiting,
+                outputs,
+            } = if variant == 0 {
+                sample(|spans, ranges| {
+                    ranges.iter().flat_map(|&(a, b)| original_slots_holding(spans, a, b)).collect()
+                })
+            } else {
+                sample(Spans::slots_holding_ranges)
+            };
+            assert!(
+                outputs.windows(2).all(|samples| samples[0] != samples[1]),
+                "the concurrent writes must affect subsequent lookup results"
+            );
+            if let Some(expected) = &expected {
+                assert_eq!(&outputs, expected);
+            } else {
+                expected = Some(outputs);
+            }
+            held[variant].extend(holding);
+            waits[variant].extend(waiting);
+        }
+        for (name, values) in [
+            ("lookup under lock", &mut held),
+            ("writer signal to lock acquisition", &mut waits),
+        ] {
+            let [old, new] = values.each_mut().map(|times| percentiles(times));
+            println!("{name} p50/p95 (us): {:.2}/{:.2} -> {:.2}/{:.2}", old[0], old[1], new[0], new[1]);
+        }
     }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
