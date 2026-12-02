@@ -205,6 +205,41 @@ adds its stores. `6b82bc7d22016cb5` translates and validates in the form with th
 in the sense of `with_local_waves`: each lane a slot of its own; the order of the slots between
 the halves is any).
 
+**One-thread regions before the split form without skips (`LEONIDA_LDS_EXACT_FIRST`; `=0` as
+before).** The form without skips (`ir::without_skips`) takes a region of `v_cmp_eq(thread id,
+k)` into code every thread runs: every thread of the group walks it with EXEC off, with a group
+barrier before each of its LDS accesses and an exchange of the halves (barriers of its own) for
+each first-lane read. Programs that clear group memory with one thread and then scan it in a loop
+of that thread paid for that in every pass. Where that form takes a program, the forms before it
+(without early-outs, then as it is) are now tried first with the regions one thread runs (the first
+kind above, not the second, which leans on the shortcut that two writes of a region do not meet),
+and kept when they translate whole: no barrier inside such a region, the halves still meeting on
+its way in and out. There the thread must be picked by a constant or by a scalar the program starts
+with: a scalar a loop changes picks another thread each round, and the lanes a loop lets out one
+by one gather at its exit. One rule more, in that attempt only, makes the scans possible: a
+`v_readfirstlane` in a block one thread runs, with no guard of its own, is that thread's value (the
+console wave's first lane is the only lane there; with a guard EXEC may be empty and the console
+then reads lane 0, so that case keeps the exchange and is refused there). The split form took the
+program, so the skip around such a region is one the code after it cannot see, and no scalar the
+region makes is read after it, where the rest of the console wave would see it too. Confirmed with
+hand-written fixtures (`wave64_tests`): the group barriers of a two-wave clear-and-scan no longer
+grow with its region (6 for 2 and for 6 pairs of stores, against 12 and 16 in the split form); a
+column of a two-dimensional group (two threads), a guard on the read, two threads reading and writing one dword, two
+threads reading one dword and writing another, a thread id rewritten before the compare, two
+threads in two host waves reading a first lane, and a first-lane read after a loop each lane
+leaves on a round of its own all keep the split form byte for byte; on the card (RTX 3090) the
+clear-and-scan with lanes leaving early and the region's thread in either host wave and either
+console wave (s0, s1 = 128, 0; 128, 40; 128, 127; 100, 64; 100, 100; 32, 31), and a one-wave
+running sum through first-lane reads by thread 0, 31, 32 or 63, store the console's bytes in both
+forms, three times each, each dispatch watched by a timeout. WARP was tried and skipped: its waves
+have 4 lanes, so it takes no program in waves of 32. Offline over the 2,733 compute programs of a
+pipeline book (NVIDIA host settings): 10 change form, all from the split form without skips to the
+one-thread regions of the form without early-outs, none refused and none newly translated, and all
+10 make pipelines on the card in both forms; with `=0` all 2,733 are byte-identical. The two
+costliest go from 417 and 427 group barriers in the code to 14 and 24. Translating the 10 takes
+about a quarter longer (the earlier forms are tried once more). Not covered: EXEC widened inside a
+region to lanes that never entered it (hand-written code only), which no lane-branch form follows.
+
 **What is left: `02384a60fda6f2d0`.** Its counter in LDS is read by every lane of a console wave
 and then read and written by lane 63 alone (`ds_read_b32` at `0x254`, `v_mbcnt` ranks,
 `ds_write2st64_b32` at `0x288`, `ds_read_b32` and `ds_write_b32` at `0x2b4`-`0x2c4`), in a loop
