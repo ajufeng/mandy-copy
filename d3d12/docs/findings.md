@@ -874,6 +874,17 @@ resolution from 1080 lines up (it sat at 1080 here), frame generation off for th
   timed work), each phase against the two around it (`G:\gta6port\tools\ab_pairs.py`, 38 pairs): -7.7 ms (median of
   the pairs' medians; in the world -5 to -12), the frame 48 to 57 ms. The submit thread then sets it: it works 53.6 ms
   a frame in that run. Taking work off the card alone stops there; the copies have to go first or together.
+- **The pixels of all graphics draws: about 14 ms of the card's 75** (2026-12-02, RTX 5060 Ti, i5-12400F, Series S
+  with DLSS, no generated frames, standing, `LEONIDA_GPU_TIMING=1`). Every graphics draw (direct, indexed, mesh and
+  indirect, 4,900 a frame by the counter `graphics_draws`) run with empty scissors by turns of 4 s
+  (`LEONIDA_AB=4,LEONIDA_EXP_NO_PIXELS`; `draws_without_pixels` equals `graphics_draws` in its phases), each phase
+  against the next, 42 pairs: the card busy -14.4 +-1.7 ms a frame (75.0 -> 60.9), the frame's median -2.7 +-2.6 ms
+  (no clear difference; 140 ms a frame in that run, the card idle 62 ms of it). The other 61 ms are compute passes
+  and the vertex and mesh programs, the pixels' share bounded by this: shading cheaper pixels cannot take more than
+  about a fifth off the card. (Before, emptying the scissors only where the title or a replay set them left the
+  picture and the card's time as they were; draws then kept the title's scissors, the reason not traced. An empty
+  scissor leaves no pixel on this card or WARP: `leonida-gpu/tests/scissor.rs`.) With one pixel left to each mesh
+  draw alone (`LEONIDA_EXP_MESH_ONE_PIXEL`, earlier the same day) the card was about 5.5 ms less busy.
 
 So both walls stand at about the frame, and the card is the first. A runtime that lets the card read title memory
 where it lies (D33T0X/Native-Runtime, 2026-11-28/29: no per-frame copies, lists recorded straight into Direct3D 12
