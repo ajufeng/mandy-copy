@@ -217,13 +217,12 @@ fn run() {
         // The keyboard is read with one of our windows in front, and not
         // while something else of ours has it (the F1 settings menu).
         let focused = crate::poll::focused() && !knobs::keyboard_elsewhere();
-        let pad = pads.buttons();
         let held = if focused {
             Held::of_keys(crate::poll::held_keys())
         } else {
             Held::default()
         };
-        let held = held.union(Held::of_pad(pad));
+        let held = held.union(pads.held());
         let mut changed = false;
         for input in keys.step(held, now) {
             changed |= app.handle(input);
@@ -273,6 +272,34 @@ fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_controls_leave_the_menu_closed_and_the_view_chord_toggles_once() {
+        use crate::input::{PAD_LB, PAD_LEFT, PAD_RB, PAD_VIEW};
+
+        let mut app = App::new(Box::new(crate::font::Dots));
+        let mut keys = Keys::default();
+        let start = Instant::now();
+        let mut sample = |millis, buttons| {
+            let now = start + Duration::from_millis(millis);
+            for input in keys.step(Held::of_pad(buttons), now) {
+                app.handle(input);
+            }
+            app.menu.is_open()
+        };
+        assert!(!sample(0, PAD_LEFT));
+        assert!(!sample(20, PAD_LEFT | PAD_RB));
+        assert!(!sample(40, PAD_LEFT));
+        assert!(!sample(60, 0));
+
+        let bumpers = PAD_LB | PAD_RB;
+        assert!(!sample(300, bumpers));
+        assert!(sample(320, bumpers | PAD_VIEW));
+        assert!(sample(900, bumpers | PAD_VIEW));
+        assert!(sample(920, PAD_RB | PAD_VIEW));
+        assert!(sample(940, 0));
+        assert!(!sample(1100, bumpers | PAD_VIEW));
+    }
 
     #[test]
     fn a_preview_is_painted_and_repaints_only_on_change() {

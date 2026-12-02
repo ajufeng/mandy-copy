@@ -1,4 +1,4 @@
-//! Leonida: the trainer menu (`leonida-menu`; F4, or RB with d-pad Left)
+//! Leonida: the trainer menu (`leonida-menu`; F4, or LB + RB + View)
 //! laid over the picture at present, beside the F1 settings menu
 //! (`super::menu`) and the F3 numbers panel (`super::panel`), in every
 //! build.

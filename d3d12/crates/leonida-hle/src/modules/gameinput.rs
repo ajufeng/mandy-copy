@@ -1407,6 +1407,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        trainer_shortcuts: [leonida_menu::input::PadShortcut; PADS],
         previous_cursor: Option<(i32, i32)>,
         mouse: MouseState,
         /// Leonida mouse look: the window holds the mouse (a click in it took it; Esc, a menu or another window
@@ -1583,13 +1584,16 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                self.trainer_shortcuts[slot] = Default::default();
                 self.xin_last[slot] = None;
                 return None;
             }
             self.empty_until[slot] = None;
             // Leonida: while the trainer menu (`leonida-menu`, F4) is open,
             // the buttons it reads are kept from the title.
-            state.Gamepad.wButtons &= !leonida_menu::withheld_pad();
+            state.Gamepad.wButtons = self.trainer_shortcuts[slot]
+                .for_title(state.Gamepad.wButtons, leonida_menu::enabled())
+                & !leonida_menu::withheld_pad();
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             self.xin_last[slot] = Some(pad);

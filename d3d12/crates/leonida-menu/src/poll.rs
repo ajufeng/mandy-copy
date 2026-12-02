@@ -8,7 +8,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::input::KEYS;
+use crate::input::{Held, KEYS};
 
 /// Whether the window in front is one of this process's.
 pub fn focused() -> bool {
@@ -34,15 +34,15 @@ pub fn held_keys() -> impl Iterator<Item = u8> {
 /// Asking XInput about an empty slot is slow: looked at again this often.
 const EMPTY_RECHECK: Duration = Duration::from_secs(1);
 
-/// The pads' buttons, all slots together.
+/// The pads' menu inputs. Each chord must be held on one pad.
 #[derive(Default)]
 pub struct Pads {
     empty_until: [Option<Instant>; 4],
 }
 
 impl Pads {
-    pub fn buttons(&mut self) -> u16 {
-        let mut all = 0;
+    pub fn held(&mut self) -> Held {
+        let mut all = Held::default();
         for slot in 0..4 {
             if self.empty_until[slot].is_some_and(|t| Instant::now() < t) {
                 continue;
@@ -53,7 +53,7 @@ impl Pads {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_RECHECK);
                 continue;
             }
-            all |= state.Gamepad.wButtons;
+            all = all.union(Held::of_pad(state.Gamepad.wButtons));
         }
         all
     }

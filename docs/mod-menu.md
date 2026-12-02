@@ -30,7 +30,7 @@ callbacks run on the mods' own thread, never on the menu's.
 
 | Key | Pad | Does |
 |---|---|---|
-| F4 | RB + d-pad Left | open / close |
+| F4 | Hold LB and RB and press View (Back) | open / close |
 | Up, Down or numpad 8, 2 | d-pad Up, Down | move (repeats while held, wraps round) |
 | Left, Right or numpad 4, 6 | d-pad Left, Right | change a number or an option |
 | Enter or numpad 5 | A | select: open a page, flip a toggle, run an action |
@@ -39,7 +39,8 @@ callbacks run on the mods' own thread, never on the menu's.
 The menu reads the keys only while one of the runtime's windows is in front. While it is open those keys (and the
 pad's d-pad, A and B) are kept from the title (`gameinput.rs`), and so from the stand-in pad the keyboard drives
 when no pad is connected; a key still held when the menu closes stays kept until it is let go, so the Enter or
-Backspace that closed it does not reach the game. Closed, the title sees everything as before.
+Backspace that closed it does not reach the game. When GameInput reads the full trainer shortcut on an XInput pad,
+it keeps View from the game until released. A separate View press reaches the game as usual.
 
 Beside the F1 menu: while the F1 menu is shown it has the keyboard (the title sees no key at all, as upstream has
 it), and the trainer reads the pads only, so the arrows move one menu and not two; F4 is not read then either. The

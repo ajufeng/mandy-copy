@@ -45,12 +45,35 @@ pub const PAD_UP: u16 = 0x0001;
 pub const PAD_DOWN: u16 = 0x0002;
 pub const PAD_LEFT: u16 = 0x0004;
 pub const PAD_RIGHT: u16 = 0x0008;
+pub const PAD_VIEW: u16 = 0x0020; // XINPUT_GAMEPAD_BACK
+pub const PAD_LB: u16 = 0x0100;
 pub const PAD_RB: u16 = 0x0200;
 pub const PAD_A: u16 = 0x1000;
 pub const PAD_B: u16 = 0x2000;
 
 /// The pad buttons the menu reads while open (and keeps from the title).
 pub const PAD_MENU: u16 = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT | PAD_A | PAD_B;
+
+fn pad_toggle(buttons: u16) -> bool {
+    const CHORD: u16 = PAD_LB | PAD_RB | PAD_VIEW;
+    buttons & CHORD == CHORD
+}
+
+/// Keep the View press used for the trainer from also opening the game's map.
+/// Track each XInput slot separately until View is released.
+#[derive(Default)]
+pub struct PadShortcut {
+    captured_view: bool,
+}
+
+impl PadShortcut {
+    pub fn for_title(&mut self, buttons: u16, trainer_enabled: bool) -> u16 {
+        self.captured_view = trainer_enabled
+            && buttons & PAD_VIEW != 0
+            && (self.captured_view || pad_toggle(buttons));
+        if self.captured_view { buttons & !PAD_VIEW } else { buttons }
+    }
+}
 
 /// Held this long, a key starts repeating, then at this rate, and faster
 /// still once held a while.
@@ -97,11 +120,11 @@ impl Held {
         })
     }
 
-    /// The inputs of pad `buttons`: RB with Left opens and closes; the
+    /// The inputs of one pad: both bumpers with View open and close; the
     /// d-pad moves, A selects and B goes back.
     pub fn of_pad(buttons: u16) -> Held {
         let mut held = Held::default();
-        if buttons & PAD_RB != 0 && buttons & PAD_LEFT != 0 {
+        if pad_toggle(buttons) {
             return held.with(Input::Toggle);
         }
         for (bit, input) in [
@@ -272,10 +295,24 @@ mod tests {
         assert!(h.has(Input::Up) && h.has(Input::Select) && !h.has(Input::Down));
         assert!(Held::of_keys([VK_F4]).has(Input::Toggle));
         assert!(Held::of_keys([VK_NUMPAD0]).has(Input::Back));
-        let p = Held::of_pad(PAD_RB | PAD_LEFT);
-        assert!(p.has(Input::Toggle) && !p.has(Input::Left));
+        for pair in [PAD_RB | PAD_VIEW, PAD_LB | PAD_VIEW, PAD_LB | PAD_RB] {
+            assert!(!Held::of_pad(pair).has(Input::Toggle));
+        }
         let p = Held::of_pad(PAD_LEFT | PAD_A);
         assert!(p.has(Input::Left) && p.has(Input::Select));
+    }
+
+    #[test]
+    fn the_radio_and_map_reach_the_title_but_the_trainers_view_press_does_not() {
+        let mut pad = PadShortcut::default();
+        let radio = PAD_LEFT | PAD_RB;
+        let bumpers = PAD_LB | PAD_RB;
+        assert_eq!(pad.for_title(radio, true), radio);
+        assert_eq!(pad.for_title(bumpers | PAD_VIEW, true), bumpers);
+        assert_eq!(pad.for_title(PAD_VIEW, true), 0);
+        assert_eq!(pad.for_title(0, true), 0);
+        assert_eq!(pad.for_title(PAD_VIEW, true), PAD_VIEW);
+        assert_eq!(pad.for_title(bumpers | PAD_VIEW, false), bumpers | PAD_VIEW);
     }
 
     #[test]
