@@ -262,6 +262,38 @@ pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
 static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// With `LEONIDA_LIBRARY_COMPILE_GATE=1` one pipeline compiles at a time, however
+/// many threads ask for one (off by default: a card whose driver loads the
+/// library loses the pool's several compiles at once, and a light pipeline's
+/// waiter can sit seconds behind one slow compile — measured in #3185's review).
+/// An RTX 3080 Ti (driver 621.47, by nvidia-smi; 2026-12-02, the runs the logs
+/// play-1202-101830 and play-1202-104737 hold): the driver took the library file
+/// but refused every load from it (58 pipelines in the first run, 24 in the
+/// second, all 0x80070057; the nine the second run loaded were stores of that
+/// same run, none from the file, so far as the trail shows), so each refused one
+/// compiled again — nine threads' compiles in the 26 s before the first removal,
+/// twelve in the 29 s before the second, one compile of the first 2.6 s, the rest
+/// at most 33.2 ms there and 373.5 ms in the second — and the device was removed
+/// in both runs (0x887A0005, the GPU suspended; the removal report says "no call
+/// running", the 2.6 s compile having ended 12 ms before it). Whether one at a
+/// time holds the device on that card was measured on 2026-12-02: it does not —
+/// two sessions of one route through current main (7 and 29 minutes, the
+/// switch off and on) both lost the device mid-play, and the entry storm of
+/// the runs above is gone since #3172's full-pipeline precompile became the
+/// default, three makes in the first session and twenty-three in the second,
+/// none over 1.4 s. The removals current main makes on this driver are the
+/// mid-play family `LEONIDA_D3D12_BACKGROUND=0` holds (valenciana-nc, #2570);
+/// a serialised compile is not their fix.
+static COMPILE_GATE: Mutex<()> = Mutex::new(());
+
+/// Whether [`COMPILE_GATE`] holds: `LEONIDA_LIBRARY_COMPILE_GATE=1`, off by
+/// default (measured on 2026-12-02: it does not hold the device for the
+/// mid-play family, above, so nothing turns it on by default).
+fn one_at_a_time() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_LIBRARY_COMPILE_GATE").is_some_and(|v| v == "1"))
+}
+
 /// The library calls running now: thread, what (load, make, store,
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
@@ -603,8 +635,14 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Made outside the library's own locks (a compile took up to 2.6 s, above),
+    // and with LEONIDA_LIBRARY_COMPILE_GATE=1 one at a time (COMPILE_GATE, above):
+    // the removals it is for came with several threads' compiles at once. The
+    // gate is taken before the call is listed, so a wait for it is not counted
+    // in the make's time (the review of #3185).
     let pso = {
+        let _gate = one_at_a_time()
+            .then(|| COMPILE_GATE.lock().unwrap_or_else(|e| e.into_inner()));
         let _call = call("make", name);
         create()?
     };

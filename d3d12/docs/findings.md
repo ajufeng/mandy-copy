@@ -607,6 +607,41 @@ with 1,700 pipelines still loading, 5.4 s a frame (run d291). The notes are per 
 loads what the library has under the new name (61 s for 4,875 instead of a 10-minute compile); the next
 start (d293) came up with 505 loading, at 74 to 110 ms a frame, none left after two and a half minutes.
 
+## A driver that refuses every library load, and the device it removed (RTX 3080 Ti, 2026-12-02)
+
+RTX 3080 Ti (12 GB), driver 621.47 (nvidia-smi; the logs hold no driver line), Ryzen 7 5800X,
+32 GB of RAM, Windows 11 build 26300, Series X profile, DLSS, no frame generation, two runs
+of one day (play-1202-101830, play-1202-104737).
+The driver took the library file (327 and 357 MB mapped) and refused every load from it: 58
+pipelines in the first run, 24 in the second, all 0x80070057 ("the library did not load it: The
+parameter is incorrect."); the nine the second run loaded were stores of that same run, so far as
+the trail shows, none from the file. Nothing of the precompile above helps on such a driver:
+every refused pipeline compiles again at each world entry.
+
+Both runs had the device removed as the world came up (0x887A0005, "The GPU device instance has
+been suspended"). The trail holds nine threads' compiles in the 26 s before the first removal,
+twelve in the 29 s before the second; one compile of the first run took 2.6 s (the other 57 at
+most 33.2 ms; the second run's at most 373.5 ms), and the removal report says "no call running",
+that 2.6 s compile having ended 12 ms before it. One compile at a time is the bound on the one common factor the logs hold
+(`COMPILE_GATE` in `pipeline/library.rs`), behind `LEONIDA_LIBRARY_COMPILE_GATE=1` and off by
+default: the review of the pull request measured what it costs a card whose driver loads the
+library — the pool of workers runs at one thread's speed (its 16 compiles of about 0.6 s took
+2.8 to 3.1 s on eight threads without the gate, 9.7 to 13.4 s with it), and a light pipeline's
+waiter sat behind one slow compile of a lowest-priority worker 611 ms idle and 3.3 to 7.5 s
+under load. Measured on 2026-12-02, on two runs of one route through current main (the
+full-pipeline precompile now the default): the entry storm of the two runs above is gone —
+three makes in seven minutes with the switch off, twenty-three in twenty-nine with it on, none
+over 1.4 s — and the device was still removed mid-play in both. The removals this driver makes
+on current main are the mid-play family valenciana-nc reported (#2570: same driver, minutes in,
+held by LEONIDA_D3D12_BACKGROUND=0); a serialised compile is not their fix, and the switch
+carries no number that says it is.
+
+Removals others have reported on other cards may be this or not (#3068, right after a
+masked-twin pipeline was made, and #2821, after 5 to 46 minutes, both RTX 4070 SUPER; a 3090 in
+the report of #2789 whose run held 35 of these refusals): a driver that refuses the library's
+loads leaves a compile storm at every start, and what a removal there sits behind is worth a look
+with the notes above.
+
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
