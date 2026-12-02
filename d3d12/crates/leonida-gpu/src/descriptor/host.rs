@@ -1171,26 +1171,34 @@ impl Spans {
             .collect()
     }
 
-    /// The slots of the textures that hold bytes of `[start, end)`, for a
-    /// write there: as [`Spans::slots_in`], but when a texture starts at
-    /// `start` itself the one before it is left out (it ends where that
-    /// one starts, and a request that fills a texture begins at its first
-    /// byte: `slots_in` would name its neighbour with every such write).
-    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
-        if end <= start {
-            return Vec::new();
+    /// Finds slots holding bytes of any written range. The callers sort
+    /// and deduplicate the result before queuing uploads.
+    fn slots_holding_ranges(&self, ranges: &[(u64, u64)]) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for &(start, end) in ranges {
+            if end <= start {
+                continue;
+            }
+            // One seek to the end, then walk the spans that start inside
+            // the range and at most one predecessor. An exact start also
+            // stops the walk, so its older neighbour is left alone.
+            for (&at, (span_end, views)) in self.by_start.range(..end).rev() {
+                if at >= start || *span_end > start {
+                    slots.extend(views.iter().copied().filter(|&slot| self.reaches(slot, start)));
+                }
+                if at <= start {
+                    break;
+                }
+            }
         }
-        let before = if self.by_start.contains_key(&start) {
-            None
-        } else {
-            self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
-        };
-        before
-            .into_iter()
-            .chain(self.by_start.range(start..end).map(|(_, span)| span))
-            .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+        slots
+    }
+
+    #[cfg(test)]
+    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
+        let mut slots = self.slots_holding_ranges(&[(start, end)]);
+        slots.sort_unstable();
+        slots
     }
 }
 
@@ -1421,10 +1429,23 @@ pub(crate) fn remapped(at: usize, len: usize) {
 /// intro's video frames went back during the streaming bursts.
 fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
     join(ranges);
-    while ranges.len() > most / 2 && ranges.len() > 1 {
-        let wide: Vec<(u64, u64)> = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
-        *ranges = wide;
+    compact_joined(ranges, most);
+}
+
+/// Every round of pairwise widening doubles the number of original ranges
+/// per group. Find the final group size first and write that round in place.
+fn compact_joined(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    let len = ranges.len();
+    let limit = (most / 2).max(1);
+    if len <= limit {
+        return;
     }
+    let group = len.div_ceil(limit).next_power_of_two();
+    for (write, start) in (0..len).step_by(group).enumerate() {
+        let end = (start + group).min(len);
+        ranges[write] = (ranges[start].0, ranges[end - 1].1);
+    }
+    ranges.truncate(len.div_ceil(group));
 }
 
 /// Ranges kept for the next one-shot bake (`HostHeap::bake_page_written`).
@@ -1441,7 +1462,7 @@ fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
     if kept.len() > 256 {
         join(kept);
         if kept.len() > BAKE_MOST {
-            compact(kept, 2 * BAKE_MOST);
+            compact_joined(kept, 2 * BAKE_MOST);
         }
     }
 }
@@ -3108,7 +3129,7 @@ impl HostHeap {
 
     /// Takes the ranges of title memory written behind the guards' back
     /// since the last call ([`page_written`]) and finds the slots whose
-    /// placed texture holds bytes of them ([`Spans::slots_holding`]). A
+    /// placed texture holds bytes of them ([`Spans::slots_holding_ranges`]). A
     /// slot whose texture was uploaded before the write shows the bytes
     /// from before: with `LEONIDA_PAGE_WRITES` (`crate::watch::page_writes`,
     /// bit 2) it is due again [`PAGE_WRITE_AFTER`] frames on, as memory
@@ -3147,7 +3168,7 @@ impl HostHeap {
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            placed.slots_holding_ranges(&ranges)
         };
         if slots.is_empty() {
             return 0;
@@ -3170,7 +3191,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            placed.slots_holding_ranges(ranges)
         };
         slots.sort_unstable();
         slots.dedup();
@@ -7117,6 +7138,149 @@ mod listed_raw_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Reference lookup from before the batched walk.
+    fn original_slots_holding(spans: &Spans, start: u64, end: u64) -> Vec<u32> {
+        if end <= start {
+            return Vec::new();
+        }
+        let before = if spans.by_start.contains_key(&start) {
+            None
+        } else {
+            spans.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
+        };
+        before
+            .into_iter()
+            .chain(spans.by_start.range(start..end).map(|(_, span)| span))
+            .flat_map(|span| span.1.iter().copied())
+            .filter(|&slot| spans.reaches(slot, start))
+            .collect()
+    }
+
+    fn original_compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+        join(ranges);
+        while ranges.len() > most / 2 && ranges.len() > 1 {
+            *ranges = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
+        }
+    }
+
+    fn sorted_slots(mut slots: Vec<u32>) -> Vec<u32> {
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    #[test]
+    fn batched_writes_find_the_same_texture_slots() {
+        let mut spans = Spans::default();
+        // Include overlapping views and different ends for two slots at the same start.
+        spans.by_start.insert(5, (30, [7].into()));
+        spans.by_start.insert(20, (36, [1, 4].into()));
+        spans.by_start.insert(41, (80, [8].into()));
+        spans.by_start.insert(82, (120, [6].into()));
+        spans.by_start.insert(u64::MAX - 3, (u64::MAX, [13].into()));
+        spans.shows(1, 2, 27);
+        for start in 0..122 {
+            for end in 0..124 {
+                let ranges = [(start, end), (start, end), (u64::MAX - 2, u64::MAX)];
+                let old = sorted_slots(ranges.iter().flat_map(|&(a, b)| original_slots_holding(&spans, a, b)).collect());
+                assert_eq!(sorted_slots(spans.slots_holding_ranges(&ranges)), old, "{start}..{end}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_reuses_the_range_buffer_and_matches_pairwise_widening() {
+        for len in 0..129u64 {
+            for most in [0, 1, 2, 3, 5, 8, 9, 16, 33, 62, 128] {
+                let mut spans = Vec::with_capacity(160);
+                spans.extend((0..len).rev().map(|n| (n * 4, n * 4 + 1 + n % 8)));
+                let mut old = spans.clone();
+                original_compact(&mut old, most);
+                let capacity = spans.capacity();
+                compact(&mut spans, most);
+                assert_eq!(spans, old, "len={len} most={most}");
+                assert_eq!(spans.capacity(), capacity, "len={len} most={most}");
+            }
+        }
+    }
+
+
+
+    #[test]
+    #[ignore = "CPU benchmark"]
+    fn bench_descriptor_write_ranges() {
+        use std::{hint::black_box, time::Instant};
+
+        // Run the two implementations in alternating order. Setup and
+        // output checks are outside the timed section.
+        fn measure<T, R>(name: &str, setup: impl Fn() -> T, old: impl Fn(T) -> R, new: impl Fn(T) -> R)
+        where
+            R: std::fmt::Debug + PartialEq,
+        {
+            assert_eq!(old(setup()), new(setup()));
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..14 {
+                for i in [round % 2, 1 - round % 2] {
+                    let samples: Vec<_> = (0..96).map(|_| setup()).collect();
+                    let start = Instant::now();
+                    for input in samples {
+                        if i == 0 {
+                            black_box(old(black_box(input)));
+                        } else {
+                            black_box(new(black_box(input)));
+                        }
+                    }
+                    times[i].push(start.elapsed().as_secs_f64() * 1e6 / 96.0);
+                }
+            }
+            let [before, after] = times.map(|mut times| {
+                times.sort_by(f64::total_cmp);
+                (times[6] + times[7]) / 2.0
+            });
+            println!("{name}: {before:.2} -> {after:.2} us ({:.2}x)", before / after);
+        }
+
+        let mut spans = Spans::default();
+        for i in 0..24_000u32 {
+            let at = u64::from(i) * 0x4000;
+            spans.by_start.insert(at, (at + 0x6000, [2 * i, 2 * i + 1].into()));
+            if i % 3 == 0 {
+                spans.shows(2 * i, 1, at + 0x2800);
+            }
+        }
+        let writes: Vec<_> = (0..5_000).map(|i| {
+            let at = (i * 131 % 26_000) * 0x4000;
+            let start = at + [0, 0x1000, 0x3000, 0x7000][i as usize % 4];
+            (start, start + [0x800, 0x1000, 0xa000][i as usize % 3])
+        }).collect();
+        for n in [1, 32, writes.len()] {
+            measure(&format!("placed writes / count {n}"),
+                || &writes[..n],
+                |ranges| sorted_slots(ranges.iter().flat_map(|&(a, b)| original_slots_holding(&spans, a, b)).collect()),
+                |ranges| sorted_slots(spans.slots_holding_ranges(ranges)),
+            );
+        }
+        measure("bake history / full + 5000 disjoint writes",
+            || {
+                let kept = (0..BAKE_MOST as u64).map(|i| (i * 8, i * 8 + 2)).collect::<Vec<_>>();
+                let batch = (0..5_000u64).map(|i| (i * 8 + 4, i * 8 + 6)).collect::<Vec<_>>();
+                (kept, batch)
+            },
+            |(mut kept, batch)| {
+                kept.extend(batch);
+                join(&mut kept);
+                if kept.len() > BAKE_MOST {
+                    original_compact(&mut kept, 2 * BAKE_MOST);
+                }
+                kept
+            },
+            |(mut kept, batch)| {
+                retain_bake_writes(&mut kept, batch);
+                kept
+            },
+        );
+    }
 
     /// A host sampler heap has all 2,048 slots, whatever the title's count, so a sampler index the
     /// shader clamps to 2,047 (`leonida-shader`, `emit/shader.rs`) stays inside it; the slots past
