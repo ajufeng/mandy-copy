@@ -353,7 +353,7 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool, max_scaled: bool) ->
 /// (`100`, `125`, `200` or `250`; unset, `0` or `67`: the title's own 1/15 s).
 pub(crate) const MAX_STEP_ENV: &str = "LEONIDA_SIM_MAX_STEP_MS";
 
-/// The title's game timers step `clamp(real time, 1 / rate, 1/15 s)` a frame (+0x2226040, which the frame's own
+/// The stock game timers step `clamp(real time, 1 / rate, 1/15 s)` a frame (+0x2226040, which the frame's own
 /// timer at +0x22264d0 runs): a frame longer than 66.7 ms moves game time 66.7 ms, so below 15 frames a second,
 /// and at every hitch longer than that, the world runs slower than the wall clock and the sound. The ceiling is
 /// the constant at [`MAX_STEP_TITLE`], loaded in these two places (`vmovss xmm, [rip + disp32]`, the displacement
@@ -370,6 +370,59 @@ const MAX_STEP_TITLE: (f32, usize) = (1.0 / 15.0, 0x6159ec0);
 const MAX_STEPS: [(u32, f32, usize); 4] =
     [(100, 0.1, 0x6159dfc), (125, 0.125, 0x615a6b8), (200, 0.2, 0x6159f8c), (250, 0.25, 0x6159ca4)];
 
+/// `vmovss xmm, [rip + disp32]` reads from the end of the eight-byte instruction.
+fn step_load(at: usize, op: [u8; 4], target: usize) -> Vec<u8> {
+    let disp = (target as i64 - (at as i64 + 8)) as i32;
+    [&op[..], &disp.to_le_bytes()].concat()
+}
+
+/// The engine initializes its minimum step to 1/3000 s before the first tick. In the image file it is 1/30 s.
+const MIN_STEP: usize = 0x6847660;
+const NOMINAL_STEP: usize = 0x6849844;
+const NOMINAL_STEP_LOADS: [(usize, [u8; 4]); 2] = [(0x222605a, [0xC5, 0xFA, 0x10, 0x25]), (0x2226854, [0xC5, 0xFA, 0x10, 0x0D])];
+
+fn measured_frame_timing_patches() -> Vec<OwnedPatch> {
+    let initial_min = (1.0f32 / 30.0).to_le_bytes().to_vec();
+    let mut patches = vec![OwnedPatch {
+        what: "game step: the timer's minimum before initialization",
+        rva: MIN_STEP,
+        expect: initial_min.clone(),
+        new: initial_min,
+    }];
+    for (at, op) in NOMINAL_STEP_LOADS {
+        patches.push(OwnedPatch {
+            what: "game step: use the timer's minimum instead of the nominal step",
+            rva: at,
+            expect: step_load(at, op, NOMINAL_STEP),
+            new: step_load(at, op, MIN_STEP),
+        });
+    }
+    // The title's frame limiter compares the elapsed interval with its deadline. Fall through to the existing
+    // completion path even if the frame is early, keeping its timestamps and return value. The device's frame
+    // events still enforce the cap selected by the player, including changes made during play.
+    patches.push(OwnedPatch {
+        what: "frame pacing: leave the wait to the runtime's frame events",
+        rva: 0x12062c,
+        expect: vec![0x0F, 0x86, 0x85, 0x00, 0x00, 0x00],
+        new: vec![0x90; 6],
+    });
+    patches
+}
+
+/// Let the runtime pace rendering and make the game and camera clocks use measured steps. The existing
+/// maximum step still bounds hitches, and the separate script counter patch still guards its 60 FPS branch.
+/// The measured floor comes from the repository's earlier `runtime/src/frame_step.h` at 2694497e8.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn measured_frame_timing(base: usize, hash: &blake3::Hash) -> usize {
+    if !is_build_1_0_2_1(hash) {
+        return 0;
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &measured_frame_timing_patches()) }
+}
+
 /// The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them.
 fn parse_max_step(text: &str) -> Option<Option<(u32, f32, usize)>> {
     match text.trim() {
@@ -385,10 +438,6 @@ fn parse_max_step(text: &str) -> Option<Option<(u32, f32, usize)>> {
 /// ceiling and the new one checked to hold their values (the same bytes put back), then the two loads pointed at
 /// the new one. Applied all or none ([`apply_all`]).
 fn max_step_patches(value: f32, constant: usize) -> Vec<OwnedPatch> {
-    let load = |at: usize, op: [u8; 4], target: usize| {
-        let disp = (target as i64 - (at as i64 + 8)) as i32;
-        [&op[..], &disp.to_le_bytes()].concat()
-    };
     let mut patches = vec![
         OwnedPatch {
             what: "game step: the title's longest step is 1/15 s",
@@ -407,8 +456,8 @@ fn max_step_patches(value: f32, constant: usize) -> Vec<OwnedPatch> {
         patches.push(OwnedPatch {
             what: "game step: a load of the longest step a frame",
             rva: at,
-            expect: load(at, op, MAX_STEP_TITLE.1),
-            new: load(at, op, constant),
+            expect: step_load(at, op, MAX_STEP_TITLE.1),
+            new: step_load(at, op, constant),
         });
     }
     patches
@@ -608,11 +657,37 @@ unsafe fn apply_all(base: usize, patches: &[OwnedPatch]) -> usize {
         tracing::warn!(what = missing.what, "hooks skipped, all that go with it too: the bytes are not the expected ones");
         return 0;
     }
-    patches
-        .iter()
-        // SAFETY: forwarded from this function's contract.
-        .filter(|p| unsafe { apply(base, &p.borrowed()) })
-        .count()
+    let mut writable = Vec::with_capacity(patches.len());
+    for p in patches {
+        let at = (base + p.rva) as *mut u8;
+        let mut old = 0;
+        // SAFETY: the bytes were checked above and the image is mapped for the duration of the call.
+        if unsafe { VirtualProtect(at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            tracing::warn!(what = p.what, "hooks skipped: could not make every patch writable");
+            break;
+        }
+        writable.push((at, p.new.len(), old));
+    }
+    let ready = writable.len() == patches.len();
+    if ready {
+        for (p, &(at, len, _)) in patches.iter().zip(&writable) {
+            // SAFETY: each destination is validated and writable and the source is owned by the patch.
+            unsafe { std::ptr::copy_nonoverlapping(p.new.as_ptr(), at, len) };
+            tracing::info!(what = p.what, "hook applied");
+        }
+    }
+    // Several patches can share a page. Undo protection changes in reverse order.
+    for (at, len, old) in writable.into_iter().rev() {
+        let mut ignored = 0;
+        // SAFETY: these are the ranges just made writable.
+        unsafe {
+            VirtualProtect(at as _, len, old, &mut ignored);
+            if ready {
+                FlushInstructionCache(GetCurrentProcess(), at as _, len);
+            }
+        }
+    }
+    if ready { patches.len() } else { 0 }
 }
 
 /// Leonida: applies the game patches of `vipatch.rs` (after VI-Patch, `docs/vi_patch.md`) to the title's
@@ -816,7 +891,13 @@ mod tests {
         for (value, rva) in FSR_SCALES {
             assert_eq!(at(rva, 4), value.to_le_bytes(), "{value} at {rva:#x}");
         }
-        // The game step's places and its constants (`LEONIDA_SIM_MAX_STEP_MS`).
+        for p in measured_frame_timing_patches() {
+            assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
+        }
+        // The engine initializes the floor's destination before using it as a step.
+        assert_eq!(at(0x2226196, 4), (1.0f32 / 3000.0).to_le_bytes());
+
+        // The optional ceiling is still applied independently of the measured step.
         for (_, value, constant) in MAX_STEPS {
             for p in max_step_patches(value, constant) {
                 assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
@@ -1002,6 +1083,31 @@ mod tests {
         assert_eq!(p[2].new, [0xC5, 0xFA, 0x10, 0x1D, 0xAF, 0x3D, 0xF3, 0x03]);
         assert_eq!(p[3].expect, [0xC5, 0xFA, 0x10, 0x05, 0x85, 0x36, 0xF3, 0x03]);
         assert_eq!(p[3].new, [0xC5, 0xFA, 0x10, 0x05, 0xC1, 0x35, 0xF3, 0x03]);
+    }
+
+    #[test]
+    fn measured_steps_and_the_title_wait_are_patched_together() {
+        let patches = measured_frame_timing_patches();
+        let mut image = vec![0u8; 0x6847664];
+        for p in &patches {
+            image[p.rva..p.rva + p.expect.len()].copy_from_slice(&p.expect);
+        }
+        let read_i32 = |bytes: &[u8], at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6849844);
+        assert_eq!(0x222685c + read_i32(&image, 0x2226858), 0x6849844);
+
+        let base = image.as_mut_ptr() as usize;
+        let last = image[0x12062c];
+        image[0x12062c] = 0;
+        // SAFETY: the synthetic image holds every patch range.
+        assert_eq!(unsafe { apply_all(base, &patches) }, 0);
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6849844);
+        image[0x12062c] = last;
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_all(base, &patches) }, patches.len());
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6847660);
+        assert_eq!(0x222685c + read_i32(&image, 0x2226858), 0x6847660);
+        assert_eq!(&image[0x12062c..0x120632], &[0x90; 6]);
     }
 
     #[test]

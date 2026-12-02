@@ -95,6 +95,41 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(os.listdir(dst), [])
 
 
+class JobTests(unittest.TestCase):
+    def test_old_follower_leaves_the_new_job_state_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = serve.Launcher(settings_path=str(Path(tmp) / "settings.json"))
+            old = mock.Mock(stdout=[b"loading\n"])
+            old.wait.return_value = 7
+            active = mock.Mock()
+            active.poll.return_value = None
+            launcher.process = active
+            launcher.kind = "play"
+            launcher.job_state = "Starting"
+
+            with mock.patch.object(serve.core, "state_for_line", return_value="Loading"):
+                launcher._follow(old, "play")
+
+            self.assertTrue(launcher.running())
+            self.assertEqual(launcher.kind, "play")
+            self.assertEqual(launcher.job_state, "Starting")
+
+    def test_current_follower_publishes_its_exit_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = serve.Launcher(settings_path=str(Path(tmp) / "settings.json"))
+            process = mock.Mock(stdout=[])
+            process.wait.return_value = 7
+            process.poll.return_value = 7
+            launcher.process = process
+            launcher.kind = "play"
+
+            launcher._follow(process, "play")
+
+            self.assertFalse(launcher.running())
+            self.assertEqual(launcher.kind, "")
+            self.assertEqual(launcher.job_state, "Exited with code 7")
+
+
 class ServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

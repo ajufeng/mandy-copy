@@ -144,4 +144,7 @@ if ($nativeOutputAsked -and ('AspectRatio' -in $typedHere -or 'Ultrawide' -in $t
     'SeriesX' -notin $launch.Typed) {
     $launch.Typed += 'SeriesX'
 }
+# A called script sets the global exit status. Start fresh for checks that return before launch.
+$global:LASTEXITCODE = 0
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
+exit $global:LASTEXITCODE
