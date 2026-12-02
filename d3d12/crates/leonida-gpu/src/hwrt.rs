@@ -1218,6 +1218,30 @@ enum Activity {
     Card { vertices: u32, held: bool },
     /// Decoded on the CPU: which vertices are NaN ([`staged_nan_hash`]).
     Cpu { vertices: u32, nan: u64 },
+    /// Not known (a transform that cannot be read, a NaN set not worked out
+    /// for a structure that cannot be refitted): never held.
+    Unknown,
+}
+
+/// `activity` through the geometry's `Transform3x4` (`bits`, row-major
+/// 3x4; `None` when it cannot be read): a NaN in the row giving X makes
+/// every vertex's X NaN, so the whole geometry inactive. A NaN elsewhere
+/// is not known to keep the triangles as they are.
+fn with_transform(activity: Activity, bits: Option<[u32; 12]>) -> Activity {
+    let nan = |w: &u32| w & 0x7FFF_FFFF > 0x7F80_0000;
+    match bits {
+        None => Activity::Unknown,
+        Some(t) if t[..4].iter().any(nan) => Activity::Inactive,
+        Some(t) if t.iter().any(nan) => Activity::Unknown,
+        Some(_) => activity,
+    }
+}
+
+/// Whether a refit may be recorded from the structure at `source` (its
+/// `Arc` address): only the one the copies were made against (`held_from`,
+/// 0 when they could not hold its inactive triangles).
+fn refit_from_held(held_from: usize, source: usize) -> bool {
+    held_from != 0 && held_from == source
 }
 
 /// Whether a refit given geometries of `now` keeps the inactive triangles
@@ -1251,6 +1275,9 @@ struct Given {
 struct Held {
     activity: Activity,
     buffer: Option<(ID3D12Resource, u64)>,
+    /// The buffer's bytes in the BLAS memory ledger ([`BlasMemory`]), so
+    /// the budget sees them; let go with the buffer.
+    charge: Option<Arc<BlasMemory>>,
 }
 
 /// FNV-1a over the indices of the vertices of `stage[at..]` (`count` float3
@@ -2459,11 +2486,13 @@ impl HwRtManager {
             let old: Vec<Held> = dest.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut now = Vec::with_capacity(given.len());
             for (gi, g) in given.into_iter().enumerate() {
+                let mut charge = None;
                 let buffer = match (g.activity, g.copy) {
                     (Activity::Card { vertices, .. }, Some((piece, offset))) => {
                         let bytes = u64::from(vertices) * 12;
-                        let kept = old.get(gi).and_then(|h| h.buffer.clone()).filter(|(_, b)| *b >= bytes);
-                        let target = match kept {
+                        let kept = old.get(gi).filter(|h| h.buffer.as_ref().is_some_and(|(_, b)| *b >= bytes));
+                        charge = kept.and_then(|h| h.charge.clone());
+                        let target = match kept.and_then(|h| h.buffer.clone()) {
                             Some((buffer, b)) => Some((buffer, b)),
                             None => create_default_buffer(&self.device, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)
                                 .ok()
@@ -2471,7 +2500,9 @@ impl HwRtManager {
                                     crate::host::name(&buffer, || {
                                         format!("hardware RT: positions a BLAS was built with, {bytes} bytes")
                                     });
-                                    (buffer, bytes.max(256).next_multiple_of(256))
+                                    let rounded = bytes.max(256).next_multiple_of(256);
+                                    charge = Some(Arc::new(BlasMemory::new(rounded, &LEDGER)));
+                                    (buffer, rounded)
                                 }),
                         };
                         if let Some((buffer, _)) = &target {
@@ -2500,7 +2531,7 @@ impl HwRtManager {
                 };
                 // (A card copy with nowhere to keep it: the next refit's
                 // copy finds no `g_old`, is not held, and is built whole.)
-                now.push(Held { activity: g.activity, buffer });
+                now.push(Held { activity: g.activity, buffer, charge });
             }
             *dest.held.lock().unwrap_or_else(|e| e.into_inner()) = now;
         }
@@ -3116,7 +3147,7 @@ impl HwRtManager {
                 let plan = {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
-                        && Arc::as_ptr(src_entry) as usize == pb.held_from
+                        && refit_from_held(pb.held_from, Arc::as_ptr(src_entry) as usize)
                         && src_entry.kind == AsKind::Blas
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
@@ -3625,8 +3656,9 @@ impl HwRtManager {
             return None;
         }
         let mut staged = 0u8;
-        // Which decoded vertices are NaN ([`Activity::Cpu`]).
-        let mut cpu_nan: Option<u64> = None;
+        // Which decoded vertices are NaN ([`Activity::Cpu`]): `Some(None)`
+        // when decoded but not worked out.
+        let mut cpu_nan: Option<Option<u64>> = None;
         // Bit 15 of StrideInBytes is title's winding-flip flag
         // for meshlet index buffers (`LoadTriangles`: `s14 >> 15`).
         let flip_winding = (vertex_stride & 0x8000) != 0;
@@ -3652,7 +3684,13 @@ impl HwRtManager {
                 return None;
             };
             STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
-            cpu_nan = Some(staged_nan_hash(stage, vb_off, vertex_count));
+            // Only for a structure a refit may follow (ALLOW_UPDATE or
+            // PERFORM_UPDATE): the hash reads every vertex.
+            cpu_nan = Some(if was_update_req || b.flags & 0x21 != 0 {
+                Some(staged_nan_hash(stage, vb_off, vertex_count))
+            } else {
+                None
+            });
             let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
             if qn < 6 {
                 tracing::debug!(
@@ -3855,7 +3893,8 @@ impl HwRtManager {
         // refit, the copy keeps the inactive vertices of the structure
         // refitted ([`Activity`]).
         let mut activity = match cpu_nan {
-            Some(nan) => Activity::Cpu { vertices: vertex_count, nan },
+            Some(Some(nan)) => Activity::Cpu { vertices: vertex_count, nan },
+            Some(None) => Activity::Unknown,
             None => Activity::Plain,
         };
         let mut copy = None;
@@ -3897,6 +3936,14 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
+        if transform3x4 != 0 {
+            let bits = title_readable(transform3x4, 48).then(|| {
+                // SAFETY: `title_readable(transform3x4, 48)` verified; read
+                // unaligned.
+                unsafe { std::ptr::read_unaligned(transform3x4 as *const [u32; 12]) }
+            });
+            activity = with_transform(activity, bits);
+        }
         let host_tx = if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
@@ -5062,6 +5109,39 @@ mod tests {
         assert!(!keeps(&[Plain], &[Plain, Plain], false));
         assert!(!keeps(&[Plain], &[Inactive], false));
         assert!(!keeps(&[card(6, true)], &[cpu(6, 0)], false), "the path changed");
+    }
+
+    #[test]
+    fn a_refit_is_recorded_only_from_the_structure_its_copies_held() {
+        use super::{Activity::*, refit_from_held, refit_keeps_activity as keeps};
+        assert!(refit_from_held(0x1000, 0x1000));
+        assert!(!refit_from_held(0, 0x1000), "the copies could not hold it");
+        assert!(!refit_from_held(0, 0), "no source");
+        assert!(!refit_from_held(0x1000, 0x2000), "another structure took its address");
+        // Not known: never held, whatever it is compared with.
+        assert!(!keeps(&[Unknown], &[Unknown], false));
+        assert!(!keeps(&[Plain], &[Unknown], false));
+    }
+
+    #[test]
+    fn a_nan_in_the_transform_row_giving_x_makes_the_geometry_inactive() {
+        use super::{Activity::*, with_transform};
+        let one = 1.0f32.to_bits();
+        let nan = NAN_BITS;
+        let card = Card { vertices: 6, held: true };
+        let mut t = [0u32; 12];
+        (t[0], t[5], t[10]) = (one, one, one);
+        assert_eq!(with_transform(card, Some(t)), card, "a finite transform changes nothing");
+        assert_eq!(with_transform(card, None), Unknown, "a transform that cannot be read");
+        let mut x = t;
+        x[3] = nan;
+        assert_eq!(with_transform(card, Some(x)), Inactive, "X's translation NaN");
+        let mut y = t;
+        y[5] = nan;
+        assert_eq!(with_transform(card, Some(y)), Unknown, "a NaN outside X's row");
+        let mut inf = t;
+        inf[0] = f32::INFINITY.to_bits();
+        assert_eq!(with_transform(card, Some(inf)), card, "infinity is not NaN");
     }
 
     #[test]
