@@ -83,7 +83,7 @@ function Test-NoDlssBound([string]$PlayScript, [string]$Arguments) {
 $builtWith = Join-Path $repo 'd3d12\target\diag\built-with.txt'
 $dlssSdk = Join-Path $repo 'd3d12\nvidia-sdk\DLSS\lib\Windows_x86_64\x64\nvsdk_ngx_d.lib'
 if ((Test-Path $builtWith) -and (Get-Content $builtWith -Raw) -notmatch 'dlss' -and (Test-Path $dlssSdk) -and
-    (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    (& (Join-Path $repo 'd3d12\scripts\find-cargo.ps1'))) {
     $noDlss = Test-NoDlssBound $play $PlayArgs
     if ($noDlss -ne $true) {
         $why = if ($noDlss -is [string]) { " (-PlayArgs do not bind to the play script, so -NoDlss is not read from them: $noDlss)" } else { '' }

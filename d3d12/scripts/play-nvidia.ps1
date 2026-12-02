@@ -134,7 +134,8 @@ $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 $canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
 # A build noted as made without DLSS, and the SDK here: it is made again.
 $stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
-$noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
+$needsBuild = $stale -or (-not $DryRun -and $Build -eq 'diag' -and -not (Test-Path $leonida))
+$noCargo = $needsBuild -and -not (& (Join-Path $PSScriptRoot 'find-cargo.ps1'))
 if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # The build that is here still runs: only DLSS waits for cargo.
     Write-Host "NVIDIA's SDK is here, but there is no cargo to build the layer again with DLSS (README.md): the build that is here runs."
@@ -142,7 +143,7 @@ if ($stale -and $noCargo -and (Test-Path $leonida)) {
     # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
-} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+} elseif (-not $DryRun -and $needsBuild) {
     if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')

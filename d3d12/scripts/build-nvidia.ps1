@@ -21,13 +21,7 @@ if (-not $NoDlss -and (Test-Path (Join-Path $DlssSdk 'lib\Windows_x86_64\x64\nvs
 } else {
     Write-Host 'Building without DLSS (Get-NVIDIA-DLSS.cmd fetches its files; without them the picture is stretched to the screen)'
 }
-# cargo comes with Rust (rustup). One installed after this window opened is in CARGO_HOME\bin but not yet on the
-# window's PATH; without Rust at all, say so here rather than leave PowerShell's localized "not recognized" error.
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-    $env:PATH = (Join-Path $cargoHome 'bin') + [IO.Path]::PathSeparator + $env:PATH
-}
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+if (-not (& (Join-Path $PSScriptRoot 'find-cargo.ps1') -AddToPath)) {
     Write-Host 'Rust is not installed (no cargo), so leonida.exe cannot be built. Install it from https://rustup.rs'
     Write-Host '(or: winget install Rustlang.Rustup), then close this window, open a new one and start again.'
     exit 1

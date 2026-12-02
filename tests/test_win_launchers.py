@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_BAT = ROOT / "Build.bat"
 MODS_BAT = ROOT / "Mods.bat"
 NVIDIA_LAUNCHER = ROOT / "d3d12" / "scripts" / "play-nvidia.ps1"
+CARGO_LOOKUP = NVIDIA_LAUNCHER.with_name("find-cargo.ps1")
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
 
 FAKE_PY_CS = r"""
@@ -79,6 +80,7 @@ $launcher = $env:TEST_LAUNCHER
                 folder.mkdir(parents=True)
             shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
             shutil.copyfile(NVIDIA_LAUNCHER, nvidia)
+            shutil.copyfile(CARGO_LOOKUP, nvidia.with_name(CARGO_LOOKUP.name))
             (game / "game_scarlett_master.exe").touch()
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_RUNTIME=str(runtime), TEST_GAME=str(game), TEST_DATA=str(root / "data"),
@@ -106,6 +108,7 @@ $launcher = $env:TEST_LAUNCHER
             scripts.mkdir()
             launcher = scripts / NVIDIA_LAUNCHER.name
             shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            shutil.copyfile(CARGO_LOOKUP, scripts / CARGO_LOOKUP.name)
             executable = root / "synthetic title.exe"
             executable.touch()
 
@@ -301,7 +304,8 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
             source = ROOT / "d3d12" / "scripts"
             preset = scripts / "play-X-1080-1440p.ps1"
             shutil.copyfile(source / preset.name, preset)
-            shutil.copyfile(source / "play-nvidia.ps1", scripts / "play-nvidia.ps1")
+            shutil.copyfile(NVIDIA_LAUNCHER, scripts / NVIDIA_LAUNCHER.name)
+            shutil.copyfile(CARGO_LOOKUP, scripts / CARGO_LOOKUP.name)
             executable = root / "synthetic title.exe"
             executable.touch()
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
@@ -346,6 +350,7 @@ class RuntimeExitTests(unittest.TestCase):
             folder.mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts" / self.launcher.name, self.launcher)
         shutil.copyfile(NVIDIA_LAUNCHER, self.nvidia)
+        shutil.copyfile(CARGO_LOOKUP, self.nvidia.with_name(CARGO_LOOKUP.name))
         shutil.copyfile(NVIDIA_LAUNCHER.with_name(self.preset.name), self.preset)
         agility = runtime.parent / "D3D12" / "D3D12Core.dll"
         agility.parent.mkdir()

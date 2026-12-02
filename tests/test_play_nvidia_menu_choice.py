@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "d3d12" / "scripts" / "play-nvidia.ps1"
+CARGO_LOOKUP = SCRIPT.with_name("find-cargo.ps1")
 BEGIN = "# What the F1 menu saved (leonida-settings.txt"
 END = "# Leonida: the runs write down the pipelines"
 
@@ -191,6 +192,7 @@ class MenuRestartArgsTests(unittest.TestCase):
             scripts.mkdir()
             script = scripts / SCRIPT.name
             script.write_bytes(SCRIPT.read_bytes())
+            (scripts / CARGO_LOOKUP.name).write_bytes(CARGO_LOOKUP.read_bytes())
             exe = root / "placeholder.exe"
             exe.touch()
             (root / "nvngx_dlss.dll").touch()
@@ -232,6 +234,7 @@ class MenuRestartArgsTests(unittest.TestCase):
             scripts.mkdir()
             script = scripts / SCRIPT.name
             script.write_bytes(SCRIPT.read_bytes())
+            (scripts / CARGO_LOOKUP.name).write_bytes(CARGO_LOOKUP.read_bytes())
             exe = root / "placeholder.exe"
             exe.touch()
             lib = root / "nvidia-sdk" / "DLSS" / "lib" / "Windows_x86_64"
@@ -251,7 +254,7 @@ class MenuRestartArgsTests(unittest.TestCase):
                 d for d in os.environ.get("PATH", "").split(os.pathsep)
                 if d and not any((Path(d) / f"cargo{ext}").exists() for ext in found_as))
             env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_")}
-            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe))
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), CARGO_HOME=str(root / "empty-cargo-home"))
             command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
             launch = "& $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoFrameGen -DryRun"
             without, with_dlss = "diagnostics,mimalloc", "diagnostics,dlss,mimalloc"
