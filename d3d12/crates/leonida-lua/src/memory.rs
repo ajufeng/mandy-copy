@@ -45,6 +45,8 @@ pub const HIGHEST: usize = 0x8000_0000_0000;
 pub const MAX_BYTES: usize = 1 << 20;
 /// Matches a scan returns at most.
 pub const MAX_MATCHES: usize = 10_000;
+/// The most bytes one scan covers.
+pub const MAX_SCAN: usize = 256 << 20;
 
 /// Whether `[address, address + len)` is a range a mod may ask about: inside
 /// user space, not wrapped, not empty, no larger than [`MAX_BYTES`].
