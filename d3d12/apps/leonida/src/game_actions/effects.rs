@@ -49,8 +49,6 @@ const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
 const GET_MAX_WANTED_LEVEL: u64 = 0x1D48_67B5_2FB3_052E;
 /// The most stars the title allowed before Never wanted set it to 0 (-1: not read yet).
 static MAX_WANTED_BEFORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
-/// SET_GRAVITY_LEVEL (int): inferred-medium. In the studio's earlier games 0 is the usual gravity and 1 a low one.
-const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
 
 /// The faster run's move rate, the vehicle's power with Speed boost, and the stamina given back.
 const FAST_RUN_RATE: f32 = 1.45;
@@ -75,8 +73,6 @@ enum Keep {
     EveryUpdate,
     /// Given again every so many updates.
     Every(u64),
-    /// Given once when changed.
-    OnChange,
 }
 
 /// A trainer toggle done by natives.
@@ -152,14 +148,9 @@ static ACTIONS: [Action; 6] = [
     },
 ];
 
-/// Moon gravity is a toggle too, but its native is given once on each change (`OnChange`) and its "off" is the
-/// usual level: kept apart so that the table above stays the kept-up ones.
-static GRAVITY: Toggle =
-    Toggle { id: "world.moon_gravity", natives: &[SET_GRAVITY_LEVEL], keep: Keep::OnChange, set: moon_gravity };
+const COUNT: usize = TOGGLES.len();
 
-const COUNT: usize = TOGGLES.len() + 1;
-
-/// Per toggle (the table's order, then [`GRAVITY`]): on, changed since given, the update it was last given at,
+/// Per toggle (the table's order): on, changed since given, the update it was last given at,
 /// and whether keeping it up failed (logged once until it works again).
 static ON: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
 static CHANGED: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
@@ -167,7 +158,7 @@ static AT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static FAILING: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
 
 fn toggles() -> impl Iterator<Item = (usize, &'static Toggle)> {
-    TOGGLES.iter().chain(std::iter::once(&GRAVITY)).enumerate()
+    TOGGLES.iter().enumerate()
 }
 
 fn toggle(id: &str) -> Option<(usize, &'static Toggle)> {
@@ -220,7 +211,6 @@ fn due(i: usize, t: &Toggle, frame: u64) -> bool {
         && match t.keep {
             Keep::EveryUpdate => true,
             Keep::Every(n) => frame >= AT[i].load(Ordering::Relaxed) + n,
-            Keep::OnChange => false,
         }
 }
 
@@ -393,12 +383,6 @@ unsafe fn never_wanted(game: &Game, on: bool) -> Result<(), String> {
     }
     Ok(())
 }
-
-unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_GRAVITY_LEVEL takes an int.
-    unsafe { game.native(SET_GRAVITY_LEVEL, &[u64::from(on)]) }.map(|_| ())
-}
-
 
 unsafe fn repair(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_FIXED takes the vehicle.
@@ -631,9 +615,6 @@ mod tests {
         assert!(due(i, t, 5), "given at every update");
         set("player.fast_run", false);
         assert!(!due(i, t, 5));
-        let (g, gt) = toggle("world.moon_gravity").unwrap();
-        set("world.moon_gravity", true);
-        assert!(!due(g, gt, 1000), "given on change only");
         assert!(set("player.god", true).is_none(), "god mode is the parent module's");
     }
 
