@@ -717,7 +717,7 @@ uint index_at(uint i) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void clamp_ib(uint3 tid : SV_DispatchThreadID) {
-    uint t = tid.x;
+    uint t = tid.x + tid.y * (65535u * 64u);
     if (t >= count) {
         return;
     }
@@ -731,7 +731,7 @@ void clamp_ib(uint3 tid : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void copy_vb(uint3 tid : SV_DispatchThreadID) {
-    uint v = tid.x;
+    uint v = tid.x + tid.y * (65535u * 64u);
     if (v >= count) {
         return;
     }
@@ -748,6 +748,20 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
 /// The most threads one of the sanitising copies is given (one dimension of
 /// 64-thread groups).
 const SANITIZE_MOST: u32 = 65_535 * 64;
+
+/// Returns `(x, y)` thread-group dimensions for `count` 64-thread items,
+/// keeping both dimensions within D3D12's 65,535-group limit.
+fn dispatch_1d_grid(count: u32) -> Option<(u32, u32)> {
+    if count == 0 {
+        return None;
+    }
+    let groups = count.div_ceil(64);
+    if groups <= 65_535 {
+        Some((groups, 1))
+    } else {
+        Some((65_535, groups.div_ceil(65_535)))
+    }
+}
 
 /// The smallest piece of scratch or instance memory handed out.
 const LEASE_MIN: u64 = 64 << 10;
@@ -1511,7 +1525,7 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint idx = tid.x;
+    uint idx = tid.x + tid.y * (65535u * 64u);
     if (idx < num_instances) {
         uint src_off = src_bias + idx * 64;
         uint dst_off = idx * 64;
@@ -1521,6 +1535,10 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint4 d2 = g_src.Load4(src_off + 32);
         uint4 d3 = g_src.Load4(src_off + 48);
 
+        bool bad_tx = any((d0 & 0x7F800000u) == 0x7F800000u)
+            || any((d1 & 0x7F800000u) == 0x7F800000u)
+            || any((d2 & 0x7F800000u) == 0x7F800000u);
+
         uint c_lo = d3.z;
         uint c_hi = d3.w;
         uint h_lo = 0;
@@ -1528,7 +1546,7 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         bool found = false;
         bool not_ready = false;
 
-        if ((c_lo | c_hi) != 0) {
+        if (!bad_tx && (c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
             // Probe up to 64 slots (table load factor <= 0.5).
             [loop]
@@ -1559,14 +1577,19 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
             uint dummy;
             InterlockedAdd(gs_matched, 1, dummy);
         } else {
+            if (bad_tx) {
+                d0 = uint4(0, 0, 0, 0);
+                d1 = uint4(0, 0, 0, 0);
+                d2 = uint4(0, 0, 0, 0);
+            }
             // Mask off InstanceMask (high 8 bits of dword 12 = d3.x) and clear VA.
             d3.x &= 0x00FFFFFFu;
             d3.z = 0;
             d3.w = 0;
-            if (not_ready) {
+            if (!bad_tx && not_ready) {
                 uint seen;
                 g_stats.InterlockedAdd(16, 1, seen);
-            } else if ((c_lo | c_hi) != 0) {
+            } else if (!bad_tx && (c_lo | c_hi) != 0) {
                 uint prev;
                 g_stats.InterlockedAdd(4, 1, prev);
                 if (prev == 0) {
@@ -2411,6 +2434,7 @@ impl HwRtManager {
         limit: u32,
         mode: u32,
     ) {
+        let Some((gx, gy)) = dispatch_1d_grid(count) else { return };
         let params: [u32; 4] = [count, limit, (src & 15) as u32, mode];
         // SAFETY: open list; the source is a shadow kept on the list, the
         // destination a lease it holds; the title's binding is set again
@@ -2421,7 +2445,7 @@ impl HwRtManager {
             list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, src & !15);
             list4.SetComputeRootUnorderedAccessView(2, dst);
-            list4.Dispatch(count.div_ceil(64), 1, 1);
+            list4.Dispatch(gx, gy, 1);
         }
     }
 
@@ -3757,7 +3781,9 @@ impl HwRtManager {
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
-                    list4.Dispatch(n.div_ceil(64), 1, 1);
+                    if let Some((gx, gy)) = dispatch_1d_grid(n) {
+                        list4.Dispatch(gx, gy, 1);
+                    }
                     list4.ResourceBarrier(&[
                         inst_to_read,
                         crate::host::transition(
@@ -3958,13 +3984,32 @@ impl HwRtManager {
                     sh.gpu_writes(list, dest_va, 8);
                     list.keep(&sh.buffer);
                     // SAFETY: live buffer.
-                    let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
+                    let at = unsafe { pb_buf.GetGPUVirtualAddress() };
                     let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
                         D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
                     });
-                    // SAFETY: open list; the shadow buffer is written by
-                    // copies here as below (common state, promoted).
-                    unsafe { list4.WriteBufferImmediate(2, words.as_ptr(), None) };
+                    // SAFETY: open list; `pb_buf` stays in UNORDERED_ACCESS between
+                    // postbuild entries, so transition it explicitly for WriteBufferImmediate
+                    // and copy into `sh.buffer` like the Host branch below.
+                    unsafe {
+                        list4.ResourceBarrier(&[crate::host::transition(
+                            &pb_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        list4.WriteBufferImmediate(2, words.as_ptr(), None);
+                        list4.ResourceBarrier(&[crate::host::transition(
+                            &pb_buf,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, 8);
+                        list4.ResourceBarrier(&[crate::host::transition(
+                            &pb_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                    }
                     continue;
                 }
                 PostbuildAnswer::Host(t, bytes) => (t, bytes),
@@ -4922,5 +4967,177 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn sanitize_and_remap_hlsl_index_across_2d_dispatch_grids() {
+        assert!(super::SANITIZE_HLSL.contains("tid.x + tid.y * (65535u * 64u)"));
+        assert!(super::REMAP_HLSL.contains("tid.x + tid.y * (65535u * 64u)"));
+        assert_eq!(super::SANITIZE_MOST, 65_535 * 64);
+    }
+
+    #[test]
+    fn remap_masks_and_zeroes_non_finite_instance_transforms_on_gpu() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let _turn = crate::indirect::tests::warp_turn();
+        // SAFETY: self-contained WARP/hardware D3D12 compute test.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                eprintln!("SKIP: DXGI factory unavailable");
+                return;
+            };
+            let adapter: IDXGIAdapter = match factory.EnumWarpAdapter() {
+                Ok(a) => a,
+                Err(_) => {
+                    eprintln!("SKIP: WARP adapter unavailable");
+                    return;
+                }
+            };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+                eprintln!("SKIP: D3D12CreateDevice failed");
+                return;
+            }
+            let device = dev.expect("device");
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("list");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+
+            let code = crate::host::compile(super::REMAP_HLSL, windows::core::s!("remap"), windows::core::s!("cs_5_1"))
+                .expect("REMAP_HLSL compiles");
+            let root_sig: ID3D12RootSignature =
+                device.CreateRootSignature(0, &code).expect("root signature");
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).expect("pso");
+
+            let make_buf = |bytes: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut res: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res).expect("buf");
+                res.expect("res")
+            };
+
+            let cap = 64u32;
+            let console_blas = 0x1234_5678_9ABC_0000u64;
+            let host_blas = 0x0000_0000_DEAD_BEEFu64;
+            let mut table = vec![[0u32; 4]; cap as usize];
+            let slot = (super::hash_u64(console_blas) & (cap - 1)) as usize;
+            table[slot] = [
+                console_blas as u32,
+                (console_blas >> 32) as u32,
+                host_blas as u32,
+                (host_blas >> 32) as u32,
+            ];
+
+            let mut src_instances = [[0u32; 16]; 3];
+            for (idx, inst) in src_instances.iter_mut().enumerate() {
+                inst[0] = 1.0f32.to_bits();
+                inst[5] = 1.0f32.to_bits();
+                inst[10] = 1.0f32.to_bits();
+                inst[12] = (0xFFu32 << 24) | (idx as u32);
+                inst[14] = console_blas as u32;
+                inst[15] = (console_blas >> 32) as u32;
+            }
+            src_instances[1][3] = f32::NAN.to_bits();
+            src_instances[2][7] = f32::INFINITY.to_bits();
+
+            let src_bytes = (src_instances.len() * 64) as u64;
+            let table_bytes = (table.len() * 16) as u64;
+            let src_buf = make_buf(src_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let table_buf = make_buf(table_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let dst_buf = make_buf(src_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let stats_buf = make_buf(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let used_buf = make_buf(u64::from(cap) * 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let readback = make_buf(src_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let mut p = std::ptr::null_mut();
+            src_buf.Map(0, None, Some(&mut p)).expect("map src");
+            std::ptr::copy_nonoverlapping(src_instances.as_ptr().cast::<u8>(), p.cast(), src_bytes as usize);
+            src_buf.Unmap(0, None);
+
+            table_buf.Map(0, None, Some(&mut p)).expect("map table");
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), p.cast(), table_bytes as usize);
+            table_buf.Unmap(0, None);
+
+            let params: [u32; 4] = [3, cap - 1, 0, 1];
+            list.SetComputeRootSignature(&root_sig);
+            list.SetPipelineState(&pso);
+            list.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, dst_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(5, used_buf.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&readback, 0, &dst_buf, 0, src_bytes);
+            list.Close().expect("close");
+
+            let lists = [Some(list.cast::<ID3D12CommandList>().expect("cast"))];
+            queue.ExecuteCommandLists(&lists);
+            fence.SetEventOnCompletion(1, event).expect("set event");
+            queue.Signal(&fence, 1).expect("signal");
+            let wait = WaitForSingleObject(event, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            assert_eq!(wait, WAIT_OBJECT_0, "GPU remap wait timed out");
+
+            let mut out = [[0u32; 16]; 3];
+            readback.Map(0, None, Some(&mut p)).expect("map readback");
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), out.as_mut_ptr().cast(), src_bytes as usize);
+            readback.Unmap(0, None);
+
+            assert_eq!(out[0][0], 1.0f32.to_bits());
+            assert_eq!(out[0][12] >> 24, 0xFF, "valid instance keeps InstanceMask");
+            assert_eq!(
+                u64::from(out[0][14]) | (u64::from(out[0][15]) << 32),
+                host_blas,
+                "valid instance remaps BLAS VA"
+            );
+
+            for (i, inst) in out.iter().enumerate().skip(1) {
+                assert_eq!(&inst[..12], &[0u32; 12], "instance {i} transform zeroed");
+                assert_eq!(inst[12] >> 24, 0, "instance {i} mask cleared");
+                assert_eq!((inst[14], inst[15]), (0, 0), "instance {i} VA cleared");
+            }
+        }
     }
 }

@@ -42,11 +42,9 @@ Gaps, as written:
   is never hit (`emit/rayquery.rs`, the `CandidateType` guard).
 - Structure copies of a mode other than clone and compact (serialize, deserialize, visualization decode) are not
   done; the log says so once. A TLAS of instances by pointer (`ARRAY_OF_POINTERS`) is not built either.
-- Not spec-clean yet, from review: the compacted-size answer is written with `WriteBufferImmediate` into the
-  title's copy without a transition to `COPY_DEST`; a dynamic bottom level is refitted when its index buffer's
-  address is the same, though DXR forbids an update whose indices changed; the remap and sanitize dispatches have
-  no 65,535-group cap; `rehydrate_cpu` and `validate_rehydrate` answer `S_OK` without doing anything; prebuild
-  info is asked with null geometry pointers; instance transforms are not checked for non-finite values.
+- Not spec-clean yet, from review: a dynamic bottom level is refitted when its index buffer's
+  address is the same, though DXR forbids an update whose indices changed; `rehydrate_cpu` and
+  `validate_rehydrate` answer `S_OK` without doing anything; prebuild info is asked with null geometry pointers.
 - The memory budget covers bottom levels only (a tenth of the card's budget, 256 MB to 1.5 GB); top levels,
   scratch and the remap tables come on top.
 - The ray-query opcodes are pinned against `dxc` (`rayquery_tests.rs` `the_ray_query_opcodes_are_dxils`), but no
