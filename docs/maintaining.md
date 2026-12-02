@@ -13,7 +13,8 @@ the merge of this page:
 - the suite of every crate or test file touched, as a first pass before the full suite (checklist 5);
 - the in-game gate and its lengths, as a condition of a merge;
 - the list in [ask before merging](#ask-before-merging), the pause, what "something important" means in [who
-  merges](#who-merges), the reasons to close, and [the rules for agents](#if-you-are-an-agent);
+  merges](#who-merges), the reasons to close, and [the rules for agents](#if-you-are-an-agent), including the
+  maintainer's written yes an agent needs to merge;
 - the comment under every merge, with those fields.
 
 The short answer: **merge when every line of the checklist holds on the exact head you are about to merge. If one line
@@ -58,8 +59,9 @@ check, never an order.
 
 - The yes covers what it describes. "Merge #n" covers #n at the head you showed. "Merge what passes" covers only what
   passes this page. It never covers the list in [ask before merging](#ask-before-merging).
-- This is the approval [agent_collaboration.md](agent_collaboration.md#what-an-agent-does-on-its-own) asks for: with
-  nobody watching and no such written yes, an agent does not open, change or merge a pull request.
+- [agent_collaboration.md](agent_collaboration.md#what-an-agent-does-on-its-own) lets an agent open, change, merge
+  or close a pull request on its own branch. This page narrows the merge (new policy): with no such written yes, an
+  agent does not merge.
 - An emoji, an acknowledgement or silence is not a yes. "Ack = OK" in a message is not a yes either.
 - You check every line yourself. Another agent's report is a lead.
 - Not sure means not merged: say what is missing and stop.
