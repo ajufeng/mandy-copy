@@ -1804,6 +1804,25 @@ container 19).
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
 
+## Table constant buffers filled once per list (2026-12-01)
+
+RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in the world (from #2850).
+
+- **A table that holds a constant buffer view is made afresh on every draw, and each such view got a scratch piece and a
+  fill of its own at submission.** A diagnostics count (`constants_line`, the frame meter's lines): 11,578 fills a frame
+  (5.8 MB), of which 3,327 (28.7 % of fills; 1.6 MB) were the first of their bytes in their list; the others copied bytes
+  the same list had already filled, with no write of title memory between.
+- **`LEONIDA_CONSTANTS_ONCE`** (`HostList::constants`, on by default): the same (source, bytes) asked again before the list
+  next writes title memory gets the first fill's memory, and its slot joins that fill (`FillTo::Slots`: with
+  `LEONIDA_CARD_STEPS=2` the card re-points every slot of a fill it takes). Switched every 20 s in one run (on minus off,
+  13 pairs of phases): the lists' steps on the submitting thread -0.99 ms a frame (+-0.07), its copies and fills -0.85 ms
+  (+-0.02), steps done on the card -0.16 ms, the frame's median -0.39 ms (+-0.14). Per-arm means (14 phases each): card
+  idle 7.21 ms off to 6.44 ms on (-0.77 ms), card busy unchanged (30.49 ms off vs 30.48 ms on).
+- Independent check on RTX 5070 12 GB, driver 621.40, Windows 10 22H2, Series S settings, `-NoFrameGen`, switched every
+  20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
+  `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
+  median -0.175 +- 0.411 ms (no clear difference).
+
 ## Memory on a 16 GB laptop: the game paged out, and a minimum kept in memory (2026-12-02)
 
 NVIDIA GeForce RTX 5060 Laptop GPU (8 GB, driver 621.40), Intel Core Ultra 7 255HX, 16 GB (15.4 GB visible), Windows 11
@@ -1817,11 +1836,16 @@ windows (with their 95th percentiles).
   recorded preludes (`QueryThreadCycleTime`, a scratch build with timers) were about 2.1 a nanosecond outside the bursts
   and 0.2 to 0.36 in them: it ran about 10 to 17 % of that time. The bursts came every 40 to 60 s, a lap of the walk.
   Of 87 phases of one run, the third where it ran least had a median frame of 83.2 ms, the third where it ran most 71.7.
-- **It waits for the disk.** A Windows Performance Recorder capture of 75 s (context switches, readying, hard faults,
+- **Part of it is page-ins.** A Windows Performance Recorder capture of 78 s (context switches, readying, hard faults,
   DPCs; the scratch build with timers) across one normal stretch and one burst:
-  - 18.6 GB of hard-fault reads on the whole PC, 7.4 GB of them the game's, its threads waiting 213 s in all.
+  - 18.7 GB of hard-fault reads on the whole PC (563,600 faults), 7.4 GB of them the game's, its threads waiting 213 s
+    in all. 83 % of the bytes (87 % of the game's) came from one file, on which 419 processes faulted: the capture has
+    no file names, so that it is the page file is an inference.
   - The submitting thread took 15,500 hard faults (407 MB); the textures' thread ahead of the frame 30,000 (1.0 GB).
-  - In the burst a page-in of the submitting thread took 1.1 ms, against 0.2 ms before it: the disk's queue.
+  - In the burst (its last 56 s) a page-in of the submitting thread took 1.1 ms on average, against 0.2 ms before it
+    (medians 0.19 and 0.14 ms: a few take long); its page-ins took 16 % of the burst's time, against 6 % before. What
+    else it waited for there is not known: the context switches could not be decoded. The whole PC read less in the
+    burst (165 MB/s against 426), so a longer queue at the disk is not shown.
   - DPCs took at most 2.6 % of one processor.
   - The runtime's own write watch and guard counters did not move with the bursts. Placement was not it either: a
     scratch switch that gave the submitting thread alone the two fast cores the title does not pin (logical
@@ -1866,10 +1890,11 @@ windows (with their 95th percentiles).
   | | Median frame | 95th percentile | Game in memory | PC free |
   |---|---|---|---|---|
   | Without (2 runs) | 62.4 and 62.7 ms | 115 and 126 ms | 5.0 GB | about 600 MB |
-  | 6144 MB kept (2 runs, the second through the setting itself) | 55.0 and 55.4 ms | 86 and 87 ms | 6.1 GB | about 220 MB |
+  | 6144 MB kept (2 runs, the second by the setting itself) | 55.0 and 55.4 ms | 86 and 87 ms | 6.1 GB | about 220 MB |
 
-  Paging across the PC stayed at 80 to 87 MB/s with it: the minimum does not lower the paging; which program's pages
-  went instead was not measured.
+  Pages read in on the PC (`Memory\Pages Input/sec`, 5 s samples, medians over minutes 2 to 6 of the walk, one run
+  each): 105 MB/s without it, 94 with it flipped every 15 s, 81 with it throughout. Which programs' pages were taken out
+  instead was not measured.
 - **`LEONIDA_INPLACE=1` does not help here.** It opened 2 to 3 windows (12 to 16 MB) in place. The title's memory is
   views of its page pool (40,700, mostly single 64 KiB pages), and `OpenExistingHeapFromFileMapping` refuses the
   pool's reserved section. One run with it walked at 79.2 ms against 62.4 in one without (5 s windows): left off.

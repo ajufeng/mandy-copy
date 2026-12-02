@@ -259,18 +259,18 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 
 /// Leonida: a hard minimum working set for the process, `LEONIDA_MIN_WORKING_SET_MB` (unset or 0: none, as
 /// before; opt-in), asked for once when the host device is made: Windows then keeps at least that much of the
-/// game in the PC's memory, for the rest of the run, and pages other programs instead. It only keeps pages
-/// that are in memory from being taken out; nothing is read in or locked. At most half of the PC's physical
-/// memory is asked for; a refusal (privilege, too little memory free) is a warning and changes nothing.
+/// game in the PC's memory, for the rest of the run. It only keeps pages that are in memory from being taken
+/// out; nothing is read in or locked. At most half of the PC's physical memory is asked for; a refusal
+/// (privilege, too little memory free) is a warning and changes nothing.
 /// What it costs: that memory is not other programs' while the game runs, and the PC's free memory is lower,
 /// so [`pressured`] comes sooner (it limits texture prefetch).
 ///
 /// On a 16 GB laptop (RTX 5060, 2 December 2026) Windows kept about 5 GB of the game's ~21 GB of private
-/// memory in memory and paged the rest at ~100 MB/s; the submitting thread waited for page-ins (a WPR capture).
-/// With 6,144 MB kept, by turns of 15 s in one run: the submitting thread's work 1.8 ms less a frame and the
-/// card's idle 3.2 ms less (90 % intervals 0.7-3.4 and 0.8-5.8); the frame's median -1.1 ms did not clear 0.
-/// Across separate runs of the same walk: 55.0 and 55.4 ms a frame median against 62.4 and 62.7 without
-/// (`d3d12/docs/findings.md`, "Memory on a 16 GB laptop").
+/// memory in memory, the PC read pages in at ~110 MB/s, and page-ins were part of what the submitting thread
+/// waited for (a WPR capture). With 6,144 MB kept, by turns of 15 s in one run: the submitting thread's work
+/// 1.8 ms less a frame and the card's idle 3.2 ms less (90 % intervals 0.7-3.4 and 0.8-5.8); the frame's
+/// median -1.1 ms did not clear 0. Across separate runs of the same walk: 55.0 and 55.4 ms a frame median
+/// against 62.4 and 62.7 without (`d3d12/docs/findings.md`, "Memory on a 16 GB laptop").
 pub(crate) fn keep_working_set_minimum() {
     use windows_sys::Win32::System::Memory::{
         QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
@@ -374,6 +374,7 @@ mod tests {
         assert_eq!(working_set_minimum(8192, 16 * GIB), Some((8 * GIB, false)), "exactly half is not cut");
         assert_eq!(working_set_minimum(12288, 16 * GIB), Some((8 * GIB, true)), "cut to half");
         assert_eq!(working_set_minimum(u64::MAX, 16 * GIB), Some((8 * GIB, true)), "a huge value does not wrap");
+        assert_eq!(working_set_minimum(1 << 44, 16 * GIB), Some((8 * GIB, true)), "2^64 bytes do not wrap to 0");
         assert_eq!(working_set_minimum(6144, 1), None, "half of the memory is nothing");
     }
 }
