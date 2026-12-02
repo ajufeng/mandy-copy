@@ -813,7 +813,7 @@ class StdlibLoopTest(unittest.TestCase):
 
     def test_step_script_reads_the_check_loop(self):
         script = step_script(ROOT, STDLIB_STEP)
-        self.assertIn('python -I scripts/run_standalone_tests.py -j 4', script)
+        self.assertIn('python -I scripts/run_standalone_tests.py -j 8', script)
         self.assertIn("-name 'test_*.py'", script)
 
 

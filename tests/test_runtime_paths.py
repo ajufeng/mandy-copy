@@ -1,13 +1,13 @@
-"""The Runtime workflow's path filter still lists every file under tools/ that its jobs read.
+"""The Runtime workflow's path-filter scanner and manual-only trigger check.
 
     python -I tests/test_runtime_paths.py
 
-``.github/workflows/runtime.yml`` starts on the paths it lists, not on everything outside an ignore list
-(BUILD-856): a change to a tool the runtime build never reads should not queue a Windows, Wine and llvmpipe run.
-The price is that the list can fall behind. If ``tools/rdna2spirv.py`` starts importing a new ``tools/foo.py``,
-that pull request still runs Runtime (it touches ``rdna2spirv.py``), but a later one that changes only
-``foo.py`` would skip the GPU tests without anyone noticing. This test recomputes what the jobs read and fails
-when an entry is missing:
+``.github/workflows/runtime.yml`` builds the deprecated legacy C++ Vulkan ``runtime/`` (superseded by ``d3d12/``
+and the new Rust Vulkan runtime in progress), so it is now manual-only (``workflow_dispatch``) and excluded from
+automatic ``push``, ``pull_request``, and ``schedule`` CI runs.
+
+If automatic ``push`` / ``pull_request`` path filters are ever restored on ``runtime.yml``, ``problems()``
+recomputes every file under ``tools/`` that its jobs read and fails when an entry is missing:
 
 * the seeds are the code that runs during the jobs: the CMake files under ``runtime/`` and the workflow's
   ``jobs:``, with ``#`` comments removed, and the Python under ``runtime/`` plus the scripts the workflow runs.
@@ -21,10 +21,6 @@ when an entry is missing:
 Comments, docstrings and the C++, shader and header sources are not read as dependencies: a ``tools/<name>`` in
 them says where a table or a test came from, not that the build runs it, and counting those would make every
 such note a required entry.
-
-It also checks that the ``push`` and ``pull_request`` lists are the same, and that no ``tools/`` entry names a
-file that no longer exists. Listing more than the jobs need is allowed on purpose: an extra run costs one
-queue slot, a missing entry loses the build for a tool the workflow reads.
 
 Only tracked sources and the workflow are read; no game files, no build tools, no PyYAML.
 """
@@ -235,9 +231,16 @@ class RepositoryRuntimePathsTest(unittest.TestCase):
         self.assertIn("tools/rdna2spirv.py", found)
         self.assertIn("tools/gen_d3d12_stubs.py", found)
 
-    def test_every_tool_the_jobs_read_triggers_the_workflow(self):
-        issues = problems(ROOT)
-        self.assertFalse(issues, f"{WORKFLOW} path filter:\n" + "\n".join(f"  {i}" for i in issues))
+    def test_runtime_workflow_is_manual_dispatch_only(self):
+        # Legacy C++ runtime/ is deprecated and excluded from automatic CI runs; manual dispatch stays available.
+        text = read(ROOT, WORKFLOW)
+        self.assertRegex(text, r"(?m)^  workflow_dispatch:\s*$")
+        for trigger in ("push", "pull_request", "schedule"):
+            self.assertNotRegex(
+                text,
+                rf"(?m)^  {trigger}:",
+                f"{WORKFLOW} must not run automatically on `{trigger}:` while legacy runtime/ is deprecated",
+            )
 
 
 class SyntheticTreeTest(unittest.TestCase):

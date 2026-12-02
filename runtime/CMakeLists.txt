@@ -5362,6 +5362,13 @@ if(TARGET Vulkan::Headers)
     add_executable(arena_size_test test/arena_size_test.cpp)
     target_link_libraries(arena_size_test PRIVATE Vulkan::Headers)
     add_test(NAME arena_size COMMAND arena_size_test)
+    # Staged DEVICE_LOCAL GPU address arena policy and exact byte-range dirty tracker (src/arena_staging.h).
+    add_executable(arena_staging_test test/arena_staging_test.cpp)
+    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers)
+    if(WIN32 AND MSVC)
+      target_compile_options(arena_staging_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME arena_staging COMMAND arena_staging_test)
     # The GPU address arena's free-block map: first fit, coalescing, and a walk a nested call re-cuts on the same
     # thread (src/arena_blocks.h).
     add_executable(arena_blocks_test test/arena_blocks_test.cpp)

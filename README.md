@@ -21,7 +21,7 @@
   <a href="#want-to-help">Want to help?</a> |
   <a href="#credits">Credits</a> |
   <a href="#license">License</a> |
-  <a href="https://discord.gg/ETf4qj5acN">Discord</a> |
+  <a href="https://discord.gg/GrandTheftPC">Discord</a> |
   <a href="https://t.me/mandyport">Telegram</a>
 </p>
 
@@ -40,12 +40,7 @@ game's shaders itself: you need neither the large shader and asset build nor the
 > and nothing goes online. Everything it creates (translated shaders, caches, extracted assets and your saves) comes
 > from your game and stays on your PC. Never share those files.
 
-> [!NOTE]
-> **This is a continuation of NotRexed's Leonida project (`ItsNotRexed/Leonida`, now private).** The original
-> author has left the project, and development continues here with its full commit history. Credit for the work up to
-> that point belongs to NotRexed and the contributors listed in the history.
-
-Discord: https://discord.gg/ETf4qj5acN · Telegram: https://t.me/mandyport
+Discord: https://discord.gg/GrandTheftPC · Telegram: https://t.me/mandyport
 
 <a id="project-status"></a>
 
@@ -162,7 +157,7 @@ game's shaders and exports its assets, and a second, recompiled runtime. **None 
 
 `Build.bat` (Linux and macOS: `./Build.sh`) finds your copy, checks it against the version manifest in `game/`, and
 builds into `Documents\Leonida`; `python -I make_game.py --help` lists every option. A full build needs about 400 GB
-of work space (the asset export alone about 370 GB), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
+of work space (the asset export alone about 370 GB, or about 340 GB with `--no-audio`), Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM 21+ with the
 AMDGPU target for `llvm-mc` (`scripts\build_llvm_mc.ps1` builds one on Windows) and, for the runtime stage, Visual
 Studio 2022 with the Windows SDK 10.0.26100 or newer; `--stages check,shaders,runtime` needs about 30 GB. Clone with
 `git clone --recursive https://github.com/ProjectLeonida/mandy` for the `third_party/rpf9-explorer` submodule. [docs/design.md](docs/design.md) has the formats and the

@@ -1,141 +1,19 @@
-# Builds the loader (runtime/) with MSVC and Vulkan headers (plus GPU tools and llvmpipe tests on Linux) on runtime
-# or translator changes, so a change that breaks the C++ build or tests shows up in CI.
+# Builds the legacy C++ loader (runtime/) with MSVC and Vulkan headers (plus GPU tools and llvmpipe tests on Linux).
+# The legacy C++ Vulkan runtime/ is deprecated in favor of the Rust DX12 runtime (d3d12/) and the new Rust Vulkan
+# runtime (in progress), so automatic push, pull_request, and scheduled CI runs are disabled. Trigger manually via
+# workflow_dispatch when needed.
 name: Runtime
 
 on:
-  # What can break this build: the runtime and its vendored queue, the scripts the jobs run, this workflow, the
-  # line endings every checkout gets (.gitattributes), and everything the tools those scripts read depend on -
-  # their sibling imports, the data files they load by name (gfx10_formats.json is one a .py-only scan misses) and
-  # the hw_oracle directory. Any other file under tools/ used to start a full Windows and Wine build it cannot break
-  # (BUILD-856); paths-ignore cannot say "everything under tools/ except these", so the event lists what triggers
-  # it. tests/test_runtime_paths.py recomputes the tools/ part and fails when an entry is missing; keep the two
-  # lists identical.
-  push:
-    branches: [main]
-    paths:
-      - "runtime/**"
-      - "third_party/**"
-      - "scripts/**"
-      - ".github/workflows/runtime.yml"
-      - ".gitattributes"
-      - "tools/hw_oracle/**"
-      - "tools/bary_fallback_gs.py"
-      - "tools/bcpack.py"
-      - "tools/bcpack_history_train.cpp"
-      - "tools/bcpack_tables.py"
-      - "tools/bcpack_tables_bptc.py"
-      - "tools/cf_diff.py"
-      - "tools/cf_ref.py"
-      - "tools/cfg_structure.py"
-      - "tools/conformance/**"
-      - "tools/cpu_ref.py"
-      - "tools/descriptor_sources.py"
-      - "tools/f32_fuzz.py"
-      - "tools/file_mode.py"
-      - "tools/first_light.py"
-      - "tools/fspx_unpack.py"
-      - "tools/fssm_header.py"
-      - "tools/fssm_unpack.py"
-      - "tools/gen_bcpack_runtime_tables.py"
-      - "tools/gen_d3d12_stubs.py"
-      - "tools/gfx10_formats.json"
-      - "tools/heap_index_census.py"
-      - "tools/lane_masks.py"
-      - "tools/lod_bias_probe.py"
-      - "tools/mc_command.py"
-      - "tools/mesh_compute_vs.py"
-      - "tools/native_pso_hashes.py"
-      - "tools/rdna2_decode.py"
-      - "tools/rdna2_isa_tables.py"
-      - "tools/rdna2spirv.py"
-      - "tools/replace_retry.py"
-      - "tools/report_paths.py"
-      - "tools/shader_carve.py"
-      - "tools/shader_carve_accel.py"
-      - "tools/shader_carve_native/**"
-      - "tools/shader_disasm.py"
-      - "tools/shader_ir.py"
-      - "tools/shader_meta.py"
-      - "tools/shader_stage_manifest.py"
-      - "tools/spirv_asm.py"
-      - "tools/spirv_asm_tables.py"
-      - "tools/spirv_loop_guard.py"
-      - "tools/spirv_opt.py"
-      - "tools/spirv_stubs.py"
-      - "tools/vk_lod_bias.py"
-      - "tools/vk_subgroup_info.py"
-      - "tools/wave64_emulate_opt.py"
-      - "tools/wave64_halves.py"
-      - "tools/xdxr_bvh.py"
-  pull_request:
-    paths:
-      - "runtime/**"
-      - "third_party/**"
-      - "scripts/**"
-      - ".github/workflows/runtime.yml"
-      - ".gitattributes"
-      - "tools/hw_oracle/**"
-      - "tools/bary_fallback_gs.py"
-      - "tools/bcpack.py"
-      - "tools/bcpack_history_train.cpp"
-      - "tools/bcpack_tables.py"
-      - "tools/bcpack_tables_bptc.py"
-      - "tools/cf_diff.py"
-      - "tools/cf_ref.py"
-      - "tools/cfg_structure.py"
-      - "tools/conformance/**"
-      - "tools/cpu_ref.py"
-      - "tools/descriptor_sources.py"
-      - "tools/f32_fuzz.py"
-      - "tools/file_mode.py"
-      - "tools/first_light.py"
-      - "tools/fspx_unpack.py"
-      - "tools/fssm_header.py"
-      - "tools/fssm_unpack.py"
-      - "tools/gen_bcpack_runtime_tables.py"
-      - "tools/gen_d3d12_stubs.py"
-      - "tools/gfx10_formats.json"
-      - "tools/heap_index_census.py"
-      - "tools/lane_masks.py"
-      - "tools/lod_bias_probe.py"
-      - "tools/mc_command.py"
-      - "tools/mesh_compute_vs.py"
-      - "tools/native_pso_hashes.py"
-      - "tools/rdna2_decode.py"
-      - "tools/rdna2_isa_tables.py"
-      - "tools/rdna2spirv.py"
-      - "tools/replace_retry.py"
-      - "tools/report_paths.py"
-      - "tools/shader_carve.py"
-      - "tools/shader_carve_accel.py"
-      - "tools/shader_carve_native/**"
-      - "tools/shader_disasm.py"
-      - "tools/shader_ir.py"
-      - "tools/shader_meta.py"
-      - "tools/shader_stage_manifest.py"
-      - "tools/spirv_asm.py"
-      - "tools/spirv_asm_tables.py"
-      - "tools/spirv_loop_guard.py"
-      - "tools/spirv_opt.py"
-      - "tools/spirv_stubs.py"
-      - "tools/vk_lod_bias.py"
-      - "tools/vk_subgroup_info.py"
-      - "tools/wave64_emulate_opt.py"
-      - "tools/wave64_halves.py"
-      - "tools/xdxr_bvh.py"
   workflow_dispatch:
-  # Daily default-branch snapshot, staggered after CI; ordinary pushes keep coalescing.
-  schedule:
-    - cron: "53 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  # Coalesce superseded pending pushes per branch without canceling an active main build.
-  # Scheduled/manual runs already use run_id and cannot be replaced by queued pushes.
-  group: runtime-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Each manual dispatch gets its own group so runs do not cancel each other.
+  group: runtime-${{ github.event_name }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   windows:
@@ -358,23 +236,19 @@ jobs:
         run: ctest --test-dir runtime/build --output-on-failure --timeout 300
 
   # Runs the Windows build's tests under Wine, so a change that breaks the loader on Linux (through Wine or Proton)
-  # shows up. The required ones are the loader and the stand-in game run end to end; the table in the job summary
-  # shows the rest.
+  # shows up when this workflow is dispatched manually. The required ones are the loader and the stand-in game run
+  # end to end; the table in the job summary shows the rest.
   # Two Wines: Ubuntu's own (9.0) and WineHQ's current stable, which is closer to what Proton users run.
-  # Not on pull requests: in 188 sampled pull request runs these two jobs never failed when the Windows job had passed,
-  # yet they took about a quarter of the account's 20 concurrent runner slots. Pushes to main run winehq-stable only;
-  # the daily schedule and workflow_dispatch run both ubuntu and winehq-stable. Pull requests still build and test the
-  # Windows runtime natively and upload runtime-windows for testers.
   wine:
     needs: windows
     # The uploaded build can still be tested under Wine if the later native tests fail.
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.windows.outputs.wine-artifact == 'success' }}
+    if: ${{ !cancelled() && needs.windows.outputs.wine-artifact == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        wine: ${{ fromJSON(github.event_name == 'push' && '["winehq-stable"]' || '["ubuntu", "winehq-stable"]') }}
+        wine: [ubuntu, winehq-stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

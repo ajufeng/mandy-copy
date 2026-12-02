@@ -596,15 +596,9 @@ fn bury(finished: u64) {
     if done.is_empty() {
         return;
     }
-    // Let go of on the reaper thread ([`reaper`]), if there is one.
-    if let Some(tx) = reaper() {
-        let handed = done.len() as u64;
-        REAPING.fetch_add(handed, Ordering::Relaxed);
-        if let Err(std::sync::mpsc::SendError(Reaped::Objects(done))) = tx.send(Reaped::Objects(done)) {
-            REAPING.fetch_sub(handed, Ordering::Relaxed);
-            drop(done);
-        }
-    }
+    // Let go of on the reaper thread ([`reaper`]), if there is one and its
+    // line has room ([`reaper_limit`]); here otherwise, as without one.
+    reap(Reaped::Objects(done), drop);
 }
 
 /// Takes out of `queues` what waited for submissions up to `finished`: of
@@ -688,13 +682,20 @@ mod retired_tests {
 /// empty line while the lists and fronts behind them held gigabytes.
 static REAPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// What was let go of by the thread done with it instead of the reaper
+/// thread, as [`REAPING`] counts it, because that thread's line held
+/// [`reaper_limit`] or more ([`hand_over`]), since the start.
+static REAPED_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// For the memory lines: the objects let go that wait for the submissions
-/// that may use them ([`retire`], [`bury_lag`]), and those handed to the
-/// reaper thread and not dropped yet.
+/// that may use them ([`retire`], [`bury_lag`]), those handed to the
+/// reaper thread and not dropped yet, what was let go of in place since the
+/// start because that thread's line was full ([`REAPED_IN_PLACE`]), and its
+/// bound ([`reaper_limit`]).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn waiting_to_go() -> [u64; 2] {
+pub(crate) fn waiting_to_go() -> [u64; 4] {
     let waiting: usize = RETIRED.iter().map(|queue| queue.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
-    [waiting as u64, REAPING.load(Ordering::Relaxed)]
+    [waiting as u64, REAPING.load(Ordering::Relaxed), REAPED_IN_PLACE.load(Ordering::Relaxed), reaper_limit()]
 }
 
 /// Whether what the host is done with is let go of on a thread of its own
@@ -717,7 +718,9 @@ fn reaping() -> bool {
 /// on the submitting thread at the end of each submission sent ahead: in a
 /// timeline of the world (Series X, RX 7900 XTX) host lists were reset 250
 /// times a frame, 20 ms of threads' time. Only what is already due is
-/// sent ([`bury_lag`] and [`land`]'s lag are unchanged). After mgrein's
+/// sent ([`bury_lag`] and [`land`]'s lag are unchanged), and nothing when
+/// its line is full ([`reaper_limit`]): the thread done with it lets it go
+/// then, as without this thread. After mgrein's
 /// VIctory-7900XTX a2cf68bb (GPL-3.0-or-later, as this), through
 /// Grimkaaah/Victory-Grimkaaah f2586ef (GPL-3.0), which measured -2.3 to
 /// -3.8 ms a frame with it on its host.
@@ -733,28 +736,9 @@ fn reaper() -> Option<&'static std::sync::mpsc::Sender<Reaped>> {
                 .name("leonida-reaper".into())
                 .spawn(move || {
                     for reaped in rx {
-                        match reaped {
-                            Reaped::Lists(landed) => {
-                                let _reaping = crate::timeline::span("reaper: landed lists reset and given back");
-                                let handed = landed_count(&landed);
-                                for (lists, order) in landed {
-                                    crate::list::recycle(lists, &order);
-                                }
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
-                            }
-                            Reaped::Objects(objects) => {
-                                let _reaping = crate::timeline::span("reaper: retired objects dropped");
-                                let handed = objects.len() as u64;
-                                drop(objects);
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
-                            }
-                            Reaped::Fronts(fronts) => {
-                                let _reaping = crate::timeline::span("reaper: lists' fronts dropped");
-                                let handed = fronts.len() as u64;
-                                drop(fronts);
-                                REAPING.fetch_sub(handed, Ordering::Relaxed);
-                            }
-                        }
+                        #[cfg(test)]
+                        let _held = REAPER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+                        reap_one(&REAPING, reaped);
                     }
                 })
                 .ok()
@@ -772,6 +756,17 @@ enum Reaped {
     Fronts(Vec<ListFront>),
 }
 
+impl Reaped {
+    /// How many things it is, as [`REAPING`] counts them.
+    fn count(&self) -> u64 {
+        match self {
+            Reaped::Lists(landed) => landed_count(landed),
+            Reaped::Objects(objects) => objects.len() as u64,
+            Reaped::Fronts(fronts) => fronts.len() as u64,
+        }
+    }
+}
+
 /// The host lists of landed flights, as [`REAPING`] counts them.
 fn landed_count(landed: &[(Vec<crate::list::Detached>, Vec<usize>)]) -> u64 {
     landed.iter().map(|(lists, _)| lists.len() as u64).sum()
@@ -782,6 +777,179 @@ fn landed_count(landed: &[(Vec<crate::list::Detached>, Vec<usize>)]) -> u64 {
 // and [`Retired`]); lists' fronts are counted references to copies and
 // staging buffers, which any thread lets go of.
 unsafe impl Send for Reaped {}
+
+/// Lets go of `what` ([`Reaped::count`] things, as [`REAPING`] counts them) on the
+/// reaper thread ([`reaper`]) if there is one and its line has room
+/// ([`reaper_limit`], [`hand_over`]); otherwise `in_place` lets go of it
+/// here, as with `LEONIDA_REAPER=0`. What [`land`], [`bury`] and
+/// [`fronts_let_go`] are done with goes this way.
+fn reap(what: Reaped, in_place: impl FnOnce(Reaped)) {
+    reap_through(reaper(), reaper_limit(), what, in_place);
+}
+
+/// [`reap`] through the reaper thread behind `tx` (none: `in_place` at once,
+/// nothing counted), with the bound `limit`.
+fn reap_through(tx: Option<&std::sync::mpsc::Sender<Reaped>>, limit: u64, what: Reaped, in_place: impl FnOnce(Reaped)) {
+    let Some(tx) = tx else {
+        in_place(what);
+        return;
+    };
+    // (Counted as the reaper thread takes it off: `Reaped::count`.)
+    let handed = what.count();
+    if let Err(what) = hand_over(tx, &REAPING, &REAPED_IN_PLACE, limit, handed, what) {
+        in_place(what);
+    }
+}
+
+/// What the reaper thread does with what it takes ([`reaper`]): lets go of
+/// it, and takes it off `line` ([`Off`]).
+fn reap_one(line: &std::sync::atomic::AtomicU64, reaped: Reaped) {
+    // (Off the line once let go of, also if that panics.)
+    let _off = Off(line, reaped.count());
+    match reaped {
+        Reaped::Lists(landed) => {
+            let _reaping = crate::timeline::span("reaper: landed lists reset and given back");
+            for (lists, order) in landed {
+                crate::list::recycle(lists, &order);
+            }
+        }
+        Reaped::Objects(objects) => {
+            let _reaping = crate::timeline::span("reaper: retired objects dropped");
+            drop(objects);
+        }
+        Reaped::Fronts(fronts) => {
+            let _reaping = crate::timeline::span("reaper: lists' fronts dropped");
+            drop(fronts);
+        }
+    }
+}
+
+/// Takes `.1` things off the line `.0` ([`REAPING`]) when dropped: once the
+/// reaper thread has let go of a batch, or while it unwinds from one, so a
+/// panic does not leave the line counting what is gone. It covers only the
+/// batch under way: after such a panic the batches still waiting keep their
+/// count in [`REAPING`] (as without the bound), and since nothing can be
+/// handed to the thread any more everything is let go of in place, which
+/// stays correct.
+struct Off<'a>(&'a std::sync::atomic::AtomicU64, u64);
+
+impl Drop for Off<'_> {
+    fn drop(&mut self) {
+        let before = self.0.fetch_sub(self.1, Ordering::Relaxed);
+        debug_assert!(std::thread::panicking() || before >= self.1, "the reaper's line went below nothing: {before} less {}", self.1);
+    }
+}
+
+/// For tests: the reaper thread takes nothing off its line while this is
+/// held ([`reaper`]).
+#[cfg(test)]
+static REAPER_HELD: Mutex<()> = Mutex::new(());
+
+/// Hands `what`, `handed` things of it as [`REAPING`] counts them, to the
+/// reaper thread behind `tx`, counted in `line` until that thread is done
+/// with them, if `line` holds fewer than `limit` ([`reaper_limit`]; 0: no
+/// bound). Given back otherwise, counted in `in_place`, for the caller to
+/// let go of on its own thread as with `LEONIDA_REAPER=0`; and given back,
+/// not counted, if the thread is gone. So the line holds fewer than `limit`
+/// things and one batch, however many threads send.
+///
+/// What is let go of in place may go before what still waits in the line:
+/// lists the card has run (a [`crate::list::Detached`] owns its uploads and
+/// descriptor state), retired objects already due and lists' fronts, none
+/// of which waits for another. The same happens when `LEONIDA_AB` turns
+/// `LEONIDA_REAPER` off while the line holds things.
+fn hand_over<T>(
+    tx: &std::sync::mpsc::Sender<T>,
+    line: &std::sync::atomic::AtomicU64,
+    in_place: &std::sync::atomic::AtomicU64,
+    limit: u64,
+    handed: u64,
+    what: T,
+) -> Result<(), T> {
+    // Counted before it is sent: the thread takes off only what was put on.
+    let room = |held: u64| (limit == 0 || held < limit).then_some(held.wrapping_add(handed));
+    if let Err(held) = line.fetch_update(Ordering::Relaxed, Ordering::Relaxed, room) {
+        in_place.fetch_add(handed, Ordering::Relaxed);
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            tracing::info!(
+                "the reaper thread's line holds {held} things, LEONIDA_REAPER_LIMIT={limit} or more: what it cannot take \
+                 is let go of by the thread done with it from now on (said once; the census memory line counts it)"
+            );
+        });
+        return Err(what);
+    }
+    tx.send(what).map_err(|std::sync::mpsc::SendError(what)| {
+        line.fetch_sub(handed, Ordering::Relaxed);
+        what
+    })
+}
+
+/// The bound on the reaper thread's line, as [`REAPING`] counts it
+/// (`LEONIDA_REAPER_LIMIT=<things>`, 4,096 by default; `0`: no bound, as
+/// before; `LEONIDA_AB` can turn the bound on and off while the title runs).
+/// Once the line holds that many things, what the host is done with is let
+/// go of by the thread done with it, as with `LEONIDA_REAPER=0`
+/// ([`hand_over`]).
+///
+/// Measured on 2026-11-30 on an RTX 3090 24 GB (NVIDIA 621.40, i9-13900K;
+/// enlight3d's runs of 600 to 900 s into the world): the reaper did not keep
+/// up, its line grew to some 250,000-600,000 within 3 to 8 minutes in most
+/// runs, the landed host lists waiting there kept their scratch chunks
+/// (16.1-16.6 GB mapped at the device losses), and the runs that were not
+/// stopped ended in a device loss as the process's private memory neared
+/// Windows' commit limit. With
+/// `LEONIDA_REAPER=0` memory stayed flat in 4 runs of 4. A thing waiting in
+/// the line held some 24-37 KB of mapped scratch and 245-320 KB of private
+/// memory on average, so 4,096 of them some 100-150 MB and 1.0-1.3 GB. On an RTX
+/// 4060 8 GB (MoonEyes's control, the same day) the line stayed under some
+/// 400; on the 3090 the runs without a backlog passed 4,096 for a while
+/// (peaks of 12,000-19,000, 3,100-3,700 at their end), so the bound may take
+/// hold briefly there, which the runs with `LEONIDA_REAPER=0` say does no
+/// harm. Those lists' scratch was in the card's memory; it is in the
+/// computer's memory by default now ([`scratch_card`]), where the line should
+/// stay short: the bound is a safety net for the card's memory and any other
+/// cause of a backlog.
+const REAPER_LIMIT: u64 = 4096;
+
+/// The bound in force ([`REAPER_LIMIT`]), the variable read once; with
+/// `LEONIDA_AB` naming it, that bound in the phases that have it on and none
+/// in the others.
+fn reaper_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    let set = *LIMIT.get_or_init(reaper_limit_set);
+    #[cfg(feature = "diagnostics")]
+    let phase = crate::ab::pick("LEONIDA_REAPER_LIMIT");
+    #[cfg(not(feature = "diagnostics"))]
+    let phase = None;
+    limit_in_phase(phase, set)
+}
+
+/// The bound in force, from `LEONIDA_AB`'s phase (`None`: it does not name
+/// `LEONIDA_REAPER_LIMIT`; off: no bound; on: the bound set, or the default
+/// when the variable says none) and the bound the variable sets.
+fn limit_in_phase(phase: Option<bool>, set: u64) -> u64 {
+    match (phase, set) {
+        (None, set) => set,
+        (Some(false), _) => 0,
+        (Some(true), 0) => REAPER_LIMIT,
+        (Some(true), set) => set,
+    }
+}
+
+/// The bound `LEONIDA_REAPER_LIMIT` sets now ([`reaper_limit`] reads it once).
+fn reaper_limit_set() -> u64 {
+    reaper_limit_from(std::env::var("LEONIDA_REAPER_LIMIT").ok().as_deref())
+}
+
+/// [`reaper_limit`] from the variable's value: a number of things, or the
+/// default when it is unset or not a number.
+fn reaper_limit_from(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(REAPER_LIMIT)
+}
+
+#[cfg(test)]
+mod reaper_tests;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
@@ -1156,6 +1324,39 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// cost 0.68 MB of private memory in run 69: 431 MB for the 632 the title
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Leonida (diagnostics): host lists ([`Host::new_list`]) and preludes
+/// ([`Host::make_prelude`]: an allocator and a list each) made since the
+/// frame-rate line before, by who made them ([`maker`]): how many, and the
+/// nanoseconds it took. One is made when the pool of reset lists has none
+/// (`crate::list::fresh_list`), and a list made anew makes its prelude at its
+/// first submission ([`lazy_prelude`]): on an RTX 3090 whose reaper
+/// thread fell behind, 2-6 ms each on the frame's threads (2026-11-30).
+#[cfg(feature = "diagnostics")]
+static MADE_BY: [[[std::sync::atomic::AtomicU64; 2]; 3]; 2] =
+    [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3] }; 2];
+
+/// Who makes host objects, for [`MADE_BY`] by its thread's name: 0 the
+/// title's threads (the layer did not start them: no name, or the process's
+/// first thread), 1 the submitting thread (`leonida-submit`, with
+/// `crate::queue::behind`), 2 the layer's other threads.
+#[cfg(feature = "diagnostics")]
+fn maker(name: Option<&str>) -> usize {
+    match name {
+        None | Some("main") => 0,
+        Some("leonida-submit") => 1,
+        Some(_) => 2,
+    }
+}
+
+/// Counts a host list (`kind` 0) or prelude (1) made since `started`, by
+/// the calling thread ([`MADE_BY`]).
+#[cfg(feature = "diagnostics")]
+fn count_made(kind: usize, started: std::time::Instant) {
+    let by = &MADE_BY[kind][maker(std::thread::current().name())];
+    by[0].fetch_add(1, Ordering::Relaxed);
+    by[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
@@ -5152,28 +5353,15 @@ fn land() {
         return;
     }
     // On the reaper thread ([`reaper`]): the lists have run; nothing else
-    // holds them.
-    let landed = match reaper() {
-        Some(tx) => {
-            let handed = landed_count(&landed);
-            REAPING.fetch_add(handed, Ordering::Relaxed);
-            match tx.send(Reaped::Lists(landed)) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::SendError(Reaped::Lists(landed))) => {
-                    REAPING.fetch_sub(handed, Ordering::Relaxed);
-                    landed
-                }
-                Err(_) => {
-                    REAPING.fetch_sub(handed, Ordering::Relaxed);
-                    return;
-                }
-            }
+    // holds them. Here without one, or with its line full ([`reaper_limit`]).
+    reap(Reaped::Lists(landed), |reaped| {
+        let Reaped::Lists(landed) = reaped else {
+            unreachable!("landed lists come back as they went");
+        };
+        for (lists, order) in landed {
+            crate::list::recycle(lists, &order);
         }
-        None => landed,
-    };
-    for (lists, order) in landed {
-        crate::list::recycle(lists, &order);
-    }
+    });
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -6123,12 +6311,15 @@ impl Host {
             use crate::copystat::{C, add};
             add(C::HostLists, 1);
             add(C::HostListNs, started.elapsed().as_nanos() as u64);
+            count_made(0, started);
         }
         list
     }
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -6142,6 +6333,8 @@ impl Host {
             })()
         };
         LISTS[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        count_made(1, started);
         match made {
             Ok(prelude) => Some(prelude),
             Err(e) => {
@@ -8982,6 +9175,8 @@ impl HostList {
             };
             give_batches(given);
         }
+        #[cfg(feature = "diagnostics")]
+        let let_go = std::time::Instant::now();
         let reset = {
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
@@ -8996,7 +9191,12 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+        {
+            use crate::copystat::{C, add};
+            add(C::ResetNs, started.elapsed().as_nanos() as u64);
+            add(C::ResetLetGoNs, (let_go - started).as_nanos() as u64);
+            add(C::ResetCommandsNs, let_go.elapsed().as_nanos() as u64);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -9418,6 +9618,9 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        // (Made, if it is the list's first, and recorded: `SPLIT`.)
+        #[cfg(feature = "diagnostics")]
+        let preluding = std::time::Instant::now();
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude))
@@ -9459,6 +9662,8 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        #[cfg(feature = "diagnostics")]
+        SPLIT[16].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         list.cast().ok()
     }
 
@@ -10914,15 +11119,16 @@ mod address_hash_tests {
 /// copy at a time: nanoseconds, and how many. Ahead of all that: the wait for
 /// the submission lock, the steps done on the card planned ([`card_steps`]),
 /// the flights waited for, the heaps' records and what is swept; and, at the
-/// end, the wait for the heaps' records.
+/// end, the wait for the heaps' records. Among the lists' steps, the
+/// preludes made (a list's first) and recorded ([`HostList::prelude`]).
 #[cfg(feature = "diagnostics")]
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
 /// What of [`SPLIT`] the frame-rate line took.
 #[cfg(feature = "diagnostics")]
-static SPLIT_TAKEN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT_TAKEN: [std::sync::atomic::AtomicU64; 17] = [const { std::sync::atomic::AtomicU64::new(0) }; 17];
 /// [`SPLIT`]'s names, for the A/B counters line (`_ns`: nanoseconds; 10 is a count).
 #[cfg(feature = "diagnostics")]
-pub(crate) const SPLIT_NAMES: [&str; 16] = [
+pub(crate) const SPLIT_NAMES: [&str; 17] = [
     "ask_watch_ns",
     "title_bytes_ns",
     "steps_ns",
@@ -10939,11 +11145,12 @@ pub(crate) const SPLIT_NAMES: [&str; 16] = [
     "flights_wait_ns",
     "heap_records_ns",
     "heap_records_end_ns",
+    "preludes_ns",
 ];
 
 /// [`SPLIT`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn split_totals() -> [u64; 16] {
+pub(crate) fn split_totals() -> [u64; 17] {
     crate::ab::load(&SPLIT)
 }
 
@@ -10986,7 +11193,8 @@ fn split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
-         several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
+         several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them; \
+         preludes made and recorded {:.1}), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (LEONIDA_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
          for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (LEONIDA_ASK_EARLY)",
@@ -11002,6 +11210,7 @@ fn split_line(frames: f64) {
         ms[9],
         ms[10] * 1e6,
         ms[7],
+        ms[16],
         ms[3],
         ms[4],
         ms[5],
@@ -11013,6 +11222,25 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+    );
+    let made: Vec<f64> = MADE_BY.iter().flatten().flatten().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
+    tracing::info!(
+        "host objects made per frame (a host list when the pool of reset lists has none): host lists by the title's threads \
+         {:.1} in {:.1} ms, by the submitting thread {:.1} in {:.1} ms, by other threads {:.1} in {:.1} ms; preludes (an \
+         allocator and a list, LEONIDA_LAZY_PRELUDE) by the title's threads {:.1} in {:.1} ms, by the submitting thread {:.1} \
+         in {:.1} ms, by other threads {:.1} in {:.1} ms",
+        made[0] / frames,
+        made[1] / 1e6 / frames,
+        made[2] / frames,
+        made[3] / 1e6 / frames,
+        made[4] / frames,
+        made[5] / 1e6 / frames,
+        made[6] / frames,
+        made[7] / 1e6 / frames,
+        made[8] / frames,
+        made[9] / 1e6 / frames,
+        made[10] / frames,
+        made[11] / 1e6 / frames,
     );
     let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if copy_scoped() || scoped.iter().any(|&n| n > 0.0) {
@@ -11457,8 +11685,8 @@ pub(crate) fn fronts_line() -> Option<String> {
 /// address of a copy one of the lists refreshes, which that list's `shadows`
 /// holds, so the reference is taken from the key. The lists' fronts, as many
 /// references again, go to the thread that resets landed lists and drops
-/// their steps ([`reaper`]; with `LEONIDA_REAPER=0` they are dropped here, as
-/// before).
+/// their steps ([`reaper`]; with `LEONIDA_REAPER=0`, or when its line is full
+/// ([`reaper_limit`]), they are dropped here, as before).
 ///
 /// Ported from ReZOnGithub/VIctory-lap 91ca3fd (GPL-3.0-or-later, as this),
 /// where the table had some 20,000 entries a frame at the boat, each a counted
@@ -11472,16 +11700,10 @@ fn fronts_lean() -> bool {
 }
 
 /// Lets go of a submission's lists' fronts once they are joined, on the reaper
-/// thread ([`reaper`]; here without one).
+/// thread ([`reaper`]; here without one, or with its line full,
+/// [`reaper_limit`]).
 fn fronts_let_go(fronts: Vec<ListFront>) {
-    if let Some(tx) = reaper() {
-        let handed = fronts.len() as u64;
-        REAPING.fetch_add(handed, Ordering::Relaxed);
-        // (Given back, and dropped here, if the thread is gone.)
-        if tx.send(Reaped::Fronts(fronts)).is_err() {
-            REAPING.fetch_sub(handed, Ordering::Relaxed);
-        }
-    }
+    reap(Reaped::Fronts(fronts), drop);
 }
 
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes

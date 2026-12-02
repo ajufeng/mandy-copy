@@ -10,6 +10,8 @@ on:
       - "AGENTS.md"
       - "docs/**/*.md"
   pull_request:
+  # The merge queue tests each pull request on top of the latest main (and those ahead of it) before it merges.
+  merge_group:
   workflow_dispatch:
   # One independent default-branch snapshot daily, not a full run for every queued merge.
   schedule:
@@ -108,14 +110,14 @@ jobs:
       - name: Tests (standard library only, no game data)
         shell: bash
         run: |
-          # Keep the pytest selection predicate, but run the selected files four at a time.
+          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
           # The runner reports every failure instead of stopping at the first one.
           while IFS= read -r t; do
             if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
               continue
             fi
             printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 4
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
       - name: Build rpf9dump
         run: dotnet build tools/rpf9dump/rpf9dump.csproj -c Release
       - name: Test TTPF export retry
@@ -200,7 +202,7 @@ jobs:
               continue
             fi
             printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 4
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
 
   semantic-tests:
     needs: change-scope

@@ -289,11 +289,11 @@ belongs to the commit that built it; check that commit out as well.
 
 If you cannot build the test programs locally, the Runtime workflow publishes them as the `runtime-windows`
 artifact of its own commit. It holds Windows executables, so use them on Windows or under Wine as in the
-section below; GitHub expires the artifact after 7 days. Not every commit on `main` has one: the workflow runs
-only when a commit touches what it builds or reads (the `paths` list in `.github/workflows/runtime.yml`), so a
-commit that changes only docs, tests or other tools has no Runtime run. Take the most recent run under
-Actions -> Runtime, and check out the commit it built, or start a run of the commit you want on your own fork with
-"Run workflow" (`workflow_dispatch`). Download and unzip `runtime-windows`, and pass the unzipped folder to `--build`:
+section below; GitHub expires the artifact after 7 days. Because the legacy C++ `runtime/` is deprecated in favor
+of `d3d12/` and the new Rust Vulkan runtime (in progress), `.github/workflows/runtime.yml` no longer runs
+automatically on pushes or pull requests; start a run of the commit you want with "Run workflow"
+(`workflow_dispatch`) or take an existing run under Actions -> Runtime and check out the commit it built. Download
+and unzip `runtime-windows`, and pass the unzipped folder to `--build`:
 
 ```sh
 python -I scripts/run_gpu_tests.py --build <unzipped runtime-windows>
@@ -794,9 +794,9 @@ capabilities first: they enable `shaderInt64` only for one that declares `Int64`
 
 ## Without a GPU: Mesa llvmpipe
 
-Mesa's llvmpipe is a software Vulkan driver (`mesa-vulkan-drivers` on Debian and Ubuntu). CI runs the suite on it
-for every pull request that touches the runtime, the scripts or a tool the jobs read (`.github/workflows/runtime.yml`
-lists them), and you can do the same on Linux without a GPU:
+Mesa's llvmpipe is a software Vulkan driver (`mesa-vulkan-drivers` on Debian and Ubuntu). `.github/workflows/runtime.yml`
+can run the legacy C++ `runtime/` suite on it via manual `workflow_dispatch` (automatic runs are disabled while the
+legacy C++ `runtime/` is deprecated), and you can do the same locally on Linux without a GPU:
 
 ```sh
 sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-tools spirv-tools llvm-21
