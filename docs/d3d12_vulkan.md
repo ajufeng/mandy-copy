@@ -1781,7 +1781,7 @@ The copies:
 - **What the GPU wrote goes back.** The same return copy serves slot-133 shadows (a buffer the driver would not
   import, a compute result the title reads again): the ranges are recorded through the alias of the buffer's pages and
   the tracker there carries them back. `d3d12_placed_write_back` covers it. A copy is a read-side mirror, so a UAV or a raw write into a window would land in
-  the copy and the title would never see it ([#1537](https://github.com/ubiquitarianism/leonida/issues/1537), the
+  the copy and the title would never see it ([#1537](https://github.com/ProjectLeonida/mandy/issues/1537), the
   `WRITE_INVALID` stop at the world start). Every title range a submission's bindings reach is kept, and the next
   refresh copies those ranges from the copy to the title's pages *before* it copies the pages forward, so a page the
   title itself wrote in between keeps the title's newer bytes and its GPU result is dropped. The copy back asks the
@@ -1907,7 +1907,7 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
     it and one of 4,092 MiB may not, so `LEONIDA_ARENA_MB=4096` (4,095 MiB) put the whole arena in system memory.
     `create_arena` tries smaller sizes in 16 MiB steps, by at most an eighth, and keeps the largest whose
     requirements allow that type and fit its heap. Placing the arena in ReBAR does not guarantee a reduction in
-    host commit. An [RTX 4080 comparison](https://github.com/ubiquitarianism/leonida/pull/1732#issuecomment-7159574385)
+    host commit. An [RTX 4080 comparison](https://github.com/ProjectLeonida/mandy/pull/1732#issuecomment-7159574385)
     confirmed ReBAR placement and measured higher process private bytes. The runtime logs the size cap:
     `GPU address arena: 4080 MiB of the 4095 MiB asked for, capped by the device's Resizable BAR memory types`.
     Without Resizable BAR nothing changes.
@@ -3341,7 +3341,7 @@ submitting thread; at the maintainers' decision it was replaced by this one when
   loses the device once it waits 10 s more. The calibration's create takes about a second and its submissions are
   empty, so on such a driver one is held about a second and comes back with the create; that cannot reach the 10 s
   the driver allows. What is known for the verdict to agree with, `MEASURED` but small (#2412,
-  [comment 7217585003](https://github.com/ubiquitarianism/leonida/pull/2412#issuecomment-7217585003)): on an RTX 4070
+  [comment 7217585003](https://github.com/ProjectLeonida/mandy/pull/2412#issuecomment-7217585003)): on an RTX 4070
   Laptop with NVIDIA 621.40 a synthetic probe never held a submission past 80 ms beside 8-10 s graphics creates and
   retail adaptive runs had no gate hang after #2418, and this calibration gives adaptive there (in 6 runs of
   `vk_compile_gate_calibration_test`, 53-125 submissions each, none over 0.9 ms, beside creates of 354-783 ms); an RTX 4060 with 610.88 turned the adaptive gate off with no
@@ -3834,7 +3834,7 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   if the device, format or image usage lacks host-transfer support, or if the host-transfer image has no
   compatible memory type. The runtime logs that last case once per Vulkan format. A GTX 1050 Ti on
   NVIDIA 582.66 reported it for R8_UNORM, R8G8B8A8_UNORM and BC1_RGBA_UNORM_BLOCK.
-  [GTX 1050 Ti test results](https://github.com/ubiquitarianism/leonida/pull/1894#issuecomment-7174515492)
+  [GTX 1050 Ti test results](https://github.com/ProjectLeonida/mandy/pull/1894#issuecomment-7174515492)
   When both placements are available, an allocation failure on the staged path retries the original
   host-copyable image. `LEONIDA_TITLE_IMAGE_STAGING=0`
   restores the original placement policy. With `LEONIDA_MEM_PROBE`, each title image class logs its

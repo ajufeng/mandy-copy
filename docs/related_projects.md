@@ -161,7 +161,7 @@ derived from it, enters Leonida**, even though the missing BC6H/BC7 history tabl
 that kind of data.
 
 **What we use it for:** prior art for deferring CPU-side value writes until the recorded command-list work has
-completed, as discussed in [#622](https://github.com/ubiquitarianism/leonida/pull/622). That PR uses synthetic
+completed, as discussed in [#622](https://github.com/ProjectLeonida/mandy/pull/622). That PR uses synthetic
 tests to verify the ordering of submissions and writes in Leonida's own implementation.
 
 It is also a second reading, made by running the retail executable, of console imports whose behaviour Leonida has

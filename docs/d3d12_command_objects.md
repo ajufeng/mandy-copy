@@ -168,7 +168,7 @@ One console command-list IID is outside `d3d12.h`, so the scan cannot see it, an
 answer it rather than forward it to the PC device: `{C3827890-4024-474C-98CF-645B51DC4874}`
 (`.rdata` `0x1461E0668`), passed to Xbox device slot 73 (`CreateCommandListX`) in renderer startup
 at `0x142478B56` → `0x142478B71` ([retail_boot_chain.md](retail_boot_chain.md) §3.3,
-[#523](https://github.com/ubiquitarianism/leonida/issues/523)); the carried
+[#523](https://github.com/ProjectLeonida/mandy/issues/523)); the carried
 `IID_ID3D12GraphicsCommandList` (`0x1461ECFA0`) is passed to slot 73 at a separate site
 (`0x1417F6D1D` → `0x1417F6D34`).
 

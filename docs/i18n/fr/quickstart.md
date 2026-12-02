@@ -80,7 +80,7 @@ Les résultats GPU de toutes les plateformes sont envoyés sous forme de pull re
 1. Installez les prérequis ci-dessus.
 2. Clonez le dépôt **avec son sous-module** :
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://github.com/ProjectLeonida/mandy
    ```
    Un « Download ZIP » depuis GitHub n'inclut pas `third_party/rpf9-explorer` : la compilation le récupère si `git`
    est installé, et sinon vous dit quoi faire.
@@ -180,4 +180,4 @@ Le [guide des tests GPU](../../testing.md) explique comment lancer les tests san
 résultats sous forme de pull request ajoutant un fichier à [gpu-test-results/](../../../gpu-test-results), un
 fichier par GPU et par pilote.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

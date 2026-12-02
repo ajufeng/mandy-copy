@@ -90,7 +90,7 @@ thô, không phải benchmark.
 1. Cài đặt các yêu cầu tiên quyết ở trên.
 2. Clone kho **kèm submodule của nó**:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://github.com/ProjectLeonida/mandy
    ```
    "Download ZIP" từ GitHub không gồm `third_party/rpf9-explorer`: quá trình biên dịch sẽ tự lấy nó nếu
    `git` đã được cài, và nếu không sẽ cho bạn biết cần làm gì.
@@ -191,4 +191,4 @@ tra nó biên dịch được, báo cáo những shader nó phải bỏ qua và 
 chơi. Kết quả được nộp dưới dạng pull request thêm tệp vào [`gpu-test-results/`](../../../gpu-test-results),
 theo định dạng của các tệp đã có ở đó.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22

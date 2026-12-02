@@ -36,17 +36,17 @@ un **ancien** numéro et ne mène plus nulle part, y compris les deux vers lesqu
 (résultats des tests GPU) et #313 (la page de la couche D3D12 → Vulkan).
 
 - Les titres des issues qui y étaient ouvertes sont répertoriés dans
-  [#18](https://github.com/ubiquitarianism/leonida/issues/18). Pour en reprendre une, rouvrez-la ici avec un lien
+  [#18](https://github.com/ProjectLeonida/mandy/issues/18). Pour en reprendre une, rouvrez-la ici avec un lien
   vers cet index.
 - Les pull requests qui y étaient ouvertes sont conservées dans des branches `old-pr/<ancien numéro>`, listées dans
-  [#17](https://github.com/ubiquitarianism/leonida/issues/17). Pour en reprendre une, rebasez-la sur `main`,
+  [#17](https://github.com/ProjectLeonida/mandy/issues/17). Pour en reprendre une, rebasez-la sur `main`,
   gardez les commits de son auteur et ouvrez une pull request ici.
 - Un résultat de test GPU est une pull request qui ajoute un fichier dans
   [`gpu-test-results/`](../../../gpu-test-results), au format des fichiers qui s'y trouvent ;
   [docs/testing.md](../../testing.md) explique comment lancer les tests.
 - Le plan et l'état de la couche D3D12 → Vulkan sont dans [docs/d3d12_vulkan.md](../../d3d12_vulkan.md).
 
-[claims]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[claims]: https://github.com/ProjectLeonida/mandy/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
 
 ## Travailler sur le code
 
