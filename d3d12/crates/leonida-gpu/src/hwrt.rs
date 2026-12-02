@@ -767,6 +767,8 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
     bool bad = m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u;
     if ((mode & 256u) != 0) {
         uint3 old = g_old.Load3(v * 12);
+        // Only old.x is checked: every NaN written here (and by the CPU's
+        // sane_position) sets all three components, so keep it that way.
         if ((old.x & 0x7FFFFFFFu) > 0x7F800000u) {
             p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
         } else if (bad) {
