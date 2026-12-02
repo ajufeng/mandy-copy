@@ -1205,19 +1205,6 @@ impl Drop for Feedback {
 /// refits whose card copies held them.
 static NAN_GUARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Since the start (#3706's budget): 0 requests whose size the title asked
-/// for that were answered at once and left to wait like any other, 1 copies
-/// of a waiting build that wait too (under their own name) instead of
-/// building their source at once.
-static WAIT_MORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Whether every postbuild-info request of `postbuild` is answered without
-/// the structure ([`postbuild_answer`]: sizes, or nothing).
-fn sizes_only(postbuild: &[(u64, u32)]) -> bool {
-    !postbuild.is_empty()
-        && postbuild.iter().all(|&(_, kind)| !matches!(postbuild_answer(kind, 0), PostbuildAnswer::Host(..)))
-}
-
 /// Which triangles of one geometry a build makes inactive, as far as a later
 /// refit must keep them ([`refit_keeps_activity`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2086,8 +2073,7 @@ pub(crate) fn report_line(frames: f64) {
         "hardware RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
          deferred builds {}, rehydrates {}, refits {}; per frame at most {} given, {} deferred; at most {} waiting, \
          {waiting} now; frames with a backlog {}; chunks {}; past the budget (postbuild/copy) {}; instances masked \
-         for a BLAS not built yet {masked}; sizes answered with the build left waiting {}, copies of a waiting build left \
-         waiting {}",
+         for a BLAS not built yet {masked}",
         BUILD_BYTES_PER_FRAME >> 20,
         b(0),
         b(1),
@@ -2098,8 +2084,6 @@ pub(crate) fn report_line(frames: f64) {
         b(3),
         b(4),
         b(5),
-        WAIT_MORE[0].load(Ordering::Relaxed),
-        WAIT_MORE[1].load(Ordering::Relaxed),
     );
     // The BLAS budget (#3706): live in the lookup table (each structure
     // once), pinned (out of it, still held by a TLAS or a list in flight),
@@ -2464,30 +2448,6 @@ impl HwRtManager {
         let res = res?;
         crate::host::name(&res, || format!("hardware RT: readback of marks, {bucket} bytes"));
         Some((res, bucket))
-    }
-
-    /// The size a build of `b` is told it takes, from the host's prebuild of
-    /// its geometries: what its postbuild-info sizes answer
-    /// ([`postbuild_answer`]) when they are answered before it is built.
-    fn told_for(&self, b: &OwnedBuild) -> u64 {
-        let geoms = prebuild_geometry_descs(&b.geometries);
-        if geoms.is_empty() {
-            return 256;
-        }
-        let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
-        let mut flags = pc_build_flags(b.flags, want_compaction);
-        flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: flags,
-            NumDescs: geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
-        };
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: valid inputs (no addresses read) and out pointer.
-        unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        as_sizes(AsKind::Blas, info.ResultDataMaxSizeInBytes).1
     }
 
     /// What the structures of `stores` hold for their next refit
@@ -3329,8 +3289,6 @@ impl HwRtManager {
     /// Given in chunks, each behind a DRED marker naming its counts.
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
-        // Postbuild sizes answered before their build: (BLAS, requests, size).
-        let mut answers: Vec<(u64, Vec<(u64, u32)>, u64)> = Vec::new();
         let frame = crate::frame::current();
         let moved = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -3379,30 +3337,15 @@ impl HwRtManager {
                     go[at] = (b, job, bytes);
                     continue;
                 }
-                // A request whose size the title asks for: the sizes are
-                // the prebuild's ([`postbuild_answer`]), answered at once,
-                // and the build waits like any other when the frame's
-                // budget is spent. Before, every such request was given at
-                // once: an RX 7900's frame entering a new area gave 561
-                // builds against a budget of 256.
-                let answer_now = sizes_only(&b.postbuild);
                 if waiting.contains(key) {
                     if b.postbuild.is_empty() {
-                        waiting.push(key, b, job, bytes);
-                        continue;
-                    }
-                    if answer_now {
-                        let mut b = b;
-                        answers.push((b.dest_va, b.postbuild.clone(), self.told_for(&b)));
-                        b.postbuild.clear();
-                        WAIT_MORE[0].fetch_add(1, Ordering::Relaxed);
                         waiting.push(key, b, job, bytes);
                         continue;
                     }
                     waiting.remove(key);
                     moved = true;
                 }
-                if !b.postbuild.is_empty() && !answer_now {
+                if !b.postbuild.is_empty() {
                     budget.force(job, bytes);
                     BUDGET[5].fetch_add(1, Ordering::Relaxed);
                     go.push((b, job, bytes));
@@ -3416,12 +3359,6 @@ impl HwRtManager {
                     };
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
                     budget.deferred += 1;
-                    let mut b = b;
-                    if !b.postbuild.is_empty() {
-                        answers.push((b.dest_va, b.postbuild.clone(), self.told_for(&b)));
-                        b.postbuild.clear();
-                        WAIT_MORE[0].fetch_add(1, Ordering::Relaxed);
-                    }
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
@@ -3441,19 +3378,6 @@ impl HwRtManager {
         if moved {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
-        }
-        if !answers.is_empty()
-            && let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>()
-        {
-            #[cfg(feature = "diagnostics")]
-            {
-                let n = answers.len();
-                list.note_op(|| format!("hardware RT: {n} postbuild sizes answered, their builds waiting"));
-            }
-            for (_, postbuild, told) in &answers {
-                // Sizes only: no structure is read (`as_gpu_va` unused).
-                self.emit_postbuild(list, &list4, 0, *told, postbuild);
-            }
         }
         if go.is_empty() {
             return;
@@ -3492,26 +3416,9 @@ impl HwRtManager {
     /// waits is given now, before it; one of `dest` is dropped (the copy
     /// replaces it).
     fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
-        // A clone or compaction of a build that waits waits too, as a build
-        // of `dest` from `src`'s request (its instances masked meanwhile,
-        // like those of any build that waits): the title's build, size
-        // query and compaction of each new structure no longer pass the
-        // frame's budget twice. `src` keeps waiting if the title keeps it.
         let (from, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let BlasQueue { waiting, .. } = &mut *q;
-            if let Some(w) = waiting.items.get(&src) {
-                let (mut b, job, bytes) = (w.item.clone(), w.job, w.bytes);
-                b.dest_va = dest;
-                b.postbuild.clear();
-                self.lru.lock().unwrap_or_else(|e| e.into_inner()).asked(&b, crate::frame::current());
-                waiting.push(dest, b, job, bytes);
-                WAIT_MORE[1].fetch_add(1, Ordering::Relaxed);
-                drop(q);
-                self.as_map_version.fetch_add(1, Ordering::Release);
-                return;
-            }
-            let from = waiting.remove(src);
+            let from = q.waiting.remove(src);
             if let Some((_, job, bytes)) = &from {
                 q.budget.force(*job, *bytes);
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
@@ -4513,7 +4420,7 @@ pub fn prebuild_info(
     let Some(mgr) = manager() else { return };
     // SAFETY: checked non-null inputs.
     let inp = unsafe { inputs.read_unaligned() };
-    let host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>;
+    let mut host_geoms = Vec::new();
     let host_inputs = if inp.kind == 0 {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
@@ -4527,7 +4434,81 @@ pub fn prebuild_info(
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
         let geoms = unsafe { read_geometries(&inp) };
-        host_geoms = prebuild_geometry_descs(&geoms);
+        host_geoms.reserve(geoms.len());
+        for g in geoms {
+            match g {
+                OwnedGeometry::Triangles {
+                    flags,
+                    transform3x4,
+                    index_format,
+                    vertex_format,
+                    index_count,
+                    vertex_count,
+                    vertex_stride,
+                    ..
+                } => {
+                    let vfmt = pc_vertex_format(vertex_format);
+                    if dxr_vertex_align(vfmt).is_none() || vertex_count == 0 {
+                        continue;
+                    }
+                    let ifmt_raw = pc_index_format(index_format);
+                    let (ifmt, icount) = if index_count > 0 {
+                        if !matches!(ifmt_raw, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
+                            continue;
+                        }
+                        (ifmt_raw, (index_count / 3) * 3)
+                    } else {
+                        (DXGI_FORMAT_UNKNOWN, 0)
+                    };
+                    host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                                // Only non-zero vs zero matters for prebuild sizing.
+                                Transform3x4: if transform3x4 != 0 { 16 } else { 0 },
+                                IndexFormat: ifmt,
+                                VertexFormat: vfmt,
+                                IndexCount: icount,
+                                VertexCount: vertex_count,
+                                IndexBuffer: 0,
+                                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                    StartAddress: 0,
+                                    StrideInBytes: if vertex_format == TITLE_QUANT24_VFMT {
+                                        12
+                                    } else {
+                                        (vertex_stride & 0x7FFF).max(format_bytes(vfmt))
+                                    },
+                                },
+                            },
+                        },
+                    });
+                }
+                OwnedGeometry::Aabbs {
+                    flags,
+                    count,
+                    stride,
+                    ..
+                } => {
+                    if count == 0 || stride < 24 {
+                        continue;
+                    }
+                    host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                            AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                                AABBCount: count,
+                                AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                    StartAddress: 0,
+                                    StrideInBytes: stride,
+                                },
+                            },
+                        },
+                    });
+                }
+            }
+        }
         if host_geoms.is_empty() {
             return;
         }
@@ -4548,88 +4529,6 @@ pub fn prebuild_info(
     out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
     out.scratch_data_size = 256;
     out.update_scratch_data_size = 256;
-}
-
-/// The geometries of `geoms` as a prebuild is given them: no addresses (only
-/// whether there is a transform counts), those a build could not take left
-/// out.
-fn prebuild_geometry_descs(geoms: &[OwnedGeometry]) -> Vec<D3D12_RAYTRACING_GEOMETRY_DESC> {
-    let mut out = Vec::with_capacity(geoms.len());
-    for g in geoms.iter().cloned() {
-        match g {
-            OwnedGeometry::Triangles {
-                flags,
-                transform3x4,
-                index_format,
-                vertex_format,
-                index_count,
-                vertex_count,
-                vertex_stride,
-                ..
-            } => {
-                let vfmt = pc_vertex_format(vertex_format);
-                if dxr_vertex_align(vfmt).is_none() || vertex_count == 0 {
-                    continue;
-                }
-                let ifmt_raw = pc_index_format(index_format);
-                let (ifmt, icount) = if index_count > 0 {
-                    if !matches!(ifmt_raw, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
-                        continue;
-                    }
-                    (ifmt_raw, (index_count / 3) * 3)
-                } else {
-                    (DXGI_FORMAT_UNKNOWN, 0)
-                };
-                out.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
-                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                        Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                            // Only non-zero vs zero matters for prebuild sizing.
-                            Transform3x4: if transform3x4 != 0 { 16 } else { 0 },
-                            IndexFormat: ifmt,
-                            VertexFormat: vfmt,
-                            IndexCount: icount,
-                            VertexCount: vertex_count,
-                            IndexBuffer: 0,
-                            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                                StartAddress: 0,
-                                StrideInBytes: if vertex_format == TITLE_QUANT24_VFMT {
-                                    12
-                                } else {
-                                    (vertex_stride & 0x7FFF).max(format_bytes(vfmt))
-                                },
-                            },
-                        },
-                    },
-                });
-            }
-            OwnedGeometry::Aabbs {
-                flags,
-                count,
-                stride,
-                ..
-            } => {
-                if count == 0 || stride < 24 {
-                    continue;
-                }
-                out.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
-                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                        AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
-                            AABBCount: count,
-                            AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                                StartAddress: 0,
-                                StrideInBytes: stride,
-                            },
-                        },
-                    },
-                });
-            }
-        }
-    }
-    out
 }
 
 /// Whether DXR takes `stride` for an AABB geometry: 0 (packed 24-byte boxes),
@@ -5135,15 +5034,6 @@ mod tests {
         let ib = [0u32, 1, 2, 7, 1, 2, 3, 4, 5];
         let out: Vec<[u32; 3]> = ib.chunks(3).map(|t| sane_triangle([t[0], t[1], t[2]], 6)).collect();
         assert_eq!(out, [[0, 1, 2], [0, 0, 0], [3, 4, 5]]);
-    }
-
-    #[test]
-    fn only_size_queries_are_answered_before_the_build() {
-        use super::sizes_only;
-        assert!(!sizes_only(&[]), "nothing asked: nothing to answer");
-        assert!(sizes_only(&[(0x10, 0), (0x18, 3)]), "compacted and current sizes");
-        assert!(sizes_only(&[(0x10, 0), (0x18, 1)]), "a kind not answered is left out");
-        assert!(!sizes_only(&[(0x10, 0), (0x18, 2)]), "serialization needs the structure");
     }
 
     #[test]
