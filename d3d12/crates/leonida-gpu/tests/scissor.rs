@@ -1,11 +1,12 @@
-//! What a scissor rectangle leaves of a draw on the PC's own adapter and on WARP: an empty one
+//! A check of the driver, not of the port: what a scissor rectangle leaves of a draw on the PC's own
+//! adapter and on WARP. An empty one
 //! (`RECT { 0, 0, 0, 0 }`, what `LEONIDA_EXP_NO_PIXELS` sets before each draw) must leave no pixel, one
 //! of a pixel (what `LEONIDA_EXP_MESH_ONE_PIXEL` sets) one, and the whole target all of them. A full-target
 //! triangle is drawn into a small target under each and the pixels it wrote are counted.
 //!
 //! Asked because in the game, on an RTX 5060 Ti (2026-12-02), phases of `LEONIDA_EXP_NO_PIXELS` showed the
 //! picture as ever and the card as busy as without it, while `LEONIDA_EXP_MESH_ONE_PIXEL` took 5.5 ms off.
-//! The experiment counts on the first answer: this checks the driver, not the port.
+//! The experiment counts on the first answer; a test of it cannot fail on the port's side.
 //! No game files; an adapter that cannot be made is skipped.
 #![cfg(windows)]
 

@@ -5343,19 +5343,20 @@ impl State {
     }
 
     /// Timing experiment (`LEONIDA_AB=<s>,LEONIDA_EXP_NO_PIXELS`): while it is on, a graphics draw
-    /// runs with every scissor empty, so its vertex and mesh programs run and no pixel is shaded:
-    /// a phase's frame time against the next one's is what the pixels cost the card. For timing
-    /// only. Set right before the draw and taken back by [`Self::pixels_back`] right after it, so
-    /// no scissor the title sets in between (or a host list cut and replayed) keeps its pixels.
-    /// Whether the scissors were emptied.
+    /// of the title runs with every scissor empty, so its vertex and mesh programs run and no pixel
+    /// is shaded or written: a phase's card time against the next one's is what the pixels (and
+    /// their depth) cost the card. For timing only. Set right before the draw and taken back by
+    /// [`Self::pixels_back`] right after it, so no scissor the title sets in between (or a host list
+    /// cut and replayed) keeps its pixels. A draw before the title set any scissor in the list is
+    /// left alone: it has none to take back. Returns whether the scissors were emptied.
     fn no_pixels(&self, list: &HostList) -> bool {
         #[cfg(feature = "diagnostics")]
         {
             NO_PIXEL_TOTALS[0].fetch_add(1, Ordering::Relaxed);
-            if crate::ab::pick("LEONIDA_EXP_NO_PIXELS") == Some(true) {
+            if !self.scissors.is_empty() && crate::ab::pick("LEONIDA_EXP_NO_PIXELS") == Some(true) {
                 NO_PIXEL_TOTALS[1].fetch_add(1, Ordering::Relaxed);
                 const EMPTY: [RECT; 16] = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-                crate::draw::scissors(list, &EMPTY[..self.scissors.len().clamp(1, EMPTY.len())]);
+                crate::draw::scissors(list, &EMPTY[..self.scissors.len().min(EMPTY.len())]);
                 return true;
             }
         }
@@ -8125,9 +8126,9 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
 }
 
 /// Diagnostics: the title's graphics draws on the host since the start (direct, mesh and indirect
-/// ones that are not dispatches), and of them those `LEONIDA_EXP_NO_PIXELS` ran with empty scissors
-/// ([`State::no_pixels`]), for the A/B counters line (`crate::ab`): whether the experiment reaches
-/// every draw of its phases.
+/// ones that are not dispatches; not the port's own passes), and of them those
+/// `LEONIDA_EXP_NO_PIXELS` ran with empty scissors ([`State::no_pixels`]), for the A/B counters line
+/// (`crate::ab`): whether the experiment reaches every draw of the title in its phases.
 #[cfg(feature = "diagnostics")]
 pub(crate) static NO_PIXEL_TOTALS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
