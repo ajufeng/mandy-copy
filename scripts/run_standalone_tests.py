@@ -56,7 +56,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-j", "--jobs", type=positive_int, default=1, help="files at a time (default: 1)")
     args = parser.parse_args(argv)
-    return run_tests([path for path in sys.stdin.read().splitlines() if path], args.jobs)
+    # Unicode line separators can occur in filenames. Only stdin's newlines separate paths.
+    return run_tests([path for path in sys.stdin.read().split("\n") if path], args.jobs)
 
 
 if __name__ == "__main__":
@@ -66,5 +67,5 @@ if __name__ == "__main__":
         # GitHub Actions reads annotations as UTF-8, including on Windows.
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     # Git Bash writes its find/printf paths as UTF-8, even on Windows.
-    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdin.reconfigure(encoding="utf-8", newline=None)
     sys.exit(main())

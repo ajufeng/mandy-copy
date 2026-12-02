@@ -12,7 +12,7 @@ SELF=$ROOT/scripts/run_game_wine.sh
 
 usage() {
   cat <<'EOF'
-Usage: scripts/run_game_wine.sh --build DIR --exe FILE --game-dir DIR --out DIR [options] [-- gta6rt arguments]
+Usage: scripts/run_game_wine.sh --build DIR --exe FILE --game-dir DIR --shaders DIR --out DIR [options] [-- gta6rt arguments]
 
 Runs `gta6rt.exe --run <exe>` once under Wine, headless or on this display, with sound off, a pinned Vulkan device,
 a time limit and the startup and D3D12 traces on, then prints counts only. Every path comes from here or from the

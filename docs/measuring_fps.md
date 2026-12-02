@@ -67,6 +67,37 @@ A change of code, or a switch that cannot be turned in play, needs separate runs
   reads the runs in that order (logs, or the game gate's run folders with their `summary.json`): one value a run (its
   world median frame time), neighbouring pairs, the effect with its standard error and 95 % interval from at least
   4 balanced pairs, and "B faster" or "B slower" only when the interval leaves 0 out and all pairs but one agree.
+- `scripts/game-abba.ps1` does all of it in game: the gate runs in that order, for one exe with two settings
+  (`-Data`, `-MoreA`, `-MoreB`) or two builds (`-CheckoutA`, `-DataA`, `-CheckoutB`, `-DataB`: a data folder each, their
+  caches differ), then `abba` into `<Out>\comparison.txt`. In two-build mode each arm runs its own checkout's gate, so
+  each checkout needs `scripts\game-gate.ps1` (added on 2026-11-30): an older checkout is refused before any run. It
+  leaves out a measured run that `abba` would leave out (its gate failed, its `summary.json` cannot be read, it has no
+  frame rate), whose pipeline cache was not warm before the measured window, whose exe is not its arm's, or whose
+  `-MoreA`/`-MoreB` settings do not show in the runtime's settings line, and runs that slot again (`-Retry`, 1, 0 or
+  more). A slot left out on every try stays in its place, left out. A warm-up or discarded run whose gate fails stops
+  it at once, before the measured runs. `-DryRun` prints the plan and the gate commands; it checks no folder and
+  deletes nothing. Set both arms' switch explicitly (`LEONIDA_X=0` against `LEONIDA_X=1`): only what an arm sets is
+  checked. `-Pairs` is 4, and 3 at least: 2 pairs are 2 runs a side, which `abba` can never compare (it needs 3 runs a
+  side, or 4 pairs for a verdict from the pairs themselves), so they are refused before any run. At 4 pairs and 300 s
+  in the world it is 11 or 12 runs, about an hour.
+- Refused before any run, besides the above: an `-Out` inside a checkout or holding one, or the same folder as
+  `-Game`, `-DataTemplate` or a data folder, inside one or holding one; a `-MoreA`/`-MoreB` item the settings line
+  could never show, read the way the gate reads `-More` (split at `;`, name and value trimmed, a name's last value
+  kept): anything but `LEONIDA_NAME=value` with the name in capitals, digits and `_`, or a value the line shows as
+  it is (ASCII letters, digits and ` ._,:+=*-` only) with a space in it or longer than its 120 characters
+  (`d3d12_ab_compare.py settings --more=<text>` says which item, by its position). A value with any other character,
+  such as a folder (`LEONIDA_DLSS_DIR=C:\Program Files\NVIDIA`), shows as hidden, which counts as shown, so it can
+  be an arm. Also refused: a missing `-Game`, `-DataTemplate` or data folder.
+- `<Out>\abba.json` records the arms' inputs (`more`, `more_a`, `more_b`, `play_args`, `world_seconds`, `max_minutes`,
+  `retry`, `pairs`, and this machine's `game`, `data_template`, `checkout_a`, `checkout_b`, `data_a`, `data_b`) and each
+  run: its folder, exe, commit and why it was left out. It is written at the start and after each run, so a run that
+  stops on an error leaves it as far as it went. A run into an `-Out` whose `abba.json` this runner wrote first deletes
+  what the earlier one wrote there (`runs`, `abba.json`, `comparison.txt`, `comparison.json`), and nothing else; an
+  `-Out` holding any of those without a readable `abba.json` of the runner is refused. The files it writes are LF
+  text, each written beside itself and moved over it, so none is ever found cut short. Exit code 0 with
+  a comparison ("no clear difference" is one); 1 without one: too few runs left or unbalanced pairs (the comparison
+  files say why), or an error (a refusal, a failed warm-up, a gate that did not start, a comparator that failed),
+  which writes no comparison.
 
 ## 4. Which number means what
 

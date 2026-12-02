@@ -16,11 +16,14 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+
+from replace_retry import replace as replace_retry  # noqa: E402
 
 SENTINEL = 0xCAFE0000
 PAYLOAD_BASE = 0x1000
@@ -200,11 +203,29 @@ def write_json_report(path, data):
             os.makedirs(parent, exist_ok=True)
         except OSError as e:
             return f"cannot create directory for --json {path}: {e.strerror or e}"
+    tmp_path = None
     try:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="\n",
+            dir=parent or ".", prefix=".ds_permute_probe-", suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
             json.dump(data, f, indent=2)
+        # Windows refuses the rename while another program holds the report open without share-delete (a viewer,
+        # an editor, a virus scanner); replace_retry rides out a short hold, and a long one is reported as such.
+        replace_retry(tmp_path, path)
+        tmp_path = None
+    except PermissionError as e:
+        hint = " (is the report open in another program? close it and run again)" if getattr(e, "winerror", None) else ""
+        return f"cannot write --json {path}: {e.strerror or e}{hint}"
     except OSError as e:
         return f"cannot write --json {path}: {e.strerror or e}"
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return None
 
 

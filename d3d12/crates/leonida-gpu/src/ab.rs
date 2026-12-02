@@ -16,7 +16,7 @@ struct Asked {
 
 fn parse(text: &str) -> Option<Asked> {
     let mut parts = text.split(',').map(str::trim);
-    let seconds = parts.next()?.parse::<f64>().ok().filter(|s| *s > 1.0)?;
+    let seconds = parts.next()?.parse::<f64>().ok().filter(|s| s.is_finite() && *s > 1.0)?;
     let switches: Vec<String> = parts.filter(|s| !s.is_empty()).map(str::to_string).collect();
     (!switches.is_empty() && switches.len() <= 8).then_some(Asked { seconds, switches })
 }
@@ -250,6 +250,9 @@ mod tests {
         assert!(parse("10").is_none());
         assert!(parse("x,LEONIDA_A").is_none());
         assert!(parse("0,LEONIDA_A").is_none());
+        assert!(parse("inf,LEONIDA_A").is_none());
+        assert!(parse("-inf,LEONIDA_A").is_none());
+        assert!(parse("nan,LEONIDA_A").is_none());
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
