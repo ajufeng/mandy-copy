@@ -12,6 +12,7 @@
 //! update; the rest are given again now and then, since a ped or a vehicle made anew (after a death, a switch of
 //! character, another car) does not carry them. A toggle whose subject is missing (no vehicle) waits quietly.
 
+use super::joaat;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{Game, PLAYER_PED_ID, SET_ENTITY_INVINCIBLE, log};
@@ -51,6 +52,17 @@ const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
 
 /// The faster run's move rate, the vehicle's power with Speed boost, and the stamina given back.
 const FAST_RUN_RATE: f32 = 1.45;
+/// SET_VEHICLE_TYRES_CAN_BURST (Vehicle, BOOL).
+const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0xCAEF_901A_142F_5B16;
+/// SET_VEHICLE_TYRE_FIXED (Vehicle, int tyre).
+const SET_VEHICLE_TYRE_FIXED: u64 = 0xE96D_F8FD_94B9_3678;
+/// SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS (Vehicle, BOOL).
+const SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS: u64 = 0xFD75_FA0D_36FC_7AA1;
+/// WASH_DECALS_FROM_VEHICLE (Vehicle, float) and REMOVE_DECALS_FROM_VEHICLE (Vehicle): marks, blood, mud.
+const WASH_DECALS_FROM_VEHICLE: u64 = 0x4DBA_312A_4981_EA48;
+const REMOVE_DECALS_FROM_VEHICLE: u64 = 0x28D1_EA2E_EAD3_4512;
+/// The tyres a vehicle can have, as the studio's earlier games number them (0 to 5, then the trailers' 45 and 47).
+const TYRES: [u64; 8] = [0, 1, 2, 3, 4, 5, 45, 47];
 const BOOST_POWER: f32 = 1.8;
 const STAMINA: f32 = 100.0;
 
@@ -81,7 +93,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 11] = [
+static TOGGLES: [Toggle; 13] = [
     Toggle { id: "player.invisible", natives: &[PLAYER_PED_ID, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: invisible },
     Toggle { id: "player.no_ragdoll", natives: &[PLAYER_PED_ID, SET_PED_CAN_RAGDOLL], keep: Keep::Every(60), set: no_ragdoll },
     Toggle { id: "player.stamina", natives: &[PLAYER_PED_ID, RESTORE_PED_STAMINA], keep: Keep::Every(15), set: stamina },
@@ -98,10 +110,22 @@ static TOGGLES: [Toggle; 11] = [
         keep: Keep::EveryUpdate,
         set: boost,
     },
+    Toggle {
+        id: "vehicle.tyres",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRES_CAN_BURST],
+        keep: Keep::Every(60),
+        set: tyres,
+    },
+    Toggle {
+        id: "vehicle.lights",
+        natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS],
+        keep: Keep::Every(60),
+        set: lights,
+    },
     Toggle { id: "weapons.no_reload", natives: &[PLAYER_PED_ID, SET_PED_INFINITE_AMMO_CLIP], keep: Keep::Every(60), set: no_reload },
     Toggle {
         id: "weapons.infinite_ammo",
-        natives: &[PLAYER_PED_ID, REFILL_AMMO_IN_CURRENT_PED_WEAPON],
+        natives: &[PLAYER_PED_ID, SET_PED_INFINITE_AMMO_CLIP],
         keep: Keep::Every(15),
         set: infinite_ammo,
     },
@@ -110,8 +134,11 @@ static TOGGLES: [Toggle; 11] = [
     Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
 ];
 
-static ACTIONS: [Action; 3] = [
+static ACTIONS: [Action; 6] = [
     Action { id: "vehicle.repair", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FIXED], run: repair },
+    Action { id: "vehicle.fix_tyres", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_TYRE_FIXED], run: fix_tyres },
+    Action { id: "player.cash", natives: &[], run: cash },
+    Action { id: "vehicle.parts", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING], run: parts },
     Action { id: "vehicle.clean", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_DIRT_LEVEL], run: clean },
     Action {
         id: "vehicle.flip",
@@ -125,7 +152,7 @@ static ACTIONS: [Action; 3] = [
 static GRAVITY: Toggle =
     Toggle { id: "world.moon_gravity", natives: &[SET_GRAVITY_LEVEL], keep: Keep::OnChange, set: moon_gravity };
 
-const COUNT: usize = 12;
+const COUNT: usize = TOGGLES.len() + 1;
 
 /// Per toggle (the table's order, then [`GRAVITY`]): on, changed since given, the update it was last given at,
 /// and whether keeping it up failed (logged once until it works again).
@@ -324,11 +351,15 @@ unsafe fn no_reload(game: &Game, on: bool) -> Result<(), String> {
 }
 
 unsafe fn infinite_ammo(game: &Game, on: bool) -> Result<(), String> {
-    if !on {
-        return Ok(());
+    // The refill alone did nothing in the title (2026-12-02): its ammunition is kept elsewhere. A clip that never
+    // empties never draws on the reserve, so the ammunition does not go down; the refill is still asked, when there.
+    // SAFETY: SET_PED_INFINITE_AMMO_CLIP takes the ped and a BOOL.
+    unsafe { game.on_player(SET_PED_INFINITE_AMMO_CLIP, &[u64::from(on)]) }?;
+    if on && game.natives.find(REFILL_AMMO_IN_CURRENT_PED_WEAPON).is_some() {
+        // SAFETY: _REFILL_AMMO_IN_CURRENT_PED_WEAPON takes the ped.
+        let _ = unsafe { game.on_player(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]) };
     }
-    // SAFETY: _REFILL_AMMO_IN_CURRENT_PED_WEAPON takes the ped.
-    unsafe { game.on_player(REFILL_AMMO_IN_CURRENT_PED_WEAPON, &[]) }
+    Ok(())
 }
 
 unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
@@ -363,6 +394,7 @@ unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
     unsafe { game.native(SET_GRAVITY_LEVEL, &[u64::from(on)]) }.map(|_| ())
 }
 
+
 unsafe fn repair(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_FIXED takes the vehicle.
     unsafe { game.on_vehicle(SET_VEHICLE_FIXED, &[]) }.map(|()| "the vehicle repaired".into())
@@ -370,7 +402,186 @@ unsafe fn repair(game: &Game) -> Result<String, String> {
 
 unsafe fn clean(game: &Game) -> Result<String, String> {
     // SAFETY: SET_VEHICLE_DIRT_LEVEL takes the vehicle and a float.
-    unsafe { game.on_vehicle(SET_VEHICLE_DIRT_LEVEL, &[float(0.0)]) }.map(|()| "the vehicle washed".into())
+    unsafe { game.on_vehicle(SET_VEHICLE_DIRT_LEVEL, &[float(0.0)]) }?;
+    // The marks too, where this executable has the natives for them (not its paint's wear: no native for that).
+    let mut marks = 0;
+    if game.natives.find(WASH_DECALS_FROM_VEHICLE).is_some() {
+        // SAFETY: WASH_DECALS_FROM_VEHICLE takes the vehicle and a float (1: all).
+        marks += usize::from(unsafe { game.on_vehicle(WASH_DECALS_FROM_VEHICLE, &[float(1.0)]) }.is_ok());
+    }
+    if game.natives.find(REMOVE_DECALS_FROM_VEHICLE).is_some() {
+        // SAFETY: REMOVE_DECALS_FROM_VEHICLE takes the vehicle.
+        marks += usize::from(unsafe { game.on_vehicle(REMOVE_DECALS_FROM_VEHICLE, &[]) }.is_ok());
+    }
+    Ok(format!("the vehicle washed ({marks} of 2 mark removals given)"))
+}
+
+/// 1.0.2.1: the title's script reference (two slots) to entity resolver its vehicle commands call first.
+const FN_ENTITY_FROM_REF: usize = 0x00D3_5050;
+/// 1.0.2.1: where the title keeps its inventory manager (a pointer), which maps inventory ids to inventories.
+/// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
+/// MIT licence), found from the title's balance native; rewritten here, not copied.
+const CASH_MANAGER: usize = 0x0A92_2BD8;
+/// The player's inventory (Jason), and the title's cap on cash carried.
+const CASH_INVENTORY: u32 = 0xC000_0003;
+const CASH_CAP: u32 = 20_000;
+
+
+/// In a map of `count` groups of 16 control bytes then 16 slots of `slot` bytes (a control byte with its top bit
+/// set is an empty slot), each slot's 64-bit value at `value_at`, with its first 32-bit word.
+fn map_slots(groups: usize, count: u32, slot: usize, value_at: usize) -> Vec<(u32, usize)> {
+    use crate::player::mem;
+    let mut out = Vec::new();
+    if groups < 0x1_0000 || count == 0 || count > 4096 {
+        return out;
+    }
+    let size = 16 + 16 * slot;
+    for i in 0..count as usize {
+        let Some(g) = mem::read_vec(groups + i * size, size) else { break };
+        for s in (0..16).filter(|&s| g[s] & 0x80 == 0) {
+            let at = 16 + s * slot;
+            let key = u32::from_le_bytes([g[at], g[at + 1], g[at + 2], g[at + 3]]);
+            let value = u64::from_le_bytes(g[at + value_at..at + value_at + 8].try_into().unwrap_or_default());
+            out.push((key, value as usize));
+        }
+    }
+    out
+}
+
+/// Where the cash the player carries is counted (a u32), found the way the title's balance native finds it: the
+/// inventory manager's map (count +0x77C8, groups +0x77D0, slots of {u32 id, u64 inventory}) gives the player's
+/// inventory; its tag at +0x0C and its item map at +0x10 (count +0x60, groups +0x68, slots of {16-byte id, u64
+/// item}); an item's amount at +0x18, its parent at +0x30, its definition at +0x38 (name +0x08, category +0x10),
+/// its place in its parent at +0x40. The item map is shared with another inventory that has cash of its own: the
+/// player's is the "currency_cash" item filed, up its parents, under the one whose place is the player's tag.
+fn cash_amount_at(base: usize) -> Option<usize> {
+    use crate::player::mem;
+    let word = |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let ptr = |at: usize| mem::read_u64(at).map(|v| v as usize).filter(|&v| v >= 0x1_0000);
+    let manager = ptr(base + CASH_MANAGER)?;
+    let inventories = map_slots(ptr(manager + 0x77D0)?, word(manager + 0x77C8)?, 16, 8);
+    let inventory = inventories.iter().find(|&&(id, _)| id == CASH_INVENTORY).map(|&(_, at)| at)?;
+    let tag = word(inventory + 0x0C)?;
+    let items = ptr(inventory + 0x10)?;
+    let (name, category) = (joaat("currency_cash"), joaat("currency"));
+    map_slots(ptr(items + 0x68)?, word(items + 0x60)?, 24, 16).into_iter().find_map(|(_, item)| {
+        let def = ptr(item + 0x38)?;
+        if word(def + 0x08)? != name || word(def + 0x10)? != category {
+            return None;
+        }
+        let mut at = item;
+        for _ in 0..8 {
+            let parent = ptr(at + 0x30)?;
+            if word(parent + 0x40) == Some(tag) {
+                return Some(item + 0x18);
+            }
+            at = parent;
+        }
+        None
+    })
+}
+
+/// Fills the cash the player carries up to the title's cap (20 000 $). Only that amount is written: writing
+/// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working.
+unsafe fn cash(game: &Game) -> Result<String, String> {
+    use crate::player::mem;
+    if !known_build(game) {
+        return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
+    }
+    let at = cash_amount_at(game.base).ok_or("the player's cash was not found in the inventory")?;
+    let before = mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("unreadable")?;
+    if before >= CASH_CAP {
+        return Ok(format!("cash already {before} $ (the game's cap is {CASH_CAP})"));
+    }
+    if !mem::write(at, &CASH_CAP.to_le_bytes()) {
+        return Err("the cash could not be written".into());
+    }
+    Ok(format!("cash {before} -> {CASH_CAP} $"))
+}
+
+/// 1.0.2.1: where the title keeps its local player's ped; the places below are this build's only, so a build whose
+/// player place is elsewhere (or an image too small to hold it) is not this one.
+const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
+
+fn known_build(game: &Game) -> bool {
+    game.sites.get(crate::game_actions::Site::PlayerPed) == Some(BUILD_PLAYER_PED) && game.size >= BUILD_PLAYER_PED + 8
+}
+
+/// The current vehicle's table entry, through the title's resolver (1.0.2.1 only: the caller checks the build).
+unsafe fn vehicle_entry(game: &Game) -> Result<usize, String> {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }?;
+    // SAFETY: the title's own resolver, called as its vehicle commands call it: a pointer to the two slots.
+    let resolve: unsafe extern "win64" fn(*const [u64; 2]) -> usize =
+        unsafe { std::mem::transmute(game.base + FN_ENTITY_FROM_REF) };
+    let vehicle = unsafe { resolve(&car) };
+    if vehicle < 0x1_0000 {
+        return Err("the vehicle's entity was not found".into());
+    }
+    Ok(vehicle)
+}
+
+/// Where the entry points at the block holding the vehicle's item list (seen at the garage on 1.0.2.1).
+const PARTS_BLOCK_AT: usize = 0x38;
+/// How much of that block is searched for the list (it sat at +0x3D0 on a Ganado).
+const PARTS_BLOCK_LEN: usize = 0x800;
+
+/// The vehicle's item list in its block: a head (capacity, count, first item's id, 0), then `count` items of
+/// (hash, quantity, id). The garage added two items to it (hood, spoiler) and took them off when undone.
+fn find_parts(block: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
+    let word = |o: usize| block.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    (0..block.len().saturating_sub(0x1C)).step_by(4).find_map(|o| {
+        let (cap, count, first, zero) = (word(o)?, word(o + 4)?, word(o + 8)?, word(o + 12)?);
+        let fits = (1..=0x100).contains(&cap) && (1..=cap).contains(&count) && zero == 0 && first != 0;
+        if !fits || word(o + 0x18)? != first || o + 0x10 + count as usize * 12 > block.len() {
+            return None;
+        }
+        Some(
+            (0..count as usize)
+                .map(|i| {
+                    let at = o + 0x10 + i * 12;
+                    (word(at).unwrap_or(0), word(at + 4).unwrap_or(0), word(at + 8).unwrap_or(0))
+                })
+                .collect(),
+        )
+    })
+}
+
+/// The current vehicle's item list (only read): one entry per item, hash and quantity, also in the log.
+unsafe fn parts(game: &Game) -> Result<String, String> {
+    use crate::player::mem;
+    if !known_build(game) {
+        return Err("Not this build: the vehicle's memory places are known on 1.0.2.1 only.".into());
+    }
+    // SAFETY: forwarded from this function's contract.
+    let vehicle = unsafe { vehicle_entry(game) }?;
+    let block = mem::read_vec(vehicle + PARTS_BLOCK_AT, 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
+        .filter(|&at| at >= 0x1_0000 && at % 8 == 0)
+        .and_then(|at| mem::read_vec(at, PARTS_BLOCK_LEN))
+        .ok_or("the vehicle's item block could not be read")?;
+    let items = find_parts(&block).ok_or("no item list found in the vehicle's block")?;
+    let list: Vec<String> = items.iter().map(|&(hash, qty, _)| format!("{hash:08x} x{qty}")).collect();
+    Ok(format!("vehicle parts ({}): {}", items.len(), list.join(", ")))
+}
+
+
+unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
+    for tyre in TYRES {
+        // SAFETY: SET_VEHICLE_TYRE_FIXED takes the vehicle and a tyre's number.
+        unsafe { game.on_vehicle(SET_VEHICLE_TYRE_FIXED, &[tyre]) }?;
+    }
+    Ok("the vehicle's tyres fixed".into())
+}
+
+unsafe fn tyres(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: SET_VEHICLE_TYRES_CAN_BURST takes the vehicle and a BOOL: they cannot burst while this is on.
+    unsafe { game.on_vehicle(SET_VEHICLE_TYRES_CAN_BURST, &[u64::from(!on)]) }
+}
+
+unsafe fn lights(game: &Game, on: bool) -> Result<(), String> {
+    // SAFETY: SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS takes the vehicle and a BOOL.
+    unsafe { game.on_vehicle(SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS, &[u64::from(on)]) }
 }
 
 unsafe fn flip(game: &Game) -> Result<String, String> {
@@ -419,5 +630,29 @@ mod tests {
         set("world.moon_gravity", true);
         assert!(!due(g, gt, 1000), "given on change only");
         assert!(set("player.god", true).is_none(), "god mode is the parent module's");
+    }
+
+    #[test]
+    fn parts_list_found_as_seen_on_a_ganado() {
+        // The block's words from +0x3C0 after the garage put a hood and a spoiler on (1.0.2.1).
+        let words: [u32; 30] = [
+            0x64, 0x52, 0xf60e_2820, 0xd, 0x30, 7, 0x13a, 0, 0x803a_b1b9, 2, 0x13a, 0x8d69_87ae, 1, 0x13c,
+            0x2a43_7c81, 1, 0x13d, 0x2600_e347, 1, 0x13e, 0xee00_b52c, 1, 0x13f, 0x3cf7_b609, 1, 0x140,
+            0xc656_0bef, 0, 0, 0,
+        ];
+        let block: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let items = find_parts(&block).expect("the list");
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[0], (0x803a_b1b9, 2, 0x13a));
+        assert_eq!(items[4], (0xee00_b52c, 1, 0x13f));
+        assert_eq!(items[6], (0xc656_0bef, 0, 0));
+        assert!(find_parts(&[0u8; 64]).is_none());
+    }
+
+    #[test]
+    fn item_names_hash_as_the_title_does() {
+        assert_eq!(joaat("currency_cash"), 0x7C40_7083);
+        assert_eq!(joaat("CURRENCY_CASH"), joaat("currency_cash"));
+        assert_eq!(joaat("ganado"), 0xCB84_DF29, "the vehicle's name hash seen next to its item list");
     }
 }
