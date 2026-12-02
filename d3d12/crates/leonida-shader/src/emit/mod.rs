@@ -827,7 +827,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     if wide_shadow_tiles_enabled() {
-        wide_shadow_tiles::rewrite(c.digest, &mut native);
+        wide_shadow_tiles::rewrite(c.digest, &mut native)?;
     }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its

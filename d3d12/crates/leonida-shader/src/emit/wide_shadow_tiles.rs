@@ -1,5 +1,6 @@
 //! Widens the screen-space shadow tile lists of Series X retail 1.0.2.1.
 
+use crate::ShaderError;
 use crate::native::{HwStage, NativeProgram};
 
 #[derive(Clone, Copy)]
@@ -60,13 +61,10 @@ pub(super) fn on() -> bool {
     ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(super) fn rewrite(digest: [u8; 16], native: &mut NativeProgram) -> bool {
-    if native.stage != HwStage::Cs {
-        return false;
-    }
+pub(super) fn rewrite(digest: [u8; 16], native: &mut NativeProgram) -> Result<(), ShaderError> {
     let digest = u128::from_be_bytes(digest);
     let Some(&(_, edit, offset)) = SHADERS.iter().find(|&&(known, _, _)| known == digest) else {
-        return false;
+        return Ok(());
     };
     let words: &[(usize, u32, u32)] = match edit {
         // Shift Y by nine when writing the tile list.
@@ -82,15 +80,19 @@ pub(super) fn rewrite(digest: [u8; 16], native: &mut NativeProgram) -> bool {
             (12, 0x0221_1100, 0x021d_1300),
         ],
     };
-    if !words.iter().all(|&(at, before, _)| {
-        native.code.get(offset + at..offset + at + 4) == Some(&before.to_le_bytes())
-    }) {
-        return false;
+    if native.stage != HwStage::Cs
+        || !words.iter().all(|&(at, before, _)| {
+            native.code.get(offset + at..offset + at + 4) == Some(&before.to_le_bytes())
+        })
+    {
+        return Err(ShaderError::Malformed(
+            "wide shadow tile patch did not match the compute program",
+        ));
     }
     for &(at, _, after) in words {
         native.code[offset + at..offset + at + 4].copy_from_slice(&after.to_le_bytes());
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
@@ -142,8 +144,8 @@ mod tests {
             vector,
             &[0xd548_0003, 0x0221_0100, 0xd548_0007, 0x0221_1100],
         );
-        assert!(rewrite(scalar.to_be_bytes(), &mut raster));
-        assert!(rewrite(vector.to_be_bytes(), &mut rt));
+        rewrite(scalar.to_be_bytes(), &mut raster).unwrap();
+        rewrite(vector.to_be_bytes(), &mut rt).unwrap();
         let scalar_field = |at| {
             let literal = word(&raster, r + at);
             (literal & 31, literal >> 16 & 0x7f)
@@ -158,7 +160,7 @@ mod tests {
         let extract = |packed, (start, width)| (packed >> start) & ((1_u32 << width) - 1);
         for &writer in writers {
             let (mut native, w) = program(writer, &[0x3404_0488, 0x3406_0690]);
-            assert!(rewrite(writer.to_be_bytes(), &mut native));
+            rewrite(writer.to_be_bytes(), &mut native).unwrap();
             let shift = inline_constant(word(&native, w));
             let flag_shift = inline_constant(word(&native, w + 4));
             for (x, y) in [(0, 0), (255, 89), (256, 89), (319, 89), (511, 127)] {
@@ -184,14 +186,29 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_reader_cannot_be_partly_rewritten() {
+    fn a_changed_reader_is_refused_without_a_partial_rewrite() {
         let digest = 0xc143868fdbb12d366ee2e01f76e4593d_u128;
         let (mut native, r) = program(
             digest,
             &[0x9388_ff07, 0x0008_0000, 0x938a_ff07, 0x0008_0009],
         );
-        assert!(!rewrite(digest.to_be_bytes(), &mut native));
+        assert!(rewrite(digest.to_be_bytes(), &mut native).is_err());
         assert_eq!(word(&native, r + 4), 0x0008_0000);
         assert_eq!(word(&native, r + 12), 0x0008_0009);
+    }
+
+    #[test]
+    fn only_a_listed_shader_requires_the_expected_compute_stage() {
+        let digest = 0xc143868fdbb12d366ee2e01f76e4593d_u128;
+        let (mut native, _) = program(
+            digest,
+            &[0x9388_ff07, 0x0008_0000, 0x938a_ff07, 0x0008_0008],
+        );
+        native.stage = HwStage::Vs;
+        let stock = native.code.clone();
+        rewrite([0; 16], &mut native).unwrap();
+        assert_eq!(native.code, stock);
+        assert!(rewrite(digest.to_be_bytes(), &mut native).is_err());
+        assert_eq!(native.code, stock);
     }
 }
