@@ -871,6 +871,8 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("LEONIDA_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
+    // A full offline warm also writes slow timings for never-drawn keys.
+    // They order eligible work; they must not opt more PSOs into StorePipeline.
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
@@ -900,6 +902,16 @@ mod tests {
         );
         assert!(created.get());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_slow_offline_timing_is_not_evidence_of_a_draw() {
+        let key = "synthetic-offline-slow-only";
+        note_time(key, SLOW_MS);
+        assert!(slow(key));
+        assert!(!wanted_early(key));
+        note_used(key);
+        assert!(wanted_early(key));
     }
 
     #[test]

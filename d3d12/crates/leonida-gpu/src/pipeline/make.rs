@@ -23,6 +23,10 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
+mod completion;
+#[cfg(test)]
+mod completion_tests;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -39,6 +43,7 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: completion::Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -185,6 +190,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: completion::Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waits: Mutex::new(Waited::new()),
@@ -217,7 +223,9 @@ impl Pending {
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         static CATCH: OnceLock<bool> = OnceLock::new();
         let catch = *CATCH.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_PANIC_CATCH").is_none_or(|v| v != "0"));
+        let mut published = false;
         self.made.get_or_init(|| {
+            published = true;
             if !catch {
                 return build();
             }
@@ -229,9 +237,9 @@ impl Pending {
                 }
             }
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        if published {
+            self.completion.notify();
+        }
     }
 }
 
@@ -287,9 +295,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
 }
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -421,7 +426,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
-    p.make();
+    if p.made.get().is_none() {
+        p.completion.request();
+        p.make();
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -826,16 +834,7 @@ fn until_made(p: &Pending, left: Duration, queue: &Mutex<Queue>) -> Duration {
     if await_first() {
         promote_in(queue, p);
     }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    p.completion.wait(started, left, || p.made.get().is_some());
     started.elapsed()
 }
 
@@ -876,14 +875,18 @@ const MAKING: u8 = 4;
 /// through the whole of the title's loading, 97 pipelines made in 20 s, and
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
+/// With just one general worker, reserve no early slot; it drains the slow
+/// queue only after the ordinary early jobs. Requests go first in either case.
 /// `LEONIDA_PIPELINE_SLOW=0`: in the order the title creates them, as before.
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         if std::env::var_os("LEONIDA_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
+        } else if configured_workers() == 1 {
+            0
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (configured_workers() / 4).max(1)
         }
     })
 }
@@ -972,13 +975,21 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
+            p = self.requested.pop_front();
+            if p.is_none() && slow_limit == 0 {
+                p = unclaimed(&mut self.early);
+            }
+            // Give previously requested slow builds a head start alongside
+            // ordinary early work, not behind the entire loading backlog.
+            if p.is_none() && self.slow_now < slow_limit.max(1) {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
                 }
+            }
+            if p.is_none() && slow_limit != 0 {
+                p = unclaimed(&mut self.early);
             }
         }
         let p = p?;
@@ -993,6 +1004,10 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED {
+        // Also covers an EARLY worker already inside the driver's build.
+        p.completion.request();
+    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -1029,8 +1044,15 @@ fn next(screens_only: bool) -> Arc<Pending> {
 /// How many workers make pipelines: `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
+fn configured_workers() -> usize {
+    static COUNT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        worker_count_for(
+            std::env::var("LEONIDA_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            crate::residency::limited_host_ram(),
+        )
+    });
+    *COUNT
 }
 
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
@@ -1041,18 +1063,12 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`configured_workers`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("LEONIDA_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
+        let workers = configured_workers();
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -1060,19 +1076,15 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("leonida-pipelines-{i}"))
                 .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`LEONIDA_PIPELINE_LOWEST=0`: level with it, as before).
+                    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
+                    // Requested builds run at normal priority; background builds use lowest
+                    // (`LEONIDA_PIPELINE_LOWEST=0`: below normal instead).
                     let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    let base = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                    completion::set_current(base);
                     loop {
                         let p = next(screens_only);
-                        p.make();
+                        p.completion.build(base, || p.make());
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -1699,11 +1711,11 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count_for(None, 1, false), 2);
+        assert_eq!(worker_count_for(None, 24, false), 16);
+        assert_eq!(worker_count_for(None, 64, false), 16);
+        assert_eq!(worker_count_for(Some(0), 24, false), 1);
+        assert_eq!(worker_count_for(Some(20), 24, false), 20);
         assert_eq!(worker_count_for(None, 8, true), 6);
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
@@ -1788,6 +1800,38 @@ mod tests {
     }
 
     #[test]
+    fn slow_slots_follow_the_configured_general_pool() {
+        const CHILD: &str = "TEST_EXPECTED_SLOW_SLOTS";
+        if let Ok(slots) = std::env::var(CHILD) {
+            assert_eq!(slow_limit(), slots.parse::<usize>().unwrap());
+            return;
+        }
+        // These settings are read once per process. Exercise small overrides
+        // on any test host, without changing the environment of sibling tests.
+        for (workers, expected) in [("1", "0"), ("2", "1"), ("8", "2")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pipeline::make::tests::slow_slots_follow_the_configured_general_pool"])
+                .env("LEONIDA_PIPELINE_WORKERS", workers)
+                .env_remove("LEONIDA_PIPELINE_SLOW")
+                .env(CHILD, expected)
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{workers} workers: {stdout}");
+        }
+    }
+
+    #[test]
+    fn a_lone_worker_drains_slow_early_jobs_after_ordinary_early_work() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (quick, slow) = (new(), new());
+        let mut queue = Queue::new();
+        queue.push_as(&slow, EARLY, true).unwrap();
+        queue.push_as(&quick, EARLY, false).unwrap();
+        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &slow));
+    }
+
+    #[test]
     fn pipelines_known_to_take_long_leave_workers_for_the_others() {
         let new = || Arc::new(Pending::new(Vec::new(), None));
         let (long, longer, asked, quick) = (new(), new(), new(), new());
@@ -1796,10 +1840,10 @@ mod tests {
             assert_eq!(queue.push_as(p, EARLY, true), Some(true));
         }
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
-        // The quick one first, then one long one at a time; one a draw asks
-        // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
+        // Start one long job during loading, and leave the other worker
+        // available for the quick one. A request bypasses that cap.
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
         assert!(queue.pop(false, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
