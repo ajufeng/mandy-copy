@@ -137,6 +137,23 @@ Check(ScanCounts.IsFullScan(Index(string.Format(System.Globalization.CultureInfo
 Check(!ScanCounts.IsFullScan(null), "no cached index");
 Console.WriteLine("Cached index tests passed.");
 
+// Util.Safe sanitizes illegal filename chars cross-platform, avoids trailing dots/spaces after truncation,
+// and escapes Windows reserved DOS device names.
+Check(Util.Safe("a<b>c:d\"e/f\\g|h?i*j\x01k\tl") == "a_b_c_d_e_f_g_h_i_j_k_l", "cross-platform illegal and control chars");
+Check(Util.Safe("") == "x" && Util.Safe("...") == "x" && Util.Safe(" . ") == "x", "empty or dots/spaces only");
+Check(Util.Safe(new string('a', 119) + ".foo") == new string('a', 119), "trailing dot after 120-char truncation");
+Check(Util.Safe(new string('a', 119) + " bar") == new string('a', 119), "trailing space after 120-char truncation");
+Check(Util.Safe("a" + new string('.', 130) + "b") == "a", "truncation inside run of dots");
+Check(Util.Safe(new string('.', 120) + "a") == "a", "leading dots trimmed before cap");
+foreach (string reserved in new[] { "CON", "con", "PRN.mesh", "Aux", "NUL.dds", "com1", "COM9.bin", "LPT1", "lpt9.x", "CON .txt" })
+    Check(Util.Safe(reserved) == "_" + reserved, "reserved device name: " + reserved);
+foreach (string normal in new[] { "console", "COM0", "COM10", "LPT0", "LPT10", "_CON" })
+    Check(Util.Safe(normal) == normal, "non-reserved name: " + normal);
+string longReserved = Util.Safe("CON." + new string('a', 120));
+Check(longReserved.StartsWith("_CON.", StringComparison.Ordinal) && longReserved.Length <= 120 && !longReserved.EndsWith('.'),
+    "long reserved device name stays bounded and escaped");
+Console.WriteLine("Util.Safe filename tests passed.");
+
 static void Check(bool ok, string what)
 {
     if (!ok) throw new Exception($"Failed: {what}");

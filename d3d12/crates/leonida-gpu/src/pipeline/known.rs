@@ -243,7 +243,9 @@ pub fn save_library() {
 /// right after a precompile (run d287, 2026-12-01). The library is ours: what is stored stays.
 pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -265,8 +267,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
                     file.read_exact(&mut bytes).ok()?;
                     Some(bytes)
                 };
-                loop {
-                    let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let Some(entry) = entries.get(&n) else { continue };
                     tell(n, None);
                     let began = std::time::Instant::now();

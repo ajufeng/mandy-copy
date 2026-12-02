@@ -91,3 +91,70 @@ fn every_test_module_is_built_for_tests_only() {
     }
     assert!(seen >= 13, "found only {seen} test modules");
 }
+
+#[test]
+fn build_script_uses_runtime_manifest_dir_and_rejects_missing_src() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build_rs = manifest_dir.join("build.rs");
+    let source = std::fs::read_to_string(&build_rs).unwrap();
+    assert!(
+        !source.contains("env!(\"CARGO_MANIFEST_DIR\")"),
+        "build.rs must read CARGO_MANIFEST_DIR at runtime, not bake it at compile time"
+    );
+
+    let unique = format!(
+        "leonida_shader_build_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    let exe = root.join(if cfg!(windows) { "build_probe.exe" } else { "build_probe" });
+    let dir_a = root.join("checkout_a");
+    let dir_b = root.join("checkout_b");
+    let dir_missing = root.join("missing_checkout");
+    std::fs::create_dir_all(dir_a.join("src")).unwrap();
+    std::fs::create_dir_all(dir_b.join("src")).unwrap();
+    std::fs::write(dir_a.join("src/a.rs"), "const A: &str = \"LEONIDA_SWITCH_A\";\n").unwrap();
+    std::fs::write(dir_b.join("src/a.rs"), "const B: &str = \"LEONIDA_SWITCH_B\";\n").unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = std::process::Command::new(rustc)
+        .arg("--edition")
+        .arg("2024")
+        .arg(&build_rs)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run_with = |dir: &Path| {
+        std::process::Command::new(&exe)
+            .env("CARGO_MANIFEST_DIR", dir)
+            .output()
+            .unwrap()
+    };
+    let out_a = run_with(&dir_a);
+    let out_b = run_with(&dir_b);
+    let out_missing = run_with(&dir_missing);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(out_a.status.success(), "checkout_a failed: {}", String::from_utf8_lossy(&out_a.stderr));
+    assert!(out_b.status.success(), "checkout_b failed: {}", String::from_utf8_lossy(&out_b.stderr));
+    let stdout_a = String::from_utf8_lossy(&out_a.stdout);
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(stdout_a.contains("LEONIDA_SHADER_SWITCHES=LEONIDA_SWITCH_A"), "{stdout_a}");
+    assert!(stdout_b.contains("LEONIDA_SHADER_SWITCHES=LEONIDA_SWITCH_B"), "{stdout_b}");
+    assert_ne!(stdout_a, stdout_b);
+    assert!(
+        !out_missing.status.success(),
+        "missing CARGO_MANIFEST_DIR must fail instead of emitting an empty hash: {stdout_a}"
+    );
+}

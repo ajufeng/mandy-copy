@@ -118,7 +118,7 @@ pub fn counters(memory: &impl Memory, slot: Slot) -> Option<Counters> {
 
 /// Whether a find's counters hold what the code puts there: whole numbers from 0, below a billion.
 pub fn plausible(memory: &impl Memory, slot: Slot) -> bool {
-    let whole = |v: f64| v.is_finite() && v >= 0.0 && v < 1e9 && v.fract() == 0.0;
+    let whole = |v: f64| (0.0..1e9).contains(&v) && v.fract() == 0.0;
     counters(memory, slot).is_some_and(|c| whole(c.made) && whole(c.shown))
 }
 
@@ -725,6 +725,31 @@ mod tests {
         let kb = slot_bits(Family::KeyboardMouse);
         assert_eq!(seen, vec![ps, ps, ps, kb, kb, kb, ps, ps, ps]);
         assert_eq!(heap.writes.get(), 2, "one write a change");
+    }
+
+    #[test]
+    fn plausible_checks_nonnegative_whole_counters_below_one_billion() {
+        let heap = Fake::new(BASE, 1 << 14);
+        heap.slots(BASE + 0x200, 24, slot_bits(Family::Xbox));
+        let slot = scan(&heap, 4096).slots[0];
+        let set = |made: f64, shown: f64| {
+            heap.put(BASE + 0x200 + 72, made.to_bits());
+            heap.put(BASE + 0x200 + 96, shown.to_bits());
+        };
+
+        for &(made, shown, want) in &[
+            (0.0, 0.0, true),
+            (-0.0, 999_999_999.0, true),
+            (1e9, 0.0, false),
+            (-1.0, 0.0, false),
+            (0.5, 0.0, false),
+            (f64::NAN, 0.0, false),
+            (f64::INFINITY, 0.0, false),
+            (f64::NEG_INFINITY, 0.0, false),
+        ] {
+            set(made, shown);
+            assert_eq!(plausible(&heap, slot), want, "made={made:?} shown={shown:?}");
+        }
     }
 
     /// `follow` with the first look due at once.

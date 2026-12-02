@@ -913,7 +913,11 @@ impl HostPipeline {
                 &state,
             );
             let pso = match mesh_pipeline(
-                &host.device, &root, None, code(0), code(1), g, depth_bounds,
+                &host.device,
+                &root,
+                MeshStages { amplify: None, ms: code(0), ps: code(1) },
+                g,
+                depth_bounds,
                 library.name(&name).as_deref(),
             ) {
                 Ok(pso) => pso,
@@ -935,7 +939,14 @@ impl HostPipeline {
                     &[&code_bytes(&stage), &code_bytes(&code(0)), &code_bytes(&code(1))],
                     &state,
                 );
-                match mesh_pipeline(&host.device, &root, Some(stage), code(0), code(1), g, depth_bounds, library.name(&name).as_deref()) {
+                match mesh_pipeline(
+                    &host.device,
+                    &root,
+                    MeshStages { amplify: Some(stage), ms: code(0), ps: code(1) },
+                    g,
+                    depth_bounds,
+                    library.name(&name).as_deref(),
+                ) {
                     Ok(amplified) => {
                         crate::host::name(&amplified, || format!("{shaders:?} amplified"));
                         Some((amplified, at))
@@ -1211,16 +1222,21 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
-fn mesh_pipeline(
-    device: &ID3D12Device,
-    root: &ID3D12RootSignature,
+struct MeshStages {
     amplify: Option<D3D12_SHADER_BYTECODE>,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
+}
+
+fn mesh_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    stages: MeshStages,
     g: &GraphicsState,
     depth_bounds: bool,
     name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let MeshStages { amplify, ms, ps } = stages;
     use windows::core::Interface;
     /// `A`: the amplification stage's subobject, or nothing (`()`, no bytes in the stream).
     #[repr(C)]
@@ -1533,9 +1549,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made");
+        mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, None, code(&ms), code(&ps), &g, false, Some(&name)).expect("made again");
+        mesh_pipeline(&host.device, &root, MeshStages { amplify: None, ms: code(&ms), ps: code(&ps) }, &g, false, Some(&name)).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

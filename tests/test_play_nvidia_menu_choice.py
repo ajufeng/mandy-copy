@@ -184,6 +184,42 @@ class MenuChoiceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
 class MenuRestartArgsTests(unittest.TestCase):
+    def test_series_s_saved_dlss_replaces_the_upscaler_implied_by_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / SCRIPT.name
+            script.write_bytes(SCRIPT.read_bytes())
+            exe = root / "placeholder.exe"
+            exe.touch()
+            (root / "nvngx_dlss.dll").touch()
+            menu = root / "leonida-settings.txt"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_")}
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), TEST_DLSS_DIR=str(root))
+            command = [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+            ]
+            launch = "& $env:TEST_SCRIPT -Exe $env:TEST_EXE -DlssDir $env:TEST_DLSS_DIR -NoFrameGen -DryRun"
+            cases = (
+                ("dlss", "-Resolution 720", "0.6667", None, "1"),
+                ("dlss", "-Resolution 720 -MenuRestart", None, "dlss", None),
+                ("dlss", "-Resolution 540 -MenuRestart", "0.5", "dlss", "1"),
+                ("dlss\nLEONIDA_OWN_UPSCALER=1", "-Resolution 720 -MenuRestart", "0.6667", "dlss", "1"),
+                ("dlss", "-Resolution 720 -MenuRestart -More @{LEONIDA_RENDER_SCALE='0.6667'}", "0.6667", "dlss", "1"),
+            )
+            for saved, args, scale, upscaler, own in cases:
+                with self.subTest(saved=saved, args=args):
+                    menu.write_text(f"LEONIDA_UPSCALE={saved}\n", encoding="utf-8")
+                    res = subprocess.run([*command, f"{launch} {args}"], env=env, capture_output=True, text=True, encoding="utf-8",
+                                         errors="replace", timeout=60)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    settings = dict(line.split("=", 1) for line in res.stdout.splitlines()
+                                    if line.startswith("LEONIDA_") and "=" in line)
+                    self.assertEqual(settings.get("LEONIDA_RENDER_SCALE"), scale)
+                    self.assertEqual(settings.get("LEONIDA_UPSCALE"), upscaler)
+                    self.assertEqual(settings.get("LEONIDA_OWN_UPSCALER"), own)
+
     def test_the_restart_replays_every_frame_generation_switch(self):
         """The menu's SAVE AND RESTART starts the launcher again with LEONIDA_MENU_ARGS: a switch left out of it is
         lost on that start (-NoFrameGen was, and the restart turned frame generation on)."""
