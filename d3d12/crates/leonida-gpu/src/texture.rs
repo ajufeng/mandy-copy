@@ -10,7 +10,11 @@
 //! which cannot be watched, a content hash of the whole memory at every
 //! submission that samples it.
 //!
-//! shortcut: a change detiles the whole texture, not the pages written.
+//! In write-watched memory a change reads and detiles the levels and
+//! layers with bytes on the pages written, and leaves the others
+//! ([`partial_detile`]). shortcut: a change the hash finds detiles the
+//! whole texture (the hash does not say where it is), and the staging
+//! buffer is copied into the host texture whole either way.
 //! Only textures read through descriptor tables are brought up to date
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
@@ -108,6 +112,17 @@ pub(crate) struct Staging {
 struct Last {
     hash: Option<Digest>,
     asked: u64,
+    /// How many more refreshes may read and detile the written levels and
+    /// layers alone and spare the others ([`partial_detile`]). None until
+    /// the staging buffer holds every one of them as a read of all of the
+    /// memory that found every page there left it ([`read_whole`]);
+    /// [`SPARING`] from then, one fewer with each such refresh; and none
+    /// where the hash decided, which says nothing of single levels.
+    sparing: u8,
+    /// Whether a write can be to some of the texture's levels and layers
+    /// and not to others, on a host whose write watch is one to go by
+    /// ([`parts_apart`]): found out once, by the first refresh that asks.
+    apart: Option<bool>,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     /// Until this frame a guarded texture is hashed at every check: its
@@ -2217,6 +2232,23 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// Whether a refresh may spare the levels and layers that no page
+    /// written lies in ([`partial_detile`]): where what changes one is a
+    /// write the write watch notes, or leaves a page of it out of the
+    /// working set ([`read_written`]). Not so for levels on demand (a
+    /// level becomes the title's, or ceases to be, with no byte written),
+    /// nor with title memory in place ([`crate::inplace::level`]: the card
+    /// writes it, unseen).
+    fn spares(&self) -> bool {
+        // (The timing modes of copies read title memory their own way, or
+        // not at all.)
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::mode() != 0 {
+            return false;
+        }
+        !self.on_demand && partial_detile() && crate::inplace::level() == 0
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -2250,7 +2282,10 @@ impl Staging {
             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
     }
 
-    /// Returns the bytes of title memory read.
+    /// Returns the bytes of title memory the refresh is counted as having
+    /// read (0: none): all that is read of the texture, or those of the
+    /// written levels and layers where they were read alone
+    /// ([`partial_detile`]).
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
@@ -2268,21 +2303,43 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
+        // (Taken before the write watch is asked: a mapping that is changing
+        // now, or has changed by the end of a read, says that the pages
+        // written may not have been this memory's; [`Last::read`].)
+        let mapping = crate::watch::changes();
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
-            last.asked = now;
-            // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+            // Only the levels and layers written since the last asking,
+            // where the buffer holds the others as the memory has them
+            // ([`partial_detile`]). (Where they lie is worked out for a
+            // texture that may have some spared, until it is known to be
+            // none of those; not while a mapping is changing, an odd
+            // count, when none is spared.)
+            let even = mapping.is_multiple_of(2);
+            let lie = if !exact && even && last.apart != Some(false) && self.spares() {
+                let part = |i| self.part(i);
+                let lie = parts_apart(&self.layout, self.footprints.len(), part, (start, size), first_touch_noted);
+                last.apart = Some(lie.is_some());
+                lie
+            } else {
+                None
+            };
+            let (read, sparing) = with_read(size, |tiled| {
+                let (parts, read, sparing) = last.read(self.memory, tiled, lie.as_ref(), (now, &written), mapping);
+                (read, if self.detile_parts(tiled, parts) { sparing } else { 0 })
             });
+            last.sparing = sparing;
+            // (Counted: the bytes of the texture the buffer was detiled
+            // from, whatever was read of it before that.)
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            crate::copystat::add(crate::copystat::C::TexWatched, read as u64);
+            return read;
         }
+        // Not the write watch's from here on: what it next finds written
+        // says nothing of the levels these paths read, or leave as they are.
+        last.sparing = 0;
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
         // where two textures change (run 58). It is guarded now, as buffers
@@ -2514,6 +2571,17 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_parts(tiled, EVERY_PART);
+    }
+
+    /// Detiles the parts `parts` of the staging buffer (a bit each,
+    /// [`EVERY_PART`]: all of them) from `tiled`, and leaves the others as
+    /// they are. `tiled` is the texture's memory, or as much of it as
+    /// those parts are detiled from ([`Parts::written`]) with anything
+    /// around it. Whether every one of them was detiled.
+    fn detile_parts(&self, tiled: &[u8], parts: u64) -> bool {
+        // (Levels on demand are judged for all of the buffer below.)
+        debug_assert!(parts == EVERY_PART || !self.on_demand);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2529,8 +2597,10 @@ impl Staging {
         } else {
             u32::MAX
         };
+        // (Said of all the memory: of some parts' bytes it would say
+        // nothing of the texture.)
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if parts == EVERY_PART && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -2538,6 +2608,9 @@ impl Staging {
             );
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            if i < 64 && parts >> i & 1 == 0 {
+                continue;
+            }
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -2560,9 +2633,10 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                return false;
             }
         }
+        true
     }
 }
 
@@ -2802,28 +2876,26 @@ fn by_query() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_COMMITTED_QUERY").is_some_and(|v| v == "1"))
 }
 
-/// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
-/// can be read, and how many there are; with `all`, it stops at the first
-/// that cannot. One question to the kernel for up to 256 pages at once
-/// (`QueryWorkingSetEx`: the state of each page asked about, no walk); a
-/// page not in the working set may still be there (never touched, or
-/// trimmed), and a one-byte read through the kernel says.
-/// A page that is committed and may not be read counts as not there, which
-/// is what the callers ask for: they read or write the memory next.
-fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+/// The kernel's page: what it says of the working set and of writes, it
+/// says of each.
+const KERNEL_PAGE: usize = 4096;
+
+/// Asks the kernel what the working set has of each of its pages with a
+/// byte of `[at, at + len)` (`len > 0`), up to 256 pages in one question
+/// (`QueryWorkingSetEx`: the state of each page asked about, no walk), and
+/// tells `page` each one's address with whether it is in the working set
+/// and whether it is one that can be shared (a view's), or `None` where
+/// the kernel would not say, until `page` says no. Whether it never did.
+fn in_working_set(at: usize, len: usize, mut page: impl FnMut(usize, Option<(bool, bool)>) -> bool) -> bool {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const KERNEL_PAGE: usize = 4096;
-    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
-    let of = last - first + 1;
-    let mut there = 0;
+    let (mut next, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
-    let mut page = first;
-    while page <= last {
-        let n = (last - page + 1).min(info.len());
+    while next <= last {
+        let n = (last - next + 1).min(info.len());
         for (i, entry) in info[..n].iter_mut().enumerate() {
-            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+            entry.VirtualAddress = ((next + i) * KERNEL_PAGE) as *mut _;
         }
         // SAFETY: `n` entries of the size given; our own process.
         let asked = unsafe {
@@ -2834,18 +2906,70 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             )
         } != 0;
         for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
+            // Bit 0 of the answer: the page is in the working set; bit 15:
+            // it can be shared.
             // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
-                there += 1;
-            } else if all {
-                return (there, of);
+            let flags = unsafe { entry.VirtualAttributes.Flags };
+            let said = asked.then_some((flags & 1 != 0, flags >> 15 & 1 != 0));
+            if !page((next + i) * KERNEL_PAGE, said) {
+                return false;
             }
         }
-        page += n;
+        next += n;
     }
+    true
+}
+
+/// Whether every one of the kernel's pages with a byte of `[at, at + len)`
+/// (`len > 0`) is in the working set as memory of the process's own, not
+/// a view's. No page is touched to find out, so one the system trimmed is
+/// not there for this, though it holds what it did.
+fn all_private(at: usize, len: usize) -> bool {
+    in_working_set(at, len, |_, said| said == Some((true, false)))
+}
+
+/// The kernel's pages of title memory `[at, at + len)` (`len > 0`) that
+/// its write watch has as written and no asking has taken, into `found`;
+/// how many, which is as many as `found` holds where there may be more.
+/// They are not taken here either: the next asking still finds each
+/// ([`crate::watch::writes`]). `None` if the memory is not all in one
+/// write-watched allocation now.
+fn unasked(at: usize, len: usize, found: &mut [usize]) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
+    let (mut count, mut unit) = (found.len(), 0u32);
+    // SAFETY: room for `count` answers; the kernel checks the range.
+    let failed = unsafe {
+        GetWriteWatch(
+            0,
+            (first * KERNEL_PAGE) as *const _,
+            (last - first + 1) * KERNEL_PAGE,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut unit,
+        )
+    } != 0;
+    // (Its pages are ours, or its answer is not one to go by.)
+    (!failed && unit as usize == KERNEL_PAGE).then_some(count)
+}
+
+/// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
+/// can be read, and how many there are; with `all`, it stops at the first
+/// that cannot. One question to the kernel for up to 256 pages at once
+/// (`QueryWorkingSetEx`: the state of each page asked about, no walk); a
+/// page not in the working set may still be there (never touched, or
+/// trimmed), and a one-byte read through the kernel says.
+/// A page that is committed and may not be read counts as not there, which
+/// is what the callers ask for: they read or write the memory next.
+fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    let of = at.saturating_add(len - 1) / KERNEL_PAGE - at / KERNEL_PAGE + 1;
+    let mut there = 0;
+    in_working_set(at, len, |page, said| {
+        let mut byte = [0u8];
+        let is = matches!(said, Some((true, _))) || crate::host::read_into(page as *const u8, &mut byte);
+        there += usize::from(is);
+        is || !all
+    });
     (there, of)
 }
 
@@ -3076,6 +3200,957 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// Whether a write the write watch sees in a texture has only the levels
+/// and layers on the pages written read and detiled
+/// (`LEONIDA_PARTIAL_DETILE=0`: all of it, as before; `LEONIDA_AB` can
+/// turn it while the title runs). A title that writes one level of a
+/// texture had every level of every layer read through [`with_read`] and
+/// detiled again. Measured on the PC this was written on, a release
+/// build (`a_written_level_against_the_whole_texture`, a 1024x1024
+/// texture of two layers and ten levels, 2.8 MB; eleven runs): a write
+/// to one of its 64 KiB levels is in the staging buffer after 31 to 40 us
+/// (43 to 60 in three of the runs) where it took 385 to 500 with all of
+/// it read, 54 to 66 us a write (70 to 90 in those three) with the read
+/// of all of it in its turn counted in; a write to its 1 MiB level after
+/// 165 to 190 us (211 in one run). A write to every level, time after
+/// time, for which all of it is read as before and every page looked at
+/// for the next refreshes to spare by, takes 13 to 38 us longer than it
+/// did (seven runs: 419 to 485 against 397 to 447).
+///
+/// The levels spared must hold what the memory does, and only the write
+/// watch says so. They are spared where it can ([`Staging::spares`],
+/// [`parts_apart`], [`first_touch_noted`]), after a read of all of the
+/// texture that found every page there ([`read_whole`]), while their
+/// pages still are and nothing is written to them that no asking has
+/// taken ([`read_written`]), and for [`SPARING`] refreshes in a row at
+/// most. Else all of it is read, as before. Where the hash decides all of
+/// it is read too (the hash of the whole does not say where a change is),
+/// and the staging buffer is copied into the host texture whole either
+/// way: a level is written whole there, and no list knows a part of the
+/// buffer from the rest.
+///
+/// After monte-alt/vesper 3cf0c18 (GPL-3.0, as this), which reads one span
+/// from the first level written to the last with title memory held still.
+/// Here each run of written levels is read by itself; title memory is not
+/// held (the runtime holds it for most of a frame while the world streams,
+/// [`crate::watch::title_memory_reading`]) and a mapping that changes
+/// meanwhile is seen by its count; and what the buffer holds of the
+/// spared levels is checked against the kernel's own account of the
+/// memory, not taken for granted.
+fn partial_detile() -> bool {
+    crate::toggled!("LEONIDA_PARTIAL_DETILE")
+}
+
+/// The refreshes in a row that may spare the levels not written
+/// ([`Last::sparing`]); the next one that finds a write reads all of the
+/// texture again. What the write watch is never told of
+/// ([`read_written`]) stays unseen through so many refreshes that found a
+/// write, at most, as a write the guard cannot see waits for the hash's
+/// turn. (Not through so many writes or frames: one refresh may find many
+/// writes, and one that finds none reads nothing, as before.)
+const SPARING: u8 = 16;
+
+/// Whether this host's write watch is one [`read_written`] can go by: a
+/// page taken anew (for the first time, or after it was given back) is
+/// outside the working set until it is touched, and its first touch, a
+/// read too, is a write to the write watch (the page holds zeros from
+/// then on). Windows 11 26200 does both; a write watch kept by write
+/// protection alone does not see the read. Asked once, of a page of our
+/// own.
+fn first_touch_noted() -> bool {
+    static NOTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, ResetWriteWatch,
+            VirtualAlloc, VirtualFree,
+        };
+        // The host's write watching (not in windows-sys' memory module).
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // What the kernel says the working set has of the page at `at`.
+        let has = |at: usize| {
+            let mut has = None;
+            in_working_set(at, 1, |_, said| {
+                has = said;
+                true
+            });
+            has
+        };
+        // Whether the page `page`, taken anew and with no write of it
+        // left to ask of, is outside the working set, reads as zeros, and
+        // is then written to the write watch and in the working set as
+        // ours.
+        let first_touch = |page: *const u8| {
+            let (at, mut found) = (page as usize, [0usize; 2]);
+            matches!(has(at), Some((false, _)))
+                && unasked(at, KERNEL_PAGE, &mut found) == Some(0)
+                // SAFETY: the caller's page, committed.
+                && unsafe { page.read_volatile() } == 0
+                && unasked(at, KERNEL_PAGE, &mut found) == Some(1)
+                && found[0] == at
+                && has(at) == Some((true, false))
+        };
+        // SAFETY: a page of our own, written and read only while it is
+        // committed, and released at the end.
+        unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let page = VirtualAlloc(std::ptr::null(), KERNEL_PAGE, flags, PAGE_READWRITE).cast::<u8>();
+            if page.is_null() {
+                return false;
+            }
+            // Taken for the first time; then written, given back and
+            // taken anew.
+            let noted = first_touch(page) && {
+                page.write_volatile(1);
+                VirtualFree(page.cast(), KERNEL_PAGE, MEM_DECOMMIT) != 0
+                    && !VirtualAlloc(page.cast(), KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null()
+                    && ResetWriteWatch(page.cast(), KERNEL_PAGE) == 0
+                    && first_touch(page)
+            };
+            VirtualFree(page.cast(), 0, MEM_RELEASE) != 0 && noted
+        }
+    });
+    *NOTED
+}
+
+/// Every part of a staging buffer, as a bit for each ([`Staging::part`]);
+/// a buffer of more than 64 parts has no other.
+const EVERY_PART: u64 = u64::MAX;
+
+/// Where level `mip` of layer `slice` lies in a texture's memory, from and
+/// to in bytes from its start: no byte detiling reads of it is outside. A
+/// level of the tail has the whole block the small levels share. `None`
+/// where one run of bytes does not hold a part of the buffer: a 3D
+/// texture's part is a level of every depth slice, each with the levels'
+/// chain of its own, and a texture of more than one sample has no
+/// addresses here.
+fn part_bytes(layout: &leonida_formats::texture::Layout, mip: u32, slice: u32) -> Option<(usize, usize)> {
+    let m = layout.mips.get(mip as usize)?;
+    let one = layout.desc.dimension != leonida_formats::texture::Dimension::Tex3d && layout.desc.samples == 1;
+    if !one || slice >= layout.slices {
+        return None;
+    }
+    let slice = u64::from(slice) * layout.slice_size;
+    let (from, len) = match m.tail {
+        Some(_) => (slice, layout.alignment),
+        None => (slice + m.offset, u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes)),
+    };
+    Some((from as usize, (from + len) as usize))
+}
+
+/// Where the parts of a staging buffer lie in the texture's memory
+/// ([`parts_apart`]): the bytes of each (from, to), and the first and the
+/// last of the write watch's pages (64 KiB) with a byte of it.
+struct Parts {
+    bytes: [(usize, usize); 64],
+    pages: [(usize, usize); 64],
+    count: usize,
+}
+
+/// Where the `count` parts of a staging buffer lie, if a write can be to
+/// some of them and not to others, and the host's write watch is one to
+/// go by (`host`, asked last: [`first_touch_noted`] takes a page of its
+/// own to say, the first time). `part` gives a part's level and layer;
+/// the texture's memory starts at the address `start`, and `read` bytes of
+/// it are read. `None` where all of it is to be read with every write, as
+/// before: more parts than 64, a part whose bytes are not known
+/// ([`part_bytes`]) or not all among those read, and parts that all lie on
+/// the same pages (one part; the small levels of a texture that has no
+/// others).
+fn parts_apart(
+    layout: &leonida_formats::texture::Layout,
+    count: usize,
+    part: impl Fn(usize) -> (u32, u32),
+    (start, read): (usize, usize),
+    host: impl FnOnce() -> bool,
+) -> Option<Parts> {
+    use crate::watch::PAGE;
+    if count > 64 {
+        return None;
+    }
+    let mut lie = Parts { bytes: [(0, 0); 64], pages: [(0, 0); 64], count };
+    for (i, (bytes, pages)) in lie.bytes.iter_mut().zip(&mut lie.pages).take(count).enumerate() {
+        let (mip, slice) = part(i);
+        let (from, to) = part_bytes(layout, mip, slice).filter(|&(from, to)| from < to && to <= read)?;
+        *bytes = (from, to);
+        *pages = (start.checked_add(from)? / PAGE, start.checked_add(to - 1)? / PAGE);
+    }
+    (lie.pages[..count].iter().any(|&pages| pages != lie.pages[0]) && host()).then_some(lie)
+}
+
+impl Parts {
+    /// Every part, a bit each.
+    fn every(&self) -> u64 {
+        if self.count == 64 { u64::MAX } else { (1 << self.count) - 1 }
+    }
+
+    /// The parts with a byte on one of `pages` (the write watch's page
+    /// numbers), a bit each.
+    fn on(&self, pages: impl Iterator<Item = usize>) -> u64 {
+        let mut parts = 0;
+        let mut last = usize::MAX;
+        for page in pages {
+            // (The kernel's pages come sixteen to one of these.)
+            if page == std::mem::replace(&mut last, page) {
+                continue;
+            }
+            for (i, &(first, to)) in self.pages[..self.count].iter().enumerate() {
+                if (first..=to).contains(&page) {
+                    parts |= 1 << i;
+                }
+            }
+        }
+        parts
+    }
+
+    /// The parts with a byte on a page of `written` (page numbers and the
+    /// asking that last found each written, as [`crate::watch::writes`]
+    /// gives them) that an asking after `since` found written.
+    fn noted(&self, written: &[(usize, u64)], since: u64) -> u64 {
+        self.on(written.iter().filter(|&&(_, asked)| asked > since).map(|&(page, _)| page))
+    }
+
+    /// The parts with a write that the kernel's write watch has and no
+    /// asking has taken yet ([`unasked`]): a write of the title's after
+    /// the submission's one asking, the first touch of a page taken anew.
+    /// `None` if the kernel does not say: the memory at `start` is not
+    /// write-watched now, or more of it is written than is worth asking.
+    fn unasked(&self, start: usize, size: usize) -> Option<u64> {
+        let mut found = [0usize; 1024];
+        let count = unasked(start, size, &mut found).filter(|&count| count < found.len())?;
+        Some(self.on(found[..count].iter().map(|at| at / crate::watch::PAGE)))
+    }
+
+    /// The bytes of `parts` to read, in order and joined where they meet
+    /// (the levels of a tail are one block, and a level often ends where
+    /// the next begins). `None` for no part and for every part: all of the
+    /// texture is read then, as before.
+    fn written(&self, parts: u64) -> Option<Written> {
+        let parts = parts & self.every();
+        if parts == 0 || parts == self.every() {
+            return None;
+        }
+        let mut runs = [(0, 0); 64];
+        let mut n = 0;
+        for (i, &bytes) in self.bytes[..self.count].iter().enumerate() {
+            if parts >> i & 1 != 0 {
+                runs[n] = bytes;
+                n += 1;
+            }
+        }
+        runs[..n].sort_unstable();
+        let mut last = 0;
+        for i in 1..n {
+            let (from, to) = runs[i];
+            if from <= runs[last].1 {
+                runs[last].1 = runs[last].1.max(to);
+            } else {
+                last += 1;
+                runs[last] = (from, to);
+            }
+        }
+        Some(Written { parts, runs, count: last + 1 })
+    }
+}
+
+/// The parts of a staging buffer that a refresh reads and detiles alone
+/// ([`Parts::written`]).
+struct Written {
+    /// A bit for each of them.
+    parts: u64,
+    /// Their bytes of the texture's memory (from, to): the first `count`
+    /// of these.
+    runs: [(usize, usize); 64],
+    count: usize,
+}
+
+impl Written {
+    fn runs(&self) -> &[(usize, usize)] {
+        &self.runs[..self.count]
+    }
+
+    /// The bytes of the runs: what is read of the texture's memory.
+    fn bytes(&self) -> usize {
+        self.runs().iter().map(|&(from, to)| to - from).sum()
+    }
+}
+
+/// Reads the runs `runs` (from and to, in order) of the texture at
+/// `memory` into their places in `tiled`, as a read of all of it comes by
+/// them, from the first byte to the last: what lies before each run, and
+/// after the last, is looked at when such a read would have read it, and
+/// has to be in the working set as memory of the title's own
+/// ([`all_private`]; a page with a byte outside the runs counts). Whether
+/// all of that was, and every byte of the runs was read. (So the buffer
+/// is left as a read of all of the texture at those moments would have
+/// left it, had it found what lies between the runs as it was last read:
+/// nothing is spared for having been looked at before its turn, or after.)
+fn read_runs(memory: *const u8, tiled: &mut [u8], runs: &[(usize, usize)]) -> bool {
+    let (start, size) = (memory as usize, tiled.len());
+    let mut at = 0;
+    runs.iter().chain(&[(size, size)]).all(|&(from, to)| {
+        let rest = at == from || all_private(start + at, from - at);
+        at = to;
+        rest && (from == to || crate::host::read_into(memory.wrapping_add(from), &mut tiled[from..to]))
+    })
+}
+
+/// Reads the written parts of the texture at `memory` into their places
+/// in `tiled` and leaves the rest of `tiled` as it is: the parts `noted`
+/// (those the write watch's answer names) and those written since that no
+/// asking has taken yet ([`Parts::unasked`]). `Err` if that is not all a
+/// refresh has to read, as far as can be told; with `true` where a page of
+/// the texture was not there or could not be read, and all of it is to be
+/// read through the copy as before ([`Last::read`]). It is taken to be
+/// all while
+///
+/// - every page of the other parts is in the working set as memory of the
+///   title's own when a read of all of the texture would have come by it
+///   ([`read_runs`]): a page the title gave back, or took anew and has not
+///   touched, is not (it holds zeros now, or nothing), nor is a page of a
+///   view mapped there; and one taken anew and touched, by a read too, is
+///   a page written to the write watch ([`first_touch_noted`]). A page the
+///   system trimmed is not there either, though it holds what it did: all
+///   is read then, which brings it back;
+/// - every byte of the written parts was read;
+/// - after that, the memory is one write-watched allocation, and no write
+///   to the other parts is left for an asking to take ([`Parts::unasked`]
+///   again);
+/// - and no mapping has changed since `mapping` ([`crate::watch::changes`]
+///   from before the write watch was asked; the caller comes here with
+///   none changing then, an even count).
+///
+/// These are looks at the kernel one after another, not one look: a part
+/// spared holds what was last read of it unless something came between
+/// them, or changed it with no note the kernel keeps.
+/// shortcut: what these miss waits. A write that another asking takes
+/// between this refresh's answer and its looks at the kernel is noted by
+/// that asking, with a number above this answer's, and is read by the
+/// first refresh whose answer has that note. The rest waits for the
+/// part's next write, or for the read of all of the texture that
+/// [`SPARING`] brings: memory given back and other write-watched memory
+/// taken at its address between two of the looks, a write whose note the
+/// title has the kernel drop, and bytes the kernel reads into the part
+/// after an asking took their pages' note. Measured on Windows 11 26200:
+/// a page written and then reset (`MEM_RESET`) before the next asking
+/// loses its note and keeps its bytes; an offered page
+/// (`OfferVirtualMemory`) comes back without one; and while an overlapped
+/// unbuffered read of 256 MiB was pending all of its pages were noted,
+/// and none again once it was done, some 80 ms later (a read through the
+/// file cache was not measured). Before, each of these was read with the
+/// next write anywhere in the texture, and never without one, as now. The
+/// title is not known to reset or offer; where it does, or gives memory
+/// back, or a read into its memory is done (of DirectStorage's the
+/// runtime is told: [`crate::watch::writing`],
+/// [`crate::watch::title_memory_written`]), the runtime could tell the
+/// textures there to read all of it.
+fn read_written(
+    memory: *const u8,
+    tiled: &mut [u8],
+    lie: &Parts,
+    noted: u64,
+    mapping: u64,
+) -> Result<Written, bool> {
+    let (start, size) = (memory as usize, tiled.len());
+    // (With every part named there is no other to ask the kernel of.)
+    let unasked = if noted & lie.every() == lie.every() { None } else { lie.unasked(start, size) };
+    let some = unasked.and_then(|unasked| lie.written(noted | unasked)).ok_or(false)?;
+    #[cfg(feature = "diagnostics")]
+    let moved = std::time::Instant::now();
+    let there = read_runs(memory, tiled, some.runs());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    if !there {
+        return Err(true);
+    }
+    let spared = lie.unasked(start, size).is_some_and(|parts| parts & !some.parts == 0)
+        && crate::watch::changes() == mapping;
+    if spared { Ok(some) } else { Err(false) }
+}
+
+/// Reads all of the texture at `memory` into `tiled`. With `seed`, whether
+/// the staging buffer detiled from it holds every level as the memory has
+/// it, for the next refreshes to spare some ([`Last::sparing`]): every
+/// page was in the working set as memory of the title's own, every byte
+/// was read, the memory is one write-watched allocation after it, and no
+/// mapping has changed since `mapping` ([`read_written`]). Where a page is
+/// not there, and without `seed`, it is read through the copy, which
+/// stands unmapped pages and reads them as zeros, as before.
+fn read_whole(memory: *const u8, tiled: &mut [u8], seed: bool, mapping: u64) -> bool {
+    let (start, size) = (memory as usize, tiled.len());
+    if seed && all_private(start, size) {
+        #[cfg(feature = "diagnostics")]
+        let moved = std::time::Instant::now();
+        let read = crate::host::read_into(memory, tiled);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+        if read {
+            return unasked(start, size, &mut [0]).is_some() && crate::watch::changes() == mapping;
+        }
+    }
+    crate::host::copy_mapped(tiled.as_mut_ptr(), memory, tiled.len(), false);
+    false
+}
+
+impl Last {
+    /// Reads what a refresh has to of the texture at `memory` after the
+    /// write watch found it written (its answer: `now`, the asking's
+    /// number, and `written`), into `tiled`, which is as long as what is
+    /// read of the texture. With `lie` (where the parts lie, of a texture
+    /// whose refreshes may spare some) the parts written since the last
+    /// asking alone, each into its place, while the staging buffer holds
+    /// the others ([`Last::sparing`], [`read_written`]); else all of it
+    /// ([`read_whole`]). `mapping`: [`crate::watch::changes`] from before
+    /// the write watch was asked; while a mapping is changing (an odd
+    /// count) all is read through the copy, as before, and nothing is
+    /// spared after.
+    ///
+    /// Gives the parts to detile from `tiled` (a bit each), the bytes
+    /// read, and how many refreshes after this one may spare the parts not
+    /// written, once every one of those given is detiled.
+    fn read(
+        &mut self,
+        memory: *const u8,
+        tiled: &mut [u8],
+        lie: Option<&Parts>,
+        (now, written): (u64, &[(usize, u64)]),
+        mapping: u64,
+    ) -> (u64, usize, u8) {
+        // Nothing says that the buffer holds every part from here until
+        // the refresh is done.
+        let sparing = std::mem::take(&mut self.sparing);
+        let since = std::mem::replace(&mut self.asked, now);
+        let lie = lie.filter(|_| mapping.is_multiple_of(2));
+        let mut seed = lie.is_some();
+        if sparing > 0
+            && let Some(lie) = lie
+        {
+            match read_written(memory, tiled, lie, lie.noted(written, since), mapping) {
+                Ok(some) => return (some.parts, some.bytes(), sparing - 1),
+                // (A page of it is not there: all of it once, as before.)
+                Err(absent) => seed = !absent,
+            }
+        }
+        let whole = read_whole(memory, tiled, seed, mapping);
+        (EVERY_PART, tiled.len(), if whole { SPARING } else { 0 })
+    }
+}
+
+/// What [`partial_detile`] goes by, without a host: where a part's bytes
+/// lie, which parts the pages written pick, and what a read of them alone
+/// answers.
+#[cfg(test)]
+mod written_parts_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch,
+        UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+
+    const PAGE: usize = crate::watch::PAGE;
+    /// The host's write watching (not in windows-sys' memory module).
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A 2D texture's description: its size in texels, levels, layers,
+    /// format and layout field.
+    fn words(width: u32, height: u32, levels: u32, layers: u32, format: u32, lies: u32) -> [u32; 14] {
+        [3, 0, 0, 0, width, 0, height, levels << 16 | layers, format, 1, 0, lies, 0, 0]
+    }
+
+    /// The layout of the texture `words` describe.
+    fn layout(words: [u32; 14]) -> leonida_formats::texture::Layout {
+        // SAFETY: fourteen words are a resource description (56 bytes,
+        // plain numbers).
+        let desc: crate::resource::ResourceDesc = unsafe { std::mem::transmute(words) };
+        crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone()
+    }
+
+    /// Every level of every layer, in tiles of 256 bytes, 4 KiB and
+    /// 64 KiB and row after row, in blocks of 4x4 texels and not, of sizes
+    /// that are no power of two: detiled from memory that holds nothing
+    /// but the part's bytes it is what it is detiled from all of the
+    /// memory, and parts share no byte but the small levels' block.
+    #[test]
+    fn a_part_s_bytes_are_all_that_detiling_reads_of_it() {
+        let textures = [
+            words(1024, 1024, 10, 2, 98, 0x10a),
+            words(256, 256, 9, 3, 98, 0x105),
+            words(300, 200, 9, 1, 28, 0x109),
+            words(128, 128, 8, 2, 61, 0x101),
+            words(260, 36, 6, 2, 71, 0x106),
+            words(96, 96, 7, 1, 28, 0x102),
+            words(100, 60, 7, 2, 28, 1),
+        ];
+        for words in textures {
+            let layout = layout(words);
+            assert!(layout.addressable(), "{words:?}");
+            let size = layout.size as usize;
+            let tiled: Vec<u8> = (0..size).map(|i| (i * 31 + i / 253 + 1) as u8).collect();
+            // Each part's bytes, its layer, and whether it is one of the
+            // small levels.
+            let mut lie: Vec<((usize, usize), u32, bool)> = Vec::new();
+            for slice in 0..layout.slices {
+                for (mip, m) in layout.mips.iter().enumerate() {
+                    let (from, to) = part_bytes(&layout, mip as u32, slice).expect("one run of bytes");
+                    assert!(from < to && to <= size, "{words:?}: level {mip} of layer {slice}");
+                    let mut alone = vec![0xeeu8; size];
+                    alone[from..to].copy_from_slice(&tiled[from..to]);
+                    let pitch = (m.width * layout.desc.element_bytes) as usize;
+                    let rows = pitch * m.height as usize;
+                    let detiled = |tiled: &[u8]| {
+                        let mut linear = vec![0x11u8; rows];
+                        layout.detile(tiled, mip as u32, slice, &mut linear, pitch, rows).expect("detiled");
+                        linear
+                    };
+                    assert!(detiled(&alone) == detiled(&tiled), "{words:?}: level {mip} of layer {slice}");
+                    // Two parts share bytes only where both are small
+                    // levels of one layer, which share them all.
+                    let small = m.tail.is_some();
+                    for &((a, b), of, tail) in &lie {
+                        let block = (a, b) == (from, to) && of == slice && tail && small;
+                        assert!(block || to <= a || b <= from, "{words:?}: level {mip} of layer {slice}");
+                    }
+                    lie.push(((from, to), slice, small));
+                }
+            }
+        }
+        // No one run of bytes holds a level of a 3D texture; a texture of
+        // more than one sample has no addresses; and no level or layer
+        // that the texture has not.
+        let volume = layout([4, 0, 0, 0, 64, 0, 64, 3 << 16 | 16, 28, 1, 0, 1, 0, 0]);
+        assert_eq!(part_bytes(&volume, 0, 0), None);
+        let mut samples = layout(words(64, 64, 1, 1, 28, 1));
+        assert!(part_bytes(&samples, 0, 0).is_some());
+        samples.desc.samples = 4;
+        assert_eq!(part_bytes(&samples, 0, 0), None);
+        let two = layout(words(64, 64, 3, 2, 28, 1));
+        assert_eq!((part_bytes(&two, 3, 0), part_bytes(&two, 0, 2)), (None, None));
+    }
+
+    /// The pages found written since an asking pick the parts with a byte
+    /// on them, of a texture of two layers of ten levels each: the seven
+    /// small levels of a layer are one 64 KiB block, then come levels 2
+    /// (64 KiB), 1 (256 KiB) and 0 (1 MiB).
+    #[test]
+    fn the_pages_written_pick_the_parts_on_them() {
+        const K: usize = PAGE;
+        const LAYER: usize = 22;
+        let two = layout(words(1024, 1024, 10, 2, 98, 0x10a));
+        let size = two.size as usize;
+        assert_eq!(size, 2 * LAYER * K);
+        let part = |i: usize| (i as u32 % 10, i as u32 / 10);
+        // (`pages`: counted from the page the texture starts in.)
+        let pick = |start: usize, pages: &[(usize, u64)], since: u64| {
+            let lie = parts_apart(&two, 20, part, (start, size), || true).expect("parts that lie apart");
+            let written: Vec<_> = pages.iter().map(|&(page, asked)| (start / K + page, asked)).collect();
+            lie.written(lie.noted(&written, since)).map(|some| (some.parts, some.runs().to_vec()))
+        };
+        let at = 0x4000_0000;
+        let small = 0x3f8;
+        assert_eq!(pick(at, &[(1, 5)], 4), Some((1 << 2, vec![(K, 2 * K)])), "level 2");
+        assert_eq!(pick(at, &[(1, 5)], 5), None, "written before the asking: all, as before");
+        assert_eq!(pick(at, &[(1, 5), (3, 9)], 5), Some((1 << 1, vec![(2 * K, 6 * K)])), "level 1 alone");
+        assert_eq!(pick(at, &[(0, 9)], 0), Some((small, vec![(0, K)])), "the small levels together");
+        assert_eq!(
+            pick(at, &[(LAYER + 1, 9), (0, 9)], 0),
+            Some((small | 1 << 12, vec![(0, K), ((LAYER + 1) * K, (LAYER + 2) * K)])),
+            "two layers: two runs, in order"
+        );
+        assert_eq!(pick(at, &[(0, 9), (1, 9)], 0), Some((small | 1 << 2, vec![(0, 2 * K)])), "end to end: one");
+        assert_eq!(
+            pick(at, &[(21, 9), (LAYER, 9)], 0),
+            Some((1 | small << 10, vec![(6 * K, (LAYER + 1) * K)])),
+            "level 0 and the next layer's small levels lie end to end too"
+        );
+        let every: Vec<_> = (0..2 * LAYER).map(|page| (page, 9)).collect();
+        assert_eq!(pick(at, &every, 0), None, "every part: all, as before");
+        // The texture begins inside a page: the page its small levels end
+        // in holds level 2's first bytes.
+        assert_eq!(pick(at + 0x1000, &[(1, 9)], 0), Some((small | 1 << 2, vec![(0, 2 * K)])));
+        assert_eq!(pick(at + 0x1000, &[(0, 9)], 0), Some((small, vec![(0, K)])));
+        // Not all of a part is among the bytes read, there are more parts
+        // than bits, or no such address: no parts that lie apart.
+        let apart = |count, start, read| parts_apart(&two, count, part, (start, read), || true).is_some();
+        assert!(apart(20, at, size) && !apart(20, at, size - 1) && !apart(65, at, size));
+        assert!(!apart(20, usize::MAX - K, size));
+        // A texture read from level 2 on: eight parts in two pages, seven
+        // of them in the first. And from level 3 on: all on one page.
+        let one = layout(words(1024, 1024, 10, 1, 98, 0x10a));
+        let later = parts_apart(&one, 8, |i| (2 + i as u32, 0), (at, 2 * K), || true).expect("two pages");
+        let pick = |page: usize| {
+            let parts = later.on([at / K + page].into_iter());
+            later.written(parts).map(|some| (some.parts, some.runs().to_vec()))
+        };
+        assert_eq!(pick(1), Some((1, vec![(K, 2 * K)])));
+        assert_eq!(pick(0), Some((0xfe, vec![(0, K)])));
+        // The host is asked last, and only of parts that lie apart.
+        let asked = std::cell::Cell::new(0);
+        let host = |says: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                says
+            }
+        };
+        let small = parts_apart(&one, 7, |i| (3 + i as u32, 0), (at, K), host(true));
+        assert!(small.is_none(), "no write is to some of them alone");
+        assert!(parts_apart(&one, 1, |_| (0, 0), (at, size / 2), host(true)).is_none(), "nor to some of one part");
+        assert!(parts_apart(&two, 65, part, (at, size), host(true)).is_none());
+        assert_eq!(asked.get(), 0, "and the host was not asked of them");
+        let later = |says: bool| parts_apart(&one, 8, |i| (2 + i as u32, 0), (at, 2 * K), host(says)).is_some();
+        assert!(!later(false), "a host whose write watch is not one to go by");
+        assert!(later(true));
+        assert_eq!(asked.get(), 2);
+    }
+
+    /// Five parts in the eight pages at `at`: one page, one, two, two and
+    /// two.
+    fn five(at: usize) -> Parts {
+        let mut lie = Parts { bytes: [(0, 0); 64], pages: [(0, 0); 64], count: 5 };
+        for (i, ends) in [0, 1, 2, 4, 6, 8].windows(2).enumerate() {
+            lie.bytes[i] = (ends[0] * PAGE, ends[1] * PAGE);
+            lie.pages[i] = ((at + ends[0] * PAGE) / PAGE, (at + ends[1] * PAGE - 1) / PAGE);
+        }
+        lie
+    }
+
+    /// The checks of this module that go by the kernel's account of memory
+    /// of their own (they hold pages, ask the write watch and hold a
+    /// change of mapping), in a process of their own
+    /// ([`dirty_mip_detile_tests::checked`]). Not on a host whose write
+    /// watch is not one to go by, which is said: what they ask about is
+    /// not used there.
+    #[test]
+    fn a_refresh_goes_by_the_kernel_s_account_of_the_memory() {
+        use dirty_mip_detile_tests::{check, checked};
+        let checks = [
+            check!(written_parts_are_read_alone_only_while_the_rest_is_there, false),
+            check!(a_write_another_asking_took_is_named_by_the_next_answer, false),
+            check!(only_touched_memory_of_our_own_is_private, false),
+        ];
+        // (By the checks' own account of the host's write watch: the one
+        // the refreshes go by, stuck at "no", would have these skipped.)
+        let unready = || {
+            let known = dirty_mip_detile_tests::qualifies();
+            (!known).then_some("this host's write watch is not one a level is read alone by")
+        };
+        let test = "texture::written_parts_tests::a_refresh_goes_by_the_kernel_s_account_of_the_memory";
+        checked(test, &checks, &[], unready);
+    }
+
+    /// Has the `len` bytes at `at` held in the working set
+    /// ([`dirty_mip_detile_tests::held`]): the system takes none of them
+    /// out of it under a test that says they are there.
+    fn hold(at: *const u8, len: usize) {
+        assert!(dirty_mip_detile_tests::held(at, len), "the pages are held in the working set");
+    }
+
+    /// Gives back what a check took (`self.0` does, and says whether it
+    /// could) when the check is done with it, or fails: a check leaves
+    /// nothing held for the next.
+    struct Back<F: FnMut() -> bool>(F);
+
+    impl<F: FnMut() -> bool> Drop for Back<F> {
+        fn drop(&mut self) {
+            // (Not said on top of the failure a check is ending with.)
+            assert!((self.0)() || std::thread::panicking(), "what the check took is given back");
+        }
+    }
+
+    /// The written parts are read alone, into their places, only while
+    /// the memory is write-watched, every page of the rest is in the
+    /// working set as memory of the process's own when a read of all of it
+    /// would come by it, nothing is written to the rest that no asking has
+    /// taken, every byte of theirs can be read and no mapping changed; a
+    /// read of all of it says whether it found all of it there, in
+    /// write-watched memory, and reads what is not there as zeros. And
+    /// what a refresh makes of those ([`Last::read`]).
+    fn written_parts_are_read_alone_only_while_the_rest_is_there() {
+        const SIZE: usize = 8 * PAGE;
+        const SMALL: usize = 4096;
+        let mut memory: Vec<u8> = (0..SIZE).map(|i| (i * 7 + i / 251 + 3) as u8).collect();
+        let mapping = crate::watch::changes();
+        // SAFETY: memory of our own, read and written in place only where
+        // it is committed and may be.
+        unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let at = VirtualAlloc(std::ptr::null(), SIZE, flags, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            let freed = Back(|| VirtualFree(at.cast(), 0, MEM_RELEASE) != 0);
+            std::ptr::copy_nonoverlapping(memory.as_ptr(), at, SIZE);
+            hold(at, SIZE);
+            let lie = five(at as usize);
+            // No asking has taken the writes above: as one does.
+            let taken = || assert_eq!(ResetWriteWatch(at.cast(), SIZE), 0);
+            taken();
+            let alone = |tiled: &mut [u8], noted: u64| {
+                read_written(at, tiled, &lie, noted, mapping).map(|some| (some.parts, some.bytes()))
+            };
+            let whole = |tiled: &mut [u8]| read_whole(at, tiled, true, mapping);
+            let protect = |from: usize, protection: u32| {
+                let mut old = 0;
+                assert_ne!(VirtualProtect(at.add(from).cast(), SMALL, protection, &mut old), 0);
+            };
+            let other = || vec![0xeeu8; SIZE];
+            // (The count of changes of mappings only goes up.)
+            let before = mapping.wrapping_sub(2);
+
+            // Parts 1 and 3: their bytes, and no other byte of the buffer.
+            let mut tiled = other();
+            assert_eq!(alone(&mut tiled, 0b01010), Ok((0b01010, 3 * PAGE)));
+            for (i, &byte) in tiled.iter().enumerate() {
+                let read = (PAGE..2 * PAGE).contains(&i) || (4 * PAGE..6 * PAGE).contains(&i);
+                assert_eq!(byte, if read { memory[i] } else { 0xee }, "byte {i}");
+            }
+            let changed = read_written(at, &mut tiled, &lie, 0b01010, before).err();
+            assert_eq!(changed, Some(false), "a mapping changed");
+            assert_eq!(alone(&mut tiled, 0), Err(false), "nothing written: all, as before");
+            assert_eq!(alone(&mut tiled, 0b11111), Err(false), "every part: all, as before");
+            // A write that no asking has taken is read with them.
+            at.add(7 * PAGE + 5).write_volatile(9);
+            memory[7 * PAGE + 5] = 9;
+            assert_eq!(alone(&mut tiled, 0b00010), Ok((0b10010, 3 * PAGE)));
+            assert!(tiled[6 * PAGE..] == memory[6 * PAGE..]);
+            taken();
+
+            // All of it: every page is there.
+            let mut tiled = other();
+            assert!(whole(&mut tiled) && tiled == memory);
+            assert!(!read_whole(at, &mut tiled, true, before), "a mapping changed");
+            assert!(!read_whole(at, &mut tiled, false, mapping), "not asked whether it was");
+            assert!(tiled == memory);
+
+            // A page of the rest (of part 2, between the written parts) is
+            // given back: nothing is taken for read alone, and the read
+            // stops where one of all of it would have met the page, with
+            // part 1 read and part 3 not; all of it has zeros for the page.
+            let back = 2 * PAGE + 3 * SMALL;
+            assert_ne!(VirtualFree(at.add(back).cast(), SMALL, MEM_DECOMMIT), 0);
+            memory[back..back + SMALL].fill(0);
+            // (A host may note memory given back, or taken anew, as written:
+            // that is not what is asked here.)
+            taken();
+            let mut tiled = other();
+            assert_eq!(alone(&mut tiled, 0b01010), Err(true));
+            assert!(tiled[..2 * PAGE] == [&other()[..PAGE], &memory[PAGE..2 * PAGE]].concat());
+            assert!(tiled[2 * PAGE..] == other()[2 * PAGE..], "nothing after the page was read");
+            assert!(!whole(&mut tiled) && tiled == memory);
+            // Taken anew, it holds zeros and is not in the working set
+            // until it is touched, as the read of all of it does; and
+            // that touch is a write to the write watch: its part is read.
+            assert!(!VirtualAlloc(at.add(back).cast(), SMALL, MEM_COMMIT, PAGE_READWRITE).is_null());
+            taken();
+            assert_eq!(alone(&mut tiled, 0b01010), Err(true));
+            assert!(!whole(&mut tiled) && tiled == memory);
+            hold(at, SIZE);
+            assert!(whole(&mut tiled) && tiled == memory, "touched: there");
+            assert_eq!(alone(&mut tiled, 0b01010), Ok((0b01110, 5 * PAGE)));
+            taken();
+            assert_eq!(alone(&mut tiled, 0b01010), Ok((0b01010, 3 * PAGE)));
+
+            // A page of the rest may not be read. Below the written parts:
+            // nothing is read. Above them: they were read by then.
+            protect(0, PAGE_NOACCESS);
+            let mut tiled = other();
+            assert_eq!(alone(&mut tiled, 0b01010), Err(true));
+            assert!(tiled == other(), "a read of all of it would have met the page first");
+            protect(0, PAGE_READWRITE);
+            hold(at, SIZE);
+            protect(7 * PAGE, PAGE_NOACCESS);
+            assert_eq!(alone(&mut tiled, 0b01010), Err(true));
+            assert!(tiled[PAGE..2 * PAGE] == memory[PAGE..2 * PAGE]);
+            assert!(tiled[4 * PAGE..6 * PAGE] == memory[4 * PAGE..6 * PAGE]);
+            protect(7 * PAGE, PAGE_READWRITE);
+            hold(at, SIZE);
+            assert_eq!(alone(&mut tiled, 0b01010), Ok((0b01010, 3 * PAGE)));
+
+            // A page of the second written part may not be read: the first
+            // part was read by then, and all of it is read after, zeros
+            // for the page.
+            let gone = 5 * PAGE + SMALL;
+            protect(gone, PAGE_NOACCESS);
+            let mut tiled = other();
+            assert_eq!(alone(&mut tiled, 0b01010), Err(true));
+            assert!(tiled[PAGE..2 * PAGE] == memory[PAGE..2 * PAGE]);
+            assert!(tiled[2 * PAGE..4 * PAGE] == other()[..2 * PAGE]);
+            let mut seen = memory.clone();
+            seen[gone..gone + SMALL].fill(0);
+            assert!(!whole(&mut tiled) && tiled == seen);
+
+            // A refresh after an asking (number 2, the last was 1) that
+            // found the pages `pages` of the memory written. With the page
+            // away: all of it through the copy, once, the page as zeros,
+            // and nothing to spare after.
+            let refresh = |last: &mut Last, tiled: &mut [u8], pages: &[usize], sparing: u8, mapping: u64| {
+                let written: Vec<_> = pages.iter().map(|page| (at as usize / PAGE + page, 2)).collect();
+                (last.asked, last.sparing) = (1, sparing);
+                let read = last.read(at, tiled, Some(&lie), (2, &written), mapping);
+                assert_eq!((last.asked, last.sparing), (2, 0), "the asking is kept, and nothing spared until detiled");
+                read
+            };
+            let mut last = Last::default();
+            let mut tiled = other();
+            assert_eq!(refresh(&mut last, &mut tiled, &[1, 4], 3, mapping), (EVERY_PART, SIZE, 0));
+            assert!(tiled == seen);
+            // The page is back. Nothing spared yet: all of it, every page
+            // there, and the next refreshes may spare. Then part 1 alone;
+            // and with every part written all of it, as the first time.
+            protect(gone, PAGE_READWRITE);
+            hold(at, SIZE);
+            assert_eq!(refresh(&mut last, &mut tiled, &[1], 0, mapping), (EVERY_PART, SIZE, SPARING));
+            assert!(tiled == memory);
+            let mut tiled = other();
+            assert_eq!(refresh(&mut last, &mut tiled, &[1], 3, mapping), (0b00010, PAGE, 2));
+            assert!(tiled[PAGE..2 * PAGE] == memory[PAGE..2 * PAGE] && tiled[2 * PAGE..] == other()[2 * PAGE..]);
+            let every = [0, 1, 2, 3, 4, 5, 6, 7];
+            assert_eq!(refresh(&mut last, &mut tiled, &every, 3, mapping), (EVERY_PART, SIZE, SPARING));
+            // A texture none of whose parts may be spared, and any while
+            // the runtime changes a mapping (an odd count, though it is
+            // the same after the read): all of it through the copy, and
+            // nothing to spare after.
+            (last.asked, last.sparing) = (1, 3);
+            let written = [(at as usize / PAGE + 1, 2)];
+            assert_eq!(last.read(at, &mut tiled, None, (2, &written), mapping), (EVERY_PART, SIZE, 0));
+            let changing = crate::watch::title_memory_remapping();
+            let odd = crate::watch::changes();
+            assert!(!odd.is_multiple_of(2));
+            let mut tiled = other();
+            assert_eq!(refresh(&mut last, &mut tiled, &[1], 3, odd), (EVERY_PART, SIZE, 0));
+            assert!(tiled == memory);
+            drop(changing);
+            drop(freed);
+
+            // Memory the write watch does not have: nothing is read alone,
+            // and a read of all of it, every page there, is not one that
+            // the next refreshes may go by.
+            let mapping = crate::watch::changes();
+            let plain = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!plain.is_null());
+            let _back = Back(|| VirtualFree(plain.cast(), 0, MEM_RELEASE) != 0);
+            plain.write_bytes(1, SIZE);
+            hold(plain, SIZE);
+            let mut tiled = other();
+            let unwatched = read_written(plain, &mut tiled, &five(plain as usize), 0b01010, mapping).err();
+            assert_eq!(unwatched, Some(false));
+            assert!(tiled == other(), "and nothing was read");
+            assert!(!read_whole(plain, &mut tiled, true, mapping) && tiled == vec![1u8; SIZE]);
+        }
+    }
+
+    /// A write that another asking takes after the write watch's answer
+    /// to a refresh, and before the refresh looks at the kernel, is not
+    /// read by that refresh: nothing of it is left for it to see. That
+    /// asking noted it with a number above the answer's, which is the
+    /// number the refresh keeps: the refresh that gets an answer with the
+    /// note reads it.
+    fn a_write_another_asking_took_is_named_by_the_next_answer() {
+        const SIZE: usize = 8 * PAGE;
+        // SAFETY: memory of our own, all of it committed.
+        unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let at = VirtualAlloc(std::ptr::null(), SIZE, flags, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            let _back = Back(|| VirtualFree(at.cast(), 0, MEM_RELEASE) != 0);
+            at.write_bytes(1, SIZE);
+            hold(at, SIZE);
+            let lie = five(at as usize);
+            let mapping = crate::watch::changes();
+            let asked = || crate::watch::writes(at as usize, at as usize + SIZE, false).expect("write-watched");
+            // A refresh the write watch answered so.
+            let refresh = |last: &mut Last, tiled: &mut [u8], (now, written): (u64, Vec<(usize, u64)>)| {
+                last.read(at, tiled, Some(&lie), (now, &written), mapping)
+            };
+            // The texture's first refresh: all of it, every page there.
+            let mut last = Last::default();
+            let mut tiled = vec![0xeeu8; SIZE];
+            assert_eq!(refresh(&mut last, &mut tiled, asked()), (EVERY_PART, SIZE, SPARING));
+            last.sparing = SPARING;
+            // Part 1 is written, and the write watch answers a refresh.
+            at.add(PAGE).write_volatile(2);
+            let answer = asked();
+            let now = answer.0;
+            // Part 3 is written, and another asking takes the write before
+            // the refresh looks at the kernel: part 1 alone is read.
+            at.add(4 * PAGE).write_volatile(3);
+            assert!(asked().0 > now);
+            assert_eq!(refresh(&mut last, &mut tiled, answer), (0b00010, PAGE, SPARING - 1));
+            assert_eq!((tiled[PAGE], tiled[4 * PAGE], last.asked), (2, 1, now), "part 3 was not read");
+            last.sparing = SPARING - 1;
+            // The next answer has part 3 as found written after the number
+            // the refresh kept, and part 1 as not: part 3 is read.
+            assert_eq!(refresh(&mut last, &mut tiled, asked()), (0b01000, 2 * PAGE, SPARING - 2));
+            assert_eq!(tiled[4 * PAGE], 3);
+        }
+    }
+
+    /// Memory of the process's own counts as there once it is touched; a
+    /// view's pages never do, though they can be read. The kernel tells
+    /// the writes no asking has taken, of write-watched memory, as often
+    /// as it is asked. And runs are read with what lies outside them
+    /// there, to the byte, looked at before the run that follows it.
+    fn only_touched_memory_of_our_own_is_private() {
+        // SAFETY: a section and memory of our own, let go at the end.
+        unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let _closed = Back(|| CloseHandle(section) != 0);
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
+            let shown = view.Value.cast::<u8>();
+            assert!(!shown.is_null());
+            let _unmapped = Back(|| UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value }) != 0);
+            shown.write_bytes(1, PAGE);
+            assert!(committed(shown, PAGE) && !all_private(shown as usize, PAGE));
+            let mut found = [0usize; 32];
+            assert_eq!(unasked(shown as usize, PAGE, &mut found), None, "not write-watched");
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let own = VirtualAlloc(std::ptr::null(), PAGE, flags, PAGE_READWRITE).cast::<u8>();
+            assert!(!own.is_null());
+            let _own = Back(|| VirtualFree(own.cast(), 0, MEM_RELEASE) != 0);
+            assert!(!all_private(own as usize, PAGE), "never touched");
+            assert_eq!(unasked(own as usize, PAGE, &mut found), Some(0));
+            own.write_bytes(1, PAGE - 4096);
+            hold(own, PAGE - 4096);
+            assert!(all_private(own as usize, PAGE - 4096) && !all_private(own as usize, PAGE));
+            // Fifteen pages written and not taken: told again when asked
+            // again, and as many of them as there is room for.
+            assert_eq!(unasked(own as usize, PAGE, &mut found), Some(15));
+            assert_eq!((found[0], found[14]), (own as usize, own as usize + 14 * 4096));
+            assert_eq!(unasked(own as usize + 4096 + 7, 2 * 4096, &mut found), Some(3), "whole pages");
+            assert_eq!(unasked(own as usize, PAGE, &mut found), Some(15));
+            assert_eq!(unasked(own as usize, PAGE, &mut found[..15]), Some(15), "there may be more");
+            assert_eq!(unasked(own as usize, PAGE, &mut found[..4]), Some(4));
+            assert_eq!(unasked(own as usize, PAGE + 1, &mut found), None, "past the allocation");
+            // More written than is worth asking of: no parts are named.
+            const MUCH: usize = 80 * PAGE;
+            let much = VirtualAlloc(std::ptr::null(), MUCH, flags, PAGE_READWRITE).cast::<u8>();
+            assert!(!much.is_null());
+            let freed = Back(|| VirtualFree(much.cast(), 0, MEM_RELEASE) != 0);
+            let mut lie = Parts { bytes: [(0, 0); 64], pages: [(0, 0); 64], count: 2 };
+            lie.bytes[..2].copy_from_slice(&[(0, PAGE), (PAGE, MUCH)]);
+            let first = much as usize / PAGE;
+            lie.pages[..2].copy_from_slice(&[(first, first), (first + 1, first + 79)]);
+            assert_eq!(lie.unasked(much as usize, MUCH), Some(0));
+            much.add(PAGE).write_bytes(1, 1023 * 4096);
+            assert_eq!(lie.unasked(much as usize, MUCH), Some(0b10));
+            much.add(PAGE + 1023 * 4096).write_volatile(1);
+            assert_eq!(lie.unasked(much as usize, MUCH), None);
+            drop(freed);
+            // The last page of `own` was never touched. With all of it
+            // outside the runs, or a byte of it, the read stops before the
+            // run that follows; as the last run it is read, zeros.
+            let mut tiled = vec![0xeeu8; PAGE];
+            assert!(!read_runs(own, &mut tiled, &[]));
+            assert!(!read_runs(own, &mut tiled, &[(PAGE - 4095, PAGE)]), "a byte of it is outside the run");
+            assert!(tiled.iter().all(|&b| b == 0xee), "and the run was not read");
+            assert!(!read_runs(own, &mut tiled, &[(4096, 8192)]), "it lies after the run");
+            assert!(tiled[4096..8192].iter().all(|&b| b == 1), "which was read by then");
+            assert!(read_runs(own, &mut tiled, &[(0, 4096), (PAGE - 4096, PAGE)]), "nothing of it is outside");
+            assert!(tiled[..4096].iter().all(|&b| b == 1) && tiled[PAGE - 4096..].iter().all(|&b| b == 0));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3554,6 +4629,903 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+/// A write to some levels of a texture in write-watched memory has those
+/// levels read and detiled, and the others spared
+/// (`LEONIDA_PARTIAL_DETILE`): through the staging buffers of textures in
+/// memory of the checks' own, on the host. Whatever a refresh read, the
+/// buffer then holds what detiling all of the memory leaves in it (but for
+/// a level whose write the write watch is made to lose, which is read in
+/// its turn). The checks are made in a process of their own, one after
+/// another, and one test waits for them ([`checked`]): what the crate's
+/// other tests do to the process's mappings and to the write watch's
+/// standing asking is not for these to stand, nor what these do to a
+/// process's working set for the others.
+#[cfg(test)]
+mod dirty_mip_detile_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{
+        GetWriteWatch, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
+        PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// The host's write watching (not in windows-sys' memory module).
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    /// The write watch's page, 64 KiB: a level of [`bc7`] is whole pages.
+    const PAGE: usize = crate::watch::PAGE;
+    /// A layer of [`bc7`], from and to in pages: the block its seven
+    /// small levels share, then levels 2, 1 and 0; and all of it.
+    const TAIL: (usize, usize) = (0, 1);
+    const LEVEL2: (usize, usize) = (1, 2);
+    const LEVEL1: (usize, usize) = (2, 6);
+    const LEVEL0: (usize, usize) = (6, 22);
+    const LAYER: usize = 22;
+    /// As many refreshes in a row spare the levels not written; the next
+    /// reads all of the texture once.
+    const SPARED: usize = 16;
+
+    /// 1024x1024 BC7 (16 bytes a block of 4x4 texels) of ten levels in
+    /// 64 KiB tiles, `layers` of it.
+    fn bc7(layers: u32) -> [u32; 14] {
+        [3, 0, 0, 0, 1024, 0, 1024, 10 << 16 | layers, 98, 1, 0, 0x10a, 0, 0]
+    }
+
+    /// The bytes of a level (from and to in pages) of layer `layer`.
+    fn bytes(layer: usize, (from, to): (usize, usize)) -> std::ops::Range<usize> {
+        (layer * LAYER + from) * PAGE..(layer * LAYER + to) * PAGE
+    }
+
+    /// Whether this host's write watch is one a written level is read
+    /// alone by: a page taken anew, for the first time and after it was
+    /// given back, is outside the working set until it is touched, and its
+    /// first touch, a read, is a write to the write watch that leaves it
+    /// in the working set as memory of the process's own. (Where it is
+    /// not, no level is spared: nothing would say that a page holds zeros
+    /// now.) Asked once in a process.
+    pub(super) fn qualifies() -> bool {
+        use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+        static QUALIFIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Of the page at `page`, how many pages the kernel's write watch
+        // has as written and not asked of yet: none, or that one.
+        let noted = |page: *mut u8| {
+            let (mut found, mut count, mut unit) = ([0usize; 2], 2usize, 0u32);
+            // SAFETY: room for two answers.
+            let failed =
+                unsafe { GetWriteWatch(0, page.cast(), 4096, found.as_mut_ptr().cast(), &mut count, &mut unit) } != 0;
+            (!failed && unit == 4096 && (count == 0 || count == 1 && found[0] == page as usize)).then_some(count)
+        };
+        // Whether the page is in the working set, and as memory that can
+        // be shared.
+        let in_set = |page: *mut u8| {
+            // SAFETY: plain data, one entry of the size given; our own
+            // process.
+            unsafe {
+                let mut info: PSAPI_WORKING_SET_EX_INFORMATION = std::mem::zeroed();
+                info.VirtualAddress = page.cast();
+                let size = size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32;
+                let asked = K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size) != 0;
+                let flags = info.VirtualAttributes.Flags;
+                asked.then_some((flags & 1 != 0, flags >> 15 & 1 != 0))
+            }
+        };
+        let first_touch = |page: *mut u8| {
+            matches!(in_set(page), Some((false, _)))
+                && noted(page) == Some(0)
+                // SAFETY: the page below, committed.
+                && unsafe { page.read_volatile() } == 0
+                && noted(page) == Some(1)
+                && in_set(page) == Some((true, false))
+        };
+        // SAFETY: a page of our own, read and written while it is
+        // committed.
+        *QUALIFIES.get_or_init(|| unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let page = VirtualAlloc(std::ptr::null(), 4096, flags, PAGE_READWRITE).cast::<u8>();
+            if page.is_null() {
+                return false;
+            }
+            let noted = first_touch(page) && {
+                page.write_volatile(1);
+                VirtualFree(page.cast(), 4096, MEM_DECOMMIT) != 0
+                    && !VirtualAlloc(page.cast(), 4096, MEM_COMMIT, PAGE_READWRITE).is_null()
+                    && ResetWriteWatch(page.cast(), 4096) == 0
+                    && first_touch(page)
+            };
+            assert_ne!(VirtualFree(page.cast(), 0, MEM_RELEASE), 0);
+            noted
+        })
+    }
+
+    /// Whether a written level is read alone in this process: on a host
+    /// where one can be ([`qualifies`]), with the switch on. The other
+    /// switches are as [`run`] leaves them.
+    fn alone() -> bool {
+        qualifies() && std::env::var_os("LEONIDA_PARTIAL_DETILE").is_none_or(|v| v != "0")
+    }
+
+    /// Has the `len` bytes at `at` (committed, and to be read) held in the
+    /// working set, every page of them touched for it: whether the system
+    /// lets the process, which may hold few pages until it asks for more.
+    /// A page the system took out of the working set has all of a texture
+    /// read, which is not what these tests ask about.
+    pub(super) fn held(at: *const u8, len: usize) -> bool {
+        use windows_sys::Win32::System::Threading::{GetProcessWorkingSetSize, SetProcessWorkingSetSize};
+        const ROOM: usize = 16 << 20;
+        // SAFETY: our own process, and memory the caller vouches for.
+        unsafe {
+            VirtualLock(at.cast(), len) != 0 || {
+                let (process, mut least, mut most) = (GetCurrentProcess(), 0, 0);
+                GetProcessWorkingSetSize(process, &mut least, &mut most) != 0
+                    && SetProcessWorkingSetSize(process, least + len + ROOM, most.max(least + 2 * (len + ROOM))) != 0
+                    && VirtualLock(at.cast(), len) != 0
+            }
+        }
+    }
+
+    /// This thread's read buffer, which a refresh reads into, as it is.
+    fn read_buffer(size: usize) -> Vec<u8> {
+        with_read(size, |read| read.to_vec())
+    }
+
+    /// A check made in a process of its own with others, one after
+    /// another ([`checked`]): its name, what it does, and whether a
+    /// refresh in it is to read a level alone.
+    pub(super) type Check = (&'static str, fn(), bool);
+
+    /// The [`Check`] of a function, by its name.
+    macro_rules! check {
+        ($check:ident, $alone:expr) => {
+            (stringify!($check), $check as fn(), $alone)
+        };
+    }
+    pub(super) use check;
+
+    /// The switches a process of these checks is started without
+    /// ([`run`]).
+    const UNSET: [&str; 4] = ["LEONIDA_INPLACE", "LEONIDA_ASK_ONCE", "LEONIDA_AB", "LEONIDA_COPY_MODE"];
+
+    /// Refreshes that were to read a level alone, in this process
+    /// ([`Watched::due`]).
+    static ALONE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Whether this is a process as [`run`] starts one that is told
+    /// `told`: it has those arguments and no other, [`run`]'s mark, and
+    /// the switches as [`run`] leaves them, with `LEONIDA_PARTIAL_DETILE`
+    /// off only where `off` says one is started so. No other process is
+    /// taken for one, whatever it was started with.
+    fn started(told: &[&str], off: bool) -> bool {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        args == told
+            && std::env::var("LEONIDA_DETILE_CHILD").is_ok_and(|mark| mark == told.join(" "))
+            && UNSET.iter().all(|name| std::env::var_os(name).is_none())
+            && std::env::var_os("LEONIDA_PARTIAL_DETILE").is_none_or(|switch| off && switch == "0")
+    }
+
+    /// Runs this test binary in a process of its own that is told `told`:
+    /// what it printed, what it said of failures, and whether it ended
+    /// well with its one test passed. The switches these checks go by are
+    /// that process's from its start: `LEONIDA_PARTIAL_DETILE` as `switch`
+    /// says (on without one), title memory not the card's too, one asking
+    /// of the write watch a submission, no switch turned meanwhile, copies
+    /// as always.
+    fn run(told: &[&str], switch: Option<&str>) -> (String, String, bool) {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(told).env("LEONIDA_DETILE_CHILD", told.join(" ")).env_remove("LEONIDA_PARTIAL_DETILE");
+        for name in UNSET {
+            run.env_remove(name);
+        }
+        if let Some(switch) = switch {
+            run.env("LEONIDA_PARTIAL_DETILE", switch);
+        }
+        let out = run.output().expect("the run");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let said = text(&out.stdout);
+        let passed = said.lines().any(|line| line.starts_with("test result: ok. 1 passed;"));
+        (said, text(&out.stderr), out.status.success() && passed)
+    }
+
+    /// Why no texture can be staged in write-watched memory here, if none
+    /// can.
+    fn unready() -> Option<&'static str> {
+        if crate::host::host().is_none() {
+            return Some("no host to stage a texture on");
+        }
+        // SAFETY: a page of our own, let go at once.
+        let watched = unsafe {
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            let page = VirtualAlloc(std::ptr::null(), 4096, flags, PAGE_READWRITE);
+            !page.is_null() && VirtualFree(page, 0, MEM_RELEASE) != 0
+        };
+        (!watched).then_some("no write-watched memory to be had")
+    }
+
+    /// For the test `test` (its whole name: the caller), makes `checks` in
+    /// a process of their own, one after another, and `off` in another
+    /// with `LEONIDA_PARTIAL_DETILE=0` (the switch is read once a
+    /// process); fails if a check did, or was not made. `unready` is asked
+    /// in that process first: why nothing can be checked there, if nothing
+    /// can, which is said and is no failure.
+    ///
+    /// One test waits for all of the checks. As tests of their own, all
+    /// waiting for the one process of the checks, fourteen of them kept as
+    /// many of the harness's threads from the crate's other tests, some of
+    /// which fail now and then with fewer at work. On this PC, of 32
+    /// threads: the suite without this change failed in 2 runs of 36 that
+    /// were told to use 18 (a test of `crate::watch`'s guards, one of the
+    /// descriptors'), and in none of 34 with all of them; two earlier
+    /// states of this change, with those fourteen waiting, in 3 runs of 32.
+    pub(super) fn checked(test: &str, checks: &[Check], off: &[Check], unready: fn() -> Option<&'static str>) {
+        let told = ["--exact", test, "--nocapture"];
+        if !started(&told, !off.is_empty()) {
+            for (switch, checks) in [(None, checks), (Some("0"), off)] {
+                if checks.is_empty() {
+                    continue;
+                }
+                let (said, failed, well) = run(&told, switch);
+                // What it said of each check, and of what it could not
+                // check.
+                let lines = || said.lines().filter(|line| line.starts_with("check ") || line.starts_with("SKIP"));
+                lines().for_each(|line| println!("{line}"));
+                let made = |name: &str| lines().any(|line| line == format!("check {name}: ok"));
+                let all = lines().any(|line| line.starts_with("SKIP: ")) || checks.iter().all(|(name, ..)| made(name));
+                assert!(well && all, "{test}:\n{said}\n{failed}");
+            }
+            return;
+        }
+        // (On a line of its own, what follows: a harness of one thread has
+        // begun one with the test's name.)
+        println!();
+        if let Some(why) = unready() {
+            println!("SKIP: {why}");
+            return;
+        }
+        let off_now = std::env::var_os("LEONIDA_PARTIAL_DETILE").is_some();
+        let mut failed = Vec::new();
+        for &(name, check, narrow) in if off_now { off } else { checks } {
+            let before = ALONE.load(Relaxed);
+            let mut passed = std::panic::catch_unwind(check).is_ok();
+            if narrow && !alone() {
+                println!("SKIP {name}: this host's write watch is not one a level is read alone by; all of it was");
+            } else if passed && narrow && ALONE.load(Relaxed) == before {
+                println!("{name}: no refresh was to read a level alone");
+                passed = false;
+            }
+            println!("check {name}: {}", if passed { "ok" } else { "FAILED" });
+            if !passed {
+                failed.push(name);
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    /// Memory a check took for a texture (where it starts), given back
+    /// when the check is done with it, or fails, but for its addresses,
+    /// which the table of placed textures knows the texture by: a check
+    /// leaves nothing held for the next.
+    struct Taken(*mut u8);
+
+    impl Drop for Taken {
+        fn drop(&mut self) {
+            // SAFETY: the memory taken, which nothing reads now.
+            let back = unsafe { VirtualFree(self.0.cast(), 0, MEM_DECOMMIT) } != 0;
+            // (Not said on top of the failure a check is ending with.)
+            assert!(back || std::thread::panicking(), "the texture's memory is given back");
+        }
+    }
+
+    /// A title texture in write-watched memory of the check's own, its
+    /// staging buffer, what its memory holds, and how many more refreshes
+    /// may spare the levels not written.
+    struct Watched {
+        at: *mut u8,
+        texture: This,
+        staging: Arc<Staging>,
+        memory: Vec<u8>,
+        sparing: usize,
+        /// The memory at `at`, given back last: after the texture is no
+        /// longer staged.
+        _taken: Taken,
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            unstage(self.texture);
+        }
+    }
+
+    impl Watched {
+        /// The texture `desc`, read from level `first` on, with something
+        /// in every byte, and refreshed: all of it was read.
+        fn new(desc: [u32; 14], first: u32) -> Watched {
+            let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+            let flags = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            // SAFETY: memory of our own, whose addresses stay.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole, flags, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!at.is_null());
+            let taken = Taken(at);
+            let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+            crate::resource::want_level(texture, 0);
+            let copy = crate::resource::host_copy(texture).unwrap();
+            let staging = staging(texture, &copy, first).unwrap();
+            let memory: Vec<u8> = (0..staging.read).map(|i| (i * 13 + i / 509 + 7) as u8).collect();
+            // SAFETY: the memory above, which holds what is read of the
+            // texture.
+            unsafe { std::ptr::copy_nonoverlapping(memory.as_ptr(), at, memory.len()) };
+            let t = Watched { at, texture, staging, memory, sparing: SPARED, _taken: taken };
+            t.hold();
+            assert_eq!(t.refresh(), t.size(), "the first time all of it is read");
+            assert_eq!(t.refresh(), 0, "and nothing while nothing is written");
+            t
+        }
+
+        /// Has the texture's pages held in the working set ([`held`]):
+        /// every one is there for the next refresh. Not while the title
+        /// has given a page of it back, or may not read one.
+        #[track_caller]
+        fn hold(&self) {
+            assert!(held(self.at, self.size()), "the texture's pages are held in the working set");
+        }
+
+        /// The bytes of the texture's memory that are read.
+        fn size(&self) -> usize {
+            self.staging.read
+        }
+
+        /// The title writes the byte `at` of the texture.
+        fn write(&mut self, at: usize) {
+            self.memory[at] = self.memory[at].wrapping_add(1);
+            // SAFETY: inside the texture's memory.
+            unsafe { self.at.add(at).write_volatile(self.memory[at]) };
+        }
+
+        /// The title lets `bytes` of the texture be read and written, or
+        /// not at all.
+        fn protect(&self, bytes: std::ops::Range<usize>, protection: u32) {
+            let mut old = 0;
+            // SAFETY: whole pages of the texture's memory.
+            let done = unsafe {
+                VirtualProtect(self.at.add(bytes.start).cast(), bytes.len(), protection, &mut old)
+            };
+            assert_ne!(done, 0);
+        }
+
+        /// The title gives `bytes` of the texture back.
+        fn give_back(&mut self, bytes: std::ops::Range<usize>) {
+            // SAFETY: whole pages of the texture's memory, which nothing
+            // reads now.
+            let done = unsafe { VirtualFree(self.at.add(bytes.start).cast(), bytes.len(), MEM_DECOMMIT) };
+            assert_ne!(done, 0);
+            self.memory[bytes].fill(0);
+        }
+
+        /// The title takes `bytes` of the texture anew: zeros.
+        fn take_anew(&self, bytes: std::ops::Range<usize>) {
+            // SAFETY: whole pages of the texture's reservation.
+            let at = unsafe {
+                VirtualAlloc(self.at.add(bytes.start).cast(), bytes.len(), MEM_COMMIT, PAGE_READWRITE)
+            };
+            assert!(!at.is_null());
+        }
+
+        /// What the staging buffer holds.
+        fn staged(&self) -> Vec<u8> {
+            let s = &self.staging;
+            // SAFETY: the staging buffer's mapping, which nothing writes
+            // now.
+            unsafe { std::slice::from_raw_parts(s.data, s.bytes as usize) }.to_vec()
+        }
+
+        /// What detiling all of `memory` leaves in a staging buffer that
+        /// held `staged`: every level of every layer detiled anew, the
+        /// levels of `absent` (a bit each) as zeros.
+        fn detiled(&self, mut staged: Vec<u8>, memory: &[u8], absent: u32) -> Vec<u8> {
+            let s = &self.staging;
+            for (i, (footprint, &rows)) in s.footprints.iter().zip(&s.rows).enumerate() {
+                let (mip, slice) = s.part(i);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let at = footprint.Offset as usize;
+                let len = (pitch * rows as usize * f.Depth as usize).min(staged.len() - at);
+                let linear = &mut staged[at..at + len];
+                if absent >> mip & 1 != 0 {
+                    linear.fill(0);
+                } else {
+                    s.layout.detile(memory, mip, slice, linear, pitch, pitch * rows as usize).unwrap();
+                }
+            }
+            staged
+        }
+
+        /// A refresh: the bytes read. The buffer then holds what detiling
+        /// all of `memory` (the texture's bytes as a read finds them)
+        /// leaves in it, less the levels `absent`, and nothing else of it
+        /// is changed.
+        #[track_caller]
+        fn refresh_to(&self, memory: &[u8], absent: u32) -> usize {
+            let before = self.staged();
+            let read = self.staging.refresh_now();
+            assert!(
+                self.staged() == self.detiled(before, memory, absent),
+                "the staging buffer holds every level as the memory has it"
+            );
+            read
+        }
+
+        /// A refresh of a texture all of whose memory is there.
+        #[track_caller]
+        fn refresh(&self) -> usize {
+            self.refresh_to(&self.memory, 0)
+        }
+
+        /// Whether the kernel's write watch has a write to the texture's
+        /// memory that no asking has taken.
+        fn noted(&self) -> bool {
+            let (mut found, mut count, mut unit) = ([0usize; 1], 1usize, 0u32);
+            // SAFETY: room for one answer, about the texture's own memory.
+            let failed = unsafe {
+                GetWriteWatch(0, self.at.cast(), self.size(), found.as_mut_ptr().cast(), &mut count, &mut unit)
+            } != 0;
+            assert!(!failed, "the texture's memory is write-watched");
+            count != 0
+        }
+
+        /// A refresh after the title gave memory of the texture back or
+        /// took it anew, with no write: the bytes read. By the host's own
+        /// account: where its write watch notes nothing for that, nothing
+        /// is read, as before, and the buffer is as it was; where it notes
+        /// such memory as written, that is read, and the buffer holds what
+        /// the memory does now, less the levels `absent`.
+        #[track_caller]
+        fn unwritten(&self, absent: u32) -> usize {
+            let (before, noted) = (self.staged(), self.noted());
+            let read = self.staging.refresh_now();
+            if noted {
+                assert_ne!(read, 0, "what the write watch notes is read");
+                // (All of it, where no level is read alone.)
+                if self.staging.on_demand || !alone() {
+                    assert_eq!(read, self.size());
+                }
+                assert!(self.staged() == self.detiled(before, &self.memory, absent), "and the buffer holds it");
+            } else {
+                assert_eq!(read, 0, "no write: nothing is read, as before");
+                assert!(self.staged() == before, "and the buffer is as it was");
+            }
+            read
+        }
+
+        /// The title writes the bytes `at`, and the texture is refreshed
+        /// with `other` in every byte of the read buffer before: the bytes
+        /// read. Every page is in the working set for it
+        /// ([`Watched::hold`]).
+        #[track_caller]
+        fn written(&mut self, at: &[usize], other: u8) -> usize {
+            at.iter().for_each(|&at| self.write(at));
+            self.hold();
+            with_read(self.size(), |read| read.fill(other));
+            self.refresh()
+        }
+
+        /// What a refresh after a write to levels of `bytes` in all is to
+        /// read: those, where levels are read alone ([`alone`]) and the
+        /// others may be spared once more; else all of the texture, after
+        /// which they may be for [`SPARED`] refreshes.
+        fn due(&mut self, bytes: usize) -> usize {
+            if !alone() || self.sparing == 0 || bytes == self.size() {
+                self.sparing = SPARED;
+                return self.size();
+            }
+            self.sparing -= 1;
+            ALONE.fetch_add(1, Relaxed);
+            bytes
+        }
+    }
+
+    /// Every page of a texture of two layers is written in turn: the level
+    /// it lies in is read, and no other byte of the read buffer is; all of
+    /// the texture once after every sixteen such; the staging buffer holds
+    /// every level as the memory has it after each.
+    fn a_written_page_has_its_level_read_and_detiled_alone() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        let layout = &t.staging.layout;
+        assert_eq!((size, layout.slice_size as usize, layout.first_tail_mip), (2 * LAYER * PAGE, LAYER * PAGE, 3));
+        let lies = [2, 1, 0].map(|level: usize| layout.mips[level].offset as usize / PAGE);
+        assert_eq!(lies, [LEVEL2.0, LEVEL1.0, LEVEL0.0], "the levels lie as the tests say");
+        let mut whole = 0;
+        for page in 0..size / PAGE {
+            // The read buffer holds something else, as after another
+            // texture's refresh.
+            let other = if page % 2 == 0 { 0xaa } else { 0x55 };
+            let level = [TAIL, LEVEL2, LEVEL1, LEVEL0]
+                .into_iter()
+                .find(|level| (level.0..level.1).contains(&(page % LAYER)))
+                .unwrap();
+            let level = bytes(page / LAYER, level);
+            let read = t.written(&[page * PAGE + page * 997 % PAGE], other);
+            assert_eq!(read, t.due(level.len()), "page {page}: the level it lies in, and no other");
+            if read == size {
+                whole += 1;
+                continue;
+            }
+            let after = read_buffer(size);
+            assert!(after[level.clone()] == t.memory[level.clone()], "page {page}: the level's bytes");
+            let rest = after[..level.start].iter().chain(&after[level.end..]);
+            assert!(rest.copied().all(|b| b == other), "page {page}: nothing else was read");
+        }
+        assert_eq!(whole, if alone() { 2 } else { 44 }, "all of it after every sixteen");
+    }
+
+    /// Levels written that lie apart are read apart, with nothing between
+    /// them; those that lie end to end as one; and with every level
+    /// written all of the texture is read.
+    fn levels_written_apart_are_read_apart() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        // Level 1 of the first layer and level 2 of the second.
+        let (a, b) = (bytes(0, LEVEL1), bytes(1, LEVEL2));
+        let read = t.written(&[a.start + 5, b.start + 4097], 0x3c);
+        assert_eq!(read, t.due(a.len() + b.len()));
+        if read < size {
+            let after = read_buffer(size);
+            assert!(after[a.clone()] == t.memory[a.clone()] && after[b.clone()] == t.memory[b.clone()]);
+            let rest = after[..a.start].iter().chain(&after[a.end..b.start]).chain(&after[b.end..]);
+            assert!(rest.copied().all(|b| b == 0x3c), "nothing around them was read");
+        }
+        // The small levels' block and level 2 lie end to end.
+        let read = t.written(&[bytes(1, TAIL).start + 9, bytes(1, LEVEL2).start + 9], 0xc3);
+        assert_eq!(read, t.due(bytes(1, TAIL).len() + bytes(1, LEVEL2).len()));
+        // Every level of both layers.
+        let every: Vec<usize> = (0..size / PAGE).map(|page| page * PAGE + 1).collect();
+        assert_eq!(t.written(&every, 0), t.due(size));
+        assert_eq!(t.written(&[bytes(0, LEVEL2).start], 0), t.due(PAGE), "and one alone after it");
+    }
+
+    /// A texture read from level 2 on (the larger levels are not the
+    /// title's yet): its parts are level 2 and the seven small levels,
+    /// which share a block and are read together.
+    fn a_texture_read_from_a_later_level_has_its_written_level_read_alone() {
+        let mut t = Watched::new(bc7(1), 2);
+        let size = t.size();
+        assert_eq!((t.staging.first, t.staging.footprints.len(), size), (2, 8, LEVEL2.1 * PAGE));
+        assert_eq!(t.written(&[bytes(0, LEVEL2).start + 100], 0x11), t.due(PAGE), "level 2");
+        assert_eq!(t.written(&[bytes(0, TAIL).start + 100], 0x22), t.due(PAGE), "the small levels");
+    }
+
+    /// A page of a written level cannot be read: all of the texture is
+    /// read, the page as zeros, as before. The buffer is not taken to hold
+    /// every level from then on: when the page is the title's again (which
+    /// no write says), the next write anywhere has all of it read.
+    fn a_written_level_that_cannot_all_be_read_has_the_whole_texture_read() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        assert_eq!(t.written(&[bytes(0, TAIL).start], 0), t.due(PAGE));
+        // A page of level 1 is taken from the title's reach, and another
+        // page of the level is written.
+        let gone = bytes(0, (LEVEL1.0, LEVEL1.0 + 1));
+        t.protect(gone.clone(), PAGE_NOACCESS);
+        t.write(bytes(0, LEVEL1).start + 2 * PAGE + 3);
+        let mut seen = t.memory.clone();
+        seen[gone.clone()].fill(0);
+        assert_eq!(t.refresh_to(&seen, 0), size, "all of it, the page as zeros");
+        assert_eq!(t.refresh_to(&seen, 0), 0, "nothing written since");
+        // The page is the title's again, with no write: nothing says so.
+        t.protect(gone, PAGE_READWRITE);
+        assert_eq!(t.refresh_to(&seen, 0), 0, "as before");
+        // A write to another level: the level's zeros are not taken for
+        // what it holds.
+        t.write(bytes(1, TAIL).start + 3);
+        assert_eq!(t.refresh(), size, "all of it: the level is read again");
+        // And a level is read alone again once a read of all of it has
+        // found every page there: that one, or the next.
+        let reads = [4, 5].map(|byte| t.written(&[bytes(1, TAIL).start + byte], 0));
+        if alone() {
+            assert!(reads == [size, PAGE] || reads == [PAGE, PAGE], "{reads:?}");
+        } else {
+            assert_eq!(reads, [size, size]);
+        }
+    }
+
+    /// The title gives a level's memory back and takes it anew, which is
+    /// no write, and holds zeros there now: the next write to another
+    /// level has all of the texture read, as before, not that level alone.
+    fn a_level_taken_anew_is_read_again_with_the_next_write() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        assert_eq!(t.written(&[bytes(0, TAIL).start], 0), t.due(PAGE));
+        t.give_back(bytes(0, LEVEL1));
+        t.take_anew(bytes(0, LEVEL1));
+        if t.unwritten(0) != 0 {
+            // A host that notes memory taken anew as written has read the
+            // level by now: it waits for no write. The next write is read
+            // all the same, alone or with all of it.
+            t.write(bytes(1, LEVEL2).start + 1);
+            let read = t.refresh();
+            assert!(if alone() { read > 0 } else { read == size }, "{read}");
+            return;
+        }
+        t.write(bytes(1, LEVEL2).start + 1);
+        assert_eq!(t.refresh(), size, "all of it: the level is zeros now");
+        // (That read was the first touch of the level's new pages, which
+        // the write watch notes as a write where levels are read alone:
+        // all is read once more, and every page is found there.)
+        t.hold();
+        let again = t.refresh();
+        assert!(again == size || again == 0 && !alone(), "{again}");
+        t.sparing = SPARED;
+        assert_eq!(t.written(&[bytes(1, LEVEL2).start + 2], 0), t.due(PAGE), "and a level alone again");
+    }
+
+    /// Levels on demand: a level becomes the title's, or ceases to be,
+    /// with no byte of it written, and is judged when the texture is
+    /// detiled. All of such a texture is read with every write, as before.
+    fn a_texture_with_levels_on_demand_is_read_whole() {
+        let mut t = Watched::new(bc7(1), 0);
+        let size = t.size();
+        assert_eq!(t.written(&[bytes(0, TAIL).start], 0), t.due(PAGE));
+        // On demand from here (out of the table: the buffer is this
+        // test's alone), after a refresh that read a level alone.
+        unstage(t.texture);
+        Arc::get_mut(&mut t.staging).expect("this test's alone").on_demand = true;
+        let held = |t: &Watched| t.staging.detiled.load(Relaxed) & 0x3ff;
+        t.write(bytes(0, TAIL).start + 1);
+        assert_eq!(t.refresh(), size, "all of it");
+        assert_eq!(held(&t), 0x3ff, "every level is the title's");
+        // Level 0 ceases to be the title's: nothing says so until the
+        // texture is detiled again, which a write to another level makes.
+        t.give_back(bytes(0, LEVEL0));
+        t.unwritten(1);
+        t.write(bytes(0, TAIL).start + 2);
+        assert_eq!(t.refresh_to(&t.memory, 1), size, "all of it, level 0 as zeros");
+        assert_eq!(held(&t), 0x3fe, "level 0 is not the title's");
+        // And it is the title's again, zeros in it.
+        t.take_anew(bytes(0, LEVEL0));
+        t.unwritten(0);
+        t.write(bytes(0, TAIL).start + 3);
+        assert_eq!(t.refresh(), size, "all of it, level 0 with it");
+        assert_eq!(held(&t), 0x3ff);
+    }
+
+    /// A texture of more parts than there is a bit for, a 3D texture (a
+    /// level of which lies in every depth slice's bytes), and one whose
+    /// levels all share a block: all of it is read with every write, as
+    /// before.
+    fn a_texture_whose_parts_do_not_lie_apart_is_read_whole() {
+        // 256x256 BC7 of nine levels and eight layers in 4 KiB tiles;
+        // 64x64x16 texels of four bytes in three levels, row after row;
+        // and 64x64 BC7 of seven levels in 64 KiB tiles.
+        let array = [3, 0, 0, 0, 256, 0, 256, 9 << 16 | 8, 98, 1, 0, 0x105, 0, 0];
+        let volume = [4, 0, 0, 0, 64, 0, 64, 3 << 16 | 16, 28, 1, 0, 1, 0, 0];
+        let small = [3, 0, 0, 0, 64, 0, 64, 7 << 16 | 1, 98, 1, 0, 0x10a, 0, 0];
+        for (desc, parts) in [(array, 72), (volume, 3), (small, 7)] {
+            let mut t = Watched::new(desc, 0);
+            let size = t.size();
+            assert_eq!(t.staging.footprints.len(), parts);
+            for at in [0, size / 2, size - 1] {
+                assert_eq!(t.written(&[at], 0x77), size, "{parts} parts, byte {at}");
+            }
+        }
+    }
+
+    /// A write whose note the kernel no longer has when the write watch
+    /// asks (as when the title resets the page) is not seen while other
+    /// levels are written and read alone: its level is read with all of
+    /// the texture in its turn, by the seventeenth refresh that finds a
+    /// write.
+    fn a_write_the_write_watch_lost_is_read_with_the_whole_texture_in_its_turn() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        // Level 1 is written, and the kernel made to forget it.
+        let lost = bytes(0, LEVEL1);
+        let before = t.memory.clone();
+        t.write(lost.start + 9);
+        // SAFETY: the level's pages.
+        assert_eq!(unsafe { ResetWriteWatch(t.at.add(lost.start).cast(), lost.len()) }, 0);
+        assert_eq!(t.refresh_to(&before, 0), 0, "nothing noted: nothing read, as before");
+        // Another level is written, time after time.
+        let mut whole = 0;
+        for write in 0..=SPARED {
+            t.write(bytes(1, LEVEL2).start + write);
+            t.hold();
+            let due = t.due(PAGE);
+            // Read alone, it leaves level 1 as the buffer had it.
+            let mut seen = t.memory.clone();
+            if due < size {
+                seen[lost.clone()].copy_from_slice(&before[lost.clone()]);
+            }
+            assert_eq!(t.refresh_to(&seen, 0), due, "write {write}");
+            whole += usize::from(due == size);
+        }
+        assert_eq!(whole, if alone() { 1 } else { SPARED + 1 }, "all of it in its turn");
+        assert_eq!(t.refresh(), 0, "and the buffer holds the level");
+    }
+
+    /// `LEONIDA_PARTIAL_DETILE=0` (read once, so in a process that has it
+    /// from its start): all of the texture is read with every write, as
+    /// before.
+    fn with_the_switch_off_the_whole_texture_is_read() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        assert!(!alone());
+        for page in [0, 1, 5, 21, 22, 43] {
+            assert_eq!(t.written(&[page * PAGE + 9], 0x33), size, "page {page}");
+        }
+    }
+
+    /// A write of the title's after a submission's one asking
+    /// ([`crate::watch::ask_once`]) is not in that asking's answer, which
+    /// stands: its level is read all the same, with the levels the answer
+    /// names, and again after the next asking, which finds the write.
+    fn a_level_written_after_the_standing_asking_is_read_with_those_it_names() {
+        /// A submission's one asking, which stands until this goes.
+        struct Asking;
+        impl Drop for Asking {
+            fn drop(&mut self) {
+                crate::watch::ask_once_end();
+            }
+        }
+        assert!(crate::watch::once(), "one asking a submission");
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        assert_eq!(t.written(&[bytes(0, TAIL).start], 0), t.due(PAGE));
+        // The submission's one asking, which stands.
+        let (start, end) = (t.at as usize, t.at as usize + size);
+        crate::watch::ask_once(&[(start, end)]);
+        let asking = Asking;
+        let standing = crate::watch::asked(start, end).expect("the asking stands").0;
+        // The title writes level 1 after it; then we write level 2 of the
+        // other layer, and say so.
+        let (theirs, ours) = (bytes(0, LEVEL1), bytes(1, LEVEL2));
+        t.write(theirs.start + 7);
+        t.write(ours.start + 7);
+        crate::watch::wrote(start + ours.start + 7, 1);
+        let told = crate::watch::asked(start, end).expect("it stands yet");
+        assert!(told.0 > standing, "our write moved its number");
+        let newer = |page: usize| told.1.iter().any(|&(p, asked)| p == page && asked > standing);
+        let named = (newer((start + ours.start) / PAGE), newer((start + theirs.start) / PAGE));
+        assert_eq!(named, (true, false), "and it names ours alone");
+        t.hold();
+        assert_eq!(t.refresh(), t.due(theirs.len() + ours.len()), "both levels, and no other");
+        assert_eq!(t.refresh(), 0, "nothing more while the asking stands");
+        // The asking ends, and the next finds both writes.
+        drop(asking);
+        t.hold();
+        assert_eq!(t.refresh(), t.due(theirs.len() + ours.len()));
+    }
+
+    /// A refresh that begins while the runtime changes a mapping (an odd
+    /// count of its changes, and the same when the read is done) reads all
+    /// of the texture, as before, and no level is spared by it: the next
+    /// write has all of it read once more, and then a level alone again.
+    fn a_refresh_while_a_mapping_changes_reads_the_whole_texture() {
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        assert_eq!(t.written(&[bytes(0, TAIL).start], 0), t.due(PAGE));
+        let changing = crate::watch::title_memory_remapping();
+        assert_eq!(t.written(&[bytes(0, LEVEL2).start], 0), size, "a mapping is changing: all of it");
+        drop(changing);
+        t.sparing = 0;
+        assert_eq!(t.written(&[bytes(0, LEVEL2).start + 1], 0), t.due(PAGE), "no level is spared by that read");
+        assert_eq!(t.written(&[bytes(0, LEVEL2).start + 2], 0), t.due(PAGE), "then the level alone");
+    }
+
+    /// The checks of this module, in a process of their own ([`checked`]).
+    #[test]
+    fn the_levels_written_are_read_alone_and_all_of_a_texture_as_before() {
+        let checks = [
+            check!(a_written_page_has_its_level_read_and_detiled_alone, true),
+            check!(levels_written_apart_are_read_apart, true),
+            check!(a_texture_read_from_a_later_level_has_its_written_level_read_alone, true),
+            check!(a_written_level_that_cannot_all_be_read_has_the_whole_texture_read, true),
+            check!(a_level_taken_anew_is_read_again_with_the_next_write, true),
+            check!(a_texture_with_levels_on_demand_is_read_whole, true),
+            check!(a_texture_whose_parts_do_not_lie_apart_is_read_whole, false),
+            check!(a_write_the_write_watch_lost_is_read_with_the_whole_texture_in_its_turn, true),
+            check!(a_level_written_after_the_standing_asking_is_read_with_those_it_names, true),
+            check!(a_refresh_while_a_mapping_changes_reads_the_whole_texture, true),
+        ];
+        let off = [check!(with_the_switch_off_the_whole_texture_is_read, false)];
+        let test = "texture::dirty_mip_detile_tests::the_levels_written_are_read_alone_and_all_of_a_texture_as_before";
+        checked(test, &checks, &off, unready);
+    }
+
+    /// How long a write to one level of a 1024x1024 texture of two layers
+    /// (2.8 MB) takes to be in the staging buffer: with the level read and
+    /// detiled alone, with all of the texture read in its turn (every
+    /// seventeenth write), over both, and with all of it read at every
+    /// write (as a refresh for a bake reads it, and every refresh did).
+    /// And a write to every level: all of it with a look at every page,
+    /// for the next refreshes to spare by, against the read as it was. For
+    /// `cargo test --release -p leonida-gpu
+    /// a_written_level_against_the_whole_texture -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn a_written_level_against_the_whole_texture() {
+        const ROUNDS: usize = 17 * 16;
+        // (In a process of its own, as the checks: it holds pages.)
+        let name = "texture::dirty_mip_detile_tests::a_written_level_against_the_whole_texture";
+        let told = ["--exact", name, "--nocapture", "--include-ignored"];
+        if !started(&told, false) {
+            let (said, failed, well) = run(&told, None);
+            let lines = said.lines().filter(|line| line.starts_with("a write to") || line.starts_with("SKIP"));
+            lines.for_each(|line| println!("{line}"));
+            assert!(well, "{said}\n{failed}");
+            return;
+        }
+        // (On a line of its own, as [`checked`] has it.)
+        println!();
+        if let Some(why) = unready() {
+            println!("SKIP: {why}");
+            return;
+        }
+        let mut t = Watched::new(bc7(2), 0);
+        let size = t.size();
+        // A refresh after a write to the bytes `at`, for a bake or not:
+        // its microseconds, and the bytes it read.
+        let timed = |t: &mut Watched, at: &[usize], bake: bool| {
+            at.iter().for_each(|&at| t.write(at));
+            t.staging.exact.store(bake, Relaxed);
+            let started = std::time::Instant::now();
+            let read = t.staging.refresh_now();
+            (started.elapsed().as_secs_f64() * 1e6, read)
+        };
+        // Microseconds over refreshes.
+        let mean = |(us, refreshes): (f64, usize)| match refreshes {
+            0 => "no samples".to_string(),
+            n => format!("{:.0} us ({n} refreshes)", us / n as f64),
+        };
+        let levels = [("the small levels", TAIL), ("level 2", LEVEL2), ("level 1", LEVEL1), ("level 0", LEVEL0)];
+        for (name, level) in levels {
+            let at = bytes(0, level).start;
+            // Of the level alone, of all of it in its turn, and of all of
+            // it at every write.
+            let mut took = [(0.0, 0usize); 3];
+            for bake in [false, true] {
+                // (The first after a refresh of all of it for a bake reads
+                // all of it once more.)
+                t.written(&[at], 0);
+                for round in 0..ROUNDS {
+                    let (us, read) = timed(&mut t, &[at + round], bake);
+                    assert!(read == size || !bake && read == bytes(0, level).len(), "{read}");
+                    let which = if bake { 2 } else { usize::from(read == size) };
+                    took[which] = (took[which].0 + us, took[which].1 + 1);
+                }
+            }
+            println!(
+                "a write to {name} ({} KiB): read alone {}, with all of it in its turn {}, {:.0} us a write over \
+                 both; with all of it at every write {}",
+                bytes(0, level).len() >> 10,
+                mean(took[0]),
+                mean(took[1]),
+                (took[0].0 + took[1].0) / ROUNDS as f64,
+                mean(took[2])
+            );
+        }
+        // Every level written: all of it is read either way. Two textures
+        // by turns: one refreshed as any is, with levels to spare after
+        // each read of all of it (a texture written whole time after
+        // time), and one as for a bake.
+        let mut baked = Watched::new(bc7(2), 0);
+        let every: Vec<usize> = (0..size / PAGE).map(|page| page * PAGE).collect();
+        let mut took = [(0.0, 0usize); 2];
+        t.written(&every, 0);
+        for round in 0..ROUNDS {
+            let at: Vec<usize> = every.iter().map(|at| at + 1 + round).collect();
+            for (bake, t) in [&mut t, &mut baked].into_iter().enumerate() {
+                let (us, read) = timed(t, &at, bake == 1);
+                assert_eq!(read, size);
+                took[bake] = (took[bake].0 + us, took[bake].1 + 1);
+            }
+        }
+        println!(
+            "a write to every level ({} KiB): {} with a look at every page, {} as it was",
+            size >> 10,
+            mean(took[0]),
+            mean(took[1])
+        );
     }
 }
 
