@@ -2834,9 +2834,11 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             )
         } != 0;
         for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
+            // Bit 0 of the answer: the page is in the working set; bits 4 to 14 its protection then, and a
+            // page that may not be touched or is a guard (`PAGE_NOACCESS`, `PAGE_GUARD`) is left to the read.
             // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            let flags = unsafe { entry.VirtualAttributes.Flags };
+            let valid = asked && flags & 1 != 0 && (flags >> 4) & 0x101 == 0;
             let mut byte = [0u8];
             if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 there += 1;
@@ -2847,6 +2849,34 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         page += n;
     }
     (there, of)
+}
+
+/// Whether the page at `at` is one that can be shared (a mapping or an image), `None` if the kernel does
+/// not say. `false` is private memory, and also what an address with no page, or a page of a mapping never
+/// touched, may answer: enough for a line of the log. One question about one page (`QueryWorkingSetEx`),
+/// without the walk to the end of the run of pages that `VirtualQuery` finds the type with.
+pub(crate) fn shared(at: usize) -> Option<bool> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: one entry of the size given; our own process.
+    let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // Bit 15 of the answer, whether the page is in the working set or not: it can be shared.
+    // SAFETY: plain data the query filled in.
+    asked.then(|| unsafe { info.VirtualAttributes.Flags } & (1 << 15) != 0)
+}
+
+/// How many bytes from `at` on can be read without a gap, `len` at most: [`readable`]'s answer in bytes, for
+/// a caller that reads as far as the memory goes.
+pub(crate) fn readable_bytes(at: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    const KERNEL_PAGE: usize = 4096;
+    let (there, of) = readable(at, len, true);
+    if there == of { len } else { (there * KERNEL_PAGE).saturating_sub(at % KERNEL_PAGE) }
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
@@ -3449,6 +3479,31 @@ mod prelude_upload_tests {
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn a_page_says_whether_it_is_private_or_a_mapping() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE,
+            UnmapViewOfFile, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a page of our own and a view of a mapping of our own, each written once and freed below.
+        unsafe {
+            let private = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!private.is_null());
+            private.cast::<u8>().write(1);
+            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 4096, std::ptr::null());
+            assert!(!mapping.is_null());
+            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 4096);
+            assert!(!view.Value.is_null());
+            view.Value.cast::<u8>().write(1);
+            assert_eq!(super::shared(private as usize), Some(false));
+            assert_eq!(super::shared(view.Value as usize), Some(true));
+            UnmapViewOfFile(view);
+            CloseHandle(mapping);
+            VirtualFree(private, 0, MEM_RELEASE);
+        }
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

@@ -392,9 +392,8 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
-/// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
-fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+/// [`readable_len`] as `VirtualQuery` says it, region by region: the way it was asked before.
+fn readable_len_by_query(addr: u64, max_bytes: u64) -> u64 {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -423,6 +422,8 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     if addr == 0 || max_bytes == 0 {
         return 0;
     }
+    #[cfg(test)]
+    REGION_QUERIES.fetch_add(1, Ordering::Relaxed);
     // Views the runtime keeps in its books alone (`LEONIDA_SOFT_VIEWS`) are
     // placeholders to Windows until something touches them: make them
     // mappings of the host's before asking about the pages, as every touch
@@ -451,8 +452,35 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     cur.saturating_sub(addr)
 }
 
+/// How often [`readable_len_by_query`] asked, for the test that the default does not.
+#[cfg(test)]
+static REGION_QUERIES: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes from `addr` on the CPU can read without a gap, `max_bytes` at most.
+///
+/// Asked page by page (`crate::texture::readable_bytes`: the working set's own
+/// answer for up to 256 pages a call, no walk). `VirtualQuery` finds the end
+/// of the run of pages in one state by walking the page tables, and the
+/// title's vertex and index buffers lie in pools of gigabytes: with the camera
+/// moving, one question of a BLAS batch took 21 to 25 ms (two in a row for one
+/// mesh), and the submitting thread's write-watch askings stood behind the
+/// walk for as long, 47 ms for a range of 64 KiB (`crate::texture::by_query`
+/// has the same of the textures' pass). `LEONIDA_HW_RT_REGION_QUERY=1` asks
+/// `VirtualQuery`, as before.
+fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+    if addr == 0 || max_bytes == 0 {
+        return 0;
+    }
+    if crate::asked!("LEONIDA_HW_RT_REGION_QUERY") {
+        return readable_len_by_query(addr, max_bytes);
+    }
+    let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    crate::texture::readable_bytes(addr as usize, max) as u64
+}
+
+/// Whether all of `[addr, addr + len)` is title memory the CPU can read.
 fn title_readable(addr: u64, len: u64) -> bool {
-    len > 0 && readable_len(addr, len) >= len
+    len != 0 && readable_len(addr, len) >= len
 }
 
 #[inline]
@@ -4512,6 +4540,50 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_memory_is_asked_about_page_by_page() {
+        use super::{REGION_QUERIES, readable_len, title_readable};
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        // Three pages reserved: the first two committed (one of them read-only), the third not.
+        // SAFETY: a reservation of our own, committed in part, freed below.
+        let at = unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!at.is_null());
+            assert!(!VirtualAlloc(at, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc(at.byte_add(PAGE), PAGE, MEM_COMMIT, PAGE_READONLY).is_null());
+            at as u64
+        };
+        let page = PAGE as u64;
+        let walks = REGION_QUERIES.load(Ordering::Relaxed);
+        assert!(title_readable(at, 1));
+        assert!(title_readable(at, 2 * page), "both committed pages, to their last byte");
+        assert!(title_readable(at + 100, page), "across the two");
+        assert!(!title_readable(at, 2 * page + 1), "a byte into the page that is not there");
+        assert!(!title_readable(at + 2 * page, 1));
+        assert!(!title_readable(at + page, u64::MAX), "a length that wraps");
+        assert!(!title_readable(0, 1) && !title_readable(at, 0));
+        assert_eq!(readable_len(at, 3 * page), 2 * page, "as far as the pages go");
+        assert_eq!(readable_len(at + 100, 3 * page), 2 * page - 100);
+        assert_eq!(readable_len(at + 2 * page, page), 0);
+        // The walk to the end of the run of pages (`VirtualQuery`) is what stalled the frame.
+        assert_eq!(REGION_QUERIES.load(Ordering::Relaxed), walks, "VirtualQuery asked");
+        // A page that is in the working set and may no longer be touched is not readable either.
+        // SAFETY: the first page, committed read-write above: written once, then closed.
+        unsafe {
+            (at as *mut u8).write(1);
+            assert!(title_readable(at, 1));
+            let mut before = 0;
+            assert_ne!(VirtualProtect(at as *const _, PAGE, PAGE_NOACCESS, &mut before), 0);
+        }
+        assert!(!title_readable(at, 1), "a page closed after it was touched");
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn an_aabb_range_ends_with_its_last_box() {
         use super::aabb_span;

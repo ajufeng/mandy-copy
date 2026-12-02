@@ -1731,6 +1731,27 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   a later flight was at them and fetched again whole), 61,000: the pieces caught in between are a small part of
   it, and what else puts card bytes there that never come back is not found yet.
 
+### Walking with hardware ray tracing: frames that stood behind `VirtualQuery` (2026-12-02)
+
+RTX 4090, i9-13900K, Series X profile, 2560x1440, `-HardwareRT -NoFrameGen`, a scripted walk with camera turns
+(`LEONIDA_KEYS`) of 110 s, a timeline of 12 frames every 3 s (`LEONIDA_TIMELINE`), the switch by turns of 5 s
+(`LEONIDA_AB`). Frames of the walk are 40-50 ms with the card running 37-45 ms of each; among them stand frames of
+55-65 ms, and in those the submitting thread waits in `GetWriteWatch` for 21-47 ms at a time for a range of 64 KiB.
+Each such wait lies beside a `VirtualQuery` of 21-36 ms on another thread: the query walks the page tables to the
+end of the run of pages in the title's pools and the write watch's askings stand behind it (the same as
+`crate::texture::by_query` found of the textures' pass). Two callers:
+
+- `hwrt.rs`, a batch of bottom-level builds asking whether a geometry's title memory can be read: two walks in a
+  row, 47-48 ms for the batch. Over two runs, with the walk (`LEONIDA_HW_RT_REGION_QUERY=1`) 11 of 38 timelines
+  held one; asked page by page (`crate::texture::readable_bytes`, the default now) 0 of 33, the one timeline that
+  straddled a turn of the switch left out.
+- `copystat.rs`, the frame meter's five-second lines naming the kind of memory of the ten ranges most copied from:
+  one walk of 24-28 ms each time, in 4 of 36 timelines of the run before. Asked of the page
+  (`crate::texture::shared`), none in the 36 of the run after.
+
+Not changed by this: the frames between are the card's (37-45 ms of work a frame while walking), so the walk stays
+above 33 ms.
+
 ## Mesh programs on 32-lane waves, and their own output counts (2026-11-28)
 
 The indirect mesh draws (ExecuteIndirect kind 10) are 26 to 35 ms of a timing run's 53 to 65 ms frame on the

@@ -1492,14 +1492,16 @@ pub(crate) fn log(frames: f64) {
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-        let kind = info.Type;
+        // Asked of the page, not of `VirtualQuery`: its walk to the end of the run of pages took 21-28 ms for
+        // one of these ten in the title's pools, every five seconds, and the submitting thread's write-watch
+        // askings stood behind it for as long (a frame of 62 ms among frames of 44).
+        let kind = match crate::texture::shared(src as usize) {
+            Some(true) => "shareable",
+            Some(false) => "private or untouched",
+            None => "not said",
+        };
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  copied from {src:#x}+{len:#x} ({kind} memory): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
