@@ -1326,7 +1326,8 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Leonida (diagnostics): host lists ([`Host::new_list`]) and preludes
-/// ([`Host::make_prelude`]: an allocator and a list each) made since the
+/// ([`Host::make_prelude`]: an allocator and a list each; a host list's own,
+/// [`Host::make_list_prelude`], a list) made since the
 /// frame-rate line before, by who made them ([`maker`]): how many, and the
 /// nanoseconds it took. One is made when the pool of reset lists has none
 /// (`crate::list::fresh_list`), and a list made anew makes its prelude at its
@@ -1810,11 +1811,18 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
-/// A host command list and its allocator, always used together.
+/// A host command list: each recording in it takes a command allocator
+/// ([`recorders`]).
 pub(crate) struct HostList {
-    /// With when it was made ([`now_ms`]): [`allocator_trim`] takes an old
-    /// one anew at the list's reset.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// The recordings of the list and of its prelude in the command
+    /// allocators ([`recorders`]), over at its next reset (its submissions
+    /// have run) or when it goes: the last is the open one while it records.
+    recordings: Mutex<Vec<recorders::Recording>>,
+    /// [`HostList::retire`] ran and the list was not opened since.
+    retired: std::sync::atomic::AtomicBool,
+    /// Its allocator of its own with `LEONIDA_ALLOCATOR_RING=0`
+    /// ([`recorders::Recording::home_slot`]).
+    home: Option<usize>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1883,17 +1891,41 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        // A list let go while it records is closed first: its allocator may
+        // reset (with `recordings`, right after this) only once no list
+        // records into it, and the list object may live on in a clone.
+        let recordings = self.recordings.get_mut().unwrap_or_else(|e| e.into_inner());
+        if recordings.last().is_some_and(recorders::Recording::is_open) {
+            // SAFETY: our list, open; what it recorded never runs.
+            let _ = unsafe { self.list.Close() };
+            if let Some(open) = recordings.last_mut() {
+                open.ended();
+            }
+        }
+        // Its recordings are over once the submissions running now have run
+        // (a list let go is not always one whose run was waited for): their
+        // allocators, shared, must not take other lists' commands before.
+        if !recordings.is_empty() {
+            retire(std::mem::take(recordings));
+        }
+        // Its allocators of its own go once their recordings are over.
+        if let Some(home) = self.home {
+            recorders::Recording::forget_home(home);
+        }
+        if let Some(Some((Some(home), _))) = self.prelude.get() {
+            recorders::Recording::forget_home(*home);
+        }
+    }
+}
+
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// A host list's own prelude: its allocator with when it was made
-/// ([`now_ms`]), as the list's own ([`allocator_trim`]).
-type ListPrelude = (Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList);
-
-/// A prelude just made, as a host list keeps it.
-fn list_prelude((allocator, list): Prelude) -> ListPrelude {
-    (Mutex::new((allocator, now_ms())), list)
-}
+/// A host list's own prelude: a closed list, and its allocator of its own
+/// with `LEONIDA_ALLOCATOR_RING=0` ([`recorders`]).
+type ListPrelude = (Option<usize>, ID3D12GraphicsCommandList);
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -3057,39 +3089,21 @@ fn take_batch_scratch() -> Option<ID3D12Resource> {
     Some(made)
 }
 
-/// Whether host command allocators are taken anew now and then
+/// Whether host lists that waited idle that long are let go
 /// (`LEONIDA_ALLOCATOR_TRIM=1`; off by default), and after how many seconds
-/// (`LEONIDA_ALLOCATOR_TRIM_S`, 30, 5 to 3600).
+/// (`LEONIDA_ALLOCATOR_TRIM_S`, 30, 5 to 3600): `crate::list`'s pool is last
+/// in, first out, so its oldest are the surplus of a spike.
 ///
-/// A D3D12 command allocator never gives back the memory of the most its
-/// list ever recorded into it: a list that once took a loading frame's
-/// commands keeps that for the run. In the play session of 2026-11-27 here
-/// 1,589 host lists alive stood for about 5.5 GB of the process's private
-/// memory; where the switch comes from, 1,600 allocators (host lists and
-/// their preludes) held about 2.3 GB.
-///
-/// With the switch a list's reset, and a prelude before it records again
-/// (the only moments its allocator holds nothing that runs), takes a new
-/// allocator when the one it has is that old, and the old one goes behind
-/// the submissions still running ([`retire`]). Host lists that waited idle
-/// for that long go too, with their allocators (`crate::list`'s pool: the
-/// lists a spike left over are at its bottom and are not reset again). A
-/// title's list that it does not reset keeps its allocator: only resets
-/// swap.
-///
-/// What it costs: a new allocator grows again as its list records, a few
-/// calls into the driver each time, for every list once in that many
-/// seconds. Off until a run says what the memory lines and the frame times
-/// make of it.
+/// The switch also took each list's and prelude's allocator anew when it was
+/// that old, for the memory an allocator keeps of its largest recording. It
+/// moved little (findings.md: private bytes 30.7 -> 30.1 GB): the driver keeps
+/// what an allocator lets go for itself. Allocators are shared now
+/// ([`recorders`]), and that part is gone.
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA 64d4931 (`VICTORY_ALLOCATOR_TRIM`;
 /// there the memory stack by skornuta, skornuta/victory-memory-stack
 /// 57fb136, patches 13 and 17).
 pub(crate) fn allocator_trim() -> Option<u64> {
-    #[cfg(test)]
-    if let Some(secs) = TEST_ALLOCATOR_TRIM.get() {
-        return Some(secs);
-    }
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
         std::env::var_os("LEONIDA_ALLOCATOR_TRIM")
@@ -3098,70 +3112,33 @@ pub(crate) fn allocator_trim() -> Option<u64> {
     })
 }
 
-#[cfg(test)]
-thread_local! {
-    /// A test's [`allocator_trim`], for its thread only.
-    static TEST_ALLOCATOR_TRIM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
 /// [`allocator_trim`]'s seconds for a value of `LEONIDA_ALLOCATOR_TRIM_S`.
 fn allocator_trim_secs(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(30u64).clamp(5, 3600)
 }
 
-/// Whether an allocator made at `made` is taken anew at `now` (both
-/// [`now_ms`]) with a trim of `secs` seconds.
-fn allocator_old(made: u64, now: u64, secs: u64) -> bool {
-    now.saturating_sub(made) >= secs * 1000
-}
-
-/// Since the last frame-rate line: host lists' allocators and preludes'
-/// allocators taken anew, and idle host lists let go ([`allocator_trim`]).
-pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a
-/// new one if it is old enough, and the old one is retired. Whether it was
-/// (the new one needs no reset). To be called only where the allocator's
-/// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, which: usize) -> bool {
-    let Some(secs) = allocator_trim() else {
-        return false;
-    };
-    let now = now_ms();
-    if !allocator_old(*made, now, secs) {
-        return false;
-    }
-    // The old one serves on if no new one is to be had, and is asked about
-    // again that much later.
-    *made = now;
-    let Some(host) = host() else {
-        return false;
-    };
-    // SAFETY: plain object creation.
-    let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
-    let Ok(fresh) = fresh else {
-        return false;
-    };
-    retire(std::mem::replace(allocator, fresh));
-    ALLOCATOR_TRIMS[which].fetch_add(1, Ordering::Relaxed);
-    true
-}
+/// Idle host lists let go since the last frame-rate line ([`allocator_trim`]).
+pub(crate) static IDLE_LISTS_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// For the frame-rate line: what [`allocator_trim`] did since the last one,
-/// if anything.
+/// if anything; and what the allocators lists record into are now
+/// ([`recorders`]).
 fn allocator_trim_line() {
-    let t: Vec<u64> = ALLOCATOR_TRIMS.iter().map(|t| t.swap(0, Ordering::Relaxed)).collect();
-    if t.iter().all(|&n| n == 0) {
-        return;
+    let n = IDLE_LISTS_LET_GO.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        tracing::info!("idle host lists let go since the last line (LEONIDA_ALLOCATOR_TRIM=1): {n}");
     }
-    tracing::info!(
-        "command allocators taken anew since the last line (LEONIDA_ALLOCATOR_TRIM=1): {} of host lists at their resets, {} of preludes; \
-         {} idle host lists let go",
-        t[0],
-        t[1],
-        t[2]
-    );
+    static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if recorders::on() && LINES.fetch_add(1, Ordering::Relaxed).is_multiple_of(12) {
+        let [shared, open, empty, waiting, s1, s10, s60] = recorders::census();
+        let [made, resets, appended] = recorders::COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tracing::info!(
+            "command allocators lists record into (LEONIDA_ALLOCATOR_RING): {shared} shared, {open} another list may \
+             record in, {empty} empty, {waiting} with recordings not over (of them begun over 1 s ago {s1}, 10 s \
+             {s10}, 60 s {s60}); since the start {made} made, {resets} resets, {appended} recordings begun in an \
+             allocator another list had closed in"
+        );
+    }
 }
 
 /// For the frame-rate line: what [`batch_pool`] did per frame, if a batch
@@ -5986,6 +5963,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+pub(crate) mod recorders;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod buffers_made;
 mod card_steps;
@@ -6389,6 +6367,13 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        let list = self.new_closed_list()?;
+        list.open()?;
+        Ok(list)
+    }
+
+    /// A new list, closed: the next call on it is a reset.
+    pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6437,73 +6422,110 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude().map(list_prelude));
+    /// A host list's prelude ([`ListPrelude`]): a closed list that records
+    /// in the allocators ([`recorders`]).
+    fn make_list_prelude(&self) -> Option<ListPrelude> {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let made = self.closed_list().and_then(|list| {
+            let home = if recorders::on() {
+                None
+            } else {
+                Some(recorders::Recording::home_slot(&self.device).ok_or_else(|| {
+                    windows::core::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, "no command allocator")
+                })?)
+            };
+            Ok((home, list))
+        });
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        count_made(1, started);
+        match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
             }
-            #[cfg(feature = "diagnostics")]
-            let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
-            let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
-            #[cfg(feature = "diagnostics")]
-            let indirects = indirects::Shared::default();
-            #[cfg(feature = "diagnostics")]
-            if dred_on() || dred_light() {
-                static NUMBER: AtomicU32 = AtomicU32::new(0);
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                name(&list, || format!("leonida host list {number}"));
-                let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                if number.is_multiple_of(256) {
-                    all.retain(|_, l| l.0.strong_count() > 0);
-                }
-                all.insert(
-                    number,
-                    (
-                        std::sync::Arc::downgrade(&notes),
-                        std::sync::Arc::downgrade(&pipelines),
-                        std::sync::Arc::downgrade(&indirects),
-                    ),
-                );
-            }
-            Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
-                list,
-                deferred: Mutex::default(),
-                scratch: Mutex::default(),
-                states: Mutex::default(),
-                twins: Mutex::default(),
-                prelude,
-                pipelines,
-                #[cfg(feature = "diagnostics")]
-                indirects,
-                budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
-                indirect_args: Mutex::default(),
-                batch_args: Mutex::default(),
-                coming: Mutex::default(),
-                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
-                resets: std::sync::atomic::AtomicU64::new(0),
-                hudless: std::sync::atomic::AtomicU64::new(0),
-                gbuffer: Mutex::new(None),
-                gate: std::sync::atomic::AtomicU64::new(0),
-                _alive: Counted::new(),
-                #[cfg(feature = "diagnostics")]
-                notes,
-                #[cfg(feature = "diagnostics")]
-                stamps: OnceLock::new(),
-            })
         }
+    }
+
+    /// A direct list made closed, with no allocator: each recording takes one
+    /// at its reset ([`recorders`]).
+    fn closed_list(&self) -> windows::core::Result<ID3D12GraphicsCommandList> {
+        static DEVICE4: OnceLock<Option<ID3D12Device4>> = OnceLock::new();
+        let device = DEVICE4.get_or_init(|| self.device.cast().ok()).as_ref().ok_or_else(|| {
+            windows::core::Error::new(windows::Win32::Foundation::E_NOINTERFACE, "no ID3D12Device4 for closed lists")
+        })?;
+        // SAFETY: plain object creation.
+        unsafe { device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE) }
+    }
+
+    /// A new host list, closed.
+    fn make_list(&self) -> windows::core::Result<HostList> {
+        let list = self.closed_list()?;
+        let home = if recorders::on() {
+            None
+        } else {
+            Some(recorders::Recording::home_slot(&self.device).ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, "no command allocator")
+            })?)
+        };
+        let prelude = OnceLock::new();
+        if !lazy_prelude() {
+            let _ = prelude.set(self.make_list_prelude());
+        }
+        #[cfg(feature = "diagnostics")]
+        let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
+        let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+        #[cfg(feature = "diagnostics")]
+        let indirects = indirects::Shared::default();
+        #[cfg(feature = "diagnostics")]
+        if dred_on() || dred_light() {
+            static NUMBER: AtomicU32 = AtomicU32::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            name(&list, || format!("leonida host list {number}"));
+            let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            if number.is_multiple_of(256) {
+                all.retain(|_, l| l.0.strong_count() > 0);
+            }
+            all.insert(
+                number,
+                (
+                    std::sync::Arc::downgrade(&notes),
+                    std::sync::Arc::downgrade(&pipelines),
+                    std::sync::Arc::downgrade(&indirects),
+                ),
+            );
+        }
+        Ok(HostList {
+            recordings: Mutex::default(),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            home,
+            list,
+            deferred: Mutex::default(),
+            scratch: Mutex::default(),
+            states: Mutex::default(),
+            twins: Mutex::default(),
+            prelude,
+            pipelines,
+            #[cfg(feature = "diagnostics")]
+            indirects,
+            budget: OnceLock::new(),
+            card_budget: OnceLock::new(),
+            indirect_args: Mutex::default(),
+            batch_args: Mutex::default(),
+            coming: Mutex::default(),
+            epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+            resets: std::sync::atomic::AtomicU64::new(0),
+            hudless: std::sync::atomic::AtomicU64::new(0),
+            gbuffer: Mutex::new(None),
+            gate: std::sync::atomic::AtomicU64::new(0),
+            _alive: Counted::new(),
+            #[cfg(feature = "diagnostics")]
+            notes,
+            #[cfg(feature = "diagnostics")]
+            stamps: OnceLock::new(),
+        })
     }
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
@@ -8489,6 +8511,7 @@ impl Host {
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
+            list.recorded_for_run();
             lists.push(list.list.cast().ok());
         }
         batch.fill();
@@ -9224,6 +9247,7 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.ended();
     }
 
     /// Closes a list nothing was recorded into since its [`HostList::reset`] (`crate::list`'s pool of closed
@@ -9233,6 +9257,7 @@ impl HostList {
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!("an empty host command list did not close ({e})"));
         }
+        self.ended();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -9258,8 +9283,29 @@ impl HostList {
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for): [`HostList::retire`], then [`HostList::open`].
     pub(crate) fn reset(&self) {
+        self.retire();
+        if let Err(e) = self.open() {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+    }
+
+    /// Lets go of what the list's last recording held, its recordings in the
+    /// allocators with it: the list stays closed. Only after its last
+    /// submission finished, or if it never ran.
+    pub(crate) fn retire(&self) {
+        {
+            let recordings = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert!(!recordings.last().is_some_and(recorders::Recording::is_open), "a host list retired while it records");
+            // (Retired already and not opened since: nothing to let go. An
+            // idle list is retired when it goes to the pool and again by the
+            // title's reset that takes it.)
+            let again = self.retired.swap(true, Ordering::Relaxed);
+            if again && recordings.is_empty() {
+                return;
+            }
+        }
         self.changed_something();
         self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -9299,25 +9345,60 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         let let_go = std::time::Instant::now();
-        let reset = {
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs.)
-            let fresh = allocator_refresh(allocator, made, 0);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            unsafe { (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| self.list.Reset(&*allocator, None)) }
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
+        // Its recordings, and its prelude's, are over: their allocators may
+        // reset once nothing else in them runs.
+        let over = std::mem::take(&mut *self.recordings.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(over);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
             add(C::ResetNs, started.elapsed().as_nanos() as u64);
             add(C::ResetLetGoNs, (let_go - started).as_nanos() as u64);
             add(C::ResetCommandsNs, let_go.elapsed().as_nanos() as u64);
+        }
+    }
+
+    /// Opens the closed list for recording in an allocator ([`recorders`]).
+    pub(crate) fn open(&self) -> windows::core::Result<()> {
+        let mut recordings = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
+        let begun = match self.home {
+            Some(home) => recorders::Recording::begin_home(home),
+            None => host().and_then(|h| recorders::Recording::begin(&h.device)),
+        };
+        let Some((recording, allocator)) = begun else {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+                "no command allocator to record in",
+            ));
+        };
+        // SAFETY: the list is closed and not executing; the allocator is ours
+        // alone while the recording is open.
+        unsafe { self.list.Reset(&allocator, None) }?;
+        recordings.push(recording.own());
+        self.retired.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Makes sure the closed list has a recording of its own that is not
+    /// over, as a list that runs must: one handed out closed for the title's
+    /// next reset ([`crate::list`]) and named by a submission without that
+    /// reset has none (the debug layer: a list made by `CreateCommandList1`
+    /// cannot run before a reset and a close), nor has one whose recording
+    /// was let go ([`HostList::retire`]). It gets an empty one.
+    pub(crate) fn recorded_for_run(&self) {
+        let own = self.recordings.lock().unwrap_or_else(|e| e.into_inner()).last().is_some_and(|r| r.is_own());
+        if !own {
+            if let Err(e) = self.open() {
+                fail(format_args!("a host command list did not reset ({e})"));
+            }
+            self.close_empty();
+        }
+    }
+
+    /// The list's recording was closed: its allocator may take another.
+    fn ended(&self) {
+        if let Some(open) = self.recordings.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
+            open.ended();
         }
     }
 
@@ -9743,24 +9824,27 @@ impl HostList {
         // (Made, if it is the list's first, and recorded: `SPLIT`.)
         #[cfg(feature = "diagnostics")]
         let preluding = std::time::Instant::now();
-        let Some((allocator, list)) = self
+        let Some((home, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()).map(list_prelude))
+            .get_or_init(|| host().and_then(|h| h.make_list_prelude()))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let (allocator, made) = &mut *allocator;
-        // (`LEONIDA_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again.)
-        let fresh = allocator_refresh(allocator, made, 1);
-        let allocator = &*allocator;
+        // (A list named twice in a submission records its prelude twice:
+        // both recordings stay until the list's next reset, after its run.)
+        let begun = match home {
+            Some(home) => recorders::Recording::begin_home(*home),
+            None => host().and_then(|h| recorders::Recording::begin(&h.device)),
+        };
+        let Some((mut recording, allocator)) = begun else {
+            fail(format_args!("no command allocator for a state prelude"));
+        };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live; a fresh allocator is new and empty.
+        // for); the textures are live; the allocator is ours alone while the
+        // recording is open.
         let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+            list.Reset(&allocator, None).and_then(|()| {
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -9781,6 +9865,9 @@ impl HostList {
                 list.Close()
             })
         };
+        recording.ended();
+        // Over with the list's own recording, at its next reset.
+        self.recordings.lock().unwrap_or_else(|e| e.into_inner()).insert(0, recording);
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -11015,53 +11102,120 @@ mod batch_scratch_tests {
         assert_eq!(BATCH_SCRATCH, 65_536);
     }
 
-    /// (`LEONIDA_ALLOCATOR_TRIM`) An allocator is taken anew once it is as
-    /// old as the switch's seconds, which are 30 unless said, 5 to 3600.
+    /// (`LEONIDA_ALLOCATOR_TRIM`) Idle lists go once they waited the
+    /// switch's seconds, which are 30 unless said, 5 to 3600.
     #[test]
-    fn an_allocator_is_old_after_the_trims_seconds() {
+    fn the_idle_lists_trim_takes_its_seconds() {
         assert_eq!(allocator_trim_secs(None), 30);
         assert_eq!(allocator_trim_secs(Some(" 120 ")), 120);
         assert_eq!(allocator_trim_secs(Some("1")), 5);
         assert_eq!(allocator_trim_secs(Some("86400")), 3600);
         assert_eq!(allocator_trim_secs(Some("soon")), 30);
-        assert!(!allocator_old(1_000, 30_999, 30));
-        assert!(allocator_old(1_000, 31_000, 30));
-        // (A clock read before the allocator's making is not after it.)
-        assert!(!allocator_old(5_000, 1_000, 30));
     }
 
-    /// (`LEONIDA_ALLOCATOR_TRIM`) A list reset while its allocator is not
-    /// old keeps it; reset once it is old, the list has a new one, records
-    /// into it, closes and is reset again as any list.
+    /// Lists record into shared allocators ([`recorders`]): a list closed
+    /// lends its allocator to the next one that opens, and a list reset after
+    /// its run lets go of its recording there. Recording, closing, executing
+    /// and resetting this way is valid D3D12 (the debug layer, when on, says
+    /// otherwise).
     #[test]
-    fn a_reset_takes_an_old_allocator_anew() {
+    fn lists_record_in_shared_allocators_and_run() {
         let Some(host) = host() else {
-            eprintln!("no D3D12 device; the allocator trim not tested");
+            eprintln!("no D3D12 device; shared allocators not tested");
             return;
         };
-        let list = host.new_list().unwrap();
-        let allocator = |l: &HostList| l.allocator.lock().unwrap().0.as_raw() as usize;
-        let first = allocator(&list);
-        TEST_ALLOCATOR_TRIM.set(Some(3600));
-        list.close();
-        list.reset();
-        assert_eq!(allocator(&list), first, "not old yet");
-        // (A trim of no seconds: every allocator is old.)
-        TEST_ALLOCATOR_TRIM.set(Some(0));
-        let trims = ALLOCATOR_TRIMS[0].load(Ordering::Relaxed);
-        list.close();
-        list.reset();
-        let second = allocator(&list);
-        assert_ne!(second, first, "a new allocator");
-        assert!(ALLOCATOR_TRIMS[0].load(Ordering::Relaxed) > trims);
+        if !recorders::on() {
+            return;
+        }
+        let a = host.new_list().unwrap();
         // SAFETY: an open list.
-        unsafe { list.list.ClearState(None) };
-        list.close();
-        TEST_ALLOCATOR_TRIM.set(None);
-        list.reset();
-        assert_eq!(allocator(&list), second, "without the switch: the one it has");
-        list.close();
-        list.reset();
+        unsafe { a.list.ClearState(None) };
+        a.close();
+        let b = host.new_list().unwrap();
+        b.close();
+        let c = host.new_closed_list().unwrap();
+        // A list made closed and named by a submission with no reset gets an
+        // empty recording to run (as the main path does).
+        let d = host.new_closed_list().unwrap();
+        d.recorded_for_run();
+        assert!(d.recordings.lock().unwrap().last().is_some_and(recorders::Recording::is_own));
+        // Two recordings run from what may be one allocator, then both are
+        // over and it may reset; the third records after.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let lists = [
+            Some(a.list.cast::<ID3D12CommandList>().unwrap()),
+            Some(b.list.cast().unwrap()),
+            Some(d.list.cast().unwrap()),
+        ];
+        // SAFETY: closed lists of ours on our queue; waited for below.
+        unsafe {
+            host.queue.ExecuteCommandLists(&lists);
+            host.queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+        a.retire();
+        b.retire();
+        d.retire();
+        c.open().unwrap();
+        c.close();
+        a.reset();
+        a.close();
+    }
+
+    /// Lists that record one after another, each run before the next, take
+    /// the allocator the one before left (reset when that one ran) instead
+    /// of one each: an allocator keeps the memory of its largest recording,
+    /// and with one of each list's own (`LEONIDA_ALLOCATOR_RING=0`) 199 lists
+    /// of 20,000 copies kept 247 MB on an RTX 3080, 66 MB with them shared
+    /// (the lists themselves, some 0.3 MB each). Counted by allocators, as
+    /// the process's memory is every thread's. Other tests' lists record in
+    /// the shared allocators too (a list let go keeps its recording until
+    /// submissions run, which in a test binary may be never): one of these
+    /// may append to such an allocator until it is sealed, and other tests
+    /// may take ours in between. Neither makes many: with an allocator of
+    /// each list's own (the switch off and the check below taken out) the
+    /// 200 took 200.
+    #[test]
+    fn lists_recorded_in_turn_share_allocators() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; shared allocators not tested");
+            return;
+        };
+        if !recorders::on() {
+            return;
+        }
+        let (Some(a), Some(b)) = (host.uav_buffer(1 << 20), host.uav_buffer(1 << 20)) else { return };
+        // SAFETY: plain object creation.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let lists: Vec<HostList> = (0..200).map(|_| host.new_closed_list().unwrap()).collect();
+        #[cfg(feature = "diagnostics")]
+        let before = private_bytes();
+        let mut slots = std::collections::BTreeSet::new();
+        for (n, list) in lists.iter().enumerate() {
+            list.open().unwrap();
+            slots.insert(list.recordings.lock().unwrap().last().unwrap().slot());
+            for i in 0..20_000u64 {
+                let (from, to) = if i % 2 == 0 { (&a, &b) } else { (&b, &a) };
+                // SAFETY: an open list of ours, live buffers.
+                unsafe { list.list.CopyBufferRegion(to, (i % 1024) * 256, from, 0, 256) };
+            }
+            list.close();
+            let n = n as u64 + 1;
+            // SAFETY: a closed list of ours on our queue; waited for below.
+            unsafe {
+                host.queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+                host.queue.Signal(&fence, n).unwrap();
+                while fence.GetCompletedValue() < n {
+                    std::thread::yield_now();
+                }
+            }
+            list.retire();
+        }
+        #[cfg(feature = "diagnostics")]
+        eprintln!("200 lists recorded in turn: private bytes grew {} MB", private_bytes().saturating_sub(before) >> 20);
+        assert!(slots.len() <= 50, "200 lists recorded in turn took {} allocators", slots.len());
     }
 
     /// A list's scratch buffers of batched clamps are its own until it is
@@ -16029,4 +16183,3 @@ mod gate_tests {
         }
     }
 }
-

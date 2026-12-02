@@ -319,13 +319,15 @@ unsafe impl Send for Closed {}
 #[cfg(windows)]
 const CLOSED_MOST: usize = 96;
 
+/// (With shared command allocators, `LEONIDA_ALLOCATOR_RING`, every idle list is closed and this pool is not used:
+/// the switch matters only with `LEONIDA_ALLOCATOR_RING=0`.)
 #[cfg(windows)]
 fn closed_ahead() -> bool {
     crate::toggled!("LEONIDA_CLOSED_AHEAD")
 }
 
 /// Since the start: lists [`detach`] and [`detach_parts`] took closed from [`IDLE_CLOSED`], and those they closed
-/// themselves.
+/// themselves (with shared command allocators: those taken from [`IDLE`], and those made new).
 #[cfg(windows)]
 pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -333,6 +335,15 @@ pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std
 #[cfg(windows)]
 fn fresh_closed() -> Option<crate::host::HostList> {
     use std::sync::atomic::Ordering::Relaxed;
+    // Idle lists are closed with shared allocators ([`recycle`]).
+    if crate::host::recorders::on() {
+        if let Some(list) = take_idle() {
+            CLOSED_TAKEN[0].fetch_add(1, Relaxed);
+            return Some(list);
+        }
+        CLOSED_TAKEN[1].fetch_add(1, Relaxed);
+        return crate::host::host().and_then(|h| h.new_closed_list().ok());
+    }
     if closed_ahead()
         && let Some(Closed(list)) = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
     {
@@ -366,18 +377,27 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes, _)) = &taken {
-            idle.1 -= bytes;
-        }
-        taken
-    };
-    match idle {
-        Some(Idle(list, _, _)) => Some(list),
+    match take_idle() {
+        // Closed while idle with shared allocators: it takes one now.
+        Some(list) if crate::host::recorders::on() => match list.open() {
+            Ok(()) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "an idle host list did not open: a new one instead");
+                crate::host::host().and_then(|h| h.new_list().ok())
+            }
+        },
+        Some(list) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// The newest idle host list ([`IDLE`]), if there is one.
+#[cfg(windows)]
+fn take_idle() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes, _) = idle.0.pop()?;
+    idle.1 -= bytes;
+    Some(list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -394,7 +414,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
-        if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
+        // (With shared allocators every idle list is closed: below.)
+        if ran.contains(&i) && !crate::host::recorders::on() && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
             host.reset();
             host.close_empty();
             IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Closed(host));
@@ -404,8 +425,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay. With shared allocators it stays closed,
+        // its recordings over: an open list would keep an allocator to
+        // itself while it waits ([`crate::host::recorders`]).
+        if crate::host::recorders::on() {
+            host.retire();
+        } else {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -422,7 +449,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
                 let gone: Vec<Idle> = idle.0.drain(..n).collect();
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                crate::host::ALLOCATOR_TRIMS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::host::IDLE_LISTS_LET_GO.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 // Released outside the lock.
                 drop(idle);
                 drop(gone);
