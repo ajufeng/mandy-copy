@@ -108,10 +108,10 @@ jobs:
         continue-on-error: true
         if: github.event_name != 'pull_request'
         run: cargo test -p xtask --locked
-      # Report only until the existing findings are fixed; make it blocking (-D warnings) then.
+      # Report only until the existing findings are fixed; make it blocking (-D warnings) then. It stays on pull requests
+      # so an author sees a new finding before the merge.
       - name: Clippy (report)
         continue-on-error: true
-        if: github.event_name != 'pull_request'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   shipped:
