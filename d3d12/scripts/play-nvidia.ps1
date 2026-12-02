@@ -495,13 +495,18 @@ if (-not $MotionBlur) {
     $settings.LEONIDA_SKIP_PIPELINES = if ($settings.LEONIDA_SKIP_PIPELINES) { "$($settings.LEONIDA_SKIP_PIPELINES),$mb" } else { $mb }
 }
 if ($Adapter) { $settings.LEONIDA_ADAPTER = $Adapter }
-elseif ($wantDlss) {
+elseif ($wantDlss -and -not $More.ContainsKey('LEONIDA_ADAPTER')) {
     # Windows' default card is what the layer takes when no card is named, and on a PC
     # whose monitor hangs off the motherboard that is the integrated chip: DLSS cannot
     # start on it (the SDK answers NVSDK_NGX_Result_FAIL_FeatureNotSupported), so the
     # picture is the stretch and nothing says why. Say it here instead - as a note, not a
     # query: the launcher does not ask Windows which cards there are (WMI can take a
     # second, and tests/test_win_launchers.py refuses a launcher that queries CIM for it).
+    # `$More` is checked because it is merged into `$settings` below, after this: with
+    # `-More @{LEONIDA_ADAPTER='5070'}` the run does name a card and this note would be a
+    # lie (andrew-ai's dry runs at a4f3bd011).
+    # If #3049 lands, the no-adapter case picks the high-performance card and the sentence
+    # below becomes wrong for exactly the case it warns about; reword it there.
     Write-Host '  No -Adapter: Windows'' default card is used, which may not be the NVIDIA one.'
     Write-Host '  If the picture comes up stretched, name it (-Adapter 4090, or -Adapter ''#1'').'
 }
