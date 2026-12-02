@@ -323,6 +323,70 @@ Show-Preset (& $preset -Exe $exe -NoDlss -NoPrecompile -WindowsBarMB 0 -DryRun -
         self.assertEqual(skips[2], skips[3])
         self.assertNotEqual(skips[0], skips[2])
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_fsr_framegen_leaves_default_texture_room_and_honors_override(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+    elseif ($ClassName -eq 'Win32_ComputerSystem') { [pscustomobject]@{ TotalPhysicalMemory = 64GB } }
+    else { throw "Unexpected CIM query: $ClassName" }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    SeriesX = $true
+    Lowest = '1080'
+    NoDlss = $true
+    NoPrecompile = $true
+    FsrFrameGen = $true
+    FidelityFxDir = $env:TEST_FFX_DIR
+}
+'=== DEFAULT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options
+'=== EXPLICIT ==='
+& $env:TEST_NVIDIA_LAUNCHER @options -More @{ LEONIDA_TEXTURE_ROOM_PERCENT = '75' }
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            ffx = root / "ffx"
+            scripts.mkdir()
+            ffx.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            for dll in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (ffx / dll).write_bytes(b"MZ")
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_FFX_DIR=str(ffx))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, default_part, explicit_part = result.stdout.split("=== ")
+        default_settings = dict(
+            line.split("=", 1)
+            for line in default_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        explicit_settings = dict(
+            line.split("=", 1)
+            for line in explicit_part.splitlines()
+            if line.startswith("LEONIDA_") and "=" in line
+        )
+        self.assertEqual(default_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertNotIn("LEONIDA_TEXTURE_ROOM_PERCENT", default_settings)
+        self.assertEqual(explicit_settings.get("LEONIDA_FSR_FRAMEGEN"), "1")
+        self.assertEqual(explicit_settings.get("LEONIDA_TEXTURE_ROOM_PERCENT"), "75")
+
 
 if __name__ == "__main__":
     unittest.main()

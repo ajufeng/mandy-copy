@@ -696,9 +696,6 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
             Write-Host 'FSR 3 frame generation asked for: DLSS frame generation is left off (one or the other).'
             $settings.Remove('LEONIDA_FRAME_GEN')
         }
-        # Generation's own buffers take 1.5 to 2 GB of the card, which the layer otherwise fills with textures: they
-        # are left a fifth of its budget (VIctory-NVIDIA's play.rs does the same for it), unless a share is set.
-        if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
     }
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)

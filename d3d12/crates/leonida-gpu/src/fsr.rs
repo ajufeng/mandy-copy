@@ -147,24 +147,48 @@ impl Resource {
     fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let depth = match desc.Format {
-            DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT => USAGE_DEPTHTARGET,
-            DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => USAGE_DEPTHTARGET | USAGE_STENCILTARGET,
-            _ => 0,
+        let is_depth = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || matches!(
+                desc.Format,
+                DXGI_FORMAT_D16_UNORM
+                    | DXGI_FORMAT_D32_FLOAT
+                    | DXGI_FORMAT_D24_UNORM_S8_UINT
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            );
+        let has_stencil = is_depth
+            && matches!(
+                desc.Format,
+                DXGI_FORMAT_D24_UNORM_S8_UINT
+                    | DXGI_FORMAT_R24G8_TYPELESS
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                    | DXGI_FORMAT_R32G8X24_TYPELESS
+            );
+        let depth = if has_stencil {
+            USAGE_DEPTHTARGET | USAGE_STENCILTARGET
+        } else if is_depth {
+            USAGE_DEPTHTARGET
+        } else {
+            0
         };
-        let uav = if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { USAGE_UAV } else { 0 };
+        let usage = depth | if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { USAGE_UAV } else { 0 };
+        let format = match desc.Format {
+            DXGI_FORMAT_R32_TYPELESS if is_depth => surface_format(DXGI_FORMAT_D32_FLOAT),
+            DXGI_FORMAT_R16_TYPELESS if is_depth => surface_format(DXGI_FORMAT_D16_UNORM),
+            other => surface_format(other),
+        };
+        let description = ResourceDescription {
+            kind: TYPE_TEXTURE2D,
+            format,
+            width: desc.Width as u32,
+            height: desc.Height,
+            depth: u32::from(desc.DepthOrArraySize),
+            mip_count: u32::from(desc.MipLevels),
+            flags: 0,
+            usage,
+        };
         Resource {
             resource: texture.as_raw(),
-            description: ResourceDescription {
-                kind: TYPE_TEXTURE2D,
-                format: surface_format(desc.Format),
-                width: desc.Width as u32,
-                height: desc.Height,
-                depth: u32::from(desc.DepthOrArraySize),
-                mip_count: u32::from(desc.MipLevels),
-                flags: 0,
-                usage: depth | uav,
-            },
+            description,
             state: ffx_state(state),
         }
     }
@@ -682,8 +706,37 @@ pub(crate) fn before_present(
             camera_right: [1.0, 0.0, 0.0],
             camera_forward: [0.0, 0.0, 1.0],
         };
-        // SAFETY: our context and a filled description of live textures in the states they are in when `list` runs.
-        let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        const COMPUTE_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let depth_before = D3D12_RESOURCE_STATES(inputs.depth.1 as i32);
+        let motion_before = D3D12_RESOURCE_STATES(inputs.motion.1 as i32);
+        let same_input = inputs.motion.0.as_raw() == inputs.depth.0.as_raw();
+        let mut pre = Vec::with_capacity(2);
+        if depth_before != COMPUTE_READ {
+            pre.push(crate::host::transition(&inputs.depth.0, depth_before, COMPUTE_READ));
+        }
+        if !same_input && motion_before != COMPUTE_READ {
+            pre.push(crate::host::transition(&inputs.motion.0, motion_before, COMPUTE_READ));
+        }
+        if !pre.is_empty() {
+            // SAFETY: an open list and live textures in their `*_before` states when `list` runs.
+            unsafe { list.ResourceBarrier(&pre) };
+        }
+        prepare.depth.state = STATE_COMPUTE_READ;
+        prepare.motion_vectors.state = STATE_COMPUTE_READ;
+        let dispatch = ffx.dispatch;
+        // SAFETY: our context and a filled description of live textures in `COMPUTE_READ` when `list` runs.
+        let code = unsafe { dispatch(&mut **context, (&raw mut prepare).cast()) };
+        if !pre.is_empty() {
+            let mut post = Vec::with_capacity(2);
+            if depth_before != COMPUTE_READ {
+                post.push(crate::host::transition(&inputs.depth.0, COMPUTE_READ, depth_before));
+            }
+            if !same_input && motion_before != COMPUTE_READ {
+                post.push(crate::host::transition(&inputs.motion.0, COMPUTE_READ, motion_before));
+            }
+            // SAFETY: an open list; restores the states `pre` left, whether or not the dispatch succeeded.
+            unsafe { list.ResourceBarrier(&post) };
+        }
         if code == OK {
             prepared = true;
             once!(
@@ -822,17 +875,19 @@ fn ffx_state(state: u32) -> u32 {
     if s == D3D12_RESOURCE_STATE_COMMON {
         return STATE_COMMON;
     }
-    let pairs = [
+    if s == D3D12_RESOURCE_STATE_DEPTH_WRITE {
+        return STATE_DEPTH_ATTACHMENT;
+    }
+    let read_or_write = [
         (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, STATE_UNORDERED_ACCESS),
         (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, STATE_COMPUTE_READ),
         (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, STATE_PIXEL_READ),
         (D3D12_RESOURCE_STATE_COPY_SOURCE, STATE_COPY_SRC),
         (D3D12_RESOURCE_STATE_COPY_DEST, STATE_COPY_DEST),
         (D3D12_RESOURCE_STATE_RENDER_TARGET, STATE_RENDER_TARGET),
-        (D3D12_RESOURCE_STATE_DEPTH_WRITE, STATE_DEPTH_ATTACHMENT),
-        (D3D12_RESOURCE_STATE_DEPTH_READ, STATE_DEPTH_ATTACHMENT),
+        (D3D12_RESOURCE_STATE_DEPTH_READ, STATE_COMPUTE_READ | STATE_PIXEL_READ),
     ];
-    let out = pairs.iter().filter(|(d3d, _)| s.contains(*d3d)).fold(0, |out, (_, ffx)| out | ffx);
+    let out = read_or_write.iter().filter(|(d3d, _)| s.contains(*d3d)).fold(0, |out, (_, ffx)| out | ffx);
     if out == 0 { STATE_COMMON } else { out }
 }
 
@@ -912,8 +967,13 @@ mod tests {
         assert_eq!(ffx_state(0), STATE_COMMON);
         assert_eq!(ffx_state(0x8), STATE_UNORDERED_ACCESS);
         assert_eq!(ffx_state(0xC0), STATE_COMPUTE_READ | STATE_PIXEL_READ);
-        assert_eq!(ffx_state(0x20), STATE_DEPTH_ATTACHMENT);
         assert_eq!(ffx_state(0x10), STATE_DEPTH_ATTACHMENT);
+        // `DEPTH_READ` (alone or combined with shader-resource bits, e.g. `0xE0`) is a read state, never
+        // `STATE_DEPTH_ATTACHMENT` (which FidelityFX maps back to exclusive `D3D12_RESOURCE_STATE_DEPTH_WRITE`).
+        assert_eq!(ffx_state(0x20), STATE_COMPUTE_READ | STATE_PIXEL_READ);
+        assert_eq!(ffx_state(0xE0), STATE_COMPUTE_READ | STATE_PIXEL_READ);
+        assert_eq!(ffx_state(0x20) & STATE_DEPTH_ATTACHMENT, 0);
+        assert_eq!(ffx_state(0xE0) & STATE_DEPTH_ATTACHMENT, 0);
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
@@ -924,5 +984,516 @@ mod tests {
         assert_eq!(create_flags(false, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
         assert_eq!(create_flags(true, DXGI_FORMAT_R10G10B10A2_UNORM), FG_DEPTH_INVERTED);
         assert_eq!(create_flags(true, DXGI_FORMAT_R16G16B16A16_FLOAT), FG_DEPTH_INVERTED | FG_HIGH_DYNAMIC_RANGE);
+    }
+
+    fn test_device() -> Option<(ID3D12Device, ID3D12CommandQueue)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        if let Some(host) = crate::host::host() {
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            // SAFETY: plain queue creation on the live host device.
+            let queue: ID3D12CommandQueue = unsafe { host.device.CreateCommandQueue(&q_desc).ok()? };
+            return Some((host.device.clone(), queue));
+        }
+        // SAFETY: hardware or WARP adapter fallback when no global host exists.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            }
+            let device = device?;
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            let queue = device.CreateCommandQueue(&q_desc).ok()?;
+            Some((device, queue))
+        }
+    }
+
+    /// FidelityFX's DX12 backend SRV format rule (`ffxGetDX12ViewFormat` in `ffx_dx12.cpp`): without
+    /// `USAGE_DEPTHTARGET` / `USAGE_STENCILTARGET` and a typed `surface_format`, typeless depth textures
+    /// produce invalid `CreateShaderResourceView` formats (`R32_FLOAT` on `R32G8X24_TYPELESS`, or raw typeless).
+    fn ffx_srv_dxgi_format(desc: &ResourceDescription) -> DXGI_FORMAT {
+        let depth = desc.usage & USAGE_DEPTHTARGET != 0;
+        let stencil = desc.usage & USAGE_STENCILTARGET != 0;
+        match desc.format {
+            28 if depth && stencil => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            28 => DXGI_FORMAT_R32_FLOAT,
+            8 if depth && stencil => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            8 => DXGI_FORMAT_R32_UINT,
+            23 => DXGI_FORMAT_R16_UNORM,
+            34 => DXGI_FORMAT_R16_TYPELESS,
+            37 => DXGI_FORMAT_R32_TYPELESS,
+            _ => DXGI_FORMAT_UNKNOWN,
+        }
+    }
+
+    #[test]
+    fn typeless_depth_resources_carry_depth_stencil_usage_and_valid_srv_formats() {
+        let Some((device, _)) = test_device() else {
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let srv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 8,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain CPU descriptor heap creation.
+        let srv_heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&srv_heap_desc).unwrap() };
+        // SAFETY: valid heap start handle and descriptor increment.
+        let base_handle = unsafe { srv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+
+        // Every shader-readable depth format `resource.rs` creates (`DEPTH_FORMATS`).
+        let cases = [
+            (DXGI_FORMAT_R32G8X24_TYPELESS, USAGE_DEPTHTARGET | USAGE_STENCILTARGET, 28u32, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+            (DXGI_FORMAT_R32_TYPELESS, USAGE_DEPTHTARGET, 28u32, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R24G8_TYPELESS, USAGE_DEPTHTARGET | USAGE_STENCILTARGET, 8u32, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+            (DXGI_FORMAT_R16_TYPELESS, USAGE_DEPTHTARGET, 23u32, DXGI_FORMAT_R16_UNORM),
+        ];
+        for (i, (dxgi, want_usage, want_ffx_fmt, want_srv_fmt)) in cases.into_iter().enumerate() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: dxgi,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: valid committed depth texture description.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        None,
+                        &mut tex,
+                    )
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let res = Resource::texture(&tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+            assert_eq!(res.description.usage, want_usage, "depth usage mismatch for {:?}", dxgi);
+            assert_eq!(res.description.format, want_ffx_fmt, "surface_format mismatch for {:?}", dxgi);
+            let srv_fmt = ffx_srv_dxgi_format(&res.description);
+            assert_eq!(srv_fmt, want_srv_fmt, "SRV format mismatch for {:?}", dxgi);
+
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: srv_fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_handle.ptr + i * step };
+            // SAFETY: valid texture, typed plane-0 SRV format, and CPU descriptor handle.
+            unsafe { device.CreateShaderResourceView(&tex, Some(&srv_desc), handle) };
+        }
+
+        // Non-depth `R32_TYPELESS` UAV textures keep `surface_format == 37` and `USAGE_UAV` without `USAGE_DEPTHTARGET`.
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut uav_tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid committed UAV texture description.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &uav_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut uav_tex)
+                .unwrap();
+        }
+        let uav_res = Resource::texture(&uav_tex.unwrap(), 0);
+        assert_eq!(uav_res.description.usage, USAGE_UAV);
+        assert_eq!(uav_res.description.format, 37);
+    }
+
+    #[test]
+    fn before_present_transitions_depth_and_motion_for_prepare_and_restores_states() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct RecordedBarrier {
+            phase: usize,
+            resource: usize,
+            subresource: u32,
+            before: i32,
+            after: i32,
+        }
+        #[derive(Default)]
+        struct SeenPrepare {
+            calls: usize,
+            depth_usage: u32,
+            depth_format: u32,
+            depth_state: u32,
+            motion_state: u32,
+            fail_next: bool,
+            barriers: Vec<RecordedBarrier>,
+        }
+        static SEEN: Mutex<SeenPrepare> = Mutex::new(SeenPrepare {
+            calls: 0,
+            depth_usage: 0,
+            depth_format: 0,
+            depth_state: 0,
+            motion_state: 0,
+            fail_next: false,
+            barriers: Vec::new(),
+        });
+
+        #[repr(C)]
+        struct SpyCommandList {
+            vtable: *const ID3D12GraphicsCommandList_Vtbl,
+            real: ID3D12GraphicsCommandList,
+            real_vtable: *const ID3D12GraphicsCommandList_Vtbl,
+        }
+
+        unsafe extern "system" fn spy_resource_barrier(
+            this: *mut c_void,
+            num: u32,
+            barriers: *const D3D12_RESOURCE_BARRIER,
+        ) {
+            // SAFETY: `this` points to a live `SpyCommandList`; `barriers` has `num` entries.
+            unsafe {
+                let spy = &*this.cast::<SpyCommandList>();
+                let slice = std::slice::from_raw_parts(barriers, num as usize);
+                {
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let phase = seen.calls;
+                    for b in slice {
+                        if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                            let t = &*b.Anonymous.Transition;
+                            seen.barriers.push(RecordedBarrier {
+                                phase,
+                                resource: std::mem::transmute_copy::<_, usize>(&t.pResource),
+                                subresource: t.Subresource,
+                                before: t.StateBefore.0,
+                                after: t.StateAfter.0,
+                            });
+                        }
+                    }
+                }
+                ((*spy.real_vtable).ResourceBarrier)(spy.real.as_raw(), num, barriers);
+            }
+        }
+
+        unsafe extern "C" fn mock_create(ctx: *mut Context, _desc: *mut Header, _mem: *const c_void) -> u32 {
+            // SAFETY: test-owned context pointer.
+            unsafe { *ctx = std::ptr::without_provenance_mut(0x1) };
+            OK
+        }
+        unsafe extern "C" fn mock_destroy(_ctx: *mut Context, _mem: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn mock_configure(_ctx: *mut Context, _desc: *const Header) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn mock_dispatch(_ctx: *mut Context, desc: *const Header) -> u32 {
+            // SAFETY: `before_present` passes a valid `Header` (`PrepareV2` when `kind == DISPATCH_PREPARE_V2`).
+            unsafe {
+                if (*desc).kind != DISPATCH_PREPARE_V2 {
+                    return OK;
+                }
+                let p = &*desc.cast::<PrepareV2>();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                seen.calls += 1;
+                seen.depth_usage = p.depth.description.usage;
+                seen.depth_format = p.depth.description.format;
+                seen.depth_state = p.depth.state;
+                seen.motion_state = p.motion_vectors.state;
+                let fail = std::mem::replace(&mut seen.fail_next, false);
+                drop(seen);
+
+                // Forward a real `NON_PIXEL_SHADER_RESOURCE -> COPY_SOURCE -> NON_PIXEL_SHADER_RESOURCE` round-trip
+                // onto the underlying D3D12 command list while `PrepareV2` has the inputs in `COMPUTE_READ`.
+                let spy = &*p.command_list.cast::<SpyCommandList>();
+                let depth_res = std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(p.depth.resource));
+                let motion_res = std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(p.motion_vectors.resource));
+                let compute_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_res, compute_read, copy_src),
+                    crate::host::transition(&motion_res, compute_read, copy_src),
+                ]);
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_res, copy_src, compute_read),
+                    crate::host::transition(&motion_res, copy_src, compute_read),
+                ]);
+                if fail { 1 } else { OK }
+            }
+        }
+
+        struct Cleanup {
+            depth: crate::object::This,
+            motion: crate::object::This,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                SWAP_CHAIN.store(false, Release);
+                ON.store(false, Relaxed);
+                *live() = None;
+                if !self.depth.is_null() {
+                    crate::object::release(self.depth);
+                }
+                if !self.motion.is_null() {
+                    crate::object::release(self.motion);
+                }
+            }
+        }
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        #[repr(C)]
+        struct RawHeapProps {
+            kind: u32,
+            cpu_pages: u32,
+            pool: u32,
+            creation_nodes: u32,
+            visible_nodes: u32,
+        }
+        #[repr(C)]
+        struct RawResourceDesc {
+            dimension: u32,
+            alignment: u64,
+            width: u64,
+            height: u32,
+            depth_or_array_size: u16,
+            mip_levels: u16,
+            format: u32,
+            sample_count: u32,
+            sample_quality: u32,
+            layout: u32,
+            flags: u32,
+        }
+        let heap = RawHeapProps { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        // Series X G-buffer depth (`D32_FLOAT_S8X24_UINT` = 20 -> host `R32G8X24_TYPELESS` = 19) in `0xE0`
+        // (`DEPTH_READ | NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`), and velocity (`R16G16_FLOAT` = 34)
+        // in `0x4` (`RENDER_TARGET`).
+        const DEPTH_STATE_E0: u32 = 0x20 | 0x40 | 0x80;
+        const MOTION_STATE_RT: u32 = 0x4;
+        let depth_desc = RawResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 20,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 2,
+        };
+        let motion_desc = RawResourceDesc {
+            format: 34,
+            flags: 1,
+            ..depth_desc
+        };
+        let mut depth_title: crate::object::This = std::ptr::null();
+        let mut motion_title: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                (&raw const heap).cast(),
+                0,
+                (&raw const depth_desc).cast(),
+                DEPTH_STATE_E0,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut depth_title,
+            ),
+            0
+        );
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                (&raw const heap).cast(),
+                0,
+                (&raw const motion_desc).cast(),
+                MOTION_STATE_RT,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut motion_title,
+            ),
+            0
+        );
+        let _cleanup = Cleanup { depth: depth_title, motion: motion_title };
+        let depth_copy = crate::resource::host_copy(depth_title).expect("host depth copy");
+        let motion_copy = crate::resource::host_copy(motion_title).expect("host motion copy");
+        assert_eq!(depth_copy.state.load(Relaxed), DEPTH_STATE_E0);
+        assert_eq!(motion_copy.state.load(Relaxed), MOTION_STATE_RT);
+
+        let _ = FFX.get_or_init(|| Ffx {
+            _framegen: Library(std::ptr::null_mut()),
+            _loader: Library(std::ptr::null_mut()),
+            create: mock_create,
+            destroy: mock_destroy,
+            configure: mock_configure,
+            dispatch: mock_dispatch,
+        });
+        *live() = Some(Live {
+            swap_chain_context: Box::new(std::ptr::without_provenance_mut(0x2)),
+            swap_chain: std::ptr::null_mut(),
+            framegen: None,
+            frame_id: 0,
+            refused: None,
+            last_fresh: None,
+        });
+        SWAP_CHAIN.store(true, Release);
+
+        // SAFETY: headless composition swap chain (needs no HWND) so `before_present` receives a valid `IDXGISwapChain3`.
+        let (queue, swap_chain) = unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let q_desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&q_desc).unwrap();
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                ..Default::default()
+            };
+            let sc = factory.CreateSwapChainForComposition(&queue, &sc_desc, None).unwrap().cast::<IDXGISwapChain3>().unwrap();
+            (queue, sc)
+        };
+
+        // Run both a succeeding `PrepareV2` dispatch and a failing one (`code != OK`) and verify exact `pre` + `post`
+        // `ResourceBarrier` transitions AND clean GPU execution restoring `DEPTH_STATE_E0` and `MOTION_STATE_RT`.
+        for fail_dispatch in [false, true] {
+            {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                *seen = SeenPrepare { fail_next: fail_dispatch, ..Default::default() };
+            }
+            PRESENTS.store(1, Relaxed);
+            WANTED.store(true, Relaxed);
+            crate::fg::tag([64, 64], [0.0, 0.0], [1.0, 1.0], 10000.0, 0.15, false);
+            crate::fg::note_titles(depth_title as u64, motion_title as u64);
+
+            // SAFETY: fresh command allocator + list + spy vtable + fence on `host.device`.
+            unsafe {
+                let alloc: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let real_list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let real_vtbl = windows::core::Interface::vtable(&real_list) as *const ID3D12GraphicsCommandList_Vtbl;
+                let mut vtbl = std::ptr::read(real_vtbl);
+                vtbl.ResourceBarrier = spy_resource_barrier;
+                let mut spy = SpyCommandList {
+                    vtable: &vtbl,
+                    real: real_list,
+                    real_vtable: real_vtbl,
+                };
+                let spy_list = std::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw((&raw mut spy).cast()));
+
+                let kept = std::cell::RefCell::new(Vec::new());
+                before_present(
+                    &host.device,
+                    &swap_chain,
+                    &spy_list,
+                    [64, 64],
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    None,
+                    &|t| kept.borrow_mut().push(t.clone()),
+                );
+                assert_eq!(kept.borrow().len(), 2);
+
+                let d_state = D3D12_RESOURCE_STATES(DEPTH_STATE_E0 as i32);
+                let m_state = D3D12_RESOURCE_STATES(MOTION_STATE_RT as i32);
+                let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_copy.texture, d_state, copy_src),
+                    crate::host::transition(&motion_copy.texture, m_state, copy_src),
+                ]);
+                spy.real.ResourceBarrier(&[
+                    crate::host::transition(&depth_copy.texture, copy_src, d_state),
+                    crate::host::transition(&motion_copy.texture, copy_src, m_state),
+                ]);
+                spy.real.Close().unwrap();
+                let cmd: ID3D12CommandList = spy.real.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.Signal(&fence, 1).unwrap();
+                while fence.GetCompletedValue() < 1 {
+                    std::hint::spin_loop();
+                }
+                assert_ne!(fence.GetCompletedValue(), u64::MAX, "device removed executing prepare barriers");
+            }
+
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(seen.calls, 1);
+            assert_eq!(seen.depth_usage, USAGE_DEPTHTARGET | USAGE_STENCILTARGET);
+            assert_eq!(seen.depth_format, 28);
+            assert_eq!(seen.depth_state, STATE_COMPUTE_READ);
+            assert_eq!(seen.motion_state, STATE_COMPUTE_READ);
+            let compute_i32 = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0;
+            let depth_ptr = depth_copy.texture.as_raw() as usize;
+            let motion_ptr = motion_copy.texture.as_raw() as usize;
+            assert_eq!(
+                seen.barriers,
+                vec![
+                    RecordedBarrier {
+                        phase: 0,
+                        resource: depth_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: DEPTH_STATE_E0 as i32,
+                        after: compute_i32,
+                    },
+                    RecordedBarrier {
+                        phase: 0,
+                        resource: motion_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: MOTION_STATE_RT as i32,
+                        after: compute_i32,
+                    },
+                    RecordedBarrier {
+                        phase: 1,
+                        resource: depth_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: compute_i32,
+                        after: DEPTH_STATE_E0 as i32,
+                    },
+                    RecordedBarrier {
+                        phase: 1,
+                        resource: motion_ptr,
+                        subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        before: compute_i32,
+                        after: MOTION_STATE_RT as i32,
+                    },
+                ],
+                "prepare barriers mismatch (fail_dispatch={fail_dispatch})",
+            );
+        }
     }
 }
