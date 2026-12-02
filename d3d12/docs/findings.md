@@ -400,6 +400,11 @@ card. It does not take the two programs of 256 threads (`CS_AlphTransmissionPref
 `...DepthTileGenerationMip1`: its host waves would have to meet), which keep their form.
 For the water: `...GenerateTiles` named, with `LEONIDA_WATER_TRANSMISSION=1` in the window's
 environment so that the family runs.
+Done (RTX 5070, 2026-11-29 and 30): in its own form the tile list left 8 x 8 groups of the volumetrics' output
+unwritten at random, black blocks that moved over the water from frame to frame; named, none. With the loop
+convergence on 32-lane hosts on by default (`LEONIDA_LOOPS_WAVE`, #2662) its own form has none either, unnamed
+(Series X, 1440 lines, under the water and seen from above), so it is not named. The launcher runs the family by
+default (`LEONIDA_WATER_TRANSMISSION=0` drops it).
 
 **Every compute program of that run by form, and the approximate ones by name
 (2026-11-27).** `translate_cdxil --census` with `LEONIDA_WAVE_WHY=1` (the host settings of
