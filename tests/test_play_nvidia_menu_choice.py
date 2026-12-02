@@ -184,6 +184,62 @@ class MenuChoiceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
 class MenuRestartArgsTests(unittest.TestCase):
+    def test_fsr_sdk_path_survives_the_menus_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "d3d12"
+            script = root / "scripts" / SCRIPT.name
+            runtime = root / "target" / "diag" / "leonida.exe"
+            sdk = root / "AMD's [SDK]"
+            missing_sdk = root / "missing SDK"
+            for folder in (script.parent, runtime.parent, sdk):
+                folder.mkdir(parents=True)
+            script.write_bytes(SCRIPT.read_bytes())
+            runtime.touch()
+            exe = root / "synthetic title.exe"
+            exe.touch()
+            for name in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (sdk / name).touch()
+
+            menu = root / "leonida-settings.txt"
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LEONIDA_")}
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), TEST_SDK=str(sdk),
+                       TEST_MISSING_SDK=str(missing_sdk), TEST_MENU=str(menu), LOCALAPPDATA=str(root))
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance { [pscustomobject]@{ BuildNumber = '26100' } }
+function Start-Process {
+    [pscustomobject]@{
+        sdk = $env:LEONIDA_FIDELITYFX_DIR
+        fg = $env:LEONIDA_FSR_FRAMEGEN
+    } | ConvertTo-Json -Compress
+}
+& $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoDlss -NoSmoothMotion -NoFrameGen -NoPrecompile FIRST_ARGS
+[IO.File]::WriteAllText($env:TEST_MENU, "LEONIDA_FSR_FRAMEGEN=1`r`n")
+# Replay the F1 command against the exported environment the runtime would inherit.
+$play = $env:LEONIDA_MENU_PLAY -replace "'", "''"
+Invoke-Expression "& '$play' $env:LEONIDA_MENU_ARGS"
+"""
+            cases = (
+                (sdk, "", None),
+                (missing_sdk, "-FidelityFxDir $env:TEST_SDK", None),
+                (missing_sdk, "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK}", None),
+                (missing_sdk, "-FidelityFxDir $env:TEST_MISSING_SDK "
+                 "-More @{LEONIDA_FIDELITYFX_DIR=$env:TEST_SDK} -FsrFrameGen", "1"),
+            )
+            for inherited, args, first_fg in cases:
+                with self.subTest(args=args):
+                    menu.unlink(missing_ok=True)
+                    res = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-Command", command.replace("FIRST_ARGS", args)],
+                        env={**env, "LEONIDA_FIDELITYFX_DIR": str(inherited)}, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=60,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    launches = [json.loads(line) for line in res.stdout.splitlines() if line.startswith("{")]
+                    self.assertEqual(launches, [{"sdk": str(sdk), "fg": first_fg}, {"sdk": str(sdk), "fg": "1"}],
+                                     res.stdout)
+
     def test_series_s_saved_dlss_replaces_the_upscaler_implied_by_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
