@@ -379,8 +379,10 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 }
 
 /// The pipeline with a pixel shader for the console's sample mask (`super::host_pipeline_masked`)
-/// for the bound targets. Finish its first build before recording the draw. Rendering with the
-/// ordinary pipeline while the twin compiles lets both fading levels write the same pixels.
+/// for the bound targets, queued on the pipeline workers and waited for within the frame's budget
+/// like [`ready`]: fast and cached twins finish before the first masked draw is recorded, while a
+/// cold compile that outlasts the budget falls back to the ordinary pipeline until a worker
+/// finishes it.
 pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     let p = match p.graphics.as_deref() {
         Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
@@ -388,14 +390,7 @@ pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Opti
         }
         _ => p,
     };
-    if p.left_out.is_some() {
-        return None;
-    }
-    note_use(p);
-    if p.made.get().is_none() {
-        p.make();
-    }
-    p.made.get()?.as_ref()
+    ready(p)
 }
 
 fn note_use(p: &Pending) {
@@ -1722,12 +1717,30 @@ mod tests {
 
     #[test]
     fn first_masked_draw_observes_the_finished_build() {
-        // An empty stage list is refused. Even with the worker queue occupied, the draw must
-        // distinguish that final result from a twin that could still become ready next frame.
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(masked_for(&p, &p.formats).is_none());
-        assert!(matches!(p.made.get(), Some(None)));
+        const CHILD: &str = "TEST_FIRST_MASKED_DRAW_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // An empty stage list finishes within the frame's wait budget as refused,
+            // distinguishing a finished refusal from an in-flight twin.
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            assert!(masked_for(&p, &p.formats).is_none());
+            assert!(matches!(p.made.get(), Some(None)));
+            assert_eq!(gone(&p), Gone::Refused);
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pipeline::make::tests::first_masked_draw_observes_the_finished_build"])
+            .env("LEONIDA_PIPELINE_WORKERS", "1")
+            .env("LEONIDA_PIPELINE_WAIT_MS", "2000")
+            .env("LEONIDA_SCREEN_WAIT_MS", "0")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     /// A build that panics leaves a refused pipeline, and the thread that
@@ -1902,5 +1915,359 @@ mod tests {
         assert_eq!(queue.push(&second, REQUESTED), Some(true));
         assert!(queue.promote(&second));
         in_order(&mut queue, true, &[&second, &first]);
+    }
+
+    #[derive(Default)]
+    struct RefuseMessageVisitor {
+        message: String,
+    }
+
+    impl tracing::field::Visit for RefuseMessageVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.message = value.to_owned();
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+    }
+
+    struct RefuseProbeSubscriber {
+        observed: Arc<Mutex<Option<(std::thread::ThreadId, String, i32)>>>,
+        hold: Option<(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<std::sync::mpsc::Receiver<()>>,
+            Duration,
+        )>,
+    }
+
+    impl tracing::Subscriber for RefuseProbeSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            let mut visitor = RefuseMessageVisitor::default();
+            event.record(&mut visitor);
+            if !visitor
+                .message
+                .contains("no host pipeline: no vertex or mesh shader")
+            {
+                return;
+            }
+            let current = std::thread::current();
+            let id = current.id();
+            let name = current.name().unwrap_or_default().to_owned();
+            if name.starts_with("leonida-pipelines-") {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                // SAFETY: plain query of the calling worker thread's priority.
+                while unsafe { GetThreadPriority(GetCurrentThread()) } != THREAD_PRIORITY_NORMAL
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // SAFETY: plain query of the calling thread's priority.
+            let prio = unsafe { GetThreadPriority(GetCurrentThread()) };
+            *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, name, prio));
+            if let Some((entered_tx, release_rx, hold_dur)) = &self.hold {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(*hold_dur);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn synthetic_host_pipeline(name: &str) -> HostPipeline {
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_ROOT_SIGNATURE_VERSION_1, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+            D3D12_ROOT_SIGNATURE_DESC, D3D12_SHADER_BYTECODE, D3D12CreateDevice,
+            D3D12SerializeRootSignature, ID3D12Device,
+        };
+        let cs = crate::host::compile(
+            "[numthreads(1,1,1)] void main() {}",
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("D3DCompile trivial cs_5_1");
+        let warp_device;
+        let device: &ID3D12Device = if let Some(host) = crate::host::host() {
+            &host.device
+        } else {
+            let adapter = crate::host::warp_adapter().expect("WARP adapter");
+            let mut dev: Option<ID3D12Device> = None;
+            // SAFETY: creates a standalone WARP device when no hardware host exists.
+            unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }
+                .expect("WARP D3D12CreateDevice");
+            warp_device = dev.unwrap();
+            &warp_device
+        };
+        let root_desc = D3D12_ROOT_SIGNATURE_DESC::default();
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: `root_desc` is an empty valid root signature; `blob` is owned here.
+        let root = unsafe {
+            D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .expect("serialize empty root signature");
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            device
+                .CreateRootSignature(0, bytes)
+                .expect("create empty root signature")
+        };
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed COM pointer, never released by `desc`.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: cs.as_ptr().cast(),
+                BytecodeLength: cs.len(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: `desc` points to live `root` and `cs` bytecode.
+        let pso =
+            unsafe { device.CreateComputePipelineState(&desc) }.expect("create trivial compute PSO");
+        HostPipeline {
+            compute: true,
+            mesh: false,
+            pso,
+            root,
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            name: name.to_owned(),
+            state: String::new(),
+            amplify: None,
+        }
+    }
+
+    #[test]
+    fn masked_twin_dispatches_to_pipeline_worker_with_priority_donation() {
+        const CHILD: &str = "TEST_MASKED_WORKER_PRIORITY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+            assert!(workers());
+            let observed = Arc::new(Mutex::new(None));
+            tracing::subscriber::set_global_default(RefuseProbeSubscriber {
+                observed: observed.clone(),
+                hold: None,
+            })
+            .expect("install refuse probe subscriber");
+
+            let caller_id = std::thread::current().id();
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            assert!(masked_for(&p, &p.formats).is_none());
+            assert!(matches!(p.made.get(), Some(None)));
+
+            let (builder_id, builder_name, builder_prio) = observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("expected refusal event inside masked_for build");
+            assert_ne!(
+                builder_id, caller_id,
+                "masked_for built synchronously on caller thread instead of pipeline worker pool"
+            );
+            assert!(
+                builder_name.starts_with("leonida-pipelines-"),
+                "expected leonida-pipelines-* worker thread, got {builder_name:?}"
+            );
+            assert_eq!(
+                builder_prio, THREAD_PRIORITY_NORMAL,
+                "live waiter in masked_for must donate THREAD_PRIORITY_NORMAL to the pipeline worker"
+            );
+
+            // Format-mismatch masked twins also route their variant onto the worker pool.
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0].0 = 28;
+            let p_fmt = Arc::new(Pending::new(Vec::new(), Some(Box::new(g))));
+            let mut other_bound = p_fmt.formats;
+            other_bound[0] = 29;
+            assert!(masked_for(&p_fmt, &other_bound).is_none());
+            let var = p_fmt
+                .variant
+                .get()
+                .expect("format-differing masked_for must create variant");
+            assert_ne!(var.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+            assert!(matches!(var.made.get(), Some(None)));
+            return;
+        }
+
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pipeline::make::tests::masked_twin_dispatches_to_pipeline_worker_with_priority_donation",
+            ])
+            .env("LEONIDA_PIPELINE_WORKERS", "1")
+            .env("LEONIDA_PIPELINE_WAIT_MS", "3000")
+            .env("LEONIDA_SCREEN_WAIT_MS", "0")
+            .env("LEONIDA_PIPELINE_LOWEST", "1")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn masked_twin_exceeding_wait_budget_returns_promptly_and_resolves_once_built() {
+        const CHILD: &str = "TEST_MASKED_BUDGET_MODE";
+        if let Ok(mode) = std::env::var(CHILD) {
+            match mode.as_str() {
+                "worker_timeout" => {
+                    assert!(workers());
+                    let observed = Arc::new(Mutex::new(None));
+                    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+                    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+                    tracing::subscriber::set_global_default(RefuseProbeSubscriber {
+                        observed: observed.clone(),
+                        hold: Some((entered_tx, Mutex::new(release_rx), Duration::from_millis(800))),
+                    })
+                    .expect("install hold subscriber");
+
+                    let p = Arc::new(Pending::new(Vec::new(), None));
+                    let started = Instant::now();
+                    let first = masked_for(&p, &p.formats);
+                    let elapsed = started.elapsed();
+
+                    assert!(first.is_none());
+                    assert!(
+                        elapsed < Duration::from_millis(500),
+                        "masked_for stalled caller for {elapsed:?} instead of honoring 40 ms wait budget"
+                    );
+                    assert!(
+                        p.made.get().is_none(),
+                        "timed-out masked twin must stay pending (not marked refused) while worker builds"
+                    );
+                    assert_eq!(gone(&p), Gone::Making);
+
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("pipeline worker should have entered build");
+                    let (builder_id, builder_name, _) = observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .expect("worker observation missing");
+                    assert_ne!(builder_id, std::thread::current().id());
+                    assert!(builder_name.starts_with("leonida-pipelines-"));
+
+                    let _ = release_tx.send(());
+                    let wait_done = Instant::now();
+                    while p.made.get().is_none() && wait_done.elapsed() < Duration::from_secs(2) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(matches!(p.made.get(), Some(None)));
+                    assert_eq!(gone(&p), Gone::Refused);
+                }
+                "resolves_once_built" => {
+                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST;
+                    let built = synthetic_host_pipeline("synthetic-masked-twin");
+                    let twin = Arc::new(Pending::new(Vec::new(), None));
+                    twin.queue_state.store(MAKING, Ordering::Relaxed);
+
+                    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+                    let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(1);
+                    let worker_twin = twin.clone();
+                    let worker = std::thread::spawn(move || {
+                        completion::set_current(THREAD_PRIORITY_LOWEST);
+                        worker_twin.completion.build(THREAD_PRIORITY_LOWEST, || {
+                            started_tx.send(()).unwrap();
+                            finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                            worker_twin.make_with(|| Some(built));
+                        });
+                    });
+                    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                    let t0 = Instant::now();
+                    let timed_out = masked_for(&twin, &twin.formats);
+                    let first_wait = t0.elapsed();
+                    assert!(timed_out.is_none());
+                    assert!(
+                        first_wait < Duration::from_millis(500),
+                        "masked_for exceeded wait budget: {first_wait:?}"
+                    );
+                    assert!(
+                        twin.made.get().is_none(),
+                        "in-flight masked twin must not be overwritten or marked refused on timeout"
+                    );
+                    assert_eq!(gone(&twin), Gone::Making);
+                    assert!(billed(&twin, Instant::now()) >= Duration::from_millis(25));
+
+                    finish_tx.send(()).unwrap();
+                    worker.join().unwrap();
+
+                    let t_ready = Instant::now();
+                    let resolved = masked_for(&twin, &twin.formats)
+                        .expect("subsequent masked_for must return Some(...) once worker finishes");
+                    assert_eq!(resolved.name, "synthetic-masked-twin");
+                    assert!(t_ready.elapsed() < Duration::from_millis(100));
+                }
+                other => panic!("unknown mode {other}"),
+            }
+            return;
+        }
+
+        for mode in ["worker_timeout", "resolves_once_built"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pipeline::make::tests::masked_twin_exceeding_wait_budget_returns_promptly_and_resolves_once_built",
+                ])
+                .env("LEONIDA_PIPELINE_WORKERS", "1")
+                .env("LEONIDA_PIPELINE_WAIT_MS", "40")
+                .env("LEONIDA_SCREEN_WAIT_MS", "0")
+                .env("LEONIDA_PIPELINE_WAIT_ONCE", "1")
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "mode {mode}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
     }
 }
