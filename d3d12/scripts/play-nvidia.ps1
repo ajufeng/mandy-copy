@@ -178,6 +178,12 @@ $settings = @{
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
+    # Leonida: the lists of a prepared submission are sent by a thread of their own (host.rs, send_late, sender), so
+    # the submitting thread prepares the next one meanwhile. Walking after the lift, Series S, RTX 4070 Laptop,
+    # Core Ultra 7 155H (2026-12-02, main 229d352ee), in turns of 8 s, two runs of 37 and 38 pairs: the frame's
+    # median -0.79 +-1.81 and -1.96 +-1.27 ms (of 34 to 36), the submitting thread -1.27 +-1.29 and -2.47 +-0.89,
+    # the card idle -1.28 +-0.77 and -1.85 +-1.84. No panic, no device lost.
+    LEONIDA_SUBMIT_SENDER = '1'
     # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
     # declares, and a record one was bound to since the batch's pass is clamped again behind it (INDIRECT_BATCH=4;
     # 1 ended a batch at every storing program; 2, ending only at waits and draws, clamped the culling passes'
