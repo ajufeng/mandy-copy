@@ -3202,10 +3202,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 
 /// Whether a write the write watch sees in a texture has only the levels
 /// and layers on the pages written read and detiled
-/// (`LEONIDA_PARTIAL_DETILE=0`: all of it, as before; `LEONIDA_AB` can
-/// turn it while the title runs). A title that writes one level of a
-/// texture had every level of every layer read through [`with_read`] and
-/// detiled again. Measured on the PC this was written on, a release
+/// (`LEONIDA_PARTIAL_DETILE=1`; off by default so all of it is read as
+/// before, and `LEONIDA_AB` can turn it while the title runs). A title
+/// that writes one level of a texture had every level of every layer read
+/// through [`with_read`] and detiled again. Measured on the PC this was
+/// written on, a release
 /// build (`a_written_level_against_the_whole_texture`, a 1024x1024
 /// texture of two layers and ten levels, 2.8 MB; eleven runs): a write
 /// to one of its 64 KiB levels is in the staging buffer after 31 to 40 us
@@ -3238,7 +3239,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 /// spared levels is checked against the kernel's own account of the
 /// memory, not taken for granted.
 fn partial_detile() -> bool {
-    crate::toggled!("LEONIDA_PARTIAL_DETILE")
+    crate::asked!("LEONIDA_PARTIAL_DETILE")
 }
 
 /// The refreshes in a row that may spare the levels not written
@@ -4767,7 +4768,7 @@ mod dirty_mip_detile_tests {
     /// where one can be ([`qualifies`]), with the switch on. The other
     /// switches are as [`run`] leaves them.
     fn alone() -> bool {
-        qualifies() && std::env::var_os("LEONIDA_PARTIAL_DETILE").is_none_or(|v| v != "0")
+        qualifies() && crate::switch::on("LEONIDA_PARTIAL_DETILE")
     }
 
     /// Has the `len` bytes at `at` (committed, and to be read) held in the
@@ -4818,21 +4819,25 @@ mod dirty_mip_detile_tests {
     /// Whether this is a process as [`run`] starts one that is told
     /// `told`: it has those arguments and no other, [`run`]'s mark, and
     /// the switches as [`run`] leaves them, with `LEONIDA_PARTIAL_DETILE`
-    /// off only where `off` says one is started so. No other process is
-    /// taken for one, whatever it was started with.
+    /// `1` (or unset / `0` where `off` says one is started so). No other
+    /// process is taken for one, whatever it was started with.
     fn started(told: &[&str], off: bool) -> bool {
         let args: Vec<String> = std::env::args().skip(1).collect();
         args == told
             && std::env::var("LEONIDA_DETILE_CHILD").is_ok_and(|mark| mark == told.join(" "))
             && UNSET.iter().all(|name| std::env::var_os(name).is_none())
-            && std::env::var_os("LEONIDA_PARTIAL_DETILE").is_none_or(|switch| off && switch == "0")
+            && match std::env::var("LEONIDA_PARTIAL_DETILE").ok().as_deref() {
+                Some("1") => true,
+                None | Some("0") => off,
+                _ => false,
+            }
     }
 
     /// Runs this test binary in a process of its own that is told `told`:
     /// what it printed, what it said of failures, and whether it ended
     /// well with its one test passed. The switches these checks go by are
     /// that process's from its start: `LEONIDA_PARTIAL_DETILE` as `switch`
-    /// says (on without one), title memory not the card's too, one asking
+    /// says (off without one), title memory not the card's too, one asking
     /// of the write watch a submission, no switch turned meanwhile, copies
     /// as always.
     fn run(told: &[&str], switch: Option<&str>) -> (String, String, bool) {
@@ -4867,11 +4872,12 @@ mod dirty_mip_detile_tests {
     }
 
     /// For the test `test` (its whole name: the caller), makes `checks` in
-    /// a process of their own, one after another, and `off` in another
-    /// with `LEONIDA_PARTIAL_DETILE=0` (the switch is read once a
-    /// process); fails if a check did, or was not made. `unready` is asked
-    /// in that process first: why nothing can be checked there, if nothing
-    /// can, which is said and is no failure.
+    /// a process of their own with `LEONIDA_PARTIAL_DETILE=1`, one after
+    /// another, and `off` in processes with `LEONIDA_PARTIAL_DETILE` unset
+    /// (the default) and `=0` (the switch is read once a process); fails if
+    /// a check did, or was not made. `unready` is asked in that process
+    /// first: why nothing can be checked there, if nothing can, which is
+    /// said and is no failure.
     ///
     /// One test waits for all of the checks. As tests of their own, all
     /// waiting for the one process of the checks, fourteen of them kept as
@@ -4884,7 +4890,7 @@ mod dirty_mip_detile_tests {
     pub(super) fn checked(test: &str, checks: &[Check], off: &[Check], unready: fn() -> Option<&'static str>) {
         let told = ["--exact", test, "--nocapture"];
         if !started(&told, !off.is_empty()) {
-            for (switch, checks) in [(None, checks), (Some("0"), off)] {
+            for (switch, checks) in [(Some("1"), checks), (None, off), (Some("0"), off)] {
                 if checks.is_empty() {
                     continue;
                 }
@@ -4906,7 +4912,7 @@ mod dirty_mip_detile_tests {
             println!("SKIP: {why}");
             return;
         }
-        let off_now = std::env::var_os("LEONIDA_PARTIAL_DETILE").is_some();
+        let off_now = !crate::switch::on("LEONIDA_PARTIAL_DETILE");
         let mut failed = Vec::new();
         for &(name, check, narrow) in if off_now { off } else { checks } {
             let before = ALONE.load(Relaxed);
@@ -5366,9 +5372,9 @@ mod dirty_mip_detile_tests {
         assert_eq!(t.refresh(), 0, "and the buffer holds the level");
     }
 
-    /// `LEONIDA_PARTIAL_DETILE=0` (read once, so in a process that has it
-    /// from its start): all of the texture is read with every write, as
-    /// before.
+    /// `LEONIDA_PARTIAL_DETILE` unset (default) or `=0` (read once, so in a
+    /// process that has it so from its start): all of the texture is read
+    /// with every write, as before.
     fn with_the_switch_off_the_whole_texture_is_read() {
         let mut t = Watched::new(bc7(2), 0);
         let size = t.size();
@@ -5472,7 +5478,7 @@ mod dirty_mip_detile_tests {
         let name = "texture::dirty_mip_detile_tests::a_written_level_against_the_whole_texture";
         let told = ["--exact", name, "--nocapture", "--include-ignored"];
         if !started(&told, false) {
-            let (said, failed, well) = run(&told, None);
+            let (said, failed, well) = run(&told, Some("1"));
             let lines = said.lines().filter(|line| line.starts_with("a write to") || line.starts_with("SKIP"));
             lines.for_each(|line| println!("{line}"));
             assert!(well, "{said}\n{failed}");

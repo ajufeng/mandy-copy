@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+683 names; 643 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -404,7 +404,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_PAIRED_LANES` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` +2 | `LEONIDA_PAIRED_LANES`: - unset or `1`: right before the wave-wide form, for any console wave64 compute program every earlier form refused (the 2-D tile groups of one console wave as well as 1-D groups with divergent cro... |
 | `LEONIDA_PAIRED_SHADER_DIR` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` |  |
 | `LEONIDA_PANEL` | off unless set and not `0` |  |  | yes | `leonida-gpu/host/menu.rs` +3 | Diagnostics: the run's numbers on the picture (`LEONIDA_PANEL=1`; off by default; F3 shows and hides it while our window has the focus): white text on a black box in the upper left corner of what is shown, so that a scre... |
-| `LEONIDA_PARTIAL_DETILE` | on, `0` turns it off | yes |  |  | `leonida-gpu/texture.rs` | Whether a write the write watch sees in a texture has only the levels and layers on the pages written read and detiled (`LEONIDA_PARTIAL_DETILE=0`: all of it, as before; `LEONIDA_AB` can turn it while the title runs). |
+| `LEONIDA_PARTIAL_DETILE` | off unless set and not `0` | yes |  |  | `leonida-gpu/texture.rs` | Whether a write the write watch sees in a texture has only the levels and layers on the pages written read and detiled (`LEONIDA_PARTIAL_DETILE=1`; off by default so all of it is read as before, and `LEONIDA_AB` can turn... |
 | `LEONIDA_PARTIAL_WRITTEN` | on, `0` turns it off | yes |  | yes | `leonida-gpu/texture.rs` | Whether a write the guards see makes a partly mapped texture read again the next frame ([`partial_due`]; `LEONIDA_PARTIAL_WRITTEN=0`: every 30th frame only, as before; `LEONIDA_AB` can turn it while the title runs). |
 | `LEONIDA_PASSES_AHEAD` | see the code | yes |  |  | `leonida-gpu/draw.rs` +1 | ...f ours that is sent ahead of the frame's first submission (`LEONIDA_PASSES_AHEAD`: 1 or 0, or 2 for [`passes_ahead_where_sent`]; unset: with `LEONIDA_THIN=1`).... |
 | `LEONIDA_PENDING_FAST` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | Whether a copy that no submission's shaders may be writing says so without the lock of its declared ranges (`LEONIDA_PENDING_FAST=0`: the lock is taken to find the list empty, as before). |
