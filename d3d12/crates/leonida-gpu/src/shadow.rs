@@ -2691,18 +2691,6 @@ mod wide_tests {
     }
 }
 
-/// What [`Shadow::copy_back`] does with a piece that differs from the
-/// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
-/// the first byte that differs to the last, title memory is read into
-/// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
-/// in the piece, where to), the GPU's bytes are put in and `host` takes the
-/// result. The stretch's offset in the piece and its length if that changed
-/// title memory; none if nothing differs or title memory is not there.
-/// `runs` takes the runs of the stretch (offsets into `title`, lengths)
-/// whose bytes are the GPU's and differ from the title's as read: only
-/// those are to be written, so a title write that lands between the read
-/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
-/// `mask` is scratch.
 /// Appends contiguous differing byte runs encoded by bitmask `diff` starting
 /// at `base`, coalescing with an immediately preceding run in `runs`.
 #[inline]
@@ -2782,11 +2770,24 @@ fn back_piece_scalar(host: &mut [u8], old: &[u8], title: &mut [u8], runs: &mut V
     }
 }
 
+/// What [`Shadow::copy_back`] does with a piece that differs from the
+/// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
+/// the first byte that differs to the last, title memory is read into
+/// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
+/// in the piece, where to), the GPU's bytes are put in and `host` takes the
+/// result. The stretch's offset in the piece and its length if that changed
+/// title memory; none if nothing differs or title memory is not there.
+/// `runs` takes the runs of the stretch (offsets into `title`, lengths)
+/// whose bytes are the GPU's and differ from the title's as read: only
+/// those are to be written, so a title write that lands between the read
+/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
+/// `read_as` takes title memory as it was read, what [`put_changed`]
+/// compares with ([`back_into_title`]).
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
     title: &mut Vec<u8>,
-    _mask: &mut Vec<u8>,
+    read_as: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
     read: impl FnOnce(usize, &mut [u8]) -> bool,
 ) -> Option<(usize, usize)> {
@@ -2803,6 +2804,8 @@ fn back_piece(
     if !read(first, title) {
         return None;
     }
+    read_as.clear();
+    read_as.extend_from_slice(title);
     // Where the shader and the title both changed a byte while the GPU ran,
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
@@ -2816,6 +2819,34 @@ fn back_piece(
     }
     back_piece_scalar(host, old, title, runs, 0);
     (!runs.is_empty()).then_some((first, n))
+}
+
+/// One stretch of a copy written back ([`Shadow::copy_back_with`]): `host`
+/// and `old` as for [`back_piece`], the piece's title memory at `title_at`;
+/// the GPU's bytes are put there ([`put_changed`], beside title memory as it
+/// was read). The bytes written. `title`, `read_as` and `runs` are scratch.
+///
+/// The merge of #2699 (the AVX2 form of [`back_piece`]) stopped filling what
+/// this took title memory as read from, and the first GPU byte written back
+/// through a copy in the PC's memory sliced an empty buffer: a panic, run
+/// e4-gputiming of 2026-12-02 ("range end index 290 out of range for slice of
+/// length 0").
+fn back_into_title(
+    title_at: usize,
+    host: &mut [u8],
+    old: &[u8],
+    title: &mut Vec<u8>,
+    read_as: &mut Vec<u8>,
+    runs: &mut Vec<(usize, usize)>,
+) -> usize {
+    let read = |first: usize, into: &mut [u8]| crate::host::read_into((title_at + first) as *const u8, into);
+    let Some((first, n)) = back_piece(host, old, title, read_as, runs, read) else {
+        return 0;
+    };
+    if runs.is_empty() {
+        return 0;
+    }
+    put_changed(title_at + first, &read_as[..n], &title[..n])
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -3837,6 +3868,34 @@ mod merge_tests {
         assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
         assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
         assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
+        assert_eq!(mask, [2, 3, 44, 5], "title memory as read");
+    }
+
+    /// A stretch written back reaches title memory with the GPU's bytes, the
+    /// title's own kept ([`back_into_title`], what `copy_back_with` does with
+    /// each piece). Without title memory as read beside it this panicked
+    /// slicing an empty buffer (run e4-gputiming, 2026-12-02).
+    #[test]
+    fn a_stretch_written_back_reaches_title_memory() {
+        let old = vec![1u8, 2, 3, 4, 5, 6];
+        let mut host = old.clone();
+        host[1] = 20; // the GPU alone
+        host[3] = 40; // both
+        host[4] = 50; // the GPU alone
+        let mut title_memory = old.clone();
+        title_memory[3] = 44;
+        title_memory[5] = 66; // the title alone
+        let at = title_memory.as_mut_ptr() as usize;
+        let (mut title, mut read_as, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let written = super::back_into_title(at, &mut host, &old, &mut title, &mut read_as, &mut runs);
+        assert!(written > 0);
+        assert_eq!(read_as, [2, 3, 44, 5], "title memory as read");
+        assert_eq!(title_memory, [1, 20, 3, 44, 50, 66]);
+        assert_eq!(host[1..5], [20, 3, 44, 50]);
+        // Nothing differs: nothing read or written.
+        let mut same = old.clone();
+        assert_eq!(super::back_into_title(at, &mut same, &old, &mut title, &mut read_as, &mut runs), 0);
+        assert_eq!(title_memory, [1, 20, 3, 44, 50, 66]);
     }
 
     #[test]
@@ -5245,22 +5304,13 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut title, mut read_as, mut runs) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
-                    continue;
-                };
-                // Title memory as read, beside it with the card's bytes put
-                // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
-                if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
-                }
+                written += back_into_title(start + at, host, old, &mut title, &mut read_as, &mut runs);
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -6775,6 +6825,43 @@ mod land_tests {
             crate::inplace::title_memory_view(at, len, section as usize, 0);
             at
         }
+    }
+
+    /// What shaders wrote into a copy in the PC's memory reaches title
+    /// memory through `Shadow::copy_back` (what `hand_back` does when a
+    /// submission is not late), and the title's own bytes stay, a byte both
+    /// changed included. #2699 left `back_piece`'s bytes of title memory as
+    /// read unfilled, and this panicked at the first byte the GPU wrote
+    /// ("range end index .. out of range for slice of length 0", run
+    /// e4-gputiming of 2026-12-02).
+    #[test]
+    fn a_copy_in_the_pcs_memory_writes_back_what_shaders_wrote() {
+        const LEN: usize = 2 * PIECE;
+        let (title, data) = (memory(LEN, false), memory(LEN, false));
+        // SAFETY: two allocations of ours of `LEN` bytes, apart.
+        let (title_bytes, copy) =
+            unsafe { (std::slice::from_raw_parts_mut(title as *mut u8, LEN), std::slice::from_raw_parts_mut(data as *mut u8, LEN)) };
+        for (i, (t, c)) in title_bytes.iter_mut().zip(copy.iter_mut()).enumerate() {
+            (*t, *c) = (i as u8, i as u8);
+        }
+        let shadow = Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, false);
+        // Declared at submission; its snapshot taken with the submission's.
+        shadow.writing(title, LEN);
+        super::take_snapshots();
+        // The GPU writes the copy, the title its memory, while it runs.
+        copy[100] = 0xa1; // the GPU alone
+        copy[PIECE + 7] = 0xb2; // the GPU alone, in the next piece
+        copy[200] = 0xc3; // both: the title's stays
+        title_bytes[200] = 0xd4;
+        title_bytes[300] = 0xe5; // the title alone
+        let written = shadow.copy_back(title, LEN);
+        shadow.copy_back_done(&[(title, title + LEN)]);
+        assert!(written > 0, "nothing written back");
+        assert_eq!(title_bytes[100], 0xa1, "the GPU's byte");
+        assert_eq!(title_bytes[PIECE + 7], 0xb2, "the GPU's byte in the next piece");
+        assert_eq!(title_bytes[200], 0xd4, "the title's byte where both changed");
+        assert_eq!(title_bytes[300], 0xe5, "the title's own byte");
+        assert_eq!((title_bytes[99], title_bytes[101], title_bytes[199]), (99, 101, 199), "bytes between are as they were");
     }
 
     fn random(seed: &mut u64) -> usize {
