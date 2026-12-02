@@ -186,6 +186,46 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
                 self.assertEqual(invalid, 0)
                 self.assertIn(f"s_ttracedata_imm 0x{value:x}", text)
 
+    def test_vop2_mandatory_literal_rejects_dpp_and_sdwa_src0_markers(self):
+        mandatory = (
+            (0x20, "v_madmk_f32", ("v0", "v1", "0x3f800000", "v2")),
+            (0x21, "v_madak_f32", ("v0", "v1", "v2", "0x3f800000")),
+            (0x2C, "v_fmamk_f32", ("v0", "v1", "0x3f800000", "v2")),
+            (0x2D, "v_fmaak_f32", ("v0", "v1", "v2", "0x3f800000")),
+            (0x37, "v_fmamk_f16", ("v0", "v1", "0x3c00", "v2")),
+            (0x38, "v_fmaak_f16", ("v0", "v1", "v2", "0x3c00")),
+        )
+        for opc, name, expected_ops in mandatory:
+            for src0 in (233, 234, 249, 250):  # dpp8, dpp8 fi, sdwa, dpp16
+                w0 = (opc << 25) | (0 << 17) | (2 << 9) | src0
+                for cpu in ("gfx1013", "gfx1030"):
+                    for wave32 in (True, False):
+                        ctx = f"{name} src0={src0} cpu={cpu} wave32={wave32}"
+                        # Trailing s_endpgm at +4 must stay aligned and decode instead of being swallowed as w1.
+                        pair = words(w0, 0xBF810000)
+                        info = rdna2_decode.decode_bytes(pair, wave32=wave32, mcpu=cpu)
+                        self.assertEqual(info["invalid"], 1, ctx)
+                        self.assertEqual([(i["pc"], i["op"]) for i in info["insns"]], [(4, "s_endpgm")], ctx)
+                        asm, bad, _ = shader_disasm.disasm(pair, cpu, wave32=wave32, backend="python")
+                        self.assertEqual(bad, 1, ctx)
+                        self.assertEqual(
+                            asm.strip(),
+                            "s_endpgm                                ; encoding: [0x00,0x00,0x81,0xbf]",
+                            ctx,
+                        )
+                        # Single 4-byte word at EOF is also rejected with size 4.
+                        eof_info = rdna2_decode.decode_bytes(words(w0), wave32=wave32, mcpu=cpu)
+                        self.assertEqual((eof_info["invalid"], eof_info["insns"]), (1, []), ctx)
+
+            # Positive control: VGPR src0 encodings still decode all 4 operands in 8 bytes.
+            lit = 0x3C00 if name.endswith("_f16") else 0x3F800000
+            valid = words((opc << 25) | (0 << 17) | (2 << 9) | (256 + 1), lit)
+            ins, = rdna2_decode.decode_bytes(valid, mcpu="gfx1013")["insns"]
+            self.assertEqual((ins["op"], len(bytes.fromhex(ins["enc"])), len(ins["args"])), (name, 8, 4))
+            text, inv = rdna2_decode.disasm_bytes(valid, mcpu="gfx1013")
+            self.assertEqual(inv, 0)
+            self.assertIn(f"{name} {', '.join(expected_ops)}", text)
+
     def test_disasm_formats_each_instruction_before_decoding_the_next(self):
         code = words(0xBF800000, 0xBF810000)  # s_nop 0; s_endpgm
         events = []

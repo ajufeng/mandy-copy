@@ -679,7 +679,7 @@ def _decode_one(code: bytes, pc: int, wave32: bool, mcpu: str) -> tuple[dict | N
             name = "v_mac_legacy_f32"
         mods = []
         if is_dpp16 or is_dpp8 or is_sdwa:
-            if not need(8):
+            if opc in _VOP2_MANDATORY_LITERAL or not need(8):
                 return None, 4
             w1 = struct.unpack_from("<I", code, pc + 4)[0]
             src0_reg = w1 & 0xFF
